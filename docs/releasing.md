@@ -3072,6 +3072,85 @@ the real `curl … | sh` install against it on every host we advertise.
    check). A final owes 4 counts and 2 skipped applies
    (`feature:controller:scale`, `owner`).
 
+   0.4.2's gate adds four features for "When a node dies" (the
+   [0.4.2 plan](https://github.com/reliaburger/reliaburger/blob/main/docs/plans/2026-12-11-plan-0.4.2.md)'s group 8 and "What 0.4.2
+   adds to the gate"), all on probation in their first gate. Each checks
+   that the candidate has its feature and, if it doesn't, is dropped at
+   setup on probation with the reason (`the candidate has no standby
+   copies (0.4.2 group 3)` and so on), so the lanes run on any candidate
+   and judge only what it has. Their shared pieces are
+   [`sustained/node-loss.sh`](../scripts/release/sustained/node-loss.sh)
+   and [`node_loss.py`](../scripts/release/node_loss.py). Standby copies and
+   snapshots need Btrfs, and the quickstart's guests keep volumes on ext4,
+   so nodes 1 and 3 get a 4 GiB Btrfs loop file mounted before Bun starts
+   and `[storage] volumes` on it (a deviation the record lists); node 2
+   keeps ext4 for `soak-writer`. Their apps are applied from the lanes' own
+   manifests once the cluster runs, not from `features/NAME.toml`, so the
+   core's applies never meet syntax an older candidate refuses.
+
+   The `standby` feature (#2114) runs `soak-standby` on a node labelled
+   `soak-standby` (1 or 3), a busybox writer that appends a ledger line a
+   second to its volume, `SEQ BOOT RUN EPOCH`: the node's boot id, a nonce
+   drawn at each start, and the time, with `max_loss = "2m"`. Every settle
+   and heavy check samples its `standby` in `/v1/diagnostics/apps` and
+   `standby_stale` in the home's `/v1/alerts`. Outside fault windows the
+   copy may not stay past its window for more than 420 s, the alert must
+   fire once the copy has been past its window for 150 s, and must not
+   stay firing 150 s after it's back. Every fourth cycle from cycle 0 the
+   slot cuts the standby's TCP to the home's API port (an nftables table
+   on the standby) for 270 s, wants the alert to fire, heals it and wants
+   the alert to clear within 240 s (`feature:standby:probe`, 2 in a final,
+   1 in a fast tier). The product's `relish wtf` entries about
+   `soak-standby` are the lane's, held to the core's limits.
+
+   The `failover` feature (#2114) is the "Standby failover" fault kind. On
+   odd cycles (cycles 1, 5, … on the compressed schedule, whose ten-minute
+   cycles can't take a slot of up to half an hour every other time) its
+   slot reads the ledger's last line on `soak-standby`'s
+   home, powers the home off in a fault window, waits up to 360 s for the
+   app on another node, sums up the new home's ledger, finds the
+   failover's record in `relish move status`, powers the old home on and
+   waits up to 480 s for it to be the standby again with a current copy.
+   The checker wants the app serving within 300 s of the cut, the loss
+   (the last line the old home wrote that the new home holds, against the
+   cut) within `max_loss` and within the age the failover record gives its
+   cut, every line written before the cut was taken present, the old home
+   the standby within 420 s, and never two writers: no ledger run writes
+   after another started, runs never overlap in time, and no copy the old
+   home kept aside (`*.move-tombstone-m*`) holds a line written after its
+   failover was decided. Every check also counts the failovers the
+   cluster recorded, the core's own power-offs' too. A final owes 4
+   (`feature:failover:failover`), a fast tier 1.
+
+   The `rehearsal` feature (#632) runs `soak-vault`, a sequence file on a
+   managed volume pinned to node 1, whose snapshots node 1 uploads to the
+   `soak-volumes` bucket on the s3 feature's SeaweedFS (so it needs that
+   feature; every node's Bun gets the server's address from a systemd
+   drop-in). Every fourth cycle from cycle 2 the slot runs `relish snapshot
+   rehearse soak-vault --from s3://soak-volumes/volumes --validate ...` from
+   the Mac; the validation checks the sequence file is whole. The checker
+   wants the outcome passed, cleanup confirmed, the copy in an `rbtest-*`
+   namespace, a recovery point at most two snapshot intervals and five
+   minutes old (540 s compressed, 2,100 s full), production's instance
+   unchanged and its file not shorter, and no rehearsal in `GET
+   /v1/rehearsals` running past its lease. A final owes 2
+   (`feature:rehearsal:rehearse`), a fast tier 1. The harness runs it, not
+   a cron job: the manual's cron example needs a relish image and a
+   deployer token in a job, and makes the same API call.
+
+   The `resilience` feature (#631) compares `GET /v1/resilience`, taken
+   just before a node loss while every node is up, with what the loss did:
+   every five seconds until the node is back, each app's serving instances
+   on the other nodes and whether there's a leader. The losses are the
+   failover lane's, or, without it, the lane's own power-off of a node the
+   seed picks, for 210 s on the same cycles. An optimistic answer fails (an app
+   predicted to keep serving that had no instance in two reads in a row, a
+   replacement predicted that hadn't come after 180 s, quorum predicted and
+   no leader); a pessimistic one is recorded, since the assessment doesn't
+   know standby copies yet and calls `soak-standby` stopped every time. It
+   also applies `soak-spread` (two replicas, `survive_node_loss = true`).
+   A final owes 4 losses (`feature:resilience:loss`), a fast tier 1.
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any

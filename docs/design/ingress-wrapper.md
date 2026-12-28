@@ -51,7 +51,7 @@ Wrapper is disabled by default. Operators enable it on selected nodes with `[ing
 6. Wrapper begins accepting connections
 ```
 
-If no ingress routes are configured in any app spec, Wrapper still binds its ports and accepts connections, but every request finds no route and gets `404 Not Found` with an empty body (`src/wrapper/proxy.rs`).
+If no ingress routes are configured in any app spec, Wrapper still binds its ports and accepts connections, but every request finds no route and gets `404 Not Found` with an empty body (`src/wrapper/proxy.rs`). A cluster node's routing table starts out waiting for the cluster's first view (`RoutingTable::awaiting_cluster_view`): until it lands, or again after the node withdraws its view, a request with no route gets `503 Service Unavailable` with `Retry-After: 1` instead, because the app may exist and this node hasn't heard of it yet (#3213).
 
 ---
 
@@ -557,7 +557,8 @@ Every inbound HTTPS request follows this path:
 5.  Routing table lookup:
     a. Exact match on Host → Vec<PathRoute>
     b. Longest path prefix match → PathRoute
-    c. If no match: respond 404 Not Found
+    c. If no match: respond 404 Not Found, or 503 with `Retry-After: 1`
+       while a cluster node waits for its first view of the cluster (#3213)
 6.  Rate limit check:
     a. Client IP is always the TCP peer address. There is no trusted-proxy
        setting and Wrapper never reads X-Forwarded-For, so behind an HTTP load
@@ -1084,6 +1085,7 @@ Routing table rebuilds (triggered by service map changes) are O(n) where n is th
 |---|---|
 | Exact host match | Request to `Host: myapp.com` routes to the correct backend pool. |
 | Host mismatch returns 404 | Request to `Host: unknown.com` returns 404. |
+| No 404 before the first view | A cluster node's table answers an unknown host 503 with `Retry-After` until its first cluster view lands, then 404 (`an_unknown_host_answers_503_until_the_first_cluster_view_lands`; in `make test-cluster`, `a_joining_node_answers_503_not_404_until_its_routes_arrive`). |
 | Longest path prefix match | Routes `/api` and `/api/v2` both exist. Request to `/api/v2/users` matches `/api/v2`, not `/api`. |
 | Root path match | Route with `path = "/"` matches `/anything`. |
 | Backend round-robin | Send N requests. Verify backends are selected in round-robin order. |

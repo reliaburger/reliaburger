@@ -6351,7 +6351,7 @@ pub async fn snapshot_restore_from(
         node_is_off: node_is_off.map(str::to_string),
     };
     let record = BunClient::default_local().restore_request(&command).await?;
-    print_output(&super::move_cmd::Shown(record), output)
+    print_output(&super::move_cmd::Shown::now(record), output)
 }
 
 /// Restore a snapshot over its live volume (stop the app first).

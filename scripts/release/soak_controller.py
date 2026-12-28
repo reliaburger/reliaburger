@@ -11,7 +11,9 @@ at the replica count the harness writes to every node, applying it with
 `owner = "soak-controller"`:
 
 - it follows GET /v1/events?follow=true, and any event about soak-ctl
-  wakes it; a stream that drops is opened again, a second later at first;
+  wakes it; a stream that drops, or carries nothing (not even Bun's
+  keep-alive) for STREAM_IDLE seconds, is opened again, a second later at
+  first;
 - every CHECK_EVERY seconds, or when woken, it reads GET /v1/diagnostics/apps
   and applies soak-owned (POST /v1/apply) unless the cluster already wants
   the count, owned by soak-controller.
@@ -43,8 +45,10 @@ CHECK_EVERY = 5
 ALIVE_EVERY = 60
 LOG_LIMIT = 4 * 1024 * 1024
 REQUEST_TIMEOUT = 30
-# A stream with no event for this long is opened again.
-STREAM_IDLE = 600
+# Bun sends a keep-alive comment on the stream every 15 s, so a stream
+# silent for three of them is dead (its node went without closing it), not
+# quiet, and is opened again (#3220).
+STREAM_IDLE = 45
 BUSYBOX = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
 
 
@@ -131,11 +135,14 @@ class Api:
             connection.close()
 
     def stream(self, timeout=STREAM_IDLE):
-        """An open GET /v1/events?follow=true: (connection, response)."""
+        """An open GET /v1/events?follow=true: (connection, response, socket).
+        The socket is the one the response reads from: http.client hands it
+        to a response that ends at close and drops its own reference."""
         connection = self.connection(timeout)
         connection.request("GET", "/v1/events?follow=true", headers={
             "Authorization": f"Bearer {self.token()}", "Accept": "text/event-stream"})
-        return connection, connection.getresponse()
+        sock = connection.sock
+        return connection, connection.getresponse(), sock
 
 
 def apply_outcome(status, text):
@@ -165,6 +172,11 @@ class Controller:
         self.stream_open = False
         self.events = 0
         self.converged = None
+        self.stream_idle = STREAM_IDLE
+        # The open stream's socket, so shutdown can end a read that's
+        # waiting on a silent node.
+        self.stream_socket = None
+        self.connection_lock = threading.Lock()
 
     def want(self):
         try:
@@ -180,9 +192,13 @@ class Controller:
             if not self.api.ready():
                 self.stop.wait(2)
                 continue
-            connection = None
+            connection = response = None
             try:
-                connection, response = self.api.stream()
+                connection, response, sock = self.api.stream(self.stream_idle)
+                with self.connection_lock:
+                    self.stream_socket = sock
+                if self.stop.is_set():
+                    break
                 if response.status != 200:
                     raise OSError(f"status {response.status}")
                 self.stream_open = True
@@ -206,6 +222,10 @@ class Controller:
             except (OSError, http.client.HTTPException, ssl.SSLError) as error:
                 reason = f"{type(error).__name__}: {error}"
             finally:
+                with self.connection_lock:
+                    self.stream_socket = None
+                if response is not None:
+                    response.close()
                 if connection is not None:
                     connection.close()
             if self.stream_open:
@@ -235,8 +255,22 @@ class Controller:
                        was=current.get("desired_replicas") if current else None,
                        owner=current.get("owner") if current else None)
 
+    def shutdown(self):
+        """Stop: run() returns once the stream thread has ended, so
+        "stopped" is the last line either writes."""
+        self.stop.set()
+        self.wake.set()
+        with self.connection_lock:
+            sock = self.stream_socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def run(self, check_every=CHECK_EVERY, alive_every=ALIVE_EVERY):
-        threading.Thread(target=self.follow, daemon=True).start()
+        stream = threading.Thread(target=self.follow, daemon=True)
+        stream.start()
         self.log.write("started", node=self.node_name())
         waited = False
         next_alive = time.monotonic()
@@ -253,6 +287,7 @@ class Controller:
                 self.log.write("alive", stream=self.stream_open, events=self.events)
             self.wake.wait(check_every)
             self.wake.clear()
+        stream.join(self.stream_idle + REQUEST_TIMEOUT)
         self.log.write("stopped")
 
     def node_name(self):
@@ -267,7 +302,7 @@ def main():
     endpoint = os.environ.get("SOAK_CONTROLLER_ENDPOINT", "https://127.0.0.1:9117")
     controller = Controller(directory, endpoint, Log(Path(directory) / "log.jsonl"))
     for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, lambda *_: (controller.stop.set(), controller.wake.set()))
+        signal.signal(signum, lambda *_: controller.shutdown())
     controller.run(float(os.environ.get("SOAK_CONTROLLER_CHECK_EVERY", CHECK_EVERY)),
                    float(os.environ.get("SOAK_CONTROLLER_ALIVE_EVERY", ALIVE_EVERY)))
     return 0

@@ -103,6 +103,22 @@ enum Command {
         /// Reparent the durable owner before acknowledging the launcher.
         #[arg(long)]
         detach: bool,
+        /// Run the workload under a writer lease that runs out at this
+        /// boot-clock time, in nanoseconds (#2114). Never on disk.
+        #[arg(long, requires = "writer_lease_epoch")]
+        writer_lease_ns: Option<u64>,
+        /// The ownership epoch the writer lease is for (#2114).
+        #[arg(long, requires = "writer_lease_ns")]
+        writer_lease_epoch: Option<u64>,
+        /// The recovery epoch of the council that granted the writer lease
+        /// (#3294). The owner takes no extension from an older council.
+        #[arg(long, default_value_t = 0)]
+        writer_lease_recovery_epoch: u64,
+        /// The cgroup to empty if this owner dies while the leased
+        /// workload runs (#3269): a runc container's. Defaults to the
+        /// workload's own cgroup.
+        #[arg(long, requires = "writer_lease_ns")]
+        writer_lease_cgroup: Option<PathBuf>,
     },
     /// Internal workload activation gate; never executes before durable ownership.
     #[command(name = "__process-exec-gate", hide = true)]
@@ -955,15 +971,38 @@ fn main() -> anyhow::Result<()> {
             directory,
             generation,
             detach,
+            writer_lease_ns,
+            writer_lease_epoch,
+            writer_lease_recovery_epoch,
+            writer_lease_cgroup,
         }) => {
+            let writer_lease =
+                writer_lease_epoch
+                    .zip(*writer_lease_ns)
+                    .map(
+                        |(epoch, expires_ns)| reliaburger::moves::writer_lease::LeasedStart {
+                            lease: reliaburger::moves::writer_lease::WriterLease {
+                                epoch,
+                                expires_ns,
+                                recovery_epoch: *writer_lease_recovery_epoch,
+                            },
+                            cgroup: writer_lease_cgroup.clone(),
+                        },
+                    );
             if *detach {
                 return reliaburger::grill::process_owner::launch_detached_owner(
-                    directory, generation,
+                    directory,
+                    generation,
+                    writer_lease,
                 )
                 .map_err(Into::into);
             }
-            return reliaburger::grill::process_owner::run_owner_generation(directory, generation)
-                .map_err(Into::into);
+            return reliaburger::grill::process_owner::run_owner_generation(
+                directory,
+                generation,
+                writer_lease,
+            )
+            .map_err(Into::into);
         }
         // Operator steps on a stopped node: no runtime, no agent.
         Some(Command::Retire { data }) => {
@@ -2337,6 +2376,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // The autoscaler leaves starting instances out of its averages
         // (#634), and the reports say which they are.
         let autoscaler_reports = aggregated_rx.clone();
+        let standby_reports = aggregated_rx.clone();
         if let Some(council) = &api_council {
             capacity_admission = Some(reliaburger::cluster::orchestrate::spawn_leader_scheduler(
                 Arc::clone(council),
@@ -2487,12 +2527,32 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     membership_rx.clone(),
                     shutdown.clone(),
                 ));
+                // Standby copies (#2114): so does the standby's.
+                tokio::spawn(reliaburger::bun::standby::run_standby_leader(
+                    Arc::clone(council),
+                    membership_rx.clone(),
+                    standby_reports.clone(),
+                    shutdown.clone(),
+                ));
             }
             address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
                 cluster_http.clone().with_bearer(service_token.clone()),
                 metrics_rx.clone(),
                 directory_rx.clone(),
                 api_port as i32 - config.cluster.raft_port as i32,
+            ));
+            // Writer leases (#2114): renew the leases on this node's
+            // standby-protected replicas, on a task of their own.
+            tokio::spawn(reliaburger::bun::writer_leases::run_writer_lease_renewals(
+                reliaburger::bun::addresses::HttpLeaderLink::new(
+                    cluster_http.clone().with_bearer(service_token.clone()),
+                    metrics_rx.clone(),
+                    directory_rx.clone(),
+                    api_port as i32 - config.cluster.raft_port as i32,
+                ),
+                node_name.clone(),
+                cmd_tx.clone(),
+                shutdown.clone(),
             ));
             // The reconciler checks it before a source stops anything (#657).
             reliaburger::moves::serving::set_transfer_policy(

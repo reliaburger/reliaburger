@@ -2413,6 +2413,15 @@ impl StateMachineInner {
             RaftRequest::CouncilSize { voters } => {
                 self.state.council_size = Some(*voters);
             }
+            RaftRequest::RecoveryGrantHoldServed { recovery_epoch } => {
+                if self
+                    .state
+                    .recovered_council
+                    .is_some_and(|recovered| recovered.recovery_epoch == *recovery_epoch)
+                {
+                    self.state.recovered_council = None;
+                }
+            }
             RaftRequest::OsRolloutClear { rollout_id } => {
                 if let Some(active) = self.state.os_rollout.take() {
                     if active.rollout_id == *rollout_id {
@@ -3923,6 +3932,14 @@ impl StateMachineInner {
                     return Some(refusal);
                 }
             }
+            RaftRequest::Standby(change) => {
+                let admission = crate::standby::StandbyAdmission::of(&self.state, change);
+                if let Err(refusal) = self.state.standbys.apply(change, &admission) {
+                    return Some(CouncilResponse::Refused {
+                        reason: refusal.to_string(),
+                    });
+                }
+            }
             RaftRequest::Address(change) => {
                 if let Err(refusal) = self.state.addresses.apply(change) {
                     return Some(CouncilResponse::Refused {
@@ -4354,6 +4371,10 @@ impl StateMachineInner {
         self.state.quota_blocked.remove(app_id);
         self.state.unschedulable.remove(app_id);
         self.state.gitops_owned.apps.remove(app_id);
+        // Its standby goes with it (#2114); the generation counter doesn't,
+        // so a re-created app's standby never takes a cut reported for this
+        // one.
+        self.state.standbys.forget(app_id);
         // A deleted app leaves no baseline for an override to sit
         // above; drop it so a re-created app of the same name starts
         // from its own spec, not a ghost override (DEP8).
@@ -4389,6 +4410,11 @@ impl StateMachineInner {
             }
             _ => spec,
         };
+        // A spec without `[standby]` has none (#2114): forget the record in
+        // the same entry, so no report for it lands in the meantime.
+        if spec.standby.is_none() {
+            self.state.standbys.forget(app_id);
+        }
         // A redeploy that changes the replica baseline invalidates any
         // autoscale override: the operator has re-declared the desired count.
         let baseline_changed = self
@@ -16541,6 +16567,28 @@ mod tests {
     /// A fixed state serialises to the same snapshot bytes, whatever the
     /// in-memory layout of `DesiredState` (#2435): sharing its collections
     /// behind `Arc` must not change the snapshot format.
+    /// #3285: every recovery records itself, so its leader holds writer
+    /// grants; the leader's note that it served the hold clears only that
+    /// recovery's record, and an ordinary state carries none.
+    #[test]
+    fn a_recovery_is_held_until_its_leader_says_the_hold_is_served() {
+        assert_eq!(DesiredState::default().recovered_council, None);
+        let mut state = DesiredState::default();
+        state.enter_recovery_epoch(4);
+        let recovered = state.recovered_council.expect("a recovery is recorded");
+        assert_eq!(recovered.recovery_epoch, 5);
+        assert!(recovered.at_unix_ms > 0);
+
+        let mut inner = StateMachineInner {
+            state,
+            ..StateMachineInner::default()
+        };
+        inner.apply_request(&RaftRequest::RecoveryGrantHoldServed { recovery_epoch: 4 });
+        assert_eq!(inner.state.recovered_council, Some(recovered));
+        inner.apply_request(&RaftRequest::RecoveryGrantHoldServed { recovery_epoch: 5 });
+        assert_eq!(inner.state.recovered_council, None);
+    }
+
     #[test]
     fn a_fixed_state_serialises_to_the_same_snapshot_bytes() {
         let mut inner = StateMachineInner::default();
@@ -16748,6 +16796,144 @@ mod tests {
             .find(|placement| placement.ordinal == ordinal)
             .map(|placement| placement.node_id.0.clone())
             .unwrap()
+    }
+
+    /// The standby-protected `db`, its replica on `home`.
+    fn standby_db(inner: &mut StateMachineInner, home: &str, standby: bool) -> AppId {
+        let db = AppId::new("db", "default");
+        let text = if standby {
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n"
+        } else {
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n"
+        };
+        let spec: AppSpec = toml::from_str(text).unwrap();
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: db.clone(),
+                    spec: Box::new(spec),
+                })
+                .is_none()
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                    app_id: db.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new(home),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }))
+                .is_none()
+        );
+        db
+    }
+
+    fn standby_assign(app: &AppId, home: &str, node: &str) -> RaftRequest {
+        RaftRequest::Standby(Box::new(crate::standby::StandbyChange::Assign {
+            app: app.clone(),
+            home: NodeId::new(home),
+            ordinal: 0,
+            epoch: 0,
+            node: NodeId::new(node),
+            fits: true,
+            base: None,
+            reason: None,
+            at_unix_ms: 1,
+        }))
+    }
+
+    fn standby_cut(app: &AppId, generation: u64, node: &str, sequence: u64) -> RaftRequest {
+        RaftRequest::Standby(Box::new(crate::standby::StandbyChange::Cut {
+            app: app.clone(),
+            generation,
+            node: NodeId::new(node),
+            cut: crate::standby::StandbyCut {
+                name: format!("g{generation}-{sequence}"),
+                sequence,
+                taken_at_unix_ms: 10,
+                recorded_at_unix_ms: 0,
+                epoch: 0,
+                bytes: 1,
+            },
+            at_unix_ms: 20,
+        }))
+    }
+
+    /// #2114: the council admits a standby only for an app whose spec has
+    /// one, placed where the change says, and every replica that applies
+    /// the same log stores the same record.
+    #[test]
+    fn a_standby_is_assigned_only_to_an_app_that_declares_one() {
+        let log = |inner: &mut StateMachineInner| {
+            let plain = placed_web(inner, web_spec("web:v1"), &["a"]);
+            assert!(
+                refusal(inner.apply_request(&standby_assign(&plain, "a", "b")))
+                    .contains("has no [standby]")
+            );
+            let db = standby_db(inner, "a", true);
+            assert!(refusal(inner.apply_request(&standby_assign(&db, "c", "b"))).contains("not c"));
+            assert!(
+                inner
+                    .apply_request(&standby_assign(&db, "a", "b"))
+                    .is_none()
+            );
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            db
+        };
+        let mut first = StateMachineInner::default();
+        let mut second = StateMachineInner::default();
+        let db = log(&mut first);
+        log(&mut second);
+        let record = first.state.standbys.get(&db).unwrap();
+        assert_eq!(record.node, Some(NodeId::new("b")));
+        assert_eq!(record.generation, 1);
+        assert_eq!(first.state.standbys, second.state.standbys);
+        let json = serde_json::to_string(&first.state).unwrap();
+        let back: crate::council::types::DesiredState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.standbys, first.state.standbys);
+    }
+
+    /// Review of #3259: deleting the app, or applying it without
+    /// `[standby]`, forgets the record in the same entry, and a re-created
+    /// standby's generation is new, so a late cut from before lands nowhere.
+    #[test]
+    fn a_deleted_or_dropped_standby_is_forgotten_and_a_late_cut_lands_nowhere() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        standby_db(&mut inner, "a", false);
+        assert!(inner.state.standbys.get(&db).is_none());
+        standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        assert_eq!(inner.state.standbys.get(&db).unwrap().generation, 2);
+        assert!(
+            refusal(inner.apply_request(&standby_cut(&db, 1, "b", 1))).contains("generation 2")
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppDelete { app_id: db.clone() })
+                .is_none()
+        );
+        assert!(inner.state.standbys.get(&db).is_none());
+        standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        assert_eq!(inner.state.standbys.get(&db).unwrap().generation, 3);
+        assert!(inner.apply_request(&standby_cut(&db, 2, "b", 1)).is_some());
+        assert!(inner.state.standbys.get(&db).unwrap().last_cut.is_none());
     }
 
     #[test]

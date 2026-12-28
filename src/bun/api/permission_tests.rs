@@ -1620,6 +1620,7 @@ fn principal_body(path: &str) -> Option<&'static str> {
         "/v1/addresses/move" => r#"{"name":"front"}"#,
         "/v1/moves" => r#"{"app":"web","namespace":"default","to":"node-2"}"#,
         "/v1/moves/report" => r#"{"node":"node-1","reports":[]}"#,
+        "/v1/moves/writer-leases/renew" => r#"{"node_id":"node-1","replicas":[]}"#,
         "/v1/rollouts/failed" => {
             r#"{"app_name":"web","namespace":"default","node":"node-1","fingerprint":"0","reason":"test"}"#
         }
