@@ -32,6 +32,7 @@ pub mod serving;
 pub mod tombstones;
 pub mod types;
 pub mod volume;
+pub mod writer_lease;
 
 #[cfg(test)]
 mod hashing_tests;
@@ -43,7 +44,7 @@ mod model_tests;
 pub use types::{
     Admission, Applied, MoveCause, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode,
     MovePhase, MoveRecord, MoveRefusal, Moves, Replica, RestoreArchive, RestoreChoice,
-    RestoreCommand, RestoreSource, VolumeTransport,
+    RestoreCommand, RestoreSource, Transfer, TransferStage, VolumeTransport,
 };
 
 /// What the council tells `node` about moves with its placements: the
@@ -195,6 +196,7 @@ pub fn admission(
         crate::moves::MoveChange::Advance { id, .. }
         | crate::moves::MoveChange::Progress { id, .. }
         | crate::moves::MoveChange::Alive { id, .. }
+        | crate::moves::MoveChange::Counted { id, .. }
         | crate::moves::MoveChange::Cancel { id, .. }
         | crate::moves::MoveChange::RestoreFailed { id, .. }
         | crate::moves::MoveChange::Resolve { id, .. }
@@ -336,6 +338,8 @@ mod view_tests {
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,

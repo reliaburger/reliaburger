@@ -28,6 +28,7 @@ pub(crate) mod recovery_storage;
 pub mod return_hold;
 pub mod selection;
 pub mod state_machine;
+pub mod term_contacts;
 pub mod types;
 
 pub use apply::{config_to_desired_writes, config_to_leased_writes};

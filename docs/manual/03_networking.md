@@ -439,6 +439,16 @@ If the council has had no leader for 60 seconds, a node routes only to
 instances it runs itself and answers 503 for a route with none ([When the
 council has no leader](#when-the-council-has-no-leader)).
 
+A node that has just started, or just joined the cluster, serves ingress
+before the cluster's routes reach it, which usually takes a second or two.
+Until they do, a host it has no route for gets 503 with `Retry-After: 1`,
+not 404: the app may well exist, and this node hasn't heard of it yet. A
+client or load balancer that retries, or tries another node, gets through.
+Hosts served by apps on the node itself answer as soon as those apps are up.
+Once the first routes arrive, a host no app serves gets 404 as usual. A
+standalone node (no cluster) has all its routes from the start and never
+waits.
+
 The ingress reads up to the first MiB of a request body before it contacts
 your app. A body that ends within that MiB is held whole, so the ingress can
 retry another instance if the first one can't be reached, and it picks that
@@ -521,7 +531,10 @@ still open when the drain timeout ends gets a Close frame with code 1001
 than reporting an error. When the instance runs on a different node from the
 ingress the client came through, that Close comes as soon as the ingress node
 stops routing to the instance, before its drain timeout: the instance's own
-node stops it on its own clock.
+node stops it on its own clock. That node keeps the instance running until
+every other node has stopped routing to it, for up to five seconds, whether
+the instance goes in a rolling deploy, a `relish drain` or a `relish stop`, so
+the Close comes before the instance stops.
 
 Your app sees the `Host` the client asked for (`web.example.com`, not the
 instance's own address), so absolute links, cookie domains and virtual hosts

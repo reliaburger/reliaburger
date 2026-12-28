@@ -20,8 +20,11 @@ use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 
 use crate::file_lock::{FileLock, FileLockError};
+use crate::moves::writer_lease::{LeasedStart, OwnerLease, OwnerVerdict, WriterLease};
+use crate::onion::lease::boot_clock_ns;
 
 pub(crate) mod exec;
+mod guardian;
 mod missed_exit;
 
 const RECORD_LIMIT: u64 = 1024 * 1024;
@@ -332,12 +335,23 @@ fn owner_executable() -> io::Result<PathBuf> {
 /// Only the hidden pre-Tokio Bun command calls this. The runtime waits for this
 /// bootstrapper to exit before acknowledging start, so a later Bun `exec` cannot
 /// discard the only waiter for a long-lived owner child.
-pub fn launch_detached_owner(directory: &Path, generation: &str) -> io::Result<()> {
-    let _child = Command::new(owner_executable()?)
+pub fn launch_detached_owner(
+    directory: &Path,
+    generation: &str,
+    writer_lease: Option<LeasedStart>,
+) -> io::Result<()> {
+    let mut owner = Command::new(owner_executable()?);
+    owner
         .args(["__process-owner", "--directory"])
         .arg(directory)
         .arg("--generation")
-        .arg(generation)
+        .arg(generation);
+    // The lease travels on the command line, never in the record: it is
+    // measured on this boot's clock and must die with the boot (#2114).
+    if let Some(start) = &writer_lease {
+        owner.args(lease_arguments(start));
+    }
+    let _child = owner
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -352,7 +366,17 @@ pub fn launch_detached_owner(directory: &Path, generation: &str) -> io::Result<(
 /// cannot accidentally activate a replacement after cancellation or restart.
 /// A duplicate helper refuses the live lock or a non-prepared generation
 /// before launching.
-pub fn run_owner_generation(directory: &Path, generation: &str) -> io::Result<()> {
+///
+/// A workload whose spec runs under a writer lease (#2114) starts only with
+/// `writer_lease`, the lease's epoch and its expiry on this boot's clock,
+/// and only if that leaves time to run; the owner then stops it before the
+/// lease runs out unless Bun extends it, and if the owner itself dies, a
+/// guardian empties the workload's cgroup (#3269).
+pub fn run_owner_generation(
+    directory: &Path,
+    generation: &str,
+    writer_lease: Option<LeasedStart>,
+) -> io::Result<()> {
     let lock = lock_owner(directory)?;
     let mut record = load(directory)?;
     if generation != record.nonce {
@@ -363,7 +387,35 @@ pub fn run_owner_generation(directory: &Path, generation: &str) -> io::Result<()
             "process generation belongs to a previous kernel boot",
         ));
     }
-    run_locked_owner(directory, &mut record, lock)
+    let fence = writer_lease.as_ref().and_then(|start| {
+        start
+            .cgroup
+            .clone()
+            .or_else(|| workload_cgroup(&record.launch.spec))
+    });
+    run_locked_owner(
+        directory,
+        &mut record,
+        lock,
+        writer_lease.map(|start| OwnerLease::new(start.lease)),
+        fence,
+    )
+}
+
+/// The owner's command-line arguments for a workload under `lease`: never
+/// its record, which is on disk, and a lease must die with the boot.
+pub(crate) fn lease_arguments(start: &LeasedStart) -> Vec<std::ffi::OsString> {
+    let mut arguments: Vec<std::ffi::OsString> = vec![
+        "--writer-lease-epoch".into(),
+        start.lease.epoch.to_string().into(),
+        "--writer-lease-ns".into(),
+        start.lease.expires_ns.to_string().into(),
+    ];
+    if let Some(cgroup) = &start.cgroup {
+        arguments.push("--writer-lease-cgroup".into());
+        arguments.push(cgroup.into());
+    }
+    arguments
 }
 
 /// Take the owner lock, which a live owner holds for its whole life.
@@ -382,12 +434,37 @@ pub(crate) fn lock_owner(directory: &Path) -> io::Result<FileLock> {
     })
 }
 
-fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock) -> io::Result<()> {
+fn run_locked_owner(
+    directory: &Path,
+    record: &mut OwnerRecord,
+    _lock: FileLock,
+    mut lease: Option<OwnerLease>,
+    fence: Option<PathBuf>,
+) -> io::Result<()> {
     if !matches!(record.phase, OwnerPhase::Prepared) {
         return Err(io::Error::other(
             "process owner generation has already started",
         ));
     }
+    // A workload under a writer lease runs no user code without time left
+    // on it (#2114). Bun checks this before it launches the owner; this is
+    // the owner's own word, which holds even if Bun didn't.
+    if let Some(refusal) = lease_refusal(record.launch.spec.writer_lease, lease, boot_clock_ns()) {
+        record.phase = OwnerPhase::Cancelled;
+        persist(directory, record)?;
+        remove_control_socket(record)?;
+        return Err(io::Error::other(refusal));
+    }
+    // Before any user code: if this owner dies with the workload running,
+    // nothing would stop it before its lease runs out, so a guardian
+    // empties its cgroup the moment this owner is gone (#3269). If this
+    // owner then fails before the workload starts, the guardian fires on a
+    // cgroup that is empty or not made yet, which costs nothing: no other
+    // generation of this instance can run until this one is retired.
+    let mut guardian = match &fence {
+        Some(cgroup) if lease.is_some() => Some(guardian::spawn(cgroup)?),
+        _ => None,
+    };
     become_subreaper()?;
     let wakeup = Wakeup::install()?;
     exec::install_cancellation_handler()?;
@@ -466,6 +543,9 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
     } else {
         gate.process_group(0);
     }
+    if lease.is_some() {
+        die_with_owner(&mut gate);
+    }
     let child = gate.spawn()?;
     // The command holds the gate's end of the channel and its stdio now.
     // This owner must keep none of them: the channel's end of file is the
@@ -493,10 +573,17 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
     // (#2881); see [`missed_exit`].
     let watches_runc = helper && missed_exit::is_runc_exec(&record.command);
     let mut watch = missed_exit::Watch::default();
+    let mut lease_enforcement = LeaseEnforcement::default();
     loop {
         // Clear the wake-ups before looking, so one that lands while the
         // loop looks stays pending and ends the next wait at once.
         wakeup.clear();
+        // The writer lease (#2114): stop the workload before it runs out,
+        // whatever Bun is doing.
+        let lease_wait = match (&lease, exit_code) {
+            (Some(held), None) => lease_enforcement.enforce(held, &owned, record)?,
+            _ => None,
+        };
         if exec::cancelled() {
             if helper {
                 // `runc exec` runs its command in a session of its own, out
@@ -508,8 +595,18 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         }
         serve_waiting_clients(&listener, |connection| {
             // An abandoned or malformed client must not end the owner.
-            let _ = respond(connection, directory, record, &owned, &mut executions);
+            let _ = respond(
+                connection,
+                directory,
+                record,
+                &owned,
+                &mut executions,
+                &mut lease,
+            );
         })?;
+        if exit_code.is_none() && lease.is_some() {
+            watch_the_fence(fence.as_deref(), &mut guardian, &mut lease);
+        }
         reap_orphans(owned.child.id(), &executions)?;
         if watches_runc && exit_code.is_none() {
             let runc = owned.child.id();
@@ -589,7 +686,147 @@ fn run_locked_owner(directory: &Path, record: &mut OwnerRecord, _lock: FileLock)
         } else {
             IDLE_WAIT
         };
+        let wait = lease_wait.map_or(wait, |lease_wait| wait.min(lease_wait));
         wait_for_any(&sources, wait)?;
+    }
+}
+
+/// Have the kernel SIGKILL a workload under a writer lease when its owner
+/// dies (#2114): an owner the OOM killer took can no longer stop it before
+/// the lease runs out, and nothing else would. Linux's parent-death signal
+/// survives the gate's `exec`. A container's launcher is `runc run`, so
+/// there it kills runc, not the container, which outlives it.
+#[cfg(target_os = "linux")]
+fn die_with_owner(gate: &mut Command) {
+    let owner = nix::unistd::getpid();
+    // SAFETY: the closure runs in the forked child before `exec` and calls
+    // only `prctl` and `getppid`, which are async-signal-safe and allocate
+    // nothing; `last_os_error` only reads errno.
+    unsafe {
+        gate.pre_exec(move || {
+            if nix::libc::prctl(
+                nix::libc::PR_SET_PDEATHSIG,
+                nix::libc::SIGKILL as nix::libc::c_ulong,
+                0,
+                0,
+                0,
+            ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // The owner died before the signal was armed: run nothing.
+            if nix::libc::getppid() != owner.as_raw() {
+                return Err(io::Error::other("the workload owner has gone"));
+            }
+            Ok(())
+        });
+    }
+}
+
+/// macOS has no parent-death signal; the lease there rests on the owner
+/// alone.
+#[cfg(not(target_os = "linux"))]
+fn die_with_owner(_gate: &mut Command) {}
+
+/// Keep the fence on a running leased workload standing (#3269): a guardian
+/// that died is replaced at once, and a fence that can't work ends the
+/// lease, so the workload is killed rather than run unfenced.
+fn watch_the_fence(
+    fence: Option<&Path>,
+    guardian: &mut Option<guardian::Guardian>,
+    lease: &mut Option<OwnerLease>,
+) {
+    let Some(cgroup) = fence else {
+        return;
+    };
+    let mut end_lease = |why: String| {
+        eprintln!("bun: {why}; killing the workload under its writer lease (#3269)");
+        if let Some(held) = lease.as_mut() {
+            held.revoke();
+        }
+    };
+    // The cgroup appears when the workload starts in it. Without
+    // `cgroup.kill` in it (cgroup v1 or hybrid, or Linux before 5.14) the
+    // guardian would have nothing to write to.
+    if cgroup.is_dir() && !cgroup.join("cgroup.kill").exists() {
+        return end_lease(format!(
+            "{} has no cgroup.kill, so nothing could kill it if this owner died              (the writer lease needs cgroup v2 on Linux 5.14 or later)",
+            cgroup.display()
+        ));
+    }
+    if guardian.as_ref().is_some_and(guardian::Guardian::gone) {
+        *guardian = None;
+        match guardian::spawn(cgroup) {
+            Ok(next) => {
+                eprintln!("bun: the writer lease's guardian died; forked another (#3269)");
+                *guardian = Some(next);
+            }
+            Err(error) => end_lease(format!(
+                "the writer lease's guardian died and no other could start ({error})"
+            )),
+        }
+    }
+}
+
+/// Why a workload can't start under the lease it was handed, if it can't.
+fn lease_refusal(required: bool, lease: Option<OwnerLease>, now_ns: u64) -> Option<String> {
+    match lease {
+        None if required => {
+            Some("this workload runs under a writer lease, and none was granted".into())
+        }
+        Some(lease) if !matches!(lease.verdict(now_ns), OwnerVerdict::Run { .. }) => Some(format!(
+            "its writer lease runs out {} ms from now, too soon to start",
+            lease.expires_ns().saturating_sub(now_ns) / 1_000_000
+        )),
+        _ => None,
+    }
+}
+
+/// What the owner has done about its writer lease so far (#2114).
+#[derive(Debug, Default)]
+struct LeaseEnforcement {
+    stop_sent: bool,
+    killed: bool,
+}
+
+impl LeaseEnforcement {
+    /// Act on `lease` now, and say how long the loop may sleep before it
+    /// must look again.
+    fn enforce(
+        &mut self,
+        lease: &OwnerLease,
+        owned: &OwnedChild,
+        record: &OwnerRecord,
+    ) -> io::Result<Option<Duration>> {
+        let now = boot_clock_ns();
+        match lease.verdict(now) {
+            OwnerVerdict::Run { look_by_ns } => {
+                Ok(Some(Duration::from_nanos(look_by_ns.saturating_sub(now))))
+            }
+            OwnerVerdict::Stop { kill_at_ns } => {
+                if !self.stop_sent {
+                    eprintln!(
+                        "bun: the writer lease runs out in {} ms; stopping the workload (#2114)",
+                        lease.expires_ns().saturating_sub(now) / 1_000_000
+                    );
+                    owned.stop(record.launch.spec.stop_signal().to_nix())?;
+                    self.stop_sent = true;
+                }
+                Ok(Some(Duration::from_nanos(kill_at_ns.saturating_sub(now))))
+            }
+            OwnerVerdict::Kill => {
+                if !self.killed {
+                    eprintln!(
+                        "bun: the writer lease has {} ms left; killing the workload (#2114)",
+                        lease.expires_ns().saturating_sub(now) / 1_000_000
+                    );
+                    owned.signal(Signal::SIGKILL)?;
+                    self.killed = true;
+                }
+                // Retirement keeps the loop busy from here.
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1165,6 +1402,12 @@ struct Request {
     /// terminal.
     #[serde(default)]
     tty: bool,
+    /// For `lease`: the new expiry on this boot's clock (#2114).
+    #[serde(default)]
+    expires_ns: Option<u64>,
+    /// For `lease`: the epoch the grant is for (#2114).
+    #[serde(default)]
+    epoch: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1178,6 +1421,11 @@ enum Action {
     Attach,
     Terminate,
     Kill,
+    /// Extend the writer lease to `expires_ns` (#2114). Never shortens it.
+    Lease,
+    /// End the writer lease now (#2114): the leader said this node no
+    /// longer holds the app. The workload is killed at once.
+    Revoke,
 }
 
 /// Most descriptors one request may carry: a streaming exec's stdin,
@@ -1275,6 +1523,7 @@ fn respond(
     record: &OwnerRecord,
     child: &OwnedChild,
     executions: &mut Vec<exec::Execution>,
+    lease: &mut Option<OwnerLease>,
 ) -> io::Result<()> {
     // macOS hands out accepted sockets non-blocking, like the listener.
     // The owner now accepts the moment a client connects, often before its
@@ -1292,6 +1541,7 @@ fn respond(
             }
             Ok(request) => match request.action {
                 Action::Status => serde_json::json!({"phase": record.phase}),
+                Action::Lease | Action::Revoke => answer_lease(lease, &request),
                 Action::Exec => {
                     if observe_exit(child.child.id())?.is_some() || exec::cancelled() {
                         serde_json::json!({"error": "workload is stopping"})
@@ -1349,6 +1599,29 @@ fn respond(
     };
     serde_json::to_writer(&mut socket, &response)?;
     socket.write_all(b"\n")
+}
+
+/// Extend or end the writer lease, for a workload that runs under one. A
+/// workload started without one stays without: a lease can't begin after
+/// the start, or the leader could count a home as fenced that never was.
+fn answer_lease(lease: &mut Option<OwnerLease>, request: &Request) -> serde_json::Value {
+    let Some(held) = lease.as_mut() else {
+        return serde_json::json!({"error": "this workload doesn't run under a writer lease"});
+    };
+    match request.action {
+        Action::Revoke => {
+            held.revoke();
+            serde_json::json!({"expires_ns": 0})
+        }
+        _ => match (request.epoch, request.expires_ns) {
+            (Some(epoch), Some(expires_ns)) => match held.extend(WriterLease { epoch, expires_ns })
+            {
+                Ok(expires_ns) => serde_json::json!({"expires_ns": expires_ns}),
+                Err(error) => serde_json::json!({"error": error.to_string()}),
+            },
+            _ => serde_json::json!({"error": "a lease request names its epoch and expiry"}),
+        },
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1705,6 +1978,7 @@ mod tests {
                     reusable_executor: false,
                     host_process: false,
                     initialiser: false,
+                    writer_lease: false,
                     root: OciRoot {
                         path: "/".into(),
                         readonly: false,
