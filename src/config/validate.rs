@@ -688,6 +688,15 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
 
     validate_deploy_against_health(name, app)?;
     validate_app_stop(name, app)?;
+    // A standby needs one replica with a managed volume and no host path
+    // (#2114). Whether its nodes are on Btrfs is the leader's to say.
+    if let Some(reason) = crate::standby::spec::refusal(app) {
+        return Err(ConfigError::Validation {
+            field: "standby".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        });
+    }
     validate_app_inits(name, app)?;
     validate_app_sidecars(name, app)?;
 
@@ -1806,6 +1815,30 @@ mod tests {
             "{}",
             warnings[0]
         );
+    }
+
+    /// #2114: a standby the spec alone shows can't work is refused when
+    /// the config is validated, naming the field and the fix.
+    #[test]
+    fn a_standby_on_an_app_with_three_replicas_is_refused() {
+        let app: AppSpec = toml::from_str(
+            "image = 'postgres:17'\nreplicas = 3\n[[volumes]]\npath = '/data'\n\
+             [standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        let error = config_with_app("db", app)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("standby") && error.contains("replicas = 1"),
+            "{error}"
+        );
+        let ok: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        config_with_app("db", ok).validate().unwrap();
     }
 
     #[test]
