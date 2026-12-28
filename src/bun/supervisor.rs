@@ -1436,6 +1436,7 @@ mod tests {
             runtime: None,
             owner: None,
             restarted_at: None,
+            standby: None,
             firewall: None,
             egress: None,
             autoscale: None,

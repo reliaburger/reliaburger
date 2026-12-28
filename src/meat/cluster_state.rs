@@ -40,6 +40,10 @@ pub struct NodeCapabilities {
     /// Container, rootless runc and the process runtime can't (#1120).
     #[serde(default)]
     pub shared_network: bool,
+    /// The node's volumes directory is on Btrfs and Bun runs as root on
+    /// Linux, so its managed volumes are subvolumes it can snapshot, send
+    /// and receive: what a standby copy needs at both ends (#2114).
+    pub volume_snapshots: bool,
     /// The node can run a standby-protected app (#3284): its workload owner
     /// enforces the app's writer lease, and the app dies with the owner, so
     /// neither a dead Bun nor a dead owner leaves it writing past its lease.
