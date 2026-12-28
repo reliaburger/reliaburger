@@ -91,6 +91,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_alerts(inputs, &mut report);
     check_cpu_throttling(inputs, &mut report);
     check_faults(inputs, &mut report);
+    check_resilience(inputs, &mut report);
     super::causes::relate_to_dead_nodes(inputs, &mut report);
     super::causes::relate_to_faults(inputs, &mut report);
     super::causes::relate_to_forced_drains(inputs, &mut report);
@@ -1395,19 +1396,37 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             let verb = if unplaced == 1 { "has" } else { "have" };
             details.push(format!("{} {verb} no placement yet", replicas(unplaced)));
         }
+        let mut title = format!(
+            "app {}/{} runs {running} of {} replicas",
+            app.app, app.namespace, app.desired_replicas
+        );
+        let mut suggestion = format!(
+            "the scheduler replaces replicas on a lost node within a minute or two; \
+             if this persists, check `relish apps {}` and `relish logs {}`, and bring a \
+             stopped node back with `relish local start <node>` on a laptop cluster",
+            app.app, app.app
+        );
+        // #3214: a cold move stops the replica it carries, so the app is
+        // short until the target starts it. Name the move, or it reads as
+        // an outage.
+        let missing = app.desired_replicas.saturating_sub(running);
+        if let Some(record) = moving_replica(inputs, app, missing) {
+            title.push_str(&format!(
+                ": {} (`relish move status {}`)",
+                move_doing(record),
+                record.id
+            ));
+            suggestion = format!(
+                "a cold move stops the replica while it carries it from {} to {}, and starts \
+                 it there once its state is in; `relish move status {}` follows it",
+                record.source, record.target, record.id
+            );
+        }
         report.warnings.push(WtfFinding {
             id: "under-replicated".to_string(),
-            title: format!(
-                "app {}/{} runs {running} of {} replicas",
-                app.app, app.namespace, app.desired_replicas
-            ),
+            title,
             details,
-            suggestion: format!(
-                "the scheduler replaces replicas on a lost node within a minute or two; \
-                 if this persists, check `relish apps {}` and `relish logs {}`, and bring a \
-                 stopped node back with `relish local start <node>` on a laptop cluster",
-                app.app, app.app
-            ),
+            suggestion,
             correlated_events: Vec::new(),
             affected_resource: app_resource(&app.app, &app.namespace),
             cause: None,
@@ -1419,6 +1438,53 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             id: "replicas".to_string(),
             description: "every app runs its desired replicas".to_string(),
         });
+    }
+}
+
+/// A move in flight that keeps one of `app`'s replicas from running: its
+/// source has been told to stop it, and the target hasn't finished taking
+/// it over (#3214). Only when such moves cover the whole of `missing`: a
+/// move doesn't explain a second replica that's down for its own reasons,
+/// as a forced drain doesn't (`causes.rs`).
+fn moving_replica<'a>(
+    inputs: &'a WtfInputs,
+    app: &ReplicaObservation,
+    missing: u32,
+) -> Option<&'a crate::moves::MoveRecord> {
+    let moving: Vec<&crate::moves::MoveRecord> = inputs
+        .cluster
+        .moves
+        .value()?
+        .iter()
+        .filter(|record| {
+            record.replica.app.name == app.app
+                && record.replica.app.namespace == app.namespace
+                && record.phase.source_told_to_stop()
+                && !record.phase.is_finished()
+        })
+        .collect();
+    let covered = u32::try_from(moving.len()).unwrap_or(u32::MAX) >= missing;
+    covered.then(|| moving.first().copied()).flatten()
+}
+
+/// What a move is doing to the replica it carries, for a finding's title:
+/// `move m2 is copying its volume to wyse-2`.
+fn move_doing(record: &crate::moves::MoveRecord) -> String {
+    use crate::moves::MovePhase::*;
+    let (id, source, target) = (record.id, &record.source, &record.target);
+    match record.phase {
+        Prepared => format!("move {id} is stopping it on {source} for {target}"),
+        SourceFenced if record.carries_volumes => {
+            format!("move {id} is copying its volume to {target}")
+        }
+        SourceFenced => format!("move {id} is handing it to {target}"),
+        StateReady | ActivationAuthorised => format!("move {id} is starting it on {target}"),
+        Active | SourceIndependent => {
+            format!("move {id} is waiting for it to turn healthy on {target}")
+        }
+        Requested | Completed | Cancelled | RecoveryRequired | Released => {
+            format!("move {id} is {}", record.phase)
+        }
     }
 }
 
@@ -3852,6 +3918,134 @@ fn check_job_waits(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// The `resilience` check (#631): what losing a node would do to every
+/// app, from the leader's assessment. A goal an app declares and doesn't
+/// meet is a warning, one detail per loss it doesn't come through; one the
+/// evidence can't judge is unknown. Apps without a goal only count towards
+/// the OK row, which says which of them would stop serving: a team that
+/// runs one replica may mean to. With no app there's no row, and `--app`
+/// narrows it to that app.
+fn check_resilience(inputs: &WtfInputs, report: &mut WtfReport) {
+    use crate::cluster::resilience::Verdict;
+    let scope = inputs.app.as_deref();
+    let evidence = &inputs.cluster.resilience;
+    if let Some(reason) = evidence.unknown_reason() {
+        report.unknown.push(WtfUnknown {
+            source: "resilience".to_string(),
+            reason: reason.to_string(),
+            affected_resource: scope
+                .map_or_else(|| "cluster".to_string(), |app| format!("app.{app}")),
+        });
+        return;
+    }
+    let Some(assessment) = evidence.value() else {
+        return;
+    };
+    let apps: Vec<_> = assessment
+        .apps
+        .iter()
+        .filter(|app| app_matches(scope, &app.app.name))
+        .collect();
+    if apps.is_empty() {
+        return;
+    }
+    let mut unmet = 0;
+    for app in &apps {
+        let resource = app_resource(&app.app.name, &app.app.namespace);
+        for goal in &app.goals {
+            match &goal.verdict {
+                Verdict::Met => {}
+                Verdict::NotMet { reasons } => {
+                    unmet += 1;
+                    report.warnings.push(WtfFinding {
+                        id: "resilience-goal-unmet".to_string(),
+                        title: format!("app {} doesn't meet its goal {}", app.app, goal.goal),
+                        details: reasons.clone(),
+                        suggestion: resilience_suggestion(app),
+                        correlated_events: Vec::new(),
+                        affected_resource: resource.clone(),
+                        cause: None,
+                        strands: Vec::new(),
+                    });
+                }
+                Verdict::Unknown { reason } => report.unknown.push(WtfUnknown {
+                    source: "resilience".to_string(),
+                    reason: format!("app {}: goal {}: {reason}", app.app, goal.goal),
+                    affected_resource: resource.clone(),
+                }),
+            }
+        }
+    }
+    if unmet > 0 {
+        return;
+    }
+    let stopping: Vec<String> = apps
+        .iter()
+        .filter(|app| !app.keeps_serving_after_any_node())
+        .map(|app| app.app.to_string())
+        .collect();
+    let serving = apps.len() - stopping.len();
+    let mut description = format!(
+        "apps that keep serving whichever node dies: {serving} of {}",
+        apps.len()
+    );
+    if !stopping.is_empty() {
+        let mut named: Vec<String> = stopping
+            .iter()
+            .take(RESILIENCE_APPS_NAMED)
+            .cloned()
+            .collect();
+        if stopping.len() > RESILIENCE_APPS_NAMED {
+            named.push(format!("{} more", stopping.len() - RESILIENCE_APPS_NAMED));
+        }
+        description.push_str(&format!(
+            "; losing one node would stop {} (`relish inspect APP` says which node and \
+             whether it comes back)",
+            named.join(", ")
+        ));
+    }
+    let critical = assessment.council.critical_voters();
+    if scope.is_none() && !critical.is_empty() && assessment.council.voters.len() > 1 {
+        description.push_str(&format!(
+            "; the council loses its majority if {} dies",
+            critical.join(" or ")
+        ));
+    }
+    report.ok.push(WtfOk {
+        id: "resilience".to_string(),
+        description,
+    });
+}
+
+/// How many apps the `resilience` OK row names before it counts the rest.
+const RESILIENCE_APPS_NAMED: usize = 10;
+
+/// The next step for an unmet goal: what closes the gap for the losses it
+/// fails, and the council only when its majority is one of them.
+fn resilience_suggestion(app: &crate::cluster::resilience::AppAssessment) -> String {
+    use crate::cluster::resilience::{Goal, Replacement};
+    let mut remedies = vec!["more replicas", "nodes with room"];
+    if app
+        .goals
+        .iter()
+        .any(|goal| matches!(goal.goal, Goal::SpreadAcross { .. }))
+    {
+        remedies.push("nodes with the label");
+    }
+    if app
+        .losses
+        .iter()
+        .any(|outcome| outcome.replacement == Replacement::NoQuorum)
+    {
+        remedies.push("three council voters");
+    }
+    format!(
+        "`relish inspect {}` shows what losing each node does; {} close the gap",
+        app.app.name,
+        remedies.join(", ")
+    )
+}
+
 /// The `cordons` check (#656): every cordoned node, with each reason the
 /// cordon record holds it for and who set it, and where a drain stands.
 ///
@@ -4789,6 +4983,8 @@ pub(super) mod tests {
                 }]),
                 job_waits: available(Vec::new()),
                 cordons: available(Vec::new()),
+                resilience: available(Default::default()),
+                moves: available(Vec::new()),
             },
             applications: ApplicationEvidence {
                 restarts: available(Vec::new()),
@@ -4863,6 +5059,8 @@ pub(super) mod tests {
                 backups: gone(),
                 job_waits: gone(),
                 cordons: gone(),
+                resilience: gone(),
+                moves: gone(),
             },
             applications: ApplicationEvidence {
                 restarts: gone(),
@@ -8786,6 +8984,175 @@ pub(super) mod tests {
         assert!(!healthy.ok.iter().any(|ok| ok.id == "jobs"));
     }
 
+    /// An assessment where `web` runs one replica on node-1 and declares
+    /// `survive_node_loss`, `api` runs two, and `db` declares a zone goal on
+    /// nodes without the label.
+    fn resilience_assessment() -> crate::cluster::resilience::Assessment {
+        use crate::cluster::resilience::{
+            AppAssessment, Assessment, CouncilMargin, DataOutcome, Goal, GoalAssessment, Loss,
+            LossOutcome, Replacement, Serving, Verdict,
+        };
+        let outcome = |node: &str, serving| LossOutcome {
+            loss: Loss::Node { node: node.into() },
+            serving,
+            replacement: Replacement::Restored {
+                onto: vec!["node-3".into()],
+            },
+            data: DataOutcome::NotAtRisk,
+            council_keeps_quorum: Some(true),
+        };
+        let app = |name: &str, nodes: &[&str], goals, losses| AppAssessment {
+            app: crate::meat::types::AppId::new(name, "default"),
+            placed: u32::try_from(nodes.len()).unwrap(),
+            nodes: nodes.iter().map(|node| node.to_string()).collect(),
+            daemon: false,
+            volume: false,
+            goals,
+            losses,
+        };
+        let web_loss = outcome("node-1", Serving::Stops);
+        Assessment {
+            unknown: None,
+            council: CouncilMargin {
+                voters: vec!["node-1".into(), "node-2".into(), "node-3".into()],
+                answering: vec!["node-1".into(), "node-2".into(), "node-3".into()],
+                majority: 2,
+            },
+            apps: vec![
+                app(
+                    "web",
+                    &["node-1"],
+                    vec![GoalAssessment {
+                        goal: Goal::SurviveNodeLoss,
+                        verdict: Verdict::NotMet {
+                            reasons: vec![web_loss.describe()],
+                        },
+                        caveat: None,
+                    }],
+                    vec![web_loss],
+                ),
+                app(
+                    "api",
+                    &["node-1", "node-2"],
+                    Vec::new(),
+                    vec![
+                        outcome("node-1", Serving::Keeps { replicas: 1 }),
+                        outcome("node-2", Serving::Keeps { replicas: 1 }),
+                    ],
+                ),
+                app(
+                    "db",
+                    &["node-2"],
+                    vec![GoalAssessment {
+                        goal: Goal::SpreadAcross {
+                            label: "zone".into(),
+                        },
+                        verdict: Verdict::Unknown {
+                            reason: "node-2 has no `zone` label".into(),
+                        },
+                        caveat: None,
+                    }],
+                    vec![outcome("node-2", Serving::Stops)],
+                ),
+            ],
+        }
+    }
+
+    /// #631: a declared goal the cluster can't meet is a warning naming the
+    /// loss it doesn't come through; one the evidence can't judge is
+    /// unknown; an app without a goal raises nothing.
+    #[test]
+    fn an_unmet_resilience_goal_is_a_warning_and_an_unjudged_one_unknown() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = available(resilience_assessment());
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "resilience-goal-unmet", "app.web/default")
+            .expect("an unmet goal is a warning");
+        assert_eq!(
+            finding.title,
+            "app default/web doesn't meet its goal survive_node_loss"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "if node-1 dies: it stops serving: every replica is there, and node-3 takes the replacement"
+            ]
+        );
+        assert!(finding.suggestion.contains("relish inspect web"));
+        // Its council keeps a majority, so the council isn't the remedy.
+        assert!(
+            !finding.suggestion.contains("council"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(finding_on(&report, "resilience-goal-unmet", "app.api/default").is_none());
+        let unknown = report
+            .unknown
+            .iter()
+            .find(|unknown| unknown.source == "resilience")
+            .expect("an unjudged goal is unknown");
+        assert_eq!(unknown.affected_resource, "app.db/default");
+        assert!(unknown.reason.contains("no `zone` label"), "{unknown:?}");
+        assert!(!report.ok.iter().any(|ok| ok.id == "resilience"));
+
+        // `--app api` leaves the others out, and api has nothing unmet.
+        inputs.app = Some("api".into());
+        let report = diagnose(&inputs);
+        assert!(finding_on(&report, "resilience-goal-unmet", "app.web/default").is_none());
+        let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
+        assert_eq!(
+            ok.description,
+            "apps that keep serving whichever node dies: 1 of 1"
+        );
+    }
+
+    /// #631: with every goal met, the OK row names the apps that would stop
+    /// serving, and with no app there's no row.
+    #[test]
+    fn the_resilience_row_names_the_apps_one_node_would_stop() {
+        let mut assessment = resilience_assessment();
+        for app in &mut assessment.apps {
+            app.goals.clear();
+        }
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = available(assessment);
+        let report = diagnose(&inputs);
+        let ok = report.ok.iter().find(|ok| ok.id == "resilience").unwrap();
+        assert_eq!(
+            ok.description,
+            "apps that keep serving whichever node dies: 1 of 3; losing one node would stop \
+             default/web, default/db (`relish inspect APP` says which node and whether it \
+             comes back)"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|w| w.id != "resilience-goal-unmet")
+        );
+
+        let healthy = diagnose(&healthy_inputs());
+        assert!(!healthy.ok.iter().any(|ok| ok.id == "resilience"));
+    }
+
+    /// #631: an assessment the leader couldn't make is an UNKNOWN row with
+    /// its reason, never a quiet pass.
+    #[test]
+    fn an_assessment_the_leader_couldnt_make_is_unknown() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.resilience = Evidence::Unavailable {
+            reason: "the leader has no fresh evidence from every node (node-3 is dead)".into(),
+        };
+        let report = diagnose(&inputs);
+        let unknown = report
+            .unknown
+            .iter()
+            .find(|unknown| unknown.source == "resilience")
+            .unwrap();
+        assert!(unknown.reason.contains("node-3 is dead"));
+        assert_eq!(unknown.affected_resource, "cluster");
+    }
+
     /// #326: an app its namespace quota keeps unplaced is its own finding,
     /// naming the quota, not a vague under-replication.
     #[test]
@@ -9656,6 +10023,138 @@ pub(super) mod tests {
             app: AppId::new(app, "default"),
             ordinal: 1,
         }
+    }
+
+    /// A cold move of `app`'s replica 0 from wyse-1 to wyse-2, in `phase`.
+    fn cold_move_of(app: &str, phase: crate::moves::MovePhase) -> crate::moves::MoveRecord {
+        crate::moves::MoveRecord {
+            id: crate::moves::MoveId(2),
+            replica: crate::moves::Replica {
+                app: AppId::new(app, "default"),
+                ordinal: 0,
+            },
+            source: crate::meat::types::NodeId::new("wyse-1"),
+            target: crate::meat::types::NodeId::new("wyse-2"),
+            mode: crate::moves::MoveMode::Cold,
+            epoch: 4,
+            spec_fingerprint: "v1".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
+            requested_at_unix_ms: 1_000,
+            changed_at_unix_ms: 1_000,
+            imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
+            sized_volumes: false,
+            reason: None,
+            stopped_in: None,
+        }
+    }
+
+    /// #3214: an app a cold move stopped to copy its volume is short, and
+    /// says why: the finding names the move, what it's doing, and the
+    /// command that follows it, so it doesn't read as an outage.
+    #[test]
+    fn an_app_a_cold_move_stopped_names_the_move() {
+        let mut inputs = healthy_inputs();
+        let mut sized = down("mv-sized");
+        sized.placed = BTreeMap::from([("wyse-1".to_string(), 1)]);
+        inputs.applications.replicas = available(vec![sized]);
+        inputs.cluster.moves = available(vec![cold_move_of(
+            "mv-sized",
+            crate::moves::MovePhase::SourceFenced,
+        )]);
+
+        let report = diagnose(&inputs);
+
+        let finding =
+            finding_on(&report, "under-replicated", "app.mv-sized/default").expect("still short");
+        assert_eq!(
+            finding.title,
+            "app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to \
+             wyse-2 (`relish move status m2`)"
+        );
+        assert!(
+            finding.suggestion.contains("relish move status m2"),
+            "{}",
+            finding.suggestion
+        );
+
+        // Short by two, with one move: the move doesn't explain it all.
+        let mut twice = down("mv-sized");
+        twice.desired_replicas = 2;
+        inputs.applications.replicas = available(vec![twice]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "under-replicated", "app.mv-sized/default").unwrap();
+        assert_eq!(finding.title, "app mv-sized/default runs 0 of 2 replicas");
+    }
+
+    /// #3214: each phase of a move that keeps the replica from running is
+    /// worded for what the move is doing; a move that has ended isn't named.
+    #[test]
+    fn the_move_named_says_what_it_is_doing() {
+        use crate::moves::MovePhase::*;
+        for (phase, doing) in [
+            (
+                Prepared,
+                Some("move m2 is stopping it on wyse-1 for wyse-2"),
+            ),
+            (
+                SourceFenced,
+                Some("move m2 is copying its volume to wyse-2"),
+            ),
+            (StateReady, Some("move m2 is starting it on wyse-2")),
+            (
+                ActivationAuthorised,
+                Some("move m2 is starting it on wyse-2"),
+            ),
+            (
+                Active,
+                Some("move m2 is waiting for it to turn healthy on wyse-2"),
+            ),
+            (Completed, None),
+            (Cancelled, None),
+        ] {
+            let mut inputs = healthy_inputs();
+            inputs.applications.replicas = available(vec![down("mv-sized")]);
+            inputs.cluster.moves = available(vec![cold_move_of("mv-sized", phase)]);
+            let report = diagnose(&inputs);
+            let finding = finding_on(&report, "under-replicated", "app.mv-sized/default").unwrap();
+            match doing {
+                Some(doing) => assert!(
+                    finding
+                        .title
+                        .ends_with(&format!(": {doing} (`relish move status m2`)")),
+                    "{phase}: {}",
+                    finding.title
+                ),
+                None => assert_eq!(
+                    finding.title, "app mv-sized/default runs 0 of 1 replicas",
+                    "{phase}"
+                ),
+            }
+        }
+    }
+
+    /// #3214: a move that copies nothing hands the replica over instead.
+    #[test]
+    fn a_move_without_volumes_hands_the_replica_over() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![down("web")]);
+        let mut record = cold_move_of("web", crate::moves::MovePhase::SourceFenced);
+        record.carries_volumes = false;
+        record.volumes.clear();
+        inputs.cluster.moves = available(vec![record]);
+        let report = diagnose(&inputs);
+        let finding = finding_on(&report, "under-replicated", "app.web/default").unwrap();
+        assert_eq!(
+            finding.title,
+            "app web/default runs 0 of 1 replicas: move m2 is handing it to wyse-2 \
+             (`relish move status m2`)"
+        );
     }
 
     /// An app with one replica wanted and none placed or running.
@@ -10534,6 +11033,7 @@ pub(super) mod tests {
             waiting: at
                 .is_none()
                 .then(|| crate::cluster::drain::COLD_MOVE_FINDING_A_NODE.to_string()),
+            transfer: None,
         }
     }
 

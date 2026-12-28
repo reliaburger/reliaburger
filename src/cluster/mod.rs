@@ -28,6 +28,7 @@ pub mod orchestrate;
 pub mod placement_index;
 pub mod producer;
 pub mod recovery_fence;
+pub mod resilience;
 pub mod retirement;
 pub mod rollout;
 pub mod runtime;

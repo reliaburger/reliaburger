@@ -18,9 +18,11 @@ applying it with `owner = "soak-controller"`. Each check brings:
   controller-kills.jsonl    the leader kills the harness made since then
 
 The stream must be open again within RESUME_LIMIT seconds of every leader
-kill, and stay open: between RESUME_SETTLE and RESUME_LIMIT seconds after
-it, an alive line (one a minute) must find it open, and no line may say it
-closed.
+kill, and stay open: some moment in that time, a line of the controller's
+(stream-open, or an alive line, one a minute, that finds it open) must be
+followed by RESUME_SETTLE seconds with the stream still open, as a later line
+from the same process shows. A drop after that belongs to whatever fault
+came next, not to the kill (#3220).
 
 Run as a script, it's the harness's helper: `converged` judges whether the
 cluster runs soak-owned at a count, owned by the controller; `pull` keeps a
@@ -44,7 +46,9 @@ APP = "soak-owned"
 LIMIT = 120
 INITIAL_LIMIT = 300
 RESUME_LIMIT = 120
-# A line this soon after a kill may predate the drop it causes.
+# How long a stream must stay open to count as open again: a line right
+# after a kill may predate the drop it causes, and a Bun that restarts every
+# two seconds lets a stream open for a moment each time.
 RESUME_SETTLE = 30
 # A kill no line has spoken for by then is left unjudged.
 JUDGE_BY = 1800
@@ -150,6 +154,43 @@ def action_findings(state, action):
     return [sustained_check.finding("controller", "fail", f"{what} ({action.get('id')}): {detail}", APP)]
 
 
+def opens(record):
+    """Whether RECORD says its process's stream is open."""
+    return record.get("kind") == "stream-open" or (record.get("kind") == "alive" and record.get("stream") is True)
+
+
+def stayed_open(later, opened):
+    """Whether the stream OPENED found open stayed open RESUME_SETTLE seconds,
+    from its process's LATER lines: True, False, or None while they can't say."""
+    since = opened.get("ts", 0)
+    for record in later:
+        if record.get("pid") != opened.get("pid"):
+            continue
+        ts = record.get("ts", 0)
+        if record.get("kind") in ("stream-closed", "stopped"):
+            return ts >= since + RESUME_SETTLE
+        if record.get("kind") == "alive" and record.get("stream") is False:
+            return False
+        if opens(record) and ts >= since + RESUME_SETTLE:
+            return True
+    return None
+
+
+def resumed_after(records, kill):
+    """Whether the stream was open again, and stayed open, within
+    RESUME_LIMIT seconds of KILL: True, False, or None while it can't be told."""
+    start, end = kill["ts"], kill["ts"] + RESUME_LIMIT
+    undecided = False
+    for index, record in enumerate(records):
+        if not start <= record.get("ts", 0) <= end or not opens(record):
+            continue
+        held = stayed_open(records[index + 1:], record)
+        if held:
+            return True
+        undecided = undecided or held is None
+    return None if undecided else False
+
+
 def judge_kills(state, now):
     """Judge each pending kill the controller's lines can speak for."""
     found = []
@@ -157,14 +198,10 @@ def judge_kills(state, now):
     latest = max((record.get("ts", 0) for record in records), default=0)
     pending = []
     for kill in state.get("kills", []):
-        start, end = kill["ts"] + RESUME_SETTLE, kill["ts"] + RESUME_LIMIT
-        window = [record for record in records if start <= record.get("ts", 0) <= end]
-        # Open at a heartbeat, and not dropped again in the window: a Bun that
-        # restarts every two seconds lets a stream open for a moment each time.
-        if any(record.get("kind") == "alive" and record.get("stream") is True for record in window) \
-                and not any(record.get("kind") == "stream-closed" for record in window):
+        resumed = resumed_after(records, kill)
+        if resumed:
             state["resumed"] = state.get("resumed", 0) + 1
-        elif latest > end:
+        elif resumed is False and latest > kill["ts"] + RESUME_LIMIT:
             state["not_resumed"] = state.get("not_resumed", 0) + 1
             found.append(sustained_check.finding(
                 "controller-stream", "fail",

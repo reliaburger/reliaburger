@@ -104,6 +104,9 @@ pub struct CouncilNode {
     /// When this node, as leader, last answered each node's failover
     /// address renewal (#2109).
     address_contacts: tokio::sync::Mutex<crate::address::contacts::AddressContacts>,
+    /// When this node, as leader, last granted each standby-protected
+    /// replica's writer lease, and the failovers it is committing (#2114).
+    writer_contacts: tokio::sync::Mutex<crate::moves::writer_lease::WriterContacts>,
     /// What nodes have told this node, as leader, about their moves (#657).
     move_reports: tokio::sync::Mutex<std::collections::BTreeSet<crate::moves::node::MoveReport>>,
     /// Master secret for unwrapping CA private keys (in-memory only).
@@ -263,6 +266,9 @@ impl CouncilNode {
             move_reports: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
             address_contacts: tokio::sync::Mutex::new(
                 crate::address::contacts::AddressContacts::new(),
+            ),
+            writer_contacts: tokio::sync::Mutex::new(
+                crate::moves::writer_lease::WriterContacts::new(),
             ),
             wrapping_ikm,
             fence: None,
@@ -656,6 +662,15 @@ impl CouncilNode {
         &self,
     ) -> &tokio::sync::Mutex<crate::address::contacts::AddressContacts> {
         &self.address_contacts
+    }
+
+    /// The leader's volatile record of writer-lease grants and failovers in
+    /// flight (#2114). The renewal handler takes this lock after its
+    /// leadership proof; a failover takes it before it commits.
+    pub fn writer_contacts(
+        &self,
+    ) -> &tokio::sync::Mutex<crate::moves::writer_lease::WriterContacts> {
+        &self.writer_contacts
     }
 
     /// The leader's volatile record of what nodes report about their moves
@@ -1254,7 +1269,9 @@ impl CouncilNode {
         let wrapped = workload_ca.private_key_wrapped.as_ref().ok_or_else(|| {
             CouncilError::SecurityError("Workload CA has no private key".to_string())
         })?;
-        let ca_key_der = crate::sesame::crypto::unwrap_key(ikm, wrapped)
+        let wrap_info = crate::sesame::ca::intermediate_wrap_info(CaRole::Workload)
+            .map_err(|e| CouncilError::SecurityError(e.to_string()))?;
+        let ca_key_der = crate::sesame::crypto::unwrap_key(ikm, wrapped, &wrap_info)
             .map_err(|e| CouncilError::SecurityError(format!("failed to unwrap CA key: {e}")))?;
 
         // Reconstruct CA keypair

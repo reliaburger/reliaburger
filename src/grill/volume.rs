@@ -860,6 +860,26 @@ pub(crate) fn recorded_volume(
         .map(|sidecar| (sidecar.backend, recorded_size(host_path, &sidecar))))
 }
 
+/// What a volume archive's manifest says about the volume `namespace/app`
+/// keeps at `mount_path` on this node (#2115): its backend, its size and
+/// the container user it was last handed to. `None` when the volume has no
+/// record, as when its app was deleted after the snapshot was taken.
+pub fn describe_volume(
+    volumes_dir: &Path,
+    namespace: &str,
+    app_name: &str,
+    mount_path: &Path,
+) -> Result<Option<crate::grill::archive::manifest::VolumeDescription>, VolumeError> {
+    let host_path = managed_host_path(volumes_dir, namespace, app_name, mount_path)?;
+    Ok(read_sidecar(&host_path)?.map(|sidecar| {
+        crate::grill::archive::manifest::VolumeDescription {
+            backend: sidecar.backend,
+            size_bytes: recorded_size(&host_path, &sidecar),
+            owner: sidecar.owner,
+        }
+    }))
+}
+
 /// Unmount a loop-backed move staging before the switch renames it: a
 /// mountpoint can't be renamed. Nothing to do for any other staging.
 /// Blocking.

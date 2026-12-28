@@ -46,6 +46,7 @@ Reading the cluster:
 | `batch watch` | one summary per line (JSON Lines), once a second until the run ends |
 | `batch logs` | `run`, `index` and the task's kept `output`, an `untrusted` object |
 | `snapshot list`, `snapshot create` | the node's snapshot records |
+| `snapshot list --from` | one record per manifest, newest first: `manifest` (its key), `created_at`, `node`, `volume_path`, `snapshot`, `archive_bytes`, `cluster` and `written_by`, or `manifest` and an `error` with its `code` and `message` when it can't be read. Every string came from the bucket unauthenticated, so each is an `untrusted` object with origin `archive_manifest` |
 | `upgrade check` | `running`, `latest`, each node's `platform`, a `verdict` (`up_to_date`, `available`, `needs_fresh_cluster`, `no_artefact_for_node`, `no_artefacts`), the `reason` behind a verdict that blocks, and the `command` to run when one is available |
 | `upgrade plan` | the `stages` in order, with `estimated_secs` |
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
@@ -343,7 +344,7 @@ is a field the node can't honour; nothing is silently dropped.
 | `[[sidecar]]` | `name` (a DNS label), `image` (default: the app's), `command`, `args`, `env` (on top of the app's; no encrypted values), `cpu`, `memory`, `pids` (default 4096), and its own `stop_signal`, `stop_grace`, `pre_stop` and `pre_stop_timeout`, as an app's. Runs beside each instance in its network namespace, after the init containers and before the app, and stops after it. Restarts on its own with a backoff up to a minute, and is adopted across a Bun restart. `relish apps NAME` lists it under its instance. Its requests add to the app's. Needs rootful runc; refused on `exec` and `script` apps. Held to the app's `egress` allowlist and namespace |
 | `[[config_file]]` | `path` and exactly one of `content` (a per-instance read-only copy) or `source` (a node file, allowlisted); not on `exec` or `script` apps |
 | `[[volumes]]` | `path`, and `source` (a node directory, allowlisted) or a managed volume with optional `size`; not on `exec` or `script` apps. A `size` needs root, and can't change once the volume exists |
-| `placement` | `required` and `preferred` node labels, `key=value`; `strategy`, `"spread"` (default: the emptiest node first) or `"pack"` (the fullest first) |
+| `placement` | `required` and `preferred` node labels, `key=value`; `strategy`, `"spread"` (default: the emptiest node first) or `"pack"` (the fullest first); the resilience goals `relish wtf` checks, `survive_node_loss = true` and `spread_across = "LABEL"` ([if a node dies](07_diagnostics.md#if-a-node-dies)) |
 | `deploy` | `strategy` (`rolling` or `blue-green`), `max_surge`, `max_unavailable`, `drain_timeout` (at most `"1h"`), `health_timeout` (default: a written `[health] startup_timeout`; 300 s for an app with a `port` and no `[health]`; else 60 s or the time the check needs to pass once if longer; long enough for `threshold_healthy` passes from `initial_delay`; at most `"24h"`), `auto_rollback` |
 | `stop_signal` | The signal a stop sends: `SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGUSR1`, `SIGUSR2` or `SIGWINCH`. Default: the image's `STOPSIGNAL`, else `SIGTERM` |
 | `stop_grace` | Time to exit after that signal before the kill, `"1s"` to `"1h"`. Default: the deploy's `drain_timeout`, or 10 s for a plain stop. When Bun shuts down, every stop on the node shares 20 s |
@@ -612,6 +613,12 @@ these keys inside it too.
 | `+`, `-` | app detail Instances tab | scale the app up or down by one, after a `[y/N]` prompt (only `y` scales); it's `relish scale APP --replicas N --current-replicas M`, and the next apply of the app's file puts back the file's count |
 | `f` | logs | follow the newest lines, or stop |
 | PgUp/PgDn | logs, events | scroll |
+
+The events and logs views follow the cluster over WebSockets and ping the
+node every 15 seconds. If nothing comes back for 45 seconds, not even a pong,
+the view shows the stream as down with "silent for 45s", and opens a new one
+five seconds later: the node may have lost power without closing the
+connection.
 
 ## Every relish command
 

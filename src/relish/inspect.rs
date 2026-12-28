@@ -61,6 +61,37 @@ pub struct Inspection {
     /// been unreachable: replicas placed there are unknown, not unplaced
     /// (#2835).
     pub unreachable: BTreeMap<String, Option<u64>>,
+    /// What losing a node would do to the app (#631), from the leader, or
+    /// why that's unknown. `None` on a standalone agent, which has no other
+    /// node.
+    pub resilience: Option<Result<Resilience, String>>,
+}
+
+/// The leader's resilience assessment, cut down to one app name.
+#[derive(Debug, Clone)]
+pub struct Resilience {
+    /// One entry per namespace holding an app of that name.
+    pub apps: Vec<crate::cluster::resilience::AppAssessment>,
+    /// The council's margin, which every app shares.
+    pub council: crate::cluster::resilience::CouncilMargin,
+}
+
+fn resilience_for(
+    assessment: Result<crate::cluster::resilience::Assessment, RelishError>,
+    name: &str,
+) -> Result<Resilience, String> {
+    let assessment = assessment.map_err(|error| describe_failure(&error))?;
+    if let Some(reason) = assessment.unknown {
+        return Err(reason);
+    }
+    Ok(Resilience {
+        apps: assessment
+            .apps
+            .into_iter()
+            .filter(|app| app.app.name == name)
+            .collect(),
+        council: assessment.council,
+    })
 }
 
 /// Ask every node for its instances of `name`, plus the council for how many
@@ -91,6 +122,7 @@ pub async fn collect(client: &BunClient, name: &str) -> Result<Inspection, Relis
         return Ok(Inspection {
             name: name.to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: desired_for(desired, name),
             nodes: vec![NodeReport {
                 node: STANDALONE_NODE.to_string(),
@@ -99,15 +131,19 @@ pub async fn collect(client: &BunClient, name: &str) -> Result<Inspection, Relis
         });
     }
 
-    let (desired, nodes) = tokio::join!(
+    // The entry node forwards the assessment to the leader, whose
+    // scheduler works it out.
+    let (desired, nodes, resilience) = tokio::join!(
         desired_from_leader(client, &members),
         futures_util::future::join_all(members.iter().map(|member| ask_node(client, member))),
+        bounded(client.resilience()),
     );
     Ok(Inspection {
         name: name.to_string(),
         unreachable: crate::bun::summary::unreachable_nodes(&members),
         desired: desired_for(desired, name),
         nodes,
+        resilience: Some(resilience_for(resilience, name)),
     })
 }
 
@@ -198,6 +234,16 @@ struct InspectionJson<'a> {
     /// still run, but nobody can see them (#2835).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unseen: Vec<UnseenJson<'a>>,
+    /// What losing a node would do, one entry per namespace (#631); left
+    /// out on a standalone agent, and `null` with `resilience_error` when
+    /// the leader couldn't say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resilience: Option<Option<&'a [crate::cluster::resilience::AppAssessment]>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resilience_error: Option<&'a str>,
+    /// The council's margin, apart from the app's placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    council: Option<&'a crate::cluster::resilience::CouncilMargin>,
 }
 
 /// One node's unseen replicas of the app in one namespace.
@@ -265,6 +311,20 @@ impl serde::Serialize for Inspection {
                         })
                 })
                 .collect(),
+            resilience: self
+                .resilience
+                .as_ref()
+                .map(|answer| answer.as_ref().ok().map(|r| r.apps.as_slice())),
+            resilience_error: self
+                .resilience
+                .as_ref()
+                .and_then(|answer| answer.as_ref().err())
+                .map(String::as_str),
+            council: self
+                .resilience
+                .as_ref()
+                .and_then(|answer| answer.as_ref().ok())
+                .map(|r| &r.council),
         }
         .serialize(serializer)
     }
@@ -380,6 +440,7 @@ pub fn render(inspection: &Inspection) -> String {
                 {
                     let _ = writeln!(out, "  Unplaced:  {short}");
                 }
+                render_resilience(&mut out, inspection.resilience.as_ref(), namespace);
             }
             (None, Err(reason)) => {
                 let _ = writeln!(
@@ -420,6 +481,79 @@ pub fn render(inspection: &Inspection) -> String {
         out.push('\n');
     }
     out
+}
+
+/// What losing a node would do to the app in `namespace` (#631): a line
+/// per node it runs on (and per value of a `spread_across` label), whether
+/// each declared goal holds, and the council's margin when it's at risk.
+fn render_resilience(
+    out: &mut String,
+    resilience: Option<&Result<Resilience, String>>,
+    namespace: &str,
+) {
+    use crate::cluster::resilience::Verdict;
+    let Some(resilience) = resilience else {
+        return;
+    };
+    let resilience = match resilience {
+        Ok(resilience) => resilience,
+        Err(reason) => {
+            let _ = writeln!(out, "  Node loss: unknown ({reason})");
+            return;
+        }
+    };
+    let Some(app) = resilience
+        .apps
+        .iter()
+        .find(|app| app.app.namespace == namespace)
+    else {
+        return;
+    };
+    if app.losses.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Node loss: no replica is placed, so it serves nothing to lose yet"
+        );
+    }
+    for (index, outcome) in app.losses.iter().enumerate() {
+        let label = if index == 0 { "Node loss:" } else { "" };
+        let _ = writeln!(out, "  {label:<10} {}", outcome.describe());
+    }
+    for goal in &app.goals {
+        let verdict = match &goal.verdict {
+            Verdict::Met => match &goal.caveat {
+                Some(caveat) => format!("met, {caveat}"),
+                None => "met".to_string(),
+            },
+            Verdict::NotMet { reasons } => format!("not met: {}", reasons.join("; ")),
+            Verdict::Unknown { reason } => format!("unknown: {reason}"),
+        };
+        let _ = writeln!(out, "  Goal:      {}: {verdict}", goal.goal);
+    }
+    let critical = resilience.council.critical_voters();
+    let exposed: Vec<&String> = critical
+        .iter()
+        .filter(|voter| app.nodes.contains(voter))
+        .collect();
+    if !exposed.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Council:   losing {} takes the council's majority (it needs {} of its {} {}): \
+             nothing can be rescheduled until it's back",
+            exposed
+                .iter()
+                .map(|voter| voter.as_str())
+                .collect::<Vec<_>>()
+                .join(" or "),
+            resilience.council.majority,
+            resilience.council.voters.len(),
+            if resilience.council.voters.len() == 1 {
+                "voter"
+            } else {
+                "voters"
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -470,6 +604,7 @@ mod tests {
 
     fn desired(replicas: u32, placements: &[(&str, u32)]) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "hello".to_string(),
@@ -492,6 +627,128 @@ mod tests {
             cpu_autoscale: None,
             standby: None,
         }
+    }
+
+    /// The leader's assessment for the three-node cluster below: hello runs
+    /// two replicas on node-1 and one on node-2, and node-1 is the lone
+    /// voter. Another app's entry is there too, and is left out.
+    fn hello_assessment() -> crate::cluster::resilience::Assessment {
+        use crate::cluster::resilience::{
+            AppAssessment, Assessment, CouncilMargin, DataOutcome, Goal, GoalAssessment, Loss,
+            LossOutcome, Replacement, Serving, Verdict,
+        };
+        let lose_node_1 = LossOutcome {
+            loss: Loss::Node {
+                node: "node-1".into(),
+            },
+            serving: Serving::Keeps { replicas: 1 },
+            replacement: Replacement::NoQuorum,
+            data: DataOutcome::NotAtRisk,
+            council_keeps_quorum: Some(false),
+        };
+        let lose_node_2 = LossOutcome {
+            loss: Loss::Node {
+                node: "node-2".into(),
+            },
+            serving: Serving::Keeps { replicas: 2 },
+            replacement: Replacement::Restored {
+                onto: vec!["node-3".into()],
+            },
+            data: DataOutcome::NotAtRisk,
+            council_keeps_quorum: Some(true),
+        };
+        let hello = AppAssessment {
+            app: crate::meat::types::AppId::new("hello", "default"),
+            placed: 3,
+            nodes: vec!["node-1".into(), "node-2".into()],
+            daemon: false,
+            volume: false,
+            goals: vec![GoalAssessment {
+                goal: Goal::SurviveNodeLoss,
+                verdict: Verdict::NotMet {
+                    reasons: vec![lose_node_1.describe()],
+                },
+                caveat: None,
+            }],
+            losses: vec![lose_node_1, lose_node_2],
+        };
+        let mut other = hello.clone();
+        other.app = crate::meat::types::AppId::new("other", "default");
+        Assessment {
+            unknown: None,
+            council: CouncilMargin {
+                voters: vec!["node-1".into()],
+                answering: vec!["node-1".into()],
+                majority: 1,
+            },
+            apps: vec![hello, other],
+        }
+    }
+
+    /// #631: `relish inspect` says what losing each node the app runs on
+    /// would do, whether its goal holds, and that its node-1 is the
+    /// council's lone voter, from the leader's assessment.
+    #[tokio::test]
+    async fn an_inspection_says_what_losing_each_node_would_do() {
+        let (url, server) = three_node_entry("alive").await;
+        let inspection = collect(&BunClient::new(&url), "hello").await.unwrap();
+        server.abort();
+
+        let output = render(&inspection);
+        assert!(
+            output.contains(
+                "  Node loss: if node-1 dies: it keeps serving on 1 replica, but nothing can be \
+                 rescheduled until the council has a majority again, and a minute after the \
+                 leader goes each node routes only to the replicas on itself\n"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "             if node-2 dies: it keeps serving on 2 replicas, and node-3 takes \
+                 the replacement\n"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains("  Goal:      survive_node_loss: not met: if node-1 dies"),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "  Council:   losing node-1 takes the council's majority (it needs 1 of its 1 \
+                 voter): nothing can be rescheduled until it's back"
+            ),
+            "{output}"
+        );
+        let json = serde_json::to_value(&inspection).unwrap();
+        let apps = json["resilience"].as_array().unwrap();
+        assert_eq!(apps.len(), 1, "{json}");
+        assert_eq!(apps[0]["app"]["name"], "hello");
+        assert_eq!(json["council"]["majority"], 1);
+    }
+
+    /// #631: an assessment the leader couldn't make says why, never a
+    /// silent "nothing at risk".
+    #[test]
+    fn an_unknown_assessment_says_why() {
+        let mut inspection = hello_on_a_dead_node(1);
+        inspection.resilience = Some(Err(
+            "the leader has no fresh evidence from every node (node-3 is dead)".into(),
+        ));
+        let output = render(&inspection);
+        assert!(
+            output.contains("  Node loss: unknown (the leader has no fresh evidence from every node (node-3 is dead))"),
+            "{output}"
+        );
+        let json = serde_json::to_value(&inspection).unwrap();
+        assert!(json["resilience"].is_null(), "{json}");
+        assert!(
+            json["resilience_error"]
+                .as_str()
+                .unwrap()
+                .contains("node-3 is dead")
+        );
     }
 
     /// A three-node cluster's entry node (node-1). Its own `/v1/status`
@@ -519,6 +776,7 @@ mod tests {
                     ])
                 }),
             )
+            .route("/v1/resilience", get(|| async { Json(hello_assessment()) }))
             .route(
                 "/v1/nodes/{node}/relay/v1/diagnostics/apps",
                 get(|Path(node): Path<String>| async move {
@@ -614,6 +872,7 @@ mod tests {
         Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]),
+            resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
                 unschedulable: Some(crate::meat::types::Unschedulable {
                     placed: 1,
@@ -695,6 +954,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Ok(vec![desired(3, &[("node-1", 3)])]),
             nodes: vec![NodeReport {
                 node: "node-1".to_string(),
@@ -723,6 +983,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
                 blocked: Some(crate::meat::quota::QuotaError::CpuExceeded {
                     namespace: "default".to_string(),
@@ -758,6 +1019,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
                 unschedulable: Some(crate::meat::types::Unschedulable {
                     placed: 1,
@@ -787,6 +1049,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
                 volume_home_away: Some("node-2".to_string()),
                 ..desired(1, &[("node-2", 1)])
@@ -830,6 +1093,7 @@ mod tests {
                 node: "node-1".to_string(),
                 answer: NodeAnswer::Answered(Vec::new()),
             }],
+            resilience: None,
         };
 
         let output = render(&inspection);
@@ -847,6 +1111,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Err("council unavailable".to_string()),
             nodes: vec![NodeReport {
                 node: STANDALONE_NODE.to_string(),
@@ -867,6 +1132,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Ok(Vec::new()),
             nodes: vec![NodeReport {
                 node: "node-1".to_string(),
@@ -919,6 +1185,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Ok(vec![desired(3, &[("node-1", 2), ("node-2", 1)])]),
             nodes: vec![
                 NodeReport {
@@ -953,6 +1220,7 @@ mod tests {
         let inspection = Inspection {
             name: "hello".to_string(),
             unreachable: BTreeMap::new(),
+            resilience: None,
             desired: Err("council unreachable".to_string()),
             nodes: Vec::new(),
         };

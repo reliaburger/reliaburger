@@ -488,6 +488,17 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
         });
     }
     validate_app_replicas(name, app)?;
+    validate_app_resilience(name, app)?;
+    // The writer lease fences only the main container (#2114).
+    if crate::moves::writer_lease::standby_protected(app)
+        && let Some(reason) = crate::moves::writer_lease::unfenced_containers(app)
+    {
+        return Err(ConfigError::Validation {
+            field: "standby".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        });
+    }
     validate_network_policy(
         &format!("app {name:?}"),
         app.firewall.as_ref(),
@@ -742,6 +753,39 @@ fn validate_app_replicas(name: &str, app: &super::app::AppSpec) -> Result<(), Co
         return Err(refuse("autoscale", "max", autoscale.max));
     }
     Ok(())
+}
+
+/// Refuse a `spread_across` goal that can't name a node label key (#631):
+/// empty, or written as `key=value`, which is a `required` selector.
+fn validate_app_resilience(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
+    let Some(label) = app
+        .placement
+        .as_ref()
+        .and_then(|placement| placement.spread_across.as_deref())
+    else {
+        return Ok(());
+    };
+    let reason = if label.is_empty() {
+        Some("must name a node label key, such as \"zone\"".to_string())
+    } else if label.contains('=') {
+        Some(format!(
+            "{label:?} must be a node label key alone, such as \"zone\", not key=value"
+        ))
+    } else if label.chars().any(char::is_whitespace) {
+        Some(format!(
+            "{label:?} must be a node label key, without spaces"
+        ))
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Err(ConfigError::Validation {
+            field: "spread_across".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Refuse stop hooks that parse but can't work (#1121). The signal and the
@@ -2159,6 +2203,28 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("image"), "{message}");
         assert!(message.contains("exec"), "{message}");
+    }
+
+    /// #631: `spread_across` names a label key. A `key=value` there is a
+    /// `required` selector written in the wrong place, and an empty one
+    /// names nothing; both are refused by name, and a key is accepted.
+    #[test]
+    fn a_spread_goal_must_name_a_label_key() {
+        let spread = |label: &str| {
+            let app: AppSpec = toml::from_str(&format!(
+                "image = \"a:1\"\n[placement]\nspread_across = {label:?}\n"
+            ))
+            .unwrap();
+            config_with_app("web", app).validate()
+        };
+        assert!(spread("zone").is_ok());
+        for refused in ["", "zone=a", "my zone"] {
+            let error = spread(refused).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Validation { field, .. } if field == "spread_across"),
+                "{refused:?}: {error:?}"
+            );
+        }
     }
 
     #[test]
