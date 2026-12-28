@@ -541,6 +541,7 @@ fn a_replica_a_move_holds_is_held_by_the_move() {
             imported_bytes: 0,
             imported_entries: 0,
             transfer: None,
+            restore: None,
             sized_volumes: false,
             cause: crate::moves::MoveCause::Operator,
         },

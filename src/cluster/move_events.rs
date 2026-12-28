@@ -226,7 +226,29 @@ fn life_details(change: &str, record: &MoveRecord) -> BTreeMap<String, String> {
     if let Some(phase) = record.stopped_in {
         details.insert("stopped_in".to_string(), phase.as_str().to_string());
     }
+    if let Some(restore) = &record.restore {
+        details.insert("mode".to_string(), "restore".to_string());
+        details.insert("from".to_string(), clipped(&restore.from));
+        if let Some(failure) = &restore.failure {
+            details.insert("failure".to_string(), failure.clone());
+        }
+        if let Some(off) = &restore.home_off {
+            details.insert("node_is_off".to_string(), off.clone());
+        }
+        if restore.app_stopped {
+            details.insert("app_stopped".to_string(), "true".to_string());
+        }
+    }
     details
+}
+
+/// What a move is called in its events: a restore is one too (#2115).
+fn noun(record: &MoveRecord) -> &'static str {
+    if record.is_restore() {
+        "restore"
+    } else {
+        "move"
+    }
 }
 
 fn life_event(
@@ -257,14 +279,33 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
         (true, 0 | 1) => ", with its volume".to_string(),
         (true, several) => format!(", with its {several} volumes"),
     };
-    let message = format!(
-        "move {} requested by {}: {} from {} to {}, cold{volumes}",
-        record.id,
-        asked_by(record),
-        replica_name(&record.replica),
-        record.source,
-        record.target,
-    );
+    let message = match &record.restore {
+        Some(restore) => format!(
+            "restore {} requested by {}: {} from the archives in {} to {}{volumes}, replacing \
+             its copy on {}{}",
+            record.id,
+            asked_by(record),
+            replica_name(&record.replica),
+            clipped(&restore.from),
+            record.target,
+            record.source,
+            restore
+                .home_off
+                .as_ref()
+                .map_or_else(String::new, |off| format!(
+                    ", on {}'s word that {off} is powered off",
+                    asked_by(record)
+                )),
+        ),
+        None => format!(
+            "move {} requested by {}: {} from {} to {}, cold{volumes}",
+            record.id,
+            asked_by(record),
+            replica_name(&record.replica),
+            record.source,
+            record.target,
+        ),
+    };
     let mut event = life_event("requested", record, EventSeverity::Info, message);
     event.details.insert(
         "phase".to_string(),
@@ -281,14 +322,24 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
 
 /// The one-way door: the replica is the target's.
 fn activated_event(record: &MoveRecord) -> MoveEvent {
-    let message = format!(
-        "move {} activated: {} is {}'s now, which starts it; {} stopped and fenced it, and the \
-         move can't be cancelled any more",
-        record.id,
-        replica_name(&record.replica),
-        record.target,
-        record.source,
-    );
+    let message = if record.is_restore() {
+        format!(
+            "restore {} activated: {} is {}'s now, on the archive's data, which starts it; the \
+             restore can't be cancelled any more",
+            record.id,
+            replica_name(&record.replica),
+            record.target,
+        )
+    } else {
+        format!(
+            "move {} activated: {} is {}'s now, which starts it; {} stopped and fenced it, and \
+             the move can't be cancelled any more",
+            record.id,
+            replica_name(&record.replica),
+            record.target,
+            record.source,
+        )
+    };
     let mut event = life_event("activated", record, EventSeverity::Info, message);
     event.details.insert(
         "phase".to_string(),
@@ -319,11 +370,22 @@ fn ending_event(record: &MoveRecord) -> Option<MoveEvent> {
                 .changed_at_unix_ms
                 .saturating_sub(record.requested_at_unix_ms)
                 / 1000;
-            let message = format!(
-                "move {id} completed after {}: {replica} runs healthy on {}",
-                duration_words(took),
-                record.target
-            );
+            let message = if record.restore.as_ref().is_some_and(|r| r.app_stopped) {
+                format!(
+                    "restore {id} completed after {}: {replica}'s volumes are the archive's on \
+                     {}, its home; the app stays stopped until you apply it again (`relish \
+                     apply`)",
+                    duration_words(took),
+                    record.target
+                )
+            } else {
+                format!(
+                    "{} {id} completed after {}: {replica} runs healthy on {}",
+                    noun(record),
+                    duration_words(took),
+                    record.target
+                )
+            };
             let mut event = life_event("completed", record, EventSeverity::Info, message);
             event
                 .details
@@ -334,10 +396,17 @@ fn ending_event(record: &MoveRecord) -> Option<MoveEvent> {
             "cancelled",
             record,
             EventSeverity::Warning,
-            format!(
-                "move {id} cancelled{stopped}: {reason}; {replica} stays on {}",
-                record.source
-            ),
+            if record.is_restore() {
+                format!(
+                    "restore {id} cancelled{stopped}: {reason}; {replica}'s volumes stay as they \
+                     were"
+                )
+            } else {
+                format!(
+                    "move {id} cancelled{stopped}: {reason}; {replica} stays on {}",
+                    record.source
+                )
+            },
         )),
         MovePhase::RecoveryRequired => Some(life_event(
             "recovery_required",
@@ -475,6 +544,7 @@ mod tests {
             transfer: None,
             reason: None,
             stopped_in: None,
+            restore: None,
         }
     }
 
@@ -502,6 +572,91 @@ mod tests {
             .iter()
             .map(|event| event.details[CHANGE_KEY].as_str())
             .collect()
+    }
+
+    /// #2115: a restore reads back in the timeline as one: its request
+    /// names the archive's store and the home it replaces, and a failed
+    /// archive's cancel carries the reader's code.
+    #[test]
+    fn a_restore_reads_back_as_a_restore_with_its_store_and_failure_code() {
+        let restore = |phase| MoveRecord {
+            mode: MoveMode::Restore,
+            cause: crate::moves::MoveCause::Operator,
+            requested_by: "alice".into(),
+            restore: Some(crate::moves::RestoreSource {
+                from: "s3://backups/volumes".into(),
+                archives: Vec::new(),
+                failure: (phase == MovePhase::Cancelled).then(|| "corrupted".to_string()),
+                home_off: None,
+                app_stopped: false,
+            }),
+            reason: (phase == MovePhase::Cancelled)
+                .then(|| "n3 couldn't restore the archive (corrupted): digest".to_string()),
+            stopped_in: (phase == MovePhase::Cancelled).then_some(MovePhase::SourceFenced),
+            ..record(4, phase)
+        };
+        let mut observer = leading();
+        let requested = observer.observe(&moves(&[restore(MovePhase::Requested)]));
+        assert_eq!(changes(&requested), ["requested"]);
+        assert!(
+            requested[0]
+                .message
+                .contains("from the archives in s3://backups/volumes to n3"),
+            "{}",
+            requested[0].message
+        );
+        assert!(requested[0].message.contains("replacing its copy on n1"));
+        assert_eq!(requested[0].details["mode"], "restore");
+        let cancelled = observer.observe(&moves(&[restore(MovePhase::Cancelled)]));
+        assert_eq!(changes(&cancelled), ["cancelled"]);
+        assert!(
+            cancelled[0].message.starts_with("restore m4 cancelled"),
+            "{}",
+            cancelled[0].message
+        );
+        assert_eq!(cancelled[0].details["failure"], "corrupted");
+    }
+
+    /// #3265 review: the timeline names the operator's statement that the
+    /// home is powered off, and a stopped app's completed restore says the
+    /// app stays stopped and how to start it.
+    #[test]
+    fn a_restore_names_the_off_statement_and_a_stopped_apps_next_step() {
+        let restore = |phase| MoveRecord {
+            mode: MoveMode::Restore,
+            cause: crate::moves::MoveCause::Operator,
+            requested_by: "alice".into(),
+            restore: Some(crate::moves::RestoreSource {
+                from: "s3://backups/volumes".into(),
+                archives: Vec::new(),
+                failure: None,
+                home_off: Some("n1".into()),
+                app_stopped: true,
+            }),
+            ..record(4, phase)
+        };
+        let mut observer = leading();
+        let requested = observer.observe(&moves(&[restore(MovePhase::Requested)]));
+        assert!(
+            requested[0]
+                .message
+                .contains("on alice's word that n1 is powered off"),
+            "{}",
+            requested[0].message
+        );
+        assert_eq!(requested[0].details["node_is_off"], "n1");
+        let done = observer.observe(&moves(&[restore(MovePhase::Completed)]));
+        let completed = done
+            .iter()
+            .find(|event| event.details[CHANGE_KEY] == "completed")
+            .unwrap();
+        assert!(
+            completed
+                .message
+                .contains("stays stopped until you apply it again"),
+            "{}",
+            completed.message
+        );
     }
 
     /// A new leader finds moves its predecessor already recorded. It seeds

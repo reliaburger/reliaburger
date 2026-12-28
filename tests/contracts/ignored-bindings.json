@@ -2926,5 +2926,17 @@
     "function": "btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
     "binary": "reliaburger",
     "test": "standby::api_tests::btrfs_standby_copies_a_seed_and_an_increment_over_the_api"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+    "binary": "reliaburger::placement",
+    "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two"
+  },
+  {
+    "source": "src/cluster/move_guard.rs",
+    "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+    "binary": "reliaburger",
+    "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes"
   }
 ]
