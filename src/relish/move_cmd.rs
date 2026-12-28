@@ -28,7 +28,7 @@ pub async fn move_request(
         mode,
     };
     let record = BunClient::default_local().move_request(&command).await?;
-    super::output::print_output(&Shown(record), output)
+    super::output::print_output(&Shown::now(record), output)
 }
 
 /// `relish move status [ID]`: one move, or every move the cluster keeps,
@@ -46,7 +46,7 @@ pub async fn move_status(id: Option<&str>, output: OutputFormat) -> Result<(), R
                     argument: "ID".into(),
                     reason: format!("the cluster keeps no move {id}"),
                 })?;
-            super::output::print_output(&Shown(record), output)
+            super::output::print_output(&Shown::now(record), output)
         }
         None => super::output::print_output(&Listed(listing), output),
     }
@@ -80,10 +80,23 @@ pub async fn move_resolve(id: &str, output: OutputFormat) -> Result<(), RelishEr
     )
 }
 
-/// One move, as `relish move` and `relish move status ID` print it.
+/// One move, as `relish move` and `relish move status ID` print it, at a
+/// moment (milliseconds since the Unix epoch) that says how long ago its
+/// transfer last grew. The JSON is the record alone.
 #[derive(Debug, serde::Serialize)]
 #[serde(transparent)]
-pub struct Shown(pub MoveRecord);
+pub struct Shown(pub MoveRecord, #[serde(skip)] pub u64);
+
+impl Shown {
+    /// `record`, shown now.
+    pub fn now(record: MoveRecord) -> Self {
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_default();
+        Shown(record, now_unix_ms)
+    }
+}
 
 impl std::fmt::Display for Shown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -119,6 +132,9 @@ impl std::fmt::Display for Shown {
         writeln!(f, "  requested by: {}", record.requested_by)?;
         if let Some(reason) = &record.reason {
             writeln!(f, "  why:          {reason}")?;
+        }
+        if let Some(transfer) = transfer_line(record, self.1) {
+            writeln!(f, "  transfer:     {transfer}")?;
         }
         if let Some(unresolved) = unresolved(record) {
             writeln!(f, "  unresolved:   {unresolved}")?;
@@ -173,6 +189,20 @@ pub fn outcome(record: &MoveRecord) -> &'static str {
     }
 }
 
+/// How far a move's volumes have got and when that last grew, at
+/// `now_unix_ms`, while they're carried (#3178): `the source is hashing
+/// the volumes: 5.0 GiB and 340 entries read; last grew 20s ago`.
+pub fn transfer_line(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
+    let transfer = record
+        .transfer
+        .as_ref()
+        .filter(|_| record.phase == MovePhase::SourceFenced)?;
+    let ago = super::apply_wait::human_duration(std::time::Duration::from_millis(
+        now_unix_ms.saturating_sub(transfer.grew_at_unix_ms),
+    ));
+    Some(format!("{}; last grew {ago} ago", transfer.describe()))
+}
+
 /// What's still open about a move, if anything.
 pub fn unresolved(record: &MoveRecord) -> Option<String> {
     use MovePhase::*;
@@ -198,6 +228,10 @@ pub fn unresolved(record: &MoveRecord) -> Option<String> {
         Prepared => format!(
             "waiting for {} to stop and fence the replica",
             record.source
+        ),
+        SourceFenced if record.carries_volumes => format!(
+            "waiting for {} to copy the volumes from {}",
+            record.target, record.source
         ),
         SourceFenced | StateReady => "waiting for activation".to_string(),
         ActivationAuthorised => format!("waiting for {} to start the replica", record.target),
@@ -233,4 +267,132 @@ pub fn render_moves(moves: &[MoveRecord]) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meat::NodeId;
+    use crate::meat::types::AppId;
+    use crate::moves::{MoveCause, MoveId, Replica, Transfer, TransferStage};
+
+    fn fenced(transfer: Option<Transfer>) -> MoveRecord {
+        MoveRecord {
+            id: MoveId(4),
+            replica: Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            source: NodeId("node-1".into()),
+            target: NodeId("node-3".into()),
+            mode: MoveMode::Cold,
+            epoch: 3,
+            spec_fingerprint: "v1".into(),
+            phase: MovePhase::SourceFenced,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            sized_volumes: false,
+            requested_by: "alice".into(),
+            cause: MoveCause::Operator,
+            requested_at_unix_ms: 1_000,
+            changed_at_unix_ms: 1_000,
+            imported_bytes: 0,
+            imported_entries: 0,
+            transfer,
+            restore: None,
+            reason: None,
+            stopped_in: None,
+        }
+    }
+
+    /// #3178: while the source hashes, the status says so, with its counts
+    /// and when they last grew, instead of "waiting for activation" for
+    /// hours.
+    #[test]
+    fn a_move_whose_source_hashes_shows_how_far_it_is() {
+        let hashing = Transfer {
+            stage: TransferStage::Hashing,
+            bytes: 5 << 30,
+            entries: 340,
+            attempt: 1,
+            started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
+            grew_at_unix_ms: 100_000,
+        };
+        assert_eq!(
+            Shown(fenced(Some(hashing)), 120_000).to_string(),
+            "m4 default/db-0: node-1 -> node-3, in progress; the source still owns it\n\
+             \x20 phase:        source-fenced\n\
+             \x20 epoch:        3\n\
+             \x20 requested by: alice\n\
+             \x20 transfer:     the source is hashing the volumes: 5.0 GiB and 340 entries \
+             read; last grew 20s ago\n\
+             \x20 unresolved:   waiting for node-3 to copy the volumes from node-1\n"
+        );
+    }
+
+    /// The copy and the gap between the two read the same way.
+    #[test]
+    fn the_copy_and_the_end_of_the_hash_show_too() {
+        let line = |stage, bytes, entries| {
+            let record = fenced(Some(Transfer {
+                stage,
+                bytes,
+                entries,
+                attempt: 1,
+                started_at_unix_ms: 1,
+                hashing_started_at_unix_ms: None,
+                grew_at_unix_ms: 100_000,
+            }));
+            transfer_line(&record, 400_000).unwrap()
+        };
+        assert_eq!(
+            line(TransferStage::Hashed, 5 << 30, 1),
+            "the source has hashed the volumes (5.0 GiB in 1 entry); the copy hasn't started; \
+             last grew 5m ago"
+        );
+        assert_eq!(
+            line(TransferStage::Copying, 1 << 30, 12),
+            "the target is copying the volumes: 1.0 GiB and 12 entries written; last grew 5m \
+             ago"
+        );
+    }
+
+    /// #3175: a transfer that started again says so, rather than seeming
+    /// to go back.
+    #[test]
+    fn a_transfer_that_started_again_says_which_attempt() {
+        let record = fenced(Some(Transfer {
+            stage: TransferStage::Copying,
+            bytes: 1 << 20,
+            entries: 2,
+            attempt: 2,
+            started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
+            grew_at_unix_ms: 100_000,
+        }));
+        assert_eq!(
+            transfer_line(&record, 100_000).unwrap(),
+            "the target is copying the volumes (attempt 2, from zero): 1.0 MiB and 2 entries \
+             written; last grew 0s ago"
+        );
+    }
+
+    /// Before the leader has heard of either stage, and once the move has
+    /// left source-fenced, there's no transfer line.
+    #[test]
+    fn no_transfer_line_before_the_transfer_or_after_it() {
+        assert_eq!(transfer_line(&fenced(None), 5_000), None);
+        let mut done = fenced(Some(Transfer {
+            stage: TransferStage::Copying,
+            bytes: 1,
+            entries: 1,
+            attempt: 1,
+            started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
+            grew_at_unix_ms: 1,
+        }));
+        done.phase = MovePhase::StateReady;
+        assert_eq!(transfer_line(&done, 5_000), None);
+    }
 }

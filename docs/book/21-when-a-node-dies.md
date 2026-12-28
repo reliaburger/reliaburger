@@ -1,9 +1,10 @@
 # When a Node Dies
 
-<!-- Draft: written PR by PR through 0.4.2 (#2114, #2115). So far: the
-opening, the writer lease, restore onto any node and the clean-machine
-restore; the standby copy, failover and rehearsals follow with their
-groups. -->
+<!-- Draft: written PR by PR through 0.4.2 (#2114, #2115). Spike F1 added the
+opening and the writer lease's design; group 4's first PR adds the lease in
+the product and the paused-VM measurement; group 3 adds the standby copy and
+group 2 restore onto any node; group 7 the clean-machine restore. Failover
+and rehearsals follow with their groups. -->
 
 The PostgreSQL on node-3 was doing fine until somebody tripped over node-3's
 power lead. Now what?
@@ -158,11 +159,13 @@ nodes run the app, that no node runs it past its own lease, and that when a
 failover commits, the old home's lease is over by its own clock. Then the
 faults stop, and the app has to end up running on exactly one node.
 
-The pieces the product will use are small pure functions:
-`WriterLease::grant` and `WriterLease::allows` for the owner,
-`should_fail_over` for the leader, and `required_margin_us` for the bound.
+The pieces the product uses are small pure functions:
+`WriterLease::grant` and `WriterLease::allows` for the lease,
+`should_fail_over` for the leader, and `required_margin` for the bound.
 Pure functions again, as in Chapter 20, because a function of its inputs is
-one you can run a hundred thousand times with made-up clocks.
+one you can run a hundred thousand times with made-up clocks. They started
+life inside the model; the next section moves them into the product and
+points the model at the product's copies.
 
 The interesting tests are the ones that fail. The model has a switch for
 each part of the design, and the tests turn each one off and expect a
@@ -192,24 +195,788 @@ margin keeps the leases apart, and 10 ms less doesn't, at every drift from
 
 F1 said yes. That's the go.
 
+## The lease in the product
+
+The spike's model proved a design. Group 4's first job was to build that
+design into four places that already existed: the workload owner, Bun, the
+leader and the placement reconciler. The pure pieces live in
+`src/moves/writer_lease.rs`, and each of the four calls them.
+
+### The owner: a lease on the command line
+
+The workload owner is a `bun __process-owner` process that Bun starts for
+every workload, once, and that runs until the workload has gone. Chapter 1
+built it, and every command runc runs starts under one, the long-lived
+`runc run` launcher included, so the same code fences a host process and a
+container. The owner gets its lease the moment
+it starts, as an argument:
+
+```text
+bun __process-owner --directory ... --generation ... --writer-lease-ns 81234567890123
+```
+
+Why not in its record, `owner.json`, with everything else it starts from?
+Because that file is on disk, and the lease must not be. The record does
+carry one new flag, `writer_lease: true` in the workload's `OciSpec`, which
+says "this workload runs under a lease". A flag is safe to keep on disk: it
+says what kind of workload this is, not how long it may run. An owner whose
+spec carries the flag and that got no lease refuses to start the workload at
+all. It marks the launch cancelled and exits, and no user code ever runs.
+
+Once running, the owner asks one question on every turn of its loop:
+
+```rust
+pub fn verdict(&self, now_ns: u64) -> OwnerVerdict {
+    let kill_at = self.expires_ns.saturating_sub(nanos(KILL_BUDGET));
+    let stop_at = self.expires_ns.saturating_sub(nanos(STOP_BUDGET));
+    if now_ns >= kill_at {
+        OwnerVerdict::Kill
+    } else if now_ns >= stop_at {
+        OwnerVerdict::Stop { kill_at_ns: kill_at }
+    } else {
+        OwnerVerdict::Run {
+            look_by_ns: stop_at.min(now_ns.saturating_add(nanos(OWNER_CHECK_EVERY))),
+        }
+    }
+}
+```
+
+Ten seconds before expiry the owner sends the app its stop signal; five
+seconds before, it sends SIGKILL to whatever is left. `saturating_sub` is
+Rust's subtraction that stops at zero instead of wrapping round: in C,
+`3 - 10` on an unsigned type is a number near four billion billion, and a
+lease that started near zero would look like it had years to run. Rust
+panics on that overflow in a debug build, and a lease check that panics is
+no better, so the code says what it means instead.
+
+`OwnerVerdict` is an enum whose variants carry data. `Stop` carries the time
+to kill at, and `Run` the time to look again. Go would return a struct with
+a kind field and some fields that mean nothing for some kinds; in Rust, a
+`Run` simply has no `kill_at_ns` to misread, and a `match` that forgets the
+`Kill` case doesn't compile.
+
+The owner sleeps between turns, waiting for a client or its child, so
+`look_by_ns` caps the sleep. It's never more than a second, for a subtle
+reason: the sleep is measured on `CLOCK_MONOTONIC`, which stops during a
+suspend, and the lease on `CLOCK_BOOTTIME`, which doesn't. A machine that
+suspended with 50 seconds left on a sleep would otherwise wake and sleep out
+the rest of it, lease or no lease.
+
+Bun reaches a running owner over its control socket, the one `relish exec`
+already uses. Two new requests join `status`, `exec` and `terminate`:
+`lease`, which extends the expiry and never shortens it, and `revoke`, which
+ends it at once, for good. The owner refuses both for a workload that started
+without a lease. That one is deliberate: a lease that could begin after the
+start would let the leader count a home as fenced at a time when its owner
+was still running it unfenced. It's also why declaring a standby on a
+running app rolls each of its replicas once: the replica that was running
+had no lease, and the one that replaces it starts under one.
+
+An extension names its epoch as well as its expiry, and the owner takes only
+its own. A replica's ownership epoch moves when a move or a failover hands it
+to a node, so two instances of one replica on one node (one being replaced,
+one replacing it) never take each other's lease. The owner learns its epoch
+the same way it learns its expiry, from its command line:
+`--writer-lease-epoch` beside `--writer-lease-ns`.
+
+What if the owner itself dies? It's small and it raises its workload's OOM
+score above its own, but the kernel can still kill it, and then nothing would
+stop the workload before its lease ran out. So on Linux the owner arms a
+*parent-death signal* for a leased workload, `prctl(PR_SET_PDEATHSIG,
+SIGKILL)`, in the forked gate just before `exec`: when the owner dies, the
+kernel kills the workload. It runs in the narrow window between `fork` and
+`exec`, so Rust makes us say `unsafe`: only async-signal-safe calls are
+allowed there, and the compiler can't check which calls those are.
+
+That covers a host process, and nothing else. For a container the owner's
+child is `runc run`, not the container: the signal kills runc, and the
+container's init, which runc reparents to whoever is left, carries on. A
+test showed it (#3269): SIGKILL the owner of a leased container with Bun
+gone, and ten seconds later the container's shell was still running.
+
+We looked at three ways to close it. The container's own init could watch
+the owner through a pidfd, but that means our code as PID 1 in every
+image, which may not even have a libc to run it. The container could join
+a PID namespace whose init dies with the owner, since the kernel kills a
+whole namespace when its init goes; but runc records the PIDs it sees, and
+from inside a namespace of its own it would record the wrong ones for every
+later `runc kill`. The third uses what already holds every process a
+container starts, whatever it forks: its cgroup.
+
+So the owner forks a *guardian* before it starts a leased workload. The two
+share a pipe, and only the owner holds the writing end:
+
+```rust
+let (guardian_end, owner_end) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+match unsafe { nix::unistd::fork() }? {
+    nix::unistd::ForkResult::Child => {
+        drop(owner_end);
+        watch(guardian_end.as_raw_fd(), &kill_file, &oom_file)
+    }
+    nix::unistd::ForkResult::Parent { .. } => { /* keep owner_end */ }
+}
+```
+
+The guardian reads from the pipe and waits. However the owner dies, by a
+clean exit, a panic or SIGKILL, the kernel closes its descriptors, the read
+returns end of file, and the guardian writes `1` to the container's
+`cgroup.kill`, which SIGKILLs every process in the cgroup and below it.
+`watch` returns `!`, Rust's *never* type: the compiler knows the child
+branch never falls through into code that only the owner should run, and it
+can't, since `watch` ends with `_exit`. `O_CLOEXEC` keeps the writing end
+out of `runc` and everything it starts, or the container itself would hold
+the pipe open. The guardian moves to a session of its own, so a signal to
+the owner's process group doesn't reach it, closes every other descriptor
+it inherited, so the owner's lock goes when the owner does, and asks the
+OOM killer to take it last.
+
+When the workload goes the ordinary way, the owner's retirement kills every
+child it has before it publishes the workload as retired, the guardian
+included. A guardian can't outlive its generation and kill the next one's
+cgroup by mistake, which is the one thing a fence must never do to a
+healthy app.
+
+Review then asked who guards the guardian, and found three holes.
+
+The guardian is a process too, and the owner wasn't watching it. Now the
+owner, which is its parent, checks it on every turn of its loop, and forks
+a new one the moment it's gone. If it can't, it ends the lease, and the
+workload is killed rather than left to run unfenced.
+
+The guardian also sat next to the owner, in the cgroup of Bun's systemd
+unit. `KillMode=process` keeps the owners alive when Bun's unit stops, but
+`systemctl kill`, an operator's `cgroup.kill` or `memory.oom.group` kill a
+cgroup as a unit, owner and guardian together, and then the container runs
+to the end of its lease. So the owner moves each guardian into the root
+cgroup, which no unit's kill reaches, and refuses to start the workload if
+it can't. The test moves an owner into a cgroup of its own and kills that
+cgroup: the container dies with it.
+
+And the fence was silent when it couldn't work. On cgroup v1, or a kernel
+before 5.14, there is no `cgroup.kill`; the guardian's write would fail and
+it would exit, having fenced nothing. Now Bun checks the container's
+`cgroup.kill` once the container is running, and refuses it, saying why, if
+it's missing; the owner checks again on every turn. A rootless node gives
+its containers no cgroup at all, so it refuses an app with a standby up
+front (#3284 tracks giving it one).
+
+### Bun: a book, and a gate
+
+Bun keeps its leases in a `LeaseBook`: for each standby-protected replica
+the council places on this node, its ownership epoch and its lease. The
+placement reconciler tells the book what's placed here after every poll, the
+renewal loop applies the leader's answers, and a start of a protected
+workload asks the book for an expiry to hand the owner.
+
+That's three tasks sharing one map, and the book is a single value for the
+whole process:
+
+```rust
+pub fn book() -> &'static LeaseBook {
+    static BOOK: OnceLock<LeaseBook> = OnceLock::new();
+    BOOK.get_or_init(LeaseBook::default)
+}
+```
+
+`OnceLock` is the standard library's run-once cell, Go's `sync.Once` and the
+value it guards in one type. The `'static` lifetime says the reference lives
+as long as the program, so any task can keep it. Inside, the map sits behind
+a `std::sync::Mutex`, not Tokio's. The project's rule is to use the
+standard mutex only where nothing holds it across an `.await`, and every
+method here takes the lock, changes one entry and returns. The guard
+releases the lock when it goes out of scope, so there's no `unlock` to
+forget.
+
+A fresh Bun has an empty book, so it starts no protected workload until the
+leader has both placed the replica here and granted its lease. That is the
+F1 rule "never from a checkpoint alone", made structural: the checkpoint
+isn't consulted at all. The reconciler holds a protected app back, with one
+line in the journal ("waits for its writer lease"), until the renewal loop
+has a grant. And the runtime's start asks the book again, so a restart after
+a crash goes through the same gate.
+
+The renewal loop runs on its own task, every 10 seconds, or every second
+while a protected replica has no lease. It reads the boot clock *before* it
+sends:
+
+```rust
+let sent_ns = boot_clock_ns();
+let request = WriterRenewRequest { node_id: node_name.to_string(), replicas };
+match link.renew(request).await {
+    Some(answer) => book.apply(&answer, sent_ns),
+    None => Vec::new(),
+}
+```
+
+Swap those two lines and you have the spike's mutant m3, a lease that runs
+from the answer's arrival. Each grant becomes an extension for the owners of
+that replica's running instances. Only one kind of refusal becomes a
+revocation, which kills at once: "this replica is failing over, or has". A
+replica scaled in, rescheduled or moved by a planned move is refused too,
+but the reconciler stops it with its full grace, as it always has, and the
+lease nobody renews any more puts a bound on how long that takes. Killing a
+database mid-write because the renewal happened to beat the placement poll by
+a second would be a strange thing for a fence to do.
+
+The race can go the other way too. Suppose the placement poll hears of the
+failover first and takes the replica out of the book. The renewal loop would
+stop asking for it, never hear "failed over", and the thawed home would stop
+with its full grace, on a clock that didn't count the pause. So a replica
+taken away while its lease still runs stays in the book, unplaced, for one
+more renewal: nothing can start under it, but the leader's answer still
+reaches its owner.
+
+Whatever the refusal, the book drops its own copy of the lease, even when it
+leaves the running replica alone. Otherwise a crash and restart a second
+later would start the replica again under a lease the leader has just said
+this node shouldn't hold. And a refusal can say something the placement poll
+can't: that the council's epoch is now *lower* than the one the book holds.
+That happens after `relish council recover --force`, or a restore from a
+backup. The book ignores a lower epoch from the poll, since normally that
+means a stale answer, so it follows the leader's refusal instead, and the
+next renewal leases the replica at the epoch the council has now.
+
+### The leader: memory per term, shared with the failover address
+
+The leader answers `POST /v1/moves/writer-leases/renew` after a leadership
+proof that starts after the request arrived, and grants each replica only to
+the node the council places it on, at its epoch. Then it writes down when it
+granted, in memory: the failover decision needs that, and only the leader
+that granted knows it.
+
+The failover address of 0.4.0 keeps exactly this memory for its holders, in
+`AddressContacts`, and the spike recommended we not write a third copy (Onion's
+`ConsumerContacts` is the first). So the part both need moved into
+`src/council/term_contacts.rs`:
+
+```rust
+pub trait Answered {
+    fn answered_at(&self) -> Instant;
+}
+
+pub struct TermContacts<K, V> {
+    term: Option<u64>,
+    leader_since: Option<Instant>,
+    answered: BTreeMap<K, V>,
+}
+```
+
+`TermContacts<K, V>` is generic: the address side keys it by node and stores
+a node's whole report, the writer lease keys it by replica and stores just
+the time. `Answered` is a trait, Rust's version of a Go interface, with one
+difference that matters here: a type implements a trait on purpose, with an
+`impl` block, instead of by having the right method names. The writer lease
+stores a bare `Instant`, so this file implements `Answered` for the standard
+library's `Instant` type, which Rust allows because the trait is ours. The
+methods of `TermContacts` are only available where `K: Ord, V: Answered`;
+the compiler checks that bound where the code is written, not when someone
+first calls it with the wrong type, which is what Python duck typing would
+give you.
+
+The rule it enforces is the one from Chapter 3: a new term forgets every
+contact and counts silence from the takeover, so a new leader can fail over
+later than a leader with full memory would, never sooner. The flip side is
+that leaders changing faster than every 80 seconds delay a failover, since
+each one starts counting again. That's safe, and it goes next to the
+downtime bound `relish inspect` shows.
+
+On top, `WriterContacts` keeps the failovers it's committing, and refuses
+renewals of those replicas until the outcome is known. A refusal of that
+kind revokes the home's lease, so a failover that then fails to commit has
+still stopped the app. We accept that: it's the safe side, and a home whose
+renewals the leader couldn't answer for 80 seconds was in trouble anyway.
+
+Review caught an ordering bug here before anything used it. The first
+version of the handler read the placement, then took the contacts lock and
+granted. A failover that committed between the two would leave the handler
+granting the old home, from a placement that was no longer true, a lease a
+minute past the failover. Now the placement is read *under* the lock, by
+`renew_locked`, and a failover holds the same lock from its start to its
+end:
+
+```rust
+let mut contacts = contacts.lock().await;
+contacts.observe_term(term, Instant::now());
+let views = read().await;
+```
+
+`read` is a closure that returns a future, so `renew_locked` takes it as two
+type parameters, `F: FnOnce() -> Fut` and `Fut: Future<Output = ...>`.
+Holding a Tokio mutex across that `.await` is allowed (the standard
+library's must never be, because its guard blocks a whole thread), and
+here it's the point.
+The failover's side is `try_begin_failover`, which checks the silence and
+starts refusing in one call, under the lock. Part (b) must then write the
+failover, wait until this node has applied it, and only then call
+`finish_failover`. Two tests interleave the two both ways: a failover that
+arrives while a renewal is reading waits, then finds the home just renewed;
+a renewal that queues behind a failover reads the placement it committed and
+is told "failed over".
+
+### A council that comes back from a backup
+
+Counting from the takeover protects a new leader from silences it didn't
+see. It doesn't protect it from *grants* it didn't see, and one kind of
+leader can't see them at all: the first leader of a council that
+`relish council recover` rebuilt, from a backup or with `--force` (#3285).
+Recovery throws away the lost council's Raft history. If that council failed
+an app over after the backup was taken, the restored state still places the
+app on its old home, and the node that council promoted is still running
+it, under a lease the restored state knows nothing about. Grant the old
+home a lease at once and there are two writers for up to a minute.
+
+The fix is the same wait a failover makes. Every recovery records itself
+in the restored state, in `enter_recovery_epoch`, which both recovery paths
+already call:
+
+```rust
+self.recovered_council = Some(crate::moves::writer_lease::RecoveredCouncil {
+    recovery_epoch: self.recovery_epoch,
+    at_unix_ms: /* the wall clock, for people to read */,
+});
+```
+
+While that's there, the leader refuses every grant until it has led for a
+lease plus the margin, 80 seconds, measured from `leader_since`, the same
+takeover instant `TermContacts` already keeps for silences:
+
+```rust
+pub fn recovery_hold(&self, recovered: Option<&RecoveredCouncil>, now: Instant)
+    -> Option<Duration> {
+    recovered?;
+    let Some(since) = self.granted.leader_since() else {
+        return Some(RECOVERY_GRANT_HOLD);
+    };
+    let held = now.saturating_duration_since(since);
+    (held < RECOVERY_GRANT_HOLD).then(|| RECOVERY_GRANT_HOLD - held)
+}
+```
+
+`recovered?` is the `?` operator on an `Option` instead of a `Result`: if
+`recovered` is `None`, the function returns `None` there and then. And
+`bool::then` turns a condition into an `Option`, running the closure only
+when it's true. Neither clock is the wall clock, which can jump: the
+recovery time is kept only so a person can read it.
+
+The refusal, `RecoveryHold`, says how long is left and doesn't revoke. The
+old home's lease just runs out, and its owner stops the app as it would
+for any unrenewed lease. A replica that would have been refused anyway is
+refused for that reason, so a failover's "you've been failed over" still
+reaches its old home and still kills.
+
+Once a leader has held for the whole 80 seconds, the next renewal tells the
+handler, and it writes `RecoveryGrantHoldServed` to clear the record. Until
+that's committed, every new leader holds again from its own takeover: it
+can't know how long its predecessor held. That's the same trade as the
+silence rule, waiting longer and never less. The write names the recovery
+epoch it's for, so one left over from an older recovery clears nothing.
+
+Each leader asks for that write once: `WriterContacts` remembers it asked,
+and forgets on a new term or when the write fails, so a busy cluster
+doesn't send one per renewal until the first commits.
+
+The cost is that every app with a standby stops for a while after any
+recovery, even one where nothing failed over: for the hold, then for its
+own start. A recovery is rare and already an outage, so that's an easy
+price for never having two writers.
+
+The hold has one assumption, and review found where it breaks: it assumes
+the lost council has stopped. `recover --force` on one side of a partition
+leaves the old majority alive on the other, still renewing the node it
+promoted. Waiting doesn't help there, because those leases never run out.
+
+### Two councils at once
+
+So now there are two councils, both with a quorum, both sure they lead. Can
+a node tell them apart? It can, because the recovery already numbered them.
+`enter_recovery_epoch` bumps `DesiredState::recovery_epoch` on every
+recovery, and the move fence and the gossip leader hints already use it to
+tell councils apart. The old council is at the epoch it had; the recovered one is
+one higher. All we have to do is put the number on the wire (#3294).
+
+Every answer names the leader's epoch, and every renewal names the newest
+the node has heard:
+
+```rust
+pub struct WriterRenewRequest {
+    pub node_id: String,
+    pub replicas: Vec<ReplicaGrant>,
+    #[serde(default)]
+    pub recovery_epoch: u64,
+}
+```
+
+`#[serde(default)]` lets a request without the field parse as epoch 0, the
+epoch a council no recovery started is at. We don't need it for
+compatibility (there's none before 1.0); it just makes 0 mean what it
+already means.
+
+Three rules use the number, one per party:
+
+- **Bun's `LeaseBook`** remembers the newest epoch it has had an answer
+  from, and ignores every answer from an older one, grants and refusals
+  alike. It doesn't revoke the old council's lease: it simply stops
+  extending it, so the lease runs out on its own.
+- **The workload owner** remembers the newest epoch it has taken an
+  extension from, starting with the lease it was launched under, and
+  refuses one from an older council. Bun forgets everything when it
+  restarts; the owner doesn't, because it outlives Bun. That's condition 1
+  of the spike again: the part that must hold is the part that survives.
+- **The old leader** refuses every replica in a renewal that names a newer
+  epoch than its own, with `OlderCouncil`, and records nothing. The node
+  would ignore its grant anyway. The refusal is there so the old council's
+  own logs say what happened, and so it doesn't count that node as served.
+
+The book holds the two locks in one order, the epoch first and then the
+entries, for the whole of `apply`:
+
+```rust
+pub fn apply(&self, answer: &WriterRenewAnswer, sent_ns: u64) -> Vec<LeasePush> {
+    let mut newest = self.recovery_epoch_lock();
+    if answer.recovery_epoch < *newest {
+        return Vec::new();
+    }
+    *newest = answer.recovery_epoch;
+    // ... grants and refusals, as before
+}
+```
+
+`self.recovery_epoch_lock()` returns a `MutexGuard<'_, u64>`, and `*newest`
+reads or writes the number through it. The guard lives until the end of the
+function, so no other answer can raise the epoch between the check and the
+grants. It's a `std::sync::Mutex`, not tokio's: `apply` never awaits, and
+the book is shared by synchronous code in the runtime too.
+
+Why ignore the old council's refusals as well as its grants? Because a
+recovered council placed the app somewhere, and that's now the truth. If the
+old council failed the app over and says "you've been failed over", the
+revocation would kill an app the recovered council placed here, and go on
+killing it at every renewal for as long as the partition lasts.
+
+A property test, `a_node_never_holds_an_old_councils_grant_after_the_new_ones`,
+drives both councils' real `answer_renewal` against one node's real
+`LeaseBook` and `OwnerLease`, with answers delayed and reordered, the old
+council failing the app over, the new one's hold ending, and Bun
+restarting. It checks three things after every answer: the book never takes
+an old grant once it has seen the new council, the owner never extends by
+one once it has taken a newer grant, and the old council never grants a
+node that names the new one. Switch off the owner's check and the test
+finds the Bun restart that breaks it.
+
+What the epoch can't do is reach a node that never hears from the recovered
+council. The node the old council promoted, cut off on the old side, keeps
+writing under the old council's leases, and the recovered council will grant
+the old home once its hold is over. Nothing in either council can stop
+that; only stopping the old voters does. So the manual still says to stop
+them, or cut them off from the workers, before `recover --force`. The epoch
+closes the case where a node can reach both.
+
+### The model runs the product
+
+The model used to carry its own copies of the lease rules. Now it calls the
+product's: `WriterLease::grant` and `allows`, `required_margin`,
+`grant_decision` for the leader's answer, `WriterContacts` for its memory,
+with each node's microsecond clock mapped onto an `Instant`, and
+`should_fail_over`. A change to any of them runs through every fault the
+spike threw at its own copies.
+
+To check that the wiring catches something, we broke the product code four
+ways, one at a time, and ran the model against each:
+
+| The product code, broken | The model tests that fail |
+|---|---|
+| `should_fail_over` waits the lease alone, no margin | 4, both proptests among them |
+| `WriterLease::allows` lets the app run until expiry, not 10 s before | 8, both proptests and five directed tests |
+| `WriterContacts::silence` trusts a silence from before the takeover | 4, both proptests among them |
+| `grant_decision` ignores the placement altogether | 4, both proptests among them |
+| `grant_decision` ignores only the epoch | none |
+
+The last line is worth a moment. The model's leader still refuses any node
+the council doesn't place the app on, and with that check in place, a
+renewal at a stale epoch from the right node never put two writers on the
+data in any run. The epoch check stays anyway: a node's assignment can lag
+the council's, and a lease at an old epoch should never be one Bun could
+mistake for the current one. `the_leader_grants_only_the_placed_home_at_its_epoch`
+is the test that holds it.
+
+The fifth of the spike's mutants, a lease counted from the answer's arrival,
+lives in the renewal loop, which the model doesn't run. Its unit test,
+`a_grant_runs_from_before_the_send`, reads the boot clock either side of a
+renewal and checks the expiry falls in between.
+
+## A paused VM's clock
+
+The spike left one question open
+([#3251](https://github.com/reliaburger/reliaburger/issues/3251)): does a
+guest's `CLOCK_BOOTTIME` count while its hypervisor has paused it? If it
+doesn't, a home frozen past its lease wakes up believing it still has time.
+
+So we measured. A small static C program in a busybox initramfs prints the
+guest's boot, monotonic and wall clocks once a second. QEMU booted it, the
+QMP monitor's `stop` paused the whole guest for 90 seconds (longer than the
+lease) and `cont` resumed it, and we compared the guest's clocks either side
+of the gap:
+
+| Hypervisor | The guest's clocks across a 90 s pause |
+|---|---|
+| QEMU 10.2 with KVM, arm64, defaults | all three stopped: the guest lost the 90 s |
+| QEMU 10.2 with KVM, `-cpu host,kvm-no-adjvtime=on` | all three counted: +90.1 s |
+| QEMU 11.1 with HVF on macOS (Apple silicon) | all three stopped |
+
+So the answer is no, by default. QEMU on arm64 holds the guest's virtual
+counter still over a pause on purpose, so the guest doesn't see its time
+jump, and that takes `CLOCK_BOOTTIME` with it. We had no x86 host to measure;
+x86 guests read kvmclock, which QEMU also saves when it stops a guest and
+restores when it resumes it, so we expect the same there. A paused home wakes
+with its lease frozen at what was left.
+
+The guard is the leader's next answer. The frozen home's renewal loop fires
+within ten seconds of the thaw, by its own frozen clock, and the leader,
+which failed the app over long ago, refuses it with "failed over". That
+refusal revokes the lease, and the owner kills the app at once. So a thawed home writes for at most a renewal
+interval plus a round trip, when it can reach the leader, and for at most
+the rest of its lease, up to a minute, when it can't. Those writes land on its
+diverged copy, which the old home keeps aside.
+
+What would close the gap entirely? A clock the guest can't stop. The guest
+has none of its own, by design: the hypervisor owns time. `kvm-no-adjvtime`
+on arm64 makes the guest's clocks count through a pause, and we say so in the
+manual; on the hardware lane there's no hypervisor to pause anything.
+
 ### What the lease can't promise
 
-Two honest limits.
+Two honest limits, and one rule.
 
 A council without quorum for about 40 seconds stops every standby-protected
 app. The home can't tell "I'm cut off" from "nobody can answer me", and
 stopping is the only safe guess. Raft elections take seconds, so only a real
 outage hits it.
 
-And the lease assumes the home's clock counts while the home is paused. Pause
-a whole VM in its hypervisor and its boot clock may stop with it; thaw it
-after the standby has taken over, and it wakes up with time left on its lease
-and writes until it runs out. The model shows both sides of that:
+And the lease assumes the home's clock counts while the home is paused. It
+doesn't, as the measurement above shows: a thawed VM writes until its next
+renewal is refused. The model shows both sides of that:
 `a_vm_whose_clock_stops_while_frozen_breaks_the_lease`, and with a clock that
 counts, an overlap of just the kill itself. Those writes land on the old
 home's copy, which we keep aside rather than delete, but they're writes a
-client was told had succeeded. Measuring what a paused QEMU guest's clock
-really does is on group 4's list.
+client was told had succeeded. The same goes for `relish volumes failover
+--yes`, which skips the lease wait on an operator's word that the node is
+off: "off" has to mean "not paused" as well.
+
+And the lease fences one container: the app's own. An init container or a
+sidecar mounts the same volumes, and nothing leases it, so `relish apply`
+refuses either on an app with a standby. The app's main container is its
+only writer.
+
+## A copy that knows how old it is
+
+Back to node-3's PostgreSQL. Before anything can fail over, there has to be
+something to fail over *to*: a second node holding a recent copy of the
+volume. The app asks for one with a table and a single number.
+
+```toml
+[app.db]
+image = "postgres:17"
+
+[[app.db.volumes]]
+path = "/var/lib/postgresql/data"
+size = "10Gi"
+
+[app.db.standby]
+max_loss = "5m"
+```
+
+`max_loss` is the data-loss window: how many minutes of recent writes the app
+accepts to lose if its node dies. That's the whole interface. We thought hard
+about a second number, a `max_downtime`, refused at apply time when the
+cluster couldn't meet it, and decided against it. Downtime depends on things
+we don't control (how long the image takes to pull onto the standby, how long
+PostgreSQL takes to replay its WAL), and a promise a slow disk can break is
+worse than no promise. So the app states what it can afford to lose, the
+copy runs every half of that, and `relish inspect` will *compute* the
+downtime bound and show it, without promising it.
+
+The window is a newtype, `MaxLoss(Duration)`, and it parses itself:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct MaxLoss(Duration);
+```
+
+Chapter 18 met `try_from = "String"` with `StopSignal`: serde reads the
+value as a `String` and hands it to our `TryFrom<String>`, which here parses
+`"5m"` and checks it's between a minute and a day. So a config with
+`max_loss = "10s"` fails to *parse*, with the field's line, and no `AppSpec`
+ever holds a window we can't keep. Once the type exists, its rules can't be
+skipped.
+
+Declaring a standby restarts the app once, and that took a decision. The
+copy needs nothing from the running replica, and the first version left
+`[standby]` out of what a node receives, so declaring one restarted
+nothing. But the writer lease from earlier in this chapter is enforced by
+the workload owner, and an owner only takes a lease for a workload it
+*started* leased: a replica already running when the standby was declared
+would run unfenced. So a node's share of the app now says "this app is
+standby-protected", with the window normalised away, and that's part of the
+version a rollout compares. Adding or removing a standby rolls each replica
+once; moving `max_loss` from five minutes to ten rolls nothing.
+
+Some apps can't have a standby at all, and the spec alone says which. A
+standby copies one replica's volumes, so an app with three replicas, a daemon
+set or an autoscaler is refused; apps with replicas usually replicate their
+own data anyway. So is an app with a host-path volume, whose data was never
+ours to copy, and one with no managed volume, which has nothing to copy. One
+rule needs the cluster: the volumes must be on Btrfs. A Btrfs snapshot is a
+consistent cut of a volume that's still being written, which is the only kind
+of copy worth having of a running database; copying a live directory file by
+file gets you torn files. The leader holds every node's capability report,
+so it refuses the apply when no node has Btrfs volumes, or when the app
+already runs on a node that hasn't, and the scheduler only places such an
+app where the volumes are on Btrfs. Every appliance node is.
+
+### The record
+
+The leader keeps one `StandbyRecord` per app in the council: the home (where
+the app runs), the standby node, the newest complete cut the standby holds,
+and a phase.
+
+```rust
+pub enum StandbyPhase {
+    Seeding,
+    Current,
+    Lost,
+}
+```
+
+The plan had four states: seeding, current, *stale* and lost. Only three are
+stored. A stale standby is a current one whose cut has grown older than
+`max_loss`, and nothing happens in the cluster to make it so; time just
+passes. If the leader wrote "stale" into Raft, every reader would see the
+verdict as of the last write, and there'd be a window where the record said
+current and the clock said stale. So `StandbyRecord::state(now, max_loss)`
+computes it on read, and every reader gets the verdict for the clock it
+holds.
+
+Each assignment also gets a **generation**. A new node, a new home after a
+move, or a new ownership epoch starts a new one, and every cut names the
+generation it was received for. This is the move record's epoch idea from
+Chapter 20 again: a slow node's report of a cut for an assignment that's
+since been replaced arrives, names generation 1, finds the record at
+generation 2, and changes nothing.
+
+The first version counted generations per app, from 1. Review found the
+hole straight away: drop `[standby]` from the app and add it back (or
+delete the app and apply it again) and the new record starts at generation 1
+too, so a cut the old standby reported late lands on the new record as if
+it had received it. So the counter is cluster-wide now,
+`Standbys::last_generation`, like the move ids, and it never goes back. The
+same review moved the record into the app's lifetime: deleting the app, or
+applying it without `[standby]`, forgets the record in the same Raft entry,
+so there's no five-second window in which the old record still says
+"current".
+
+The record is also tied to the replica it copies: its ordinal, its home, and
+its *ownership* epoch from Chapter 20. The council admits an assignment, and
+every cut for it, only while desired state still places that ordinal on that
+home at that epoch. Any change of epoch re-seeds, even when the replica comes
+back to the same node (a cancelled move hands it back at a new epoch): the
+leader can't tell a volume that came back untouched from one that didn't,
+and a full send is the price of never building on a cut of someone else's
+data.
+
+And cuts are ordered by a sequence number, not by the clock. Each cut says
+when the home took it, which is where the copy's age comes from, but the
+home's clock is the home's. Order cuts by it and a home whose clock jumps a
+day ahead records one cut "from tomorrow" and every honest cut after it is
+refused as older. So the sequence orders them, and when the leader records a
+cut it clamps the time it was taken to its own clock: a home running fast
+can't make its copy look fresher than the moment the leader heard of it.
+
+### Where the standby goes
+
+Picking the node is a pure function, `standby::place::choose`, which makes it
+easy to test. It filters, in order: another node than the home, ready,
+carrying the app's required labels, with Btrfs volumes, not cordoned or
+retired. Each filter that leaves nothing gives the refusal its words ("no
+other ready node with the app's labels has its volumes directory on Btrfs").
+Then it ranks:
+
+```rust
+open.into_iter()
+    .min_by_key(|candidate| {
+        (
+            same_domain(candidate),
+            !candidate.fits,
+            cluster.held.get(&candidate.node).copied().unwrap_or(0),
+            candidate.node.clone(),
+        )
+    })
+```
+
+`same_domain` is always false for now. The plan has the standby prefer a
+node in another failure domain, but "domain" needs a label key the app
+names, and that key arrives with the resilience goals of Chapter 9
+(`spread_across`). Until then every node is one domain, and the other three
+keys decide.
+
+If you're coming from Go, this is the bit to look at. Rust's tuples
+implement `Ord` *lexicographically*: compare the first elements, and only on
+a tie look at the second, and so on. And `bool` is ordered too, `false`
+before `true`. So the key says "prefer another failure domain, then a node
+with room, then the one holding the fewest standbys, then the first by name"
+in one expression, and the name at the end makes it a total order: every
+leader picks the same node from the same view. In Go you'd write a `sort`
+comparator with four `if`s, and get the tie-breaking wrong at least once.
+
+The standby reserves nothing on its node. Reserving the app's CPU and memory
+there would double the cost of every protected app, which on a three-node
+cluster of small boxes is the difference between affording a standby and
+not. A node with room is merely *preferred*, so a failover is likely to fit,
+and the record keeps a `fits` flag, so `relish inspect` and `wtf` can say when it wouldn't before it matters.
+
+Moving a standby costs a full copy, so the leader is reluctant to. A node
+that misses a report keeps its standby. So does one that's cordoned: it's
+taking no new work, but its copy is still good. Only a node gossip has
+called dead for two minutes (the same bound as the failover's, so a reboot
+never triggers a re-seed), or one that's retired, or whose labels or Btrfs
+volumes have gone, hands the standby on, and the record says why.
+
+One case needed more care than it looked. After a leader change, the new
+leader hears each node's state report and its capability report separately,
+and the state report can come first. The first version read a missing
+capability report as "no Btrfs", and replaced every standby in the cluster,
+with a full copy each, in exactly the seconds after the old leader died,
+which is when a failover would want them most. Now a candidate's Btrfs
+answer is an `Option<bool>`: `None` until its report arrives. Only
+`Some(false)` moves a standby off a node, and only `Some(true)` puts one on.
+The type makes the third state impossible to forget, which is most of what
+`Option` is for.
+
+### What the tests check
+
+The record's rules are a small state machine, so they're tested as one: every
+transition, every refusal, and a property test
+(`a_recorded_cut_always_belongs_to_the_records_generation`) that interleaves
+assignments, losses, clears and late or repeated cut reports at random and
+checks that a recorded cut is always one its own generation's node received,
+and that no generation is ever handed out twice.
+
+Placement has its own property test, `an_assigned_standby_always_meets_the_rules`:
+random clusters, changing for several rounds under one record, with nodes
+ready or not, on Btrfs or not (or not yet reported), cordoned, retired, dead
+or unlabelled. After every round the standby must meet the rules for
+staying, a new one must meet the rules for being chosen, it's never on its
+home, and a second round with nothing changed must write nothing. That last
+one found two real bugs in the first version: a lost standby's reason was
+rewritten a round later without its "why", and a standby being replaced was
+chosen with a different exclusion than its "lost" reason was written with,
+so the record flipped twice. Both cases are recorded in
+`proptest-regressions/standby/place.txt`, and proptest replays them before
+anything random on every run.
+
+`leader_round` itself runs against an in-memory council with real gossip
+snapshots and node reports (`src/bun/standby_tests.rs`), including the new
+leader that has no capability reports yet.
 
 ## Restore: a move whose source is an archive
 
@@ -770,3 +1537,89 @@ and provisioning machines. The script's value isn't the number. It's that
 every release now proves the whole path still works, from an empty Mac to
 data checked byte for byte, and that the manual's walk-through is the one the
 script ran.
+
+## Proving it in the soak
+
+Unit tests, a model and a cluster test prove the pieces. The release gate
+has to prove the promise: that over hours of other faults, an app whose home
+loses power comes back, loses no more than its window, and never has two
+writers. Four soak lanes do that, one per piece of this chapter: the copy
+(`standby`), the failover (`failover`), the archive you rehearse
+(`rehearsal`) and the assessment that says what a node's death would cost
+(`resilience`). They join the soak the way every lane since 0.4.0 has, as a
+feature with its own hooks and checks
+([chapter 15](15-ready-for-production.md)), and they start on probation: a
+failure is recorded, and the release doesn't fail on it until a fast pass
+has measured what the bounds should be.
+
+### A ledger that names its writer
+
+"Never two writers" is easy to say and hard to check from outside. A
+writer the lease failed to stop doesn't announce itself. It writes to its
+own copy, on a node the cluster has written off, and nobody reads that copy
+until somebody needs the data.
+
+So the soak's app keeps evidence in its own data. `soak-standby` is a
+BusyBox loop that appends one line a second to its volume and syncs it:
+
+```text
+SEQ BOOT RUN EPOCH
+```
+
+`SEQ` counts up with no gap. `BOOT` is `/proc/sys/kernel/random/boot_id`,
+which a container shares with its host, so it names the node without any help
+from the product. `RUN` is a nonce the writer draws each time it starts, and
+`EPOCH` is the node's clock. On start, the writer drops a torn last line (a
+line cut short by the power going, which is why a line must have four fields
+and a ten-digit time) and carries on from the last whole one.
+
+From that file, three questions have plain answers. Did anything get lost
+that shouldn't have? Every line written before the failover's cut was taken
+must be on the new home. How much was lost? The time the power went, minus
+the last line the old home wrote that the new home holds. Were there two
+writers? A run that writes again after another run started, or two runs
+whose times overlap, can't happen with one. The old home's copy, which the
+failover keeps aside as `*.move-tombstone-m<ID>-e<EPOCH>`, answers the same
+question from the other side: nothing in it may be newer than the moment the
+leader decided the failover.
+
+The harness never moves the whole file. An awk program sums it up where it
+lives, one `RUN` line per writer with its first and last line and times, and
+the checker reads that. The awk program had its own lesson for us: an
+`exit` inside a rule still runs the `END` block, and an `END` that sets its
+own exit status throws away the verdict. The rehearsal's validation had
+exactly that bug, and its test, which runs the real command over a broken
+file, caught it.
+
+### What the record says, and what the ledger says
+
+The failover's record carries `cut_age_ms`, which the product reads as "the
+writes in this window are on the old home's copy". The ledger shows it's an
+upper bound, and a loose one. The age is measured when the failover
+activates, so it includes the two minutes the leader waited for the home to
+be declared dead, and nothing was written in those two minutes. With a
+two-minute `max_loss`, every automatic failover's record says it lost more
+than the window, and its event goes out as critical, while the ledger shows a
+minute or less lost. The lane judges the loss from the ledger, checks the
+record's age is never smaller than it, and counts the records that call
+themselves over the window, so the gap shows in every gate record until the
+product measures the loss from the last write it could have taken.
+
+### Lanes that wait for their feature
+
+The lanes landed before every feature they test. Each one checks at setup
+that the candidate has its feature: the standby lane's apply fails on
+`[app.x.standby]`, the failover lane asks `relish volumes failover --help`,
+the rehearsal lane `relish snapshot rehearse --help`, and the resilience lane
+gets a 404 from `/v1/resilience`. A lane on probation whose setup fails is
+dropped for the run, with the reason in the record, and its inventory shows
+as `MISSING (probation)`. So the same harness runs against any candidate,
+and judges only what it has.
+
+One more thing the lanes needed: Btrfs. A standby copy is an incremental
+Btrfs send, and so is a snapshot, but the quickstart's Lima guests keep their
+volumes on ext4. The lanes give nodes 1 and 3 a Btrfs filesystem in a loop
+file, mounted from `/etc/fstab` before Bun starts at every boot
+(`x-systemd.required-by=reliaburger.service`, so Bun can't start on the bare
+directory underneath and find every volume empty), and node 2 keeps ext4 so
+the soak's original writer still covers loop volumes.

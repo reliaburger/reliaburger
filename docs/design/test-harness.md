@@ -236,7 +236,24 @@ timed test pulls from the internet any more:
 
 The mirror is untrusted by design: Bun verifies the full digest chain whichever registry
 answers, and falls back to the upstream when a mirror fails. Adding an image means adding
-its digest to both lists and running `make test-images`. The OCI interruption
+its digest to both lists and running `make test-images`.
+
+The appliance workflow's seeded pair uses the same mirror for the tour's burger build
+([#3281](https://github.com/reliaburger/reliaburger/issues/3281)). ECR Public refused the
+nodes' anonymous pulls of the Dockerfile's Go image with `toomanyrequests` once the
+shared runner address had used its quota, failing a test of Buildah on a third party's
+quota. `mirror.py warm --dockerfile examples/demo/burger/Dockerfile` reads the
+digest-pinned `FROM` images, fetches them with retries and, for ECR Public's copy of a
+Docker Hub official image, from Docker Hub by the same digest when ECR Public refuses.
+The workflow keeps the result in the Actions cache keyed on the Dockerfile, so most runs
+fetch nothing. `seeded-pair.sh` serves it on the test bridge (`10.42.0.1:5099`) and gives
+each node a `/etc/containers/registries.conf.d` drop-in from `mirror.py registries-conf`
+that lists the mirror first, so Buildah pulls from the runner and still checks every
+digest. If the warm fails, the nodes pull from ECR Public through the runner's NAT as
+before, and a build refused with `toomanyrequests` is retried after two, then four,
+minutes.
+
+The OCI interruption
 qualification (`scripts/release/qualify-oci-interruptions.sh`) needs neither: its
 fixtures use local root filesystems inside a network namespace with no uplink.
 
@@ -515,6 +532,32 @@ included once at the suite root and reached through `crate::`.
 Multi-node tests start their clusters through `tests/support/cluster.rs`: the fully wired
 `bun --cluster` node, the in-memory five-node council, `local`, `wait_until` and the leader
 waits all live there, so include it rather than copying another start-up helper.
+
+A wired node is a plaintext development node unless its `WiredNodeOptions::node_identity`
+holds a node certificate (#3181). Then its API speaks TLS as Bun's does
+(`serve_router_over_tls`, so handlers see the certificate from the handshake), every
+node-to-node API call goes over mTLS with that certificate (`ClusterHttp::secure`), and
+moved volumes need no insecure opt-in. Gossip and Raft stay plaintext. The test gives the
+nodes a service token, writes the CAs into the council's security state (a peer's
+certificate is checked against them), and reaches the API with `BunClient::new_with_ca`.
+`placement`'s `NodeSetup::node_certificate` wires all of that for its nodes.
+
+`WiredNodeOptions::producer_release` wires the node the way `bun` wires a runc node with
+eBPF enforcement, which keeps durable discovery ownership (#3275). Its agent keeps
+instance records and the discovery journal under the node's data directory, recovers
+consumer ownership before its first turn, and gets a `ProducerReleaseClient` for the
+leader's `/v1/discovery/retire`. A leaving instance then waits for the leader to confirm
+that every other node has dropped its backend: the path behind rolling retirement (#1355),
+the remote WebSocket close (#2712) and a drain's retirement wait (#3221). Without it a wired
+node is a node on the process runtime, which never takes that path, so a test of those
+waits must turn it on. It needs `node_identity` and `service_identity` (the leader takes a
+release only over mTLS with the service token) and `process_only`: the node runs a
+`ProcessGrill` with a `bun` owner process, whose launch inventory is complete, and the
+release checks that a launch matches the spec the agent asked for, which the container
+double rewrites. The node also routes cluster services only while the leader keeps
+answering it (the view lease). It is off by default because it changes how every instance
+retires. `placement`'s `NodeSetup::producer_release` turns it on, and
+`a_drained_replica_stops_only_after_every_other_node_drops_it` uses it.
 
 A cluster test shares nothing with another test or with an earlier run. `make test-cluster`
 runs its binaries side by side, and #721 found two ways that went wrong in

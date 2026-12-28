@@ -218,7 +218,8 @@ s=\$(stat -c %s \$f); [ \$s -ge \$o ] || o=0; echo \$o; tail -c +\$((o + 1)) \$f
     controller_helper pull --raw "$raw" --node "${vm[node]}" --offset-file "$offset_file" --out "$out"
 }
 
-# controller_kills OUT: the leader kills logged since the last check.
+# controller_kills OUT: the leader kills logged since the last check, one
+# line each.
 controller_kills() {
     local out=$1 offset_file=$evidence/controller/events-offset
     python3 - "$evidence/events.jsonl" "$offset_file" "$out" <<'PY'
@@ -241,7 +242,11 @@ for line in whole.splitlines():
         event = json.loads(line)
     except ValueError:
         continue
-    if isinstance(event, dict) and event.get("phase") == "fault:bun-kill-leader":
+    # One line per kill: the harness logs the fault again, under the same
+    # phase, when the cluster settles after it (with settle_seconds), and
+    # that line is no second kill (#3220).
+    if isinstance(event, dict) and event.get("phase") == "fault:bun-kill-leader" \
+            and event.get("settle_seconds") is None and event.get("verdict") in (None, "ok"):
         kills.append(json.dumps({"ts": event.get("ts"), "target": event.get("target")}) + "\n")
 if kills:
     with open(out, "a") as written:

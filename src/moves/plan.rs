@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 use super::node::MoveReport;
-use super::types::{MoveChange, MovePhase, MoveRecord};
+use super::types::{MoveChange, MovePhase, MoveRecord, Transfer, TransferStage};
 use crate::meat::NodeId;
 use crate::units::format_bytes;
 
@@ -34,6 +34,19 @@ pub const PREPARE_DEADLINE_MS: u64 = 10 * 60 * 1000;
 /// sit before activation) sees an import that keeps copying as alive, not
 /// stuck (#657 step 2 review round 2, R2S-1).
 pub const PROGRESS_COMMIT_MS: u64 = 5 * 60 * 1000;
+
+/// The most attempts a move's transfer may take (#3175). A copy or a
+/// hashing that fails starts again from zero, and each attempt that keeps
+/// to the floor renews the record's clock, so without a cap a node that
+/// fails the same way every time would hold the replica stopped for ever.
+/// Five is room for a Bun restart on each node and a flaky link or two.
+pub const MAX_TRANSFER_ATTEMPTS: u32 = 5;
+
+/// How much newer than the record's note a transfer's growth must be for
+/// the leader to note it again ([`MoveChange::Counted`]), in milliseconds:
+/// often enough that `relish move status` reads as live, rare enough that
+/// a drain of many replicas writes a handful of entries a minute (#3178).
+pub const TRANSFER_NOTE_MS: u64 = 30 * 1000;
 
 /// How much newer than the record's clock the end of a source's hashing
 /// must be for the leader to commit it ([`MoveChange::Alive`]), in
@@ -52,10 +65,9 @@ pub const HASHED_COMMIT_MS: u64 = 60 * 1000;
 /// and the slowest eMMC writes megabytes a second. It is low on purpose,
 /// because the copy syncs every file, and a volume of many small files
 /// moves few bytes a second on a healthy node. At the floor, a gibibyte
-/// takes about four and a half hours.
-// TODO(#3176): the copy counts bytes alone, so a healthy volume of tiny
-// files on a disk that syncs slowly can fall under the floor; count its
-// files too, as the hashing counts entries.
+/// takes about four and a half hours. Each file, directory or link counts
+/// for [`ENTRY_BYTES`] too, so a volume of many tiny files on a disk that
+/// syncs slowly keeps to the floor by its entries (#3176).
 pub const IMPORT_FLOOR_BYTES_PER_SECOND: u64 = 64 * 1024;
 
 /// The shortest stretch the leader judges an import's pace over, in
@@ -70,8 +82,8 @@ pub fn import_floor_bytes(over_ms: u64) -> u64 {
 }
 
 /// An import's pace as this leader has measured it: what the target had
-/// written the last time its count grew, and how much of that came in
-/// since the leader's last mark. The leader marks at the import's first
+/// written and made the last time its counts grew, and how much of that
+/// came in since the leader's last mark. The leader marks at the import's first
 /// byte (or at its own first sight of an import already under way), and
 /// again each time a stretch turns out [`Course::OnCourse`].
 ///
@@ -86,8 +98,12 @@ pub fn import_floor_bytes(over_ms: u64) -> u64 {
 pub struct ImportPace {
     /// Bytes the target had written at its last growth.
     pub bytes: u64,
-    /// How many of them it wrote since the mark.
+    /// Files, directories and links it had made by then.
+    pub entries: u64,
+    /// How many bytes it wrote since the mark.
     pub gained_bytes: u64,
+    /// How many entries it made since the mark.
+    pub gained_entries: u64,
     /// From the mark to the last growth, in milliseconds.
     pub over_ms: u64,
 }
@@ -104,17 +120,23 @@ pub enum Course {
 }
 
 /// What one entry (a file, a directory or a link) counts for when the
-/// source's hashing is held to the floor, in bytes: a second's worth, so a
-/// source that describes one entry a second keeps to the floor whatever
-/// the files hold. Hashing a volume of many tiny files is all opens and
-/// seeks and hardly any bytes; counting bytes alone would call a healthy
-/// disk slow.
-pub const HASHING_ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+/// source's hashing or the target's copy is held to the floor, in bytes: a
+/// second's worth, so a node that describes or makes one entry a second
+/// keeps to the floor whatever the files hold. Hashing a volume of many
+/// tiny files is all opens and seeks and hardly any bytes, and copying one
+/// is all creates and syncs (#3176); counting bytes alone would call a
+/// healthy disk slow.
+pub const ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+
+/// What `gained_bytes` and `gained_entries` count for against the floor.
+fn worth(gained_bytes: u64, gained_entries: u64) -> u64 {
+    gained_bytes.saturating_add(gained_entries.saturating_mul(ENTRY_BYTES))
+}
 
 /// Judge a stretch of `over_ms` in which `gained_bytes` arrived and
-/// `gained_entries` were described. An import gains no entries.
+/// `gained_entries` were described or made.
 pub fn course_over(gained_bytes: u64, gained_entries: u64, over_ms: u64) -> Course {
-    let gained = gained_bytes.saturating_add(gained_entries.saturating_mul(HASHING_ENTRY_BYTES));
+    let gained = worth(gained_bytes, gained_entries);
     if over_ms < IMPORT_WINDOW_MS {
         Course::Measuring
     } else if gained >= import_floor_bytes(over_ms) {
@@ -127,14 +149,14 @@ pub fn course_over(gained_bytes: u64, gained_entries: u64, over_ms: u64) -> Cour
 impl ImportPace {
     /// Judge the stretch.
     pub fn course(self) -> Course {
-        course_over(self.gained_bytes, 0, self.over_ms)
+        course_over(self.gained_bytes, self.gained_entries, self.over_ms)
     }
 }
 
 /// The pace of a source's hashing as this leader has measured it, from its
 /// first sight of the hashing: the counts at their last growth, and what
 /// was gained since the leader's last mark. Judged like an import, with
-/// each entry counting for [`HASHING_ENTRY_BYTES`].
+/// each entry counting for [`ENTRY_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HashingPace {
     /// Bytes the source had read at the last growth.
@@ -257,18 +279,21 @@ pub struct Context<'a> {
     /// Whether the app is stopped (`relish stop`), which a restore reads
     /// (#2115).
     pub app_stopped: bool,
+    /// How far the move's volumes have got as this leader sees it: the
+    /// copy once it has started, the hashing before it.
+    pub transfer: Option<Transfer>,
 }
 
 /// The progress to commit for a move whose target is importing its volumes:
 /// the record unchanged for [`PROGRESS_COMMIT_MS`], and enough more bytes
-/// than it holds to have kept to the floor since. A trickle is never
-/// committed, so it never moves the record's clock (#3138). Not once the
-/// copy is in: the move advances then.
+/// and entries than it holds to have kept to the floor since. A trickle is
+/// never committed, so it never moves the record's clock (#3138). Not once
+/// the copy is in: the move advances then.
 fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
     if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
         return None;
     }
-    let mut bytes = None;
+    let mut furthest: Option<(u64, u64, u64)> = None;
     for report in context.reports {
         match report {
             MoveReport::Imported { id, node, .. } if *id == record.id && *node == record.target => {
@@ -277,25 +302,45 @@ fn progress_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange
             MoveReport::Importing {
                 id,
                 node,
-                bytes: written,
+                bytes,
+                entries,
+                started_at_unix_ms,
             } if *id == record.id && *node == record.target => {
-                bytes = bytes.max(Some(*written));
+                furthest = furthest.max(Some((*bytes, *entries, *started_at_unix_ms)));
             }
             _ => {}
         }
     }
-    let bytes = bytes.filter(|bytes| *bytes > record.imported_bytes)?;
+    // Only the attempt the record's note names: what it has imported is
+    // the baseline, and a copy is noted (a retry's note clears it) before
+    // its progress counts (#3175).
+    let (bytes, entries, started_at_unix_ms) =
+        furthest.filter(|(bytes, entries, started_at)| {
+            let noted = record.transfer.is_some_and(|noted| {
+                noted.stage == TransferStage::Copying && noted.started_at_unix_ms == *started_at
+            });
+            noted
+                && *bytes >= record.imported_bytes
+                && *entries >= record.imported_entries
+                && (*bytes, *entries) != (record.imported_bytes, record.imported_entries)
+        })?;
     let unchanged_ms = context
         .now_unix_ms
         .saturating_sub(record.changed_at_unix_ms);
-    (unchanged_ms >= PROGRESS_COMMIT_MS
-        && bytes - record.imported_bytes >= import_floor_bytes(unchanged_ms))
-    .then_some(MoveChange::Progress {
-        id: record.id,
-        epoch: record.epoch,
-        bytes,
-        at_unix_ms: context.now_unix_ms,
-    })
+    let gained = worth(
+        bytes - record.imported_bytes,
+        entries - record.imported_entries,
+    );
+    (unchanged_ms >= PROGRESS_COMMIT_MS && gained >= import_floor_bytes(unchanged_ms)).then_some(
+        MoveChange::Progress {
+            id: record.id,
+            epoch: record.epoch,
+            bytes,
+            entries,
+            started_at_unix_ms,
+            at_unix_ms: context.now_unix_ms,
+        },
+    )
 }
 
 /// The pace of a running import that is under the floor: the move's
@@ -372,6 +417,42 @@ fn alive_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
         id: record.id,
         epoch: record.epoch,
         at_unix_ms,
+    })
+}
+
+/// How far the transfer is, to note in the record for people (#3178): at
+/// once for a stage or an attempt the record hasn't noted, and then when
+/// the counts have grown and their growth is [`TRANSFER_NOTE_MS`] newer
+/// than the note. Not once the copy is in: the move advances then. The
+/// note's attempt is numbered against the record's (#3175).
+fn transfer_due(record: &MoveRecord, context: &Context<'_>) -> Option<MoveChange> {
+    if record.phase != MovePhase::SourceFenced || !record.carries_volumes {
+        return None;
+    }
+    let imported = context.reports.contains(&MoveReport::Imported {
+        id: record.id,
+        epoch: record.epoch,
+        node: record.target.clone(),
+    });
+    let seen = context
+        .transfer
+        .filter(|_| !imported)?
+        .numbered_after(record.transfer.as_ref());
+    let seen = &seen;
+    let due = match &record.transfer {
+        None => true,
+        Some(noted) if noted.stage != seen.stage || noted.attempt != seen.attempt => {
+            noted.followed_by(seen)
+        }
+        Some(noted) => {
+            noted.followed_by(seen)
+                && seen.grew_at_unix_ms >= noted.grew_at_unix_ms.saturating_add(TRANSFER_NOTE_MS)
+        }
+    };
+    due.then_some(MoveChange::Counted {
+        id: record.id,
+        epoch: record.epoch,
+        transfer: *seen,
     })
 }
 
@@ -554,15 +635,30 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 });
             }
         }
+        if let Some(noted) = record
+            .transfer
+            .filter(|noted| noted.attempt > MAX_TRANSFER_ATTEMPTS)
+        {
+            return Some(cancel(format!(
+                "the transfer of {}'s volumes started again {} times, more than the {} \
+                 attempts a move allows; now {}",
+                record.replica,
+                noted.attempt - 1,
+                MAX_TRANSFER_ATTEMPTS,
+                noted.describe()
+            )));
+        }
         if let Some(pace) = too_slow(record, &context) {
             return Some(cancel(format!(
-                "target {} wrote only {} of {}'s volumes in {} minutes ({} so far), under the \
-                 floor of {} KiB a second",
+                "target {} wrote only {} and {} of {}'s volumes in {} minutes ({} and {} so \
+                 far), under the floor of {} KiB or one entry a second",
                 record.target,
                 format_bytes(pace.gained_bytes),
+                entries(pace.gained_entries),
                 record.replica,
                 pace.over_ms / 60_000,
                 format_bytes(pace.bytes),
+                entries(pace.entries),
                 IMPORT_FLOOR_BYTES_PER_SECOND / 1024
             )));
         }
@@ -607,6 +703,7 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         {
             return Some(alive);
         }
+
         // A leader that keeps changing restarts `waited` each time; the
         // record's age, with a margin for skew, bounds it.
         let record_age = context
@@ -629,6 +726,10 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 "{why} within {} minutes",
                 PREPARE_DEADLINE_MS / 60_000
             )));
+        }
+        // Last: a note for people never holds up a decision.
+        if let Some(counted) = transfer_due(record, &context) {
+            return Some(counted);
         }
     } else {
         // After activation the replica is the target's. If a stop or a
@@ -780,6 +881,8 @@ mod tests {
             requested_at_unix_ms: 1_000,
             changed_at_unix_ms: 1_000,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
@@ -820,6 +923,7 @@ mod tests {
             import: None,
             hashing: None,
             app_stopped: false,
+            transfer: None,
         }
     }
 
@@ -842,9 +946,10 @@ mod tests {
             }
             MoveChange::RecoveryRequired { .. } => Some(MovePhase::RecoveryRequired),
             MoveChange::Resolve { .. } => Some(MovePhase::Released),
-            MoveChange::Request { .. } | MoveChange::Progress { .. } | MoveChange::Alive { .. } => {
-                None
-            }
+            MoveChange::Request { .. }
+            | MoveChange::Progress { .. }
+            | MoveChange::Alive { .. }
+            | MoveChange::Counted { .. } => None,
         }
     }
 
@@ -1089,17 +1194,20 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: elapsed * (1 << 30),
+                entries: 0,
+                started_at_unix_ms: 1,
             }]);
             // The leader's own clock restarts on every bit of progress, so
             // the phase has waited at most a minute.
             let context = Context {
                 waited_ms: minute,
+                transfer: Some(seen(TransferStage::Copying, elapsed * (1 << 30), 0, now)),
                 ..context(&reports, now)
             };
             let current = moves.records[&MoveId(1)].clone();
             match next(&current, context) {
                 None => {}
-                Some(change @ MoveChange::Progress { .. }) => {
+                Some(change @ (MoveChange::Progress { .. } | MoveChange::Counted { .. })) => {
                     // Only a request reads its admission.
                     let unread = crate::moves::Admission {
                         placed_on: None,
@@ -1139,6 +1247,8 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes,
+            entries: 0,
+            started_at_unix_ms: 1,
         }])
     }
 
@@ -1147,6 +1257,263 @@ mod tests {
         moving.carries_volumes = true;
         moving.volumes = vec!["/data".into()];
         moving
+    }
+
+    fn seen(stage: TransferStage, bytes: u64, entries: u64, grew_at: u64) -> Transfer {
+        Transfer {
+            stage,
+            bytes,
+            entries,
+            attempt: 1,
+            started_at_unix_ms: 1,
+            hashing_started_at_unix_ms: None,
+            grew_at_unix_ms: grew_at,
+        }
+    }
+
+    /// #3178: the leader notes how far a move's transfer is in the record,
+    /// so `relish move status` can say: at once for a stage it hasn't
+    /// noted, then when the counts grew and the growth is half a minute
+    /// newer than the note. Never once the copy is in.
+    #[test]
+    fn the_leader_notes_the_transfer_at_once_and_then_every_half_minute() {
+        use crate::moves::TransferStage::{Copying, Hashed, Hashing};
+        let mut moving = carrying(MovePhase::SourceFenced);
+        let none = BTreeSet::new();
+        let sees = |transfer: Transfer| Context {
+            transfer: Some(transfer),
+            ..context(&none, 200_000)
+        };
+        let noted = |change: Option<MoveChange>| match change {
+            Some(MoveChange::Counted { transfer, .. }) => Some(transfer),
+            other => panic!("{other:?}"),
+        };
+        let first = seen(Hashing, 1 << 30, 10, 100_000);
+        assert_eq!(noted(next(&moving, sees(first))), Some(first));
+        moving.transfer = Some(first);
+        assert_eq!(
+            next(&moving, sees(seen(Hashing, 2 << 30, 20, 129_999))),
+            None,
+            "grown, but under half a minute after the note"
+        );
+        assert_eq!(
+            next(&moving, sees(seen(Hashing, 1 << 30, 10, 190_000))),
+            None,
+            "not grown"
+        );
+        let later = seen(Hashing, 2 << 30, 20, 130_000);
+        assert_eq!(noted(next(&moving, sees(later))), Some(later));
+        moving.transfer = Some(later);
+        let built = seen(Hashed, 2 << 30, 20, 131_000);
+        assert_eq!(
+            noted(next(&moving, sees(built))),
+            Some(built),
+            "a new stage at once"
+        );
+        moving.transfer = Some(built);
+        let in_copy = seen(Copying, 4096, 1, 140_000);
+        let imported = BTreeSet::from([MoveReport::Imported {
+            id: MoveId(1),
+            epoch: 4,
+            node: B.clone(),
+        }]);
+        assert_eq!(
+            to(next(
+                &moving,
+                Context {
+                    transfer: Some(in_copy),
+                    ..context(&imported, 200_000)
+                }
+            )),
+            Some(MovePhase::StateReady),
+            "a copy that's in advances instead"
+        );
+        let bare = record(MovePhase::SourceFenced);
+        assert_eq!(
+            to(next(&bare, sees(seen(Hashing, 1, 1, 100_000)))),
+            Some(MovePhase::StateReady),
+            "a move with no volume has nothing to note"
+        );
+    }
+
+    /// #3175: a copy that started again is noted at once as the next
+    /// attempt, though it has counted less than the last.
+    #[test]
+    fn a_copy_that_starts_again_is_noted_as_the_next_attempt() {
+        use crate::moves::TransferStage::Copying;
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(Transfer {
+            started_at_unix_ms: 10,
+            ..seen(Copying, 5 << 30, 40, 100_000)
+        });
+        let none = BTreeSet::new();
+        let retry = Transfer {
+            started_at_unix_ms: 20,
+            ..seen(Copying, 1 << 20, 2, 101_000)
+        };
+        let Some(MoveChange::Counted { transfer, .. }) = next(
+            &moving,
+            Context {
+                transfer: Some(retry),
+                ..context(&none, 200_000)
+            },
+        ) else {
+            panic!("a retry is noted at once");
+        };
+        assert_eq!(
+            transfer,
+            Transfer {
+                attempt: 2,
+                ..retry
+            }
+        );
+    }
+
+    /// #3175 review: no progress before the record notes the copy. Until
+    /// then the baseline may be another attempt's, which is how a retry
+    /// could look like no progress at all.
+    #[test]
+    fn no_progress_is_committed_before_the_copy_is_noted() {
+        let mut moving = carrying(MovePhase::SourceFenced);
+        let now = 1_000 + 2 * PROGRESS_COMMIT_MS;
+        let copying = importing(10 << 30);
+        assert_eq!(next(&moving, context(&copying, now)), None);
+        moving.transfer = Some(seen(TransferStage::Hashed, 1 << 30, 3, 1_000));
+        assert_eq!(next(&moving, context(&copying, now)), None);
+        moving.transfer = Some(seen(TransferStage::Copying, 1, 1, 1_000));
+        assert!(matches!(
+            next(&moving, context(&copying, now)),
+            Some(MoveChange::Progress { .. })
+        ));
+    }
+
+    /// #3175 review: a new leader's watch is empty. If the source's report
+    /// of its finished hash reaches it before the target's, it sees the
+    /// hash, not the copy. That's the copy the record already notes, not a
+    /// new attempt: no note, no attempt, the imported bytes kept.
+    #[test]
+    fn a_leader_change_mid_copy_doesnt_start_an_attempt() {
+        use crate::moves::TransferStage::{Copying, Hashed, Hashing};
+        let none = BTreeSet::new();
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(Transfer {
+            started_at_unix_ms: 7,
+            hashing_started_at_unix_ms: Some(7),
+            ..seen(Hashed, 9 << 30, 90, 50_000)
+        });
+        // The old leader saw the copy start; it didn't see the hash.
+        let copy = Transfer {
+            started_at_unix_ms: 3,
+            ..seen(Copying, 1 << 20, 1, 60_000)
+        };
+        let Some(MoveChange::Counted {
+            transfer: noted, ..
+        }) = next(
+            &moving,
+            Context {
+                transfer: Some(copy),
+                ..context(&none, 70_000)
+            },
+        )
+        else {
+            panic!("the copy is noted");
+        };
+        assert_eq!(
+            noted.hashing_started_at_unix_ms,
+            Some(7),
+            "built on that hash"
+        );
+        assert_eq!(noted.attempt, 1);
+        moving.transfer = Some(noted);
+        // A new leader sees the same hash first.
+        let new_leader = Transfer {
+            started_at_unix_ms: 7,
+            hashing_started_at_unix_ms: Some(7),
+            ..seen(Hashed, 9 << 30, 90, 200_000)
+        };
+        assert_eq!(
+            next(
+                &moving,
+                Context {
+                    transfer: Some(new_leader),
+                    ..context(&none, 300_000)
+                }
+            ),
+            None
+        );
+        // A hash that started again is a new attempt.
+        let again = Transfer {
+            started_at_unix_ms: 4,
+            hashing_started_at_unix_ms: Some(4),
+            ..seen(Hashing, 1 << 20, 1, 200_000)
+        };
+        let Some(MoveChange::Counted { transfer, .. }) = next(
+            &moving,
+            Context {
+                transfer: Some(again),
+                ..context(&none, 300_000)
+            },
+        ) else {
+            panic!("a hash that started again is noted");
+        };
+        assert_eq!(transfer.attempt, 2);
+    }
+
+    /// #3175: each attempt that keeps to the floor renews the record's
+    /// clock, so a transfer that keeps starting again would hold the
+    /// replica stopped for ever. Past five attempts the move ends.
+    #[test]
+    fn a_transfer_that_keeps_starting_again_is_cancelled_after_five_attempts() {
+        use crate::moves::TransferStage::Copying;
+        let none = BTreeSet::new();
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(Transfer {
+            attempt: MAX_TRANSFER_ATTEMPTS,
+            ..seen(Copying, 1 << 20, 2, 100_000)
+        });
+        assert_eq!(to(next(&moving, context(&none, 200_000))), None);
+        moving.transfer = Some(Transfer {
+            attempt: MAX_TRANSFER_ATTEMPTS + 1,
+            ..seen(Copying, 1 << 20, 2, 100_000)
+        });
+        let Some(MoveChange::Cancel { reason, .. }) = next(&moving, context(&none, 200_000)) else {
+            panic!("the sixth attempt ends the move");
+        };
+        assert_eq!(
+            reason,
+            "the transfer of default/web-0's volumes started again 5 times, more than the 5 \
+             attempts a move allows; now the target is copying the volumes (attempt 6, from \
+             zero): 1.0 MiB and 2 entries written"
+        );
+    }
+
+    /// #3175: a retry's bytes are no progress until the record's note names
+    /// its attempt; the note clears what the last attempt had imported.
+    #[test]
+    fn progress_counts_only_the_attempt_the_record_notes() {
+        let mut moving = carrying(MovePhase::SourceFenced);
+        moving.transfer = Some(seen(TransferStage::Copying, 5 << 30, 0, 1_000));
+        let now = 1_000 + 2 * PROGRESS_COMMIT_MS;
+        let retry = BTreeSet::from([MoveReport::Importing {
+            id: MoveId(1),
+            node: B.clone(),
+            bytes: 10 << 30,
+            entries: 0,
+            started_at_unix_ms: 2,
+        }]);
+        assert_eq!(next(&moving, context(&retry, now)), None);
+        moving.transfer = Some(Transfer {
+            started_at_unix_ms: 2,
+            attempt: 2,
+            ..seen(TransferStage::Copying, 1 << 20, 0, 1_000)
+        });
+        assert!(matches!(
+            next(&moving, context(&retry, now)),
+            Some(MoveChange::Progress {
+                started_at_unix_ms: 2,
+                ..
+            })
+        ));
     }
 
     /// #3138: a few bytes every few minutes used to keep a move alive for
@@ -1159,6 +1526,8 @@ mod tests {
             // Any growth restarts the stall clock, so that one never fires.
             waited_ms: 1_000,
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: (5 << 30) + 4096,
                 gained_bytes: 4096,
                 over_ms: 11 * 60_000,
@@ -1172,14 +1541,16 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "target b wrote only 4.0 KiB of default/web-0's volumes in 11 minutes (5.0 GiB so \
-             far), under the floor of 64 KiB a second"
+            "target b wrote only 4.0 KiB and 0 entries of default/web-0's volumes in 11 minutes \
+             (5.0 GiB and 0 entries so far), under the floor of 64 KiB or one entry a second"
         );
     }
 
     #[test]
     fn an_import_is_judged_only_over_a_whole_window_and_only_below_the_floor() {
         let pace = |gained_bytes, over_ms| ImportPace {
+            entries: 0,
+            gained_entries: 0,
             bytes: gained_bytes,
             gained_bytes,
             over_ms,
@@ -1217,6 +1588,8 @@ mod tests {
             let paced = Context {
                 waited_ms: 1_000,
                 import: Some(ImportPace {
+                    entries: 0,
+                    gained_entries: 0,
                     bytes: 1 << 30,
                     gained_bytes,
                     over_ms,
@@ -1238,6 +1611,8 @@ mod tests {
     #[test]
     fn a_slow_pace_cancels_only_a_running_import() {
         let slow = Some(ImportPace {
+            entries: 0,
+            gained_entries: 0,
             bytes: 10,
             gained_bytes: 10,
             over_ms: 2 * IMPORT_WINDOW_MS,
@@ -1342,7 +1717,7 @@ mod tests {
         );
         // They add up.
         assert_eq!(
-            hashing_pace(HASHING_ENTRY_BYTES, 599, IMPORT_WINDOW_MS).course(),
+            hashing_pace(ENTRY_BYTES, 599, IMPORT_WINDOW_MS).course(),
             Course::OnCourse
         );
         assert_eq!(
@@ -1393,6 +1768,8 @@ mod tests {
             waited_ms: 1_000,
             hashing: Some(slow),
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: 1 << 20,
                 gained_bytes: 0,
                 over_ms: 0,
@@ -1489,6 +1866,8 @@ mod tests {
             reason(Context {
                 hashing: Some(measuring),
                 import: Some(ImportPace {
+                    entries: 0,
+                    gained_entries: 0,
                     bytes: 4096,
                     gained_bytes: 0,
                     over_ms: 0,
@@ -1575,6 +1954,8 @@ mod tests {
             waited_ms: 1_000,
             hashing: Some(kept(Some(0))),
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: 1 << 20,
                 gained_bytes: 0,
                 over_ms: 0,
@@ -1679,6 +2060,8 @@ mod tests {
             waited_ms: 1_000,
             hashing: Some(ended(Some(0))),
             import: Some(ImportPace {
+                entries: 0,
+                gained_entries: 0,
                 bytes: 1 << 20,
                 gained_bytes: 0,
                 over_ms: 0,
@@ -1721,6 +2104,7 @@ mod tests {
     fn a_trickle_does_not_refresh_the_records_clock() {
         let mut moving = carrying(MovePhase::SourceFenced);
         moving.imported_bytes = 1 << 30;
+        moving.transfer = Some(seen(TransferStage::Copying, 1 << 30, 0, 1_000));
         let now = 1_000 + PROGRESS_COMMIT_MS;
         let share = import_floor_bytes(PROGRESS_COMMIT_MS);
         let trickle = importing((1 << 30) + share - 1);
@@ -1744,7 +2128,9 @@ mod tests {
                 id: MoveId(1),
                 epoch: 4,
                 bytes: (1 << 30) + share,
+                entries: 0,
                 at_unix_ms: now,
+                started_at_unix_ms: 1,
             })
         );
     }
@@ -1759,6 +2145,8 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes: 100,
+            entries: 0,
+            started_at_unix_ms: 1,
         }]);
         assert_eq!(next(&moving, context(&stalled, now)), None);
         let done = BTreeSet::from([
@@ -1766,6 +2154,8 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: 200,
+                entries: 0,
+                started_at_unix_ms: 1,
             },
             MoveReport::Imported {
                 id: MoveId(1),

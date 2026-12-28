@@ -1011,6 +1011,7 @@ mod tests {
             required: vec!["gpu=a100".to_string()],
             preferred: vec![],
             strategy: Default::default(),
+            ..Default::default()
         });
 
         let app = AppId::new("ml", "prod");
@@ -1055,6 +1056,7 @@ mod tests {
             required: vec![],
             preferred: vec!["zone=us-east".to_string()],
             strategy: Default::default(),
+            ..Default::default()
         });
 
         let app = AppId::new("web", "prod");
@@ -1108,6 +1110,7 @@ mod tests {
             required: vec![],
             preferred: vec![],
             strategy: PlacementStrategy::Pack,
+            ..Default::default()
         });
 
         let app = AppId::new("web", "prod");
@@ -1309,6 +1312,7 @@ mod tests {
             required: vec![],
             preferred: vec![],
             strategy: PlacementStrategy::Pack,
+            ..Default::default()
         });
 
         let per_node = place_one_replica_apps(&mut scheduler, "app", 9, &spec);
@@ -1331,6 +1335,7 @@ mod tests {
                 required: vec![],
                 preferred: vec![],
                 strategy,
+                ..Default::default()
             });
 
             let decision = Scheduler::new(cluster)

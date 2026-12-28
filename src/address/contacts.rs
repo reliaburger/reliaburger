@@ -8,11 +8,14 @@
 //! A new leader doesn't know when its predecessor last answered, so it
 //! starts as if it had answered every node at the moment it took over:
 //! [`AddressContacts::observe_term`] forgets everything on a new term and
-//! remembers when the term began.
+//! remembers when the term began. That part is
+//! [`crate::council::term_contacts::TermContacts`], which the writer lease
+//! (#2114) shares.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::council::term_contacts::{Answered, TermContacts};
 use crate::meat::NodeId;
 
 use super::types::HolderReport;
@@ -24,6 +27,12 @@ pub struct Contact {
     pub answered_at: Instant,
     /// What the node said about itself.
     pub report: HolderReport,
+}
+
+impl Answered for Contact {
+    fn answered_at(&self) -> Instant {
+        self.answered_at
+    }
 }
 
 /// The shortest wait after a node failed to take an address; it doubles
@@ -48,9 +57,7 @@ struct Failures {
 /// The leader's record of renewals in its current term.
 #[derive(Debug, Default)]
 pub struct AddressContacts {
-    term: Option<u64>,
-    leader_since: Option<Instant>,
-    nodes: BTreeMap<NodeId, Contact>,
+    nodes: TermContacts<NodeId, Contact>,
     /// Nodes that gave an address back because they couldn't take it
     /// (a probe or `ip` that failed). Each waits before it's offered one
     /// again, longer each time, so a healthy node gets the address.
@@ -73,17 +80,14 @@ impl AddressContacts {
     /// Note the current Raft term. A new term forgets every contact and
     /// starts the wait for silent holders again from `now`.
     pub fn observe_term(&mut self, term: u64, now: Instant) {
-        if self.term != Some(term) {
-            self.term = Some(term);
-            self.leader_since = Some(now);
-            self.nodes.clear();
+        if self.nodes.observe_term(term, now) {
             self.failures.clear();
         }
     }
 
     /// When this term began, if one has been observed.
     pub fn leader_since(&self) -> Option<Instant> {
-        self.leader_since
+        self.nodes.leader_since()
     }
 
     /// Record a renewal answered at `now`.
@@ -92,7 +96,7 @@ impl AddressContacts {
             self.stalls.insert(node.clone(), now);
         }
         self.reported.insert(node.clone(), report.clone());
-        self.nodes.insert(
+        self.nodes.record(
             node,
             Contact {
                 answered_at: now,
@@ -157,11 +161,7 @@ impl AddressContacts {
     /// The latest moment the leader may count as having answered `node`:
     /// its last renewal, or the start of the term, whichever is later.
     pub fn last_heard(&self, node: &NodeId) -> Option<Instant> {
-        let answered = self.nodes.get(node).map(|contact| contact.answered_at);
-        match (answered, self.leader_since) {
-            (Some(answered), Some(since)) => Some(answered.max(since)),
-            (answered, since) => answered.or(since),
-        }
+        self.nodes.last_heard(node)
     }
 
     /// Every node heard from this term, with its last renewal.

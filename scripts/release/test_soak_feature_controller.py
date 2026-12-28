@@ -60,6 +60,9 @@ class StubApi(http.server.ThreadingHTTPServer):
         self.apps = []
         self.applied = []
         self.streams = 0
+        # Seconds the event stream stays silent after its headers, as a node
+        # that died without closing the connection does; 0 sends an event.
+        self.silent = 0
         self.tokens = set()
         self.apply_answer = 'data: {"type": "Complete", "created": 1, "instances": []}\n\n'
 
@@ -87,6 +90,10 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if self.server.silent:
+                self.wfile.flush()
+                time.sleep(self.server.silent)
+                return
             self.wfile.write(b'data: {"kind": "deploy", "namespace": "soak-ctl", "app": "soak-owned"}\n\n')
             self.wfile.flush()
             time.sleep(0.3)
@@ -118,10 +125,16 @@ class Controller(unittest.TestCase):
         endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.log = soak_controller.Log(self.directory / "log.jsonl")
         self.controller = soak_controller.Controller(self.directory, endpoint, self.log)
+        self.runner = None
 
     def tearDown(self):
-        self.controller.stop.set()
-        self.controller.wake.set()
+        # Every thread that writes log.jsonl ends before the directory goes:
+        # a stream thread still writing its last line failed the cleanup
+        # (flakes.md, #3279's CI).
+        self.controller.shutdown()
+        if self.runner is not None:
+            self.runner.join(10)
+            self.assertFalse(self.runner.is_alive(), "the controller outlived its shutdown")
         self.server.shutdown()
         self.server.server_close()
         self.temporary.cleanup()
@@ -131,8 +144,9 @@ class Controller(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def start(self):
-        threading.Thread(target=self.controller.run, kwargs=dict(check_every=0.1, alive_every=0.2),
-                         daemon=True).start()
+        self.runner = threading.Thread(target=self.controller.run, kwargs=dict(check_every=0.1, alive_every=0.2),
+                                       daemon=True)
+        self.runner.start()
 
     def test_it_waits_for_its_token_and_then_applies_the_count_with_its_owner(self):
         (self.directory / "replicas").write_text("2\n")
@@ -173,6 +187,36 @@ class Controller(unittest.TestCase):
         self.assertTrue(wait_for(lambda: any(r["kind"] == "alive" for r in self.records())))
         sequence = [r["seq"] for r in self.records()]
         self.assertEqual(sequence, sorted(sequence))
+
+    def test_a_silent_stream_is_closed_and_opened_again(self):
+        # #3220: Bun sends a keep-alive comment every 15 s, so a stream with
+        # nothing on it for STREAM_IDLE is dead, not quiet. It waited 600 s.
+        self.assertLessEqual(soak_controller.STREAM_IDLE, 60)
+        (self.directory / "token").write_text("t\n")
+        self.server.silent = 5
+        self.controller.stream_idle = 0.5
+        self.start()
+        self.assertTrue(wait_for(lambda: self.server.streams >= 2, seconds=4))
+        closed = [r for r in self.records() if r["kind"] == "stream-closed"]
+        self.assertTrue(closed and "timed out" in closed[0]["reason"], closed)
+
+    def test_shutdown_ends_a_stream_blocked_on_a_silent_node_and_writes_last(self):
+        # The stream thread sat in a read for up to STREAM_IDLE after the
+        # controller stopped, then logged stream-closed into a directory the
+        # test had already removed.
+        (self.directory / "token").write_text("t\n")
+        self.server.silent = 30
+        self.start()
+        self.assertTrue(wait_for(lambda: any(r["kind"] == "stream-open" for r in self.records())))
+        started = time.monotonic()
+        self.controller.shutdown()
+        self.runner.join(5)
+        self.assertFalse(self.runner.is_alive())
+        self.assertLess(time.monotonic() - started, 3)
+        size = (self.directory / "log.jsonl").stat().st_size
+        time.sleep(0.5)
+        self.assertEqual((self.directory / "log.jsonl").stat().st_size, size, "a line after stopped")
+        self.assertEqual(self.records()[-1]["kind"], "stopped")
 
     def test_a_refused_apply_is_logged_as_an_error(self):
         (self.directory / "token").write_text("t\n")
@@ -292,6 +336,46 @@ class Findings(unittest.TestCase):
                                   "controller-log.jsonl": [dict(ts=NOW + 5, kind="alive", stream=True),
                                                            dict(ts=NOW + 130, kind="alive", stream=False)]},
                            now=NOW + 140)
+        self.assertEqual([item["check"] for item in found], ["controller-stream"])
+
+    def test_a_drop_a_later_fault_causes_does_not_fail_the_kill(self):
+        # #3220, from the 0.4.1 rehearsal's V02 fast: the stream was open 7 s
+        # after the leader kill and stayed open, then a deploy-kill of the
+        # controller's own node 102 s after it dropped the stream for 7 s.
+        # That drop is the deploy-kill's, not the leader kill's.
+        found = self.check("s1", {"controller-kills.jsonl": [dict(ts=NOW, target="rb-a-3")],
+                                  "controller-log.jsonl": [
+                                      dict(ts=NOW + 7, kind="stream-open", pid=1),
+                                      dict(ts=NOW + 28, kind="alive", stream=True, pid=1),
+                                      dict(ts=NOW + 89, kind="alive", stream=True, pid=1),
+                                      dict(ts=NOW + 102, kind="stream-closed", pid=1),
+                                      dict(ts=NOW + 109, kind="stream-open", pid=1),
+                                      dict(ts=NOW + 150, kind="alive", stream=True, pid=1)]},
+                           now=NOW + 400)
+        self.assertEqual(found, [])
+        self.assertEqual((self.state.get("resumed"), self.state.get("not_resumed", 0)), (1, 0))
+
+    def test_an_open_stream_that_closes_after_the_settle_time_was_open_long_enough(self):
+        found = self.check("s1", {"controller-kills.jsonl": [dict(ts=NOW)],
+                                  "controller-log.jsonl": [dict(ts=NOW + 3, kind="stream-closed", pid=1),
+                                                           dict(ts=NOW + 10, kind="stream-open", pid=1),
+                                                           dict(ts=NOW + 50, kind="stream-closed", pid=1),
+                                                           dict(ts=NOW + 400, kind="alive", stream=False, pid=1)]},
+                           now=NOW + 400)
+        self.assertEqual(found, [])
+        self.assertEqual(self.state["resumed"], 1)
+
+    def test_an_open_line_from_another_process_does_not_vouch_for_this_one(self):
+        # The controller moved: the old process's last lines and the new
+        # one's interleave, and only a process's own lines say its stream
+        # stayed open.
+        found = self.check("s1", {"controller-kills.jsonl": [dict(ts=NOW)],
+                                  "controller-log.jsonl": [dict(ts=NOW + 10, kind="stream-open", pid=1),
+                                                           dict(ts=NOW + 12, kind="stream-closed", pid=1),
+                                                           dict(ts=NOW + 50, kind="alive", stream=True, pid=2),
+                                                           dict(ts=NOW + 51, kind="stream-closed", pid=2),
+                                                           dict(ts=NOW + 400, kind="alive", stream=False, pid=2)]},
+                           now=NOW + 400)
         self.assertEqual([item["check"] for item in found], ["controller-stream"])
 
     def test_a_failed_or_slow_scale_fails_once(self):
@@ -488,6 +572,23 @@ gsh() {
         self.assertEqual(kills, [dict(ts=NOW, target="rb-a-2")])
         self.assertNotIn("s2/controller-kills.jsonl", files)
         self.assertEqual(files["controller/offset-1"].strip(), str(len('{"ts": 5, "kind": "alive", "stream": true}\n')))
+
+    def test_a_leader_kill_counts_once_not_again_when_it_settles(self):
+        # #3220: the harness logs a fault twice under one phase, when it's
+        # injected and when the cluster settles after it. Counting the settle
+        # line too doubled the kills, and judged each drop twice.
+        events = [dict(ts=NOW, phase="fault:bun-kill-leader", target="rb-a-2", command="kill -9 MainPID"),
+                  dict(ts=NOW + 40, phase="fault:bun-kill-leader", verdict="settled", settle_seconds=40),
+                  dict(ts=NOW + 400, phase="fault:bun-kill-leader", target="rb-a-1"),
+                  dict(ts=NOW + 700, phase="fault:bun-kill-leader", verdict="fail", settle_seconds=300)]
+        lines = "".join(json.dumps(event) + "\\n" for event in events)
+        result, log, files = self.run_hooks(f"""printf '{lines}' > "$evidence/events.jsonl"
+mkdir -p "$evidence/s1" "$evidence/controller"
+controller_kills "$evidence/s1/controller-kills.jsonl"
+""")
+        self.assertEqual(result.returncode, 0, result.stderr + log)
+        kills = [json.loads(line) for line in files["s1/controller-kills.jsonl"].splitlines()]
+        self.assertEqual(kills, [dict(ts=NOW, target="rb-a-2"), dict(ts=NOW + 400, target="rb-a-1")])
 
     def test_teardown_deletes_the_controller_before_what_it_owns(self):
         result, log, _ = self.run_hooks("feature_controller_teardown")

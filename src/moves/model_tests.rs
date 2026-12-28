@@ -466,6 +466,7 @@ impl Simulation {
                     import: None,
                     hashing: None,
                     app_stopped: false,
+                    transfer: None,
                 },
             ) {
                 changes.push((change, index_of(&record.target)));
