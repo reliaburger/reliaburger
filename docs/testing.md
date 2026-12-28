@@ -674,8 +674,8 @@ jobs. What else runs depends on where the change is going:
 
 | Run | Jobs | Typical wall time |
 |---|---|---|
-| Pull request into a merge train (`release-*`, e.g. `release-0-2-4`) | The light set: CI policy (with the dependency audit and the demo app's Go tests), lint and format, minimum Rust, the source bundle build, portable Linux (with coverage), the doctests and the nightly-signing key test, and the optimised contract boundaries | about 19 minutes of running, set by portable Linux, down from 30 (#1723, [measured](qualification/2026-11-09-v0.2.8-train-pr-timings.md)), then about 35 once the coverage build went to one job at a time (#2102; median 22.7 minutes in 13 green train PRs before, 34.8 in 14 after). From 18 to 20 November, with the train's dependency cache saved by its pushes, 22 green train PRs without macOS took a median of 31.3 minutes of running and 43.9 of wall time: portable Linux builds the crate for 13 of its 25 to 31 minutes, one compile at a time. Since 0.3.2 `make coverage` builds the lib tests alone and then the rest, both at full parallelism (#1723): over 80 train runs from 21 to 24 November portable Linux took a median of 23.7 minutes (20.4 to 30.2), about 2 of setup, 7.5 of build, 8.5 running the suite and 3 writing the coverage report, and 21 green train PRs without macOS took a median of 23.8 minutes of running and 40.0 of wall time |
-| The same, labelled `full-ci` | The light set plus privileged Linux, the cluster, acceptance and upgrade suites, and the benchmarks the change touches | about 45 minutes |
+| Pull request into a merge train (`release-*`, e.g. `release-0-2-4`) | Never portable macOS without the `macos` label. The light set: CI policy (with the dependency audit and the demo app's Go tests), lint and format, minimum Rust, the source bundle build, portable Linux (with coverage), the doctests and the nightly-signing key test, and the optimised contract boundaries | about 19 minutes of running, set by portable Linux, down from 30 (#1723, [measured](qualification/2026-11-09-v0.2.8-train-pr-timings.md)), then about 35 once the coverage build went to one job at a time (#2102; median 22.7 minutes in 13 green train PRs before, 34.8 in 14 after). From 18 to 20 November, with the train's dependency cache saved by its pushes, 22 green train PRs without macOS took a median of 31.3 minutes of running and 43.9 of wall time: portable Linux builds the crate for 13 of its 25 to 31 minutes, one compile at a time. Since 0.3.2 `make coverage` builds the lib tests alone and then the rest, both at full parallelism (#1723): over 80 train runs from 21 to 24 November portable Linux took a median of 23.7 minutes (20.4 to 30.2), about 2 of setup, 7.5 of build, 8.5 running the suite and 3 writing the coverage report, and 21 green train PRs without macOS took a median of 23.8 minutes of running and 40.0 of wall time |
+| The same, labelled `full-ci` | The light set plus privileged Linux, the cluster, acceptance and upgrade suites, and the benchmarks the change touches; still no portable macOS without the `macos` label | about 45 minutes |
 | The gate PR (a train into `main`) | The light set on each push; with `full-ci`, the heavy suites too | as above |
 | The gate PR labelled `release-gate` | Everything, portable macOS included; the evidence gate refuses less | about 45 minutes, plus any wait for macOS runners |
 | Any other pull request into `main` | The light set plus the heavy suites and the benchmarks the change touches | about 45 minutes |
@@ -699,11 +699,25 @@ portable macOS only when
   `target_os = "macos"` cfg before or after the change, the installers
   (`docs/website/install.sh`, `scripts/release/install.sh.in`) or
   `scripts/demo/`; a gate PR's diff holds the whole train, so this rule
-  doesn't apply to it;
+  doesn't apply to it, and neither does it to a pull request into a train
+  (below);
 - it carries the `macos` label (any code PR, Dependabot's included); or
 - it's the gate PR labelled `release-gate`.
 
 Dependabot's PRs never get macOS otherwise; the nightly covers them.
+
+**macOS out of pull requests into a train** (December 2026). GitHub's hosted
+macOS arm64 runners went unavailable for days ("not acquired by Runner of type
+hosted even after multiple attempts"), and a train PR that touched macOS code
+waited on the job with its required `ignored-test evidence` check. So a pull
+request into a `release-*` train gets portable macOS only with the `macos`
+label, as the merge queue (below) never does. Its evidence gate takes the
+`light` or `train-full` selection, which leaves out `portable-darwin`. The
+gate PR into `main` keeps its rules. The train's macOS coverage is
+`macos-nightly.yml` and the macOS run the release gate records: the nightly's
+latest green run on the train, or a local `make ci` on the Studio's macOS
+with its log under `docs/qualification/`
+([code freeze](releasing.md#code-freeze), step 4).
 
 **macOS out of the merge queue** (maintainer decision of 24 November 2026).
 Portable macOS took 50 minutes to over 2 hours in merge-group runs and set
