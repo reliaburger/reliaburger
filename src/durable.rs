@@ -356,21 +356,24 @@ mod tests {
     }
 
     /// A record replaced on every open is still given up on, once the
-    /// reader's patience runs out: a reader never spins forever.
+    /// reader's patience runs out: a reader never spins forever. The
+    /// patience is zero, so the outcome doesn't depend on how fast this
+    /// host writes files: a 50 ms patience ran out during the first
+    /// replacement on CI's coverage build, before any reopen.
     #[test]
     fn continuous_replacement_gives_up_when_its_patience_runs_out() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("route.json");
         write(&path, b"1", 0o600);
-        let patience = Duration::from_millis(50);
         let mut inspections = 0;
-        let started = Instant::now();
         let error = open_validated(
             open_record(&path).unwrap(),
             &path,
             Access::Exclusive,
-            patience,
+            Duration::ZERO,
             |_| {
+                // As slow as the coverage build's first write was.
+                std::thread::sleep(Duration::from_millis(60));
                 let replacement = dir.path().join(format!("replacement-{inspections}"));
                 write(&replacement, b"2", 0o600);
                 std::fs::rename(replacement, &path).unwrap();
@@ -378,8 +381,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(started.elapsed() >= patience);
-        assert!(inspections > 1, "never reopened");
+        assert_eq!(inspections, 1, "reopened after its patience ran out");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -397,7 +399,9 @@ mod tests {
             open_record(&path).unwrap(),
             &path,
             Access::Exclusive,
-            REPLACEMENT_PATIENCE,
+            // Generous, so a slow host's file writes can't use it up: this
+            // test is about how many replacements a read survives.
+            Duration::from_secs(60),
             |_| {
                 if inspections < 30 {
                     let replacement = dir.path().join(format!("replacement-{inspections}"));

@@ -377,6 +377,12 @@ fn hashing_in(reports: &[crate::moves::node::MoveReport]) -> Option<(u64, u64, b
     })
 }
 
+/// What the source's job says of its hashing: bytes, entries, done.
+fn hashed_on(node: &str, id: crate::moves::MoveId) -> Option<(u64, u64, bool)> {
+    crate::moves::serving::hashing(node, id)
+        .map(|counts| (counts.bytes, counts.entries, counts.done))
+}
+
 /// #3138 review, F1, on a real source and target: the source hashes the
 /// whole volume before the target can write a byte. While it does, the
 /// source reports how far it is and the target reports no bytes; the
@@ -434,7 +440,13 @@ async fn a_source_reports_its_hashing_while_the_target_waits() {
     .expect("the source never reported its hashing");
     assert!(hashing.0 < total && !hashing.2, "{hashing:?}");
     cluster.round().await;
-    assert_eq!(cluster.the_move().await.phase, MovePhase::SourceFenced);
+    let moving = cluster.the_move().await;
+    assert_eq!(moving.phase, MovePhase::SourceFenced);
+    // #3178: the leader notes the hashing in the record, so `relish move
+    // status` can say how far it is.
+    let noted = moving.transfer.expect("the leader notes the hashing");
+    assert_eq!(noted.stage, crate::moves::TransferStage::Hashing);
+    assert!(noted.bytes > 0 && noted.bytes < total, "{noted:?}");
     assert!(
         cluster
             .council
@@ -480,7 +492,7 @@ async fn a_source_reports_its_hashing_while_the_target_waits() {
     .await
     .expect("the import never finished");
     assert_eq!(
-        crate::moves::serving::hashing(&cluster.a, cluster.record.id),
+        hashed_on(&cluster.a, cluster.record.id),
         Some((total, 2, true)),
         "every byte hashed once, whoever asked"
     );
@@ -542,10 +554,7 @@ async fn a_move_cancelled_while_the_source_hashes_stops_the_hashing() {
     );
     let from_a = cluster.pass(&mut node_a, &cluster.a).await;
     assert_eq!(hashing_in(&from_a), None);
-    assert_eq!(
-        crate::moves::serving::hashing(&cluster.a, cluster.record.id),
-        None
-    );
+    assert_eq!(hashed_on(&cluster.a, cluster.record.id), None);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let stopped_at = read.load(std::sync::atomic::Ordering::Relaxed);
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;

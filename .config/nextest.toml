@@ -142,6 +142,16 @@ filter = 'binary(placement) & test(autoscaler_scales_up_from_real_collector_cpu)
 test-group = "process-heavy"
 slow-timeout = { period = "120s", terminate-after = 3 }
 
+# The cold move over node certificates (#3181) carries a 12 GiB sparse
+# volume over loopback mTLS, sized so the source's hash outlasts the two
+# seconds it holds an ask. Alone on a Mac Studio it takes about 70 s, most of
+# it the copy; the default 180 s left no room beside the other cluster
+# suites. The limit only has to catch a hang.
+[[profile.default.overrides]]
+filter = 'binary(placement) & test(=a_cold_move_over_node_certificates_waits_out_a_long_hash)'
+test-group = "process-heavy"
+slow-timeout = { period = "120s", terminate-after = 4 }
+
 # Each mayo_memory test writes four hours of collection, 240 fsync'd
 # Parquet files, before it measures a heap peak. The verdict is memory, not
 # time; the write scales with the CPU and disk the host has left. Alone on a
@@ -299,6 +309,12 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = 'binary(placement) & test(autoscaler_scales_up_from_real_collector_cpu)'
 test-group = "process-heavy"
 slow-timeout = { period = "120s", terminate-after = 3 }
+
+# The cold move over node certificates above (#3181).
+[[profile.ci.overrides]]
+filter = 'binary(placement) & test(=a_cold_move_over_node_certificates_waits_out_a_long_hash)'
+test-group = "process-heavy"
+slow-timeout = { period = "120s", terminate-after = 4 }
 
 # The mayo_memory override above (#1621).
 [[profile.ci.overrides]]

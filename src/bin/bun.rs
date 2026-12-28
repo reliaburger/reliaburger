@@ -110,6 +110,15 @@ enum Command {
         /// The ownership epoch the writer lease is for (#2114).
         #[arg(long, requires = "writer_lease_ns")]
         writer_lease_epoch: Option<u64>,
+        /// The recovery epoch of the council that granted the writer lease
+        /// (#3294). The owner takes no extension from an older council.
+        #[arg(long, default_value_t = 0)]
+        writer_lease_recovery_epoch: u64,
+        /// The cgroup to empty if this owner dies while the leased
+        /// workload runs (#3269): a runc container's. Defaults to the
+        /// workload's own cgroup.
+        #[arg(long, requires = "writer_lease_ns")]
+        writer_lease_cgroup: Option<PathBuf>,
     },
     /// Internal workload activation gate; never executes before durable ownership.
     #[command(name = "__process-exec-gate", hide = true)]
@@ -964,14 +973,20 @@ fn main() -> anyhow::Result<()> {
             detach,
             writer_lease_ns,
             writer_lease_epoch,
+            writer_lease_recovery_epoch,
+            writer_lease_cgroup,
         }) => {
             let writer_lease =
                 writer_lease_epoch
                     .zip(*writer_lease_ns)
                     .map(
-                        |(epoch, expires_ns)| reliaburger::moves::writer_lease::WriterLease {
-                            epoch,
-                            expires_ns,
+                        |(epoch, expires_ns)| reliaburger::moves::writer_lease::LeasedStart {
+                            lease: reliaburger::moves::writer_lease::WriterLease {
+                                epoch,
+                                expires_ns,
+                                recovery_epoch: *writer_lease_recovery_epoch,
+                            },
+                            cgroup: writer_lease_cgroup.clone(),
                         },
                     );
             if *detach {
@@ -2357,6 +2372,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // The autoscaler leaves starting instances out of its averages
         // (#634), and the reports say which they are.
         let autoscaler_reports = aggregated_rx.clone();
+        let standby_reports = aggregated_rx.clone();
         if let Some(council) = &api_council {
             capacity_admission = Some(reliaburger::cluster::orchestrate::spawn_leader_scheduler(
                 Arc::clone(council),
@@ -2505,6 +2521,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 tokio::spawn(reliaburger::bun::moves::run_move_leader(
                     Arc::clone(council),
                     membership_rx.clone(),
+                    shutdown.clone(),
+                ));
+                // Standby copies (#2114): so does the standby's.
+                tokio::spawn(reliaburger::bun::standby::run_standby_leader(
+                    Arc::clone(council),
+                    membership_rx.clone(),
+                    standby_reports.clone(),
                     shutdown.clone(),
                 ));
             }

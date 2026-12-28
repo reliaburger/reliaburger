@@ -953,12 +953,42 @@ volume's size. Each has to keep making progress:
   hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
   (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
   second; the copy to node-3 hadn't started`. Look at the source's disk.
-- **Copying.** From its first byte, the target must write at least 64 KiB a
-  second, averaged over ten minutes or more. Under that, the reason is
-  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
-  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
-  between the two nodes and at the target's disk. The ten minutes the copy
-  is measured over never include the hashing.
+- **Copying.** From its first byte or file, the target must write at least
+  64 KiB or make one entry a second, averaged over ten minutes or more. Each
+  file, directory or link counts, so a volume of many empty or tiny files (a
+  maildir, say) keeps going on its files. Under that, the reason is `target
+  node-3 wrote only 4.0 KiB and 2 entries of default/db-0's volumes in 11
+  minutes (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one
+  entry a second`. Look at the network between the two nodes and at the
+  target's disk. The ten minutes the copy is measured over never include the
+  hashing.
+
+While the volumes are carried, `relish move status m4` says which stage the
+move is in and how far it has got, and `relish drain status` says the same
+on the move's line:
+
+```text
+m4 default/db-0: node-1 -> node-3, in progress; the source still owns it
+  phase:        source-fenced
+  epoch:        3
+  requested by: alice
+  transfer:     the source is hashing the volumes: 5.0 GiB and 340 entries read; last grew 20s ago
+  unresolved:   waiting for node-3 to copy the volumes from node-1
+```
+
+When the copy or the hashing fails and starts again (a network error, a
+node's Bun restarting), it starts from zero, and the line says so:
+`the target is copying the volumes (attempt 2, from zero): 1.0 GiB and 12
+entries written`. A move gets five attempts; the sixth cancels it with
+`the transfer of default/db-0's volumes started again 5 times, more than
+the 5 attempts a move allows; now ...`. Look at both nodes' logs for why each
+attempt failed.
+
+The counts are the leader's, written to the move's record every half minute
+while they grow, so they can be that far behind. "Last grew" is the one to
+watch: a figure that keeps climbing is a move at work, and one that hasn't
+grown for minutes is the stall the leader ends at ten. `-o json` has the
+same in the record's `transfer`.
 
 A stall at any other point of the transfer (the target never asked for the
 volume, or stopped writing altogether) reads `it stayed source-fenced within
@@ -1092,6 +1122,14 @@ What you'll notice:
 - An app with a standby needs a runtime whose workload owner can enforce the
   lease: `runc`, or `process` with its durable owner. Apple Container has
   none, and refuses such an app.
+- If the owner process itself dies (the OOM killer, say), its app goes with
+  it: a small guardian process, one per protected app, kills the app's
+  cgroup. The guardian lives in the root cgroup, so stopping Bun's unit hard
+  doesn't take it too, and if the guardian dies, its owner starts another.
+  It needs cgroup v2 on Linux 5.14 or later and rootful runc: Bun refuses to
+  start an app with a standby, saying why, on a node without `cgroup.kill`
+  or on a rootless node, whose containers get no cgroup of their own
+  ([#3284](https://github.com/reliaburger/reliaburger/issues/3284)).
 - Declaring a standby on a running app restarts each of its replicas once,
   so that the replica runs under a lease from its start.
 - The lease fences the app's own container only, so `relish apply` refuses
@@ -1102,6 +1140,10 @@ What you'll notice:
   kills the old home at once.
 - Leaders changing faster than every 80 seconds delay a failover, since
   each new leader counts the home's silence from its own takeover.
+- A council recovered with `relish council recover`, from a backup or with
+  `--force`, grants no lease for its first 80 seconds, so every app with a
+  standby stops for a while (see [a walk through a
+  recovery](#a-walk-through-a-recovery)).
 
 **Don't pause a VM that runs an app with a standby.** A hypervisor that
 pauses a whole VM stops its clocks too: on QEMU with KVM or HVF, a guest
@@ -1523,6 +1565,53 @@ The whole council is gone, and one worker survives with backups turned on
    relish council status
    relish status
    ```
+
+   For its first 80 seconds as leader (one writer lease plus its margin),
+   the recovered council grants no
+   [writer lease](#the-writer-lease), so apps with a standby stop and
+   start again once it does
+   ([#3285](https://github.com/reliaburger/reliaburger/issues/3285)). The
+   backup doesn't say what the lost council granted: it may have failed an
+   app over to its standby after the backup was taken, and the restored
+   state puts it back on its old home. Waiting out every lease the lost
+   council could have granted keeps the two from writing at once. Every
+   recovery holds, with `--force` or without, and so does each new leader
+   until one has held for the whole 80 seconds. The leader answers each
+   renewal with `the council was recovered and grants no writer lease for
+   ... ms more`, and the node's journal says `waits for its writer lease`
+   until the hold is over. The app comes back on the restored state's node, with the data that node
+   holds, which may be older than the standby's.
+
+   **Every council recovery stops every app with a standby**, even when
+   nothing failed over: for the 80-second hold, plus the time each app
+   takes to start again once its lease is granted. Plan the recovery as an
+   outage of those apps.
+
+   **Before `recover --force`, stop the old voters**, or cut them off from
+   the workers. The hold assumes the lost council is really gone. An old
+   majority that's only partitioned still has a quorum on its side, and
+   still answers renewals.
+
+   What protects you when you can't: every recovery starts a new recovery
+   epoch, and every renewal and every answer names one
+   ([#3294](https://github.com/reliaburger/reliaburger/issues/3294)). A node
+   that has had an answer from the recovered council ignores every answer
+   from the old one, grant or refusal, and the old leader refuses it too,
+   saying `this council was replaced by a recovery`. The workload owner remembers the newest council it has had a
+   lease from, so it refuses the old council's extension even after Bun
+   restarts. The old council's lease isn't cut short: nobody extends it,
+   so the app stops within a minute, and starts again under the recovered
+   council's lease once the hold is over.
+
+   What it can't cover is a node that never hears from the recovered
+   council: one cut off with the old majority, such as the node it
+   promoted, goes on running under the old council's leases for as long as
+   the partition lasts, while the recovered council grants the old home.
+   That's two writers. A Bun that restarts on a node that reaches both
+   forgets which council is newer until the recovered one answers, so it
+   can start an app that isn't running under the old council's lease. So
+   stop the old voters, or cut them off from every worker, before you
+   recover with `--force`.
 
 4. Before an old voter comes back, stop it and wipe its replaced council
    state, so it rejoins as a fresh member (next section). It never heard of

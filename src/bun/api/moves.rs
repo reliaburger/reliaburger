@@ -387,7 +387,7 @@ pub(super) async fn move_report_handler(
         .collect();
     let kept = useful.len();
     let mut reports = council.move_reports().lock().await;
-    reports.extend(useful);
+    crate::bun::moves::take_reports(&mut reports, useful);
     crate::bun::moves::prune_reports(&mut reports, &records);
     Json(serde_json::json!({
         "status": "accepted",
@@ -567,10 +567,12 @@ async fn manifests_or_progress(
         Ok(Ok(manifests)) => Json(manifests.as_ref()).into_response(),
         Ok(Err(reason)) => refuse(StatusCode::CONFLICT, reason),
         Err(_) => {
-            let (bytes, entries, _) = job.progress().counts();
+            let counts = job.progress().counts();
             (
                 StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "hashing": { "bytes": bytes, "entries": entries } })),
+                Json(serde_json::json!({
+                    "hashing": { "bytes": counts.bytes, "entries": counts.entries }
+                })),
             )
                 .into_response()
         }
@@ -691,8 +693,9 @@ pub(super) async fn move_volume_chunk_handler(
 /// every ten seconds. Answered only after a leadership proof that started
 /// after the renewal arrived, so a leader cut off in a minority keeps no
 /// home alive; and only for the replicas the council places on that node,
-/// at their epochs. Not a Raft write: the grant is recorded in the
-/// leader's memory, for its failover decision.
+/// at their epochs, and never to a node that has had an answer from a
+/// council a newer recovery started (#3294). Not a Raft write: the grant
+/// is recorded in the leader's memory, for its failover decision.
 pub(super) async fn writer_lease_renew_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
@@ -730,13 +733,25 @@ pub(super) async fn writer_lease_renew_handler(
         );
     }
     let node = crate::meat::NodeId(request.node_id.clone());
+    // A recovered council holds every grant for a lease and its margin
+    // (#3285). Read before the lock: a live council only clears it.
+    // Its recovery epoch too (#3294): a running council's never changes.
+    let (recovered, recovery_epoch) = council
+        .read_desired(|desired| (desired.recovered_council, desired.recovery_epoch))
+        .await;
+    let epochs = crate::moves::writer_lease::RecoveryEpochs {
+        leader: recovery_epoch,
+        node_seen: request.recovery_epoch,
+    };
     // The placement is read under the contacts lock, after the proof, so
     // a failover can't commit between the read and the grant (#2114).
-    let answer = crate::moves::writer_lease::renew_locked(
+    let renewed = crate::moves::writer_lease::renew_locked(
         council.writer_contacts(),
         council.current_term(),
         &node,
         &request.replicas,
+        recovered.as_ref(),
+        epochs,
         || {
             council.read_desired(|desired| {
                 request
@@ -750,7 +765,21 @@ pub(super) async fn writer_lease_renew_handler(
         },
     )
     .await;
-    Json(answer).into_response()
+    if let Some(recovery_epoch) = renewed.hold_served {
+        // Served: record it, so the next leader doesn't hold again. Off
+        // the answer's path, and once per term; a failed write is asked
+        // for again, and one that's lost only means the next leader holds
+        // once more.
+        let council = std::sync::Arc::clone(council);
+        tokio::spawn(async move {
+            let request = crate::council::RaftRequest::RecoveryGrantHoldServed { recovery_epoch };
+            if let Err(error) = council.write(request).await {
+                crate::diag!("writer lease: recording the served recovery hold failed: {error}");
+                council.writer_contacts().lock().await.hold_write_failed();
+            }
+        });
+    }
+    Json(renewed.answer).into_response()
 }
 
 /// The most replicas one renewal may name: a node runs one replica of each

@@ -61,6 +61,14 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         self.producer_releases.clear();
     }
 
+    /// Whether this node asks a leader to release a producer's addresses,
+    /// so other nodes may still route to its backends.
+    pub(super) fn releases_through_leader(&self) -> bool {
+        !matches!(self.discovery_ownership, DiscoveryOwnership::Disabled)
+            && self.cluster.is_some()
+            && self.producer_release_client.is_some()
+    }
+
     /// Ask the leader whether every node has dropped `id`'s backend.
     ///
     /// A confirmation releases addresses only when the caller has observed

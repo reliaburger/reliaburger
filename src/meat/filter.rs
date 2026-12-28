@@ -50,6 +50,9 @@ pub struct WorkloadRequirements {
     /// [`host_port`]): a node where any host app already holds it can't
     /// take this replica (#2611). `None` for an image app.
     pub host_port: Option<u16>,
+    /// The app has a standby (#2114): its home must take consistent cuts
+    /// of its volumes, which only a node with Btrfs volumes does.
+    pub requires_volume_snapshots: bool,
 }
 
 impl WorkloadRequirements {
@@ -87,6 +90,7 @@ impl WorkloadRequirements {
             runtime_knobs: spec.runtime.clone().unwrap_or_default(),
             requires_shared_network: !spec.sidecar.is_empty(),
             host_port: host_port(spec),
+            requires_volume_snapshots: spec.standby.is_some(),
         }
     }
 }
@@ -172,15 +176,16 @@ pub fn host_health_binary(spec: &AppSpec) -> Option<&Path> {
 }
 
 /// Whether `node` can run a workload with these requirements, room,
-/// labels and cordon aside (a cordoned node keeps what it runs): it's ready, runs containers when the workload is one, and
-/// can enforce egress, resolve internal DNS, run the host binary, call the
-/// secret providers, share a network namespace and apply the runtime knobs
-/// when the workload needs
-/// them.
+/// labels and cordon aside (a cordoned node keeps what it runs): it's
+/// ready, runs containers when the workload is one, and can enforce egress,
+/// resolve internal DNS, run the host binary, call the secret providers,
+/// share a network namespace, apply the runtime knobs and snapshot its
+/// volumes when the workload needs them.
 pub fn node_can_run(node: &SchedulerNodeState, requirements: &WorkloadRequirements) -> bool {
     node.ready
         && runs_its_kind(node, requirements)
         && (!requirements.requires_shared_network || node.capabilities.shared_network)
+        && (!requirements.requires_volume_snapshots || node.capabilities.volume_snapshots)
         && (!requirements.requires_egress || node.capabilities.egress.can_enforce_allowlist())
         && (!requirements.requires_dns || node.capabilities.dns.can_resolve_internal())
         && requirements
@@ -286,7 +291,11 @@ pub fn unplaced_reason(
         .filter(|node| node_can_run(node, requirements))
         .collect();
     if capable.is_empty() {
-        return UnplacedReason::NoCapableNode;
+        return if snapshots_alone_refuse(&labelled_kind(requirements, cluster)) {
+            UnplacedReason::NoVolumeSnapshots
+        } else {
+            UnplacedReason::NoCapableNode
+        };
     }
     if !capable
         .iter()
@@ -295,6 +304,36 @@ pub fn unplaced_reason(
         return UnplacedReason::HostPortTaken;
     }
     UnplacedReason::NoRoom
+}
+
+/// The ready, labelled nodes that run the workload's kind, each with the
+/// requirements, for [`snapshots_alone_refuse`].
+fn labelled_kind<'a>(
+    requirements: &'a WorkloadRequirements,
+    cluster: &'a ClusterStateCache,
+) -> Vec<(&'a SchedulerNodeState, &'a WorkloadRequirements)> {
+    cluster
+        .nodes()
+        .filter(|node| node.ready && !node.cordoned)
+        .filter(|node| node.matches_labels(&requirements.labels))
+        .filter(|node| runs_its_kind(node, requirements))
+        .map(|node| (node, requirements))
+        .collect()
+}
+
+/// Whether the only capability these nodes lack is Btrfs volumes for a
+/// standby: one of them could run the workload without that requirement.
+fn snapshots_alone_refuse(nodes: &[(&SchedulerNodeState, &WorkloadRequirements)]) -> bool {
+    nodes.iter().any(|(node, requirements)| {
+        requirements.requires_volume_snapshots
+            && node_can_run(
+                node,
+                &WorkloadRequirements {
+                    requires_volume_snapshots: false,
+                    ..(*requirements).clone()
+                },
+            )
+    })
 }
 
 /// Why one named node can't take one more replica of a workload: the
@@ -325,6 +364,10 @@ pub enum NodeRefusal {
          providers or allow its runtime knobs"
     )]
     NotCapable,
+    /// The app has a standby (#2114), and its volumes directory isn't on
+    /// Btrfs.
+    #[error("the app has [standby], and its volumes directory isn't on Btrfs")]
+    NoVolumeSnapshots,
     /// A host app there already holds the workload's host port.
     #[error("port {0} is already held there by a host app")]
     HostPortTaken(u16),
@@ -362,7 +405,11 @@ pub fn node_refusal(
         return Some(NodeRefusal::NoContainerRuntime);
     }
     if !node_can_run(node, requirements) {
-        return Some(NodeRefusal::NotCapable);
+        return Some(if snapshots_alone_refuse(&[(node, requirements)]) {
+            NodeRefusal::NoVolumeSnapshots
+        } else {
+            NodeRefusal::NotCapable
+        });
     }
     if let Some(port) = requirements
         .host_port
@@ -459,6 +506,7 @@ mod tests {
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -498,6 +546,7 @@ mod tests {
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -524,6 +573,7 @@ mod tests {
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -557,6 +607,7 @@ mod tests {
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -598,6 +649,7 @@ mod tests {
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -883,6 +935,39 @@ mod tests {
         assert_eq!(
             unplaced_reason(&needs, &cluster),
             UnplacedReason::NoReadyNode
+        );
+    }
+
+    /// #2114: an app with a standby is placed only where its volumes can be
+    /// snapshotted, sent and received: a node with Btrfs volumes.
+    #[test]
+    fn a_standby_app_goes_only_where_volumes_take_consistent_cuts() {
+        let mut cluster = two_ready_nodes();
+        let mut btrfs = node_state("n2", 2000, 4096, BTreeMap::new(), true);
+        btrfs.capabilities.volume_snapshots = true;
+        cluster.set_node(btrfs);
+        let spec: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        let needs = WorkloadRequirements::for_app(&spec, false);
+        assert!(needs.requires_volume_snapshots);
+        assert_eq!(filter_nodes(&needs, &cluster), vec![NodeId::new("n2")]);
+        cluster.set_node(node_state("n2", 2000, 4096, BTreeMap::new(), true));
+        assert_eq!(
+            unplaced_reason(&needs, &cluster),
+            UnplacedReason::NoVolumeSnapshots
+        );
+        assert!(
+            UnplacedReason::NoVolumeSnapshots
+                .to_string()
+                .contains("Btrfs")
+        );
+        assert!(!UnplacedReason::NoCapableNode.to_string().contains("Btrfs"));
+        let node = cluster.get_node(&NodeId::new("n2")).unwrap();
+        assert_eq!(
+            node_refusal(&needs, &cluster, node),
+            Some(NodeRefusal::NoVolumeSnapshots)
         );
     }
 

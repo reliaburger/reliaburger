@@ -9136,6 +9136,36 @@ async fn apply_refuses_the_redaction_placeholder_as_a_value() {
     shutdown.cancel();
 }
 
+/// #2114: a standalone node has no second node to hold a standby, so it
+/// refuses `[standby]` by name rather than accept a copy nobody makes.
+#[tokio::test]
+async fn a_standalone_node_refuses_a_standby_by_name() {
+    let (app, shutdown) = test_setup();
+
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/apply")
+                .body(Body::from(
+                    "[app.db]\nimage = \"postgres:17\"\n[[app.db.volumes]]\npath = \"/data\"\n\
+                     [app.db.standby]\nmax_loss = \"5m\"\n",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("app \\\"db\\\" has [standby], which needs a cluster"),
+        "{body}"
+    );
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn cluster_status_refuses_to_report_success_when_a_member_is_unreachable() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -15448,6 +15478,88 @@ async fn admin_cordons_drains_and_uncordons_a_node() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     shutdown.cancel();
     council.shutdown().await.unwrap();
+}
+
+/// #631: `GET /v1/resilience` needs a cluster: a standalone node says so,
+/// with 503, never an empty "nothing at risk". The leader with no scheduler
+/// wired (this harness) says that.
+#[tokio::test]
+async fn a_resilience_assessment_needs_a_cluster_and_its_scheduler() {
+    let (reader, plaintext) = named_user_token("rita", crate::sesame::types::ApiRole::ReadOnly);
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![reader.clone()],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let (status, body) = get_authenticated(app, "/v1/resilience", &plaintext).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8_lossy(&body).contains("standalone"));
+    shutdown.cancel();
+
+    let council = seeded_council("resilience-api").await;
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![reader],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+    let (status, body) = get_authenticated(app, "/v1/resilience", &plaintext).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8_lossy(&body).contains("no scheduler"));
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// #631: the assessment names every app and node, so a namespace-scoped
+/// token is refused.
+#[tokio::test]
+async fn a_scoped_token_is_refused_the_resilience_assessment() {
+    let (app, shutdown, tok) = setup_scoped_to_namespace("team-a").await;
+    assert_eq!(
+        get_status(app, "/v1/resilience", Some(&tok)).await,
+        StatusCode::FORBIDDEN
+    );
+    shutdown.cancel();
+}
+
+/// #631: a follower forwards the read to the leader as the caller, and a
+/// node that a forward reached but doesn't lead refuses rather than loop.
+#[tokio::test]
+async fn a_follower_forwards_the_resilience_assessment_to_the_leader() {
+    let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (follower, seen, nodes) = follower_of_a_recording_leader(reader).await;
+    let (status, reply) =
+        send_bounded(follower.clone(), "GET", "/v1/resilience", &key, "", &[]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert!(reply.contains("recorded by the leader"), "{reply}");
+    let seen = seen.lock().await.clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/v1/resilience");
+    assert_eq!(seen[0].1.as_deref(), Some(format!("Bearer {key}").as_str()));
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/resilience",
+        &key,
+        "",
+        &[(super::upgrade::UPGRADE_FORWARDED_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(reply.contains("named the leader but isn't"), "{reply}");
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
 }
 
 /// #3098, found by #656's exit test: a forced drain's first answer, the one

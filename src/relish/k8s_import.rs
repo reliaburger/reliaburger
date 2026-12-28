@@ -1052,6 +1052,7 @@ fn import_pod_template(
                 required: labels,
                 preferred: Vec::new(),
                 strategy: Default::default(),
+                ..Default::default()
             });
         }
     }
@@ -1928,6 +1929,7 @@ pub(super) fn empty_app_spec() -> AppSpec {
         runtime: None,
         owner: None,
         restarted_at: None,
+        standby: None,
         firewall: None,
         egress: None,
         autoscale: None,

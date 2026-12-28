@@ -40,6 +40,10 @@ pub struct NodeCapabilities {
     /// Container, rootless runc and the process runtime can't (#1120).
     #[serde(default)]
     pub shared_network: bool,
+    /// The node's volumes directory is on Btrfs and Bun runs as root on
+    /// Linux, so its managed volumes are subvolumes it can snapshot, send
+    /// and receive: what a standby copy needs at both ends (#2114).
+    pub volume_snapshots: bool,
 }
 
 #[cfg(test)]
@@ -80,7 +84,7 @@ impl ProcessWorkloadCapability {
 }
 
 /// Per-node state as seen by the scheduler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SchedulerNodeState {
     /// Node identifier.
     pub node_id: NodeId,
@@ -141,7 +145,7 @@ impl SchedulerNodeState {
 }
 
 /// The scheduler's view of the cluster.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClusterStateCache {
     nodes: HashMap<NodeId, SchedulerNodeState>,
     accounted_instances: HashMap<(NodeId, AppId, u32), Resources>,
@@ -414,6 +418,22 @@ impl ClusterStateCache {
         if self.nominal_counted.insert(key) {
             self.add_nominal_topup(node_id, &request);
         }
+    }
+
+    /// Forget a node and everything it reported, as if it had never sent a
+    /// fresh report: a what-if pass imagines it gone this way (#631).
+    pub fn remove_node(&mut self, node_id: &NodeId) {
+        self.nodes.remove(node_id);
+        self.accounted_instances
+            .retain(|(node, _, _), _| node != node_id);
+        self.capacity_refusals
+            .retain(|(node, _), _| node != node_id);
+        self.job_reservations.remove(node_id);
+        self.reported_ports.remove(node_id);
+        self.nominal_topup.remove(node_id);
+        self.nominal_counted.retain(|(node, _, _)| node != node_id);
+        self.serving.retain(|(node, _, _)| node != node_id);
+        self.preferred_targets.remove(node_id);
     }
 
     /// Get a node's state.
