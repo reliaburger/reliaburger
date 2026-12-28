@@ -4647,6 +4647,72 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_ownership",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_modes",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_symlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_hardlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_sparse_files",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
           "binary": "reliaburger",
           "test": "grill::snapshot::tests::btrfs_volumes_with_formerly_colliding_slugs_stay_separate",

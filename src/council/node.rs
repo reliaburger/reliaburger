@@ -1269,7 +1269,9 @@ impl CouncilNode {
         let wrapped = workload_ca.private_key_wrapped.as_ref().ok_or_else(|| {
             CouncilError::SecurityError("Workload CA has no private key".to_string())
         })?;
-        let ca_key_der = crate::sesame::crypto::unwrap_key(ikm, wrapped)
+        let wrap_info = crate::sesame::ca::intermediate_wrap_info(CaRole::Workload)
+            .map_err(|e| CouncilError::SecurityError(e.to_string()))?;
+        let ca_key_der = crate::sesame::crypto::unwrap_key(ikm, wrapped, &wrap_info)
             .map_err(|e| CouncilError::SecurityError(format!("failed to unwrap CA key: {e}")))?;
 
         // Reconstruct CA keypair

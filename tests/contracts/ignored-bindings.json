@@ -246,6 +246,42 @@
     "test": "grill::snapshot::tests::btrfs_restore_keeps_the_volume_quota"
   },
   {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_ownership",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_modes",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_symlinks",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_hardlinks",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_sparse_files",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_drops_xattrs_and_says_so",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so"
+  },
+  {
     "source": "src/grill/snapshot.rs",
     "function": "btrfs_interrupted_snapshot_is_cleaned_up_on_restart",
     "binary": "reliaburger",

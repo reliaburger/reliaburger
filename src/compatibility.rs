@@ -658,6 +658,11 @@ pub struct Compatibility {
 /// gains `drain_waiting`, defaulted and left out when empty, in `GET
 /// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
 /// read a 0.4.2 answer for an app that has some; the bump above covers it.
+/// Sealed volume archives (#2115): archive manifest schema 2 and the
+/// sealed archive envelope live in the object store, not in the wire or
+/// state formats, and carry their own versions (`MANIFEST_SCHEMA` and
+/// `SEAL_VERSION` in `grill::archive`), which a restore checks by name.
+/// Archives are how data crosses releases, so they need no bump here.
 /// Resilience goals (#631): `PlacementSpec` gains `survive_node_loss` and
 /// `spread_across`, in every applied config the council stores (state).
 /// A node gets the full spec and strips them from its share, so they
