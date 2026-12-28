@@ -6199,6 +6199,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_capability_knobs_work_only_where_the_container_owns_the_check",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check",
@@ -6213,6 +6224,61 @@
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sysctl_and_device_knobs_take_effect_inside_the_container",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_sysctl_and_device_knobs_take_effect_inside_the_container",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-reliaburger-grill-runc-tests-runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-reliaburger-grill-runc-tests-runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_under_a_writer_lease_dies_with_its_owner",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_keeps_its_fence_when_its_guardian_dies",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_dies_when_its_owners_cgroup_is_killed",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_dies_when_its_owners_cgroup_is_killed",
           "requires": [
             "linux-root-storage"
           ],
@@ -6875,6 +6941,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-a_joining_node_answers_503_not_404_until_its_routes_arrive",
+          "binary": "reliaburger::placement",
+          "test": "a_joining_node_answers_503_not_404_until_its_routes_arrive",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-concurrent_node_kills_and_leader_change_preserve_reserved_capacity",
           "binary": "reliaburger::placement",
           "test": "concurrent_node_kills_and_leader_change_preserve_reserved_capacity",
@@ -7076,6 +7153,17 @@
           "id": "legacy-ci-reliaburger-cluster_failover-revoking_an_agents_chaos_token_clears_its_faults_on_every_node",
           "binary": "reliaburger::cluster_failover",
           "test": "revoking_an_agents_chaos_token_clears_its_faults_on_every_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
           "requires": [
             "cluster-tests"
           ],
@@ -7289,6 +7377,17 @@
           "id": "legacy-ci-reliaburger-owned_rootless-rootless_short_job_has_network_before_its_first_instruction",
           "binary": "reliaburger::owned_rootless",
           "test": "rootless_short_job_has_network_before_its_first_instruction",
+          "requires": [
+            "rootless-linux"
+          ],
+          "sources": [
+            "tests/owned_rootless.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-owned_rootless-rootless_managed_volume_mount_is_nosuid_and_nodev",
+          "binary": "reliaburger::owned_rootless",
+          "test": "rootless_managed_volume_mount_is_nosuid_and_nodev",
           "requires": [
             "rootless-linux"
           ],
@@ -10851,6 +10950,34 @@
       ]
     },
     {
+      "id": "issue-631-node-loss-assessment",
+      "issue": 631,
+      "promise": "A follower asked what losing each node would do gets the leader scheduler's answer from real placements and reported capacity: three replicas on three nodes keep serving whichever node dies, one replica doesn't, and asking moves no replica.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "refused_paths": [
+        "A namespace-scoped token: the assessment names every app and node"
+      ],
+      "boundaries": [
+        "A forecast from the leader's placement pass, not a measured failure: it counts placed replicas, not healthy ones, and doesn't read standby copies or image holders"
+      ],
+      "cases": [
+        {
+          "id": "issue-631-a_follower_answers_what_losing_each_node_would_do",
+          "binary": "reliaburger::placement",
+          "test": "a_follower_answers_what_losing_each_node_would_do",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-3202-host-apps-survive-a-bun-restart",
       "issue": 3202,
       "promise": "A Bun restart on a rootful cgroup v2 eBPF node adopts a live host exec or script app whose namespace binding names its own cgroup: the process runtime reports that cgroup's inode, so adoption matches the binding, the app's process lives on and Bun starts first time.",
@@ -10897,6 +11024,34 @@
       ],
       "boundaries": [
         "Aborting an in-process agent stands in for a crash or SIGKILL of Bun; the owners, the cgroup and the workload process are real. The image runtime is a mock."
+      ]
+    },
+    {
+      "id": "issue-3181-a-cold-move-over-node-certificates-waits-out-a-long-hash",
+      "issue": 3181,
+      "promise": "On a cluster with node certificates, a cold move whose source takes longer to hash the volume than it holds an ask for the manifests completes: the source answers the target's certificate and service token with 202 Accepted and its counts while it hashes, the leader notes the source hashing in the move's record, a Hashing report from a node that isn't the source is dropped, one naming another node than the certificate is refused, and the data arrives on the target.",
+      "supported_paths": [
+        "In-process wired nodes whose APIs speak TLS with node certificates and make their peer calls over mTLS; gossip and Raft stay plaintext"
+      ],
+      "cases": [
+        {
+          "id": "issue-3181-a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A Hashing report from the move's target is dropped, and a report naming another node than its TLS certificate is refused."
+      ],
+      "boundaries": [
+        "A 12 GiB sparse file stands in for a volume whose hash is slow: its holes hash at memory speed, so the hash lasts seconds, not the hours a real large volume takes. The runtime runs the app as a host process."
       ]
     }
   ]

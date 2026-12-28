@@ -1052,6 +1052,7 @@ fn import_pod_template(
                 required: labels,
                 preferred: Vec::new(),
                 strategy: Default::default(),
+                ..Default::default()
             });
         }
     }

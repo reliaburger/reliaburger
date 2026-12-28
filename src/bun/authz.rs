@@ -309,6 +309,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
     route(Post, "/v1/addresses/renew", System),
     route(Post, "/v1/addresses/release", System),
+    // The resilience assessment (#631): a read, but it names every app and
+    // node, so the handler refuses a namespace-scoped token.
+    route(Get, "/v1/resilience", AnyToken),
     // Cold moves (#657): anyone may see them; asking for or cancelling one
     // moves a workload between nodes, an operator's call. Reports are a
     // node's own, under its service identity.
@@ -317,6 +320,7 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
     route(Post, "/v1/moves/report", System),
+    route(Post, "/v1/moves/writer-leases/renew", System),
     // A source serves its frozen volume copy to the move's target only.
     route(Get, "/v1/moves/{id}/volumes", System),
     route(Get, "/v1/moves/{id}/volumes/chunk", System),
@@ -897,6 +901,7 @@ mod tests {
         include_str!("api/policies.rs"),
         include_str!("api/port_forward.rs"),
         include_str!("api/registry.rs"),
+        include_str!("api/resilience.rs"),
         include_str!("api/secrets.rs"),
         include_str!("api/snapshots.rs"),
         include_str!("api/status.rs"),

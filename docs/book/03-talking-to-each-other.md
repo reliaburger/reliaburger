@@ -1107,6 +1107,8 @@ The routing table maps `(host, path)` pairs to backend pools:
 ```rust
 pub struct RoutingTable {
     routes: HashMap<String, Vec<PathRoute>>,
+    awaiting_cluster_view: bool,
+    // ... plus the certificate modes and the body-limit warnings, later
 }
 ```
 
@@ -1163,6 +1165,32 @@ match tokio::time::timeout(timeout, client.get(&url).send()).await {
 ```
 
 The nested `Ok(Ok(_))` reads from the outside in: the timeout didn't fire, and the request got a response. `ProbeFailure` carries the reason so the loop can log a backend's flip out of rotation, and its recovery, with the cause. We considered probing the app's declared health path instead. Every ingress node would need that path, plus the health port and protocol, which can differ from the app's port, so the endpoint catalogue would grow a field on the wire and on disk, all to ask a question the app's own health check already answers. The tests that used a backend answering 500 as their "dead" backend now use a listener that closes each connection unanswered, which is what a dead backend looks like from the network.
+
+### A 404 that wasn't (0.4.2 fix)
+
+That list says 404 means "a domain we don't know about". On a cluster node, *we* is doing a lot of work in that sentence. During the 0.4.1 Wyse lab run, wyse-2 came back from its OS update reboot, and one request for `xt-web` through its ingress got a 404 (#3213). The app was fine and running on two other nodes. wyse-2 simply hadn't heard about it yet.
+
+Here's the order things happen in when Bun starts. The Wrapper binds its ports early, sharing the agent's routing table. The agent then has to join gossip, find the leader and get the cluster's endpoint catalogue back from a placement poll before that table holds any other node's routes. That takes a while: the cluster test we wrote for this saw about ninety 404s in a row, 20 ms apart, from a node that had just joined. A client that gets a 404 believes it: it reports "no such app", and a load balancer doesn't retry it on another node, because a 404 says the next node would answer the same.
+
+The fix is a question the table can answer about itself: is a miss real? A standalone node's table holds every route it will ever get, so a miss is a 404. A cluster node's table starts out waiting for the cluster's first view, and a miss there gets 503 with `Retry-After: 1`. The first view replaces the table, and from then on a miss is a 404 again. We made the answer an enum, not a `bool`:
+
+```rust
+pub enum RouteMiss {
+    /// The table holds every route: no app serves this host and path (404).
+    NoRoute,
+    /// This node hasn't had the cluster's routes yet, so the app may exist
+    /// (503 with `Retry-After`, #3213).
+    AwaitingClusterView,
+}
+```
+
+The proxy turns it into a response in one `match`, at both places that look a route up (before the request body arrives, and again after it). `match` is exhaustive, so a third kind of miss added later won't compile until someone decides what the client hears.
+
+Where the flag lives took a moment's thought. The agent replaces the whole table when a cluster view lands, through `RoutingTable::replace`, and rebuilds it in place for a local deploy. So the flag is a field of the table, `replace` copies it from the incoming table, and `rebuild` leaves it alone. A view built with `RoutingTable::new()` ends the wait just by being installed. `BunAgent::with_cluster` starts from `RoutingTable::awaiting_cluster_view()`, and a node that withdraws its view (a Bun that restarted while the council had no leader) goes back to it. A local deploy before the first view adds that app's route and keeps waiting, so the node serves its own apps at once and answers 503 for the rest. A miss and the routes it was checked against come from one read lock, so they can't disagree. A separate `AtomicBool` beside the table could: the proxy might read "loaded" from the flag and the old empty routes from the table. One corner needed care. An empty cluster's first catalogue changes nothing, so the agent skips the table swap, and a table waiting for a swap that never comes would answer 503 forever. `publish_cluster_catalogue` marks the view loaded when it sees its first catalogue, swap or no swap.
+
+We considered three other places for the gate. Not accepting on the listener until the routes arrive would also refuse the ACME challenges and the apps the node runs itself, and a refused connection tells a client less than a 503 does. Keeping the node's failover address away until it's ready was already done: on a cluster with node certificates, the view lease starts out lapsed, so the address holder reports the node unready until the leader's first answer. But clients that reach a node by its own address, as the lab's did, never go near a failover address. And answering 503 is what the ingress already does when it can't vouch for its view: a lapsed lease answers 503 for a route with no local backend. A node that hasn't had its first view has nothing to vouch for, so it says the same thing.
+
+Two tests hold the rule. `an_unknown_host_answers_503_until_the_first_cluster_view_lands` in `src/wrapper/proxy.rs` binds a real proxy on a waiting table and checks the 503, its `Retry-After`, and the 404 after a view replaces it. `a_joining_node_answers_503_not_404_until_its_routes_arrive` in `tests/placement.rs` (`make test-cluster`) routes an app on two nodes, starts a third with its ingress bound at once, and asks it for the app's host every 20 ms. Every answer before the route arrives must be a 503 with `Retry-After: 1`, none may be a 404, and if the route had arrived before the first answer the test fails, because then it tested nothing.
 
 ### Connection draining
 
@@ -1226,6 +1254,30 @@ fn active() -> Self {
 A child token is cancelled when its parent is, so the deadline still ends a WebSocket. It can also be cancelled on its own, which leaves the parent alone. Notice the field order: `websockets` comes before `terminate` in the struct literal, because `terminate` *moves* into the struct, and after that line we can't call `child_token()` on it any more. Swap the two lines and the compiler refuses with "borrow of moved value". In Go you'd copy the pointer and never notice; in Rust the move is explicit, so the order of the fields matters.
 
 The test that pinned it was a small change to an existing one. `durable_consumer_waits_for_http_and_websocket_release_then_recovers_receipt_retry` used to assert that withdrawing a remote backend cancelled nothing; now it asserts that the WebSocket's token is cancelled and the HTTP request's isn't, and it failed until the fix went in. `withdrawing_a_local_backend_leaves_its_websockets_to_the_local_drain` checks the other side. `closing_a_draining_backends_websockets_sends_close_1001_at_once` drives a real WebSocket through the proxy: a 30-second drain, then `close_websockets`, and the client must read exactly the 1001 frame within two seconds.
+
+That argument leans on one sentence: "node 2 waits for node 1's receipt". It was true of a rolling deploy, and only of a rolling deploy. The 0.4.1 rehearsal soaks found the other ways an instance leaves a node ([#3221](https://github.com/reliaburger/reliaburger/issues/3221)). The soak's drain lane drains one node a cycle, and a drain moves the WebSocket app's replica too. Drain node 2 while the probe's WebSocket runs through node 1 to node 2's replica, and the probe saw a bare EOF 23 seconds into the drain, then a 502 from its first reconnect: node 1 was still routing to a replica that was gone.
+
+The drain doesn't stop anything itself. The leader takes the replica out of node 2's assignments, and node 2's reconcile loop retires what it no longer owns. That retirement went through the same code as `relish stop`: take the instance out of this node's own view, drain this node's own connections, stop it. Nobody asked the leader first. So node 1 learnt the backend was gone only from node 2's next report, after the process had already exited.
+
+The fix reuses the question the rolling retirement asks. The exit wait for a stop now joins two waits before it signals the instance, as `retire_old_instance` does: the local drain, and `await_remote_withdrawal`, which asks the leader every half second, for at most five, whether every node has dropped the backend.
+
+```rust
+async move {
+    let remote = async {
+        if let Some(ops) = ops {
+            ops.await_remote_withdrawal(id).await;
+        }
+    };
+    tokio::join!(remote, drain_instance(drains, id, grace));
+    stop_runtime_instance(grill, id, instance_stop, confirmation_timeout).await
+}
+```
+
+The exit wait runs on a spawned task, away from the agent loop, so it can't call the loop's `&mut self` method that asks the leader. It sends a `DeployOp` instead, through the same channel a deploy worker uses, and the loop answers it between its other turns. `ops` is an `Option`: an operator's stop or a retirement asks, but the egress fence's stop doesn't. That one stops an app that has lost its network enforcement, and five seconds is too long to leave it running for a courtesy to other nodes. Neither does a node with no leader to ask, which would only answer "nothing to wait for" anyway.
+
+The test that pinned it is a copy of the rolling one, with `request_app_stop` in place of a deploy: a scripted leader answers "pending" once, then "confirmed", and notes at each request whether the instance had been told to stop yet. Before the fix the first request came after the stop. A second test lets the leader answer "pending" for ever and checks the stop still goes ahead once the five seconds are up, and a third that the egress fence's stop doesn't ask at all.
+
+The soak's checker had its own share of the story. Two of the three "unexplained" drops were Close 1001s, both from drains of the node that ran the replica, 18 and 25 seconds into the drain. The checker knew about rolls and fault windows, not drains. Now it reads the drain lane's record too, and a Close 1001 during a drain counts as the drain's. A bare EOF during one still fails.
 
 ### Rate limiting
 

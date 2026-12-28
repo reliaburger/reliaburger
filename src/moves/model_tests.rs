@@ -462,6 +462,7 @@ impl Simulation {
                     now_unix_ms: now,
                     import: None,
                     hashing: None,
+                    transfer: None,
                 },
             ) {
                 changes.push((change, index_of(&record.target)));

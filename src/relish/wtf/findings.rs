@@ -737,6 +737,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "resilience-goal-unmet",
+        severities: WARNING,
+        meaning: "an app declares a resilience goal under `[placement]` (`survive_node_loss`, or `spread_across` a node label) that the cluster can't meet today. Each detail is one loss it doesn't come through, from the leader's placement pass run without the lost nodes: it stops serving, no survivor can take a replacement, its volume is only there, or the council loses its majority",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "deploy-stuck",
         severities: WARNING,
         meaning: "a deploy operation has stayed active for too long",

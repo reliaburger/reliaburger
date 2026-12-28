@@ -365,7 +365,7 @@ kubernetes-demo: build ## Demo Kubernetes YAML import/export round-trip
 toml-demo: build ## Demo config tooling (lint, fmt, compile, diff)
 	./scripts/relish-toml-demo.sh
 
-test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings and the appliance image's scripts
+test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings, the appliance image's scripts and the test-image mirror
 	python3 scripts/release/require_python.py
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/ci -p 'test_*.py'
 	python3 scripts/ci/filter_names.py
@@ -373,6 +373,7 @@ test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, fil
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/gym -p 'test_*.py'
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/record -p 'test_*.py'
 	$(TMP_GUARD) python3 -m unittest discover -s image/tests -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/test-images -p 'test_*.py'
 
 check-ignored: ## Fail when an #[ignore] reason names no gate, script, fixture parent or issue
 	python3 scripts/ci/ignored_owners.py reasons

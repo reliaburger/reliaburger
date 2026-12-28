@@ -1392,10 +1392,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     async fn clear_consumer_userspace(&mut self) {
+        // With no view, a miss doesn't mean no app serves the host (#3213).
         self.routing_table
             .write()
             .await
-            .replace(crate::wrapper::routing::RoutingTable::new());
+            .replace(crate::wrapper::routing::RoutingTable::awaiting_cluster_view());
         self.service_map_tx.send_replace(ServiceMap::new());
         self.cluster_catalog = EndpointCatalog::default();
         self.cluster_catalog_generation = None;
