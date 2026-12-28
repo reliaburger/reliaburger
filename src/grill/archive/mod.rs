@@ -192,11 +192,13 @@ pub fn write_archive<W: Write>(
 /// archive missing its last chunk never counts as restored.
 /// `salt` is the one the archive's manifest names ([`manifest_salt`]); an
 /// archive sealed for another snapshot is refused before anything opens.
+/// `entries`, if given, counts the files, directories and links made.
 pub fn read_archive<R: Read>(
     input: R,
     seal: &ArchiveSeal,
     salt: &[u8; 32],
     destination: &Path,
+    entries: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<(), ReadProblem> {
     let mut opener =
         seal::OpenReader::new(input, seal.master_key(), Some(&seal.cluster), Some(salt)).map_err(
@@ -206,7 +208,7 @@ pub fn read_archive<R: Read>(
             },
         )?;
     let mut decoder = flate2::read::GzDecoder::new(&mut opener);
-    let unpacked = tree::unpack_tree(&mut decoder, destination)
+    let unpacked = tree::unpack_tree(&mut decoder, destination, entries)
         .and_then(|()| std::io::copy(&mut decoder, &mut std::io::sink()).map(drop));
     drop(decoder);
     let unpacked =
@@ -622,6 +624,7 @@ impl ArchiveStore {
                 expect: None,
                 room: None,
                 progress: None,
+                entries: None,
             },
         )
         .await
@@ -634,7 +637,7 @@ impl ArchiveStore {
     /// The manifest must be for `expect`'s volume (`other_volume`), and
     /// every check [`ArchiveStore::restore_into`] makes applies. `progress`
     /// counts the bytes downloaded, then the archive's bytes read as it
-    /// unpacks.
+    /// unpacks, and `entries` the files, directories and links it makes.
     ///
     /// On failure `staging` is emptied but kept: the caller made it, and
     /// discards it. Nothing is renamed into place here: the move switches
@@ -649,6 +652,7 @@ impl ArchiveStore {
         expect: &ArchiveVolume,
         room: Room,
         progress: Arc<std::sync::atomic::AtomicU64>,
+        entries: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<ArchiveManifest, ArchiveError> {
         self.restore(
             manifest_key,
@@ -659,6 +663,7 @@ impl ArchiveStore {
                 expect: Some(expect),
                 room: Some(room),
                 progress: Some(progress),
+                entries: Some(entries),
             },
         )
         .await
@@ -676,6 +681,7 @@ impl ArchiveStore {
             expect,
             room,
             progress,
+            entries,
         } = unpacking;
         let key = object_store::path::Path::from(manifest_key);
         let manifest = self.read_manifest(&key).await?;
@@ -735,6 +741,7 @@ impl ArchiveStore {
                 &destination,
                 into,
                 progress,
+                entries.as_deref(),
             );
             drop(download);
             // Remove what this restore unpacked, never a directory that
@@ -994,6 +1001,7 @@ struct Unpacking<'a> {
     expect: Option<&'a ArchiveVolume>,
     room: Option<Room>,
     progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+    entries: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// Remove everything inside `dir`, keeping `dir`. Never follows a symlink.
@@ -1037,6 +1045,7 @@ fn unpack_download(
     destination: &Path,
     into: Into_,
     progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+    entries: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<(), ArchiveError> {
     use std::os::unix::fs::DirBuilderExt;
     let salt = manifest_salt(manifest);
@@ -1085,5 +1094,12 @@ fn unpack_download(
         inner: file,
         progress,
     };
-    read_archive(std::io::BufReader::new(counted), seal, &salt, destination).map_err(from_read)
+    read_archive(
+        std::io::BufReader::new(counted),
+        seal,
+        &salt,
+        destination,
+        entries,
+    )
+    .map_err(from_read)
 }

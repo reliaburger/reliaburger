@@ -2709,6 +2709,7 @@ mod tests {
         let staging = out.path().join("data.move-staged-m1");
         std::fs::create_dir(&staging).unwrap();
         let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let entries = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let read = read_back(&store)
             .restore_into_staging(
                 &manifest,
@@ -2717,6 +2718,7 @@ mod tests {
                 &db_data(),
                 ROOMY,
                 progress.clone(),
+                entries.clone(),
             )
             .await
             .unwrap();
@@ -2730,6 +2732,8 @@ mod tests {
             "downloaded then read: {counted} of {}",
             read.archive_bytes
         );
+        // The archive holds one file, `state`: a restore's note counts it.
+        assert_eq!(entries.load(std::sync::atomic::Ordering::Relaxed), 1);
         let left: Vec<_> = std::fs::read_dir(out.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -2765,6 +2769,7 @@ mod tests {
                 &db_data(),
                 ROOMY,
                 progress.clone(),
+                Arc::default(),
             )
             .await
             .unwrap_err();
@@ -2786,6 +2791,7 @@ mod tests {
                 &db_data(),
                 ROOMY,
                 progress.clone(),
+                Arc::default(),
             )
             .await
             .unwrap_err();
@@ -2817,6 +2823,7 @@ mod tests {
                 &db_data(),
                 cramped,
                 progress.clone(),
+                Arc::default(),
             )
             .await
             .unwrap_err();
@@ -2837,6 +2844,7 @@ mod tests {
                     &db_data(),
                     small,
                     progress.clone(),
+                    Arc::default(),
                 )
                 .await
                 .unwrap_err();
@@ -2901,6 +2909,7 @@ mod tests {
                 &other,
                 ROOMY,
                 progress.clone(),
+                Arc::default(),
             )
             .await
             .unwrap_err();
@@ -2915,6 +2924,7 @@ mod tests {
                 &db_data(),
                 ROOMY,
                 progress.clone(),
+                Arc::default(),
             )
             .await
             .unwrap_err();
@@ -2924,7 +2934,15 @@ mod tests {
         std::fs::remove_file(staging.join("keep")).unwrap();
         let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
         let error = read_back(&store)
-            .restore_into_staging(&manifest, &other_key, &staging, &db_data(), ROOMY, progress)
+            .restore_into_staging(
+                &manifest,
+                &other_key,
+                &staging,
+                &db_data(),
+                ROOMY,
+                progress,
+                Arc::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), "wrong_key", "{error}");

@@ -429,10 +429,10 @@ type ImportTask = tokio::task::JoinHandle<Result<(), ImportFailure>>;
 #[derive(Default)]
 struct ImportProgress {
     /// Bytes fetched and written. Shared on its own so a restore's archive
-    /// reader, which counts only bytes, can count into it (#2115).
+    /// reader can count into it (#2115).
     bytes: Arc<AtomicU64>,
-    /// Files, directories and links made (#3176).
-    entries: AtomicU64,
+    /// Files, directories and links made (#3176), shared the same way.
+    entries: Arc<AtomicU64>,
     /// When this attempt started, in milliseconds since the Unix epoch: a
     /// retry starts from zero under a later one (#3175).
     started_at_unix_ms: u64,
@@ -886,10 +886,11 @@ impl MoveGuard {
             ..ImportProgress::default()
         });
         let counted = progress.bytes.clone();
+        let made = progress.entries.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
-            restore_volumes(volumes_dir, order, seal, counted, stopped).await
+            restore_volumes(volumes_dir, order, seal, counted, made, stopped).await
         });
         self.imports.insert(id, task);
         self.progress.insert(id, progress);
@@ -908,6 +909,7 @@ async fn restore_volumes(
     order: MoveOrder,
     seal: Arc<crate::grill::archive::ArchiveSeal>,
     written: Arc<std::sync::atomic::AtomicU64>,
+    made: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ImportFailure> {
     let Some(restore) = order.restore.clone() else {
@@ -999,6 +1001,7 @@ async fn restore_volumes(
                 &expect,
                 room,
                 written.clone(),
+                made.clone(),
             )
             .await
             .map_err(archive_failure)?;
@@ -1680,6 +1683,7 @@ mod tests {
             volumes.to_path_buf(),
             order.clone(),
             seal,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
             Arc::new(AtomicBool::new(false)),
         )

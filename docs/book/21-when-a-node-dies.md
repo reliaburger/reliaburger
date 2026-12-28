@@ -1282,8 +1282,18 @@ import:
    tag was checked.
 3. Download the archive beside the staging, check its length and digest,
    then unpack it, counting bytes as it goes, so the leader's stall deadline
-   sees a large restore making progress rather than a stuck one.
+   sees a large restore making progress rather than a stuck one. It counts
+   the files, directories and links it makes as well, into the same
+   `ImportProgress` a cold move's copy uses, whose two counters are each an
+   `Arc<AtomicU64>`: the archive reader runs on a blocking thread and holds
+   its own clone of each, so neither side needs a lock. Before it did, a
+   restore's note read "0 entries" all the way through.
 4. Sync every file and directory, then write the receipt, durably.
+
+A store that keeps failing makes the copy start again, from zero, as a cold
+move's does, and the sixth start cancels it. For a restore the reason names
+the store and says to check it and run the restore again, since a flaky
+bucket, not the target, is the usual cause.
 
 The receipt is the commit point. Without one, the staging is nothing, and the
 next pass starts again. With one, the restore is done here, and activation
