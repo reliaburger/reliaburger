@@ -4506,6 +4506,12 @@ impl BunClient {
         self.get_typed_json("/v1/addresses").await
     }
 
+    /// What losing a node would do to every app (`GET /v1/resilience`,
+    /// #631), from the leader's scheduler.
+    pub async fn resilience(&self) -> Result<crate::cluster::resilience::Assessment, RelishError> {
+        self.get_typed_json("/v1/resilience").await
+    }
+
     /// Ask an address's holder to hand it over (`POST /v1/addresses/move`).
     pub async fn address_move(&self, name: &str, to: Option<&str>) -> Result<(), RelishError> {
         let name = name
