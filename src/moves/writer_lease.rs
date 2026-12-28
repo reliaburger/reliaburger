@@ -2414,7 +2414,10 @@ mod tests {
             book.apply(&answer_from(2, Vec::new(), vec![hold]), 10 * SECOND)
                 .is_empty()
         );
-        assert!(book.start_lease(&replica(0), 40 * SECOND).is_ok());
+        // The running workload keeps its lease (nothing was pushed), but
+        // like any refusal (#3283) the hold drops the book's, so nothing
+        // starts the replica again here until the new council grants.
+        assert!(book.start_lease(&replica(0), 40 * SECOND).is_err());
         assert!(
             book.apply(&answer_from(1, vec![grant_at(1)], Vec::new()), 30 * SECOND)
                 .is_empty()
