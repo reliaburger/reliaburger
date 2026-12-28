@@ -1633,6 +1633,16 @@ decision after it says which. If the pass has already sorted them, as when a
 drain starts again, it says `1 replica to move, 1 replica with no node to
 move to`.
 
+`relish apps` reads the same shortfall from `desired.unschedulable`, and at
+first printed it the way it prints any short app: `pin-web (namespace
+default) is unschedulable: placed 0 of 2 replicas`, while both replicas ran
+and served on the draining node (#3238). The words were true of the
+replacements and read as an outage. So the desired-apps evidence carries the
+drain's waiting replicas, computed by the same `waiting_for_a_node`, and when
+they make up the whole shortfall and at least as many replicas run, the line
+says `waits on a drain: its replacements can't be placed (0 of 2)`, with the
+labels. An app with nothing running is still unschedulable: then it is down.
+
 "The first time" is per replica, not per reason. If the scheduler's verdict
 changes while the replica waits (no room, then no label), that's the same
 wait and nothing more is said. A replica that starts moving and then waits
@@ -2282,6 +2292,29 @@ record, and the rollout reboots it without waiting, which is what every
 rollout did before drains. `resume` refuses a node whose drain hasn't
 stalled, so it can't be used to skip a drain pre-emptively, and the audit
 record names the node.
+
+The flag is for one drain. At first nothing cleared it, and a review found
+what that cost (#3197): skip a node's drain, have its update fail, retry it
+with a plain `relish os resume`, and the node went Failed, Pending, Draining
+with `skip_drain` still set, so it rebooted again with whatever ran on it.
+The operator had asked to skip one drain, not every later one. Now `enter`,
+the one function that moves a node between phases, clears the flag whenever
+the new phase isn't `Draining`:
+
+```rust
+fn enter(node: &mut OsNodeRecord, phase: OsNodePhase, now: u64) {
+    if phase != OsNodePhase::Draining {
+        node.skip_drain = false;
+    }
+    node.phase = phase;
+    node.since = now;
+    node.retrying_since = None;
+}
+```
+
+`resume` sets the flag and then enters `Draining`, which keeps it; the
+directive that follows enters `Updating`, which drops it. Putting the rule
+in `enter` means no path out of `Draining` can forget it.
 
 None of this covers a volume app yet. It's blocked, the rollout doesn't wait
 for it, and it goes down with its node for the reboot, as before. That
@@ -3097,6 +3130,19 @@ a way to lose or leak the very data the move exists to keep:
   catches any new way to ask for a move that forgets to say), and the
   source checks again. Development clusters opt in with
   `[security] allow_insecure_volume_transfer`.
+- **And who is answering?** The target was the mirror image of that
+  check, and a later review found it missing. It dialled the source with
+  the node's shared client, which checks only that the server's leaf was
+  signed by the cluster CA. Any node of the cluster, answering at the
+  source's address (or at an address a poisoned gossip entry put there),
+  could have fed the target a volume. Now `start_import` asks
+  `ClusterHttp::client_bound_to(source)` for a client whose verifier also
+  wants the source's node-id in the leaf (the PKI3 binding the Raft
+  transport already uses), and a test stands up a server with another
+  node's certificate at the source's address and checks that no request
+  ever reaches it (#3273). The bound client is built per import rather
+  than kept: it's for one node, and an import is rare enough that a fresh
+  TLS configuration costs nothing worth saving.
 - **A file can carry more than its bytes.** A setuid binary copied from a
   peer would run as its owner on this node, so the import clears the
   setuid and setgid bits.
@@ -3222,7 +3268,8 @@ health deadlines too. Now only a move whose volumes are copying listens.
 What we left alone: the count is bytes, so a healthy volume of files under
 about a kibibyte each could fall below the floor on a disk that syncs
 slowly. Counting files as well as bytes would fix it, and would add a
-second number to argue about; we wrote the limit down instead.
+second number to argue about; we wrote the limit down instead. (Not for
+long: "Progress you can see" below adds the second number.)
 
 The review of the floor found that both clocks started in the wrong place.
 Before the target can write a byte, the source has to hash the whole volume:
@@ -3424,6 +3471,28 @@ changes for a test that moves in. `cargo test` runs all of a crate's unit
 tests in one process (nextest gives each test its own), and the gates and
 the hashing jobs live in statics keyed by node name, so each test names its
 own pair of nodes.
+
+That test proves the loop on the plaintext development path, and a real
+cluster doesn't take that path. There a target asks over mTLS with its node
+certificate, through another client, and the source checks the certificate
+on every ask. A redirect policy, a body-length check or a per-request
+authorisation that treated the `202` wrongly would show up only as a move
+stuck in `source-fenced` (#3181). So `make test-cluster` now runs a cold
+move on a three-node cluster with node certificates. The in-process cluster
+harness learned to serve each node's API over TLS and make its peer calls
+with its certificate, which it hadn't needed before.
+
+How do you make a hash outlast the two seconds the source holds an ask,
+without the gate, which a test in `tests/` can't see? With size, and no
+disk: a 12 GiB sparse file. A hole reads back as zeros as fast as memory
+allows, and SHA-256 is built optimised even in test builds, so the hash
+takes several seconds and the copy writes holes back on the other side.
+The test asks the source for the manifests the way the target does (its
+certificate, the service token) and gets `202 Accepted` with the counts;
+it watches `GET /v1/moves` until the record notes the source `hashing`;
+it posts a `Hashing` report as the target (dropped: it isn't the source)
+and one claiming to be the source with the target's certificate (403);
+and the move completes with the data on the target.
 
 ### Letting go of the old copy
 
@@ -3820,6 +3889,219 @@ an import that has really stopped is cancelled. (The hashing before the
 copy needed the same, as the second loose end above tells.) The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.
+
+### Progress you can see
+
+Three issues filed during the floor's review had the same shape: the leader
+measured a cold move's transfer well enough to judge it, and still read it
+wrong, or kept what it knew to itself.
+
+**Files are progress too (#3176).** Picture a maildir: half a million
+messages, most of them a few hundred bytes. The target fsyncs every file it
+makes, and an eMMC card or a busy disk manages a few dozen syncs a second.
+That's a perfectly healthy copy at maybe 10 KiB a second, and the floor
+called it a trickle. Worse, a run of empty files adds no bytes at all, so
+the old stall clock saw nothing grow and cancelled the move at minute ten.
+
+The hashing had already met this problem and solved it by counting entries,
+each worth a second of the floor. So the copy now counts them the same way.
+`Importing` carries `entries` beside `bytes`, `ImportPace` grows the same
+two fields the hashing's pace has, and both stages call one function:
+
+```rust
+pub const ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+
+fn worth(gained_bytes: u64, gained_entries: u64) -> u64 {
+    gained_bytes.saturating_add(gained_entries.saturating_mul(ENTRY_BYTES))
+}
+```
+
+`HASHING_ENTRY_BYTES` lost its first word in the process: a constant named
+after one stage and used by both is a small lie waiting to be believed.
+`MoveChange::Progress` and the record carry the entries too, because a
+commit has to prove the copy kept to the floor since the record last
+changed, and a copy of empty files can only prove it with files.
+
+Where does the target get the count? The import already calls back after
+every durable step, so a cancelled move can stop it there (and the crash
+tests can stop it anywhere). We didn't add a second callback. `Step` learned
+to say whether it made an entry:
+
+```rust
+impl Step {
+    pub fn made_an_entry(self) -> bool {
+        match self {
+            Step::Dir | Step::FileSynced | Step::Link => true,
+            Step::DirsSynced | Step::ReceiptWritten | Step::ReceiptDurable => false,
+        }
+    }
+}
+```
+
+The `match` names every variant instead of ending in `_ => false`. That
+costs two lines, and buys something real: add a seventh step and this
+function stops compiling until someone decides whether it counts. With a
+wildcard it would quietly count as "no", and the copy would undercount
+without a test noticing.
+
+The counts live in a small struct of two `AtomicU64`s that the import's
+blocking thread adds to and the node's reports read. An atomic is the right
+size of tool here: one writer, readers that want a recent number rather than
+a consistent snapshot, so `Ordering::Relaxed` (no ordering promised with
+other memory, only that the number itself isn't torn) is enough.
+
+The tests drive the leader's watch with a maildir that copies ten empty
+files a second for a hundred minutes (never cancelled, committed to the
+record all the way), and with tiny files at one every two seconds, which
+stays under the floor by both counts and is still cancelled at its first
+whole window. A unit test on the import checks that every entry in a
+manifest is exactly one step that made an entry.
+
+**Saying what the leader knows (#3178).** The hashing fix gave the leader a
+good picture of a move: the source's bytes and entries, whether its
+manifests were built, when the counts last grew. It kept all of it in the
+watch, in its own memory. `relish move status` reads the council's record,
+and the record had one number about the transfer, `imported_bytes`, which
+moves only when the leader commits proof of pace. So for the hours a large
+volume hashed, the status said "waiting for activation" and showed nothing
+imported. You'd have been right to think it was stuck.
+
+There were two ways to fix it. The leader could answer `GET /v1/moves` from
+its watch, which costs no writes but needs the request forwarded to the
+leader, loses the story at every change of leader, and leaves `relish drain
+status` (computed from the council's state on whichever node you ask) as
+blind as before. Or the record could carry the numbers. We took the record,
+and the price is one Raft entry per moving replica every half minute.
+
+The note is its own struct and its own change:
+
+```rust
+pub enum TransferStage {
+    Hashing,
+    Hashed,
+    Copying,
+}
+
+pub struct Transfer {
+    pub stage: TransferStage,
+    pub bytes: u64,
+    pub entries: u64,
+    pub grew_at_unix_ms: u64,
+}
+```
+
+`TransferStage` derives `PartialOrd` and `Ord`, which for an enum orders the
+variants as they're written. That's the whole rule for "a note never goes
+back a stage": `next.stage > self.stage`. Rust doesn't let you compare two
+enums with `<` at all until you derive or write that trait, unlike C, where
+an enum is an integer whether you meant it to be or not.
+
+`MoveChange::Counted` carries a `Transfer`, and here's the part that took
+some thought: it doesn't move the record's clock. `Progress` and `Alive`
+move `changed_at`, and the cap on a move's time before activation reads it.
+They're only sent on proof that the transfer kept to the floor. A note is
+sent whenever the counts grew at all, so if it moved the clock, a trickle
+that grows a byte every five minutes would keep its move alive past the cap,
+which is the very hole the floor closed. Two changes that each touch one
+field keep the two meanings apart.
+
+The planner sends a note at once for a stage the record hasn't noted, and
+then only when the counts have grown and their growth is half a minute
+newer than the note. It checks last, after every cancel and every commit
+of proof, so a note never holds up a decision by a round. And the council
+takes one only if it follows the record's (`Transfer::followed_by`), so
+what people read only grows, whichever leader wrote it.
+
+`relish move status` prints it with how long ago the counts last grew,
+which is the number to watch: it's the stall clock, seen from outside.
+`Shown`, the type that prints one move, became `Shown(record, now)`, with
+`#[serde(skip)]` on the second field, so the JSON is still the record alone
+and the test can pass a fixed "now" instead of reading the clock.
+
+**Starting again isn't going back (#3175).** The leader keeps a high-water
+mark of each transfer and calls only a higher count growth. That's right
+for repeated reports, and wrong the moment a node starts over. An import
+that fails at 40 GiB (a chunk that failed its digest, a source that didn't
+answer for a minute) clears its staging and starts from zero. The leader
+saw zero, then 1 GiB, then 2 GiB, all below its mark of 40, and called
+none of it growth. Ten minutes later it cancelled a retry that was copying
+at full speed. A source whose Bun restarted three hours into a hash did the
+same to itself.
+
+The fix is to say which attempt a count belongs to. Every `Importing` and
+`Hashing` report now carries `started_at_unix_ms`, when its attempt began.
+Another start is a new attempt, and the watch follows it from its own
+count:
+
+```rust
+fn grew(&mut self, reported: Reported, now: Instant) -> bool {
+    if reported.started_at_unix_ms != self.started_at_unix_ms {
+        *self = Self::starting(reported, now);
+        return !reported.is_zero();
+    }
+    ...
+```
+
+`*self = ...` replaces the whole struct behind the `&mut self` reference in
+one assignment. In C you'd `memset` and refill the fields, or forget one;
+here the compiler insists every field of the new value is set.
+
+Why a timestamp and not a counter? A counter lives in the node's memory,
+so a Bun restart takes it back to 1, which is exactly the case we're
+fixing. The wall clock survives the restart, and `attempt_started_now`
+bumps a value that would repeat within a millisecond.
+
+Our first version also *ordered* the starts: a later one was the new
+attempt, an earlier one a straggler to ignore. Review asked the obvious
+question. What if the clock went back? A node that boots before NTP has
+set its clock, or a step correction across the restart, and the retry
+starts "before" the attempt that died. The leader threw the retry's
+reports away as late, kept the dead attempt's, and cancelled a healthy copy
+as stalled: the very bug we'd set out to fix, behind one more condition.
+
+So the starts are never ordered now, only compared for equality, and the
+order comes from somewhere that can't go back: arrival. A node posts its
+reports one batch at a time, so the latest `Importing` to reach the leader
+is the target's current attempt. `take_reports` replaces a node's report
+when the new one names another start, and from there on the leader holds
+one attempt per node, whatever the clocks say.
+
+Review found a second hole in the same place. A new leader's watch starts
+empty and learns from whichever report arrives first. If the source's
+"hash done" beat the target's "copying", the watch said the move was at
+the hashed stage, and the record's note said copying, so the planner
+numbered the same copy as a new attempt and cleared its imported bytes.
+Now a copy's note remembers the start of the hashing it was built on, and
+a hashing seen after a copy counts as a restart only if its start differs.
+The test is the reviewer's scenario: a leader change mid-copy, the hash
+heard first, and no note at all.
+
+One case needed more thought. If the source's Bun restarts *during* the
+copy, it has lost its manifests and can't serve another chunk, so the
+target's import fails, starts again, and waits while the source hashes from
+zero. The leader was watching a copy, and a copy can't grow for the hours
+that takes. So a new hashing attempt after the copy has begun drops the
+copy from the watch, and the leader follows the hashing again, by the
+hashing's rules.
+
+The record's note numbers the attempts, so `relish move status` says
+`(attempt 2, from zero)` instead of showing a count that seems to fall. A
+note of a new copy attempt clears `imported_bytes`, because the last
+attempt's bytes are no proof for this one, and `Progress` carries its
+attempt's start so the council refuses one for an attempt the note doesn't
+name.
+
+That leaves a node that fails the same way every time. Each attempt that
+keeps to the floor renews the record's clock, so a link that drops at the
+same gigabyte every time would hold the replica stopped for ever, honestly
+copying. We cap it: five attempts, and the sixth cancels the move with the
+last attempt in the reason. Five is room for a Bun restart on each node and
+a flaky link or two; past that, a human should look.
+
+The issue's own case is the test that matters: an import reaches 5 GiB,
+fails, and a retry copies 100 MiB a minute. Under the old watch it's
+cancelled at minute sixteen, ten minutes after the old attempt last grew
+and still 3.9 GiB short of its mark. Under the new one it runs to the end.
 
 ### Moves in the timeline
 

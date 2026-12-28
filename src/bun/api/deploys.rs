@@ -473,6 +473,27 @@ pub(super) async fn history_rollback_target(
 /// forwarded rollback or scale, as a forwarded apply does.
 const ROLLBACK_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What a rollback keeps from today's spec rather than the old one: the
+/// fields that aren't part of a version. Who manages the app (#1125), and
+/// its resilience goals (#631), which `wtf` checks and nothing runs with,
+/// so rolling back an image neither drops a goal declared since nor brings
+/// back one removed since.
+fn keep_unversioned(
+    spec: &mut crate::config::app::AppSpec,
+    current: Option<&crate::config::app::AppSpec>,
+) {
+    spec.owner = current.and_then(|current| current.owner.clone());
+    spec.clear_resilience_goals();
+    let goals = current
+        .and_then(|current| current.placement.as_ref())
+        .filter(|placement| placement.survive_node_loss || placement.spread_across.is_some());
+    if let Some(goals) = goals {
+        let placement = spec.placement.get_or_insert_with(Default::default);
+        placement.survive_node_loss = goals.survive_node_loss;
+        placement.spread_across = goals.spread_across.clone();
+    }
+}
+
 /// `POST /v1/rollback/{app}/{namespace}` — redeploy the app's previous
 /// successful spec (X3).
 ///
@@ -600,9 +621,7 @@ pub(super) async fn rollback_handler(
     // it. Those belong to the placement, not the spec, and an apply refuses
     // them; the leader numbers the replicas again (#398).
     spec.ordinals = None;
-    // Who manages the app isn't part of its version: the rollback keeps
-    // today's owner, whatever the old spec said (#1125).
-    spec.owner = current.as_ref().and_then(|current| current.owner.clone());
+    keep_unversioned(&mut spec, current.as_ref());
     // Rolling a host app back to another version changes what runs on the
     // host (an earlier `LD_PRELOAD`, say), so it needs `host-exec`, as
     // applying that spec would.
@@ -797,6 +816,37 @@ pub(super) async fn forward_streamed_to_leader(
 
 #[cfg(test)]
 mod tests {
+    /// #631: a rollback takes today's goals and owner, not the old spec's:
+    /// a goal declared since the old version stays, one removed since
+    /// doesn't come back.
+    #[test]
+    fn a_rollback_keeps_todays_resilience_goals_and_owner() {
+        let parse = |toml: &str| -> crate::config::app::AppSpec { toml::from_str(toml).unwrap() };
+        let current = parse(
+            "image = 'web:2'\nowner = 'ctl'\n[placement]\nrequired = ['zone=a']\nsurvive_node_loss = true\n",
+        );
+        let mut old =
+            parse("image = 'web:1'\n[placement]\nspread_across = 'rack'\nstrategy = 'pack'\n");
+        super::keep_unversioned(&mut old, Some(&current));
+        let placement = old.placement.as_ref().unwrap();
+        assert!(placement.survive_node_loss);
+        assert_eq!(placement.spread_across, None);
+        assert_eq!(
+            placement.strategy,
+            crate::meat::types::PlacementStrategy::Pack
+        );
+        assert!(
+            placement.required.is_empty(),
+            "labels are the old version's"
+        );
+        assert_eq!(old.owner.as_deref(), Some("ctl"));
+
+        let mut old = parse("image = 'web:1'\n[placement]\nsurvive_node_loss = true\n");
+        super::keep_unversioned(&mut old, Some(&parse("image = 'web:2'")));
+        assert_eq!(old.placement, None);
+        assert_eq!(old.owner, None);
+    }
+
     use super::*;
     use crate::meat::task_array_store::{TaskArrayWrite, TaskArrays};
 

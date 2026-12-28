@@ -13,12 +13,17 @@ check drains what it saw since the last one into the snapshot:
   ingress-actions.jsonl each roll and switch the harness made, with its
                         start, end and outcome
 
+and it reads the drain lane's drain-drains.txt (sustained/features/drain.sh):
+a node drain moves soak-ws's replica off the node it drains, so its Close
+1001 is the drain's, as a roll's is (#3221).
+
 Each event carries the fault window open when it happened, the seconds since
 the last one closed and whether the ingress host forward was cut (#987), so a
 fault explains what it caused. Nothing excuses a wrong echo or a bad green
 taking traffic.
 """
 import json
+import re
 
 import sustained_check
 
@@ -33,6 +38,11 @@ WINDOW_GRACE = 30
 # drain: a node drains a WebSocket to another node's retired instance for up
 # to 30 s (CONSUMER_DRAIN_TIMEOUT in src/bun/agent/consumer.rs).
 ROLL_GRACE = 45
+# How long the drain lane waits for a drain that never finishes
+# (drain_wait_budget in sustained/features/drain.sh).
+DRAIN_BUDGET = 600
+# One drain-drains.txt line: its start, node, seconds to done and to uncordon.
+DRAIN = re.compile(r"(\d+) drain node=(\S+) done=(\S+) uncordoned=(\S+) ")
 # Routing on node 1 may still change this long after a switch finished.
 SWITCH_GRACE = 5
 # The probe writes its status every second.
@@ -111,6 +121,8 @@ def findings(state, snapshot, now, fault_window):
     cut = forward_cut(snapshot)
     for action in json_lines(snapshot, "ingress-actions.jsonl"):
         found += action_findings(state, action)
+    for drain in node_drains(sustained_check.read(snapshot, "drain-drains.txt")):
+        action_findings(state, drain)
     for event in sorted(json_lines(snapshot, "ingress-events.jsonl"), key=lambda item: item.get("ts", 0)):
         handler = EVENT_HANDLERS.get((event.get("probe"), event.get("kind")))
         if handler is not None:
@@ -143,6 +155,21 @@ def probe_findings(state, status, now):
     return [sustained_check.finding("ingress-probe", "fail",
                                     "the ingress probe was not running; restarted (see ingress/probe.log)",
                                     "soak_ingress_probe")]
+
+
+def node_drains(text):
+    """Each drain the drain lane recorded, as an action: from its start
+    until it was done (or its budget ran out) and the node was uncordoned."""
+    drains = []
+    for line in (text or "").splitlines():
+        match = DRAIN.match(line.strip())
+        if not match:
+            continue
+        start, node, done, uncordoned = match.groups()
+        took = (int(done) if done.isdigit() else DRAIN_BUDGET) + (int(uncordoned) if uncordoned.isdigit() else 0)
+        drains.append({"kind": "node-drain", "id": f"drain-{start}-{node}", "node": node,
+                       "start": int(start), "end": int(start) + took, "outcome": "ok"})
+    return drains
 
 
 def action_findings(state, action):
@@ -182,7 +209,15 @@ def ws_closed(state, event, cut):
         roll["drains"] += 1
         bump(state, "ws_drains")
         return []
+    drain = covering(state, ts, ("node-drain",), ROLL_GRACE)
+    if drain is not None and reason == "close:1001":
+        bump(state, "ws_node_drains")
+        return []
     bump(state, "ws_unexplained")
+    if drain is not None and roll is None:
+        return [sustained_check.finding("ingress-ws", "fail",
+                                        f"the WebSocket closed with {reason} during the drain of {drain['node']}, "
+                                        "not a Close 1001 (Going Away)", "soak-ws")]
     if roll is not None:
         mark(roll, f"closed with {reason}")
         return [sustained_check.finding("ingress-ws", "fail",
@@ -336,7 +371,8 @@ def gates(state, metadata, elapsed):
     count, count_bad = need(metadata), need_bad(metadata)
     return [
         dict(feature="WebSockets and streaming", check="echoes intact; no hang or unexplained drop",
-             observed=f"{echoes} echoes, {wrong} wrong, {unexplained} unexplained drops",
+             observed=f"{echoes} echoes, {wrong} wrong, {unexplained} unexplained drops, "
+                      f"{totals.get('ws_node_drains', 0)} closed by a node drain",
              required="echoes > 0, 0 wrong, 0 unexplained",
              verdict="PASS" if echoes > 0 and not wrong and not unexplained else "FAIL"),
         dict(feature="WebSockets and streaming",

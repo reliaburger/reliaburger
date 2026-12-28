@@ -125,6 +125,11 @@ pub enum AgentCommand {
         spec: Box<AppSpec>,
         response: oneshot::Sender<bool>,
     },
+    /// Hand new writer-lease expiries, and revocations, to the workload
+    /// owners of the running replicas they name (#2114).
+    PushWriterLeases {
+        pushes: Vec<crate::moves::writer_lease::LeasePush>,
+    },
     /// The placement reconciler's record of the app versions it last
     /// finished deploying here, for the state report (#692). Replaces the
     /// previous record.
@@ -470,6 +475,7 @@ impl AgentCommand {
             AgentCommand::Status { .. } => "status",
             AgentCommand::AdoptedPlacementMatches { .. } => "adopted_placement_matches",
             AgentCommand::RecordConvergedRollouts { .. } => "record_converged_rollouts",
+            AgentCommand::PushWriterLeases { .. } => "push_writer_leases",
             AgentCommand::DesiredApps { .. } => "desired_apps",
             AgentCommand::ScrapeTargets { .. } => "scrape_targets",
             AgentCommand::CurrentResources { .. } => "current_resources",
@@ -652,12 +658,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             AgentCommand::RecordConvergedRollouts { rollouts } => {
                 self.converged_rollouts = rollouts;
             }
+            AgentCommand::PushWriterLeases { pushes } => {
+                self.push_writer_leases(pushes);
+            }
             AgentCommand::DesiredApps { response } => {
                 let mut apps = self
                     .deployed_specs
                     .iter()
                     .map(
                         |((app, namespace), spec)| crate::bun::diagnostics::DesiredAppEvidence {
+                            drain_waiting: Vec::new(),
                             moving_copies: Vec::new(),
                             app: app.clone(),
                             namespace: namespace.clone(),

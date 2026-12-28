@@ -636,6 +636,10 @@ pub struct ClusterEvidence {
     /// The cordoned nodes, with every reason and who set it, and each
     /// draining node's drain (#656).
     pub cordons: Evidence<Vec<CordonObservation>>,
+    /// What losing a node would do to every app, from the leader's
+    /// scheduler (#631). An assessment the leader couldn't make is
+    /// unavailable, with its reason.
+    pub resilience: Evidence<crate::cluster::resilience::Assessment>,
     /// The moves in flight and the last ones that ended, as `relish move
     /// status` lists them (#3214), so an app a cold move stopped names the
     /// move. Only context for the replica checks: `wtf` reports no UNKNOWN

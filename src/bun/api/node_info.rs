@@ -568,6 +568,7 @@ pub(super) fn council_app_evidence(
                 rollout_waiting_on: live.map_or_else(Vec::new, |live| {
                     crate::cluster::rollout::rollout_waits(desired, app_id, live, now_unix_secs)
                 }),
+                drain_waiting: crate::cluster::drain::waiting_for_a_node(desired, app_id, spec),
                 owner: spec.owner.clone(),
                 cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(
                     spec,

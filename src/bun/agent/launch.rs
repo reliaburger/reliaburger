@@ -834,8 +834,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// finish kernel networking, store ingress, record history.
     ///
     /// Bookkeeping only (M7): the deploy worker has already drained and
-    /// stopped every instance in `existing` off the command loop via
-    /// `drain_and_stop_instance` — no waiting happens here.
+    /// stopped every instance in `existing` off the command loop — no
+    /// waiting happens here.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finalise_rolling_deploy(
         &mut self,

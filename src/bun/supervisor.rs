@@ -1407,6 +1407,7 @@ mod tests {
             owner: None,
             restarted_at: None,
             restore_from: None,
+            standby: None,
             firewall: None,
             egress: None,
             autoscale: None,

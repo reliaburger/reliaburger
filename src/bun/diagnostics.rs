@@ -553,6 +553,12 @@ pub struct DesiredAppEvidence {
     /// rollout waits. Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rollout_waiting_on: Vec<crate::cluster::rollout::RolloutWait>,
+    /// The app's replicas on draining nodes whose replacements no other
+    /// node can take (#3218), with the scheduler's reason. They keep
+    /// running where they are, so the app's shortfall is its replacements,
+    /// not the app (#3238). Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drain_waiting: Vec<crate::cluster::drain::WaitingWorkload>,
     /// The token that manages the app, when a controller owns it (#1125).
     /// A controller reads this to find the apps it claimed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
