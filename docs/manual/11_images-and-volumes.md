@@ -1197,9 +1197,9 @@ a standby-protected app runs under a lease that keeps its node from writing
 after a failover, and it has to start that way; changing `max_loss`
 restarts nothing.
 
-This build has the first half: the leader picks the standby node and keeps a
-record of it in the council. The copy itself, and failing over onto it, are
-still being built on the 0.4.2 train, so in this build no data is copied yet.
+This build keeps the copy: the leader picks the standby node and records it
+in the council, and the standby pulls each copy from the app's node, as
+below. Failing over onto it is still being built on the 0.4.2 train.
 
 The leader picks the standby node: another node that's ready, carries every
 `placement.required` label of the app, has reported its volumes directory on
@@ -1235,3 +1235,42 @@ Some apps can't have a standby, and `relish apply` refuses them by name:
 A policy `default` can't add `[standby]`: declare it on the app. An app with
 a standby is placed only on nodes with Btrfs volumes, and when none can take
 it, `relish apps` says so.
+
+Every half of `max_loss`, counted on the standby's own clock from its last
+complete copy, the standby node asks the app's node for a new copy. That
+node takes a read-only Btrfs snapshot of each managed volume and sends each
+with `btrfs send`. The first copy is the whole volume; every later one sends
+only what changed since the last copy both nodes hold. The standby receives
+each stream into a directory of its own, with `btrfs receive --chroot`
+confined to it, checks its SHA-256, flushes it to disk, and only then writes
+a receipt: from that moment the copy counts, and the leader records it. A
+copy cut short, by a dropped connection or a power cut on either node,
+leaves the previous one as it was; the next try, after 30 seconds, gets the
+same snapshot again if it's recent, rather than a new one.
+
+The volumes of an app are snapshotted one after the other, not at one
+instant. For an app with one managed volume that doesn't matter: the copy is
+the volume as a power cut would have left it, which a database is built to
+recover from. For a database with its data and its write-ahead log on two
+volumes, the two copies can be a moment apart, and it may refuse to start
+from them; keep them on one volume. `relish apply` says so for every
+standby app with more than one managed volume.
+
+The copies live outside `relish snapshot`'s snapshots, so the snapshot
+schedule's `retain` never prunes them: `<volumes>/.standby-cuts/` on the
+app's node, `<volumes>/.standby/` on the standby (only root can read the
+latter: a copy holds whatever the volume holds, setuid files, device nodes
+and file capabilities included). Each side keeps the copy the leader last
+recorded and the newest two after it. That last recorded copy costs the app's
+node disk as the volume changes: Btrfs keeps every block it still shares with
+the copy, so a standby that stays alive but can't copy (cut off from the
+app's node) lets that grow toward the volume's own size, until it reconnects
+or the leader replaces it. Neither node takes or receives a copy while its
+volumes filesystem has less than 5% free (at most 10 GiB kept free).
+
+A copy is app data, so a node sends one only to the standby the leader
+named, proven by its node certificate, and the standby only takes one from
+the app's node, proven the same way; a cluster without node certificates
+needs `[security] allow_insecure_volume_transfer = true` on every node, as a
+move does. Each volume sent is recorded in the audit log as
+`standby.volume_sent`.

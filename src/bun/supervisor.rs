@@ -339,6 +339,32 @@ impl<G: Grill> WorkloadSupervisor<G> {
         self.grill.shares_network_namespaces()
     }
 
+    /// Whether this node's runtime can run an app with a standby (#3284):
+    /// its workload owner enforces the writer lease and the app dies with
+    /// the owner. The leader places such apps only where it can.
+    pub fn enforces_writer_lease(&self) -> bool {
+        self.grill.enforces_writer_lease()
+    }
+
+    /// Refuse an app with a standby (`protected`) on a runtime that can't
+    /// stop it when its workload owner dies, before anything is allocated
+    /// for it (#3284). The leader's placement keeps such an app away; this
+    /// is the standalone node's and a stale view's guard.
+    fn admit_writer_lease(&self, app_name: &str, protected: bool) -> Result<(), BunError> {
+        if !protected || self.enforces_writer_lease() {
+            return Ok(());
+        }
+        let runtime = format!("{:?}", self.grill.runtime_kind()).to_lowercase();
+        Err(BunError::DeployFailed {
+            app_name: app_name.to_string(),
+            reason: format!(
+                "an app with a standby runs under a writer lease, and this node's runtime \
+                 ({runtime}) can't stop it if its workload owner dies (rootless runc has no \
+                 cgroup to kill); run it on rootful runc"
+            ),
+        })
+    }
+
     /// Refuse an app with sidecars on a runtime that can't share a network
     /// namespace, before anything is allocated for it, with the reason the
     /// operator needs: the leader's placement normally keeps such an app
@@ -446,6 +472,10 @@ impl<G: Grill> WorkloadSupervisor<G> {
         self.admit_process_workload(app_name, spec.exec.as_deref(), spec.script.as_deref())?;
         self.admit_host_inits(app_name, spec)?;
         self.admit_sidecars(app_name, spec)?;
+        self.admit_writer_lease(
+            app_name,
+            crate::moves::writer_lease::standby_protected(spec),
+        )?;
         self.admit_runtime_knobs(app_name, spec)?;
         self.admit_gpu(app_name, spec.gpu.unwrap_or(0))?;
         self.admit_rootless_limits(
@@ -2997,6 +3027,29 @@ mod tests {
 
         grill.set_shares_network(true);
         sup.admit_app("web", &app).unwrap();
+    }
+
+    /// #3284: a node whose runtime can't stop an app when its workload
+    /// owner dies (rootless runc) refuses an app with a standby at
+    /// admission, naming its runtime and saying why; one that can admits
+    /// it, and an app with no standby is never asked.
+    #[test]
+    fn an_app_with_a_standby_is_refused_where_the_runtime_cant_enforce_its_lease() {
+        let grill = MockGrill::new();
+        grill.set_runtime_kind(crate::grill::records::RuntimeKind::Runc);
+        grill.set_enforces_writer_lease(false);
+        let sup = WorkloadSupervisor::new(grill.clone(), PortAllocator::new(30000, 31000));
+
+        let error = sup.admit_writer_lease("db", true).unwrap_err().to_string();
+        assert!(
+            error.contains("standby") && error.contains("runc") && error.contains("owner"),
+            "{error}"
+        );
+        sup.admit_writer_lease("db", false).unwrap();
+
+        grill.set_enforces_writer_lease(true);
+        sup.admit_writer_lease("db", true).unwrap();
+        assert!(sup.enforces_writer_lease());
     }
 
     /// #935: a host app's init container that names no image runs its

@@ -331,6 +331,11 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Get, "/v1/rehearsals", AnyToken),
     gated(Post, "/v1/rehearsals", Deployer, Body(DEPLOY)),
     gated(Post, "/v1/rehearsals/{id}/finish", Deployer, Body(DEPLOY)),
+    // Standby copies (#2114): a home takes and sends a cut only for its
+    // app's standby, and the standby reports it, under node identities.
+    route(Post, "/v1/standby/report", System),
+    route(Post, "/v1/standby/cut", System),
+    route(Get, "/v1/standby/stream", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -888,6 +893,7 @@ mod tests {
         include_str!("api/addresses.rs"),
         include_str!("api/moves.rs"),
         include_str!("api/rehearsals.rs"),
+        include_str!("api/standby.rs"),
         include_str!("api/drain.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
