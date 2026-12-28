@@ -993,8 +993,17 @@ council's window, or the node missed a poll. The app doesn't start, and the
 deploy's error names the volume and the move:
 
 ```text
-volume /data of default/db was handed to this node by m4, and its copy isn't here, so Bun won't make it empty. The app starts once the copy is made live. To start it on an empty volume instead, stop it (`relish stop db -n default`), remove the volume on this node (`relish volumes delete db /data -n default --node <this node>`) and start it again
+volume /data of default/db was handed to this node by m4, and its copy isn't here, so Bun won't make it empty. The app starts once the copy is made live. To start it on an empty volume instead, stop it (`relish stop db -n default`), remove the volume on this node (`relish volumes delete db /data -n default --node node-3`) and start it again
 ```
+
+`relish volumes` lists such a volume as `owed a moved copy`, naming the
+move, and `relish wtf` reports it as `volume-owed-copy` (critical). While the
+council still lists the move for the node, the error says to follow it with
+`relish move status m4` and resolve it there instead. A copy that was staged
+with its complete receipt and never switched in waits the same way, whether
+or not a poll lists its move. `relish volumes delete` on that node sets it
+aside as `<volume>.move-orphan-<id>` (nothing is deleted), and the next start
+makes an empty volume.
 
 If the copy is gone for good (the node lost its disk, say) and you'd rather
 start empty than restore a snapshot, do what the error says. Pass `--node`:

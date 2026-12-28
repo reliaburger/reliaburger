@@ -460,6 +460,10 @@ pub struct OrphanVolumeObservation {
     pub reason: String,
     /// A removal started and didn't finish.
     pub removing: bool,
+    /// The move or failover whose copy this node still owes for the volume
+    /// (#3320): nothing is on disk, and the app doesn't start there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_copy: Option<String>,
 }
 
 /// A node whose move fence keeps its placement reconciler from acting

@@ -189,12 +189,14 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "volumes",
-        findings: &["volume-orphaned"],
+        findings: &["volume-orphaned", "volume-owed-copy"],
         sources: &["orphan_volumes"],
         tests: "Lists every node's managed volumes and asks the desired state which app \
                 still claims each. A volume whose app was deleted, no longer declares it, or \
                 keeps its volume on another node now holds disk until someone removes it, so \
-                each is a warning naming its node, size and the command that removes it.",
+                each is a warning naming its node, size and the command that removes it. A \
+                volume a move still owes its node a copy of keeps its app from starting there, \
+                so it's critical, naming the move.",
         docs: "11_images-and-volumes.md#removing-a-volume",
         manual: "images-and-volumes",
     },

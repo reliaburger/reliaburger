@@ -3906,7 +3906,10 @@ message spells those three commands out. That route works only once the
 council stops listing the move for that node. While it does, the node
 leaves the replica out and writes the record again, as it did before this
 change. Closing that gap needs the council to say "the operator accepted
-the loss", and that's a bigger change than this one.
+the loss", and that's a bigger change than this one. So while the move is
+listed, the refusal doesn't offer the removal at all: it says to follow the
+move (`relish move status m4`) and resolve it first. The node's poll record
+of owed switches tells the volume layer which message is true.
 
 The tests follow the issue. With the order listed and no copy, the pass
 leaves the replica out; with the order gone, the pass keeps it, and
@@ -3918,6 +3921,54 @@ the runtime never saw a `create`. With the copy staged, it's switched in as
 before and nothing is left owed. On Linux, a sized volume gets no loop
 image and a Btrfs one no subvolume, and the empty start the operator
 accepts is the ordinary volume of each kind (`make test-linux`).
+
+A review of the change found the record had edges of its own, and one
+more gap.
+
+**Proof that was already on disk.** The record starts on the first pass
+that lists the move past activation. Could a node miss every such pass? For
+a cold move it has better evidence than the record: a staged copy with a
+complete receipt naming the same move. That's what a finished import
+leaves, so a move certainly brought it. So `create_managed_volume` now
+waits for the switch (`MovePending`) whenever such a staging sits beside a
+missing volume, listed or not. This takes back part of the second round's
+rule that leftovers never block a deploy. It now holds only for staging
+without a complete receipt (an import that stopped part-way), and a
+cancelled move's staging never gets that far: `clear_staging` removes it
+with its receipt when the node hears of the cancel. For a copy that will
+never be switched in, `relish volumes delete` is again the way out. It sets
+the staging aside as `<volume>.move-orphan-<id>`, deleting nothing.
+
+A failover has no such proof before activation, and there the record really
+does start "from the first pass that lists it". We checked whether that
+first pass can be missed and found nothing on the leader's side. A
+failover is one council entry that places the replica on the new home, at
+its new epoch, and records the move. `node_view` then lists the order to
+that node for as long as the replica is placed there, until the record is
+forgotten or the app deleted. So no answer carries the placement without
+the order. We didn't take the standby's received cuts as proof either. An
+app whose home was written off is started afresh on a new volume, maybe on
+its own standby, while the standby keeps the old copy aside. Refusing an
+empty volume wherever a whole cut is held would block that start.
+
+**A record from a move that's over.** A replica moved here and then moved
+on owes nothing for the first move. So the node writes no record for an
+incoming order whose replica it has an outgoing order for, past activation.
+And `tombstone_source`, which sets the source's copy aside, settles any
+record still beside it.
+
+**The right copy, not just a copy.** The record names the move and its
+epoch, and `switch_volume` now checks the receipt against it. A different
+move, or the same move at another epoch, is refused by name, and nothing is
+switched in. A cold move's receipt carries the move's epoch and a failover's
+the epoch it hands the replica on at, one more. That's untidy, and the
+check spells both out rather than hide it.
+
+**Seeing it.** `relish volumes` lists an owed volume as `owed a moved copy`,
+with the move, though nothing is on disk. `relish wtf` reports it as
+`volume-owed-copy`, critical, because the app can't start there. The agent
+fills its own node's name into the command the refusal offers, and a
+snapshot restore that makes the volume live settles the record.
 
 ### Moves in the timeline
 

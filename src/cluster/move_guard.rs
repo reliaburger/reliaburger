@@ -493,6 +493,18 @@ impl MoveGuard {
             .map(app_of)
             .collect();
         crate::moves::serving::record_not_live(links.node_name, not_live.clone());
+        // A replica this node has handed on again (an outgoing order past
+        // activation) owes nothing for the move that brought it here: its
+        // record of the copy would only refuse a later empty start of a
+        // replica that lives elsewhere now (review of #3322, A).
+        let handed_on: std::collections::BTreeSet<Replica> = assignments
+            .moves
+            .outgoing
+            .iter()
+            .filter(|order| order.phase.past_activation())
+            .map(|order| order.replica.clone())
+            .collect();
+        let owes = |order: &MoveOrder| !handed_on.contains(&order.replica);
         for order in &incoming {
             match order.phase {
                 MovePhase::SourceFenced
@@ -521,9 +533,28 @@ impl MoveGuard {
                         crate::diag!("moves: can't clear {}'s staged volumes: {reason}", order.id);
                     }
                 }
+                // A failover leaves no proof on this node before activation
+                // (no staging, no receipt), so the record of the owed copy
+                // starts from the first pass that lists the order. That
+                // leaves no gap the leader opens: a failover is one council
+                // entry, which places the replica here, at its new epoch, and
+                // records the move at `ActivationAuthorised`, and `node_view`
+                // lists the order to this node from then on, for as long as
+                // the replica is placed here, until the record is forgotten
+                // (it's kept while it's the replica's latest move) or the app
+                // is deleted. An answer from a leader whose state is older
+                // carries neither the placement nor the order. What's left is
+                // a node whose disk was wiped after that pass and whose order
+                // has since been forgotten: an ordinary lost disk. The
+                // standby's received cuts aren't taken as proof either (review
+                // of #3322, b): an app whose home was written off is started
+                // afresh on a new volume, maybe on its standby, while the
+                // standby keeps the old copy aside, and refusing an empty
+                // volume wherever a whole cut is held would block that start.
                 phase if phase.past_activation() && order.failover_cut.is_some() => {
                     let sizes = volume_sizes(assignments, order);
-                    let activated = activate_failover(&volumes_dir, order, sizes).await;
+                    let activated =
+                        activate_failover(&volumes_dir, order, sizes, owes(order)).await;
                     if activated.is_ok() {
                         not_live.remove(&app_of(order));
                         self.made_live.insert(order.id);
@@ -538,7 +569,7 @@ impl MoveGuard {
                     }
                 }
                 phase if phase.past_activation() => {
-                    let switched = switch_in(&volumes_dir, order).await;
+                    let switched = switch_in(&volumes_dir, order, owes(order)).await;
                     if switched.is_ok() {
                         not_live.remove(&app_of(order));
                         self.made_live.insert(order.id);
@@ -981,11 +1012,13 @@ async fn fetch_manifests(
 
 /// Make each of a move's imported volumes live on this node, after
 /// activation. Done already is fine; a volume with no receipt is an error.
-async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> {
+async fn switch_in(volumes_dir: &Path, order: &MoveOrder, owe: bool) -> Result<(), String> {
     let volumes_dir = volumes_dir.to_path_buf();
     let order = order.clone();
     tokio::task::spawn_blocking(move || {
-        owe_copies(&volumes_dir, &order)?;
+        if owe {
+            owe_copies(&volumes_dir, &order)?;
+        }
         for volume in &order.volumes {
             let live = crate::grill::volume::managed_host_path(
                 &volumes_dir,
@@ -1038,6 +1071,7 @@ async fn activate_failover(
     volumes_dir: &Path,
     order: &MoveOrder,
     sizes: Vec<(String, Option<u64>)>,
+    owe: bool,
 ) -> Result<(), String> {
     let Some(cut) = order.failover_cut.clone() else {
         return Ok(());
@@ -1045,7 +1079,9 @@ async fn activate_failover(
     let volumes_dir = volumes_dir.to_path_buf();
     let order = order.clone();
     let activated = tokio::task::spawn_blocking(move || {
-        owe_copies(&volumes_dir, &order)?;
+        if owe {
+            owe_copies(&volumes_dir, &order)?;
+        }
         crate::standby::activate::activate(
             &volumes_dir,
             &order.replica.app.namespace,
@@ -1080,9 +1116,12 @@ async fn activate_failover(
 /// crash at any point. Blocking.
 pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<bool, String> {
     let paths = crate::moves::volume::MovePaths::of(live, id);
-    let size_bytes = crate::moves::volume::read_receipt(&paths.receipt)
-        .map_err(|error| error.to_string())?
-        .and_then(|receipt| receipt.size_bytes);
+    let receipt =
+        crate::moves::volume::read_receipt(&paths.receipt).map_err(|error| error.to_string())?;
+    if let Some(receipt) = receipt.as_ref().filter(|receipt| receipt.move_id == id) {
+        check_owed_copy(live, receipt)?;
+    }
+    let size_bytes = receipt.and_then(|receipt| receipt.size_bytes);
     if paths.staged.is_dir() {
         // A mountpoint can't be renamed: neither a loop staging nor an old
         // loop-mounted copy at the live path, which the switch moves aside
@@ -1105,10 +1144,42 @@ pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<boo
     Ok(true)
 }
 
+/// Refuse to switch in a copy that isn't the one this node recorded as
+/// owed (review of #3322, C): another move's, or the same move's at another
+/// epoch. A cold move's receipt carries the move's epoch, a failover's the
+/// epoch it hands the replica on at, one more. Nothing owed is fine.
+fn check_owed_copy(live: &Path, receipt: &crate::moves::volume::Receipt) -> Result<(), String> {
+    let owed = crate::grill::volume::owed_copy_record(live).map_err(|error| {
+        format!(
+            "the record of the copy owed for {} can't be read: {error}",
+            live.display()
+        )
+    })?;
+    let Some((owed_id, owed_epoch)) = owed else {
+        return Ok(());
+    };
+    let failover = receipt
+        .manifest_digest
+        .starts_with(&crate::standby::activate::receipt_source(""));
+    let expected = if failover { owed_epoch + 1 } else { owed_epoch };
+    if owed_id != receipt.move_id || receipt.epoch != expected {
+        return Err(format!(
+            "the copy staged for {} is {}'s at epoch {}, but this node was handed {}'s at \
+             epoch {owed_epoch}; it isn't switched in",
+            live.display(),
+            receipt.move_id,
+            receipt.epoch,
+            owed_id
+        ));
+    }
+    Ok(())
+}
+
 /// Record, beside each of `order`'s volumes that isn't live here yet, that
 /// this node owes the move's copy of it (#3320). From here on the volume
 /// layer never makes that volume empty, even once no poll lists the order.
-/// A volume already live (switched in on an earlier pass) owes nothing.
+/// The record names the move and its epoch. A volume already live (switched
+/// in on an earlier pass) owes nothing.
 /// Blocking.
 fn owe_copies(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> {
     for volume in &order.volumes {
@@ -1120,7 +1191,7 @@ fn owe_copies(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         if !live.exists() {
-            crate::grill::volume::owe_moved_copy(&live, order.id, order.epoch + 1)
+            crate::grill::volume::owe_moved_copy(&live, order.id, order.epoch)
                 .map_err(|error| error.to_string())?;
         }
     }
@@ -1180,6 +1251,9 @@ async fn tombstone_source(volumes_dir: &Path, order: &MoveOrder) -> Result<(), S
             {
                 return Err(format!("{} vanished", tomb.display()));
             }
+            // Handed on: whatever copy this node still recorded as owed for
+            // the volume, it doesn't any more (review of #3322, A).
+            crate::grill::volume::settle_moved_copy(&live).map_err(|error| error.to_string())?;
         }
         Ok(())
     })
@@ -1921,7 +1995,7 @@ mod tests {
         std::fs::write(paths.staged.join("ledger"), b"moved\n").unwrap();
         let receipt = crate::moves::volume::Receipt {
             move_id: MoveId(4),
-            epoch: 3,
+            epoch: 2,
             manifest_digest: "sha256:test".into(),
             size_bytes: None,
         };
@@ -1943,6 +2017,79 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("owed"))
             .collect();
         assert!(owed.is_empty(), "{owed:?}");
+    }
+
+    /// One pass of `carry_volumes` on node "b" over `assignments`, with an
+    /// agent that knows only `volumes_dir`.
+    async fn pass_on(volumes_dir: &Path, guard: &mut MoveGuard, assignments: &mut NodeAssignments) {
+        let cmd_tx = volumes_agent(volumes_dir.to_path_buf());
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "b",
+            policy: Default::default(),
+        };
+        guard.carry_volumes(&links, assignments).await;
+    }
+
+    /// Review of #3322 (C): the switch checks the copy it makes live
+    /// against the record of the copy owed: a receipt from another epoch of
+    /// the move isn't the copy this node was handed, and is refused by name.
+    #[tokio::test]
+    async fn a_switch_refuses_a_receipt_from_another_epoch_than_the_owed_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("default/web/data");
+        let paths = crate::moves::volume::MovePaths::of(&live, MoveId(4));
+        std::fs::create_dir_all(&paths.staged).unwrap();
+        let receipt = crate::moves::volume::Receipt {
+            move_id: MoveId(4),
+            epoch: 7,
+            manifest_digest: "sha256:test".into(),
+            size_bytes: None,
+        };
+        std::fs::write(&paths.receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        crate::grill::volume::owe_moved_copy(&live, MoveId(4), 2).unwrap();
+
+        let error = switch_volume(&live, MoveId(4)).unwrap_err();
+        assert!(error.contains("epoch"), "{error}");
+        assert!(!live.exists(), "nothing was switched in");
+        assert!(paths.staged.is_dir());
+    }
+
+    /// Review of #3322 (A): a replica this node moved away again (an
+    /// outgoing order past activation) owes nothing for the move that
+    /// brought it here, and the source settles any copy it still recorded
+    /// as owed when it sets its own copy aside.
+    #[tokio::test]
+    async fn a_replica_moved_on_from_here_owes_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("default/web/data");
+        let mut guard = MoveGuard::default();
+        let mut moved_on = assigned(vec![], None);
+        moved_on.moves.incoming = vec![order(4, MovePhase::Released)];
+        let mut away = order(5, MovePhase::ActivationAuthorised);
+        away.epoch = 3;
+        moved_on.moves.outgoing = vec![away.clone()];
+        pass_on(dir.path(), &mut guard, &mut moved_on).await;
+        assert!(
+            !crate::grill::volume::owed_copy_path(&live).exists(),
+            "superseded by the move away"
+        );
+
+        let made = crate::grill::volume::VolumeManager::new(dir.path().to_path_buf())
+            .create_managed_volume("default", "web", Path::new("/data"), None)
+            .unwrap();
+        crate::grill::volume::owe_moved_copy(&made, MoveId(4), 2).unwrap();
+        let mut source = assigned(vec![], None);
+        source.moves.outgoing = vec![away];
+        pass_on(dir.path(), &mut guard, &mut source).await;
+        assert!(!live.exists(), "the source set its copy aside");
+        assert!(!crate::grill::volume::owed_copy_path(&live).exists());
     }
 
     fn assigned(ordinals: Vec<u32>, phase: Option<MovePhase>) -> NodeAssignments {

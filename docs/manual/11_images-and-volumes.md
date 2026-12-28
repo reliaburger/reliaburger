@@ -658,7 +658,10 @@ replica" in [Operations](12_operations.md)). The node removes it a day after
 the move completed, and keeps it while the move didn't complete, since it may
 be the only good copy; its line names the move, for `relish move status m4`.
 It isn't orphaned, so `--orphaned` and `relish wtf` leave it out, but you may
-remove it sooner. Remove one with:
+remove it sooner. A volume shown as `owed a moved copy`, with no disk, is one a
+move or a failover handed to the node whose copy isn't live there yet: its app
+doesn't start there until it is (see "Moving a replica" in
+[Operations](12_operations.md)). Remove one with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1

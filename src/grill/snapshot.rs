@@ -972,6 +972,14 @@ impl SnapshotManager {
         sync_directory(&parent)?;
         self.crash_point(RestoreCrash::OldDropped)?;
         remove_journal(&live)?;
+        // The volume is live with the snapshot's data: no moved copy is owed
+        // for it any more (review of #3322).
+        super::volume::settle_moved_copy(&live).map_err(|error| {
+            SnapshotError::RestoreRecovery {
+                live: live.clone(),
+                reason: format!("restored, but the record of a moved copy owed stays: {error}"),
+            }
+        })?;
         Ok(())
     }
 
@@ -2175,10 +2183,17 @@ mod tests {
 
             // "Corrupt" the live data.
             std::fs::write(live.join("state"), b"garbage").map_err(|e| e.to_string())?;
+            // Review of #3322: a record of a moved copy still owed goes once
+            // a restore has made the volume live.
+            crate::grill::volume::owe_moved_copy(&live, crate::moves::MoveId(4), 2)
+                .map_err(|e| e.to_string())?;
 
             snapshots
                 .restore("default", "db", &meta.name, None)
                 .map_err(|e| format!("restore: {e}"))?;
+            if crate::grill::volume::owed_copy_path(&live).exists() {
+                return Err("the restore left the owed copy's record".into());
+            }
 
             let recovered = std::fs::read(live.join("state")).map_err(|e| e.to_string())?;
             if recovered != b"v1" {

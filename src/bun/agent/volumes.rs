@@ -179,6 +179,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         };
         let (namespace, app) = (namespace.to_string(), app_name.to_string());
         let spec = spec.clone();
+        // A refusal that names a command to run on this node names it.
+        let node = self
+            .cluster
+            .as_ref()
+            .map(|cluster| cluster.local_node_id.0.clone());
         let provisioning = async move {
             tokio::task::spawn_blocking(move || {
                 crate::grill::volume::validate_managed_volume_layout(&spec.volumes).map_err(
@@ -191,12 +196,17 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     manager.prepare_test_storage(&namespace, &app, &spec)?;
                 } else {
                     for volume in spec.volumes.iter().filter(|volume| volume.source.is_none()) {
-                        manager.create_managed_volume(
-                            &namespace,
-                            &app,
-                            &volume.path,
-                            volume.size.as_deref(),
-                        )?;
+                        manager
+                            .create_managed_volume(
+                                &namespace,
+                                &app,
+                                &volume.path,
+                                volume.size.as_deref(),
+                            )
+                            .map_err(|error| match &node {
+                                Some(node) => error.on_node(node),
+                                None => error,
+                            })?;
                     }
                 }
                 Ok::<(), crate::grill::volume::VolumeError>(())

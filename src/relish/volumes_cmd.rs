@@ -39,6 +39,10 @@ pub enum VolumeState {
     /// it a day after the move completes, and keeps it while the move didn't
     /// complete. It may be removed sooner.
     Tombstone,
+    /// A cold move or a failover handed the volume to its node and the copy
+    /// isn't live yet (#3320): nothing is on disk, and the app doesn't start
+    /// there until the copy is switched in.
+    Owed,
 }
 
 /// One managed volume on one node.
@@ -109,6 +113,10 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                         "a removal started and didn't finish; run `relish volumes delete` again"
                             .to_string(),
                     ),
+                    _ if volume.owed_copy.is_some() => (
+                        VolumeState::Owed,
+                        owed_note(&volume, volume.owed_copy.as_deref().unwrap_or_default()),
+                    ),
                     // Its name is never declared, so it would read as
                     // orphaned; it's the move's safety copy instead.
                     (_, Some(tombstone)) => (VolumeState::Tombstone, tombstone_note(&tombstone)),
@@ -152,6 +160,18 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
             ))
     });
     rows
+}
+
+/// Why a volume a move still owes its node shows, and what to do (#3320).
+fn owed_note(volume: &ManagedVolumeRecord, by: &str) -> String {
+    format!(
+        "{by} handed {path} of {namespace}/{app} to this node and its copy isn't live yet, so the \
+         app doesn't start here: follow it with `relish move status {by}`. If the copy is gone \
+         for good, stop the app and remove this volume to start it empty",
+        path = volume.path,
+        namespace = volume.namespace,
+        app = volume.app,
+    )
 }
 
 /// Why a tombstone is kept and when it goes. Only the node's ledger knows
@@ -536,6 +556,7 @@ pub fn render_volumes(listing: &VolumeListing) -> String {
                     VolumeState::Orphaned => "orphaned",
                     VolumeState::Removing => "removing",
                     VolumeState::Tombstone => "tombstone",
+                    VolumeState::Owed => "owed a moved copy",
                 }
                 .to_string(),
             ]
@@ -621,7 +642,37 @@ mod tests {
             size_limit_bytes: None,
             disk_bytes,
             retiring: false,
+            owed_copy: None,
         }
+    }
+
+    /// Review of #3322 (LOW): a volume a move or a failover still owes this
+    /// node a copy of is listed, though nothing is on disk, so an operator
+    /// sees why the app doesn't start there. It isn't orphaned.
+    #[test]
+    fn a_volume_owed_a_moved_copy_shows_as_owed() {
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-2".into(),
+                volumes: vec![ManagedVolumeRecord {
+                    owed_copy: Some("m4".into()),
+                    ..volume("prod", "db", "/data", 0)
+                }],
+            }],
+            &[desired("db", &["/data"], "node-2")],
+        );
+        assert_eq!(rows[0].state, VolumeState::Owed);
+        assert!(!rows[0].is_unclaimed());
+        assert!(
+            rows[0].reason.contains("m4") && rows[0].reason.contains("relish move status m4"),
+            "{}",
+            rows[0].reason
+        );
+        let table = render_volumes(&VolumeListing {
+            volumes: rows,
+            unanswered: Vec::new(),
+        });
+        assert!(table.contains("owed a moved copy"), "{table}");
     }
 
     fn desired(app: &str, volumes: &[&str], node: &str) -> DesiredAppEvidence {
