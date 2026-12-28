@@ -885,12 +885,14 @@ impl MoveGuard {
             started_at_unix_ms: crate::moves::serving::attempt_started_now(),
             ..ImportProgress::default()
         });
-        let counted = progress.bytes.clone();
-        let made = progress.entries.clone();
+        let counts = crate::grill::archive::RestoreCounts {
+            bytes: progress.bytes.clone(),
+            entries: progress.entries.clone(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
-            restore_volumes(volumes_dir, order, seal, counted, made, stopped).await
+            restore_volumes(volumes_dir, order, seal, counts, stopped).await
         });
         self.imports.insert(id, task);
         self.progress.insert(id, progress);
@@ -908,8 +910,7 @@ async fn restore_volumes(
     volumes_dir: PathBuf,
     order: MoveOrder,
     seal: Arc<crate::grill::archive::ArchiveSeal>,
-    written: Arc<std::sync::atomic::AtomicU64>,
-    made: Arc<std::sync::atomic::AtomicU64>,
+    counts: crate::grill::archive::RestoreCounts,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ImportFailure> {
     let Some(restore) = order.restore.clone() else {
@@ -1000,8 +1001,7 @@ async fn restore_volumes(
                 &paths.staged,
                 &expect,
                 room,
-                written.clone(),
-                made.clone(),
+                counts.clone(),
             )
             .await
             .map_err(archive_failure)?;
@@ -1683,8 +1683,7 @@ mod tests {
             volumes.to_path_buf(),
             order.clone(),
             seal,
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            crate::grill::archive::RestoreCounts::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await

@@ -623,8 +623,7 @@ impl ArchiveStore {
                 into: Into_::New,
                 expect: None,
                 room: None,
-                progress: None,
-                entries: None,
+                counts: None,
             },
         )
         .await
@@ -635,9 +634,9 @@ impl ArchiveStore {
     /// the target made as it makes a volume (a Btrfs subvolume with its
     /// quota, or a mounted loop image), so it can't be created here (#2115).
     /// The manifest must be for `expect`'s volume (`other_volume`), and
-    /// every check [`ArchiveStore::restore_into`] makes applies. `progress`
+    /// every check [`ArchiveStore::restore_into`] makes applies. `counts`
     /// counts the bytes downloaded, then the archive's bytes read as it
-    /// unpacks, and `entries` the files, directories and links it makes.
+    /// unpacks, and the files, directories and links it makes.
     ///
     /// On failure `staging` is emptied but kept: the caller made it, and
     /// discards it. Nothing is renamed into place here: the move switches
@@ -651,8 +650,7 @@ impl ArchiveStore {
         staging: &Path,
         expect: &ArchiveVolume,
         room: Room,
-        progress: Arc<std::sync::atomic::AtomicU64>,
-        entries: Arc<std::sync::atomic::AtomicU64>,
+        counts: RestoreCounts,
     ) -> Result<ArchiveManifest, ArchiveError> {
         self.restore(
             manifest_key,
@@ -662,8 +660,7 @@ impl ArchiveStore {
                 into: Into_::EmptyStaging,
                 expect: Some(expect),
                 room: Some(room),
-                progress: Some(progress),
-                entries: Some(entries),
+                counts: Some(counts),
             },
         )
         .await
@@ -680,8 +677,7 @@ impl ArchiveStore {
             into,
             expect,
             room,
-            progress,
-            entries,
+            counts,
         } = unpacking;
         let key = object_store::path::Path::from(manifest_key);
         let manifest = self.read_manifest(&key).await?;
@@ -723,7 +719,11 @@ impl ArchiveStore {
             room.check(&manifest)?;
         }
         let download = self
-            .download(&manifest, &parent, progress.as_deref())
+            .download(
+                &manifest,
+                &parent,
+                counts.as_ref().map(|counts| counts.bytes.as_ref()),
+            )
             .await?;
         let checked = manifest.clone();
         let seal = Arc::clone(seal);
@@ -740,8 +740,7 @@ impl ArchiveStore {
                 &seal,
                 &destination,
                 into,
-                progress,
-                entries.as_deref(),
+                counts,
             );
             drop(download);
             // Remove what this restore unpacked, never a directory that
@@ -995,13 +994,24 @@ impl Room {
     }
 }
 
+/// What a restore counts as it goes, for its move's progress: bytes
+/// downloaded and then read, and the files, directories and links made.
+/// Each counter is shared on its own, so the caller can hold the same
+/// counters in its own progress (#2115).
+#[derive(Debug, Clone, Default)]
+pub struct RestoreCounts {
+    /// Bytes downloaded, then the archive's bytes read as it unpacks.
+    pub bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Files, directories and links made.
+    pub entries: Arc<std::sync::atomic::AtomicU64>,
+}
+
 struct Unpacking<'a> {
     destination: &'a Path,
     into: Into_,
     expect: Option<&'a ArchiveVolume>,
     room: Option<Room>,
-    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
-    entries: Option<Arc<std::sync::atomic::AtomicU64>>,
+    counts: Option<RestoreCounts>,
 }
 
 /// Remove everything inside `dir`, keeping `dir`. Never follows a symlink.
@@ -1044,8 +1054,7 @@ fn unpack_download(
     seal: &ArchiveSeal,
     destination: &Path,
     into: Into_,
-    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
-    entries: Option<&std::sync::atomic::AtomicU64>,
+    counts: Option<RestoreCounts>,
 ) -> Result<(), ArchiveError> {
     use std::os::unix::fs::DirBuilderExt;
     let salt = manifest_salt(manifest);
@@ -1092,14 +1101,14 @@ fn unpack_download(
         .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
     let counted = Counted {
         inner: file,
-        progress,
+        progress: counts.as_ref().map(|counts| Arc::clone(&counts.bytes)),
     };
     read_archive(
         std::io::BufReader::new(counted),
         seal,
         &salt,
         destination,
-        entries,
+        counts.as_ref().map(|counts| counts.entries.as_ref()),
     )
     .map_err(from_read)
 }

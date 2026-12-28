@@ -2717,8 +2717,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
-                entries.clone(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: entries.clone(),
+                },
             )
             .await
             .unwrap();
@@ -2768,8 +2770,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
-                Arc::default(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2790,8 +2794,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
-                Arc::default(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2822,8 +2828,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 cramped,
-                progress.clone(),
-                Arc::default(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2843,8 +2851,10 @@ mod tests {
                     &staging,
                     &db_data(),
                     small,
-                    progress.clone(),
-                    Arc::default(),
+                    crate::grill::archive::RestoreCounts {
+                        bytes: progress.clone(),
+                        entries: Arc::default(),
+                    },
                 )
                 .await
                 .unwrap_err();
@@ -2908,8 +2918,10 @@ mod tests {
                 &staging,
                 &other,
                 ROOMY,
-                progress.clone(),
-                Arc::default(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2923,8 +2935,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
-                Arc::default(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2940,8 +2954,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress,
-                Arc::default(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress,
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
