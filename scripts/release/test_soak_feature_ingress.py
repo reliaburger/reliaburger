@@ -70,7 +70,7 @@ class Snapshots:
         self.count = 0
         self.state = {}
 
-    def snapshot(self, events=(), actions=(), status=None, forwards=None):
+    def snapshot(self, events=(), actions=(), status=None, forwards=None, drains=None):
         self.count += 1
         directory = Path(self.temporary.name) / f"snap-{self.count}"
         directory.mkdir()
@@ -85,6 +85,8 @@ class Snapshots:
             (directory / "ingress-actions.jsonl").write_text("".join(json.dumps(action) + "\n" for action in actions))
         if forwards is not None:
             (directory / "forwards.json").write_text(json.dumps(forwards))
+        if drains is not None:
+            (directory / "drain-drains.txt").write_text(drains)
         return directory
 
     def check(self, **files):
@@ -145,6 +147,43 @@ class WebSocketChecks(Snapshots, unittest.TestCase):
                 self.assertIn("not a Close 1001", found[0]["detail"])
                 row = self.rows()["each soak-ws roll drains with Close 1001 and reconnects within 10 s"]
                 self.assertEqual(row["verdict"], "FAIL")
+
+    def test_a_node_drain_that_closes_the_socket_with_1001_is_explained(self):
+        # #3221: both fast passes' first "unexplained" drop was the drain
+        # lane moving soak-ws off node 1, 24 s into a 36 s drain.
+        drains = f"{NOW - 100} drain node=rb-a-1 done=36 uncordoned=1 left=stays:12 dips=none ok drained\n"
+        found = self.check(drains=drains, events=[
+            {"probe": "ws", "kind": "closed", "ts": NOW - 76, "reason": "close:1001", "open_for": 1008},
+            {"probe": "ws", "kind": "connected", "ts": NOW - 75, "gap": 1.1, "attempts": 1}])
+        self.assertEqual(self.fails(found), [])
+        self.assertEqual(self.state["counts"]["ws_node_drains"], 1)
+        row = self.rows()["echoes intact; no hang or unexplained drop"]
+        self.assertEqual(row["verdict"], "PASS", row)
+        self.assertIn("1 closed by a node drain", row["observed"])
+
+    def test_a_node_drain_that_ends_the_socket_without_1001_fails(self):
+        # #3221: the drain of the backend's node ended the socket with a bare
+        # EOF, and the next handshake got a 502. A drain explains a Close
+        # 1001, never a drop.
+        drains = f"{NOW - 100} drain node=rb-a-2 done=37 uncordoned=0 left=blocked:1,stays:12 dips=none ok drained\n"
+        found = self.check(drains=drains, events=[
+            {"probe": "ws", "kind": "closed", "ts": NOW - 77, "reason": "eof", "open_for": 132}])
+        self.assertEqual(len(self.fails(found)), 1)
+        self.assertIn("during the drain of rb-a-2", found[0]["detail"])
+        self.assertEqual(self.rows()["echoes intact; no hang or unexplained drop"]["verdict"], "FAIL")
+
+    def test_a_drain_that_timed_out_covers_its_whole_budget(self):
+        drains = f"{NOW - 700} drain node=rb-a-3 done=- uncordoned=0 left=moving:2 dips=none fail work still moving\n"
+        found = self.check(drains=drains, events=[
+            {"probe": "ws", "kind": "closed", "ts": NOW - 150, "reason": "close:1001"}])
+        self.assertEqual(self.fails(found), [])
+
+    def test_a_close_long_after_a_drain_is_not_its(self):
+        drains = f"{NOW - 300} drain node=rb-a-1 done=36 uncordoned=1 left=stays:12 dips=none ok drained\n"
+        found = self.check(drains=drains, events=[
+            {"probe": "ws", "kind": "closed", "ts": NOW - 10, "reason": "close:1001"}])
+        self.assertEqual(len(self.fails(found)), 1)
+        self.assertIn("no roll or fault", found[0]["detail"])
 
     def test_a_fault_window_its_aftermath_or_a_cut_forward_excuse_a_drop(self):
         cases = {

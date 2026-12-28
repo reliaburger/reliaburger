@@ -175,6 +175,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_capability_knobs_work_only_where_the_container_owns_the_check",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check"
@@ -196,6 +202,24 @@
     "function": "runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_under_a_writer_lease_dies_with_its_owner",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_keeps_its_fence_when_its_guardian_dies",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_container_dies_when_its_owners_cgroup_is_killed",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_container_dies_when_its_owners_cgroup_is_killed"
   },
   {
     "source": "src/grill/snapshot.rs",
@@ -1597,6 +1621,12 @@
   },
   {
     "source": "tests/owned_rootless.rs",
+    "function": "rootless_managed_volume_mount_is_nosuid_and_nodev",
+    "binary": "reliaburger::owned_rootless",
+    "test": "rootless_managed_volume_mount_is_nosuid_and_nodev"
+  },
+  {
+    "source": "tests/owned_rootless.rs",
     "function": "rootless_port_and_launcher_survive_recovery_and_helper_replacement",
     "binary": "reliaburger::owned_rootless",
     "test": "rootless_port_and_launcher_survive_recovery_and_helper_replacement"
@@ -2728,6 +2758,12 @@
     "function": "a_cold_move_carries_a_replica_to_another_node",
     "binary": "reliaburger::placement",
     "test": "a_cold_move_carries_a_replica_to_another_node"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_follower_answers_what_losing_each_node_would_do",
+    "binary": "reliaburger::placement",
+    "test": "a_follower_answers_what_losing_each_node_would_do"
   },
   {
     "source": "src/grill/volume.rs",
