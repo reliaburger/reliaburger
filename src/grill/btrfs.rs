@@ -58,6 +58,21 @@ pub fn is_btrfs(_path: &Path) -> bool {
     false
 }
 
+/// Whether this node can take and receive consistent cuts of the managed
+/// volumes under `volumes_dir` (#2114): Bun runs as root on Linux, and the
+/// directory, or before it exists the nearest directory above it, is on
+/// Btrfs. Every volume it provisions is then a subvolume
+/// ([`select_backend`]), which `btrfs send` and `receive` need.
+pub fn takes_consistent_cuts(volumes_dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") || !nix::unistd::geteuid().is_root() {
+        return false;
+    }
+    volumes_dir
+        .ancestors()
+        .find(|dir| dir.exists())
+        .is_some_and(is_btrfs)
+}
+
 // ---------------------------------------------------------------------------
 // Argv generation (pure — unit-tested everywhere)
 // ---------------------------------------------------------------------------
@@ -177,6 +192,18 @@ mod tests {
     }
 
     // -- backend selection -------------------------------------------------
+
+    /// #2114: a volumes directory that isn't on Btrfs (or not yet made,
+    /// under one that isn't) takes no consistent cuts, whoever runs Bun.
+    #[test]
+    fn a_volumes_directory_off_btrfs_takes_no_consistent_cuts() {
+        let dir = tempfile::tempdir().unwrap();
+        if is_btrfs(dir.path()) {
+            return; // a Btrfs temporary directory says nothing here
+        }
+        assert!(!takes_consistent_cuts(dir.path()));
+        assert!(!takes_consistent_cuts(&dir.path().join("not/made/yet")));
+    }
 
     #[test]
     fn btrfs_wins_even_without_a_size_limit() {

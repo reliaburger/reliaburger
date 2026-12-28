@@ -692,6 +692,18 @@ pub enum Step {
     ReceiptDurable,
 }
 
+impl Step {
+    /// Whether the step made one of the volume's entries: a file, a
+    /// directory or a link. A target counts these as its import's progress
+    /// (#3176).
+    pub fn made_an_entry(self) -> bool {
+        match self {
+            Step::Dir | Step::FileSynced | Step::Link => true,
+            Step::DirsSynced | Step::ReceiptWritten | Step::ReceiptDurable => false,
+        }
+    }
+}
+
 /// Import `manifest` into `paths.staged`, fetching each file's bytes with
 /// `fetch(path, offset, len)`, then write the receipt. A staging left by an
 /// earlier, interrupted attempt is cleared first: without a receipt it's
@@ -1436,6 +1448,32 @@ mod tests {
         .unwrap();
         assert_eq!(receipt.size_bytes, Some(1 << 30));
         assert_eq!(read_receipt(&paths.receipt).unwrap(), Some(receipt));
+    }
+
+    /// #3176: the target counts the entries it has made from the steps an
+    /// import passes, so a volume of empty files shows progress: each
+    /// file, directory and link once, and nothing else.
+    #[test]
+    fn every_entry_an_import_makes_is_one_step_that_made_an_entry() {
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let paths = MovePaths::of(&target.path().join("data"), ID);
+        let mut made = 0;
+        import(
+            &manifest,
+            ID,
+            3,
+            &paths,
+            local_fetch(source.path()),
+            |step| {
+                made += u64::from(step.made_an_entry());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(made, manifest.entries.len() as u64);
     }
 
     /// #657 step 2 review round 2, R2S-3: a cancelled move stops its

@@ -158,7 +158,7 @@ impl HttpLeaderLink {
         Some(self.cluster_http.url(&address.to_string(), path))
     }
 
-    async fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+    pub(crate) async fn post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: &B,

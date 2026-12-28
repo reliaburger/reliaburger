@@ -49,18 +49,25 @@ pub const CONSUMER_DISCHARGE_AFTER: Duration =
 /// On Linux this is `CLOCK_BOOTTIME`, the clock behind the eBPF helper
 /// `bpf_ktime_get_boot_ns()`. Unlike `CLOCK_MONOTONIC` it keeps counting
 /// while the machine is suspended, so a laptop VM that sleeps through its
-/// lease wakes up with the lease expired rather than frozen. Off Linux there
-/// is no kernel data path, so a process-local epoch is enough.
+/// lease wakes up with the lease expired rather than frozen. On macOS it's
+/// `CLOCK_MONOTONIC`, which there also counts through sleep. Both are one
+/// clock for every process on the machine, which the writer lease (#2114)
+/// needs: Bun measures the lease and hands its expiry to the workload
+/// owner, another process. Elsewhere a process-local epoch is enough.
 pub fn boot_clock_ns() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        #[cfg(target_os = "linux")]
+        let clock = libc::CLOCK_BOOTTIME;
+        #[cfg(target_os = "macos")]
+        let clock = libc::CLOCK_MONOTONIC;
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
         // SAFETY: `ts` is a valid, properly aligned `timespec` that the kernel
-        // only writes into; CLOCK_BOOTTIME exists on every supported kernel.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+        // only writes into; both clocks exist on every supported kernel.
+        let rc = unsafe { libc::clock_gettime(clock, &mut ts) };
         if rc == 0 {
             return (ts.tv_sec as u64)
                 .saturating_mul(1_000_000_000)

@@ -58,6 +58,12 @@ pub struct OciSpec {
     /// that hands a managed volume to its container's user skips it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initialiser: bool,
+    /// The app runs under a writer lease (#2114): its workload owner
+    /// starts it only with a lease, and stops it before the lease runs
+    /// out, Bun or no Bun. Set for an app with a standby
+    /// ([`crate::moves::writer_lease::standby_protected`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writer_lease: bool,
     pub root: OciRoot,
     pub process: OciProcess,
     pub mounts: Vec<OciMount>,
@@ -618,6 +624,7 @@ pub fn generate_oci_spec_with_decryptor(
         reusable_executor: false,
         host_process: spec.exec.is_some() || spec.script.is_some(),
         initialiser: false,
+        writer_lease: crate::moves::writer_lease::standby_protected(spec),
         root: OciRoot {
             // Process workloads (exec/script) use the host root filesystem.
             // Container workloads use the image reference (Apple Container)
@@ -808,6 +815,12 @@ fn write_inline_config(path: &Path, content: &str) -> std::io::Result<()> {
     std::fs::rename(&staged, path)
 }
 
+/// How a managed volume is mounted into a container. Its contents may have
+/// come from anywhere: the app, a restored archive (#2115), a moved or
+/// standby copy. So a setuid binary in it runs without its owner's
+/// privilege, and a device node in it can't be opened (#3274).
+pub const MANAGED_VOLUME_MOUNT_OPTIONS: [&str; 4] = ["bind", "rw", "nosuid", "nodev"];
+
 fn build_mounts(
     spec: &AppSpec,
     _host_port: Option<u16>,
@@ -853,13 +866,14 @@ fn build_mounts(
         });
     }
 
-    // Volumes: read-write bind mounts
+    // Volumes: read-write bind mounts. A managed volume is mounted
+    // `nosuid,nodev` (#3274); a host path is the operator's, as it is.
     let mut managed = Vec::new();
     for vol in &spec.volumes {
-        let host_path = if let Some(source) = &vol.source {
+        let (host_path, options) = if let Some(source) = &vol.source {
             // HostPath mode: use the explicit host path
             host_paths.push(source.clone());
-            source.clone()
+            (source.clone(), vec!["bind", "rw"])
         } else {
             // Managed mode: resolve to a subdirectory under volumes_dir
             let base = volumes_dir
@@ -873,14 +887,14 @@ fn build_mounts(
                 volumes_dir: base,
                 source: host_path.clone(),
             });
-            host_path
+            (host_path, MANAGED_VOLUME_MOUNT_OPTIONS.to_vec())
         };
 
         mounts.push(OciMount {
             destination: vol.path.clone(),
             source: Some(host_path),
             mount_type: Some("bind".to_string()),
-            options: vec!["bind".to_string(), "rw".to_string()],
+            options: options.into_iter().map(str::to_string).collect(),
         });
     }
 
@@ -1204,6 +1218,7 @@ pub fn generate_job_oci_spec(
         reusable_executor: false,
         host_process: spec.is_host(),
         initialiser: false,
+        writer_lease: false,
         root: OciRoot {
             path: if spec.is_host() {
                 HOST_ROOT.to_string()
@@ -1323,6 +1338,7 @@ pub fn generate_init_oci_spec(
         // app, so the mixed runtime routes it there too (#935).
         host_process,
         initialiser: true,
+        writer_lease: false,
         root: OciRoot {
             path: root,
             readonly: false,
@@ -1432,6 +1448,7 @@ pub fn generate_sidecar_oci_spec(
         // that hands a managed volume to its container's user leaves this
         // one alone.
         initialiser: true,
+        writer_lease: false,
         root: OciRoot {
             path: root,
             readonly: false,
@@ -2583,6 +2600,46 @@ mod tests {
             ))
         );
         assert!(vol_mount.options.contains(&"rw".to_string()));
+    }
+
+    /// #3274: a managed volume holds whatever the app, a restored archive
+    /// or a moved copy put there, so a setuid binary or a device node in it
+    /// means nothing inside the container. A host path is the operator's
+    /// directory, mounted as it is.
+    #[test]
+    fn a_managed_volume_is_mounted_nosuid_and_nodev_and_a_host_path_as_it_is() {
+        let mut spec = minimal_app();
+        spec.volumes.push(VolumeSpec {
+            path: PathBuf::from("/data"),
+            source: None,
+            size: None,
+        });
+        spec.volumes.push(VolumeSpec {
+            path: PathBuf::from("/logs"),
+            source: Some(PathBuf::from("/host/logs")),
+            size: None,
+        });
+        let volumes_dir = PathBuf::from("/var/lib/reliaburger/volumes");
+        let oci = generate_oci_spec(
+            "redis",
+            "prod",
+            &spec,
+            "redis-0",
+            None,
+            "/cgroup/path",
+            Some(&volumes_dir),
+            None,
+        );
+        let options = |path: &str| {
+            oci.mounts
+                .iter()
+                .find(|m| m.destination == std::path::Path::new(path))
+                .expect("volume mount not found")
+                .options
+                .clone()
+        };
+        assert_eq!(options("/data"), ["bind", "rw", "nosuid", "nodev"]);
+        assert_eq!(options("/logs"), ["bind", "rw"]);
     }
 
     #[test]
