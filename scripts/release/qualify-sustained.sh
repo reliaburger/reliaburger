@@ -1415,22 +1415,22 @@ GUEST
     cat <<'GUEST'
 # Whether this node can snapshot into the directory listed below: its
 # volumes' filesystem, its upload_url's scheme and how many managed volumes
-# it holds (sustained_check.py's snapshot-none applies only to `btrfs file N`
-# with N above 0).
-python3 - <<'SNAPSHOTS' 2>/dev/null || echo "snapshots unknown unknown 0"
-import os, subprocess, tomllib
-try:
-    with open("/etc/reliaburger/node.toml", "rb") as handle:
-        config = tomllib.load(handle)
-except (OSError, ValueError):
-    config = {}
+# it holds (sustained_check.py's snapshot-none exempts all but `btrfs file N`
+# with N above 0). Anything it can't read prints no line at all, which holds
+# the node to the check: a failure here must never exempt a node.
+python3 - <<'SNAPSHOTS' 2>/dev/null || true
+import os, subprocess, sys, tomllib
+with open("/etc/reliaburger/node.toml", "rb") as handle:
+    config = tomllib.load(handle)
 storage = config.get("storage") or {}
 volumes = storage.get("volumes") or "/var/lib/reliaburger/volumes"
 url = str((storage.get("snapshots") or {}).get("upload_url") or "")
 path = volumes
 while not os.path.exists(path) and path != "/":
     path = os.path.dirname(path)
-kind = subprocess.run(["stat", "-f", "-c", "%T", path], capture_output=True, text=True).stdout.strip() or "unknown"
+kind = subprocess.run(["stat", "-f", "-c", "%T", path], capture_output=True, text=True, check=True).stdout.strip()
+if not kind or not kind.replace("/", "").isalnum():
+    sys.exit(1)
 count = 0
 for root, directories, files in os.walk(volumes):
     count += sum(1 for name in files if name.endswith(".volume.json"))
