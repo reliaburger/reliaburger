@@ -475,6 +475,10 @@ pub enum RaftRequest {
     CouncilSize {
         voters: crate::council::selection::CouncilSize,
     },
+    /// End these recovery holds (#3309): each node has run its app since
+    /// the recovery, so it holds the volume, or is no longer the app's
+    /// home. The leader proposes it; applying only removes pairs.
+    VolumeHoldsReleased { pairs: Vec<(AppId, NodeId)> },
     /// Replace the set of fixed-size apps the leader's scheduling pass placed
     /// only part of, each with how many and why (#702). Proposed only when
     /// the set changes, like `QuotaBlocked`.
@@ -1006,8 +1010,8 @@ pub struct DesiredState {
     /// that held its data (#3309). That node starts the app only on volumes
     /// it already has, so a home that came back by name on an empty disk
     /// doesn't serve an empty volume. `relish stop` and deleting the app
-    /// lift the hold.
-    #[serde(default)]
+    /// lift the hold, and the leader ends it once the node runs the app or
+    /// the app leaves that node.
     pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
     /// The nodes each app's replicas were last placed on, kept after a stop
     /// empties its placements. A managed volume lives on its node, so an app

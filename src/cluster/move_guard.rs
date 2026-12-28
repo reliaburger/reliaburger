@@ -2254,6 +2254,60 @@ mod tests {
         }
     }
 
+    /// #3309 review: after a recovery onto new machines, a move or
+    /// failover record can name a target that came back by name with an
+    /// empty disk. Past activation, the target has no copy to switch in,
+    /// so it leaves the replica out and waits, and makes no volume for it:
+    /// it never starts the replica on an empty one. (#3292's failover
+    /// activation strips the replica the same way when the standby's cut
+    /// isn't on disk.)
+    #[tokio::test]
+    async fn an_activated_move_whose_copy_is_not_on_disk_waits_rather_than_start_empty() {
+        let volumes = tempfile::tempdir().unwrap();
+        let mut guard = MoveGuard {
+            volumes_dir: Some(volumes.path().to_path_buf()),
+            ..MoveGuard::default()
+        };
+        let mut assignments = assigned(vec![0, 1], None);
+        assignments.moves.incoming = vec![MoveOrder {
+            id: MoveId(7),
+            volumes: vec!["/data".into()],
+            peer: None,
+            sized: false,
+            replica: web(1),
+            epoch: 3,
+            phase: MovePhase::ActivationAuthorised,
+            restore: None,
+        }];
+        let (cmd_tx, _asked) = remover(volumes.path().to_path_buf());
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "node-02",
+            policy: Default::default(),
+        };
+
+        guard.carry_volumes(&links, &mut assignments).await;
+
+        assert_eq!(assignments.apps[0].ordinals, vec![0], "ordinal 1 waits");
+        let live = crate::grill::volume::managed_host_path(
+            volumes.path(),
+            "default",
+            "web",
+            Path::new("/data"),
+        )
+        .unwrap();
+        assert!(!live.exists(), "no empty volume was made");
+        // The strip is the whole guard: with no staging here at all, the
+        // volume layer's own move check has nothing to see, so the replica
+        // must not reach a deploy while the order is listed.
+    }
+
     #[tokio::test]
     async fn a_move_that_tells_the_source_to_stop_fences_it_on_disk_first() {
         let root = tempfile::tempdir().unwrap();

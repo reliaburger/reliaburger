@@ -1444,6 +1444,11 @@ impl StateMachineInner {
                 }
                 self.apply_app_spec(app_id, spec);
             }
+            RaftRequest::VolumeHoldsReleased { pairs } => {
+                for pair in pairs {
+                    self.state.volume_holds.remove(pair);
+                }
+            }
             RaftRequest::AppStop { app_id } => {
                 if self
                     .state
@@ -16948,6 +16953,55 @@ mod tests {
         assert!(
             crate::cluster::volume_hold::missing_volumes(volumes.path(), &assignment).is_empty()
         );
+    }
+
+    /// #3309 review: a home that kept its disk runs the app, the leader
+    /// releases its hold, and months later a spec with one more volume
+    /// deploys there as any spec would. Kept, the hold would refuse the new,
+    /// empty volume, and the new spec would never deploy.
+    #[test]
+    fn a_released_hold_lets_a_later_spec_with_a_new_volume_deploy() {
+        use crate::cluster::volume_hold::{hold_releases, missing_volumes, tests as hold};
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        let db = AppId::new("db", "default");
+        let volumes = tempfile::tempdir().unwrap();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume(
+                "default",
+                "db",
+                std::path::Path::new("/var/lib/postgresql/data"),
+                None,
+            )
+            .unwrap();
+        let two_volumes = format!("{}[[volumes]]\npath = \"/backups\"\n", hold::VOLUME_APP);
+
+        // Without the release, the second volume would never be made.
+        let mut stuck = inner.state.clone();
+        stuck.apps.insert(db.clone(), hold::spec(&two_volumes));
+        let assignment = hold::assignment_for(&stuck, "db", "node-01");
+        assert_eq!(
+            missing_volumes(volumes.path(), &assignment),
+            vec!["/backups"]
+        );
+
+        let reports = std::collections::HashMap::from([(
+            crate::meat::NodeId::new("node-01"),
+            hold::running("node-01", "db"),
+        )]);
+        let release = hold_releases(&inner.state, &reports).unwrap();
+        assert!(inner.apply_request(&release).is_none());
+        assert!(inner.state.volume_holds.is_empty());
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(hold::spec(&two_volumes)),
+        });
+        let assignment = hold::assignment_for(&inner.state, "db", "node-01");
+        assert!(!assignment.existing_volumes_only);
+        assert!(missing_volumes(volumes.path(), &assignment).is_empty());
     }
 
     #[test]

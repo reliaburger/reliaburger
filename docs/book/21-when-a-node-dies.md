@@ -620,6 +620,37 @@ on delete, with `retain`, which keeps the elements its closure returns
 `true` for; `|(held, _)|` takes each tuple apart in the closure's argument,
 ignoring the node.
 
+A hold that never ended would be a trap. Picture the home that kept its
+disk: the app runs there, and months later someone adds a second
+`[[volumes]]` to it. The node, still told to start the app only on volumes
+it has, never makes the new one, so the new spec never deploys, and nothing
+says why, because the app is running. So the leader ends holds on its own.
+Each pass it proposes `VolumeHoldsReleased` for every pair whose node now
+reports the app running (proof it had the volume) or that is no longer one
+of the app's homes, because a restore, a move or a failover took the app
+somewhere else:
+
+```rust
+.filter(|(app, node)| match desired.apps.get(app) {
+    None => true,
+    Some(spec) => {
+        runs_there(app, node)
+            || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
+    }
+})
+```
+
+The state machine only removes the pairs it's given, so a release planned
+from a slightly old view can't hold anything new. On the empty machine the
+app never runs, so its hold stays until the operator acts.
+
+What about a move or failover whose target is the machine that came back
+empty? That one doesn't need the hold. Past activation, a target switches in
+the copy it received, and when there's none on disk it leaves the replica
+out of what it deploys, every poll, rather than make a volume for it. A test
+in `move_guard` pins that down for a cold move, and the failover's
+activation of a standby's cut does the same when the cut isn't there.
+
 `relish wtf` reports a held app that isn't running as the critical finding
 `volume-held-after-recovery`, and `relish inspect` adds a `Held:` line, both
 naming the held node and the two ways out. A held app that runs (its home
@@ -631,8 +662,10 @@ recovered council's app on a home with an empty volumes directory is handed
 `existing_volumes_only` and is missing its volume; the same app on a home
 where `VolumeManager` already made the volume is missing nothing; and in
 `council::state_machine`, an apply alone keeps the hold while a stop and an
-apply lift it, so the next assignment starts the app. Each was seen failing
-against stubs before the code went in.
+apply lift it, so the next assignment starts the app. Another follows the
+trap above to its end: a home that kept its disk runs the app, the leader's
+release clears the hold, and a spec with a second volume then deploys there.
+Each was seen failing against stubs before the code went in.
 
 ### What we didn't do
 
@@ -649,6 +682,14 @@ its home reports the volume. Right after a recovery, though, the leader has
 heard from nobody, and an assignment withheld from a node that hasn't
 reported yet tells a node that kept its disk to stop a healthy app. Letting
 the node decide avoids that race entirely.
+
+Daemon sets aren't held either, even with a managed volume. A daemon set
+runs a copy on every eligible node, each with its own volume, and nothing
+records a home for it: the scheduler places it on whatever nodes exist, and
+a copy on a new node starts on a new volume by design. Its volumes are each
+node's own working state, not one database with one home. Holding it would
+keep it off every new machine until someone stopped it, which is a worse
+failure than the one it prevents.
 
 And we didn't add a flag to `relish apply` for "empty is fine". GitOps
 re-applies on every sync, and anything an apply can lift, a sync lifts

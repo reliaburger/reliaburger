@@ -633,8 +633,11 @@ pub struct Compatibility {
 /// fills and `AppStop` and `AppDelete` empty for their app;
 /// `NodeAssignment::existing_volumes_only` on `GET /v1/placements/{node}`
 /// (protocol), which a 0.4.1 node would ignore and start the app empty;
-/// and `DesiredAppEvidence::volume_held_on` in `GET /v1/diagnostics/apps`,
-/// which denies unknown fields. All under this release's bump.
+/// `DesiredAppEvidence::volume_held_on` in `GET /v1/diagnostics/apps`,
+/// which denies unknown fields; and `RaftRequest::VolumeHoldsReleased`,
+/// which the leader writes once a held node runs the app or stops being its
+/// home. The two state fields are required, not defaulted. All under this
+/// release's bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

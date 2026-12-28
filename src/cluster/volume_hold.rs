@@ -14,7 +14,9 @@
 //! disk runs the app as before, and one that didn't leaves it unstarted.
 //! The operator lifts the hold with `relish stop`: then a restore and an
 //! apply bring the data back, or an apply alone starts the app on an empty
-//! volume. Deleting the app drops its hold too.
+//! volume. Deleting the app drops its hold too. The leader ends a hold on
+//! its own once its node reports the app running there, or once the node
+//! is no longer the app's home ([`hold_releases`]).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -65,6 +67,40 @@ pub(crate) fn held_nodes(desired: &DesiredState, app: &AppId) -> Vec<String> {
         .filter(|(held, _)| held == app)
         .map(|(_, node)| node.0.clone())
         .collect()
+}
+
+/// The `VolumeHoldsReleased` write for the holds whose job is done, or
+/// `None` when none is. A pair is done once its node reports the app
+/// running there, which proves the node has the volume, or once the node
+/// is no longer one of the app's homes (a restore, a move or a failover
+/// took the app elsewhere), and a deleted app's pairs go too. Left in
+/// place, a hold would quietly stop a later spec with a new volume from
+/// ever deploying on a home that kept its disk.
+pub(crate) fn hold_releases(
+    desired: &DesiredState,
+    reports: &std::collections::HashMap<NodeId, crate::reporting::types::StateReport>,
+) -> Option<crate::council::types::RaftRequest> {
+    let runs_there = |app: &AppId, node: &NodeId| {
+        reports.get(node).is_some_and(|report| {
+            report
+                .running_apps
+                .iter()
+                .any(|running| running.app_name == app.name && running.namespace == app.namespace)
+        })
+    };
+    let pairs: Vec<(AppId, NodeId)> = desired
+        .volume_holds
+        .iter()
+        .filter(|(app, node)| match desired.apps.get(app) {
+            None => true,
+            Some(spec) => {
+                runs_there(app, node)
+                    || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
+            }
+        })
+        .cloned()
+        .collect();
+    (!pairs.is_empty()).then_some(crate::council::types::RaftRequest::VolumeHoldsReleased { pairs })
 }
 
 /// The managed volumes `assignment` needs that this node, with its volumes
@@ -199,6 +235,84 @@ pub(crate) mod tests {
         let db = assignment_for(&desired, "db", "node-01");
         assert!(db.existing_volumes_only);
         assert!(missing_volumes(volumes.path(), &db).is_empty());
+    }
+
+    pub(crate) fn running(node: &str, app: &str) -> crate::reporting::types::StateReport {
+        use crate::reporting::types::{
+            AppResourceUsage, ReportHealthStatus, ResourceUsage, RunningApp, StateReport,
+        };
+        StateReport {
+            node_id: NodeId::new(node),
+            timestamp: std::time::SystemTime::now(),
+            running_apps: vec![RunningApp {
+                execution: None,
+                app_name: app.into(),
+                namespace: "default".into(),
+                instance_id: 0,
+                image: "postgres:17".into(),
+                port: None,
+                health_status: ReportHealthStatus::Healthy,
+                uptime: std::time::Duration::ZERO,
+                resource_usage: AppResourceUsage::default(),
+            }],
+            cached_specs: Vec::new(),
+            rollouts: Vec::new(),
+            resource_usage: ResourceUsage::default(),
+            job_reservations: Default::default(),
+            capacity_refusals: Vec::new(),
+            event_log: Vec::new(),
+            has_buildah: false,
+        }
+    }
+
+    fn released(request: Option<crate::council::types::RaftRequest>) -> Vec<(AppId, NodeId)> {
+        match request {
+            Some(crate::council::types::RaftRequest::VolumeHoldsReleased { pairs }) => pairs,
+            other => panic!("expected a release, got {other:?}"),
+        }
+    }
+
+    /// A home that runs the app has proved it holds the volume, so its
+    /// hold has done its job.
+    #[test]
+    fn a_home_that_runs_the_app_releases_its_hold() {
+        let mut desired = backed_up_council();
+        desired.enter_recovery_epoch(0);
+        let reports =
+            std::collections::HashMap::from([(NodeId::new("node-01"), running("node-01", "db"))]);
+        assert_eq!(
+            released(hold_releases(&desired, &reports)),
+            vec![(AppId::new("db", "default"), NodeId::new("node-01"))]
+        );
+    }
+
+    /// A home that reports without running the app (the empty machine)
+    /// keeps its hold, and so does one that hasn't reported at all.
+    #[test]
+    fn a_home_that_does_not_run_the_app_keeps_its_hold() {
+        let mut desired = backed_up_council();
+        desired.enter_recovery_epoch(0);
+        assert!(hold_releases(&desired, &std::collections::HashMap::new()).is_none());
+        let reports =
+            std::collections::HashMap::from([(NodeId::new("node-01"), running("node-01", "web"))]);
+        assert!(hold_releases(&desired, &reports).is_none());
+        // Nothing held, nothing to write.
+        let ordinary = backed_up_council();
+        assert!(hold_releases(&ordinary, &reports).is_none());
+    }
+
+    /// A restore, cold move or failover that takes the app to another node
+    /// ends the old home's hold: it's no longer the app's home.
+    #[test]
+    fn a_home_the_app_left_releases_its_hold() {
+        let mut desired = backed_up_council();
+        desired.enter_recovery_epoch(0);
+        let db = AppId::new("db", "default");
+        placed(&mut desired, &db, "node-04");
+        assert_eq!(
+            released(hold_releases(&desired, &std::collections::HashMap::new())),
+            vec![(db, NodeId::new("node-01"))]
+        );
     }
 
     #[test]

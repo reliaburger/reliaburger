@@ -211,7 +211,6 @@ pub struct NodeAssignment {
     pub held: bool,
     /// A council recovery holds the app on this node (#3309): start it only
     /// on managed volumes the node already has, never on new, empty ones.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub existing_volumes_only: bool,
 }
 
@@ -891,6 +890,14 @@ pub fn spawn_leader_scheduler(
                     }
                     Err(e) => crate::diag!("scheduler: failed to record unschedulable apps: {e}"),
                 }
+            }
+            // A recovery's hold ends once its home runs the app, proving it
+            // has the volume, or the app has left that home (#3309).
+            if let Some(release) =
+                crate::cluster::volume_hold::hold_releases(&desired, &reports.reports)
+                && let Err(e) = council.write_within(SCHEDULER_WRITE_TIMEOUT, release).await
+            {
+                crate::diag!("scheduler: failed to release recovery volume holds: {e}");
             }
         }
     });
