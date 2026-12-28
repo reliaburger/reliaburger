@@ -5474,6 +5474,135 @@ async fn ingress_reaches_nodes_without_local_replicas() {
     );
 }
 
+/// #3213: a node that joins a cluster serves ingress before the cluster's
+/// routes reach it. Until they do it answers a routed host 503 with
+/// `Retry-After` (try again, or try another node), never 404, which tells
+/// the client the app doesn't exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_joining_node_answers_503_not_404_until_its_routes_arrive() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("joining1", base, vec![], &shutdown).await;
+    let n2 = start_node("joining2", base + 4, vec![local(base)], &shutdown).await;
+    let port = cluster_support::listening_port();
+    let config = reliaburger::config::Config::parse(&format!(
+        r#"
+        [app.web]
+        script = "exec sleep 600"
+        replicas = 1
+        port = {port}
+        [app.web.ingress]
+        host = "joined.local"
+    "#,
+    ))
+    .unwrap();
+    assert_listening_on_app_ports(&config);
+
+    // The app is routed on both founding nodes before the third joins.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut last_apply = tokio::time::Instant::now() - Duration::from_secs(8);
+    let mut routed = false;
+    while !routed && tokio::time::Instant::now() < deadline {
+        if last_apply.elapsed() >= Duration::from_secs(8) {
+            let _ = tokio::time::timeout(Duration::from_secs(5), n1.client.apply(&config)).await;
+            last_apply = tokio::time::Instant::now();
+        }
+        routed = true;
+        for node in [&n1, &n2] {
+            let routes = node.client.routes().await.expect("node must serve routes");
+            routed &= routes
+                .iter()
+                .any(|r| r.host == "joined.local" && r.healthy_backends == 1);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(routed, "both founding nodes must route joined.local");
+
+    // The third node joins, and its ingress serves from the moment it can.
+    let n3 = start_node("joining3", base + 8, vec![local(base)], &shutdown).await;
+    let bound = reliaburger::wrapper::proxy::bind_proxy(
+        reliaburger::wrapper::types::WrapperConfig {
+            http_port: 0,
+            https_port: 0,
+            ..Default::default()
+        },
+        Arc::clone(&n3._wired.routing_table),
+        shutdown.clone(),
+    )
+    .await
+    .expect("bind the joining node's ingress");
+    let http_port = bound.http_addr.port();
+    tokio::spawn(async move {
+        bound.serve().await.ok();
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let mut answers: Vec<(u16, Option<String>)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut arrived = false;
+    while tokio::time::Instant::now() < deadline {
+        // Read the table before asking, so an answer given while the route
+        // was there is never mistaken for one given before it arrived.
+        let had_route = n3
+            ._wired
+            .routing_table
+            .read()
+            .await
+            .lookup("joined.local", "/")
+            .is_some();
+        let Ok(response) = client
+            .get(format!("http://127.0.0.1:{http_port}/"))
+            .header("host", "joined.local")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        answers.push((response.status().as_u16(), retry_after));
+        if had_route {
+            arrived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    shutdown.cancel();
+    for node in [&n1, &n2, &n3] {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+    assert!(
+        arrived,
+        "joined.local never reached the joining node: {answers:?}"
+    );
+    assert!(
+        answers.iter().all(|(status, _)| *status != 404),
+        "the joining node answered 404 for a routed host: {answers:?}"
+    );
+    let before = &answers[..answers.len() - 1];
+    assert!(
+        !before.is_empty(),
+        "the routes arrived before the ingress first answered, so the wait went untested"
+    );
+    assert!(
+        before
+            .iter()
+            .all(|(status, retry)| *status == 503 && retry.as_deref() == Some("1")),
+        "before its routes arrived the joining node must answer 503 with Retry-After: {answers:?}"
+    );
+}
+
 /// Wait for the same live evidence that the fault API actually reads. The
 /// membership-table task can lag the underlying gossip watch after reversal.
 async fn wait_for_fault_admission_views(nodes: &[&Node]) -> usize {
@@ -7963,6 +8092,148 @@ async fn request_less_apps_spread_over_the_cluster() {
     for node in nodes {
         if let Some(council) = &node.handle.council {
             council.shutdown().await.ok();
+        }
+    }
+}
+
+/// #631: a follower asks for the resilience assessment and the leader's
+/// scheduler answers it, from real placements and reported capacity. Three
+/// replicas on three nodes survive any one; one replica doesn't. Asking
+/// moves nothing: the placements are the same before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_follower_answers_what_losing_each_node_would_do() {
+    use reliaburger::cluster::resilience::{Goal, Serving, Verdict};
+
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("r1", base, vec![], &shutdown).await;
+    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("r3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            nodes.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await,
+        "no leader elected"
+    );
+
+    let config = reliaburger::config::Config::parse(
+        r#"
+        [app.web]
+        script = "exec sleep 600"
+        replicas = 3
+
+        [app.web.placement]
+        survive_node_loss = true
+
+        [app.solo]
+        script = "exec sleep 600"
+
+        [app.solo.placement]
+        survive_node_loss = true
+    "#,
+    )
+    .unwrap();
+    let placements = |desired: &reliaburger::council::types::DesiredState| {
+        let mut placed: Vec<(String, String, u32)> = desired
+            .scheduling
+            .iter()
+            .flat_map(|(app, placements)| {
+                placements
+                    .iter()
+                    .map(move |p| (app.name.clone(), p.node_id.0.clone(), p.ordinal))
+            })
+            .collect();
+        placed.sort();
+        placed
+    };
+    let council = n1.handle.council.clone().expect("a council");
+
+    // Apply until web is placed on all three nodes and solo on one, then
+    // ask a follower until the leader can answer with every node fresh.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    let mut last = String::new();
+    let assessment = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no assessment of web on three nodes; last: {last}"
+        );
+        let desired = council.desired_state().await;
+        let placed = placements(&desired);
+        if placed.len() < 4 {
+            if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+                last_apply = Some(tokio::time::Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        let follower = nodes
+            .iter()
+            .find(|n| !*n.thinks_leader.borrow())
+            .expect("a follower");
+        match follower.client.resilience().await {
+            Ok(assessment)
+                if assessment.unknown.is_none()
+                    && assessment
+                        .apps
+                        .iter()
+                        .any(|app| app.app.name == "web" && app.nodes.len() == 3) =>
+            {
+                let after = placements(&council.desired_state().await);
+                assert_eq!(placed, after, "asking for an assessment moved a replica");
+                break assessment;
+            }
+            Ok(assessment) => last = format!("{assessment:?}"),
+            Err(error) => last = error.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let web = assessment
+        .apps
+        .iter()
+        .find(|app| app.app.name == "web")
+        .unwrap();
+    assert_eq!(web.losses.len(), 3, "{web:?}");
+    for outcome in &web.losses {
+        assert_eq!(
+            outcome.serving,
+            Serving::Keeps { replicas: 2 },
+            "{outcome:?}"
+        );
+    }
+    let solo = assessment
+        .apps
+        .iter()
+        .find(|app| app.app.name == "solo")
+        .unwrap();
+    assert_eq!(solo.losses.len(), 1, "{solo:?}");
+    assert_eq!(solo.losses[0].serving, Serving::Stops);
+    assert_eq!(solo.goals[0].goal, Goal::SurviveNodeLoss);
+    assert!(
+        matches!(solo.goals[0].verdict, Verdict::NotMet { .. }),
+        "{solo:?}"
+    );
+    // Whether web's goal holds depends on the council: with one or two
+    // voters, losing one means nothing can be rescheduled.
+    let council_at_risk = !assessment.council.critical_voters().is_empty();
+    assert_eq!(
+        web.goals[0].verdict == Verdict::Met,
+        !council_at_risk,
+        "{web:?} with council {:?}",
+        assessment.council
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
         }
     }
 }

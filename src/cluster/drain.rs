@@ -851,7 +851,7 @@ impl fmt::Display for WaitingWorkload {
 /// highest ordinals). Council state doesn't say which replicas serve, so
 /// this takes the lowest ordinals: the same replicas whenever every leaving
 /// one serves, and always the same number.
-fn waiting_for_a_node(
+pub(crate) fn waiting_for_a_node(
     desired: &crate::council::types::DesiredState,
     app: &AppId,
     spec: &AppSpec,

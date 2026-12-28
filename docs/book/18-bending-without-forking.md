@@ -4258,6 +4258,69 @@ test reads the handler's source to make sure both call it. While we were
 there, `?follow=true` learned to stream every node's events, as the
 dashboard's WebSocket already did; it used to stream only the node you asked.
 
+That merge is why a leader change doesn't touch a controller's stream. The
+node you ask serves it: it subscribes to its own store and opens a feed to
+every other member, `?follow=true&local=true`, reopening any feed that ends
+on its next pass, every two seconds. Nothing in it goes through the leader.
+The 0.4.1 soaks showed it: a controller on a follower never saw a leader kill
+on another node, and its stream dropped only when its own node's Bun went
+down (#3220, and the soak's side of that story is in chapter 15).
+
+Looking at it turned up one hole, though. A feed only reopens once it ends,
+and a member that loses power never ends it. TCP notices a dead peer only
+when it sends something, and a reader that only reads never does, so the
+feed would wait forever and the stream would go deaf to that member without
+a word. The fix leans on something the stream already sent: axum's `Sse`
+writes a keep-alive comment when it has nothing else to say, every 15
+seconds by default. We now set that interval by name, `FOLLOW_KEEP_ALIVE` in `bun::events`, and
+each feed treats three missed ones as death:
+
+```rust
+loop {
+    let Ok(next) = tokio::time::timeout(idle, body.next()).await else {
+        return Err(format!(
+            "node {node}: event feed silent for {}s",
+            idle.as_secs_f64()
+        ));
+    };
+    let Some(chunk) = next else {
+        return Ok(());
+    };
+    // ... decode the chunk's events and pass them on
+}
+```
+
+`tokio::time::timeout` wraps any future and gives back a `Result`: `Ok` with
+the future's own output if it finished in time, `Err(Elapsed)` if it didn't.
+`body.next()` gives an `Option`, `None` once the peer closes the stream. So
+there are two layers to peel, and `let ... else` peels each one: bind the
+pattern if it matches, or run the `else` block, which has to leave the
+function (or the loop). It reads like Go's early return on error, without
+the nesting a `match` would add. A keep-alive is a chunk like any other, so
+it resets the timer, though the decoder finds no event in it. The ended feed
+is reopened on the next pass. While the member stays gone, each attempt gives
+up after five seconds if it can't start, and the next pass tries again, so
+the feed is back within seconds of the member.
+
+The manual now tells controller writers the same thing: expect a keep-alive
+every 15 seconds, and treat 45 seconds of silence as a dead connection. The
+soak's own controller used to wait 600.
+
+`relish tui` had the same hole one level up. Its events view reads
+`/v1/ws/events`, a WebSocket, and the server sends nothing on it while the
+cluster is quiet, so silence proved nothing. Its logs view, on
+`/v1/ws/logs`, had it too. WebSockets have their own
+keep-alive, though: a ping frame, which the other side must answer with a
+pong. axum answers pings for us as long as the session keeps reading, and it
+does. So the TUI pings every `FOLLOW_KEEP_ALIVE` and treats `FOLLOW_IDLE`
+without any frame, pongs included, as a dead socket. One `SocketFollow::read`
+does it for both views; each passes a closure that turns a text frame into
+what its view shows (`impl FnMut(&str) -> StreamItem`, a parameter that
+takes any closure of that shape, which the compiler specialises per caller,
+like a generic, rather than calling through a pointer). Both constants now live
+in `bun::events`, beside the events they're about, so the server and the TUI
+can't drift apart.
+
 **The owner is one field.** `AppSpec` gains `owner: Option<String>`, with
 `#[serde(default, skip_serializing_if = "Option::is_none")]` so an app without
 one serialises exactly as before. Policies see the spec as JSON, so they got

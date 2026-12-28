@@ -6325,3 +6325,145 @@ async fn a_failover_address_has_one_holder_through_crashes_handovers_and_a_leade
     let next = address_generation(&nodes, &alive).await;
     assert!(next > generation, "generation {next} after {generation}");
 }
+
+/// How long after a leader change a controller's event stream must carry
+/// events again: the soak's bound for your own controllers (#3220).
+const EVENT_STREAM_RESUME: Duration = Duration::from_secs(120);
+
+/// Follow `node`'s `/v1/events?follow=true` the way a controller does: each
+/// event's message arrives on the channel, and `None` once the stream ends.
+fn follow_events(node: &WiredNode) -> tokio::sync::mpsc::UnboundedReceiver<Option<String>> {
+    use futures_util::StreamExt as _;
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let url = format!("http://127.0.0.1:{}/v1/events?follow=true", node.api_port);
+    tokio::spawn(async move {
+        let response = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .expect("the event stream opens");
+        assert!(response.status().is_success(), "{}", response.status());
+        let mut decoder = reliaburger::ketchup::sse::SseDecoder::default();
+        let mut body = response.bytes_stream();
+        while let Some(Ok(chunk)) = body.next().await {
+            for frame in decoder.push(&chunk) {
+                if let Ok(event) =
+                    serde_json::from_str::<reliaburger::bun::events::ClusterEvent>(&frame.data)
+                    && sender.send(Some(event.message)).is_err()
+                {
+                    return;
+                }
+            }
+        }
+        let _ = sender.send(None);
+    });
+    receiver
+}
+
+/// Record an event on `node` whose message is `marker`.
+async fn record_marker(node: &WiredNode, marker: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    node.event_store.write().await.record(
+        now,
+        reliaburger::bun::events::EventKind::Operation,
+        reliaburger::bun::events::EventSeverity::Info,
+        None,
+        None,
+        None,
+        marker.to_string(),
+    );
+}
+
+/// Read `stream` until every one of `markers` has arrived, by `deadline`.
+/// The error names what's missing, or that the stream ended.
+async fn wait_for_markers(
+    stream: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+    markers: &[&str],
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let mut missing: BTreeSet<&str> = markers.iter().copied().collect();
+    while !missing.is_empty() {
+        match tokio::time::timeout_at(deadline, stream.recv()).await {
+            Ok(Some(Some(message))) => {
+                missing.remove(message.as_str());
+            }
+            Ok(Some(None) | None) => {
+                return Err(format!(
+                    "the event stream ended; still waiting for {missing:?}"
+                ));
+            }
+            Err(_) => return Err(format!("the event stream didn't carry {missing:?} in time")),
+        }
+    }
+    Ok(())
+}
+
+/// #3220: a controller follows `/v1/events?follow=true` on the node it runs
+/// on, which merges every member's events. A leader change must leave that
+/// stream carrying every survivor's events, within the soak's bound and
+/// without the controller having to open it again: the node it asked serves
+/// it, not the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(100, vec![], true, None).await];
+    for index in 101..103 {
+        let seed = fixture.gossip(100);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let (leader, [watcher, other]) = settled_roles(&nodes).await;
+    let mut stream = follow_events(&nodes[watcher]);
+
+    // Every member's feed is open before the kill. The stream opens its
+    // members' feeds on its first pass and an event recorded before a feed
+    // opens isn't sent, so record a fresh pair until one lands whole.
+    wait_until(
+        "the stream carries every member's events",
+        Duration::from_secs(30),
+        async || {
+            record_marker(&nodes[leader], "before-leader").await;
+            record_marker(&nodes[other], "before-other").await;
+            let within = tokio::time::Instant::now() + Duration::from_secs(3);
+            match wait_for_markers(&mut stream, &["before-leader", "before-other"], within).await {
+                Ok(()) => true,
+                Err(error) if error.contains("ended") => panic!("{error}"),
+                Err(_) => false,
+            }
+        },
+    )
+    .await;
+
+    let killed_at = tokio::time::Instant::now();
+    kill(&nodes[leader]).await;
+    let new_leader = wait_for_leader(&nodes, &[watcher, other], Duration::from_secs(90)).await;
+    eprintln!(
+        "{} took over from {} in {:?}",
+        nodes[new_leader].name,
+        nodes[leader].name,
+        killed_at.elapsed()
+    );
+    record_marker(&nodes[other], "after-other").await;
+    record_marker(&nodes[watcher], "after-watcher").await;
+    wait_for_markers(
+        &mut stream,
+        &["after-other", "after-watcher"],
+        killed_at + EVENT_STREAM_RESUME,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    eprintln!(
+        "the same stream carried both survivors' events {:?} after the kill",
+        killed_at.elapsed()
+    );
+
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}

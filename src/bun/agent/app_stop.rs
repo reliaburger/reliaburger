@@ -33,6 +33,23 @@ pub(super) enum StopPurpose {
     RetireTestResources,
 }
 
+/// Whether a stop waits, before it signals each instance, for the leader to
+/// confirm that every other node has dropped the instance's backend (#3221).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OtherNodes {
+    /// Wait, as a rolling retirement does (#1355), for at most
+    /// [`super::deploy_ops::PRODUCER_RELEASE_PATIENCE`].
+    AwaitWithdrawal,
+    /// Stop at once: the egress fence's stop, and tests that drive a stop
+    /// with no agent loop to answer the question. The fence is built only
+    /// with eBPF on Linux, so elsewhere only tests use this.
+    #[cfg_attr(
+        not(any(test, all(feature = "ebpf", target_os = "linux"))),
+        expect(dead_code)
+    )]
+    StopNow,
+}
+
 /// One caller waiting on a pending stop.
 struct StopWaiter {
     purpose: StopPurpose,
@@ -102,7 +119,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         match begun {
             Ok(stop) => {
                 let waiters = vec![StopWaiter { purpose, response }];
-                self.start_exit_wait(key, stop, waiters, false);
+                self.start_exit_wait(key, stop, waiters, false, OtherNodes::AwaitWithdrawal);
             }
             // Retirement is idempotent: nothing left to stop is still
             // ownership to forget.
@@ -133,7 +150,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(());
         }
         let stop = self.begin_app_stop(app_name, namespace).await?;
-        self.start_exit_wait(key, stop, Vec::new(), true);
+        self.start_exit_wait(key, stop, Vec::new(), true, OtherNodes::StopNow);
         Ok(())
     }
 
@@ -144,8 +161,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         stop: AppStop,
         waiters: Vec<StopWaiter>,
         fence_on_failure: bool,
+        other_nodes: OtherNodes,
     ) {
-        let wait = self.app_exit_wait(&stop);
+        let wait = self.app_exit_wait(&stop, other_nodes);
         let task = self.stop_waits.spawn(wait).id();
         self.pending_stops.insert(
             key,
@@ -357,7 +375,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         namespace: &str,
     ) -> Result<(), BunError> {
         let stop = self.begin_app_stop(app_name, namespace).await?;
-        self.app_exit_wait(&stop).await?;
+        self.app_exit_wait(&stop, OtherNodes::StopNow).await?;
         let patience = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match self
@@ -493,9 +511,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// it before the process exits let container and supervisor state
     /// diverge — a "stopped" app whose process was still serving traffic.
     /// Every replica waits at once, so a stop costs one grace, not one each.
+    ///
+    /// With [`OtherNodes::AwaitWithdrawal`], each instance keeps serving
+    /// until the leader confirms every other node has dropped its backend,
+    /// or the patience runs out (#3221). Other nodes connect to it directly
+    /// and only drop it when their next view arrives; stopping first ended
+    /// their WebSockets with a bare EOF and refused their next requests.
+    /// The question goes to the agent loop as a deploy op, as a rolling
+    /// retirement's does, and overlaps the local drain.
     pub(super) fn app_exit_wait(
         &self,
         stop: &AppStop,
+        other_nodes: OtherNodes,
     ) -> impl std::future::Future<Output = Result<(), BunError>> + Send + 'static {
         let grace = self.stop_grace;
         // Each instance stops the way its own launch spec says (#1121), so an
@@ -509,17 +536,27 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         let drains = self.drains.clone();
         let confirmation_timeout = self.stop_confirmation_timeout;
         let taken_restarts = stop.taken_restarts.clone();
+        // Only a node that asks a leader has other nodes to wait for; any
+        // other answers at once, so it isn't asked.
+        let ops = (other_nodes == OtherNodes::AwaitWithdrawal && self.releases_through_leader())
+            .then(|| super::deploy_ops::DeployOps {
+                tx: self.deploy_ops_tx.clone(),
+            });
         async move {
             restarts::settle_all(&taken_restarts, confirmation_timeout).await?;
             let waits = stops.iter().map(|(id, instance_stop)| {
-                drain_and_stop_instance(
-                    &drains,
-                    &grill,
-                    id,
-                    grace,
-                    instance_stop,
-                    confirmation_timeout,
-                )
+                let ops = ops.as_ref();
+                let drains = &drains;
+                let grill = &grill;
+                async move {
+                    let remote = async {
+                        if let Some(ops) = ops {
+                            ops.await_remote_withdrawal(id).await;
+                        }
+                    };
+                    tokio::join!(remote, drain_instance(drains, id, grace));
+                    stop_runtime_instance(grill, id, instance_stop, confirmation_timeout).await
+                }
             });
             // Try every replica, but report the first failure: ownership and
             // enforcement stay until all exits are confirmed, and a later stop
