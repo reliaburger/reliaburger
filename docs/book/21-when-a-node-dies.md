@@ -358,7 +358,8 @@ it would exit, having fenced nothing. Now Bun checks the container's
 `cgroup.kill` once the container is running, and refuses it, saying why, if
 it's missing; the owner checks again on every turn. A rootless node gives
 its containers no cgroup at all, so it refuses an app with a standby up
-front (#3284 tracks giving it one).
+front, and the scheduler keeps such apps off it
+(#3284; "What the lease can't promise" below says why we stopped there).
 
 ### Bun: a book, and a gate
 
@@ -767,6 +768,55 @@ sidecar mounts the same volumes, and nothing leases it, so `relish apply`
 refuses either on an app with a standby. The app's main container is its
 only writer.
 
+Last, the lease needs an owner that takes its app with it when it dies, and
+not every runtime has one. Rootless runc gives a container no cgroup of its
+own, so there's nothing to empty when the owner goes, and the container
+outlives it (#3284). We could have built one: a cgroup delegated by
+systemd's user manager, or one Bun carves out of a subtree it owns. Both add
+a setup step that differs on every distribution, for a mode whose users
+mostly run development clusters. So a node says what it can do instead, and
+the scheduler believes it. Every runtime answers one question:
+
+```rust
+/// Whether this runtime can run an app with a standby (#3284) ...
+fn enforces_writer_lease(&self) -> bool {
+    false
+}
+```
+
+That's a *default method* on the `Grill` trait. A trait in Rust is close to
+a Go interface, but it can carry code: every runtime gets this body for free
+and overrides it only if it can do better. Rootful runc answers
+`!self.rootless`. The process runtime first answered `cfg!(target_os =
+"linux")`, a compile-time constant that's `true` only in a Linux build, on
+the strength of the parent-death signal. Review caught what that misses:
+the signal reaches only the owner's direct child, so a shell script's
+children or a forking server's workers outlive the owner, and the kernel
+clears it when the child `exec`s a set-uid binary. So the process runtime
+now answers `self.places_host_processes()`: true only where each host app
+runs in a cgroup of its own (an owned runtime, Bun as root, cgroup v2), the
+same cgroup the guardian empties. Apple Container keeps the default. The mixed
+runtime, which runs containers and host processes side by side, answers
+`true` only if both of its halves do, because the scheduler judges a node,
+not an app's kind.
+
+Bun puts the answer in its capability report as `writer_lease`, beside
+`shared_network`, which keeps sidecars off the same runtimes for a similar
+reason. The scheduler's filter adds one line, and when no node passes it,
+says so by name: `it has a standby, and no ready node can stop it if its
+workload owner dies`. That's what `relish wtf` and `relish inspect` print
+for the app, and `relish move` to a rootless node refuses and says why. A node that gets the app anyway, from a standalone `relish apply`
+or a leader working from an old report, refuses it at admission, before it
+allocates a port.
+
+One case the filter can't catch: an app already running on a rootless node
+that gains a standby in a later apply. The scheduler would see its
+placement no longer fits, but a replica with a managed volume can't just
+start somewhere else, and its next start on the old node would be refused.
+So the leader refuses that apply, naming the replica, its node and the
+`relish move` that fixes it. It judges against the capability reports it
+holds; a node that hasn't reported isn't judged.
+
 ## A copy that knows how old it is
 
 Back to node-3's PostgreSQL. Before anything can fail over, there has to be
@@ -977,6 +1027,151 @@ anything random on every run.
 `leader_round` itself runs against an in-memory council with real gossip
 snapshots and node reports (`src/bun/standby_tests.rs`), including the new
 leader that has no capability reports yet.
+
+## Copying a volume that won't sit still
+
+The standby has a node. Now it needs the data, and the data is a database
+that's writing as we copy it.
+
+Copy the files one by one, as a cold move does (Chapter 20), and you get a
+mess: the table file as it was at 10:00:01 and the write-ahead log as it was
+at 10:00:04, which PostgreSQL will refuse to start from, or worse, start from
+wrongly. A cold move gets away with it because the app is stopped. A standby
+can't stop the app every two and a half minutes. What it needs is a **cut**:
+the whole volume as it was at one instant, the way a power cut would have
+left it. PostgreSQL is built to recover from exactly that, since a crash is
+the same thing.
+
+Btrfs gives us that for free. A read-only snapshot of a subvolume is a
+copy-on-write cut taken in one step, and it costs nothing until the live
+volume changes. Better still, `btrfs send` can describe a snapshot as a
+stream, and `btrfs send -p PARENT` describes only what changed since another
+snapshot the other side already holds. `btrfs receive` on the far side turns
+the stream back into a snapshot. That's the whole transport: the first copy
+(the **seed**) is a full send, and every copy after it is an increment
+against the last cut both sides hold.
+
+So the loop, from the standby's side, every half of `max_loss`:
+
+1. Ask the home for a cut. The home snapshots each of the app's volumes
+   under one name, `g{generation}-{sequence}` (the next number in its generation: cuts
+   are ordered by it, never by a clock), and answers with it.
+2. For each volume, ask for the stream against the parent the leader
+   recorded, and pipe it into `btrfs receive`.
+3. When every volume is in, write a receipt, durably. Only now is the cut
+   whole.
+4. Tell the leader. The leader records the cut in the standby's record, and
+   from that moment the copy's age, the data a failover would lose, counts
+   from when the home took it.
+
+The cuts live apart from `relish snapshot`'s, in `.standby-cuts/` on the home
+and `.standby/` on the standby. That isn't tidiness. The snapshot loop prunes
+its snapshots past `retain`, and if a standby's parent were one of them, a
+nightly prune could delete the only snapshot both sides hold, and every send
+after it would have to start again from nothing. Out of its reach, the parent
+is pinned by construction: each side keeps the cut the leader recorded and
+the newest couple after it, and nothing else.
+
+### Trusting the stream
+
+The stream crosses the network between two nodes, so it has to arrive whole
+or not at all. HTTP is bad at saying "whole". A connection that drops
+mid-body can look, to the reader, a lot like a body that ended, and there's
+no reliable way to send a checksum *after* a body you're still streaming.
+
+So we frame it ourselves:
+
+```text
+[u32 len > 0][len bytes] ... [u32 0][32-byte SHA-256][u64 total bytes]
+```
+
+Chunks with a length in front, then a zero length, then the SHA-256 and
+length of everything before. The home sends the trailer only after
+`btrfs send` has exited cleanly. If the send fails half-way, the body just
+stops, and the standby, finding no trailer, refuses it.
+
+On the standby, the bytes go into `btrfs receive` as they arrive: we don't
+want a 10 GiB seed in memory, or a second copy of it on disk. That means
+`receive` has already written part of a subvolume by the time we learn the
+stream was bad. The first version received into a staging directory and
+renamed the subvolume into place once the stream checked out. It passed
+every test on a Mac and failed every one on Linux, with `Read-only file
+system`: Btrfs won't move a read-only subvolume to another directory,
+because the move would rewrite its `..`, and `receive` leaves what it made
+read-only. So each cut gets a directory of its own, the subvolume is
+received straight into it, and the commit point is the receipt instead of
+a rename. A volume received whole whose receipt never went down is no cut;
+a bad stream clears the directory; and only when every volume is in does
+the receipt go down. A crash anywhere before it leaves the previous cut
+exactly as it was. The test for that cuts the stream at every
+byte (`a_stream_cut_anywhere_is_refused`), and the Btrfs one does it for
+real, cutting and altering an increment, then checking the cut before it
+still reads back.
+
+The reader is a nice bit of Rust. `Deframer<R: Read>` wraps any reader and
+is itself a `Read`, so the code that feeds `btrfs receive` is just:
+
+```rust
+let mut deframer = super::frame::Deframer::new(stream);
+io::copy(&mut deframer, &mut stdin)?;
+let checked = deframer.finish()?;
+```
+
+`std::io::copy` neither knows nor cares that the bytes are being unwrapped
+and hashed on their way through. That's the `Read` trait doing what an
+interface in Go does, with one difference worth knowing: `Deframer<R>` is
+*generic* over `R`, so the compiler makes a separate copy of it for each
+reader type it's used with, and the calls inside are direct, not through a
+vtable. The tests feed it a `&[u8]`; the node feeds it bytes from an HTTP
+body.
+
+Those bytes start life in an async world (`reqwest`'s body stream) and end
+in a blocking one (`btrfs receive`'s stdin, written on a
+`spawn_blocking` thread). The bridge between them is a bounded channel:
+
+```rust
+let (sender, chunks) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
+```
+
+The async side reads each chunk of the body and sends it; the blocking side
+wraps the receiver in a small `Read` that hands the chunks out. The `16`
+matters. A bounded channel makes the network wait when the disk is slow,
+instead of letting a fast sender pile the whole volume up in memory. Go's
+buffered channels behave the same way; Rust just makes you pick between
+`std::sync::mpsc` (for threads) and `tokio::sync::mpsc` (for tasks), and
+here one end of each kind meets in the middle.
+
+On the home, the same trick runs the other way: `tokio::process::Command`
+runs `btrfs send` with its stdout piped, `ReaderStream` turns that stdout
+into a stream of chunks, and `futures_util::stream::unfold` frames each one
+and adds the trailer once the process has exited cleanly. The response body
+*is* that stream, so the home never holds more than a chunk either, and
+`kill_on_drop(true)` means a standby that hangs up mid-send takes the
+`btrfs send` with it.
+
+### What the review found
+
+The copy loop passed every test we'd written for it, and review still found
+two ways it could fail for good. The prune, which runs every minute, deleted
+every received volume no receipt named. A cut being received has no receipt
+yet, so any copy longer than a minute, which is every first copy of a real
+database, was deleted under its own feet and started again, for ever. Now a
+standby never prunes an app it's copying. And the receipt went down before
+the data did: `btrfs receive` writes through the page cache like anything
+else, so a power cut just after the receipt could leave a cut that said it
+was whole and wasn't. Now each received volume is `syncfs`-ed before the
+receipt is written. Neither showed up in a test, because no test ran a copy
+long enough or cut the power at the right instant; both are the kind of bug
+a reader of the code finds faster than a test does.
+
+Three smaller things changed with them. The receive runs with `--chroot`
+confined to its cut's directory, because the stream comes from another node
+and can name paths. The standby dials the home over TLS bound to the home's
+own node certificate, not just any node the cluster CA signed. And a failed
+incremental send falls back to a full one only when what's missing is the
+parent (the home's `404` says so in a header, or `btrfs receive` says it
+can't find it), never on any error: a full send of a large volume is too
+expensive a way to retry a dropped connection.
 
 ## Restore: a move whose source is an archive
 
