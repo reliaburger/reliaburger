@@ -5726,6 +5726,7 @@ mod tests {
                 ordinals: vec![0],
                 spec: spec.clone(),
                 held: false,
+                existing_volumes_only: false,
             })
         };
         assert_ne!(share(&spec), share(&plain));

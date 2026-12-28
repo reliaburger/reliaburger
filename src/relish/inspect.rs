@@ -1110,6 +1110,7 @@ mod tests {
                 node: "node-01".to_string(),
                 answer: NodeAnswer::Answered(Vec::new()),
             }],
+            resilience: None,
         };
 
         let output = render(&inspection);
