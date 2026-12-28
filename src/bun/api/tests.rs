@@ -9136,6 +9136,36 @@ async fn apply_refuses_the_redaction_placeholder_as_a_value() {
     shutdown.cancel();
 }
 
+/// #2114: a standalone node has no second node to hold a standby, so it
+/// refuses `[standby]` by name rather than accept a copy nobody makes.
+#[tokio::test]
+async fn a_standalone_node_refuses_a_standby_by_name() {
+    let (app, shutdown) = test_setup();
+
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/apply")
+                .body(Body::from(
+                    "[app.db]\nimage = \"postgres:17\"\n[[app.db.volumes]]\npath = \"/data\"\n\
+                     [app.db.standby]\nmax_loss = \"5m\"\n",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("app \\\"db\\\" has [standby], which needs a cluster"),
+        "{body}"
+    );
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn cluster_status_refuses_to_report_success_when_a_member_is_unreachable() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

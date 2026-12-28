@@ -1051,8 +1051,9 @@ pub(super) async fn move_volume_chunk_handler(
 /// every ten seconds. Answered only after a leadership proof that started
 /// after the renewal arrived, so a leader cut off in a minority keeps no
 /// home alive; and only for the replicas the council places on that node,
-/// at their epochs. Not a Raft write: the grant is recorded in the
-/// leader's memory, for its failover decision.
+/// at their epochs, and never to a node that has had an answer from a
+/// council a newer recovery started (#3294). Not a Raft write: the grant
+/// is recorded in the leader's memory, for its failover decision.
 pub(super) async fn writer_lease_renew_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
@@ -1092,9 +1093,14 @@ pub(super) async fn writer_lease_renew_handler(
     let node = crate::meat::NodeId(request.node_id.clone());
     // A recovered council holds every grant for a lease and its margin
     // (#3285). Read before the lock: a live council only clears it.
-    let recovered = council
-        .read_desired(|desired| desired.recovered_council)
+    // Its recovery epoch too (#3294): a running council's never changes.
+    let (recovered, recovery_epoch) = council
+        .read_desired(|desired| (desired.recovered_council, desired.recovery_epoch))
         .await;
+    let epochs = crate::moves::writer_lease::RecoveryEpochs {
+        leader: recovery_epoch,
+        node_seen: request.recovery_epoch,
+    };
     // The placement is read under the contacts lock, after the proof, so
     // a failover can't commit between the read and the grant (#2114).
     let renewed = crate::moves::writer_lease::renew_locked(
@@ -1103,6 +1109,7 @@ pub(super) async fn writer_lease_renew_handler(
         &node,
         &request.replicas,
         recovered.as_ref(),
+        epochs,
         || {
             council.read_desired(|desired| {
                 request

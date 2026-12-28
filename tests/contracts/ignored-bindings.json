@@ -2845,6 +2845,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_drained_replica_stops_only_after_every_other_node_drops_it",
+    "binary": "reliaburger::placement",
+    "test": "a_drained_replica_stops_only_after_every_other_node_drops_it"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "a_cold_move_over_node_certificates_waits_out_a_long_hash",
     "binary": "reliaburger::placement",
     "test": "a_cold_move_over_node_certificates_waits_out_a_long_hash"

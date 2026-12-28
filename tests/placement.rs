@@ -205,6 +205,10 @@ struct NodeSetup {
     /// The node's certificate, for a cluster with node certificates
     /// (#3181): its API speaks TLS, and the test's client trusts `ca_pem`.
     node_certificate: Option<NodeCertificate>,
+    /// Release leaving instances through the leader, as a runc node with
+    /// eBPF does (#3275). Needs `node_certificate`, fault auth (the
+    /// service token) and `process_only`.
+    producer_release: bool,
 }
 
 /// A node's certificate, and the CAs a client checks it against.
@@ -224,6 +228,7 @@ impl Default for NodeSetup {
             council_size_cap: None,
             data_root: None,
             node_certificate: None,
+            producer_release: false,
         }
     }
 }
@@ -256,6 +261,7 @@ async fn start_node_with(
         council_size_cap,
         data_root: node_data_root,
         node_certificate,
+        producer_release,
     } = setup;
     let wired = start_wired_node(WiredNodeOptions {
         name: name.to_string(),
@@ -289,6 +295,7 @@ async fn start_node_with(
         node_identity: node_certificate
             .as_ref()
             .map(|certificate| certificate.identity.clone()),
+        producer_release,
     })
     .await;
 
@@ -2423,6 +2430,218 @@ async fn drain_exit_test(size: Option<&str>, root: Option<std::path::PathBuf>) {
             }
         }
     }
+}
+
+/// #3221: a drain moves `web`'s replica off a node, and that node retires
+/// it. Other nodes route to the replica directly, so it must keep running
+/// until they have dropped it. The soak saw the opposite: the drained node
+/// stopped its replica at once, a WebSocket another node's ingress had
+/// spliced to it ended in a bare EOF, and that node's next handshake was
+/// still routed to the stopped replica (a 502). This checks the order: the
+/// moment the drained replica's process is gone, no other node still names
+/// it as a backend.
+///
+/// The wait goes through the leader's producer release, which a node takes
+/// only with durable discovery ownership, as a runc node with eBPF has; so
+/// the nodes here run with node certificates and `producer_release` on
+/// (#3275). On the process runtime's plain wiring the test can't see the
+/// fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_drained_replica_stops_only_after_every_other_node_drops_it() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let hierarchy =
+        reliaburger::sesame::ca::generate_ca_hierarchy("drain-order", &[32; 32]).unwrap();
+    let auth = NodeFaultAuth::admin("drain-order-admin");
+    let setup = |name: &str, serial| NodeSetup {
+        node_certificate: Some(node_certificate(&hierarchy, name, serial)),
+        producer_release: true,
+        process_only: true,
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with(
+        "wd1",
+        base,
+        vec![],
+        &shutdown,
+        Some(auth.clone()),
+        setup("wd1", 10),
+    )
+    .await;
+    let n2 = start_node_with(
+        "wd2",
+        base + 4,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        setup("wd2", 11),
+    )
+    .await;
+    let n3 = start_node_with(
+        "wd3",
+        base + 8,
+        vec![local(base)],
+        &shutdown,
+        Some(auth.clone()),
+        setup("wd3", 12),
+    )
+    .await;
+    let nodes = [&n1, &n2, &n3];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    // The leader checks a releasing node's certificate against the CAs in
+    // its security state, as `relish init` leaves them.
+    let leader = nodes.iter().find(|n| *n.thinks_leader.borrow()).unwrap();
+    leader
+        .handle
+        .council
+        .as_ref()
+        .unwrap()
+        .write(reliaburger::council::RaftRequest::SecurityStateInit(
+            Box::new(reliaburger::sesame::types::SecurityState {
+                certificate_authorities: vec![hierarchy.root.ca.clone(), hierarchy.node.ca.clone()],
+                next_serial: 100,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let port = cluster_support::listening_port();
+    let web = format!(
+        r#"
+        [app.web]
+        script = "while true; do sleep 0.3; done"
+        port = {port}
+        replicas = 2
+    "#
+    );
+    assert_listening_on_app_ports(&reliaburger::config::Config::parse(&web).unwrap());
+
+    // Two running replicas, and a node that routes to the one we drain.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let mut last_apply: Option<tokio::time::Instant> = None;
+    let mut last = String::new();
+    let (source, instance, pid, observer) = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "web never ran two routed replicas: {last}"
+        );
+        if last_apply.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+            let config = reliaburger::config::Config::parse(&web).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(15), n1.client.apply(&config)).await;
+            last_apply = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut running = Vec::new();
+        for node in nodes {
+            if let Ok(statuses) = node.client.status().await
+                && let Some(status) = statuses
+                    .into_iter()
+                    .find(|s| s.app_name == "web" && s.is_ready())
+                && let Some(pid) = status.pid
+            {
+                running.push((node, status.id, pid));
+            }
+        }
+        last = format!(
+            "running {:?}",
+            running
+                .iter()
+                .map(|(node, id, _)| format!("{}/{id}", node.name))
+                .collect::<Vec<_>>()
+        );
+        if running.len() != 2 {
+            continue;
+        }
+        let (source, instance, pid) = running.remove(0);
+        let observer = nodes
+            .iter()
+            .copied()
+            .find(|node| node.name != source.name)
+            .unwrap();
+        last += &format!(
+            "; {} resolves {:?}",
+            observer.name,
+            observer.client.resolve("web").await
+        );
+        if routes_to(observer, &source.name).await {
+            break (source, instance, pid, observer);
+        }
+    };
+
+    let leader = nodes
+        .iter()
+        .find(|n| *n.thinks_leader.borrow())
+        .map(|n| n.handle.council.clone().unwrap())
+        .unwrap();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let response = leader
+        .write(reliaburger::council::RaftRequest::DrainStart {
+            node_id: source.name.clone(),
+            set_by: "alice".into(),
+            started_at_unix_secs: started,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            response,
+            reliaburger::council::CouncilResponse::Refused { .. }
+        ),
+        "{response:?}"
+    );
+
+    // Read the process first, then the view: a view read after the exit
+    // that still names the replica is a node routing to a stopped backend.
+    let pid = nix::unistd::Pid::from_raw(pid as i32);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    let still_routed = loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the drain never stopped {instance} on {}",
+            source.name
+        );
+        if nix::sys::signal::kill(pid, None).is_err() {
+            break routes_to(observer, &source.name).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    shutdown.cancel();
+    for node in nodes {
+        if let Some(council) = &node.handle.council {
+            council.shutdown().await.ok();
+        }
+    }
+    assert!(
+        !still_routed,
+        "{} stopped {instance} while {} still routed to it",
+        source.name, observer.name
+    );
+}
+
+/// Whether `node`'s installed view of `web` has a backend on `source`. A
+/// view names another node's backend `NODE:ADDRESS:PORT`.
+async fn routes_to(node: &Node, source: &str) -> bool {
+    let prefix = format!("{source}:");
+    node.client.resolve("web").await.is_ok_and(|answer| {
+        answer
+            .backends
+            .iter()
+            .any(|backend| backend.instance_id.starts_with(&prefix))
+    })
 }
 
 /// #657's exit test on plain directories.
