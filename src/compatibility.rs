@@ -650,6 +650,14 @@ pub struct Compatibility {
 /// `NodeCapabilities::volume_snapshots`, in every capability report a node
 /// sends the leader (protocol): postcard has no field names, so a 0.4.1
 /// leader can't decode a 0.4.2 node's report, or the other way round.
+/// The standby copy (#2114): `NodeAssignments::standbys`, each node's
+/// `StandbyOrder`s in the placement poll, and three node-to-node endpoints,
+/// `POST /v1/standby/cut`, `GET /v1/standby/stream` (a framed `btrfs send`
+/// stream) and `POST /v1/standby/report` (protocol). On a node's disk,
+/// `<volumes>/.standby-cuts/` with each cut's `*.taken.json`, and
+/// `<volumes>/.standby/` with each received cut's `*.receipt.json` (schema
+/// 1), are new node state. The release's 66/82 bumps keep older nodes out
+/// of a cluster that has any of them.
 /// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
