@@ -106,6 +106,16 @@ impl VolumeManager {
             reason: reason.to_string(),
         };
         let Some(mut sidecar) = super::read_sidecar(&host_path)? else {
+            // A volume a move or a failover owes this node a copy of, with
+            // the copy not here (#3320): removing it accepts that the data
+            // isn't coming, and the app starts on an empty volume next time.
+            if !host_path.exists() && super::owed_copy_path(&host_path).exists() {
+                super::settle_moved_copy(&host_path)?;
+                return Ok(RetiredVolume {
+                    backend: VolumeBackend::Plain,
+                    freed_bytes: 0,
+                });
+            }
             return Err(not_owned(
                 "Bun keeps no provisioning record for it, so it didn't make it",
             ));
@@ -138,6 +148,7 @@ impl VolumeManager {
             ".volume.json.tmp",
         ))?;
         remove_file_if_present(&VolumeManager::sidecar_path(&host_path))?;
+        remove_file_if_present(&super::owed_copy_path(&host_path))?;
         if let Some(parent) = host_path.parent() {
             std::fs::File::open(parent)?.sync_all()?;
             self.prune_empty_parents(parent)?;

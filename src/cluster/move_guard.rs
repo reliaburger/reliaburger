@@ -985,6 +985,7 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
     let volumes_dir = volumes_dir.to_path_buf();
     let order = order.clone();
     tokio::task::spawn_blocking(move || {
+        owe_copies(&volumes_dir, &order)?;
         for volume in &order.volumes {
             let live = crate::grill::volume::managed_host_path(
                 &volumes_dir,
@@ -1044,6 +1045,7 @@ async fn activate_failover(
     let volumes_dir = volumes_dir.to_path_buf();
     let order = order.clone();
     let activated = tokio::task::spawn_blocking(move || {
+        owe_copies(&volumes_dir, &order)?;
         crate::standby::activate::activate(
             &volumes_dir,
             &order.replica.app.namespace,
@@ -1098,7 +1100,31 @@ pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<boo
     // review, S2-1; step 3).
     crate::grill::volume::record_moved_volume(live, size_bytes)
         .map_err(|error| error.to_string())?;
+    // The copy is live: nothing is owed any more (#3320).
+    crate::grill::volume::settle_moved_copy(live).map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+/// Record, beside each of `order`'s volumes that isn't live here yet, that
+/// this node owes the move's copy of it (#3320). From here on the volume
+/// layer never makes that volume empty, even once no poll lists the order.
+/// A volume already live (switched in on an earlier pass) owes nothing.
+/// Blocking.
+fn owe_copies(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> {
+    for volume in &order.volumes {
+        let live = crate::grill::volume::managed_host_path(
+            volumes_dir,
+            &order.replica.app.namespace,
+            &order.replica.app.name,
+            Path::new(volume),
+        )
+        .map_err(|error| error.to_string())?;
+        if !live.exists() {
+            crate::grill::volume::owe_moved_copy(&live, order.id, order.epoch + 1)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove what a cancelled move staged here: its staged copies and their
@@ -1793,6 +1819,130 @@ mod tests {
             app: AppId::new("web", "default"),
             ordinal,
         }
+    }
+
+    /// An agent that only says where its volumes directory is.
+    fn volumes_agent(
+        volumes_dir: PathBuf,
+    ) -> tokio::sync::mpsc::Sender<crate::bun::agent::AgentCommand> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(command) = rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumesDir { response } = command {
+                    let _ = response.send(volumes_dir.clone());
+                }
+            }
+        });
+        tx
+    }
+
+    /// #3320: a move, or a failover, past activation whose copy isn't on
+    /// this node (the staging or the cut is gone, or the node came back
+    /// empty). While the order is listed, the pass leaves the replica out.
+    /// Once no poll lists it any more (resolved, forgotten, one poll
+    /// missed), nothing in the pass holds the replica back, so the volume
+    /// layer must: the volume isn't made, and the replica doesn't start.
+    #[tokio::test]
+    async fn a_moved_replica_whose_copy_is_missing_never_starts_empty_after_its_order_goes() {
+        let cut = crate::standby::StandbyCut {
+            name: "g1-2".into(),
+            sequence: 2,
+            taken_at_unix_ms: 1_000,
+            recorded_at_unix_ms: 1_000,
+            epoch: 2,
+            bytes: 1,
+            volume_ids: [("/data".to_string(), "vol-a".to_string())].into(),
+        };
+        for failover_cut in [None, Some(cut)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cmd_tx = volumes_agent(dir.path().to_path_buf());
+            let http = crate::cluster::ClusterHttp::plaintext();
+            let (_directory_tx, directory) =
+                tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+            let links = VolumeLinks {
+                cmd_tx: &cmd_tx,
+                cluster_http: &http,
+                service_token: &None,
+                directory: &directory,
+                node_name: "b",
+                policy: Default::default(),
+            };
+            let mut incoming = order(4, MovePhase::ActivationAuthorised);
+            incoming.failover_cut = failover_cut.clone();
+            let mut guard = MoveGuard::default();
+
+            let mut listed = assigned(vec![0], None);
+            listed.moves.incoming = vec![incoming];
+            guard.carry_volumes(&links, &mut listed).await;
+            assert!(listed.apps.is_empty(), "left out while the order is listed");
+
+            let mut gone = assigned(vec![0], None);
+            guard.carry_volumes(&links, &mut gone).await;
+            assert_eq!(
+                gone.apps[0].ordinals,
+                vec![0],
+                "nothing in the pass holds it"
+            );
+            let error = crate::grill::volume::VolumeManager::new(dir.path().to_path_buf())
+                .create_managed_volume("default", "web", Path::new("/data"), None)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::grill::volume::VolumeError::MovedCopyMissing { .. }
+                ),
+                "failover {}: {error}",
+                failover_cut.is_some()
+            );
+            assert!(!dir.path().join("default/web/data").exists());
+        }
+    }
+
+    /// #3320: with the copy on this node, the pass makes it live as before,
+    /// and nothing is left owed: the next deploy takes the moved copy.
+    #[tokio::test]
+    async fn a_moved_copy_on_disk_is_switched_in_and_owes_nothing_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd_tx = volumes_agent(dir.path().to_path_buf());
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "b",
+            policy: Default::default(),
+        };
+        let live = dir.path().join("default/web/data");
+        let paths = crate::moves::volume::MovePaths::of(&live, MoveId(4));
+        std::fs::create_dir_all(&paths.staged).unwrap();
+        std::fs::write(paths.staged.join("ledger"), b"moved\n").unwrap();
+        let receipt = crate::moves::volume::Receipt {
+            move_id: MoveId(4),
+            epoch: 3,
+            manifest_digest: "sha256:test".into(),
+            size_bytes: None,
+        };
+        std::fs::write(&paths.receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+
+        let mut guard = MoveGuard::default();
+        let mut listed = assigned(vec![0], None);
+        listed.moves.incoming = vec![order(4, MovePhase::ActivationAuthorised)];
+        guard.carry_volumes(&links, &mut listed).await;
+        assert_eq!(listed.apps[0].ordinals, vec![0], "it may start");
+
+        let made = crate::grill::volume::VolumeManager::new(dir.path().to_path_buf())
+            .create_managed_volume("default", "web", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(std::fs::read(made.join("ledger")).unwrap(), b"moved\n");
+        let owed: Vec<_> = std::fs::read_dir(dir.path().join("default/web"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("owed"))
+            .collect();
+        assert!(owed.is_empty(), "{owed:?}");
     }
 
     fn assigned(ordinals: Vec<u32>, phase: Option<MovePhase>) -> NodeAssignments {

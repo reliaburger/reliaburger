@@ -3844,6 +3844,81 @@ copy needed the same, as the second loose end above tells.) The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.
 
+### A refusal that remembers
+
+The second round of review narrowed the volume layer's refusal to "while
+the node's latest poll lists a move that owes the switch", so a leftover
+staging couldn't block a deploy forever. That was right for staging. It
+left a hole on the other side, which the review of the failover (#3320)
+found. Past activation, a target with no copy on its disk (the staging was
+lost, the standby's cut pruned, or the node came back empty) was kept from
+starting the app by one thing only: `carry_volumes` taking the replica out
+of every pass. Nothing below it refused. `create_managed_volume` saw no
+staging, no record and no owed switch, and made an empty volume, which is
+exactly what a move exists to prevent. All it took was a poll that didn't
+list the order: an operator resolved a stuck move, the record aged out of
+the council's window, or the node missed one poll.
+
+So the volume layer now remembers, on the node's own disk. The first pass
+that sees a move or a failover past activation, with the volume not live
+yet, writes `<volume>.move-owed.json` beside it, naming the move and the
+epoch (`owe_moved_copy`, a temporary file renamed into place and synced like
+the provisioning record). `switch_volume` deletes it once the copy is live,
+and a failover's activation goes through the same switch. In between,
+`create_managed_volume` refuses by name:
+
+```rust
+if let Some(handed_by) = owed {
+    return Err(VolumeError::MovedCopyMissing {
+        namespace: namespace.to_string(),
+        app: app_name.to_string(),
+        mount,
+        handed_by,
+    });
+}
+```
+
+`owed` is an `Option<String>`: the move's name (`m4`), or a sentence saying
+the record can't be read. That second case is deliberate. A torn record
+counts as owed, for the same reason a torn provisioning record counts as a
+volume: reading damage as "nothing here" is how data gets formatted over.
+
+Why a file on the node, and not something the council says? There were
+two candidates. One was the orders the poll lists, which is the signal
+that went missing. The other was the replica's ownership epoch: a placement
+at an epoch newer than any volume the node holds for the app. The epoch
+survives a wiped disk, which the file doesn't. But the council keeps epochs
+for good, even after the app is deleted, and a released replica the
+scheduler places afresh keeps its epoch too. Both of those should start
+empty, and the epoch rule would have refused them. So the disk wins. It's
+there before the first poll after a restart, and it stays when an order
+goes. The one case it misses is a node that lost its disk *and* whose move
+is no longer listed, and by then it's an ordinary lost disk, not something
+the move did.
+
+What if the copy really is gone, and the operator would rather start empty
+than restore a snapshot? We didn't add a flag for that. Removing a volume
+already means "its data is gone": stop the app, `relish volumes delete` it
+on that node, start it again. `retire_managed_volume` now takes a record of
+an owed copy with no volume beside it as a volume to remove, and deletes
+the record, so the next deploy makes the volume empty. The refusal's
+message spells those three commands out. That route works only once the
+council stops listing the move for that node. While it does, the node
+leaves the replica out and writes the record again, as it did before this
+change. Closing that gap needs the council to say "the operator accepted
+the loss", and that's a bigger change than this one.
+
+The tests follow the issue. With the order listed and no copy, the pass
+leaves the replica out; with the order gone, the pass keeps it, and
+`create_managed_volume` still refuses. That's
+`a_moved_replica_whose_copy_is_missing_never_starts_empty_after_its_order_goes`,
+run once for a cold move and once for a failover. At the agent,
+`an_app_owed_a_moved_copy_starts_nothing` deploys the app and checks that
+the runtime never saw a `create`. With the copy staged, it's switched in as
+before and nothing is left owed. On Linux, a sized volume gets no loop
+image and a Btrfs one no subvolume, and the empty start the operator
+accepts is the ordinary volume of each kind (`make test-linux`).
+
 ### Moves in the timeline
 
 `relish move status` tells you where a move stands. It can't tell you, an

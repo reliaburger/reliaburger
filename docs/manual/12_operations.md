@@ -984,6 +984,29 @@ After activation:
   would be without a move (a volume app waits for the node that holds its
   data, as it always does).
 
+From activation on, the target never makes the moved volume empty. Once its
+poll lists a move past activation and the copy isn't live yet, the target
+writes `<volume>.move-owed.json` beside the volume, naming the move. Until
+the copy is switched in, Bun refuses to create that volume, even when no
+poll lists the move any more: the move was resolved, its record left the
+council's window, or the node missed a poll. The app doesn't start, and the
+deploy's error names the volume and the move:
+
+```text
+volume /data of default/db was handed to this node by m4, and its copy isn't here, so Bun won't make it empty. The app starts once the copy is made live. To start it on an empty volume instead, stop it (`relish stop db -n default`), remove the volume on this node (`relish volumes delete db /data -n default --node <this node>`) and start it again
+```
+
+If the copy is gone for good (the node lost its disk, say) and you'd rather
+start empty than restore a snapshot, do what the error says. Pass `--node`:
+`relish volumes` doesn't list a volume that was never made. The removal
+takes the record away, and the next start makes an empty volume. This works
+once the council no longer lists the move for that node. While it does (the
+move is in flight, needs recovery, or was resolved or released and the
+replica is still placed there), the node leaves the replica out of every
+pass and writes the record again, as it always has. Deleting the app
+(`relish delete`) forgets its moves; apply it again, and the steps above
+work wherever it lands.
+
 A replica with a managed volume carries it: once the source has stopped,
 the target copies the volume from the source over the cluster's node
 certificates, checks every file against the source's digest, and only then
@@ -1271,6 +1294,12 @@ move resolve m7` gives the replica back to ordinary scheduling. It no longer
 counts against the two at a time, but no other failover of that app starts
 until it's resolved. If the new home dies, the failover is released by
 itself.
+
+The new home never starts the app on an empty volume in place of the copy,
+even after the failover stops being listed for it: as for a cold move, it
+records the copy it owes and refuses to make the volume until the copy is
+live, or until you stop the app and remove the volume there ([moving a
+replica](#moving-a-replica-to-another-node)).
 
 ## Sizing a node's disk
 

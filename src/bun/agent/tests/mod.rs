@@ -5985,6 +5985,47 @@ async fn deploy_creates_managed_volume_directories() {
     let _ = handle.await;
 }
 
+/// #3320: an app whose volume a move or a failover handed to this node,
+/// and whose copy isn't here, doesn't start, whatever the placement poll
+/// says: no volume is made, nothing is created in the runtime, and the
+/// deploy's error names the move and the way to accept an empty start.
+#[tokio::test]
+async fn an_app_owed_a_moved_copy_starts_nothing() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let (mut agent, tx, shutdown, grill) = test_agent_with_grill();
+    agent.set_volumes_dir(volumes_dir.path().to_path_buf());
+    let live = crate::grill::volume::managed_host_path(
+        volumes_dir.path(),
+        "default",
+        "web",
+        std::path::Path::new("/data"),
+    )
+    .unwrap();
+    crate::grill::volume::owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+    let handle = tokio::spawn(async move { agent.run().await });
+
+    let config =
+        Config::parse("[app.web]\nimage = \"myapp:v1\"\n[[app.web.volumes]]\npath = \"/data\"\n")
+            .unwrap();
+    let events = send_deploy(&tx, config).await;
+    shutdown.cancel();
+    let _ = handle.await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ApplyEvent::Error { message, .. }
+                if message.contains("m4") && message.contains("relish volumes delete")
+        )),
+        "{events:?}"
+    );
+    assert!(!live.exists(), "no empty volume was made");
+    assert!(
+        grill.calls().iter().all(|(call, _)| call != "create"),
+        "{:?}",
+        grill.calls()
+    );
+}
+
 /// The agent rechecks the full layout before creating the first directory.
 #[tokio::test]
 async fn overlapping_volume_layout_is_refused_before_any_directory_is_provisioned() {

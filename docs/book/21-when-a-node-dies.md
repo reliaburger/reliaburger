@@ -1458,7 +1458,11 @@ so a crash anywhere is finished by the next pass: snapshot to the move's
 staging name, write its receipt (naming `standby-cut:g4-31` where a move's
 names a manifest digest), switch the staging in, record the volume as
 provisioned. Until all of that is done the replica is left out of the
-pass, so it never starts on an empty volume.
+pass, so it never starts on an empty volume. And in case the order stops
+being listed before then, the new home writes a record of the copy it owes
+beside the volume first, and the volume layer refuses to make that volume
+empty until the switch deletes it (#3320, told in "A refusal that
+remembers" in Moving Day).
 
 Which cut, exactly? The failover names the newest whole cut the council
 recorded, `last_whole_cut`, which a standby being replaced keeps until its

@@ -695,6 +695,11 @@ pub struct Compatibility {
 /// gains `drain_waiting`, defaulted and left out when empty, in `GET
 /// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
 /// read a 0.4.2 answer for an app that has some; the bump above covers it.
+/// A copy a moved or failed-over volume's target owes (#3320): the node
+/// writes `<volume>.move-owed.json` beside the volume (schema 1, the move
+/// and the epoch) until the copy is switched in, and won't make that volume
+/// meanwhile (node state). An older node doesn't know the file; the
+/// release's bumps keep it out.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
