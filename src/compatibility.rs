@@ -623,6 +623,13 @@ pub struct Compatibility {
 /// owner's `lease` request gains `recovery_epoch` (defaulted) and its
 /// command line `--writer-lease-recovery-epoch`. A 0.4.1 node can't read
 /// the new answer; this rides on the release's protocol bump (65 -> 66).
+/// An app with a standby only where its lease holds (#3284): the
+/// postcard-encoded `NodeCapabilityReport` gains `writer_lease` in
+/// `NodeCapabilities`, and the stored `UnplacedReason` gains
+/// `NoWriterLease`, in council state and in every answer that carries an
+/// `Unschedulable`. A 0.4.1 leader can't decode a 0.4.2 node's capability
+/// report, and a 0.4.1 `relish` can't read the new reason; both sit under
+/// this release's bump.
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps

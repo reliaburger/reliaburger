@@ -357,7 +357,8 @@ it would exit, having fenced nothing. Now Bun checks the container's
 `cgroup.kill` once the container is running, and refuses it, saying why, if
 it's missing; the owner checks again on every turn. A rootless node gives
 its containers no cgroup at all, so it refuses an app with a standby up
-front (#3284 tracks giving it one).
+front, and the scheduler keeps such apps off it
+(#3284; "What the lease can't promise" below says why we stopped there).
 
 ### Bun: a book, and a gate
 
@@ -765,6 +766,55 @@ And the lease fences one container: the app's own. An init container or a
 sidecar mounts the same volumes, and nothing leases it, so `relish apply`
 refuses either on an app with a standby. The app's main container is its
 only writer.
+
+Last, the lease needs an owner that takes its app with it when it dies, and
+not every runtime has one. Rootless runc gives a container no cgroup of its
+own, so there's nothing to empty when the owner goes, and the container
+outlives it (#3284). We could have built one: a cgroup delegated by
+systemd's user manager, or one Bun carves out of a subtree it owns. Both add
+a setup step that differs on every distribution, for a mode whose users
+mostly run development clusters. So a node says what it can do instead, and
+the scheduler believes it. Every runtime answers one question:
+
+```rust
+/// Whether this runtime can run an app with a standby (#3284) ...
+fn enforces_writer_lease(&self) -> bool {
+    false
+}
+```
+
+That's a *default method* on the `Grill` trait. A trait in Rust is close to
+a Go interface, but it can carry code: every runtime gets this body for free
+and overrides it only if it can do better. Rootful runc answers
+`!self.rootless`. The process runtime first answered `cfg!(target_os =
+"linux")`, a compile-time constant that's `true` only in a Linux build, on
+the strength of the parent-death signal. Review caught what that misses:
+the signal reaches only the owner's direct child, so a shell script's
+children or a forking server's workers outlive the owner, and the kernel
+clears it when the child `exec`s a set-uid binary. So the process runtime
+now answers `self.places_host_processes()`: true only where each host app
+runs in a cgroup of its own (an owned runtime, Bun as root, cgroup v2), the
+same cgroup the guardian empties. Apple Container keeps the default. The mixed
+runtime, which runs containers and host processes side by side, answers
+`true` only if both of its halves do, because the scheduler judges a node,
+not an app's kind.
+
+Bun puts the answer in its capability report as `writer_lease`, beside
+`shared_network`, which keeps sidecars off the same runtimes for a similar
+reason. The scheduler's filter adds one line, and when no node passes it,
+says so by name: `it has a standby, and no ready node can stop it if its
+workload owner dies`. That's what `relish wtf` and `relish inspect` print
+for the app, and `relish move` to a rootless node refuses and says why. A node that gets the app anyway, from a standalone `relish apply`
+or a leader working from an old report, refuses it at admission, before it
+allocates a port.
+
+One case the filter can't catch: an app already running on a rootless node
+that gains a standby in a later apply. The scheduler would see its
+placement no longer fits, but a replica with a managed volume can't just
+start somewhere else, and its next start on the old node would be refused.
+So the leader refuses that apply, naming the replica, its node and the
+`relish move` that fixes it. It judges against the capability reports it
+holds; a node that hasn't reported isn't judged.
 
 ## A copy that knows how old it is
 
