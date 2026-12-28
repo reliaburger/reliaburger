@@ -854,10 +854,79 @@ The spool always leaves 5% of the volumes filesystem free, or 10 GiB on a
 filesystem larger than 200 GiB; an archive that would cut into that reserve
 fails and is retried on the next sweep. Objects land under
 `<prefix>/<namespace>/<app>/<node>/<volume>/`: the archive is
-`archives/sha256-<digest>.tar.gz`, and a JSON manifest in `manifests/` names
-the snapshot, its volume, node and creation time. Two nodes running the same
-app never overwrite each other's archives, and neither does reusing a
-snapshot name.
+`archives/sha256-<digest>.tar.gz.sealed`, and a JSON manifest in
+`manifests/` names the snapshot, its volume, node and creation time. Two
+nodes running the same app never overwrite each other's archives, and
+neither does reusing a snapshot name.
+
+### Sealed archives
+
+Every archive is sealed with keys derived from the cluster master key, the
+way council backups are, so a copy of the bucket alone doesn't give anyone
+your data. The seal also records the cluster that wrote it. A node with no
+`[security] master_key_path` still takes scheduled snapshots, but it uploads
+nothing, and logs `snapshot upload disabled` at start to say why.
+
+The same snapshot always seals to the same bytes, so an export retried after
+a power cut lands on the archive that's already there instead of adding
+another.
+
+An archive keeps file contents, owners and groups, modes (setuid, setgid and
+sticky bits included), modification times, symlinks (as links: the archive
+never reads what one points at), hardlinks (one file with several names, not
+several copies) and sparse files (holes stay holes). It leaves out extended
+attributes, and with them ACLs, as well as sockets, FIFOs and device nodes,
+which mean nothing without the process or the host that made them. Each
+manifest lists both under `keeps` and `drops`.
+
+The manifest also records what a restore needs before it opens the archive:
+`cluster` (the root CA fingerprint `relish` shows as the cluster id),
+`written_by` (the release), and under `volume` the `backend`, the
+`size_bytes` the volume was created with and the container user (`owner`) it
+was last handed to. Its `authentication` is an HMAC of the rest under a key
+derived from the master key, and the archive's sealed header names the
+snapshot it holds, so a restore refuses a manifest someone edited or pointed
+at another app's or another snapshot's archive (`manifest_mismatch`). It
+can't stop someone with write access to the bucket from deleting the newer
+manifests, though, so "the newest snapshot in the bucket" is only as
+trustworthy as the bucket's delete permissions.
+
+What the seal doesn't hide: manifests are plain JSON, so anyone who can read
+the bucket sees each archive's cluster id, node, namespace, app, volume
+path, snapshot name and time, sizes, the volume's backend, size and owner,
+and the release that wrote it. Object keys carry the namespace, app, node
+and volume too. Only file names and contents are sealed. Archives written by
+0.4.1 and earlier stay unsealed in the bucket until you delete them.
+
+To see what a destination holds for an app, ask it directly:
+
+```sh
+relish snapshot list db --from s3://backups/volumes
+```
+
+It lists the archives every node uploaded for the app, newest first, with
+the node, volume, snapshot and size, and the manifest key that names each
+one. It reads manifests only, so it needs no master key and no running
+cluster, the same as `relish council backups`, and so nothing it prints is
+authenticated: anyone with write access to the bucket can change what it
+shows. It strips terminal escapes from what it prints, and in `-o json`
+marks every string as `untrusted`. A manifest it can't read, or one filed
+under another app, node or volume than it names, is listed as `unreadable`,
+with the reason, rather than left out. It reads at most 10,000 manifests of
+up to 64 KiB each.
+
+Restoring an archive onto a node is still to come in 0.4.2
+([#2115](https://github.com/reliaburger/reliaburger/issues/2115)); the reader
+it will use is in place. It checks an archive in order, and each problem
+fails with its own reason (and `code` in JSON output): a manifest it can't read, including one
+from 0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`); a
+manifest that doesn't match its place or its archive, or whose authentication
+fails (`manifest_mismatch`); an archive another cluster wrote (`other_cluster`); a missing archive
+(`archive_missing`); one shorter than its manifest says (`truncated`); one
+whose bytes don't match its digest or whose seal doesn't hold (`corrupted`);
+and one sealed under another master key (`wrong_key`). A restore that fails
+leaves nothing behind. Archives are the one format meant to cross releases
+before 1.0: the release after 0.4.2 will still restore 0.4.2's archives.
 
 A snapshot counts as exported only once its archive and manifest are stored
 and its receipt is written, so a power cut or a restart mid-upload just means
@@ -898,9 +967,9 @@ a standby-protected app runs under a lease that keeps its node from writing
 after a failover, and it has to start that way; changing `max_loss`
 restarts nothing.
 
-This build has the first half: the leader picks the standby node and keeps a
-record of it in the council. The copy itself, and failing over onto it, are
-still being built on the 0.4.2 train, so in this build no data is copied yet.
+This build keeps the copy: the leader picks the standby node and records it
+in the council, and the standby pulls each copy from the app's node, as
+below. Failing over onto it is still being built on the 0.4.2 train.
 
 The leader picks the standby node: another node that's ready, carries every
 `placement.required` label of the app, has reported its volumes directory on
@@ -936,3 +1005,42 @@ Some apps can't have a standby, and `relish apply` refuses them by name:
 A policy `default` can't add `[standby]`: declare it on the app. An app with
 a standby is placed only on nodes with Btrfs volumes, and when none can take
 it, `relish apps` says so.
+
+Every half of `max_loss`, counted on the standby's own clock from its last
+complete copy, the standby node asks the app's node for a new copy. That
+node takes a read-only Btrfs snapshot of each managed volume and sends each
+with `btrfs send`. The first copy is the whole volume; every later one sends
+only what changed since the last copy both nodes hold. The standby receives
+each stream into a directory of its own, with `btrfs receive --chroot`
+confined to it, checks its SHA-256, flushes it to disk, and only then writes
+a receipt: from that moment the copy counts, and the leader records it. A
+copy cut short, by a dropped connection or a power cut on either node,
+leaves the previous one as it was; the next try, after 30 seconds, gets the
+same snapshot again if it's recent, rather than a new one.
+
+The volumes of an app are snapshotted one after the other, not at one
+instant. For an app with one managed volume that doesn't matter: the copy is
+the volume as a power cut would have left it, which a database is built to
+recover from. For a database with its data and its write-ahead log on two
+volumes, the two copies can be a moment apart, and it may refuse to start
+from them; keep them on one volume. `relish apply` says so for every
+standby app with more than one managed volume.
+
+The copies live outside `relish snapshot`'s snapshots, so the snapshot
+schedule's `retain` never prunes them: `<volumes>/.standby-cuts/` on the
+app's node, `<volumes>/.standby/` on the standby (only root can read the
+latter: a copy holds whatever the volume holds, setuid files, device nodes
+and file capabilities included). Each side keeps the copy the leader last
+recorded and the newest two after it. That last recorded copy costs the app's
+node disk as the volume changes: Btrfs keeps every block it still shares with
+the copy, so a standby that stays alive but can't copy (cut off from the
+app's node) lets that grow toward the volume's own size, until it reconnects
+or the leader replaces it. Neither node takes or receives a copy while its
+volumes filesystem has less than 5% free (at most 10 GiB kept free).
+
+A copy is app data, so a node sends one only to the standby the leader
+named, proven by its node certificate, and the standby only takes one from
+the app's node, proven the same way; a cluster without node certificates
+needs `[security] allow_insecure_volume_transfer = true` on every node, as a
+move does. Each volume sent is recorded in the audit log as
+`standby.volume_sent`.

@@ -228,6 +228,54 @@ async fn standby_refusal_on_leader(
         })
 }
 
+/// Refuse an apply that gives a running app a standby while a replica of
+/// it is placed on a node that can't fence its writer (#3284): its next
+/// start there would be refused, with its volume stuck on that node. Judged
+/// against the capability reports the leader holds; a node with none isn't
+/// judged.
+async fn writer_lease_refusal_on_leader(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    config: &Config,
+) -> Option<Response> {
+    let protected: Vec<crate::meat::AppId> = config
+        .app
+        .iter()
+        .filter(|(_, spec)| crate::moves::writer_lease::standby_protected(spec))
+        .map(|(name, spec)| {
+            crate::meat::AppId::new(name, spec.namespace.as_deref().unwrap_or("default"))
+        })
+        .collect();
+    if protected.is_empty() {
+        return None;
+    }
+    let fenced: std::collections::HashMap<crate::meat::NodeId, bool> = state
+        .aggregated_rx
+        .as_ref()?
+        .borrow()
+        .capabilities
+        .iter()
+        .map(|(node, report)| (node.clone(), report.capabilities.writer_lease))
+        .collect();
+    let placements = council
+        .read_desired(|desired| {
+            protected
+                .iter()
+                .map(|app| {
+                    let placed = desired.scheduling.get(app).cloned().unwrap_or_default();
+                    (app.clone(), placed)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+    placements.iter().find_map(|(app, placed)| {
+        crate::moves::writer_lease::standby_on_unfenced_node(app, placed, |node| {
+            fenced.get(node).copied()
+        })
+        .map(|refusal| (StatusCode::CONFLICT, refusal).into_response())
+    })
+}
+
 pub(super) async fn apply_handler(
     watch: Option<axum::Extension<crate::sesame::auth::CredentialWatch>>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
@@ -734,6 +782,7 @@ pub(super) async fn apply_handler(
     let notes: Vec<String> = host_path_notes(&config)
         .into_iter()
         .chain(runtime_knob_notes(&config))
+        .chain(standby_notes(&config))
         .chain(bindings.iter().map(ToString::to_string))
         .collect();
     let (agent_event_tx, mut agent_event_rx) = mpsc::channel::<ApplyEvent>(32 + notes.len());
@@ -817,6 +866,31 @@ pub(super) fn credential_ended_apply_event() -> axum::body::Bytes {
 
 /// One progress line per host-path `source` in `config`: the API can't see
 /// any node's `[storage] allowed_host_paths`, so it says what the node needs.
+/// A note for each app with `[standby]` and more than one managed volume
+/// (#2114): each copy cuts its volumes one after the other, so they aren't
+/// one point in time together.
+pub(crate) fn standby_notes(config: &Config) -> Vec<String> {
+    config
+        .app
+        .iter()
+        .filter(|(_, spec)| spec.standby.is_some())
+        .filter_map(|(name, spec)| {
+            let managed = spec
+                .volumes
+                .iter()
+                .filter(|volume| volume.source.is_none())
+                .count();
+            (managed > 1).then(|| {
+                format!(
+                    "app.{name}: its standby cuts its {managed} managed volumes one after the \
+                     other, not at one instant; a database with its data and its WAL on \
+                     separate volumes may not start cleanly from a copy, so keep them on one"
+                )
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn host_path_notes(config: &Config) -> Vec<String> {
     config
         .app
@@ -1025,6 +1099,9 @@ pub(super) async fn cluster_apply(
     if let Some(refusal) = standby_refusal_on_leader(&state, &council, &config).await {
         return refusal;
     }
+    if let Some(refusal) = writer_lease_refusal_on_leader(&state, &council, &config).await {
+        return refusal;
+    }
 
     // Permissions and builds may target a namespace an earlier apply
     // created, not just one in this file. Validate against the union of
@@ -1230,6 +1307,7 @@ pub(super) async fn cluster_apply(
             .chain(policy_warnings)
             .chain(host_path_notes(&config))
             .chain(runtime_knob_notes(&config))
+            .chain(standby_notes(&config))
         {
             let _ = event_tx.send(ApplyEvent::Progress { message }).await;
         }

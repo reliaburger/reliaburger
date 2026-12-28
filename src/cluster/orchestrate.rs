@@ -282,6 +282,8 @@ pub struct NodeAssignments {
     /// council it has.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub move_generation: String,
+    /// The standbys this node takes part in, as home or standby (#2114).
+    pub standbys: Vec<crate::standby::node::StandbyOrder>,
 }
 
 /// How the leader's scheduling loop is configured.
@@ -4584,6 +4586,9 @@ fn spawn_placement_reconciler_with_io_timeout(
                 _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
             }
         };
+        // The node's standby copies (#2114): what it pulls as a standby, and
+        // prunes as either side.
+        let mut standby_worker = crate::standby::worker::StandbyWorker::default();
         // The node's move fence (#657), read before the first pass acts:
         // a replica the node gave up must never start again on a poll.
         let mut move_guard = loop {
@@ -4713,6 +4718,11 @@ fn spawn_placement_reconciler_with_io_timeout(
             // in at activation (or leave the replica out), label the old copy
             // as a source (#657, step 2).
             move_guard.carry_volumes(&links, &mut assignments).await;
+            // Pull the standby cuts that are due, report the whole ones and
+            // prune what the record no longer needs (#2114).
+            standby_worker
+                .pass(&links, &assignments.standbys, &leader_url, io_timeout)
+                .await;
             // The standby-protected replicas the council places here, for
             // the writer lease's renewals (#2114). Only a leader's answer
             // places them: a fresh Bun renews and starts nothing protected
@@ -9235,6 +9245,7 @@ image = "web:v1"
                 runtime_knobs: Default::default(),
                 shared_network: false,
                 volume_snapshots: false,
+                writer_lease: false,
             },
             egress_enforcement: Vec::new(),
             egress_degraded: false,

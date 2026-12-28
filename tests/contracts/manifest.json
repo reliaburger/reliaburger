@@ -4647,6 +4647,72 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_ownership",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_modes",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_symlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_hardlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_sparse_files",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
           "binary": "reliaburger",
           "test": "grill::snapshot::tests::btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
@@ -10871,6 +10937,60 @@
       "boundaries": [
         "At most one generation running, no stale replay and activation only after the source's fence are a unit property test (spike S12) over the real record, plans, node decisions and fence; the cluster test covers one move with nothing going wrong.",
         "Volume moves and a drain with --move-volumes are cluster-tested on the wired harness (plain directories, the test as the app writing to its volume); a real journaling app in runc across several Buns is a later harness."
+      ]
+    },
+    {
+      "id": "issue-2114-standby-copy",
+      "issue": 2114,
+      "promise": "A standby receives a consistent Btrfs cut of an app's managed volume from its home: a full send first, then increments against the cut both hold, each checked by SHA-256 and counted only once its receipt is durable, over the nodes' real APIs with the leader recording each cut. A stream cut short or altered leaves the previous cut intact and usable, and pruning never takes the pinned parent.",
+      "supported_paths": [
+        "Two loop-mounted Btrfs filesystems on one Linux host, as root, with the home's and the leader's APIs on loopback"
+      ],
+      "refused_paths": [
+        "A volume that isn't a Btrfs subvolume: the home refuses to cut it",
+        "A node other than the standby the leader named, or a generation it wasn't handed"
+      ],
+      "boundaries": [
+        "No failover yet: the copy is kept and recorded, not started from (#2114's second half)",
+        "Several volumes of one app are cut one after the other, not atomically together"
+      ],
+      "cases": [
+        {
+          "id": "issue-2114-btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_standby_cuts_match_the_home_under_a_steady_write_load",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_standby_cuts_match_the_home_under_a_steady_write_load",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
+          "binary": "reliaburger",
+          "test": "standby::api_tests::btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/api_tests.rs",
+            "src/standby/copy.rs",
+            "src/standby/worker.rs",
+            "src/bun/api/standby.rs"
+          ]
+        }
       ]
     },
     {

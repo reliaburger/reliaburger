@@ -1120,16 +1120,29 @@ What you'll notice:
   answer", so it stops; it starts again once a leader answers. The owner's
   journal says `the writer lease runs out in ... ms; stopping the workload`.
 - An app with a standby needs a runtime whose workload owner can enforce the
-  lease: `runc`, or `process` with its durable owner. Apple Container has
-  none, and refuses such an app.
+  lease, and that stops the app if the owner itself dies: rootful `runc`,
+  or `process` on a node where Bun runs as root on cgroup v2, so each host
+  app gets a cgroup of its own. Rootless runc can't: its containers have no
+  cgroup of their own to kill, so an owner's death would leave the app
+  writing past its lease
+  ([#3284](https://github.com/reliaburger/reliaburger/issues/3284)). Nor
+  can Apple Container, or `process` anywhere else: the kernel's
+  parent-death signal kills only the owner's direct child, not a script's
+  children or a server's workers. Each node reports
+  `writer_lease` in its capabilities, and the scheduler places an app with a
+  standby only on a node that reports it. With none, `relish wtf` and
+  `relish inspect APP` say `it has a standby, and no ready node can stop it
+  if its workload owner dies`, `relish move` to such a node says why, and
+  a node that's sent the app anyway refuses it. Adding a standby to an app
+  that already runs on such a node is refused at `relish apply`, by name,
+  with the `relish move APP --replica N --to NODE` that fixes it: otherwise
+  its next start there would fail, with its volume stuck on that node.
 - If the owner process itself dies (the OOM killer, say), its app goes with
   it: a small guardian process, one per protected app, kills the app's
   cgroup. The guardian lives in the root cgroup, so stopping Bun's unit hard
   doesn't take it too, and if the guardian dies, its owner starts another.
-  It needs cgroup v2 on Linux 5.14 or later and rootful runc: Bun refuses to
-  start an app with a standby, saying why, on a node without `cgroup.kill`
-  or on a rootless node, whose containers get no cgroup of their own
-  ([#3284](https://github.com/reliaburger/reliaburger/issues/3284)).
+  It needs cgroup v2 on Linux 5.14 or later: Bun refuses to start an app
+  with a standby, saying why, on a node without `cgroup.kill`.
 - Declaring a standby on a running app restarts each of its replicas once,
   so that the replica runs under a lease from its start.
 - The lease fences the app's own container only, so `relish apply` refuses

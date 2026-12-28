@@ -7023,6 +7023,29 @@ fn apply_notes_each_runtime_knob_needs_a_node_allowlist_entry() {
     assert!(notes[0].contains("allowed_capabilities"), "{notes:?}");
 }
 
+/// Review of #3268: a standby app with several managed volumes is told
+/// its copies aren't one point in time across them.
+#[test]
+fn apply_notes_a_standby_app_whose_volumes_are_cut_one_after_the_other() {
+    let two = crate::config::Config::parse(
+        "[app.db]\nimage = \"postgres:17\"\n[[app.db.volumes]]\npath = \"/data\"\n\
+         [[app.db.volumes]]\npath = \"/wal\"\n[app.db.standby]\nmax_loss = \"5m\"\n",
+    )
+    .unwrap();
+    let notes = super::apply::standby_notes(&two);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("app.db") && notes[0].contains("WAL"),
+        "{notes:?}"
+    );
+    let one = crate::config::Config::parse(
+        "[app.db]\nimage = \"postgres:17\"\n[[app.db.volumes]]\npath = \"/data\"\n\
+         [app.db.standby]\nmax_loss = \"5m\"\n",
+    )
+    .unwrap();
+    assert!(super::apply::standby_notes(&one).is_empty());
+}
+
 #[test]
 fn apply_notes_each_host_path_source_needs_a_node_allowlist_entry() {
     let config = crate::config::Config::parse(HOST_PATH_VOLUME).unwrap();
