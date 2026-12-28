@@ -1633,6 +1633,212 @@ async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
     }
 }
 
+/// Export one snapshot of `default/db`'s `/data` holding `files`, as
+/// `node` would with `seal`, into the `file://` store at `store`; its
+/// manifest key. The snapshot is a plain directory the export reads as it
+/// would a Btrfs one, so this runs on any filesystem.
+async fn export_archive(
+    store: &std::path::Path,
+    node: &str,
+    seal: &std::sync::Arc<reliaburger::grill::archive::ArchiveSeal>,
+    files: &[(&str, &[u8])],
+) -> String {
+    let source = tempfile::tempdir().unwrap();
+    let meta = reliaburger::grill::snapshot::SnapshotMeta {
+        schema: reliaburger::grill::snapshot::SNAPSHOT_META_SCHEMA,
+        namespace: "default".into(),
+        app: "db".into(),
+        volume_path: "/data".into(),
+        name: "1000".into(),
+        created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+        size_bytes: 0,
+        exports: Vec::new(),
+    };
+    let snapshots = reliaburger::grill::snapshot::SnapshotManager::new(source.path());
+    let dir = snapshots.snapshot_path(&meta);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    snapshots.write_meta(&dir, &meta).unwrap();
+    let uploader = reliaburger::bun::snapshot_worker::SnapshotUploader::from_url(
+        &format!("file://{}", store.display()),
+        node,
+        Duration::from_secs(60),
+        seal.clone(),
+    )
+    .unwrap();
+    let report = reliaburger::bun::snapshot_worker::snapshot_tick(
+        source.path(),
+        7,
+        Some(&uploader),
+        std::time::SystemTime::UNIX_EPOCH,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+    snapshots.list("default", "db").unwrap()[0].exports[0]
+        .manifest
+        .clone()
+}
+
+/// #2115 (0.4.2 group 2): restore a volume app from a `file://` store onto
+/// the other node of two. The restore refuses while the app runs on its
+/// live home; once it's stopped, the target unpacks the archive into the
+/// move's staging, activation switches it in and makes the target the
+/// app's home, the app stays stopped until it's applied again and then
+/// starts there on the archive's data, and the old home keeps its copy as
+/// a tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("r1", base, vec![], &shutdown).await;
+    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [5; 32],
+        "sha256:restore-cluster-test".into(),
+    ));
+    for node in ["r1", "r2"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(seal.clone()));
+    }
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let home = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&home, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    acknowledged_write(&volume.join("rows"), b"written after the backup\n");
+    let store = tempfile::tempdir().unwrap();
+    let manifest = export_archive(
+        store.path(),
+        &home,
+        &seal,
+        &[("rows", b"from the archive\n")],
+    )
+    .await;
+    let target = if home == "r1" { "r2" } else { "r1" };
+    let command = reliaburger::moves::RestoreCommand {
+        app: "db".into(),
+        namespace: "default".into(),
+        from: format!("file://{}", store.path().display()),
+        archives: vec![reliaburger::moves::RestoreChoice {
+            volume: "/data".into(),
+            manifest,
+        }],
+        to: Some(target.into()),
+        node_is_off: None,
+    };
+    let refused = n1.client.restore_request(&command).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("stop it first")),
+        "{refused:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(15), n1.client.stop("db", "default"))
+        .await
+        .expect("stop did not hang")
+        .expect("stop succeeded");
+    let mut stopped = false;
+    for _ in 0..120 {
+        if nodes_with_live(&nodes, "db").await.is_empty() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(stopped, "db never stopped");
+    let record = n1
+        .client
+        .restore_request(&command)
+        .await
+        .expect("restore accepted");
+    assert!(record.is_restore(), "{record:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let live = nodes_with_live(&nodes, "db").await;
+        assert!(live.len() <= 1, "db runs on {live:?} at once");
+        let listing = n1.client.moves().await.expect("move listing");
+        let restored = listing.moves.iter().find(|m| m.id == record.id).cloned();
+        let phase = restored.as_ref().map(|m| m.phase);
+        assert!(
+            live.is_empty(),
+            "the stopped app started during its restore: {live:?}"
+        );
+        if phase == Some(reliaburger::moves::MovePhase::Completed) {
+            break;
+        }
+        assert!(
+            !matches!(
+                phase,
+                Some(
+                    reliaburger::moves::MovePhase::Cancelled
+                        | reliaburger::moves::MovePhase::RecoveryRequired
+                        | reliaburger::moves::MovePhase::Released
+                )
+            ),
+            "the restore failed: {restored:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the restore never completed: {restored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        std::fs::read(volume_on(target, "db").join("rows")).unwrap(),
+        b"from the archive\n"
+    );
+    let tombstones: Vec<_> = std::fs::read_dir(volume.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("data.move-tombstone-") && !name.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "the old home keeps its copy: {tombstones:?}"
+    );
+    // The app stays stopped after its restore (#3265 review); applying it
+    // again starts it on its new home, on the archive's data.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        nodes_with_live(&nodes, "db").await.is_empty(),
+        "still stopped"
+    );
+    let started = apply_until_live(&n1, &nodes, db, "db").await;
+    assert_eq!(started, [target.to_string()]);
+    assert_eq!(
+        std::fs::read(volume_on(target, "db").join("rows")).unwrap(),
+        b"from the archive\n"
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// How big the sparse file is whose hash must outlast the source's hold
 /// on an ask for its manifests (#3181). A hole reads back as zeros at
 /// memory speed and SHA-256 is built optimised even in tests, so only size

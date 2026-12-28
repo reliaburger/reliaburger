@@ -10940,6 +10940,47 @@
       ]
     },
     {
+      "id": "issue-2115-restore",
+      "issue": 2115,
+      "promise": "A restore puts an app's volumes back from archives in an object store onto any node, as a cold move whose source is the archive: it is refused while the app runs on a live home, the target unpacks each archive into private staging with the target's size applied, activation switches it in and moves the home, the app starts there on the archive's data, and the old home keeps its copy as a tombstone.",
+      "supported_paths": [
+        "Two-node ProcessGrill clusters wired as bun --cluster runs, restoring from a file:// store",
+        "Linux root targets whose volumes are a Btrfs subvolume with a quota, a loop-ext4 image or a plain directory"
+      ],
+      "refused_paths": [
+        "The council refuses a restore of an app with no managed volume, more than one replica, a daemon set or a host path, archives that don't name each volume once, an app running on a node other than its home, a retired or cordoned target, a rollout in flight, and a replica already moving or needing recovery; the API refuses while the app runs on a live home."
+      ],
+      "boundaries": [
+        "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot; group 1's Btrfs round trips cover the export of a real one.",
+        "Each archive reader failure is unit-tested by its code; the cluster test covers one restore with nothing going wrong."
+      ],
+      "cases": [
+        {
+          "id": "issue-2115-a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-2115-btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "binary": "reliaburger",
+          "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/cluster/move_guard.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2114-standby-copy",
       "issue": 2114,
       "promise": "A standby receives a consistent Btrfs cut of an app's managed volume from its home: a full send first, then increments against the cut both hold, each checked by SHA-256 and counted only once its receipt is durable, over the nodes' real APIs with the leader recording each cut. A stream cut short or altered leaves the previous cut intact and usable, and pruning never takes the pinned parent.",

@@ -1083,6 +1083,24 @@ fn dead_nodes(inputs: &WtfInputs) -> BTreeSet<String> {
         .collect()
 }
 
+/// What to do about an app the scheduler couldn't place in full, for its
+/// reason. Only a missing writer-lease fence (#3284) needs something other
+/// than nodes, room, labels or an allowlist.
+fn unschedulable_suggestion(reason: crate::meat::types::UnplacedReason) -> &'static str {
+    match reason {
+        crate::meat::types::UnplacedReason::NoWriterLease => {
+            "run Bun on rootful runc on at least one node (rootless runc can't stop an app \
+             whose workload owner died), or remove the app's standby; the scheduler places \
+             the rest as soon as a node can take them"
+        }
+        _ => {
+            "add nodes or free room on the ones there, relax the app's required labels, or \
+             allow its binary in [process_workloads]; the scheduler places the rest as soon \
+             as a node can take them"
+        }
+    }
+}
+
 /// `replicas-unknown`: where an app's unseen replicas were last placed and
 /// since when their node can't be reached.
 fn replicas_unknown_finding(
@@ -1351,10 +1369,7 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                     app.app, app.namespace, app.desired_replicas
                 ),
                 details: vec![short.to_string()],
-                suggestion: "add nodes or free room on the ones there, relax the app's \
-                             required labels, or allow its binary in [process_workloads]; \
-                             the scheduler places the rest as soon as a node can take them"
-                    .to_string(),
+                suggestion: unschedulable_suggestion(short.reason).to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: app_resource(&app.app, &app.namespace),
                 cause: None,
@@ -8643,6 +8658,55 @@ pub(super) mod tests {
         assert!(!ids.contains(&"replicas-unknown"), "{ids:?}");
     }
 
+    /// #3284: an app with a standby that no node can fence says why, and
+    /// the suggestion names what fixes it, not labels or room.
+    #[test]
+    fn an_app_with_a_standby_no_node_can_fence_says_so() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "prod".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::new(),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: crate::meat::types::UnplacedReason::NoWriterLease,
+            }),
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "unschedulable")
+            .expect("an app no node can fence is a warning");
+        assert!(
+            finding.details[0].contains("it has a standby, and no ready node can stop it"),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding.suggestion.contains("rootful runc"),
+            "{}",
+            finding.suggestion
+        );
+    }
+
     /// #702: an app the scheduler placed only in part is its own finding,
     /// saying how much is placed and why the rest has no node.
     #[test]
@@ -10000,6 +10064,7 @@ pub(super) mod tests {
             imported_bytes: 0,
             imported_entries: 0,
             transfer: None,
+            restore: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,

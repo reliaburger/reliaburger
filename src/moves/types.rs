@@ -90,15 +90,59 @@ impl fmt::Display for Replica {
     }
 }
 
-/// What a move preserves. Only cold moves exist: the replica stops on the
-/// source and starts fresh on the target, carrying its managed volumes.
-/// Checkpoint and live moves are Later (#658, 0.4.6).
+/// What a move preserves. Cold moves carry a replica's managed volumes from
+/// its source; a restore is a cold move whose data comes from an archive in
+/// an object store instead (#2115). Checkpoint and live moves are Later
+/// (#658, 0.4.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum MoveMode {
     /// Stop, carry managed data, start.
     #[default]
     Cold,
+    /// Unpack archives into the target's staging, switch them in, start
+    /// (#2115). The source is the volumes' old home, whose copy becomes a
+    /// tombstone; nothing is read from it.
+    Restore,
+}
+
+/// Where a restore's data comes from (#2115): an object store, and one
+/// archive for each of the app's managed volumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSource {
+    /// The object store, as `[storage.snapshots] upload_url` names it
+    /// (`file://`, `s3://`, `gs://`). The target opens it with the
+    /// credentials in its own environment.
+    pub from: String,
+    /// The archive for each volume, in the app's volume order.
+    pub archives: Vec<RestoreArchive>,
+    /// Why the target couldn't restore, as the archive reader's stable code
+    /// (`corrupted`, `wrong_key`, ...), once it has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// The node the operator stated is powered off: the app's home, whose
+    /// fence the restore then goes on without (`--node-is-off`, #3265
+    /// review). Gossip alone can't tell a dead node from a cut-off one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_off: Option<String>,
+    /// Whether the app was stopped when the restore was requested. A
+    /// stopped app stays stopped after its restore; the operator starts it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_stopped: bool,
+}
+
+/// One volume of a restore, and the archive it comes back from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreArchive {
+    /// The volume's mount path in the app's spec.
+    pub volume: String,
+    /// The archive's manifest key in the object store, as `relish snapshot
+    /// list --from` shows it.
+    pub manifest: String,
+    /// The size the app's spec gives the volume now, which the target's new
+    /// subvolume or loop image gets; `None` for an unsized volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Where a move stands.
@@ -280,6 +324,9 @@ pub struct MoveRecord {
     /// The phase it was in when it was cancelled or needed recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_in: Option<MovePhase>,
+    /// For a restore, the archives it unpacks (#2115).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreSource>,
 }
 
 /// Which stage of carrying a move's volumes a [`Transfer`] describes.
@@ -428,6 +475,12 @@ impl MoveRecord {
     pub fn target_epoch(&self) -> u64 {
         self.epoch + 1
     }
+
+    /// Whether it restores from an archive rather than carrying data from
+    /// its source.
+    pub fn is_restore(&self) -> bool {
+        self.restore.is_some()
+    }
 }
 
 /// What `relish move` sends to `POST /v1/moves`.
@@ -445,6 +498,37 @@ pub struct MoveCommand {
     /// What the move preserves.
     #[serde(default)]
     pub mode: MoveMode,
+}
+
+/// What `relish snapshot restore --from` sends to `POST /v1/moves/restore`
+/// (#2115).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreCommand {
+    /// The app.
+    pub app: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The object store the archives are in.
+    pub from: String,
+    /// The archive for each volume: its mount path and its manifest key.
+    pub archives: Vec<RestoreChoice>,
+    /// The node to restore onto; `None` lets the leader pick one the app
+    /// fits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// The operator's statement that the app's home is powered off
+    /// (`--node-is-off NODE`): needed whenever gossip can't see the home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_is_off: Option<String>,
+}
+
+/// One volume's archive in a [`RestoreCommand`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreChoice {
+    /// The volume's mount path.
+    pub volume: String,
+    /// The archive's manifest key.
+    pub manifest: String,
 }
 
 /// What `GET /v1/moves` answers: the moves in flight and the last ones that
@@ -512,6 +596,10 @@ pub enum MoveChange {
         /// one it admits as [`Moves::council_id`] and ignores the rest.
         #[serde(default)]
         council_id: String,
+        /// For a restore (`mode` is [`MoveMode::Restore`]), where its data
+        /// comes from (#2115). Boxed: the other changes are small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<RestoreSource>>,
     },
     /// Note that the target's import of the move's volumes has reached
     /// `bytes` and `entries` (#657 step 2 review round 2, R2S-1; #3176).
@@ -595,6 +683,19 @@ pub enum MoveChange {
         /// When.
         at_unix_ms: u64,
     },
+    /// Cancel a restore whose target couldn't unpack its archive, keeping
+    /// the archive reader's stable `code` on the record (#2115). Only
+    /// before activation, as any cancel.
+    RestoreFailed {
+        /// The move.
+        id: MoveId,
+        /// The archive reader's code, such as `corrupted` or `wrong_key`.
+        code: String,
+        /// Why, in words.
+        reason: String,
+        /// When.
+        at_unix_ms: u64,
+    },
     /// Hold a move as recovery-required. Only after activation: before it,
     /// a move that can't go on is cancelled instead.
     RecoveryRequired {
@@ -648,6 +749,11 @@ pub struct Admission {
     /// Whether the replica already holds a step of its app's ledger for
     /// something else: a drain surging it off its node, or a rollout.
     pub step_held: bool,
+    /// Whether the app is stopped (`relish stop`): a restore may replace
+    /// its volumes while nothing runs it (#2115).
+    pub stopped: bool,
+    /// The app's replica count, or `None` for a daemon set.
+    pub replicas: Option<u32>,
 }
 
 /// What an applied change did beyond the record itself, for the state
@@ -789,6 +895,76 @@ pub enum MoveRefusal {
     /// Resolve or recovery-required before activation.
     #[error("move {0} hasn't activated; cancel it instead")]
     NotActivated(MoveId),
+    /// A restore of an app with no managed volume (#2115).
+    #[error("app {0} has no managed volume to restore")]
+    NothingToRestore(String),
+    /// A restore of an app with more than one replica, each with its own
+    /// copy of the volumes (#2115).
+    #[error(
+        "app {app} runs {replicas} replicas, each with its own copy of its volumes; a restore \
+         puts one copy back, so it needs an app with one replica"
+    )]
+    RestoreReplicas {
+        /// The app.
+        app: String,
+        /// Its replica count.
+        replicas: u32,
+    },
+    /// A restore whose archives don't name each of the app's managed
+    /// volumes exactly once (#2115).
+    #[error(
+        "a restore of app {app} needs one archive for each of its volumes ({expected}), not for {named}"
+    )]
+    RestoreVolumes {
+        /// The app.
+        app: String,
+        /// Its managed volumes.
+        expected: String,
+        /// The volumes the archives name.
+        named: String,
+    },
+    /// A restore while the app runs on a node other than the home the
+    /// leader found dead (#2115).
+    #[error(
+        "app {app} runs on {node}; stop it first (`relish stop {app}`), so nothing writes to \
+         the volume the restore replaces"
+    )]
+    AppRunning {
+        /// The app.
+        app: String,
+        /// Where it's placed.
+        node: String,
+    },
+    /// A restore whose source the council won't store (#3265 review).
+    #[error("{0}")]
+    InvalidSource(String),
+    /// A restore of a running app with no statement that its home is off.
+    #[error(
+        "app {app} is placed on {node}, which may still run it; a restore goes on without \
+         {node}'s fence only on your word that it's powered off ({flag} {node})"
+    )]
+    NeedsNodeIsOff {
+        /// The app.
+        app: String,
+        /// Its home.
+        node: String,
+        /// The flag that states it.
+        flag: String,
+    },
+    /// A statement that names a node other than the app's home.
+    #[error("{flag} names {named}, but the app's home is {home}")]
+    WrongNodeIsOff {
+        /// The node named.
+        named: String,
+        /// The home.
+        home: String,
+        /// The flag.
+        flag: String,
+    },
+    /// A restore request with no archive to restore from, or archives on a
+    /// cold move (#2115).
+    #[error("a restore names its archives, and only a restore does")]
+    RestoreMismatch,
 }
 
 /// Every move the cluster knows of, and each replica's ownership epoch.
@@ -872,8 +1048,17 @@ impl Moves {
                 transport,
                 at_unix_ms,
                 council_id,
+                restore,
             } => {
-                let fingerprint = self.admit(replica, source, target, *transport, admission)?;
+                let fingerprint = match (mode, restore) {
+                    (MoveMode::Restore, Some(restore)) => {
+                        self.admit_restore(replica, source, target, restore, admission)?
+                    }
+                    (MoveMode::Cold, None) => {
+                        self.admit(replica, source, target, *transport, admission)?
+                    }
+                    _ => return Err(MoveRefusal::RestoreMismatch),
+                };
                 if self.council_id.is_none() && !council_id.is_empty() {
                     self.council_id = Some(council_id.clone());
                 }
@@ -906,6 +1091,10 @@ impl Moves {
                         transfer: None,
                         reason: None,
                         stopped_in: None,
+                        restore: restore.as_deref().map(|restore| RestoreSource {
+                            app_stopped: admission.stopped,
+                            ..restore.clone()
+                        }),
                     },
                 );
                 Ok(Applied::Recorded(id))
@@ -921,6 +1110,23 @@ impl Moves {
                 reason,
                 at_unix_ms,
             } => self.cancel(*id, reason, *at_unix_ms),
+            MoveChange::RestoreFailed {
+                id,
+                code,
+                reason,
+                at_unix_ms,
+            } => {
+                let applied = self.cancel(*id, reason, *at_unix_ms)?;
+                if let Some(restore) = self
+                    .records
+                    .get_mut(id)
+                    .and_then(|record| record.restore.as_mut())
+                    && restore.failure.is_none()
+                {
+                    restore.failure = Some(code.clone());
+                }
+                Ok(applied)
+            }
             MoveChange::Progress {
                 id,
                 epoch,
@@ -1051,11 +1257,19 @@ impl Moves {
                 replica,
                 source,
                 target,
+                mode,
                 transport,
+                restore,
                 ..
-            } => self
-                .admit(replica, source, target, *transport, admission)
-                .map(|_| ()),
+            } => match (mode, restore) {
+                (MoveMode::Restore, Some(restore)) => self
+                    .admit_restore(replica, source, target, restore, admission)
+                    .map(|_| ()),
+                (MoveMode::Cold, None) => self
+                    .admit(replica, source, target, *transport, admission)
+                    .map(|_| ()),
+                _ => Err(MoveRefusal::RestoreMismatch),
+            },
             _ => Ok(()),
         }
     }
@@ -1139,6 +1353,120 @@ impl Moves {
                 app,
                 moving,
                 budget,
+            });
+        }
+        let live = self.live().count();
+        if live >= MAX_LIVE_MOVES {
+            return Err(MoveRefusal::TooManyMoves(live));
+        }
+        Ok(fingerprint)
+    }
+
+    /// Admit a restore (#2115): a cold move whose data comes from archives,
+    /// so nothing is read from the source. It needs an app with managed
+    /// volumes and one replica, an archive for each volume, and nothing
+    /// running the app: it's stopped, or placed only on the source, whose
+    /// death the leader checked before it proposed. The source may be the
+    /// target (a restore in place), and no node transport is needed.
+    fn admit_restore(
+        &self,
+        replica: &Replica,
+        source: &NodeId,
+        target: &NodeId,
+        restore: &RestoreSource,
+        admission: &Admission,
+    ) -> Result<String, MoveRefusal> {
+        let app = replica.app.to_string();
+        let fingerprint = admission
+            .spec_fingerprint
+            .clone()
+            .ok_or_else(|| MoveRefusal::NoApp(app.clone()))?;
+        crate::moves::restore::check_source(restore).map_err(MoveRefusal::InvalidSource)?;
+        let flag = crate::moves::restore::node_is_off_flag;
+        if let Some(named) = restore
+            .home_off
+            .as_ref()
+            .filter(|named| *named != &source.0)
+        {
+            return Err(MoveRefusal::WrongNodeIsOff {
+                named: named.clone(),
+                home: source.to_string(),
+                flag: flag(),
+            });
+        }
+        if admission.daemon_set {
+            return Err(MoveRefusal::DaemonSet(app));
+        }
+        if admission.host_paths {
+            return Err(MoveRefusal::HostPath(app));
+        }
+        if !admission.managed_volumes {
+            return Err(MoveRefusal::NothingToRestore(app));
+        }
+        if let Some(replicas) = admission.replicas.filter(|replicas| *replicas != 1) {
+            return Err(MoveRefusal::RestoreReplicas { app, replicas });
+        }
+        let mut expected = admission.volumes.clone();
+        expected.sort();
+        let mut named: Vec<String> = restore
+            .archives
+            .iter()
+            .map(|archive| archive.volume.clone())
+            .collect();
+        named.sort();
+        if named != expected {
+            return Err(MoveRefusal::RestoreVolumes {
+                app,
+                expected: expected.join(", "),
+                named: if named.is_empty() {
+                    "none".to_string()
+                } else {
+                    named.join(", ")
+                },
+            });
+        }
+        if !admission.stopped
+            && let Some(node) = admission.placed_on.as_ref().filter(|node| *node != source)
+        {
+            return Err(MoveRefusal::AppRunning {
+                app,
+                node: node.to_string(),
+            });
+        }
+        // A running app's restore never waits for its home's fence, so it
+        // needs the operator's word that the home is off.
+        if !admission.stopped && admission.placed_on.is_some() && restore.home_off.is_none() {
+            return Err(MoveRefusal::NeedsNodeIsOff {
+                app,
+                node: source.to_string(),
+                flag: flag(),
+            });
+        }
+        if admission.target_retired {
+            return Err(MoveRefusal::TargetRetired(target.to_string()));
+        }
+        if admission.target_cordoned {
+            return Err(MoveRefusal::TargetCordoned(target.to_string()));
+        }
+        if admission.rollout_in_flight {
+            return Err(MoveRefusal::RolloutInFlight(app));
+        }
+        if admission.step_held {
+            return Err(MoveRefusal::Relocating(replica.to_string()));
+        }
+        if let Some(live) = self.live().find(|record| record.replica.app == replica.app) {
+            return Err(MoveRefusal::AlreadyMoving {
+                replica: live.replica.to_string(),
+                id: live.id,
+            });
+        }
+        if let Some(held) = self
+            .latest_for(replica)
+            .filter(|record| record.phase == MovePhase::RecoveryRequired)
+        {
+            return Err(MoveRefusal::NeedsRecovery {
+                replica: replica.to_string(),
+                id: held.id,
             });
         }
         let live = self.live().count();
@@ -1324,6 +1652,8 @@ mod tests {
             max_unavailable: 1,
             others_unavailable: 0,
             step_held: false,
+            replicas: Some(1),
+            stopped: false,
         }
     }
 
@@ -1338,6 +1668,7 @@ mod tests {
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
             council_id: "c1".into(),
+            restore: None,
         }
     }
 
@@ -1710,6 +2041,7 @@ mod tests {
             transport,
             at_unix_ms: 1,
             council_id: String::new(),
+            restore: None,
         };
         let mut moves = Moves::default();
         assert_eq!(
@@ -2002,6 +2334,7 @@ mod tests {
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 2,
             council_id: "c9".into(),
+            restore: None,
         };
         let room = Admission {
             max_unavailable: 2,
@@ -2037,6 +2370,7 @@ mod tests {
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 5,
             council_id: "c2".into(),
+            restore: None,
         };
         let on_b = Admission {
             placed_on: Some(node("b")),
@@ -2090,6 +2424,7 @@ mod tests {
             transport: VolumeTransport::NodeCertificates,
             at_unix_ms: 6,
             council_id: "c2".into(),
+            restore: None,
         };
         moves.apply(&again, &on_b).unwrap();
     }

@@ -2683,6 +2683,260 @@ mod tests {
         assert_eq!(std::fs::read(out.path().join("keep")).unwrap(), b"mine");
     }
 
+    /// Room enough for any test archive.
+    const ROOMY: crate::grill::archive::Room = crate::grill::archive::Room {
+        free_bytes: u64::MAX,
+        volume_size: None,
+        unpacks_here: true,
+    };
+
+    fn db_data() -> crate::grill::archive::ArchiveVolume {
+        crate::grill::archive::ArchiveVolume {
+            namespace: "default".into(),
+            app: "db".into(),
+            volume_path: "/data".into(),
+        }
+    }
+
+    /// #2115: a restore unpacks into a move's private staging, which the
+    /// target made (a subvolume or a mounted image, so it can't be created
+    /// by the reader), and counts its progress as it goes.
+    #[tokio::test]
+    async fn a_restore_into_staging_unpacks_into_the_empty_directory_and_counts_its_bytes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("data.move-staged-m1");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                ROOMY,
+                progress.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(staging.join("state")).unwrap(),
+            incompressible(100_000)
+        );
+        let counted = progress.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            counted >= 2 * read.archive_bytes,
+            "downloaded then read: {counted} of {}",
+            read.archive_bytes
+        );
+        let left: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("data.move-staged-m1")]);
+    }
+
+    /// #2115 (the #3257 re-check): a manifest whose `archive_bytes` was
+    /// changed is refused by its tag before a byte of the archive is
+    /// downloaded: only the header's few bytes are read, and the progress
+    /// that counts the download stays at zero.
+    #[tokio::test]
+    async fn a_tampered_archive_size_is_refused_before_the_archive_downloads() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let key = object_store::path::Path::from(manifest.as_str());
+        let bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["archive_bytes"] = serde_json::json!(1u64 << 40);
+        store
+            .put(&key, PutPayload::from(serde_json::to_vec(&json).unwrap()))
+            .await
+            .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                ROOMY,
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "manifest_mismatch", "{error}");
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool"
+        );
+
+        // A wrong key is still told apart from a tampered manifest.
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &other_key,
+                &staging,
+                &db_data(),
+                ROOMY,
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "wrong_key", "{error}");
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// #3265 review: an archive that can't fit is refused by the
+    /// authenticated manifest's sizes before a byte downloads, for good:
+    /// bigger than the volume's size, or than the volumes filesystem's free
+    /// space for the spool and the files.
+    #[tokio::test]
+    async fn an_archive_that_cant_fit_is_refused_before_it_downloads() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cramped = crate::grill::archive::Room {
+            free_bytes: 50_000,
+            ..ROOMY
+        };
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                cramped,
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "no_space", "{error}");
+        assert!(!crate::moves::restore::worth_retrying(&error));
+        let small = crate::grill::archive::Room {
+            volume_size: Some(1_000),
+            ..ROOMY
+        };
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        let snapshot_bytes = listed[0].manifest.as_ref().unwrap().snapshot_bytes;
+        if snapshot_bytes > 1_000 {
+            let error = read_back(&store)
+                .restore_into_staging(
+                    &manifest,
+                    &test_seal(),
+                    &staging,
+                    &db_data(),
+                    small,
+                    progress.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "volume_too_small", "{error}");
+        }
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool"
+        );
+    }
+
+    /// The room check on its own: the files must fit the volume's size, and
+    /// the spool plus the files (or the spool alone, for a loop image
+    /// allocated beforehand) the free space with a tenth spare.
+    #[test]
+    fn the_room_check_counts_the_spool_and_the_files_where_they_land() {
+        let mut manifest = crate::grill::archive::manifest::tests::sample();
+        manifest.archive_bytes = 100;
+        manifest.snapshot_bytes = 1_000;
+        let room = |free, size, unpacks_here| crate::grill::archive::Room {
+            free_bytes: free,
+            volume_size: size,
+            unpacks_here,
+        };
+        assert!(room(1_210, None, true).check(&manifest).is_ok());
+        assert_eq!(
+            room(1_209, None, true).check(&manifest).unwrap_err().code(),
+            "no_space"
+        );
+        assert!(room(110, Some(1_000), false).check(&manifest).is_ok());
+        assert_eq!(
+            room(u64::MAX, Some(999), true)
+                .check(&manifest)
+                .unwrap_err()
+                .code(),
+            "volume_too_small"
+        );
+    }
+
+    /// #2115: an archive of another app or volume never lands in a volume,
+    /// and a failed restore leaves the staging there, empty, for its owner
+    /// to discard; one that isn't empty is never unpacked over.
+    #[tokio::test]
+    async fn a_restore_into_staging_refuses_another_volume_and_a_full_staging() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let other = crate::grill::archive::ArchiveVolume {
+            volume_path: "/logs".into(),
+            ..db_data()
+        };
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &other,
+                ROOMY,
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "other_volume", "{error}");
+
+        std::fs::write(staging.join("keep"), b"mine").unwrap();
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                ROOMY,
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "destination_exists", "{error}");
+        assert_eq!(std::fs::read(staging.join("keep")).unwrap(), b"mine");
+
+        std::fs::remove_file(staging.join("keep")).unwrap();
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
+        let error = read_back(&store)
+            .restore_into_staging(&manifest, &other_key, &staging, &db_data(), ROOMY, progress)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "wrong_key", "{error}");
+        assert!(staging.is_dir(), "the staging stays");
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0, "emptied");
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool left"
+        );
+    }
+
     #[tokio::test]
     async fn list_finds_every_node_archives_newest_first_without_a_key() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());

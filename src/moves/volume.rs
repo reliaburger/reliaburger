@@ -667,6 +667,11 @@ pub struct Receipt {
     /// The volume's size limit, which its record takes at the switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// The container user the copy was last handed to, when its origin
+    /// says (a restored archive's manifest does, #2115): its record takes
+    /// it at the switch, so the first start keeps the files' owners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::grill::volume::VolumeOwner>,
 }
 
 /// Where an import can be told to fail, for the crash tests: after each
@@ -793,6 +798,7 @@ pub fn import(
         epoch,
         manifest_digest: manifest.digest.clone(),
         size_bytes: manifest.size_bytes,
+        owner: None,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| TransferError::Io {
         context: "encode the receipt".into(),
@@ -926,6 +932,30 @@ fn sync_dir(dir: &Path) -> Result<(), TransferError> {
     File::open(dir)
         .and_then(|file| file.sync_all())
         .map_err(io_error(format!("sync {}", dir.display())))
+}
+
+/// Write `receipt` for the staged copy at `paths`, durably: a temporary
+/// file, synced, renamed into place, and its directory synced. A restore
+/// writes it once its archive is unpacked and synced (#2115). Blocking.
+pub fn write_receipt(paths: &MovePaths, receipt: &Receipt) -> Result<(), TransferError> {
+    let parent = paths.receipt.parent().unwrap_or(Path::new("."));
+    let bytes = serde_json::to_vec(receipt).map_err(|error| TransferError::Io {
+        context: "encode the receipt".into(),
+        error: io::Error::other(error),
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(io_error(format!("receipt in {}", parent.display())))?;
+    temporary
+        .write_all(&bytes)
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(io_error("write the receipt"))?;
+    temporary
+        .persist(&paths.receipt)
+        .map_err(|error| TransferError::Io {
+            context: format!("rename the receipt to {}", paths.receipt.display()),
+            error: error.error,
+        })?;
+    sync_dir(parent)
 }
 
 /// The receipt at `path`, if there is one. One that can't be read counts
