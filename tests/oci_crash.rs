@@ -1842,6 +1842,8 @@ async fn three_enrolled_oci_nodes_preserve_ownership_through_upgrade_and_rollbac
         required: vec!["fixture=rolling-0".into()],
         preferred: vec![],
         strategy: Default::default(),
+        survive_node_loss: false,
+        spread_across: None,
     });
     nodes[0].client.apply(&app).await.unwrap();
     for node in &nodes {

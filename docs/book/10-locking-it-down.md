@@ -1777,6 +1777,18 @@ The group changes first and the mode second, so there's no moment when the direc
 
 Loop-mounted volumes also gained `nosuid,nodev`. Together with `noNewPrivileges` (Chapter 1), a set-uid file in a volume does nothing inside the container either.
 
+That covered only loop volumes, and a review of standby copies found the rest (#3274). A bind mount copies the flags of the mount it's taken from, so a loop volume reaches the container `nosuid,nodev`. But most volumes aren't loop images: an unsized volume is a plain directory, and a sized one on Btrfs is a subvolume, and the container's bind mount of either was plain `bind,rw`. `noNewPrivileges` still kept a set-uid binary from raising anyone, but nothing kept a device node from being opened. A volume's contents can come from anywhere: the app wrote them, a restore unpacked them from an archive, a move or a standby copy carried them from another node. The test that proved it plants a world-writable character device 1:3 (`/dev/null`'s numbers, which runc's device cgroup allows) in a managed volume from the host, and the container wrote to it.
+
+So every managed volume is now mounted `bind,rw,nosuid,nodev` in the container, under runc and rootless runc. The options are one constant, `MANAGED_VOLUME_MOUNT_OPTIONS`, so the rootless test can mount with exactly what the spec builder uses:
+
+```rust
+pub const MANAGED_VOLUME_MOUNT_OPTIONS: [&str; 4] = ["bind", "rw", "nosuid", "nodev"];
+```
+
+`[&str; 4]` is an array type: four string slices, a length the compiler knows. `.to_vec()` turns it into the `Vec` the mount wants. There's no opt-out. An app that needs a device asks for it with the `devices` runtime knob, which the node has to allow, and a set-uid helper belongs in the image, where the image's signature covers it. A host-path volume keeps `bind,rw`: it's the operator's directory, allowlisted on the node, and what's in it is the operator's choice. The process runtime needs nothing, because it refuses volumes on `exec` and `script` apps.
+
+The runc test checks both halves with one container. It copies Debian's `id` (BusyBox's drops a set-uid euid itself, and would prove nothing) into the volume as set-uid container root, and asks it for the effective uid; then it tries to write to the planted device, with `/dev/null` as the control. Before the change `id` already answered the app's own uid, thanks to `noNewPrivileges`, and the write to the device succeeded; after it, the write fails with "permission denied". The rootless test reads `/proc/self/mounts` inside the container. A user namespace may add mount flags but never clear them, so rootless runc can apply both.
+
 Why delete only the spec and not the whole bundle directory? Because the bundle also holds the instance's private overlay upper, and we promised in chapter 5 that a restart of `default__web-0` on the same image keeps its files. Removing the spec keeps that promise and still takes the secret off the disk. It also sidesteps a nasty failure mode: a `remove_dir_all` through a rootfs that is still mounted would happily delete files inside the container's view.
 
 The tests come in two layers. The `grill::bundle` unit tests run on every development machine, including macOS where runc doesn't exist. They check the modes with `std::os::unix::fs::PermissionsExt` (an extension trait: importing it adds a `mode()` method to the standard `Permissions` type, which is how Rust exposes Unix-only details without putting them on every platform), and check that removal leaves the upper alone. The Linux runc tests then assert the same modes on a real bundle and that `config.json` is gone after `kill` and after a natural exit.

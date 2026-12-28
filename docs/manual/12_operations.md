@@ -1107,6 +1107,12 @@ What you'll notice:
   that already runs on such a node is refused at `relish apply`, by name,
   with the `relish move APP --replica N --to NODE` that fixes it: otherwise
   its next start there would fail, with its volume stuck on that node.
+- If the owner process itself dies (the OOM killer, say), its app goes with
+  it: a small guardian process, one per protected app, kills the app's
+  cgroup. The guardian lives in the root cgroup, so stopping Bun's unit hard
+  doesn't take it too, and if the guardian dies, its owner starts another.
+  It needs cgroup v2 on Linux 5.14 or later: Bun refuses to start an app
+  with a standby, saying why, on a node without `cgroup.kill`.
 - Declaring a standby on a running app restarts each of its replicas once,
   so that the replica runs under a lease from its start.
 - The lease fences the app's own container only, so `relish apply` refuses
