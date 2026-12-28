@@ -617,6 +617,12 @@ pub struct Compatibility {
 /// `RaftRequest::RecoveryGrantHoldServed`, and `WriterRefusal` gains
 /// `RecoveryHold` in the renewal's answer. A 0.4.1 node can't apply the
 /// new entry or read the new refusal; both sit under this release's bump.
+/// Renewals carry the council's recovery epoch (#3294): `WriterRenewRequest`
+/// gains `recovery_epoch` (defaulted), `WriterRenewAnswer` a required
+/// `recovery_epoch`, and `WriterRefusal` gains `OlderCouncil`; the workload
+/// owner's `lease` request gains `recovery_epoch` (defaulted) and its
+/// command line `--writer-lease-recovery-epoch`. A 0.4.1 node can't read
+/// the new answer; this rides on the release's protocol bump (65 -> 66).
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps
