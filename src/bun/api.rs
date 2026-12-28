@@ -75,6 +75,7 @@ mod registry;
 mod resilience;
 mod secrets;
 mod snapshots;
+mod standby;
 mod status;
 mod stream_relay;
 mod summary;
@@ -182,6 +183,7 @@ use snapshots::{
     snapshot_create_handler, snapshot_delete_handler, snapshot_list_handler,
     snapshot_restore_handler,
 };
+use standby::{standby_cut_handler, standby_report_handler, standby_stream_handler};
 use status::{
     cluster_statuses, collect_cluster_statuses, current_apps_handler, events_handler, jobs_handler,
     status_app_handler, status_handler, top_handler, ws_events_handler,
@@ -1055,6 +1057,9 @@ pub fn router_with_upgrade(
             "/v1/moves/{id}/volumes/chunk",
             get(move_volume_chunk_handler),
         )
+        .route("/v1/standby/report", post(standby_report_handler))
+        .route("/v1/standby/cut", post(standby_cut_handler))
+        .route("/v1/standby/stream", get(standby_stream_handler))
         .route("/v1/acme", get(acme_status_handler))
         .route("/v1/acme/settings", post(acme_settings_handler))
         .route("/v1/gitops", get(gitops_status_handler))
