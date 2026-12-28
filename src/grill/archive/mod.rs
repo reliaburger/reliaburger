@@ -281,6 +281,30 @@ pub enum ArchiveError {
     Unpack { archive: String, reason: String },
     #[error("restore destination {path} already exists")]
     DestinationExists { path: PathBuf },
+    #[error(
+        "archive {archive} needs {needed} bytes free on the volumes filesystem and only \
+         {available} are; free some space and restore again"
+    )]
+    NoSpace {
+        archive: String,
+        needed: u64,
+        available: u64,
+    },
+    #[error(
+        "archive {archive} holds {needed} bytes, more than the volume's size of {size}; give \
+         the volume a larger `size` and restore again"
+    )]
+    VolumeTooSmall {
+        archive: String,
+        needed: u64,
+        size: u64,
+    },
+    #[error("manifest {manifest} is for {found}, not {expected}")]
+    OtherVolume {
+        manifest: String,
+        found: String,
+        expected: String,
+    },
     #[error("object store: {0}")]
     Store(String),
     #[error("{0}")]
@@ -302,10 +326,33 @@ impl ArchiveError {
             Self::WrongKey { .. } => "wrong_key",
             Self::Unpack { .. } => "unpack_failed",
             Self::DestinationExists { .. } => "destination_exists",
+            Self::OtherVolume { .. } => "other_volume",
+            Self::NoSpace { .. } => "no_space",
+            Self::VolumeTooSmall { .. } => "volume_too_small",
             Self::Store(_) => "object_store",
             Self::Io(_) => "io",
         }
     }
+
+    /// Every code [`ArchiveError::code`] gives.
+    pub const CODES: &'static [&'static str] = &[
+        "invalid_destination",
+        "manifest_missing",
+        "manifest_unreadable",
+        "manifest_mismatch",
+        "other_cluster",
+        "archive_missing",
+        "truncated",
+        "corrupted",
+        "wrong_key",
+        "unpack_failed",
+        "destination_exists",
+        "other_volume",
+        "no_space",
+        "volume_too_small",
+        "object_store",
+        "io",
+    ];
 
     fn from_read(manifest: &str, archive: &str, problem: ReadProblem) -> Self {
         let archive = archive.to_string();
@@ -566,8 +613,86 @@ impl ArchiveStore {
                 path: destination.to_path_buf(),
             });
         }
+        self.restore(
+            manifest_key,
+            seal,
+            Unpacking {
+                destination,
+                into: Into_::New,
+                expect: None,
+                room: None,
+                progress: None,
+            },
+        )
+        .await
+    }
+
+    /// Restore the archive `manifest_key` names into `staging`, an empty
+    /// directory that already exists: a cold move's private staging, which
+    /// the target made as it makes a volume (a Btrfs subvolume with its
+    /// quota, or a mounted loop image), so it can't be created here (#2115).
+    /// The manifest must be for `expect`'s volume (`other_volume`), and
+    /// every check [`ArchiveStore::restore_into`] makes applies. `progress`
+    /// counts the bytes downloaded, then the archive's bytes read as it
+    /// unpacks.
+    ///
+    /// On failure `staging` is emptied but kept: the caller made it, and
+    /// discards it. Nothing is renamed into place here: the move switches
+    /// the staged copy in, by rename, only after activation, so a restore
+    /// killed part-way never leaves a partial volume where an app mounts
+    /// one.
+    pub async fn restore_into_staging(
+        &self,
+        manifest_key: &str,
+        seal: &Arc<ArchiveSeal>,
+        staging: &Path,
+        expect: &ArchiveVolume,
+        room: Room,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<ArchiveManifest, ArchiveError> {
+        self.restore(
+            manifest_key,
+            seal,
+            Unpacking {
+                destination: staging,
+                into: Into_::EmptyStaging,
+                expect: Some(expect),
+                room: Some(room),
+                progress: Some(progress),
+            },
+        )
+        .await
+    }
+
+    async fn restore(
+        &self,
+        manifest_key: &str,
+        seal: &Arc<ArchiveSeal>,
+        unpacking: Unpacking<'_>,
+    ) -> Result<ArchiveManifest, ArchiveError> {
+        let Unpacking {
+            destination,
+            into,
+            expect,
+            room,
+            progress,
+        } = unpacking;
         let key = object_store::path::Path::from(manifest_key);
         let manifest = self.read_manifest(&key).await?;
+        if let Some(expect) = expect
+            && (manifest.namespace != expect.namespace
+                || manifest.app != expect.app
+                || manifest.volume_path != expect.volume_path)
+        {
+            return Err(ArchiveError::OtherVolume {
+                manifest: manifest_key.to_string(),
+                found: format!(
+                    "{}/{} {}",
+                    manifest.namespace, manifest.app, manifest.volume_path
+                ),
+                expected: format!("{}/{} {}", expect.namespace, expect.app, expect.volume_path),
+            });
+        }
         if manifest.cluster != seal.cluster {
             return Err(ArchiveError::OtherCluster {
                 archive: manifest.archive,
@@ -580,7 +705,20 @@ impl ArchiveStore {
             .ok_or_else(|| ArchiveError::Io(format!("{} has no parent", destination.display())))?
             .to_path_buf();
 
-        let download = self.download(&manifest, &parent).await?;
+        // Nothing the manifest says is trusted until its tag holds, and its
+        // `archive_bytes` sizes the download: check the archive's header
+        // (key, cluster, snapshot) and then the tag first, from the
+        // header's few bytes, and fetch the archive only after.
+        self.check_before_download(manifest_key, &manifest, seal)
+            .await?;
+        // The sizes are the authenticated manifest's now: refuse an archive
+        // that can't fit before a byte of it lands (#3265 review).
+        if let Some(room) = room {
+            room.check(&manifest)?;
+        }
+        let download = self
+            .download(&manifest, &parent, progress.as_deref())
+            .await?;
         let checked = manifest.clone();
         let seal = Arc::clone(seal);
         let destination = destination.to_path_buf();
@@ -589,14 +727,26 @@ impl ArchiveStore {
             // Closed and unlinked here, off the runtime, before the
             // restore returns.
             let download = download.into_inner();
-            let result = unpack_download(&download, &manifest_key, &checked, &seal, &destination);
+            let result = unpack_download(
+                &download,
+                &manifest_key,
+                &checked,
+                &seal,
+                &destination,
+                into,
+                progress,
+            );
             drop(download);
             // Remove what this restore unpacked, never a directory that
-            // was there before it.
-            if let Err(e) = &result
-                && !matches!(e, ArchiveError::DestinationExists { .. })
-            {
-                let _ = std::fs::remove_dir_all(&destination);
+            // was there before it. A staging the caller made stays, empty.
+            match (&result, into) {
+                (Err(ArchiveError::DestinationExists { .. }), _) | (Ok(()), _) => {}
+                (Err(_), Into_::New) => {
+                    let _ = std::fs::remove_dir_all(&destination);
+                }
+                (Err(_), Into_::EmptyStaging) => {
+                    let _ = clear_dir(&destination);
+                }
             }
             result
         })
@@ -605,12 +755,66 @@ impl ArchiveStore {
         Ok(manifest)
     }
 
+    /// Check `manifest`'s archive header and the manifest's own tag before
+    /// anything downloads (#2115, the #3257 re-check). Reads at most
+    /// [`seal::MAX_HEADER_BYTES`] of the archive. A wrong master key fails
+    /// on the header's key check as `wrong_key`, before the tag (which the
+    /// same key verifies) could call it `manifest_mismatch`.
+    async fn check_before_download(
+        &self,
+        manifest_key: &str,
+        manifest: &ArchiveManifest,
+        seal: &ArchiveSeal,
+    ) -> Result<(), ArchiveError> {
+        let archive_key = object_store::path::Path::from(manifest.archive.as_str());
+        let stored = match self.store.head(&archive_key).await {
+            Ok(meta) => meta.size,
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(ArchiveError::ArchiveMissing {
+                    archive: manifest.archive.clone(),
+                });
+            }
+            Err(e) => return Err(ArchiveError::Store(e.to_string())),
+        };
+        let wanted = (seal::MAX_HEADER_BYTES as u64).min(stored);
+        let header = match self.store.get_range(&archive_key, 0..wanted).await {
+            Ok(bytes) => bytes,
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(ArchiveError::ArchiveMissing {
+                    archive: manifest.archive.clone(),
+                });
+            }
+            Err(e) => return Err(ArchiveError::Store(e.to_string())),
+        };
+        let salt = manifest_salt(manifest);
+        let from_read = |problem| ArchiveError::from_read(manifest_key, &manifest.archive, problem);
+        seal::OpenReader::new(
+            std::io::Cursor::new(header.as_ref()),
+            seal.master_key(),
+            Some(&seal.cluster),
+            Some(&salt),
+        )
+        .map_err(|e| match e {
+            seal::OpenError::Archive(e) => from_read(ReadProblem::Seal(e)),
+            seal::OpenError::Io(e) => ArchiveError::Io(format!("read: {e}")),
+        })?;
+        if !manifest_authentic(manifest, seal) {
+            return Err(ArchiveError::ManifestMismatch {
+                manifest: manifest_key.to_string(),
+                reason: "its authentication doesn't hold under this cluster's master key"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Download the archive beside `parent` into a temporary file, checking
     /// its length and digest against the manifest.
     async fn download(
         &self,
         manifest: &ArchiveManifest,
         parent: &Path,
+        progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<crate::off_runtime_drop::DropOffRuntime<tempfile::NamedTempFile>, ArchiveError>
     {
         let archive_key = object_store::path::Path::from(manifest.archive.as_str());
@@ -633,7 +837,7 @@ impl ArchiveStore {
         .map_err(|e| ArchiveError::Io(format!("download task: {e}")))?
         .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
         let spool = crate::off_runtime_drop::DropOffRuntime::new(spool);
-        match Self::fill_spool(manifest, &spool, &mut stream).await {
+        match Self::fill_spool(manifest, &spool, &mut stream, progress).await {
             Ok(()) => Ok(spool),
             Err(e) => {
                 // Gone before the caller hears of the failure.
@@ -648,6 +852,7 @@ impl ArchiveStore {
         manifest: &ArchiveManifest,
         spool: &tempfile::NamedTempFile,
         stream: &mut S,
+        progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<(), ArchiveError>
     where
         S: futures_util::Stream<Item = object_store::Result<B>> + Unpin,
@@ -676,9 +881,24 @@ impl ArchiveStore {
                 });
             }
             hasher.update(chunk);
-            file.write_all(chunk)
-                .await
-                .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
+            if let Some(progress) = progress {
+                progress.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            file.write_all(chunk).await.map_err(|e| {
+                // A full disk or quota won't empty itself: fail for good.
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) {
+                    ArchiveError::NoSpace {
+                        archive: manifest.archive.clone(),
+                        needed: manifest.archive_bytes,
+                        available: found.saturating_sub(chunk.len() as u64),
+                    }
+                } else {
+                    ArchiveError::Io(format!("download spool: {e}"))
+                }
+            })?;
         }
         file.flush()
             .await
@@ -702,14 +922,121 @@ impl ArchiveStore {
     }
 }
 
+/// Which volume an archive must be of, for a restore that knows where it
+/// puts it (#2115).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveVolume {
+    pub namespace: String,
+    pub app: String,
+    /// The volume's mount path in the app's spec.
+    pub volume_path: String,
+}
+
+/// Where [`ArchiveStore::restore`] unpacks.
+#[derive(Debug, Clone, Copy)]
+enum Into_ {
+    /// A directory it creates, `0700` until the archive's root mode lands,
+    /// which mustn't exist.
+    New,
+    /// An empty directory the caller made.
+    EmptyStaging,
+}
+
+/// What one restore unpacks, where, and what it checks on the way.
+/// The room a restore has where it unpacks (#2115): the volumes
+/// filesystem's free bytes, which the download spool also takes, and the
+/// size the restored volume gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// Free bytes on the filesystem the spool and the staging are on.
+    pub free_bytes: u64,
+    /// The size the restored volume gets, if it has one.
+    pub volume_size: Option<u64>,
+    /// Whether the unpacked files take that filesystem's free space too:
+    /// not for a loop image, which is allocated in full beforehand.
+    pub unpacks_here: bool,
+}
+
+impl Room {
+    /// Whether `manifest`'s archive fits: its files in the volume's size,
+    /// and the spool and the files in the free space, with a tenth spare.
+    pub fn check(&self, manifest: &ArchiveManifest) -> Result<(), ArchiveError> {
+        // What the snapshot held, or for one that didn't say, at least
+        // what its archive holds.
+        let unpacked = manifest.snapshot_bytes.max(manifest.archive_bytes);
+        if let Some(size) = self.volume_size
+            && manifest.snapshot_bytes > size
+        {
+            return Err(ArchiveError::VolumeTooSmall {
+                archive: manifest.archive.clone(),
+                needed: manifest.snapshot_bytes,
+                size,
+            });
+        }
+        let needed =
+            manifest
+                .archive_bytes
+                .saturating_add(if self.unpacks_here { unpacked } else { 0 });
+        if self.free_bytes < needed.saturating_add(needed / 10) {
+            return Err(ArchiveError::NoSpace {
+                archive: manifest.archive.clone(),
+                needed,
+                available: self.free_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+struct Unpacking<'a> {
+    destination: &'a Path,
+    into: Into_,
+    expect: Option<&'a ArchiveVolume>,
+    room: Option<Room>,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+/// Remove everything inside `dir`, keeping `dir`. Never follows a symlink.
+/// Blocking.
+fn clear_dir(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Counts the bytes read through it, for a restore's progress.
+struct Counted<R> {
+    inner: R,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if let Some(progress) = &self.progress {
+            progress.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(read)
+    }
+}
+
 /// Check a downloaded archive's header and its manifest's authentication,
-/// then unpack it into `destination`. Blocking.
+/// then unpack it into `destination`: one it creates, or an empty staging
+/// the caller made. Blocking.
 fn unpack_download(
     download: &tempfile::NamedTempFile,
     manifest_key: &str,
     manifest: &ArchiveManifest,
     seal: &ArchiveSeal,
     destination: &Path,
+    into: Into_,
+    progress: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<(), ArchiveError> {
     use std::os::unix::fs::DirBuilderExt;
     let salt = manifest_salt(manifest);
@@ -730,16 +1057,33 @@ fn unpack_download(
             reason: "its authentication doesn't hold under this cluster's master key".to_string(),
         });
     }
-    match std::fs::DirBuilder::new().mode(0o700).create(destination) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(ArchiveError::DestinationExists {
-                path: destination.to_path_buf(),
-            });
+    match into {
+        Into_::New => match std::fs::DirBuilder::new().mode(0o700).create(destination) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ArchiveError::DestinationExists {
+                    path: destination.to_path_buf(),
+                });
+            }
+            Err(e) => return Err(ArchiveError::Io(format!("{}: {e}", destination.display()))),
+        },
+        Into_::EmptyStaging => {
+            let empty = std::fs::read_dir(destination)
+                .map_err(|e| ArchiveError::Io(format!("{}: {e}", destination.display())))?
+                .next()
+                .is_none();
+            if !empty {
+                return Err(ArchiveError::DestinationExists {
+                    path: destination.to_path_buf(),
+                });
+            }
         }
-        Err(e) => return Err(ArchiveError::Io(format!("{}: {e}", destination.display()))),
     }
     let file = std::fs::File::open(download.path())
         .map_err(|e| ArchiveError::Io(format!("download spool: {e}")))?;
-    read_archive(std::io::BufReader::new(file), seal, &salt, destination).map_err(from_read)
+    let counted = Counted {
+        inner: file,
+        progress,
+    };
+    read_archive(std::io::BufReader::new(counted), seal, &salt, destination).map_err(from_read)
 }

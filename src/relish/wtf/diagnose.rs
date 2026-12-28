@@ -9602,6 +9602,7 @@ pub(super) mod tests {
             imported_bytes: 0,
             imported_entries: 0,
             transfer: None,
+            restore: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,

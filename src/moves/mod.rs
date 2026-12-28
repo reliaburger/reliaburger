@@ -27,6 +27,7 @@
 pub mod fence;
 pub mod node;
 pub mod plan;
+pub mod restore;
 pub mod serving;
 pub mod tombstones;
 pub mod types;
@@ -42,7 +43,8 @@ mod model_tests;
 
 pub use types::{
     Admission, Applied, MoveCause, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode,
-    MovePhase, MoveRecord, MoveRefusal, Moves, Replica, Transfer, TransferStage, VolumeTransport,
+    MovePhase, MoveRecord, MoveRefusal, Moves, Replica, RestoreArchive, RestoreChoice,
+    RestoreCommand, RestoreSource, Transfer, TransferStage, VolumeTransport,
 };
 
 /// What the council tells `node` about moves with its placements: the
@@ -82,6 +84,7 @@ pub fn node_view(
             volumes: volumes(),
             peer: Some(peer.clone()),
             sized: record.sized_volumes,
+            restore: record.restore.clone(),
         };
         let live = !record.phase.is_finished();
         // A source also hears of a move that has just ended, so it labels
@@ -110,7 +113,16 @@ pub fn node_view(
                     placement.ordinal == record.replica.ordinal && &placement.node_id == node
                 })
             });
-        let switch_owed = record.carries_volumes && record.phase.past_activation() && placed_here;
+        // A stopped app's restore places nothing: its home becomes the
+        // target, which switches the restored copy in all the same, before
+        // the operator starts the app there (#3265 review).
+        let home_here = record.is_restore()
+            && state
+                .last_placed_nodes
+                .get(&record.replica.app)
+                .is_some_and(|homes| homes.contains(node));
+        let switch_owed =
+            record.carries_volumes && record.phase.past_activation() && (placed_here || home_here);
         let staging_to_clear = record.carries_volumes && record.phase == MovePhase::Cancelled;
         if &record.target == node && (live || switch_owed || staging_to_clear) {
             moves.incoming.push(order(&record.source));
@@ -186,6 +198,7 @@ pub fn admission(
         | crate::moves::MoveChange::Alive { id, .. }
         | crate::moves::MoveChange::Counted { id, .. }
         | crate::moves::MoveChange::Cancel { id, .. }
+        | crate::moves::MoveChange::RestoreFailed { id, .. }
         | crate::moves::MoveChange::Resolve { id, .. }
         | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
             match state.moves.records.get(id) {
@@ -254,6 +267,11 @@ pub fn admission(
                     crate::meat::deploy_types::StepHolder::Move { .. }
                 )
             }),
+        stopped: state.stopped_apps.contains(&replica.app),
+        replicas: spec.and_then(|spec| match spec.replicas {
+            crate::config::Replicas::Fixed(count) => Some(count),
+            crate::config::Replicas::DaemonSet => None,
+        }),
     }
 }
 
@@ -325,6 +343,7 @@ mod view_tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            restore: None,
         };
         state.moves.records.insert(record.id, record);
         state

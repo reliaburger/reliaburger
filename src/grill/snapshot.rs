@@ -31,8 +31,10 @@ pub enum SnapshotError {
     #[error("snapshots are not supported for lease-owned test storage")]
     TestStorage,
     #[error(
-        "volume {volume} of {namespace}/{app} is not a btrfs subvolume — \
-         snapshots need the volumes directory on btrfs"
+        "volume {volume} of {namespace}/{app} is not a btrfs subvolume, so it can't be \
+         snapshotted: put `[storage] volumes` on btrfs, or have the app dump its own data to \
+         the object store from a cron job; restoring an archive \
+         (`relish snapshot restore --from`) works on any backend"
     )]
     UnsupportedFilesystem {
         namespace: String,
@@ -1451,6 +1453,16 @@ mod tests {
             result,
             Err(SnapshotError::UnsupportedFilesystem { .. })
         ));
+        // #2115 (the 0.4.2 plan's question 11): the refusal names both ways
+        // out, and says a restore doesn't need btrfs.
+        let message = result.unwrap_err().to_string();
+        for way in [
+            "`[storage] volumes` on btrfs",
+            "dump its own data to the object store from a cron job",
+            "relish snapshot restore --from",
+        ] {
+            assert!(message.contains(way), "{message}");
+        }
     }
 
     #[test]

@@ -728,9 +728,9 @@ name = "Snapshots and scheduled backups"
 status = "ready"
 since = "0.1.0"
 summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, uploaded off the node."
-restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. Restoring an archive onto a node is still to come (#2115)."
-issues = [2115]
-docs = ["docs/manual/11_images-and-volumes.md#snapshots", "docs/manual/11_images-and-volumes.md#sealed-archives"]
+restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. From 0.4.2 `relish snapshot restore --from` puts an archive back onto any node, Btrfs or not, for an app with one replica that's stopped or whose home is dead."
+issues = []
+docs = ["docs/manual/11_images-and-volumes.md#snapshots", "docs/manual/11_images-and-volumes.md#sealed-archives", "docs/manual/11_images-and-volumes.md#restoring-onto-any-node"]
 evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations), but its guests kept volumes on ext4, which refuses snapshots, so no soak before 0.4.2 made an archive. From 0.4.2 nodes 1 and 3 keep volumes on Btrfs (scripts/release/sustained/node-loss.sh), and the rehearsal lane (scripts/release/soak_features/rehearsal.py, on probation) restores the newest sealed archive of soak-vault from S3 into a leased namespace every fourth cycle and checks it passes, cleans up and starts from a recovery point at most two intervals and five minutes old; no gate has run it yet. Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]

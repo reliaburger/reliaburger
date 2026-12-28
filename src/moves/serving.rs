@@ -427,6 +427,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(NodeId("b".into())),
             sized: false,
+            restore: None,
         }
     }
 

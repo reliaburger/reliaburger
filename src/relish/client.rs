@@ -4557,6 +4557,23 @@ impl BunClient {
         })
     }
 
+    /// Restore an app's volumes from archives (`POST /v1/moves/restore`,
+    /// #2115).
+    pub async fn restore_request(
+        &self,
+        command: &crate::moves::RestoreCommand,
+    ) -> Result<crate::moves::MoveRecord, RelishError> {
+        let body = serde_json::to_string(command).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        let value = self.post_json("/v1/moves/restore", body).await?;
+        serde_json::from_value(value).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("unexpected answer to a restore: {error}"),
+        })
+    }
+
     /// Every move the cluster keeps (`GET /v1/moves`).
     pub async fn moves(&self) -> Result<crate::moves::MoveListing, RelishError> {
         self.get_typed_json("/v1/moves").await

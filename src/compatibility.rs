@@ -673,6 +673,7 @@ pub struct Compatibility {
 /// gains `drain_waiting`, defaulted and left out when empty, in `GET
 /// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
 /// read a 0.4.2 answer for an app that has some; the bump above covers it.
+///
 /// Sealed volume archives (#2115): archive manifest schema 2 and the
 /// sealed archive envelope live in the object store, not in the wire or
 /// state formats, and carry their own versions (`MANIFEST_SCHEMA` and
@@ -697,6 +698,11 @@ pub struct Compatibility {
 /// `started_at_unix_ms` and `Transfer` gains `attempt`,
 /// `started_at_unix_ms` and `hashing_started_at_unix_ms` (state). Under the
 /// same bump.
+///
+/// Restores (#2115): `MoveRecord` and `MoveChange::Request` gain `restore`,
+/// `MoveMode` gains `restore`, `MoveChange` gains `RestoreFailed` (state);
+/// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
+/// (protocol). All under this release's bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

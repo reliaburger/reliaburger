@@ -61,6 +61,11 @@ const FRAME_BYTES: usize = NONCE_BYTES + CHUNK_BYTES + TAG_BYTES;
 /// 71 bytes).
 const MAX_CLUSTER_BYTES: usize = 256;
 
+/// The most bytes a sealed archive's header takes: its fixed part and the
+/// longest cluster name. A reader can check an archive's key, cluster and
+/// snapshot from this many bytes, before it fetches the rest.
+pub const MAX_HEADER_BYTES: usize = 8 + 1 + 32 + 32 + 2 + MAX_CLUSTER_BYTES;
+
 /// HKDF info strings: each scopes one key to one purpose, so none can be
 /// mistaken for a council backup's, a secret's or a CA's.
 const CIPHER_INFO: &str = "reliaburger-volume-archive-cipher-v1";
