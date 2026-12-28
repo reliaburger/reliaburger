@@ -97,3 +97,42 @@ async fn an_oversized_renewal_is_refused() {
     let (status, body) = renew(&app, Some(&service), renewal).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+/// #3294: the answer names the leader's council recovery epoch, and a
+/// leader whose council is older than one the node has heard from refuses
+/// every replica: an operator replaced its council with a recovery.
+#[tokio::test]
+async fn a_leader_refuses_a_node_that_has_heard_from_a_newer_council() {
+    let council = seeded_council("writer-lease-older-council").await;
+    let service = "writer-lease-older-council-token".to_string();
+    let (app, _shutdown) = setup_with_auth_leases_events_and_council(
+        Vec::new(),
+        Some(service.clone()),
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(Arc::clone(&council)),
+    )
+    .await;
+    let leader_epoch = council.read_desired(|desired| desired.recovery_epoch).await;
+    let renewal = serde_json::json!({
+        "node_id": "node-1",
+        "replicas": [{"replica": {"app": {"name": "db", "namespace": "default"}, "ordinal": 0}, "epoch": 0}],
+        "recovery_epoch": leader_epoch + 1,
+    });
+    let (status, body) = renew(&app, Some(&service), renewal).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: crate::moves::writer_lease::WriterRenewAnswer =
+        serde_json::from_str(&body).unwrap();
+    assert_eq!(answer.recovery_epoch, leader_epoch, "{body}");
+    assert!(answer.granted.is_empty(), "{body}");
+    assert_eq!(
+        answer.refused[0].refusal,
+        crate::moves::writer_lease::WriterRefusal::OlderCouncil {
+            leader: leader_epoch,
+            seen: leader_epoch + 1,
+        }
+    );
+    assert!(body.contains("\"reason\":\"older_council\""), "{body}");
+}
