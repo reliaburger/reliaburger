@@ -4647,6 +4647,72 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_ownership",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_modes",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_symlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_hardlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_sparse_files",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
           "binary": "reliaburger",
           "test": "grill::snapshot::tests::btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
@@ -11024,6 +11090,35 @@
       ],
       "boundaries": [
         "Aborting an in-process agent stands in for a crash or SIGKILL of Bun; the owners, the cgroup and the workload process are real. The image runtime is a mock."
+      ]
+    },
+    {
+      "id": "issue-3221-a-drained-replica-stops-only-after-every-other-node-drops-it",
+      "issue": 3221,
+      "promise": "A replica a drain moves off a node keeps running until every other node has dropped it as a backend: the moment its process is gone, no other node's installed view still names it.",
+      "supported_paths": [
+        "In-process wired nodes with node certificates that release a leaving instance through the leader's producer release, with durable discovery ownership and an owned process runtime, as a runc node with eBPF enforcement does (#3275)"
+      ],
+      "cases": [
+        {
+          "id": "issue-3221-a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "binary": "reliaburger::placement",
+          "test": "a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "tests/support/host_containers.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A node without durable discovery ownership, as a node on the process runtime runs in production, frees a leaving instance once its own view has dropped it and doesn't wait for other nodes."
+      ],
+      "boundaries": [
+        "The workloads are host processes on the process runtime, not runc containers, and nothing is enforced in the kernel; the release, the leader's fence and the withdrawal receipts are the production code."
       ]
     },
     {

@@ -2832,12 +2832,20 @@ enum SnapshotAction {
         name: Option<String>,
     },
     /// List an app's snapshots, newest first.
+    ///
+    /// With `--from`, list the archives an object store holds for the app
+    /// instead: from every node, newest first, read from their manifests.
+    /// Needs no master key and no running cluster.
     List {
         /// App name.
         app: String,
         /// Namespace (default: "default").
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
+        /// An object store the snapshot schedule uploads to (`file://`,
+        /// `s3://`, `gs://`), as `[storage.snapshots] upload_url` names it.
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Restore a snapshot over its live volume (stop the app first).
     Restore {
@@ -3468,9 +3476,16 @@ async fn main() -> ExitCode {
                 )
                 .await
             }
-            SnapshotAction::List { app, namespace } => {
-                commands::snapshot_list(app, namespace, cli.output).await
-            }
+            SnapshotAction::List {
+                app,
+                namespace,
+                from: Some(from),
+            } => commands::snapshot_list_from(app, namespace, from, cli.output).await,
+            SnapshotAction::List {
+                app,
+                namespace,
+                from: None,
+            } => commands::snapshot_list(app, namespace, cli.output).await,
             SnapshotAction::Restore {
                 app,
                 name,
@@ -7101,6 +7116,34 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_snapshot_list_from_an_object_store() {
+        let cli = parse(&[
+            "relish",
+            "snapshot",
+            "list",
+            "db",
+            "-n",
+            "prod",
+            "--from",
+            "s3://b/volumes",
+        ])
+        .unwrap();
+        let Command::Snapshot {
+            action:
+                SnapshotAction::List {
+                    app,
+                    namespace,
+                    from,
+                },
+        } = cli.command
+        else {
+            panic!("expected snapshot list");
+        };
+        assert_eq!((app.as_str(), namespace.as_str()), ("db", "prod"));
+        assert_eq!(from.as_deref(), Some("s3://b/volumes"));
     }
 
     #[test]

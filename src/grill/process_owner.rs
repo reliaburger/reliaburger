@@ -410,6 +410,8 @@ pub(crate) fn lease_arguments(start: &LeasedStart) -> Vec<std::ffi::OsString> {
         start.lease.epoch.to_string().into(),
         "--writer-lease-ns".into(),
         start.lease.expires_ns.to_string().into(),
+        "--writer-lease-recovery-epoch".into(),
+        start.lease.recovery_epoch.to_string().into(),
     ];
     if let Some(cgroup) = &start.cgroup {
         arguments.push("--writer-lease-cgroup".into());
@@ -1408,6 +1410,10 @@ struct Request {
     /// For `lease`: the epoch the grant is for (#2114).
     #[serde(default)]
     epoch: Option<u64>,
+    /// For `lease`: the recovery epoch of the council that granted it
+    /// (#3294). Absent means 0, a council no recovery started.
+    #[serde(default)]
+    recovery_epoch: u64,
 }
 
 #[derive(Deserialize)]
@@ -1614,8 +1620,11 @@ fn answer_lease(lease: &mut Option<OwnerLease>, request: &Request) -> serde_json
             serde_json::json!({"expires_ns": 0})
         }
         _ => match (request.epoch, request.expires_ns) {
-            (Some(epoch), Some(expires_ns)) => match held.extend(WriterLease { epoch, expires_ns })
-            {
+            (Some(epoch), Some(expires_ns)) => match held.extend(WriterLease {
+                epoch,
+                expires_ns,
+                recovery_epoch: request.recovery_epoch,
+            }) {
                 Ok(expires_ns) => serde_json::json!({"expires_ns": expires_ns}),
                 Err(error) => serde_json::json!({"error": error.to_string()}),
             },
