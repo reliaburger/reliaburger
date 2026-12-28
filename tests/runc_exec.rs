@@ -88,6 +88,15 @@ fn busybox(script: &str) -> Vec<String> {
     ]
 }
 
+/// Shell that waits until the command's terminal has a size. `runc exec
+/// --tty` makes the container's terminal itself and copies the size of
+/// Bun's terminal onto it only once the command has started, so a command's
+/// first moment can see a 0x0 terminal. Busybox `stty size` then prints
+/// "stty: standard input" to stderr, nothing to stdout, and still exits 0,
+/// so the shell waits for a size on stdout. Bounded by the caller's [`BOUND`].
+const AWAIT_TERMINAL_SIZE: &str = "until [ -n \"$(/bin/busybox stty size 2>/dev/null)\" ]; \
+                                   do /bin/busybox sleep 0.05; done";
+
 /// Read output until it contains `wanted`; returns all of it.
 async fn read_until(session: &mut ExecSession, wanted: &str) -> String {
     let mut seen = Vec::new();
@@ -135,9 +144,10 @@ async fn runc_exec_with_tty_reports_a_terminal() {
         .attach(
             &id,
             &AttachRequest {
-                command: busybox(
-                    "/bin/busybox tty && /bin/busybox stty size && echo \"term=$TERM\"; exit 6",
-                ),
+                command: busybox(&format!(
+                    "{AWAIT_TERMINAL_SIZE}; \
+                     /bin/busybox tty && /bin/busybox stty size && echo \"term=$TERM\"; exit 6"
+                )),
                 terminal: Some(TerminalSize { rows: 30, cols: 90 }),
                 stdin: true,
             },
@@ -161,7 +171,13 @@ async fn runc_exec_resize_reaches_the_container() {
         .attach(
             &id,
             &AttachRequest {
-                command: busybox("/bin/busybox stty size; read line; /bin/busybox stty size"),
+                // The resize reaches the container's terminal through runc's
+                // SIGWINCH, a moment after Bun's, so the shell waits for it.
+                command: busybox(&format!(
+                    "{AWAIT_TERMINAL_SIZE}; /bin/busybox stty size; read line; \
+                     until [ \"$(/bin/busybox stty size)\" = \"44 132\" ]; \
+                     do /bin/busybox sleep 0.05; done; /bin/busybox stty size"
+                )),
                 terminal: Some(TerminalSize { rows: 30, cols: 90 }),
                 stdin: true,
             },
@@ -179,9 +195,6 @@ async fn runc_exec_resize_reaches_the_container() {
         })
         .await
         .unwrap();
-    // runc carries a resize from Bun's terminal to the container's on
-    // its SIGWINCH; give it a moment before the shell looks.
-    tokio::time::sleep(Duration::from_millis(500)).await;
     session
         .stdin
         .as_ref()

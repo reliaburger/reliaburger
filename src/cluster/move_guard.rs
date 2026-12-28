@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::bun::agent::InstanceStatus;
 use crate::cluster::orchestrate::NodeAssignments;
@@ -27,13 +27,9 @@ pub struct MoveGuard {
     /// Moves whose managed volumes this node, as their target, holds a
     /// durable, verified copy of.
     imported: std::collections::BTreeSet<crate::moves::MoveId>,
-    /// Imports in flight, one task per move, with the bytes each has
-    /// written so far.
+    /// Imports in flight, one task per move, with how far each has got.
     imports: std::collections::HashMap<crate::moves::MoveId, ImportTask>,
-    progress: std::collections::HashMap<
-        crate::moves::MoveId,
-        std::sync::Arc<std::sync::atomic::AtomicU64>,
-    >,
+    progress: std::collections::HashMap<crate::moves::MoveId, Arc<ImportProgress>>,
     /// Each import's stop flag. A blocking import can't be aborted, so a
     /// cancelled move sets this and clears its staging only once the
     /// import has stopped (#657 step 2 review round 2, R2S-3).
@@ -336,11 +332,13 @@ impl MoveGuard {
                 });
             }
         }
-        for (id, written) in &self.progress {
+        for (id, progress) in &self.progress {
             reports.push(MoveReport::Importing {
                 id: *id,
                 node: NodeId(node_name.to_string()),
-                bytes: written.load(std::sync::atomic::Ordering::Relaxed),
+                bytes: progress.bytes.load(Ordering::Relaxed),
+                entries: progress.entries.load(Ordering::Relaxed),
+                started_at_unix_ms: progress.started_at_unix_ms,
             });
         }
         // A source says how far its hashing is, once a target has asked
@@ -349,15 +347,15 @@ impl MoveGuard {
         // (#3138).
         for order in &assignments.moves.outgoing {
             if order.phase == MovePhase::SourceFenced
-                && let Some((bytes, entries, done)) =
-                    crate::moves::serving::hashing(node_name, order.id)
+                && let Some(counts) = crate::moves::serving::hashing(node_name, order.id)
             {
                 reports.push(MoveReport::Hashing {
                     id: order.id,
                     node: NodeId(node_name.to_string()),
-                    bytes,
-                    entries,
-                    done,
+                    bytes: counts.bytes,
+                    entries: counts.entries,
+                    done: counts.done,
+                    started_at_unix_ms: counts.started_at_unix_ms,
                 });
             }
         }
@@ -366,6 +364,19 @@ impl MoveGuard {
 }
 
 type ImportTask = tokio::task::JoinHandle<Result<(), ImportFailure>>;
+
+/// How far one import has got: the import's blocking thread counts, and
+/// the node's reports read.
+#[derive(Default)]
+struct ImportProgress {
+    /// Bytes fetched and written.
+    bytes: AtomicU64,
+    /// Files, directories and links made (#3176).
+    entries: AtomicU64,
+    /// When this attempt started, in milliseconds since the Unix epoch: a
+    /// retry starts from zero under a later one (#3175).
+    started_at_unix_ms: u64,
+}
 
 /// Why an import didn't finish.
 #[derive(Debug)]
@@ -752,15 +763,18 @@ impl MoveGuard {
         let id = order.id;
         let order = order.clone();
         let volumes_dir = volumes_dir.to_path_buf();
-        let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let counted = written.clone();
+        let progress = Arc::new(ImportProgress {
+            started_at_unix_ms: crate::moves::serving::attempt_started_now(),
+            ..ImportProgress::default()
+        });
+        let counted = progress.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
             import_volumes(client, token, base, volumes_dir, order, counted, stopped).await
         });
         self.imports.insert(id, task);
-        self.progress.insert(id, written);
+        self.progress.insert(id, progress);
         self.stops.insert(id, stop);
     }
 }
@@ -773,7 +787,7 @@ async fn import_volumes(
     base: String,
     volumes_dir: PathBuf,
     order: MoveOrder,
-    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    progress: Arc<ImportProgress>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ImportFailure> {
     let get = move |url: String| {
@@ -841,7 +855,7 @@ async fn import_volumes(
         let get = get.clone();
         let handle = handle.clone();
         let (id, epoch, volume) = (order.id, order.epoch, manifest.volume.clone());
-        let written = written.clone();
+        let progress = progress.clone();
         let stop = stop.clone();
         let staging_dir = volumes_dir.clone();
         tokio::task::spawn_blocking(move || {
@@ -865,11 +879,18 @@ async fn import_volumes(
                             .and_then(reqwest::Response::error_for_status)
                             .map_err(std::io::Error::other)?;
                     let bytes = response.bytes().await.map_err(std::io::Error::other)?;
-                    written.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    progress
+                        .bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     Ok(bytes.to_vec())
                 })
             };
-            let cancelled = |_| stop.load(Ordering::Relaxed);
+            let cancelled = |step: crate::moves::volume::Step| {
+                if step.made_an_entry() {
+                    progress.entries.fetch_add(1, Ordering::Relaxed);
+                }
+                stop.load(Ordering::Relaxed)
+            };
             // The staging root, made as this node would make the volume: a
             // plain directory, a Btrfs subvolume, or a mounted loop image
             // (#657 step 3).

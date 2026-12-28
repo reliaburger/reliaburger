@@ -920,6 +920,10 @@ pub struct ColdMoveWorkload {
     /// a drain or rollout relocating it), or that the leader is still to
     /// find a node for it.
     pub waiting: Option<String>,
+    /// How far the move's volumes have got, as the leader last noted it
+    /// (#3178).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<crate::moves::Transfer>,
 }
 
 /// Whether a move from a draining node still holds the drain: anything but
@@ -973,13 +977,19 @@ impl ColdMoveWorkload {
     }
 
     /// How far the replica has got: `move m4 to node-3 is source-fenced`
-    /// (with [`asked`](Self::asked)), or [`no_move_yet`](Self::no_move_yet).
-    /// `relish drain status` and `relish wtf` print it after the replica's
-    /// name.
+    /// (with [`asked`](Self::asked), and while its volumes are carried
+    /// how far they are: `; the source is hashing the volumes: ...`), or
+    /// [`no_move_yet`](Self::no_move_yet). `relish drain status` and
+    /// `relish wtf` print it after the replica's name.
     pub fn progress(&self) -> String {
         match (self.move_id, self.phase, &self.target) {
             (Some(id), Some(phase), Some(target)) => {
-                format!("move {id} to {target} is {phase}{}", self.asked())
+                let transfer = self
+                    .transfer
+                    .filter(|_| phase == crate::moves::MovePhase::SourceFenced)
+                    .map(|transfer| format!("; {}", transfer.describe()))
+                    .unwrap_or_default();
+                format!("move {id} to {target} is {phase}{}{transfer}", self.asked())
             }
             _ => self.no_move_yet(),
         }
@@ -1029,6 +1039,7 @@ impl ColdMoveWorkload {
             requested_by: current.map(|record| record.requested_by.clone()),
             cause: current.map(|record| record.cause.clone()),
             waiting,
+            transfer: current.and_then(|record| record.transfer),
         }
     }
 }
@@ -1936,6 +1947,8 @@ mod tests {
             requested_at_unix_ms: 200_000,
             changed_at_unix_ms: 250_000,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
             reason: None,
             stopped_in: None,
         }
