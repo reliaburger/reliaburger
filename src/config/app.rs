@@ -175,6 +175,14 @@ pub struct AppSpec {
     /// restart the app again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarted_at: Option<u64>,
+    /// `[app.x.standby]` (#2114): a second node keeps a recent copy of the
+    /// app's managed volumes, no older than the window it states. The
+    /// leader picks the node and the home node sends the copies. A node's
+    /// share of the app and its rollout version keep only that it has one
+    /// ([`crate::standby::StandbySpec::protection_marker`]): declaring or
+    /// removing it rolls each replica once, changing its window doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<crate::standby::StandbySpec>,
 }
 
 impl AppSpec {
