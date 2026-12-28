@@ -533,6 +533,15 @@ Multi-node tests start their clusters through `tests/support/cluster.rs`: the fu
 `bun --cluster` node, the in-memory five-node council, `local`, `wait_until` and the leader
 waits all live there, so include it rather than copying another start-up helper.
 
+A wired node is a plaintext development node unless its `WiredNodeOptions::node_identity`
+holds a node certificate (#3181). Then its API speaks TLS as Bun's does
+(`serve_router_over_tls`, so handlers see the certificate from the handshake), every
+node-to-node API call goes over mTLS with that certificate (`ClusterHttp::secure`), and
+moved volumes need no insecure opt-in. Gossip and Raft stay plaintext. The test gives the
+nodes a service token, writes the CAs into the council's security state (a peer's
+certificate is checked against them), and reaches the API with `BunClient::new_with_ca`.
+`placement`'s `NodeSetup::node_certificate` wires all of that for its nodes.
+
 A cluster test shares nothing with another test or with an earlier run. `make test-cluster`
 runs its binaries side by side, and #721 found two ways that went wrong in
 `cluster_failover`: a fixed port block that `placement` also used (node `fo3`'s reporting
