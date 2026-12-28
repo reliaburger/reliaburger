@@ -732,6 +732,9 @@ pub const COPY_FIELDS: &[(&str, CopyRule)] = &[
     ("owner", CopyRule::Strip),
     ("restarted_at", CopyRule::Strip),
     ("restore_from", CopyRule::Change),
+    // A copy is thrown away: it keeps no standby of its own, which would
+    // put it under a writer lease and send its volumes to another node.
+    ("standby", CopyRule::Strip),
 ];
 
 /// The spec of `app`'s scratch copy, for the test lease namespace
@@ -811,6 +814,11 @@ pub fn scratch_copy(
     if let Some(placement) = copy.placement.as_mut() {
         placement.preferred = Vec::new();
         placement.strategy = Default::default();
+    }
+    // The assessment's goals are the app's, not its throwaway copy's.
+    copy.clear_resilience_goals();
+    if copy.standby.take().is_some() {
+        untested.push("the app's standby copy".to_string());
     }
     if let Some(ingress) = copy.ingress.take() {
         untested.push(format!("the ingress route {}", ingress.host));
