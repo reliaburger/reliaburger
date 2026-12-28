@@ -183,7 +183,7 @@ impl ClaimedCommandExecutor {
         program: &Path,
         arguments: &[String],
         environment: &BTreeMap<String, String>,
-        writer_lease: Option<crate::moves::writer_lease::WriterLease>,
+        writer_lease: Option<crate::moves::writer_lease::LeasedStart>,
     ) -> io::Result<()> {
         if self.cleanup {
             return Err(io::Error::other(

@@ -8,15 +8,23 @@ into a content-addressed cache, and serves that cache as a read-only OCI
 registry on loopback. Tests point Bun at it through `[images] mirrors`
 (see src/testkit/pinned_images.rs).
 
-    mirror.py warm  [--cache DIR] [--arch ARCH]...
+    mirror.py warm  [--cache DIR] [--list FILE | --dockerfile FILE] [--arch ARCH]...
     mirror.py serve [--cache DIR] [--listen HOST:PORT]
     mirror.py run   [--cache DIR] [--listen HOST:PORT] [--arch ARCH]... -- COMMAND...
+    mirror.py registries-conf --dockerfile FILE --listen HOST:PORT
 
 `run` warms, serves in the background, runs COMMAND with
 RELIABURGER_TEST_IMAGE_MIRROR set to the listen address, and exits with
 COMMAND's status. Every manifest and blob is checked against its digest when
 fetched and again when served from disk; Bun verifies the chain once more, so
 the mirror is never trusted.
+
+`--dockerfile` warms the base images a Dockerfile's FROM lines pin instead of
+the list, and `registries-conf` prints a containers registries.conf drop-in
+that sends Buildah's pulls of those images to the mirror first. CI's seeded
+appliance pair builds the tour's burger that way (#3281). An image from
+ECR Public's mirror of Docker Hub's official images that ECR Public refuses
+(`toomanyrequests`) is fetched from Docker Hub by the same digest.
 
 Standard library only: it runs on a fresh CI runner or VM before any build.
 """
@@ -73,6 +81,66 @@ def parse_reference(reference):
     if not DIGEST.match(digest):
         raise ValueError(f"{reference} is not pinned by a sha256 digest")
     return host, repository, digest
+
+
+def dockerfile_references(path):
+    """The digest-pinned images a Dockerfile's FROM lines name, tags dropped.
+
+    A FROM that names an earlier stage, or an image without a digest, is
+    skipped: only a pinned image can be served by digest."""
+    references = []
+    with open(path) as handle:
+        for line in handle:
+            words = line.split()
+            if not words or words[0].upper() != "FROM":
+                continue
+            image = next((word for word in words[1:] if not word.startswith("--")), None)
+            if image is None or "@" not in image:
+                continue
+            name, digest = image.split("@", 1)
+            last = name.rsplit("/", 1)
+            if ":" in last[-1]:
+                last[-1] = last[-1].split(":", 1)[0]
+            reference = "/".join(last) + "@" + digest
+            parse_reference(reference)
+            if reference not in references:
+                references.append(reference)
+    return references
+
+
+# ECR Public's docker/library is a byte-for-byte mirror of Docker Hub's
+# official images, so the same digest is on Docker Hub. Each pull is checked
+# against its digest, so a source that served anything else would fail.
+ECR_DOCKER_LIBRARY = ("public.ecr.aws", "docker/library/")
+DOCKER_HUB = "registry-1.docker.io"
+
+
+def sources(host, repository):
+    """Where an image can be fetched from, in the order to try."""
+    found = [(host, repository)]
+    prefix_host, prefix = ECR_DOCKER_LIBRARY
+    if host == prefix_host and repository.startswith(prefix):
+        found.append((DOCKER_HUB, "library/" + repository[len(prefix):]))
+    return found
+
+
+def registries_conf(references, listen):
+    """A registries.conf drop-in sending each image's repository to the
+    mirror at `listen` (plain HTTP) first, its own registry second."""
+    blocks = []
+    for reference in references:
+        host, repository, _ = parse_reference(reference)
+        block = (
+            "[[registry]]\n"
+            f'prefix = "{host}/{repository}"\n'
+            f'location = "{host}/{repository}"\n'
+            "[[registry.mirror]]\n"
+            f'location = "{listen}/{repository}"\n'
+            "insecure = true\n"
+        )
+        if block not in blocks:
+            blocks.append(block)
+    return "\n".join(blocks)
 
 
 def read_list(path):
@@ -219,6 +287,18 @@ def fetch(upstream, cache, host, repository, digest, size=None, manifest=False):
 
 def warm_image(upstream, cache, reference, architectures):
     host, repository, digest = parse_reference(reference)
+    tried = sources(host, repository)
+    for index, (source_host, source_repository) in enumerate(tried):
+        try:
+            return warm_from(upstream, cache, reference, source_host, source_repository, digest, architectures)
+        except RuntimeError as error:
+            if index == len(tried) - 1:
+                raise
+            following = tried[index + 1]
+            log(f"warm: {reference} from {source_host} failed ({error}); trying {following[0]}/{following[1]}")
+
+
+def warm_from(upstream, cache, reference, host, repository, digest, architectures):
     fetch(upstream, cache, host, repository, digest, manifest=True)
     with open(cache.path(digest), "rb") as handle:
         root = json.load(handle)
@@ -243,13 +323,13 @@ def warm_image(upstream, cache, reference, architectures):
     for _, image in manifests:
         for blob in [image["config"], *image["layers"]]:
             fetch(upstream, cache, host, repository, blob["digest"], blob.get("size"))
-    log(f"warm: {reference} ({', '.join(architectures)})")
+    log(f"warm: {reference} ({', '.join(architectures)}) from {host}")
 
 
-def warm(cache_root, list_path, architectures):
+def warm(cache_root, references, architectures):
     cache = Cache(cache_root)
     upstream = Upstream()
-    for reference in read_list(list_path):
+    for reference in references:
         warm_image(upstream, cache, reference, architectures)
 
 
@@ -325,9 +405,10 @@ def start_server(cache_root, listen):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["warm", "serve", "run"])
+    parser.add_argument("action", choices=["warm", "serve", "run", "registries-conf"])
     parser.add_argument("--cache", default=os.environ.get("TEST_IMAGE_CACHE") or DEFAULT_CACHE)
     parser.add_argument("--list", default=DEFAULT_LIST)
+    parser.add_argument("--dockerfile", help="warm the pinned base images of this Dockerfile, not the list")
     parser.add_argument("--listen", default=DEFAULT_LISTEN)
     parser.add_argument("--arch", action="append", help="linux architecture to warm (default: this host's)")
     arguments = sys.argv[1:]
@@ -338,8 +419,18 @@ def main():
     options = parser.parse_args(arguments)
     architectures = options.arch or [host_architecture()]
 
+    def references():
+        if options.dockerfile:
+            return dockerfile_references(options.dockerfile)
+        return read_list(options.list)
+
+    if options.action == "registries-conf":
+        if not options.dockerfile:
+            parser.error("registries-conf needs --dockerfile")
+        print(registries_conf(references(), options.listen), end="")
+        return 0
     if options.action in ("warm", "run"):
-        warm(options.cache, options.list, architectures)
+        warm(options.cache, references(), architectures)
     if options.action == "warm":
         return 0
     server = start_server(options.cache, options.listen)

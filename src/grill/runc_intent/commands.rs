@@ -318,7 +318,7 @@ impl IntentCommands {
         program: &Path,
         arguments: &[String],
         environment: &BTreeMap<String, String>,
-        writer_lease: Option<crate::moves::writer_lease::WriterLease>,
+        writer_lease: Option<crate::moves::writer_lease::LeasedStart>,
     ) -> io::Result<Self> {
         let program = program.to_owned();
         let arguments = arguments.to_vec();
