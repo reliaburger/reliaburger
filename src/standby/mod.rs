@@ -17,10 +17,23 @@
 //! - [`spec`]: `[app.x.standby]` and the refusals the spec alone decides.
 //! - [`types`]: the record, its phases and the changes that move it.
 //! - [`place`]: the leader's pure decision of where each standby goes.
+//! - [`node`]: what the leader hands each node about its standbys.
+//! - [`copy`]: where cuts live on disk, and taking, receiving and pruning
+//!   them.
+//! - [`frame`] and [`send`]: the framed `btrfs send` stream between nodes.
+//! - [`worker`]: a node's side, once per placement pass.
 
+pub mod copy;
+pub mod frame;
+pub mod node;
 pub mod place;
+pub mod send;
 pub mod spec;
 pub mod types;
+pub mod worker;
+
+#[cfg(test)]
+mod api_tests;
 
 pub use spec::{MaxLoss, StandbySpec};
 pub use types::{

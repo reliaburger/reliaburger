@@ -424,6 +424,14 @@ cancel` follow and stop moves, and `relish drain --move-volumes` moves a
 node's volume apps as it drains
 ([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
 
+On the 0.4.2 train, `[app.NAME.standby] max_loss = "5m"` gives a volume app
+with one replica a standby: the leader picks a second node with its volumes
+on Btrfs, and every half of `max_loss` that node pulls a consistent copy, the
+whole volume first and then only what changed, as `btrfs send` streams
+checked by SHA-256. The leader records each complete copy, so the cluster
+knows how old it is. Failing over onto it is still to come
+([manual](manual/11_images-and-volumes.md#standby-copies), #2114).
+
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
 from the workload's drain grace:
