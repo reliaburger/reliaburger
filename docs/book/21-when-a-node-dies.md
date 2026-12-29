@@ -1365,6 +1365,42 @@ The leader's plan (`moves::plan::next`) changes in three places:
    home alive. Once they've watched gossip for 30 seconds, a fresh node
    takes the restore in under two seconds: one pass of the target's
    reconcile loop (every two seconds) and one leader round (every second).
+   An app with a standby is the exception, and it cuts the other way. Its
+   home runs it under a writer lease, so a cut-off home *does* stop it, but
+   only once the lease runs out, up to a minute after the last renewal.
+   Gossip calls a node dead in seconds and the leader calls it down 30
+   seconds later, so with a small archive the target used to activate and
+   start the app 30 to 40 seconds after the home's last renewal: two
+   writers, on the operator's honest word. The statement can't be safer
+   than that word, but it doesn't have to be less safe than the lease. So a
+   restore that skips its home's fence, for an app under a writer lease,
+   now waits in `state-ready` until the leader has granted the replica
+   nothing for the lease and its margin (80 seconds), counted from its last
+   grant or from the leader's own takeover, exactly as a failover counts.
+   The target unpacks the archive meanwhile, so a big archive hides the wait
+   entirely.
+
+   The check and the refusals are one step. `LeaseFences::begin` calls the
+   same `WriterContacts::try_begin_failover` a failover does, under the lock
+   the renewal handler holds: if the silence is long enough, every renewal
+   of that replica is refused as failing over from that moment, so the home
+   can't slip a renewal in between the check and the activation. The
+   refusals end only when committed state says how the activation ended
+   (`LeaseFences::settle`), and that memory outlives the lead, so a leader
+   whose write timed out keeps refusing until it has read the answer. The
+   plan stays pure: it gets `writer_lease_left_ms` in its context, holds
+   while it's above zero, and notes the end on the record once
+   (`MoveChange::WriterLeaseWait`) so `relish move status` can say
+   "waiting 42s for node-1's writer lease to run out". A home that keeps
+   renewing isn't off, whatever anyone said, and the ten-minute deadline
+   cancels the restore saying exactly that.
+
+   Two smaller things came out of the same review. The target must report
+   the `writer_lease` capability, which the restore's fit check already
+   asks the scheduler (`NoWriterLease`), and a restore onto the app's own
+   standby makes the old home the new standby seeded in full, not from the
+   last common cut: the volume is the archive's now, and descends from no
+   cut either node holds.
 3. **A failed archive cancels with its code.** The target reports
    `RestoreFailed { code, reason }`, and the leader cancels the restore with
    `MoveChange::RestoreFailed`, which records the reader's code on the
@@ -1505,7 +1541,14 @@ restore waits for its live home to fence; a dead home's goes on only with the
 statement that it's off, naming it, where a cold move is cancelled; a restore
 requested five seconds after the home died holds instead of being cancelled;
 a stopped app's restore completes once the target says it switched; a failed
-archive cancels it with the reader's code and a hint. The council's tests
+archive cancels it with the reader's code and a hint. For an app under a
+writer lease, a restore on the operator's word holds in `state-ready` until
+the lease has run out, notes the wait once, activates at zero, needs no wait
+when the home fenced, and is cancelled, saying the home isn't off, when the
+home keeps renewing. `bun::moves`' tests drive `LeaseFences` against a real
+`WriterContacts`: the wait from the last grant and from a new leader's
+takeover, a recovered council's hold, the renewal refused from the check on,
+and the refusals settled only by committed state. The council's tests
 check that the admission refuses a running app without the statement, a
 statement naming another node, a source URL with credentials or a query, and
 a restore missing a volume, and that activation moves a stopped app's home

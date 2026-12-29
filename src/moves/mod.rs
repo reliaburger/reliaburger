@@ -197,6 +197,7 @@ pub fn admission(
         | crate::moves::MoveChange::Progress { id, .. }
         | crate::moves::MoveChange::Alive { id, .. }
         | crate::moves::MoveChange::Counted { id, .. }
+        | crate::moves::MoveChange::WriterLeaseWait { id, .. }
         | crate::moves::MoveChange::Cancel { id, .. }
         | crate::moves::MoveChange::RestoreFailed { id, .. }
         | crate::moves::MoveChange::Resolve { id, .. }

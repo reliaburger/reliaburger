@@ -16955,6 +16955,7 @@ mod tests {
                 failure: None,
                 home_off: home_off.map(str::to_string),
                 app_stopped: false,
+                writer_lease_until_unix_ms: None,
             })),
         }))
     }
@@ -17218,6 +17219,83 @@ mod tests {
             Some("wrong_key")
         );
         assert!(inner.state.stopped_apps.contains(&app_id));
+        assert!(
+            move_steps(&inner, &app_id).is_empty(),
+            "the cancelled restore gives its step back"
+        );
+    }
+
+    /// #2114: the leader notes on a restore's record when its home's
+    /// writer lease runs out, for `relish move status`, before activation
+    /// only, without moving the record's clock.
+    #[test]
+    fn a_restore_notes_its_wait_for_the_homes_writer_lease_before_activation() {
+        let mut inner = StateMachineInner::default();
+        let app_id = volume_db(&mut inner, "a");
+        inner.apply_request(&RaftRequest::AppStop {
+            app_id: app_id.clone(),
+        });
+        assert!(
+            inner
+                .apply_request(&restore_request(&app_id, "a", "b", &["/data"]))
+                .is_none()
+        );
+        let id = crate::moves::MoveId(1);
+        let note = |until_unix_ms| {
+            RaftRequest::Move(Box::new(crate::moves::MoveChange::WriterLeaseWait {
+                id,
+                epoch: 0,
+                until_unix_ms,
+            }))
+        };
+        let changed_at = inner.state.moves.records[&id].changed_at_unix_ms;
+        assert!(inner.apply_request(&note(81_000)).is_none());
+        let record = &inner.state.moves.records[&id];
+        assert_eq!(
+            record
+                .restore
+                .as_ref()
+                .and_then(|restore| restore.writer_lease_until_unix_ms),
+            Some(81_000)
+        );
+        assert_eq!(
+            record.changed_at_unix_ms, changed_at,
+            "a note moves no clock"
+        );
+        let stale_epoch = RaftRequest::Move(Box::new(crate::moves::MoveChange::WriterLeaseWait {
+            id,
+            epoch: 7,
+            until_unix_ms: 99_000,
+        }));
+        assert!(inner.apply_request(&stale_epoch).is_none());
+        for to in [
+            crate::moves::MovePhase::Prepared,
+            crate::moves::MovePhase::SourceFenced,
+            crate::moves::MovePhase::StateReady,
+            crate::moves::MovePhase::ActivationAuthorised,
+        ] {
+            inner.apply_request(&RaftRequest::Move(Box::new(
+                crate::moves::MoveChange::Advance {
+                    id,
+                    epoch: 0,
+                    to,
+                    at_unix_ms: 5,
+                },
+            )));
+        }
+        assert_eq!(
+            inner.state.moves.records[&id].phase,
+            crate::moves::MovePhase::ActivationAuthorised
+        );
+        assert!(inner.apply_request(&note(120_000)).is_none());
+        assert_eq!(
+            inner.state.moves.records[&id]
+                .restore
+                .as_ref()
+                .and_then(|restore| restore.writer_lease_until_unix_ms),
+            Some(81_000),
+            "after activation there's nothing left to wait for"
+        );
     }
 
     fn move_steps(inner: &StateMachineInner, app_id: &AppId) -> Vec<(u32, u64)> {

@@ -376,6 +376,7 @@ pub(super) async fn restore_request_handler(
         failure: None,
         home_off: command.node_is_off.clone(),
         app_stopped: false,
+        writer_lease_until_unix_ms: None,
     };
     if let Err(reason) = crate::moves::restore::check_source(&source) {
         return refuse(
@@ -505,6 +506,7 @@ pub(super) async fn restore_request_handler(
             failure: None,
             home_off: command.node_is_off.clone(),
             app_stopped: subject.stopped,
+            writer_lease_until_unix_ms: None,
         })),
     };
     if let Some(off) = &command.node_is_off {

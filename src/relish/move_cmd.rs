@@ -136,7 +136,7 @@ impl std::fmt::Display for Shown {
         if let Some(transfer) = transfer_line(record, self.1) {
             writeln!(f, "  transfer:     {transfer}")?;
         }
-        if let Some(unresolved) = unresolved(record) {
+        if let Some(unresolved) = unresolved(record, self.1) {
             writeln!(f, "  unresolved:   {unresolved}")?;
         }
         Ok(())
@@ -203,10 +203,10 @@ pub fn transfer_line(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
     Some(format!("{}; last grew {ago} ago", transfer.describe()))
 }
 
-/// What's still open about a move, if anything.
-pub fn unresolved(record: &MoveRecord) -> Option<String> {
+/// What's still open about a move at `now_unix_ms`, if anything.
+pub fn unresolved(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
     use MovePhase::*;
-    if record.is_restore() {
+    if let Some(restore) = &record.restore {
         match record.phase {
             Prepared => {
                 return Some(format!(
@@ -214,7 +214,27 @@ pub fn unresolved(record: &MoveRecord) -> Option<String> {
                     record.source
                 ));
             }
-            SourceFenced | StateReady => {
+            // The leader's count, noted on the record (#2114).
+            StateReady => {
+                return Some(
+                    match restore
+                        .writer_lease_until_unix_ms
+                        .filter(|until| *until > now_unix_ms)
+                    {
+                        Some(until) => format!(
+                            "waiting {} for {home}'s writer lease to run out: {home} was stated \
+                             off, and a node that's only cut off runs the app until its lease \
+                             does",
+                            super::apply_wait::human_duration(std::time::Duration::from_millis(
+                                until - now_unix_ms
+                            )),
+                            home = record.source
+                        ),
+                        None => "waiting for activation".to_string(),
+                    },
+                );
+            }
+            SourceFenced => {
                 return Some(format!(
                     "waiting for {} to unpack the archives",
                     record.target
@@ -394,5 +414,39 @@ mod tests {
         }));
         done.phase = MovePhase::StateReady;
         assert_eq!(transfer_line(&done, 5_000), None);
+    }
+
+    /// #2114: a restore that skips its home's fence says, while it waits
+    /// for the home's writer lease to run out, how long it has left, and
+    /// once that has passed, that it waits for activation.
+    #[test]
+    fn a_restore_waiting_for_the_homes_writer_lease_says_how_long() {
+        let mut record = fenced(None);
+        record.mode = MoveMode::Restore;
+        record.phase = MovePhase::StateReady;
+        record.restore = Some(crate::moves::RestoreSource {
+            from: "s3://backups/volumes".into(),
+            archives: Vec::new(),
+            failure: None,
+            home_off: Some("node-1".into()),
+            app_stopped: false,
+            writer_lease_until_unix_ms: Some(150_000),
+        });
+        assert_eq!(
+            unresolved(&record, 108_000).as_deref(),
+            Some(
+                "waiting 42s for node-1's writer lease to run out: node-1 was stated off, and a \
+                 node that's only cut off runs the app until its lease does"
+            )
+        );
+        assert!(
+            Shown(record.clone(), 108_000)
+                .to_string()
+                .contains("unresolved:   waiting 42s for node-1's writer lease"),
+        );
+        assert_eq!(
+            unresolved(&record, 151_000).as_deref(),
+            Some("waiting for activation")
+        );
     }
 }

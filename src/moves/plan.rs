@@ -282,6 +282,13 @@ pub struct Context<'a> {
     /// How far the move's volumes have got as this leader sees it: the
     /// copy once it has started, the hashing before it.
     pub transfer: Option<Transfer>,
+    /// For an app whose replica runs under a writer lease (#2114), how
+    /// much longer, in milliseconds, its home may still hold one by this
+    /// leader's count: the lease and its margin from the home's last grant
+    /// or this leader's takeover, and a recovered council's hold. `None`
+    /// for an app with no lease. Read only by a restore that skips its
+    /// home's fence ([`skips_home_fence`]).
+    pub writer_lease_left_ms: Option<u64>,
 }
 
 /// The progress to commit for a move whose target is importing its volumes:
@@ -478,6 +485,36 @@ fn home_stated_off(record: &MoveRecord) -> bool {
         .as_ref()
         .and_then(|restore| restore.home_off.as_deref())
         == Some(record.source.0.as_str())
+}
+
+/// Whether `record` is a restore going on without its home's fence, on the
+/// operator's word that the home is powered off (#3265 review): the home
+/// hasn't reported `Fenced` for it. Such a home may be cut off rather than
+/// off, so a standby-protected app's restore waits out its writer lease
+/// before activating (#2114).
+pub fn skips_home_fence(record: &MoveRecord, reports: &BTreeSet<MoveReport>) -> bool {
+    record.is_restore()
+        && home_stated_off(record)
+        && !reports.contains(&MoveReport::Fenced {
+            id: record.id,
+            epoch: record.epoch,
+            node: record.source.clone(),
+        })
+}
+
+/// How much later than the noted end a restore's wait for its home's
+/// writer lease must end before the leader notes it again. The note is for
+/// people; a few seconds of a leader's rounds aren't worth a Raft entry.
+pub const LEASE_NOTE_SLACK_MS: u64 = 5_000;
+
+/// How much longer `record`'s home may hold its writer lease, if `record`
+/// must wait for it before activating: a restore that skips its home's
+/// fence, of an app under a lease, whose lease hasn't run out by this
+/// leader's count.
+fn lease_left_ms(record: &MoveRecord, context: &Context<'_>) -> Option<u64> {
+    context
+        .writer_lease_left_ms
+        .filter(|left| *left > 0 && skips_home_fence(record, context.reports))
 }
 
 /// The change that takes `record` one step further, if there is one.
@@ -714,6 +751,11 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         // transfer that keeps to the floor never reaches this.
         if waited > PREPARE_DEADLINE_MS || record_age / RECORD_CLOCK_MARGIN > PREPARE_DEADLINE_MS {
             let why = match record.phase {
+                MovePhase::StateReady if lease_left_ms(record, &context).is_some() => format!(
+                    "{}'s writer lease on {} never ran out: it kept being renewed, so {} isn't \
+                     powered off",
+                    record.source, record.replica, record.source
+                ),
                 MovePhase::Requested => format!("target {} never said it was ready", record.target),
                 MovePhase::Prepared => format!(
                     "source {} never confirmed {} stopped (its runtime still lists an instance: \
@@ -808,7 +850,27 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 node: record.target.clone(),
             }))
         .then(|| advance(MovePhase::StateReady)),
-        MovePhase::StateReady => Some(advance(MovePhase::ActivationAuthorised)),
+        // A home stated off but only cut off still holds its writer lease,
+        // and runs the app until it runs out: activating sooner would start
+        // a second writer (#2114). The leader checks the lease again, and
+        // refuses the home's renewals, as it writes the activation.
+        MovePhase::StateReady => match lease_left_ms(record, &context) {
+            Some(left) => {
+                let until_unix_ms = context.now_unix_ms.saturating_add(left);
+                let noted = record
+                    .restore
+                    .as_ref()
+                    .and_then(|restore| restore.writer_lease_until_unix_ms);
+                noted
+                    .is_none_or(|noted| until_unix_ms > noted.saturating_add(LEASE_NOTE_SLACK_MS))
+                    .then_some(MoveChange::WriterLeaseWait {
+                        id: record.id,
+                        epoch: record.epoch,
+                        until_unix_ms,
+                    })
+            }
+            None => Some(advance(MovePhase::ActivationAuthorised)),
+        },
         MovePhase::ActivationAuthorised => {
             if seen(MoveReport::Started {
                 id: record.id,
@@ -906,6 +968,7 @@ mod tests {
                 failure: None,
                 home_off: None,
                 app_stopped: false,
+                writer_lease_until_unix_ms: None,
             }),
             ..record(phase)
         }
@@ -924,6 +987,7 @@ mod tests {
             hashing: None,
             app_stopped: false,
             transfer: None,
+            writer_lease_left_ms: None,
         }
     }
 
@@ -949,7 +1013,8 @@ mod tests {
             MoveChange::Request { .. }
             | MoveChange::Progress { .. }
             | MoveChange::Alive { .. }
-            | MoveChange::Counted { .. } => None,
+            | MoveChange::Counted { .. }
+            | MoveChange::WriterLeaseWait { .. } => None,
         }
     }
 
@@ -1145,6 +1210,130 @@ mod tests {
             None,
             "only a restore reads that report"
         );
+    }
+
+    /// The same record with the wait for the home's lease noted to end at
+    /// `until`.
+    fn noted(mut record: MoveRecord, until: u64) -> MoveRecord {
+        if let Some(restore) = record.restore.as_mut() {
+            restore.writer_lease_until_unix_ms = Some(until);
+        }
+        record
+    }
+
+    /// #2115, #2114: a restore that goes on without its home's fence, on the
+    /// operator's word, holds before activation while the home may still
+    /// hold its writer lease. A home that's cut off rather than powered off
+    /// keeps its lease for up to a minute after its last renewal and runs
+    /// the app until then, so activating sooner starts a second writer.
+    /// The wait is noted once on the record for `relish move status`, then
+    /// the restore activates once the leader says the lease has run out.
+    #[test]
+    fn a_restore_on_the_operators_word_waits_out_the_homes_writer_lease() {
+        let none = BTreeSet::new();
+        let dead_home = |left| Context {
+            source: NodeHealth::Down,
+            writer_lease_left_ms: left,
+            ..context(&none, 50_000)
+        };
+        // Its home `a` was stated off and is down, and the target holds
+        // the unpacked copy.
+        let record = restore_home_off(MovePhase::StateReady);
+        match next(&record, dead_home(Some(42_000))) {
+            Some(MoveChange::WriterLeaseWait {
+                id, until_unix_ms, ..
+            }) => {
+                assert_eq!(id, MoveId(1));
+                assert_eq!(until_unix_ms, 92_000);
+            }
+            other => panic!("expected the wait to be noted: {other:?}"),
+        }
+        assert_eq!(
+            next(&noted(record.clone(), 92_000), dead_home(Some(42_000))),
+            None,
+            "noted once, then held"
+        );
+        assert_eq!(
+            next(&noted(record.clone(), 90_000), dead_home(Some(41_000))),
+            None,
+            "a wait within a few seconds of the note isn't noted again"
+        );
+        assert!(
+            matches!(
+                next(&noted(record.clone(), 60_000), dead_home(Some(42_000))),
+                Some(MoveChange::WriterLeaseWait {
+                    until_unix_ms: 92_000,
+                    ..
+                })
+            ),
+            "a wait that got longer (the home renewed, or a new leader counts from its \
+             takeover) is noted again"
+        );
+        assert_eq!(
+            to(next(&noted(record.clone(), 50_000), dead_home(Some(0)))),
+            Some(MovePhase::ActivationAuthorised),
+            "it activates once the lease has run out"
+        );
+        assert_eq!(
+            to(next(&record, dead_home(None))),
+            Some(MovePhase::ActivationAuthorised),
+            "an app with no writer lease has nothing to wait for"
+        );
+    }
+
+    /// A home that fenced the replica stopped the app itself, so its
+    /// restore has no lease to wait out, whatever the leader's count says.
+    #[test]
+    fn a_restore_whose_home_fenced_waits_for_no_lease() {
+        let fenced = BTreeSet::from([MoveReport::Fenced {
+            id: MoveId(1),
+            epoch: 4,
+            node: A.clone(),
+        }]);
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            writer_lease_left_ms: Some(42_000),
+            ..context(&fenced, 50_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::StateReady), stopped)),
+            Some(MovePhase::ActivationAuthorised)
+        );
+        let cold = Context {
+            writer_lease_left_ms: Some(42_000),
+            ..context(&fenced, 50_000)
+        };
+        assert_eq!(
+            to(next(&record(MovePhase::StateReady), cold)),
+            Some(MovePhase::ActivationAuthorised),
+            "a cold move's source always fences"
+        );
+    }
+
+    /// A home that keeps renewing its lease isn't powered off, whatever
+    /// the operator said: the restore never activates, and the deadline
+    /// cancels it saying so.
+    #[test]
+    fn a_restore_whose_home_keeps_renewing_is_cancelled_and_says_why() {
+        let none = BTreeSet::new();
+        let renewing = Context {
+            source: NodeHealth::Down,
+            writer_lease_left_ms: Some(75_000),
+            waited_ms: PREPARE_DEADLINE_MS + 1,
+            ..context(&none, PREPARE_DEADLINE_MS + 10_000)
+        };
+        let record = noted(
+            restore_home_off(MovePhase::StateReady),
+            PREPARE_DEADLINE_MS + 85_000,
+        );
+        match next(&record, renewing) {
+            Some(MoveChange::Cancel { reason, .. }) => {
+                assert!(reason.contains("a's writer lease"), "{reason}");
+                assert!(reason.contains("isn't powered off"), "{reason}");
+            }
+            other => panic!("expected a cancel: {other:?}"),
+        }
     }
 
     #[test]

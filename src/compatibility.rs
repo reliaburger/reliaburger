@@ -707,6 +707,10 @@ pub struct Compatibility {
 /// `MoveMode` gains `restore`, `MoveChange` gains `RestoreFailed` (state);
 /// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
 /// (protocol). All under this release's bump.
+/// A restore's wait for its home's writer lease (#2114): `RestoreSource`
+/// gains `writer_lease_until_unix_ms` (defaulted, left out when absent) and
+/// `MoveChange` gains `WriterLeaseWait` (state), in council state and `GET
+/// /v1/moves`. A 0.4.1 node can't apply the entry; under the same bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

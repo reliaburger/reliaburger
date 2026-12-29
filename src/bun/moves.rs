@@ -25,7 +25,8 @@ use crate::council::types::{CouncilResponse, RaftRequest};
 use crate::meat::NodeId;
 use crate::moves::node::MoveReport;
 use crate::moves::plan::{self, Course, HashingPace, ImportPace, NodeHealth};
-use crate::moves::{MoveId, MovePhase, MoveRecord};
+use crate::moves::writer_lease::WriterContacts;
+use crate::moves::{MoveId, MovePhase, MoveRecord, Replica};
 use crate::moves::{Transfer, TransferStage};
 use crate::mustard::membership::MembershipSnapshot;
 use crate::mustard::state::NodeState;
@@ -56,9 +57,19 @@ fn now_unix_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// One move the leader plans for: the record, the app's spec fingerprint,
-/// and where its replica is placed.
-type Planned = (MoveRecord, Option<String>, Option<NodeId>, bool);
+/// One move the leader plans for, as council state has it.
+#[derive(Debug, Clone)]
+struct Planned {
+    record: MoveRecord,
+    /// The app's spec fingerprint, or `None` when the app is gone.
+    fingerprint: Option<String>,
+    /// Where its replica is placed.
+    placed_on: Option<NodeId>,
+    /// Whether the app is stopped.
+    stopped: bool,
+    /// Whether its replica runs under a writer lease (#2114).
+    leased: bool,
+}
 
 /// When this leader first saw each move in its current phase, and each node
 /// down.
@@ -83,6 +94,12 @@ pub struct Watch {
     /// from the first move that names it.
     on_gossip: bool,
     down_after: Duration,
+    /// The restores this node is activating under a writer lease's wait.
+    /// Kept when this node stops leading ([`Watch::clear`]).
+    fences: LeaseFences,
+    /// The silence a writer lease's home must have had before such a
+    /// restore activates: the lease and its margin.
+    lease_bound: Duration,
 }
 
 /// One source's hashing as this leader has followed it.
@@ -234,6 +251,17 @@ impl Watch {
             watching_since: None,
             on_gossip: false,
             down_after,
+            fences: LeaseFences::default(),
+            lease_bound: crate::moves::writer_lease::SILENCE_BEFORE_FAILOVER,
+        }
+    }
+
+    /// The same watch, waiting `bound` instead of the writer lease and its
+    /// margin before a restore activates without its home's fence (tests).
+    pub fn with_lease_bound(self, bound: Duration) -> Self {
+        Self {
+            lease_bound: bound,
+            ..self
         }
     }
 
@@ -523,13 +551,121 @@ impl Watch {
 
     fn retain(&mut self, live: &[Planned]) {
         self.imports
-            .retain(|id, _| live.iter().any(|(record, _, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|planned| planned.record.id == *id));
         self.hashes
-            .retain(|id, _| live.iter().any(|(record, _, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|planned| planned.record.id == *id));
         self.since.retain(|(id, phase), _| {
             live.iter()
-                .any(|(record, _, _, _)| record.id == *id && record.phase == *phase)
+                .any(|planned| planned.record.id == *id && planned.record.phase == *phase)
         });
+    }
+}
+
+/// The restores this leader is activating without their home's fence, on
+/// the operator's word that the home is off, for apps under a writer lease
+/// (#2114).
+///
+/// A home that's cut off rather than powered off keeps its writer lease,
+/// and runs the app, for up to the lease after its last renewal. So such a
+/// restore activates only once the leader has granted the replica nothing
+/// for the lease and its margin, counted from its last grant or this
+/// leader's takeover, as a failover counts. The check and the start of
+/// refusing the home's renewals are one step under the contacts lock
+/// ([`WriterContacts::try_begin_failover`]); the refusals end once the
+/// activation's outcome is known ([`LeaseFences::settle`]).
+///
+/// It outlives the lead, unlike [`Watch`]'s move clocks: a replica whose
+/// renewals this node refuses keeps being refused until this node, leading
+/// again, reads how its activation ended. Renewals only reach a leader, so
+/// a follower's refusals turn nothing away.
+#[derive(Debug, Default)]
+pub struct LeaseFences {
+    activating: std::collections::BTreeMap<Replica, MoveId>,
+}
+
+impl LeaseFences {
+    /// How much longer `replica`'s home may hold its writer lease at
+    /// `now`, by this leader's count: `bound` (the lease and its margin)
+    /// less the replica's silence, or what's left of a recovered council's
+    /// `hold`, whichever is longer. Zero once this leader is activating it.
+    pub fn left(
+        &self,
+        contacts: &WriterContacts,
+        replica: &Replica,
+        now: Instant,
+        bound: Duration,
+        hold: Option<Duration>,
+    ) -> Duration {
+        if self.activating.contains_key(replica) {
+            return Duration::ZERO;
+        }
+        bound
+            .saturating_sub(contacts.silence(replica, now))
+            .max(hold.unwrap_or_default())
+    }
+
+    /// Start activating move `id` of `replica`: if its home's lease has
+    /// run out by this leader's count, refuse its renewals from here on and
+    /// return `Ok`; otherwise how much longer it may run. A replica this
+    /// leader is already activating (a write whose outcome it didn't learn)
+    /// goes ahead again: its renewals are still refused.
+    pub fn begin(
+        &mut self,
+        contacts: &mut WriterContacts,
+        replica: &Replica,
+        id: MoveId,
+        now: Instant,
+        bound: Duration,
+        hold: Option<Duration>,
+    ) -> Result<(), Duration> {
+        if self.activating.contains_key(replica) {
+            return Ok(());
+        }
+        if let Some(hold) = hold.filter(|hold| !hold.is_zero()) {
+            return Err(hold);
+        }
+        if !contacts.try_begin_failover(replica, now, bound) {
+            return Err(self
+                .left(contacts, replica, now, bound, None)
+                .max(Duration::from_millis(1)));
+        }
+        self.activating.insert(replica.clone(), id);
+        Ok(())
+    }
+
+    /// The council answered the activation of `replica`'s move: applied
+    /// or refused, either way known. Its renewals are answered again, from
+    /// where the council now places it.
+    pub fn finish(&mut self, contacts: &mut WriterContacts, replica: &Replica, now: Instant) {
+        if self.activating.remove(replica).is_some() {
+            contacts.finish_failover(replica, now);
+        }
+    }
+
+    /// End the refusals of every replica whose move has left `StateReady`
+    /// in committed state, or is gone: it activated, or it was cancelled,
+    /// and either is final. One still `StateReady` stays refused, and its
+    /// activation is written again.
+    pub fn settle(
+        &mut self,
+        contacts: &mut WriterContacts,
+        phases: &std::collections::BTreeMap<MoveId, MovePhase>,
+        now: Instant,
+    ) {
+        let settled: Vec<Replica> = self
+            .activating
+            .iter()
+            .filter(|(_, id)| phases.get(id) != Some(&MovePhase::StateReady))
+            .map(|(replica, _)| replica.clone())
+            .collect();
+        for replica in settled {
+            self.finish(contacts, &replica, now);
+        }
+    }
+
+    /// Whether this leader is activating `replica`'s restore.
+    pub fn activating(&self, replica: &Replica) -> bool {
+        self.activating.contains_key(replica)
     }
 }
 
@@ -703,7 +839,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
         clocks.clear();
         return;
     }
-    let (live, cordoned, retired) = council
+    let (live, cordoned, retired, phases, recovered) = council
         .read_desired(|desired| {
             let live: Vec<Planned> = desired
                 .moves
@@ -717,10 +853,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                             .is_some_and(|latest| latest.id == record.id)
                 })
                 .map(|record| {
-                    let fingerprint = desired
-                        .apps
-                        .get(&record.replica.app)
-                        .map(crate::meat::deploy_types::rollout_fingerprint);
+                    let spec = desired.apps.get(&record.replica.app);
                     let placed_on = desired
                         .scheduling
                         .get(&record.replica.app)
@@ -730,13 +863,23 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                                 .find(|placement| placement.ordinal == record.replica.ordinal)
                         })
                         .map(|placement| placement.node_id.clone());
-                    let stopped = desired.stopped_apps.contains(&record.replica.app);
-                    (record.clone(), fingerprint, placed_on, stopped)
+                    Planned {
+                        record: record.clone(),
+                        fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
+                        placed_on,
+                        stopped: desired.stopped_apps.contains(&record.replica.app),
+                        leased: spec.is_some_and(crate::moves::writer_lease::standby_protected),
+                    }
                 })
                 .collect();
             let involved: BTreeSet<String> = live
                 .iter()
-                .flat_map(|(record, _, _, _)| [record.source.0.clone(), record.target.0.clone()])
+                .flat_map(|planned| {
+                    [
+                        planned.record.source.0.clone(),
+                        planned.record.target.0.clone(),
+                    ]
+                })
                 .collect();
             let cordoned: BTreeSet<String> = involved
                 .iter()
@@ -748,17 +891,21 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                 .filter(|node| desired.security_state.crl.retired_nodes.contains_key(*node))
                 .cloned()
                 .collect();
-            (live, cordoned, retired)
+            let phases: std::collections::BTreeMap<MoveId, MovePhase> = desired
+                .moves
+                .records
+                .iter()
+                .map(|(id, record)| (*id, record.phase))
+                .collect();
+            (live, cordoned, retired, phases, desired.recovered_council)
         })
         .await;
-    let records: Vec<MoveRecord> = live
-        .iter()
-        .map(|(record, _, _, _)| record.clone())
-        .collect();
+    let records: Vec<MoveRecord> = live.iter().map(|planned| planned.record.clone()).collect();
     clocks.retain(&live);
     let now = Instant::now();
     let mut health_of = std::collections::BTreeMap::new();
-    for (record, _, _, _) in &live {
+    for planned in &live {
+        let record = &planned.record;
         for node in [&record.source, &record.target] {
             if health_of.contains_key(node) {
                 continue;
@@ -777,12 +924,44 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
     }
     let health = |node: &NodeId| health_of.get(node).copied().unwrap_or(NodeHealth::Up);
     let unix_now = now_unix_ms();
-    let changes: Vec<_> = {
+    // What's left of each leased replica's writer lease, read once under
+    // the contacts lock, after ending the refusals of activations the
+    // council has since settled.
+    let leases_left: std::collections::BTreeMap<MoveId, u64> = {
+        let mut contacts = council.writer_contacts().lock().await;
+        contacts.observe_term(council.current_term(), now);
+        clocks.fences.settle(&mut contacts, &phases, now);
+        let hold = contacts.recovery_hold(recovered.as_ref(), now);
+        live.iter()
+            .filter(|planned| planned.leased)
+            .map(|planned| {
+                let left = clocks.fences.left(
+                    &contacts,
+                    &planned.record.replica,
+                    now,
+                    clocks.lease_bound,
+                    hold,
+                );
+                (
+                    planned.record.id,
+                    u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+                )
+            })
+            .collect()
+    };
+    let (changes, fenced_activations): (Vec<_>, BTreeSet<MoveId>) = {
         let mut reports = council.move_reports().lock().await;
         prune_reports(&mut reports, &records);
         clocks.observe_reports(&records, &reports, now);
-        live.iter()
-            .filter_map(|(record, fingerprint, placed_on, stopped)| {
+        let fenced_activations = live
+            .iter()
+            .filter(|planned| planned.leased && plan::skips_home_fence(&planned.record, &reports))
+            .map(|planned| planned.record.id)
+            .collect();
+        let changes = live
+            .iter()
+            .filter_map(|planned| {
+                let record = &planned.record;
                 let waited_ms = clocks
                     .waited(record, now)
                     .as_millis()
@@ -792,37 +971,94 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                     record,
                     plan::Context {
                         reports: &reports,
-                        spec_fingerprint: fingerprint.as_deref(),
-                        placed_on: placed_on.as_ref(),
+                        spec_fingerprint: planned.fingerprint.as_deref(),
+                        placed_on: planned.placed_on.as_ref(),
                         source: health(&record.source),
                         target: health(&record.target),
                         waited_ms,
                         now_unix_ms: unix_now,
                         import: clocks.pace(record.id),
                         hashing: clocks.hashing(record.id, now),
-                        app_stopped: *stopped,
+                        app_stopped: planned.stopped,
                         transfer: clocks.transfer(record.id, now, unix_now),
+                        writer_lease_left_ms: leases_left.get(&record.id).copied(),
                     },
                 )
             })
-            .collect()
+            .collect();
+        (changes, fenced_activations)
     };
     for change in changes {
         let described = describe(&change);
-        match council
-            .write_within(Duration::from_secs(3), RaftRequest::Move(Box::new(change)))
-            .await
+        // An activation that skips a leased home's fence waits for its
+        // lease, and refuses its renewals from the check until the outcome
+        // is known (#2114).
+        let fenced = match &change {
+            crate::moves::MoveChange::Advance {
+                id,
+                to: MovePhase::ActivationAuthorised,
+                ..
+            } if fenced_activations.contains(id) => records
+                .iter()
+                .find(|record| record.id == *id)
+                .map(|record| record.replica.clone()),
+            _ => None,
+        };
+        if let Some(replica) = &fenced
+            && let Err(left) =
+                begin_fenced_activation(council, clocks, &change, replica, recovered.as_ref()).await
         {
+            crate::diag!(
+                "moves: {described} waits {}s more for the home's writer lease on {replica} to \
+                 run out",
+                left.as_secs().max(1)
+            );
+            continue;
+        }
+        let written = council
+            .write_within(Duration::from_secs(3), RaftRequest::Move(Box::new(change)))
+            .await;
+        if let Some(replica) = &fenced
+            && written.is_ok()
+        {
+            let mut contacts = council.writer_contacts().lock().await;
+            clocks.fences.finish(&mut contacts, replica, Instant::now());
+        }
+        match written {
             Ok(CouncilResponse::Refused { reason }) => {
                 crate::diag!("moves: refused {described}: {reason}");
             }
             Ok(_) => crate::diag!("moves: {described}"),
             Err(error) => {
+                // An activation whose outcome isn't known keeps refusing
+                // the home's renewals until a later round reads it.
                 crate::diag!("moves: could not write {described}: {error}");
                 return;
             }
         }
     }
+}
+
+/// Check, under the contacts lock, that the home's writer lease on
+/// `replica` has run out by this leader's count, and start refusing its
+/// renewals; otherwise how much longer it may run.
+async fn begin_fenced_activation(
+    council: &CouncilNode,
+    clocks: &mut Watch,
+    change: &crate::moves::MoveChange,
+    replica: &Replica,
+    recovered: Option<&crate::moves::writer_lease::RecoveredCouncil>,
+) -> Result<(), Duration> {
+    let crate::moves::MoveChange::Advance { id, .. } = change else {
+        return Ok(());
+    };
+    let now = Instant::now();
+    let mut contacts = council.writer_contacts().lock().await;
+    contacts.observe_term(council.current_term(), now);
+    let hold = contacts.recovery_hold(recovered, now);
+    clocks
+        .fences
+        .begin(&mut contacts, replica, *id, now, clocks.lease_bound, hold)
 }
 
 fn describe(change: &crate::moves::MoveChange) -> String {
@@ -842,6 +1078,12 @@ fn describe(change: &crate::moves::MoveChange) -> String {
             "{id}: {:?}, {} bytes and {} entries",
             transfer.stage, transfer.bytes, transfer.entries
         ),
+        MoveChange::WriterLeaseWait {
+            id, until_unix_ms, ..
+        } => format!(
+            "{id} waits, before it activates, for its home's writer lease to run out (at \
+             {until_unix_ms} ms)"
+        ),
         MoveChange::Cancel { id, reason, .. } => format!("{id} cancelled: {reason}"),
         MoveChange::RestoreFailed {
             id, code, reason, ..
@@ -858,6 +1100,138 @@ mod tests {
     use super::*;
     use crate::meat::types::AppId;
     use crate::moves::{MoveMode, Replica};
+
+    fn db() -> Replica {
+        Replica {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+        }
+    }
+
+    const BOUND: Duration = crate::moves::writer_lease::SILENCE_BEFORE_FAILOVER;
+
+    /// #2114: a restore that skips its home's fence activates only once
+    /// the home has gone the lease and its margin without a grant, counted
+    /// from its last one, and from the check on every renewal is refused,
+    /// as a failover's are, until the activation's outcome is known.
+    #[test]
+    fn a_fenced_activation_waits_out_the_lease_and_its_margin_and_then_refuses_renewals() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        assert!(contacts.record(&db(), start), "the home's last renewal");
+        let mut fences = LeaseFences::default();
+        let ten = start + Duration::from_secs(10);
+        assert_eq!(
+            fences.left(&contacts, &db(), ten, BOUND, None),
+            BOUND - Duration::from_secs(10)
+        );
+        assert_eq!(
+            fences.begin(&mut contacts, &db(), MoveId(1), ten, BOUND, None),
+            Err(BOUND - Duration::from_secs(10))
+        );
+        assert!(
+            !contacts.failing_over(&db()),
+            "a refused start refuses nothing"
+        );
+        let done = start + BOUND;
+        assert_eq!(
+            fences.left(&contacts, &db(), done, BOUND, None),
+            Duration::ZERO
+        );
+        assert_eq!(
+            fences.begin(&mut contacts, &db(), MoveId(1), done, BOUND, None),
+            Ok(())
+        );
+        assert!(contacts.failing_over(&db()));
+        assert!(
+            !contacts.record(&db(), done),
+            "the home's renewal is refused while the activation commits"
+        );
+        assert!(fences.activating(&db()));
+        assert_eq!(
+            fences.begin(&mut contacts, &db(), MoveId(1), done, BOUND, None),
+            Ok(()),
+            "an activation whose write was lost is written again"
+        );
+        fences.finish(&mut contacts, &db(), done);
+        assert!(!contacts.failing_over(&db()));
+        assert!(!fences.activating(&db()));
+    }
+
+    /// A leader that took over has granted nothing, so it counts the
+    /// home's silence from its takeover: never sooner than a leader with
+    /// full memory would.
+    #[test]
+    fn a_new_leader_counts_the_homes_silence_from_its_takeover() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        contacts.record(&db(), start);
+        let takeover = start + Duration::from_secs(70);
+        contacts.observe_term(4, takeover);
+        let fences = LeaseFences::default();
+        assert_eq!(
+            fences.left(
+                &contacts,
+                &db(),
+                takeover + Duration::from_secs(30),
+                BOUND,
+                None
+            ),
+            BOUND - Duration::from_secs(30)
+        );
+    }
+
+    /// A recovered council can't know what the lost one granted, so its
+    /// hold counts too (#3285).
+    #[test]
+    fn a_recovered_councils_hold_delays_a_fenced_activation() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        let mut fences = LeaseFences::default();
+        let silent = start + BOUND;
+        let hold = Some(Duration::from_secs(25));
+        assert_eq!(
+            fences.left(&contacts, &db(), silent, BOUND, hold),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            fences.begin(&mut contacts, &db(), MoveId(1), silent, BOUND, hold),
+            Err(Duration::from_secs(25))
+        );
+        assert!(!contacts.failing_over(&db()));
+    }
+
+    /// The refusals end once committed state says how the activation
+    /// ended: it activated, or the restore was cancelled or forgotten. A
+    /// restore still `StateReady` (its write was lost) keeps them.
+    #[test]
+    fn a_fenced_activation_is_settled_from_committed_state() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        let mut fences = LeaseFences::default();
+        // Each finish counts as a grant, so each round starts a bound later.
+        let mut silent = start;
+        for (phase, settled) in [
+            (Some(MovePhase::StateReady), false),
+            (Some(MovePhase::ActivationAuthorised), true),
+            (Some(MovePhase::Cancelled), true),
+            (None, true),
+        ] {
+            silent += BOUND;
+            fences
+                .begin(&mut contacts, &db(), MoveId(1), silent, BOUND, None)
+                .unwrap();
+            let phases = phase.map(|phase| (MoveId(1), phase)).into_iter().collect();
+            fences.settle(&mut contacts, &phases, silent);
+            assert_eq!(!contacts.failing_over(&db()), settled, "{phase:?}");
+            assert_eq!(!fences.activating(&db()), settled, "{phase:?}");
+            fences.finish(&mut contacts, &db(), silent);
+        }
+    }
 
     fn record(id: u64) -> MoveRecord {
         MoveRecord {
@@ -1215,6 +1589,7 @@ mod tests {
                 hashing: clocks.hashing(moving.id, now),
                 app_stopped: false,
                 transfer: seen,
+                writer_lease_left_ms: None,
             },
         )
     }

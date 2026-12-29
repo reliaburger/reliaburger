@@ -129,6 +129,14 @@ pub struct RestoreSource {
     /// stopped app stays stopped after its restore; the operator starts it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_stopped: bool,
+    /// When the home's writer lease has run out by the leader's count, in
+    /// milliseconds since the Unix epoch on the leader's clock, while a
+    /// restore of a standby-protected app that skips its home's fence
+    /// waits for it before activating (#2114): a home that's cut off
+    /// rather than powered off runs the app until then. For people to
+    /// read (`relish move status`); the leader decides from its own count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_lease_until_unix_ms: Option<u64>,
 }
 
 /// One volume of a restore, and the archive it comes back from.
@@ -648,6 +656,18 @@ pub enum MoveChange {
         epoch: u64,
         /// How far it is.
         transfer: Transfer,
+    },
+    /// Note that a restore waits, before activating, for its home's writer
+    /// lease to run out, at `until_unix_ms` by the leader's clock (#2114),
+    /// for people to read. Applies only to a restore at `epoch` that
+    /// hasn't activated, and doesn't move `changed_at`.
+    WriterLeaseWait {
+        /// The move.
+        id: MoveId,
+        /// The epoch the leader saw it at.
+        epoch: u64,
+        /// When the lease has run out, by the leader's count.
+        until_unix_ms: u64,
     },
     /// Take a move one phase further, on evidence the leader holds. Applies
     /// only to the move at `epoch`, and only from the phase before `to`;
@@ -1177,6 +1197,25 @@ impl Moves {
                     record.imported_entries = 0;
                 }
                 record.transfer = Some(*transfer);
+                Ok(Applied::Recorded(*id))
+            }
+            MoveChange::WriterLeaseWait {
+                id,
+                epoch,
+                until_unix_ms,
+            } => {
+                let record = self.records.get_mut(id).ok_or(MoveRefusal::NoMove(*id))?;
+                if record.epoch != *epoch || record.phase.activated() || record.phase.is_finished()
+                {
+                    return Ok(Applied::Unchanged);
+                }
+                let Some(restore) = record.restore.as_mut() else {
+                    return Ok(Applied::Unchanged);
+                };
+                if restore.writer_lease_until_unix_ms == Some(*until_unix_ms) {
+                    return Ok(Applied::Unchanged);
+                }
+                restore.writer_lease_until_unix_ms = Some(*until_unix_ms);
                 Ok(Applied::Recorded(*id))
             }
             MoveChange::Alive {

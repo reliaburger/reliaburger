@@ -84,6 +84,10 @@ pub struct AppView<'a> {
     pub home: Option<(&'a NodeId, u32, u64)>,
     /// Its standby record, if it has one.
     pub record: Option<&'a StandbyRecord>,
+    /// Whether the replica's ownership at `home`'s epoch came from a
+    /// restore (#2115): its volume is the archive's, not a descendant of
+    /// any cut the standby holds, so the next send is a full seed.
+    pub restored: bool,
 }
 
 /// The label key that names a failure domain for this app, if it names one.
@@ -346,7 +350,13 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     if node == home {
         // The replica landed on its own standby (a failover, or a move):
         // its old home is the natural standby, and the last cut both hold
-        // spares a full send.
+        // spares a full send. Not after a restore: the volume is the
+        // archive's now, and descends from no cut either node holds.
+        let why = if app.restored {
+            format!("the app was restored onto {node}, its standby")
+        } else {
+            format!("the app now runs on {node}, its standby")
+        };
         let old_home = &record.home;
         if old_home != home
             && cluster
@@ -354,13 +364,10 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
                 .get(old_home)
                 .is_some_and(|candidate| eligible(candidate, spec, cluster))
         {
-            return Some(assign(
-                old_home.clone(),
-                record.last_cut.clone(),
-                Some(format!("the app now runs on {node}, its standby")),
-            ));
+            let base = (!app.restored).then(|| record.last_cut.clone()).flatten();
+            return Some(assign(old_home.clone(), base, Some(why)));
         }
-        return replace(Some(format!("the app now runs on {node}, its standby")));
+        return replace(Some(why));
     }
     if let Some(why) = cannot_keep(node, spec, cluster) {
         return replace(Some(why));
@@ -368,7 +375,12 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     if &record.home != home || record.ordinal != ordinal || record.epoch != epoch {
         // The replica moved, or its ownership changed hands: the same node
         // re-seeds from the replica as it is now.
-        let why = if &record.home != home {
+        let why = if app.restored {
+            format!(
+                "the app was restored onto {home} (its home was {})",
+                record.home
+            )
+        } else if &record.home != home {
             format!("the app moved from {} to {home}", record.home)
         } else {
             format!(
@@ -457,6 +469,7 @@ mod tests {
                 spec: Some(spec),
                 home: Some((&home, 0, epoch)),
                 record: standbys.get(&db()),
+                restored: false,
             },
             cluster,
             now,
@@ -914,6 +927,116 @@ mod tests {
         );
     }
 
+    /// A standby holding cut `g1-1` of `db`, homed on `a`, held on `b`.
+    fn standby_with_a_cut(view: &ClusterView) -> Standbys {
+        let spec = spec("");
+        let mut standbys = Standbys::default();
+        settle(&spec, "a", view, &mut standbys, 1).unwrap();
+        standbys
+            .apply(
+                &StandbyChange::Cut {
+                    app: db(),
+                    generation: 1,
+                    node: node("b"),
+                    cut: StandbyCut {
+                        name: "g1-1".into(),
+                        sequence: 1,
+                        taken_at_unix_ms: 1,
+                        recorded_at_unix_ms: 0,
+                        epoch: 0,
+                        bytes: 1,
+                    },
+                    at_unix_ms: 1,
+                },
+                &StandbyAdmission {
+                    has_standby: true,
+                    placed_on: Some(node("a")),
+                    epoch: 0,
+                },
+            )
+            .unwrap();
+        standbys
+    }
+
+    /// #2115: a replica restored onto its own standby gets its old home
+    /// as the new standby, as a failover does, but seeded in full: its
+    /// volume is the archive's, and descends from no cut either node holds.
+    #[test]
+    fn a_replica_restored_onto_its_standby_reseeds_its_old_home_in_full() {
+        let mut view = three();
+        view.held.insert(node("a"), 5);
+        let standbys = standby_with_a_cut(&view);
+        let restored_home = node("b");
+        let change = next(
+            AppView {
+                app: &db(),
+                spec: Some(&spec("")),
+                home: Some((&restored_home, 0, 1)),
+                record: standbys.get(&db()),
+                restored: true,
+            },
+            &view,
+            2,
+        );
+        match change {
+            Some(StandbyChange::Assign {
+                home,
+                node: held,
+                base,
+                reason,
+                ..
+            }) => {
+                assert_eq!((home, held), (node("b"), node("a")));
+                assert_eq!(base, None, "no base: the restored volume has no common cut");
+                assert!(
+                    reason.as_deref().unwrap_or("").contains("restored onto b"),
+                    "{reason:?}"
+                );
+            }
+            other => panic!("expected a new standby: {other:?}"),
+        }
+    }
+
+    /// #2115: a replica restored onto another node is the standby's new
+    /// home: the same standby re-seeds from it in full, and says why.
+    #[test]
+    fn a_replica_restored_onto_another_node_rehomes_its_standby() {
+        let view = three();
+        let standbys = standby_with_a_cut(&view);
+        let restored_home = node("c");
+        let change = next(
+            AppView {
+                app: &db(),
+                spec: Some(&spec("")),
+                home: Some((&restored_home, 0, 1)),
+                record: standbys.get(&db()),
+                restored: true,
+            },
+            &view,
+            2,
+        );
+        match change {
+            Some(StandbyChange::Assign {
+                home,
+                node: held,
+                base,
+                reason,
+                ..
+            }) => {
+                assert_eq!((home, held), (node("c"), node("b")));
+                assert_eq!(base, None);
+                assert!(
+                    reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("restored onto c (its home was a)"),
+                    "{reason:?}"
+                );
+            }
+            other => panic!("expected the standby re-homed: {other:?}"),
+        }
+    }
+
     #[test]
     fn an_unplaced_app_keeps_its_standby_and_a_dropped_one_is_cleared() {
         let spec = spec("");
@@ -948,6 +1071,7 @@ mod tests {
             spec: Some(&spec),
             home: None,
             record: record.as_ref(),
+            restored: false,
         };
         assert_eq!(next(unplaced, &three(), 7), None);
         let mut plain = spec.clone();
@@ -967,6 +1091,7 @@ mod tests {
             spec: Some(&plain),
             home: Some((&node("a"), 0, 0)),
             record: None,
+            restored: false,
         };
         assert_eq!(next(never, &three(), 7), None);
     }
