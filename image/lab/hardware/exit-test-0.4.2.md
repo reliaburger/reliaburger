@@ -1,13 +1,13 @@
 # The 0.4.2 exit test on real machines (run sheet)
 
-**Draft of 28 December 2026. Nothing here has been run**, on QEMU, on the
-Wyses or anywhere else. `workloads/exit-test.toml` has never been applied,
-and the commands were written from the 0.4.2 plan, the manual on the
-failover, restore and rehearsal branches, and the soak's failover lane
-(#3304), not from a cluster. It can't run until failover (#3292), restore
-(#3265) and rehearsals (#3278) are on the train. Check each command against
-`relish manual` on the build under test, and correct this sheet from the
-first run.
+**Written 28 December 2026, checked against the train on 29 December.
+Nothing here has been run**, on QEMU, on the Wyses or anywhere else.
+`workloads/exit-test.toml` has never been applied, and the commands were
+written from the 0.4.2 plan, the manual as it stands on `release-0-4-2` and
+the soak's failover lane (#3304), not from a cluster. Failover (#3292),
+restore (#3265) and rehearsals (#3278) are on the train, so it can run.
+Check each command against `relish manual` on the build under test, and
+correct this sheet from the first run.
 
 It runs after `run-lab.sh`'s `claim` step, from the lab folder, beside the
 [hardware lane](../README.md#9-the-hardware-lane). Once it has passed by
@@ -43,13 +43,17 @@ the QEMU lab first: the same steps, with the differences marked.
 | Old home is the standby again, with a current copy | 420 s after power returns | the soak lane's limit |
 | Lines the old home wrote after the failover was decided | 0 | "no second writer" |
 | A cut-off home stops writing | within 60 s of its last lease renewal | the writer lease |
+| A restore with `--node-is-off` activates | no sooner than 80 s after the home's last lease grant | the lease and its margin (#3331) |
 
 ## What it needs
 
 - **Image:** an appliance build of `release-0-4-2` with the whole train on
-  it: standby copies (#3259, #3268, #3288), the writer lease (#3263, #3277,
-  #3291, #3293), failover (#3292), restore (#3265, #3311) and rehearsals
-  (#3278). Until those merge there is nothing to run.
+  it: standby copies (#3259, #3268, #3288, #3298), the writer lease (#3263,
+  #3277, #3291, #3293), failover (#3292), restore (#3265, #3311),
+  rehearsals (#3278), file owners kept across a move and a failover (#3332,
+  #3333), no empty volume in place of a moved one (#3322) and the restore
+  that waits out the lease (#3331). Write down which of these the build
+  has: a step that depends on one that's missing is marked.
 - **relish** from the same commit, with the admin token the claim leaves.
 - **Three nodes, installed and claimed.** QEMU: sections 1 to 4 of the
   [lab's README](../README.md) (five nodes are fine; use three). Wyses:
@@ -62,6 +66,14 @@ the QEMU lab first: the same steps, with the differences marked.
   `AWS_ALLOW_HTTP`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
   `AWS_SECRET_ACCESS_KEY`). A `file://` destination on one node won't do:
   the restore's target has to read the archive.
+- **Snapshots that upload, on every node.** Archives come from the node's
+  snapshot schedule, not from the app: each node's `node.toml` needs
+  `[storage.snapshots]` with `upload_url = "s3://BUCKET/volumes"` and a
+  short `interval_secs` (300 for this run), and `[security]
+  master_key_path`, the same key on all three. A node without the master
+  key snapshots but uploads nothing, and can't open an archive as a
+  restore's target (`no_master_key`). Set this before step 1 and restart
+  Bun on each node.
 - **Internet for the nodes**, to pull `postgres:17` (about 150 MB a node
   that runs or stands by for it).
 - **Hands (Wyses only):** three moments, each a few seconds: pull a power
@@ -104,15 +116,18 @@ cp $H/workloads/exit-test.toml $E/ex.toml && ./relish apply -f $E/ex.toml --wait
 # the writer: one row a second, an "ack" only for a row the database confirmed
 ( n=0; while :; do n=$((n+1)); if ./relish exec ex-db -- psql -U postgres -tAc "insert into t(n) values ($n) returning n" >/dev/null 2>&1; then echo "$(now) ack $n"; else echo "$(now) fail $n"; n=$((n-1)); fi; sleep 1; done ) >> $E/10-db-writer.log &
 echo $! > $E/.writer.pid
-until ./relish inspect ex-db | grep -q 'Standby:.*copy'; do sleep 10; done; ./relish inspect ex-db | tee $E/02-inspect-db.txt
-until ./relish inspect ex-ledger | grep -q 'Standby:.*copy'; do sleep 10; done; ./relish inspect ex-ledger | tee $E/02-inspect-ledger.txt
+# "copy 2m 10s old", not "seeding its first copy for ..."
+until ./relish inspect ex-db | grep -q 'Standby:.*standby on .*copy .* old'; do sleep 10; done; ./relish inspect ex-db | tee $E/02-inspect-db.txt
+until ./relish inspect ex-ledger | grep -q 'Standby:.*standby on .*copy .* old'; do sleep 10; done; ./relish inspect ex-ledger | tee $E/02-inspect-ledger.txt
 ./relish volumes | tee $E/02-volumes.txt
 ```
 
 Write down, from `inspect`: **HOME** (where `ex-db` runs), **STANDBY** (its
 standby) and **THIRD**. If `ex-ledger` has a different home, note it; step 5
 uses it. Go on only when both apps show a copy younger than their
-`max_loss`, and the resilience line says the standby brings the app back:
+`max_loss`, and the `Node loss:` lines say what HOME's death would do. With
+#3314 on the build they name the standby the app fails over onto and the
+most it loses; without it they only say the app stops serving:
 
 ```sh
 ./relish inspect ex-db | grep -i 'if .* dies' | tee $E/03-prediction.txt
@@ -161,6 +176,10 @@ shows `ack` lines again. Then:
   above `max(n)` would mean the new home has rows it shouldn't.
 - *Decided by the leader:* the timeline says so, and nobody ran `relish
   volumes failover`.
+- *Started on the copy, not on nothing:* the row count is the copy's, never
+  0. An `ex-db` that came up with an empty table had its volume created
+  fresh in place of the standby's copy (#3320): stop and record it. With
+  #3322 on the build the new home refuses to start until the copy is there.
 
 ## 3. HOME comes back (10 min)
 
@@ -172,7 +191,7 @@ echo "$(now) POWER BACK" | tee $E/30-power-back.txt
   power lead back in (H).
 
 ```sh
-until ./relish inspect ex-db | grep -q "Standby:.*<HOME>.*copy"; do echo "--- $(now)"; ./relish inspect ex-db | grep -E 'Standby|Failover'; sleep 10; done 2>&1 | tee $E/31-rejoin.txt
+until ./relish inspect ex-db | grep -q "Standby:.*standby on <HOME>.*copy .* old"; do echo "--- $(now)"; ./relish inspect ex-db | grep -E 'Standby|Failover'; sleep 10; done 2>&1 | tee $E/31-rejoin.txt
 { ./relish nodes; ./relish volumes; ./relish move status; ./relish wtf; ./relish timeline --app ex-db; } 2>&1 | tee $E/32-after-rejoin.txt
 ```
 
@@ -182,7 +201,9 @@ until ./relish inspect ex-db | grep -q "Standby:.*<HOME>.*copy"; do echo "--- $(
   420 s of `30-power-back.txt`;
 - HOME never started the app: `relish apps` shows one instance, on STANDBY;
 - `relish volumes` lists HOME's old copy kept aside
-  (`….move-tombstone-m<N>-e<epoch>`).
+  (`<volume>.move-tombstone-<id>-e<epoch>`). A failover's old copy may hold
+  the rows the failover lost, so nothing removes it but `relish volumes
+  delete`.
 
 ## 4. No second writer, from the data (5 min)
 
@@ -247,11 +268,12 @@ S <address of LHOME> 'find /var/lib/reliaburger -path "*ex-ledger*" -name ledger
 
 ## 6. Restore from an archive onto another node (10 min)
 
-Needs the object store. `<URL>` is `s3://BUCKET/volumes`, and the laptop's
-`relish` needs the same `AWS_*` settings as the nodes. The snapshot has to
-reach the bucket before the restore: give `ex-db` the snapshot destination
-from `relish manual images-and-volumes` on the build under test, and wait
-for the list to show the archive.
+Needs the object store and the nodes' snapshot schedule from "What it
+needs". `<URL>` is `s3://BUCKET/volumes`, and the laptop's `relish` needs
+the same `AWS_*` settings as the nodes. The snapshot has to reach the bucket
+before the restore: the node uploads on its next sweep, so wait up to
+`interval_secs` for the list to show an archive taken after the snapshot
+below.
 
 ```sh
 ./relish snapshot create ex-db --volume /var/lib/postgresql/data --name exit-042 2>&1 | tee $E/60-snapshot.txt
@@ -265,10 +287,13 @@ kill $(cat $E/.writer.pid)                                                      
 { ./relish inspect ex-db; ./relish volumes; ./relish timeline --app ex-db; } 2>&1 | tee $E/64-after-restore.txt
 ```
 
-**Read off:** `ex-db` runs on THIRD; the row count is the snapshot's (at or
-just under `61-rows-before.txt`: rows written between the snapshot and the
-stop are not in it); the old home's volume is kept aside, not deleted; the
-standby starts a fresh copy of the new volume and `inspect` says so.
+**Read off:** the restore completes with the app still stopped (`relish move
+status` says to apply it again), and the apply starts it on THIRD; the row
+count is the archive's (at or just under `61-rows-before.txt`: rows written
+between the snapshot and the stop are not in it); the old home's volume is
+kept aside, not deleted; the standby seeds a whole new copy of the restored
+volume and `inspect` says so. The app was stopped and its home alive, so
+this restore waits for no lease.
 
 ## 7. Rehearse the archive (5 min)
 
@@ -313,5 +338,16 @@ the measured value, plus:
   `failover = "manual"` on `ex-ledger` would cover it: cut the power, wait
   for `relish wtf` to say `failover-withheld`, run the command, expect it to
   refuse until the lease has run out and then succeed.
+- **A restore of a running app whose home is powered off** (`relish
+  snapshot restore ex-db --from <URL> --to <THIRD> --node-is-off <HOME>`,
+  with `failover = "manual"` so the leader doesn't fail over first). One
+  run would cover it: cut HOME's power, run the command, and expect it to
+  wait in `requested` until gossip has called HOME dead for 30 s, then, with
+  #3331 on the build, to hold before activation until HOME has gone 80 s
+  without a lease grant (`relish move status` says how long is left). A
+  HOME that is cut off rather than off can't renew either, so the same wait
+  ends the same way, and its own lease has stopped the app by then. Only a
+  HOME that still reaches the leader keeps renewing: the restore is then
+  cancelled after 10 minutes, saying HOME isn't powered off.
 - **Losing every machine**: the clean-machine drill (#3307) has its own
   script and record.
