@@ -1,0 +1,10 @@
+  cr-files: public.ecr.aws/docker/library/busybox:1.37 → sha256:5b0da975d434... (from the registry)
+  cr-pg: public.ecr.aws/docker/library/postgres:17-alpine → sha256:84962f84a57f... (from the registry)
+  cr-redis: public.ecr.aws/docker/library/redis:7-alpine → sha256:7f7d30b7fdd0... (from the registry)
+  app cr-files: committed to the cluster
+  app cr-pg: committed to the cluster
+  app cr-redis: committed to the cluster
+applied 3 app(s); the scheduler places them now (watch with `relish apps`)
+  cr-one: public.ecr.aws/docker/library/busybox:1.37 → sha256:5b0da975d434... (from the registry)
+  app cr-one: committed to the cluster
+applied 1 app(s); the scheduler places them now (watch with `relish apps`)

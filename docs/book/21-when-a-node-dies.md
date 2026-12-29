@@ -3,8 +3,8 @@
 <!-- Draft: written PR by PR through 0.4.2 (#2114, #2115). Spike F1 added the
 opening and the writer lease's design; group 4's first PR adds the lease in
 the product and the paused-VM measurement; group 3 adds the standby copy and
-group 2 restore onto any node; group 5 recovery rehearsals. Failover follows
-with its group. -->
+group 2 restore onto any node; group 7 the clean-machine restore; group 5
+recovery rehearsals. Failover follows with its group. -->
 
 The PostgreSQL on node-3 was doing fine until somebody tripped over node-3's
 power lead. Now what?
@@ -1439,6 +1439,136 @@ applying the app starts it there on the archive's data, and the old home keeps
 its copy as a tombstone. `make test-linux` runs the target half as root onto
 a Btrfs subvolume with a quota, a loop-ext4 image and a plain directory, and
 checks that a cancelled restore's staging goes on each.
+
+## Losing every machine
+
+A restore onto another node assumes there's another node. The worst day
+doesn't leave you one. The building floods, or someone closes the wrong
+cloud account, and every machine of the cluster is gone at once, disks and
+all. What's left is whatever you kept somewhere else: the council's sealed
+backups and the volumes' sealed archives in a bucket, and the keys.
+
+Issue #2115 asked for that day to be rehearsed and written down, and the
+0.4.2 plan made it a gate lane: `scripts/release/qualify-clean-restore.sh`.
+It builds a three-node quickstart cluster on the Mac, with council backups
+and volume archives going to an S3 bucket (SeaweedFS, the same pinned server
+`make test-s3` uses, which the VMs reach as `host.lima.internal`). It runs a
+PostgreSQL, a Redis and a BusyBox app holding a tree of awkward files, writes
+known data into each, waits for a backup and an archive taken after the
+writes, writes once more, and then pulls the power on all three VMs and
+deletes them. Then it builds three new VMs and gets the data back using only
+the bucket and the quickstart's bootstrap directory.
+
+### What the operator has to keep
+
+Writing the script forced a question the manual had never answered: what do
+you need, besides the bucket? The master key, obviously: it unseals both the
+council backups and the archives. Then you recover the council with `relish
+council recover --from` on the first new machine and start Bun, and Bun
+refuses to start. It needs a node identity, a certificate the cluster's CA
+signed, and a brand-new machine has none.
+
+On a running cluster a new machine gets one with a join token, from a member.
+With no member left, there's nobody to ask. The root CA backup can't help
+directly either: nothing in `relish` signs a node certificate offline. What
+does work is the identity of a node that existed. A quickstart keeps node 1's
+in its bootstrap directory, the one the setup report tells you to back up, so
+the first new machine takes node 1's name and identity, recovers the council,
+and starts as node 1 come back. The other two join it with join tokens under
+new names, exactly as they'd join any cluster.
+
+That's a fact about the system worth stating rather than discovering under
+pressure, so the manual's new "Restoring onto a clean machine" section lists
+the three things to keep, and says that a cluster built with `relish init`
+must keep node 1's identity directory off the cluster too.
+
+Taking node 1's name has a consequence the drill also shows. The recovered
+council still thinks node 1 is the home of whatever volume app ran there, and
+now a node of that name is alive again, with an empty disk. So the app starts
+there, on a new, empty volume. Nothing is lost (the archive is still in the
+bucket) but the app is running on nothing. The drill's `cr-one` lives on node
+1 to show exactly this, and the fix is the restore you'd expect: stop it,
+restore it onto its own home, and apply it again. The empty volume is kept
+aside as an orphan rather than deleted. Apps whose homes were node 2 and node
+3 are the other case: those names never come back, so the council keeps them
+waiting, and `relish snapshot restore --node-is-off` releases each one onto a
+new node.
+
+### The bug only PostgreSQL had
+
+The drill's first full run failed before anything was destroyed. It waited
+for an archive of every volume taken after the writes, and PostgreSQL's never
+came. Bun's log said each sweep had uploaded it. `relish snapshot list
+--from` listed every one of them as `manifest_mismatch`: "it names
+default/cr-pg on node-3 (/var/lib/postgresql/data), not the place it's
+stored."
+
+The archive's object key files a volume under one key segment, so a mount
+path with slashes in it is escaped first: `/var/lib/postgresql/data` becomes
+`var%2Flib%2Fpostgresql%2Fdata`. Then the writer joins that segment into an
+`object_store::path::Path`, and `Path` escapes it again, because `%` isn't
+allowed raw in a key part: `var%252Flib%252F...`. That's fine on its own;
+the key is unique and the writer and the bucket agree. But the reader checked
+the manifest's place by comparing the key's parts, still escaped, with the
+slug, unescaped. `/data` has no slash and no `%`, so for every volume the
+tests used the two spellings were the same. For PostgreSQL's default path,
+which is the app the plan names, they never were.
+
+Two more lines had the same mistake in the other direction. A restore turns
+the manifest key the listing printed, and the archive key the manifest names,
+back into paths with `Path::from`, and `From` escapes too: it can't fail, so
+it has to accept any string, and the only way to make any string a valid key
+part is to escape it. Given an already escaped key, it escapes the escapes,
+and names an object that isn't there. The method that takes a key as stored
+is `Path::parse`:
+
+```rust
+fn stored_key(key: &str) -> Result<object_store::path::Path, String> {
+    object_store::path::Path::parse(key)
+        .map_err(|error| format!("{key} isn't an object key: {error}"))
+}
+```
+
+This is a pattern worth knowing in Rust APIs. `From` and `Into` are for
+conversions that can't fail, so a type that has rules about its contents can
+only offer `From` by making the input fit, here by escaping it. A conversion
+that checks rather than changes returns a `Result`, and is spelled `parse`,
+`try_from` or `new`. When you hold a string that's already in the type's own
+format, you want the checking one. The fix compares escaped parts with
+escaped parts in the reader, parses stored keys, and adds a test that exports,
+lists and restores a volume at `/var/lib/postgresql/data`.
+
+Nothing here was hard. It was simply never run with a real database's
+default path, which is the argument for the drill in one paragraph.
+
+### What the record says
+
+The first record of a whole run is
+`docs/qualification/2026-12-27-clean-machine-restore.md`. From the moment the
+three VMs lost power to the moment the script had checked the last app's data
+took 203 seconds: 25 to boot three new VMs, 12 to install them, 3 for `relish
+council recover`, 2 for the recovered node to lead, 7 for the other two to
+join, and the rest in four restores done one after another. Those took 14 to
+57 seconds each, and very little of that was the archive: downloading,
+checking and unpacking took 2 to 4 seconds every time. The rest was the
+cluster's own pace, mostly a wait of up to 30 seconds before a node took its
+first restore, and PostgreSQL's image being pulled onto a machine that had
+never seen it.
+
+What it lost was exactly what it should have. The script writes a table, a
+key, a file and an app after the newest archive and backup, and cuts the
+power seconds later. None of the four came back; everything before them did,
+the file tree identical down to its holes and hardlinks. That's the promise
+the release makes in miniature: you lose what changed since the last copy,
+and you know how old the last copy is. Here it was 5 to 28 seconds, because
+the drill cut the power just after a sweep. On a real bad day it's anything
+up to the interval you chose.
+
+A person in the loop will take longer than 203 seconds, reading the manual
+and provisioning machines. The script's value isn't the number. It's that
+every release now proves the whole path still works, from an empty Mac to
+data checked byte for byte, and that the manual's walk-through is the one the
+script ran.
 
 ## Rehearsals: a restore you throw away
 

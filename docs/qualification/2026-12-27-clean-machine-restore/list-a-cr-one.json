@@ -1,0 +1,54 @@
+[
+  {
+    "manifest": {
+      "untrusted": {
+        "origin": "archive_manifest",
+        "lines": [
+          "volumes/default/cr-one/rb-2bab105530f4-1/data/manifests/1798387064257293541-1798387064-1aaf36290faef481.json"
+        ]
+      }
+    },
+    "created_at": "2026-12-27T15:57:44Z",
+    "node": {
+      "untrusted": {
+        "origin": "archive_manifest",
+        "lines": [
+          "rb-2bab105530f4-1"
+        ]
+      }
+    },
+    "volume_path": {
+      "untrusted": {
+        "origin": "archive_manifest",
+        "lines": [
+          "/data"
+        ]
+      }
+    },
+    "snapshot": {
+      "untrusted": {
+        "origin": "archive_manifest",
+        "lines": [
+          "1798387064"
+        ]
+      }
+    },
+    "archive_bytes": 349,
+    "cluster": {
+      "untrusted": {
+        "origin": "archive_manifest",
+        "lines": [
+          "sha256:347a050d2ef4b97d896cb6aab058f0f205f1e55c5bf72d9c61bf33c42e689a43"
+        ]
+      }
+    },
+    "written_by": {
+      "untrusted": {
+        "origin": "archive_manifest",
+        "lines": [
+          "0.4.2"
+        ]
+      }
+    }
+  }
+]
