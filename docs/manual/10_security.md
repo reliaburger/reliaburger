@@ -947,8 +947,15 @@ with no configuration:
   user must not reach: the unpacked image store, the bundle directory and
   the volumes directory are `0710`, root's with group 2,000,000,000, so
   only root and container root pass through, and sized volumes are mounted
-  `nosuid,nodev`. That only matters on a node with unprivileged local
-  accounts; the appliance has none.
+  `nosuid,nodev` on the node. That only matters on a node with
+  unprivileged local accounts; the appliance has none.
+- **Managed volumes mounted `nosuid,nodev` in the container.** A managed
+  volume holds whatever the app wrote, a restored archive or a moved copy
+  carried, so a set-uid binary in it runs as the user who starts it, and a
+  device node in it can't be opened, even one the device cgroup allows.
+  There's no opt-out: an app that needs a device asks for it with the
+  `devices` runtime knob below. A host-path volume is mounted as it is: it's
+  your directory.
 - **Docker's default capability set**, which acts only on what the
   container's own namespaces own. The next section has the details.
 - **Docker's default seccomp filter.** About 370 system calls are allowed
@@ -1850,7 +1857,7 @@ its renewed certificate even over a connection that never goes idle. A
 new node joins with a single-use token and a certificate signing request, so
 its private key never leaves it. Every node needs the cluster's master key
 (`*-master.key` from `init`): it unwraps the CA keys and the secret keys, and
-seals council backups. Keep it safe and backed up.
+seals council backups and volume archives. Keep it safe and backed up.
 
 ### If the master key leaks
 

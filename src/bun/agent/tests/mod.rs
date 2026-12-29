@@ -13,6 +13,7 @@ mod cutover;
 mod exec_target;
 mod fault_coverage;
 mod finalise_inventory;
+mod inventory_retry;
 mod job_faults;
 mod loop_harness;
 mod loop_rule;
@@ -2728,6 +2729,251 @@ async fn a_rolling_retirement_stops_the_old_instance_only_after_other_nodes_drop
         "the old instance was never stopped"
     );
     assert!(agent.supervisor.get_instance(&old).is_none());
+    leader.abort();
+    let _ = leader.await;
+}
+
+/// A clustered agent with `web` deployed under discovery ownership, and the
+/// leader it asks for producer releases.
+struct ScriptedLeader {
+    agent: BunAgent<MockGrill>,
+    grill: MockGrill,
+    /// `web`'s instance.
+    id: InstanceId,
+    /// For each release request the leader got, whether `id` had already
+    /// been told to stop.
+    requests: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    leader: tokio::task::JoinHandle<()>,
+    _root: tempfile::TempDir,
+}
+
+/// Build a [`ScriptedLeader`] whose leader answers the Nth release request
+/// with `statuses[N]`, and confirms once they run out.
+async fn clustered_web_with_scripted_leader(
+    statuses: Vec<axum::http::StatusCode>,
+) -> ScriptedLeader {
+    let grill = MockGrill::new();
+    grill.set_pid(std::process::id());
+    let (_, receiver) = mpsc::channel(8);
+    let mut agent = BunAgent::new(
+        grill.clone(),
+        PortAllocator::new(30000, 30010),
+        receiver,
+        CancellationToken::new(),
+    );
+    let root = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(root.path().join("volumes"));
+    agent.set_records_dir(root.path().join("records"));
+    agent
+        .enable_fresh_discovery_ownership(&root.path().join("discovery"))
+        .await
+        .unwrap();
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = InstanceId("default__web-0".into());
+    let original = agent.supervisor.get_instance(&id).unwrap();
+    let execution = crate::grill::RuntimeExecution {
+        instance_id: id.clone(),
+        generation: crate::grill::RuntimeGeneration::process("original"),
+    };
+    grill
+        .set_launch_inventory(vec![crate::grill::RuntimeLaunch {
+            instance_id: id.clone(),
+            generation: execution.generation.clone(),
+            spec: original.oci_spec.clone().unwrap(),
+            network_reference: None,
+        }])
+        .await;
+    let (mut clustered, _, _) = test_cluster_fault_agent().await;
+    agent.cluster = clustered.cluster.take();
+    let confirmation = serde_json::json!({"node_id": "test", "execution": execution}).to_string();
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let (client, leader) = crate::cluster::producer::test_scripted_fixture({
+        let requests = requests.clone();
+        let grill = grill.clone();
+        let id = id.clone();
+        move || {
+            let stopped = grill
+                .calls()
+                .iter()
+                .any(|(operation, called)| operation == "stop" && *called == id);
+            let mut requests = requests.lock().unwrap();
+            requests.push(stopped);
+            let status = statuses
+                .get(requests.len() - 1)
+                .copied()
+                .unwrap_or(axum::http::StatusCode::OK);
+            if status == axum::http::StatusCode::OK {
+                (status, confirmation.clone())
+            } else {
+                (status, String::new())
+            }
+        }
+    })
+    .await;
+    agent.set_producer_release_client(client);
+    ScriptedLeader {
+        agent,
+        grill,
+        id,
+        requests,
+        leader,
+        _root: root,
+    }
+}
+
+/// Run the agent loop's share of a pending stop, as `run` would: answer the
+/// exit wait's deploy ops and record each finished wait, until the stop
+/// answers. A hang guard, not a verdict.
+async fn drive_pending_stop(
+    agent: &mut BunAgent<MockGrill>,
+    mut stopped: oneshot::Receiver<Result<(), BunError>>,
+) -> Result<(), BunError> {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                answer = &mut stopped => return answer.unwrap(),
+                Some(op) = agent.deploy_ops_rx.recv() => agent.handle_deploy_op(op).await,
+                Some(outcome) = agent.stop_waits.join_next_with_id() => {
+                    agent.complete_app_stop(outcome).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the stop never answered")
+}
+
+/// #3221: an app leaving this node (a node drain moved its replica, or the
+/// leader placed it elsewhere) was retired by stopping its instance at
+/// once. Other nodes connect to its backend directly and still routed to
+/// it: a WebSocket they spliced to it ended in a bare EOF, not Close 1001,
+/// and their next request got a 502. A rolling retirement already waits for
+/// the leader to confirm every node has dropped the backend (#1355); a
+/// retirement now does too, before the stop signal.
+#[tokio::test]
+async fn an_app_leaving_this_node_stops_only_after_other_nodes_drop_it() {
+    let ScriptedLeader {
+        mut agent,
+        grill,
+        id,
+        requests,
+        leader,
+        _root,
+    } = clustered_web_with_scripted_leader(vec![axum::http::StatusCode::ACCEPTED]).await;
+
+    let (response, stopped) = oneshot::channel();
+    agent
+        .request_app_stop(
+            "web".into(),
+            "default".into(),
+            StopPurpose::Retire,
+            response,
+        )
+        .await;
+    // What the retirement's bookkeeping says after the stop is another
+    // test's subject; this fixture has no consumer ownership to release.
+    let _ = drive_pending_stop(&mut agent, stopped).await;
+
+    let requests = requests.lock().unwrap().clone();
+    assert!(
+        requests.len() >= 2 && !requests[0] && !requests[1],
+        "the instance must keep serving until the leader confirms every node \
+         has dropped it; stopped at each release request: {requests:?}"
+    );
+    assert!(
+        grill
+            .calls()
+            .iter()
+            .any(|(operation, called)| operation == "stop" && *called == id),
+        "the instance was never stopped"
+    );
+    leader.abort();
+    let _ = leader.await;
+}
+
+/// #3221: the wait for other nodes is best effort. A leader that never
+/// confirms holds a retirement up for the patience, then the stop goes
+/// ahead, as a rolling retirement's does.
+#[tokio::test]
+async fn an_app_leaving_this_node_stops_after_the_patience_if_a_node_never_confirms() {
+    let ScriptedLeader {
+        mut agent,
+        grill,
+        id,
+        requests,
+        leader,
+        _root,
+    } = clustered_web_with_scripted_leader(vec![axum::http::StatusCode::ACCEPTED; 1000]).await;
+
+    let (response, stopped) = oneshot::channel();
+    agent
+        .request_app_stop("web".into(), "default".into(), StopPurpose::Stop, response)
+        .await;
+    let started = tokio::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(30);
+    while !grill
+        .calls()
+        .iter()
+        .any(|(operation, called)| operation == "stop" && *called == id)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stop never went ahead"
+        );
+        tokio::select! {
+            Some(op) = agent.deploy_ops_rx.recv() => agent.handle_deploy_op(op).await,
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+    }
+    let waited = started.elapsed();
+    assert!(
+        waited + super::deploy_ops::REMOTE_WITHDRAWAL_RETRY
+            >= super::deploy_ops::PRODUCER_RELEASE_PATIENCE,
+        "stopped before the patience ran out: {waited:?}"
+    );
+    assert!(
+        requests.lock().unwrap().first() == Some(&false),
+        "the leader was never asked before the stop"
+    );
+    drop(stopped);
+    leader.abort();
+    let _ = leader.await;
+}
+
+/// The egress fence's stop must not wait on other nodes: the app lost its
+/// enforcement, so it stops at once (#3221 left this path alone).
+#[tokio::test]
+async fn an_unattended_stop_does_not_wait_for_other_nodes() {
+    let ScriptedLeader {
+        mut agent,
+        grill,
+        id,
+        requests,
+        leader,
+        _root,
+    } = clustered_web_with_scripted_leader(vec![axum::http::StatusCode::ACCEPTED; 1000]).await;
+
+    agent.stop_app_unattended("web", "default").await.unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        agent.stop_waits.join_next_with_id(),
+    )
+    .await
+    .expect("the fence's stop waited on the leader")
+    .unwrap();
+    agent.complete_app_stop(outcome).await;
+
+    assert!(
+        grill
+            .calls()
+            .iter()
+            .any(|(operation, called)| operation == "stop" && *called == id),
+        "the instance was never stopped"
+    );
+    assert!(
+        requests.lock().unwrap().first() != Some(&false),
+        "the fence asked the leader before its stop"
+    );
     leader.abort();
     let _ = leader.await;
 }
@@ -12642,7 +12888,10 @@ async fn redeploying_the_same_spec_over_a_stopped_replica_runs_one_again() {
     grill.set_pid(std::process::id());
     expect_complete(&drain_deploy(&mut agent, basic_config()).await);
     let stop = agent.begin_app_stop("web", "default").await.unwrap();
-    agent.app_exit_wait(&stop).await.unwrap();
+    agent
+        .app_exit_wait(&stop, super::app_stop::OtherNodes::StopNow)
+        .await
+        .unwrap();
     for id in &stop.instances {
         let instance = agent.supervisor.get_instance_mut(id).unwrap();
         instance.state = instance
@@ -14191,14 +14440,10 @@ async fn retire_waits_for_in_flight_request_before_kill() {
 
     // Kick off the retire on a task; it must block on the drain.
     let stop = InstanceStop::for_policy(None, std::time::Duration::from_secs(30));
-    let retire = drain_and_stop_instance(
-        &drains,
-        &grill,
-        &id,
-        std::time::Duration::from_secs(30),
-        &stop,
-        std::time::Duration::from_secs(10),
-    );
+    let retire = async {
+        drain_instance(&drains, &id, std::time::Duration::from_secs(30)).await;
+        stop_runtime_instance(&grill, &id, &stop, std::time::Duration::from_secs(10)).await
+    };
     tokio::pin!(retire);
 
     // While the request is in flight, the retire has not killed anything.
@@ -14253,14 +14498,10 @@ async fn retire_waits_for_in_flight_websocket_before_kill() {
     drains.increment_websocket(&id.0).await;
 
     let stop = InstanceStop::for_policy(None, std::time::Duration::from_secs(30));
-    let retire = drain_and_stop_instance(
-        &drains,
-        &grill,
-        &id,
-        std::time::Duration::from_secs(30),
-        &stop,
-        std::time::Duration::from_secs(10),
-    );
+    let retire = async {
+        drain_instance(&drains, &id, std::time::Duration::from_secs(30)).await;
+        stop_runtime_instance(&grill, &id, &stop, std::time::Duration::from_secs(10)).await
+    };
     tokio::pin!(retire);
 
     // The HTTP half of the splice completes, but the WebSocket is still
@@ -16557,10 +16798,22 @@ async fn deploy_through_admission(
         }
     }
     // A stop the refused deploy set off finishes after the deploy's answer.
-    while let Some(outcome) = agent.stop_waits.join_next_with_id().await {
-        agent.complete_app_stop(outcome).await;
-    }
+    settle_stop_waits(agent).await;
     events
+}
+
+/// Record every pending stop's exit wait, as the agent loop would. Each
+/// exit wait may ask the loop whether other nodes have dropped its
+/// instance (#3221), so the loop's deploy ops are answered meanwhile.
+async fn settle_stop_waits(agent: &mut BunAgent<MockGrill>) {
+    while !agent.stop_waits.is_empty() {
+        tokio::select! {
+            Some(op) = agent.deploy_ops_rx.recv() => agent.handle_deploy_op(op).await,
+            Some(outcome) = agent.stop_waits.join_next_with_id() => {
+                agent.complete_app_stop(outcome).await;
+            }
+        }
+    }
 }
 
 /// What #1500's evaluation hit. `web` runs here at its committed VIP, and
@@ -16638,9 +16891,7 @@ async fn reapplied_under_a_new_vip() -> (
     agent
         .request_app_stop("web".into(), "default".into(), StopPurpose::Retire, reply)
         .await;
-    while let Some(outcome) = agent.stop_waits.join_next_with_id().await {
-        agent.complete_app_stop(outcome).await;
-    }
+    settle_stop_waits(&mut agent).await;
     assert!(
         matches!(
             retired.await.unwrap(),

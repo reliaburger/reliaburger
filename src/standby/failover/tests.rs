@@ -775,6 +775,8 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
         now_unix_ms: 2_000_000,
         import: None,
         hashing: None,
+        app_stopped: false,
+        transfer: None,
     };
     assert_eq!(crate::moves::plan::next(&record, context(60_000)), None);
     let held =

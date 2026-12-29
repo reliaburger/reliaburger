@@ -92,6 +92,9 @@ pub struct MockGrill {
     inventory_delay: Arc<Mutex<Option<std::time::Duration>>>,
     /// One launch inventory answer read before a concurrent change.
     stale_inventory: Arc<Mutex<Option<Vec<super::RuntimeLaunch>>>>,
+    /// How many of the next launch inventory reads fail, as a read that
+    /// meets a record its writer keeps replacing does (#3270).
+    failing_inventory_reads: Arc<Mutex<usize>>,
     /// Time each force-kill request takes, as `runc kill` does on a loaded host.
     kill_delay: Arc<Mutex<Option<std::time::Duration>>>,
     pid_delay: Arc<Mutex<Option<std::time::Duration>>>,
@@ -216,6 +219,7 @@ impl Default for MockGrill {
             fail_stop: Arc::default(),
             inventory_delay: Arc::default(),
             stale_inventory: Arc::default(),
+            failing_inventory_reads: Arc::default(),
             kill_delay: Arc::default(),
             pid_delay: Arc::default(),
             workload_cgroup_delay: Arc::default(),
@@ -696,6 +700,13 @@ impl MockGrill {
         *self.stale_inventory.lock().unwrap() = Some(launches);
     }
 
+    /// Fail the next `reads` launch inventory reads, as a runtime whose
+    /// route record is being replaced too fast to read does (#3270). Later
+    /// reads answer as usual.
+    pub fn fail_next_inventory_reads(&self, reads: usize) {
+        *self.failing_inventory_reads.lock().unwrap() = reads;
+    }
+
     /// Delay every pid read, as a runtime waiting on a busy lifecycle lock would.
     pub fn set_pid_delay(&self, delay: Option<std::time::Duration>) {
         *self.pid_delay.lock().unwrap() = delay;
@@ -883,6 +894,18 @@ impl super::Grill for MockGrill {
         let delay = *self.inventory_delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
+        }
+        let failing = {
+            let mut left = self.failing_inventory_reads.lock().unwrap();
+            let failing = *left > 0;
+            *left = left.saturating_sub(1);
+            failing
+        };
+        if failing {
+            return Err(GrillError::StateUnavailable {
+                instance: InstanceId("inventory".into()),
+                reason: "record replaced too often while reading".into(),
+            });
         }
         if let Some(stale) = self.stale_inventory.lock().unwrap().take() {
             return Ok(Some(stale));

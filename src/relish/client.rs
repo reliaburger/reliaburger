@@ -4506,6 +4506,12 @@ impl BunClient {
         self.get_typed_json("/v1/addresses").await
     }
 
+    /// What losing a node would do to every app (`GET /v1/resilience`,
+    /// #631), from the leader's scheduler.
+    pub async fn resilience(&self) -> Result<crate::cluster::resilience::Assessment, RelishError> {
+        self.get_typed_json("/v1/resilience").await
+    }
+
     /// Ask an address's holder to hand it over (`POST /v1/addresses/move`).
     pub async fn address_move(&self, name: &str, to: Option<&str>) -> Result<(), RelishError> {
         let name = name
@@ -4566,6 +4572,23 @@ impl BunClient {
         serde_json::from_value(value).map_err(|error| RelishError::ApiError {
             status: 0,
             body: format!("unexpected answer to a failover: {error}"),
+        })
+    }
+
+    /// Restore an app's volumes from archives (`POST /v1/moves/restore`,
+    /// #2115).
+    pub async fn restore_request(
+        &self,
+        command: &crate::moves::RestoreCommand,
+    ) -> Result<crate::moves::MoveRecord, RelishError> {
+        let body = serde_json::to_string(command).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        let value = self.post_json("/v1/moves/restore", body).await?;
+        serde_json::from_value(value).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("unexpected answer to a restore: {error}"),
         })
     }
 

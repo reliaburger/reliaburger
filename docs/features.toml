@@ -336,6 +336,16 @@ docs = ["docs/manual/12_operations.md#taking-a-node-out-of-service"]
 evidence = "Shipped in 0.4.1 (#2106, #656, #657). Unit and property tests of the fencing, three-node cluster tests, and the drain and cold-move exit tests in `make test-cluster` and `make test-linux`. `scripts/release/qualify-drain.sh` on a three-node quickstart cluster (qualification/2026-12-19-drain-exit-test.md). On three Wyse 3040s, on a train build on 24 December 2026, an OS rollout drained each node before its reboot with the replicated app never below its six replicas in any poll, and three cold moves of volume apps lost no acknowledged write (qualification/2026-12-24-wyse-3040-os-rollout-drain.md, 2026-12-24-wyse-3040-cold-moves.md; that run didn't measure \"never two copies\" directly). The release soak has a drain lane from 0.4.1 (scripts/release/soak_features/, drain), on probation: it drains a node of restartable apps, never volume apps. It failed in every soak of the 0.4.1 gate: 1 of 3 drains in the V02 fast tier, 1 of 3 in the jobs fast tier and 2 of 6 in the 8-hour jobs final, each one \"work still moving after 600 s\" with no app below its ready count, which is #3218; the slowest drain that finished took 37, 41 and 46 s (qualification/2026-12-25-v0.4.1-release-closure.md, 'Probation'). The candidate's own fast tiers matched: 3 drains, 1 failed, slowest 40 s, in the V02 fast tier, and 3 drains, 1 failed, slowest 49 s, in the jobs fast tier (qualification/2026-12-25-v0.4.1-sustained-v02-fast.md, 2026-12-25-v0.4.1-jobs-fast.md). Beta, not Ready: the lane failed on probation, #3218 is open, and the feature is new in this release."
 
 [[group.feature]]
+name = "What losing a node does to each app"
+status = "planned"
+milestone = "0.4.2"
+summary = "`relish inspect APP` says what losing each node the app runs on would do: whether it keeps serving, whether the survivors take its replacements, whether its volume was only there, and whether the council keeps its majority. The leader works it out with its own placement pass, the node taken out. `[app.NAME.placement]` takes two goals `relish wtf` checks: `survive_node_loss` and `spread_across` a node label."
+restrictions = "A forecast, not a drill: it counts placed replicas, not healthy ones, and doesn't check where the app's image can be pulled from. Volume apps always wait for their node until standby copies land (#2114). Any member without a fresh report makes the whole answer unknown. No dashboard view yet, and no link to a Smoker drill (#631)."
+issues = [631, 2114]
+docs = ["docs/manual/07_diagnostics.md#if-a-node-dies"]
+evidence = "Built on the 0.4.2 train (#631), not released yet. Unit tests of #631's scenarios, a property test against a placement pass rebuilt without the lost node, and a three-node test in `make test-cluster`. No release gate touches it yet."
+
+[[group.feature]]
 name = "Apps as virtual machines"
 status = "planned"
 milestone = "0.4.4"
@@ -718,10 +728,10 @@ name = "Snapshots and scheduled backups"
 status = "ready"
 since = "0.1.0"
 summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, uploaded off the node."
-restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots."
+restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. From 0.4.2 `relish snapshot restore --from` puts an archive back onto any node, Btrfs or not, for an app with one replica that's stopped or whose home is dead."
 issues = []
-docs = ["docs/manual/11_images-and-volumes.md#snapshots"]
-evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations). Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
+docs = ["docs/manual/11_images-and-volumes.md#snapshots", "docs/manual/11_images-and-volumes.md#sealed-archives", "docs/manual/11_images-and-volumes.md#restoring-onto-any-node"]
+evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations), but its guests kept volumes on ext4, which refuses snapshots, so no soak before 0.4.2 made an archive. From 0.4.2 nodes 1 and 3 keep volumes on Btrfs (scripts/release/sustained/node-loss.sh), and the rehearsal lane (scripts/release/soak_features/rehearsal.py, on probation) restores the newest sealed archive of soak-vault from S3 into a leased namespace every fourth cycle and checks it passes, cleans up and starts from a recovery point at most two intervals and five minutes old; no gate has run it yet. Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]
 name = "Moving volumes between nodes"

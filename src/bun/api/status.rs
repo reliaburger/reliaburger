@@ -711,7 +711,10 @@ pub(super) async fn events_handler(
         // its token is revoked or expires (#2399).
         return crate::sesame::auth::end_with_credential(
             Sse::new(stream)
-                .keep_alive(axum::response::sse::KeepAlive::new().interval(EVENT_KEEP_ALIVE))
+                .keep_alive(
+                    axum::response::sse::KeepAlive::new()
+                        .interval(crate::bun::events::FOLLOW_KEEP_ALIVE),
+                )
                 .into_response(),
             watch.map(|extension| extension.0),
             crate::sesame::auth::credential_ended_warning(),
@@ -877,7 +880,9 @@ async fn relay_peer_events(
             let events = events.clone();
             let name = node.clone();
             let feed = tokio::spawn(async move {
-                let _ = relay_one_peer_feed(request, &name, &events, EVENT_FEED_IDLE).await;
+                let _ =
+                    relay_one_peer_feed(request, &name, &events, crate::bun::events::FOLLOW_IDLE)
+                        .await;
             });
             feeds.insert(node, feed.abort_handle());
         }
@@ -890,16 +895,6 @@ async fn relay_peer_events(
         feed.abort();
     }
 }
-
-/// How often a followed event stream carries a keep-alive comment when it has
-/// no event to send. The manual promises it to controllers, so a client can
-/// tell a quiet stream from a dead one (#3220).
-const EVENT_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// How long a member's event feed may stay silent, keep-alives included,
-/// before it counts as dead: three keep-alives missed.
-const EVENT_FEED_IDLE: std::time::Duration =
-    std::time::Duration::from_secs(3 * EVENT_KEEP_ALIVE.as_secs());
 
 /// Read one member's SSE feed of new events into `events`, each with
 /// `node` as its recorder, and as its node when the member named none.

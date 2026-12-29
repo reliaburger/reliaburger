@@ -72,6 +72,7 @@ pub(crate) mod policies;
 mod port_forward;
 pub(crate) mod proposals;
 mod registry;
+mod resilience;
 mod secrets;
 mod snapshots;
 mod standby;
@@ -151,8 +152,8 @@ use metrics::{
 };
 use moves::{
     move_cancel_handler, move_report_handler, move_request_handler, move_resolve_handler,
-    move_volume_chunk_handler, move_volumes_handler, moves_handler, volumes_failover_handler,
-    writer_lease_renew_handler,
+    move_volume_chunk_handler, move_volumes_handler, moves_handler, restore_request_handler,
+    volumes_failover_handler, writer_lease_renew_handler,
 };
 use node_info::{
     DesiredAppsSource, app_spec_handler, capabilities_handler, cluster_capabilities_handler,
@@ -177,6 +178,7 @@ use proposals::{
 use registry::{
     images_handler, registry_proposal_deadline, registry_proposal_handler, registry_query_handler,
 };
+use resilience::resilience_handler;
 use secrets::{secret_public_key_handler, secret_rotate_handler};
 use snapshots::{
     snapshot_create_handler, snapshot_delete_handler, snapshot_list_handler,
@@ -1043,8 +1045,10 @@ pub fn router_with_upgrade(
         .route("/v1/addresses/release", post(address_release_handler))
         .route("/v1/addresses/move", post(address_move_handler))
         .route("/v1/addresses/{name}/delete", post(address_delete_handler))
+        .route("/v1/resilience", get(resilience_handler))
         .route("/v1/moves", get(moves_handler).post(move_request_handler))
         .route("/v1/moves/report", post(move_report_handler))
+        .route("/v1/moves/restore", post(restore_request_handler))
         .route(
             "/v1/moves/writer-leases/renew",
             post(writer_lease_renew_handler),
