@@ -375,6 +375,14 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'binary(runc_roles) & test(/stall|request_deadline|too_late|patient_role_read|dies_before_the_drain/)'
 test-group = "process-heavy"
 
+# The two writer-lease restore tests wait out real deadlines (80 s, and the
+# ten-minute cancel); the default profile's override above doesn't reach CI,
+# because the broader placement override below matches first in this profile.
+[[profile.ci.overrides]]
+filter = 'binary(placement) & test(/^(a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease|a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off)$/)'
+test-group = "process-heavy"
+slow-timeout = { period = "120s", terminate-after = 6 }
+
 [[profile.ci.overrides]]
 filter = 'binary(integration) | binary(placement) | binary(job_recovery)'
 test-group = "process-heavy"
