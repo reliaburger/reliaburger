@@ -2014,7 +2014,11 @@ mod tests {
             let (switched, recorded, data) =
                 checked.unwrap_or_else(|e| panic!("{expected:?}: {e}"));
             assert!(switched, "{expected:?}");
-            assert_eq!(recorded, Some((expected, size)), "{expected:?}");
+            assert_eq!(
+                recorded.map(|(backend, size, _)| (backend, size)),
+                Some((expected, size)),
+                "{expected:?}"
+            );
             assert_eq!(data, b"from the archive", "{expected:?}");
         }
     }
@@ -2115,7 +2119,7 @@ mod tests {
         let manifest = |size| {
             crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
                 .unwrap()
-                .shaped(size, false)
+                .shaped(size, None, false)
         };
         assert!(files_fit(&manifest(None)).is_ok(), "unsized");
         assert!(files_fit(&manifest(Some(8192))).is_ok());
@@ -2133,7 +2137,7 @@ mod tests {
         sparse.set_len(1 << 30).unwrap();
         let manifest = crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
             .unwrap()
-            .shaped(Some(64 << 20), false);
+            .shaped(Some(64 << 20), None, false);
         assert!(files_fit(&manifest).is_ok(), "{manifest:?}");
     }
 
