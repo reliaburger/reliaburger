@@ -33,6 +33,7 @@ fn workload(script: &str) -> OciSpec {
         reusable_executor: false,
         host_process: true,
         initialiser: false,
+        writer_lease: false,
         root: OciRoot {
             path: reliaburger::grill::oci::HOST_ROOT.into(),
             readonly: false,

@@ -1,0 +1,2 @@
+retired node rb-2bab105530f4-3 (operator: token:7d4677531aaba213b98c901d07b746523cc93e7a1ae7bccae347ea7bbdd0ad00); resolved 0 placement and 0 registry obligations
+return requires fresh state and enrolment under a new node identity

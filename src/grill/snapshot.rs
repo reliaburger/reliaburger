@@ -31,8 +31,10 @@ pub enum SnapshotError {
     #[error("snapshots are not supported for lease-owned test storage")]
     TestStorage,
     #[error(
-        "volume {volume} of {namespace}/{app} is not a btrfs subvolume — \
-         snapshots need the volumes directory on btrfs"
+        "volume {volume} of {namespace}/{app} is not a btrfs subvolume, so it can't be \
+         snapshotted: put `[storage] volumes` on btrfs, or have the app dump its own data to \
+         the object store from a cron job; restoring an archive \
+         (`relish snapshot restore --from`) works on any backend"
     )]
     UnsupportedFilesystem {
         namespace: String,
@@ -972,6 +974,14 @@ impl SnapshotManager {
         sync_directory(&parent)?;
         self.crash_point(RestoreCrash::OldDropped)?;
         remove_journal(&live)?;
+        // The volume is live with the snapshot's data: no moved copy is owed
+        // for it any more (review of #3322).
+        super::volume::settle_moved_copy(&live).map_err(|error| {
+            SnapshotError::RestoreRecovery {
+                live: live.clone(),
+                reason: format!("restored, but the record of a moved copy owed stays: {error}"),
+            }
+        })?;
         Ok(())
     }
 
@@ -1451,6 +1461,16 @@ mod tests {
             result,
             Err(SnapshotError::UnsupportedFilesystem { .. })
         ));
+        // #2115 (the 0.4.2 plan's question 11): the refusal names both ways
+        // out, and says a restore doesn't need btrfs.
+        let message = result.unwrap_err().to_string();
+        for way in [
+            "`[storage] volumes` on btrfs",
+            "dump its own data to the object store from a cron job",
+            "relish snapshot restore --from",
+        ] {
+            assert!(message.contains(way), "{message}");
+        }
     }
 
     #[test]
@@ -2175,10 +2195,17 @@ mod tests {
 
             // "Corrupt" the live data.
             std::fs::write(live.join("state"), b"garbage").map_err(|e| e.to_string())?;
+            // Review of #3322: a record of a moved copy still owed goes once
+            // a restore has made the volume live.
+            crate::grill::volume::owe_moved_copy(&live, crate::moves::MoveId(4), 2)
+                .map_err(|e| e.to_string())?;
 
             snapshots
                 .restore("default", "db", &meta.name, None)
                 .map_err(|e| format!("restore: {e}"))?;
+            if crate::grill::volume::owed_copy_path(&live).exists() {
+                return Err("the restore left the owed copy's record".into());
+            }
 
             let recovered = std::fs::read(live.join("state")).map_err(|e| e.to_string())?;
             if recovered != b"v1" {

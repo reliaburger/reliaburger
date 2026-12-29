@@ -22,7 +22,7 @@
 //! old per-poll computation gave; a property test holds the two side by
 //! side.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -46,6 +46,9 @@ pub struct PlacementInputs {
     pub scheduling: Shared<HashMap<AppId, Vec<Placement>>>,
     /// Every app's rollout record.
     pub rollouts: Shared<HashMap<AppId, AppRollouts>>,
+    /// The apps a council recovery holds, and on which nodes (#3309).
+    /// Almost always empty, so copying it per poll costs nothing.
+    pub volume_holds: BTreeSet<(AppId, NodeId)>,
 }
 
 impl PlacementInputs {
@@ -55,6 +58,7 @@ impl PlacementInputs {
             apps: desired.apps.clone(),
             scheduling: desired.scheduling.clone(),
             rollouts: desired.rollouts.clone(),
+            volume_holds: desired.volume_holds.clone(),
         }
     }
 }
@@ -157,6 +161,12 @@ impl PlacementIndex {
                     ordinals: ordinals.clone(),
                     spec,
                     held,
+                    existing_volumes_only:
+                        crate::cluster::volume_hold::starts_on_existing_volumes_only(
+                            &inputs.volume_holds,
+                            app_id,
+                            node,
+                        ),
                 })
             })
             .collect()
@@ -353,6 +363,11 @@ mod tests {
                 ordinals,
                 spec,
                 held,
+                existing_volumes_only: crate::cluster::volume_hold::starts_on_existing_volumes_only(
+                    &desired.volume_holds,
+                    app_id,
+                    node,
+                ),
             });
         }
         apps

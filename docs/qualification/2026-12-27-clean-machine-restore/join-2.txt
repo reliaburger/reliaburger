@@ -1,0 +1,3 @@
+joined as rb-crd2b90b-2: identity written to /etc/reliaburger/identity
+  cluster root CA: sha256:347a050d2ef4b97d896cb6aab058f0f205f1e55c5bf72d9c61bf33c42e689a43
+  restart bun to bring up mTLS with the new identity.

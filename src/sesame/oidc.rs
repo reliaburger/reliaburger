@@ -12,6 +12,9 @@ use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use super::crypto;
 use super::types::{OidcSigningConfig, RetiringOidcKey, SecurityState, WorkloadJwtClaims};
 
+/// The HKDF info the workload identity signing key is wrapped for.
+const OIDC_SIGNING_WRAP_INFO: &str = "reliaburger-oidc-signing-wrap-v1";
+
 /// Errors from OIDC operations.
 #[derive(Debug, thiserror::Error)]
 pub enum OidcError {
@@ -206,11 +209,7 @@ pub fn generate_oidc_keypair(
     let hash = ring::digest::digest(&ring::digest::SHA256, &public_key_bytes);
     let key_id = hex::encode(&hash.as_ref()[..8]);
 
-    let wrapped = crypto::wrap_key(
-        wrapping_ikm,
-        pkcs8_bytes,
-        "reliaburger-oidc-signing-wrap-v1",
-    )?;
+    let wrapped = crypto::wrap_key(wrapping_ikm, pkcs8_bytes, OIDC_SIGNING_WRAP_INFO)?;
 
     Ok(OidcSigningConfig {
         signing_key_wrapped: wrapped,
@@ -230,7 +229,11 @@ pub fn mint_jwt(
     wrapping_ikm: &[u8],
 ) -> Result<String, OidcError> {
     // Unwrap the Ed25519 private key
-    let pkcs8_bytes = crypto::unwrap_key(wrapping_ikm, &config.signing_key_wrapped)?;
+    let pkcs8_bytes = crypto::unwrap_key(
+        wrapping_ikm,
+        &config.signing_key_wrapped,
+        OIDC_SIGNING_WRAP_INFO,
+    )?;
     let key_pair = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
         .map_err(|e| OidcError::SignFailed(format!("invalid Ed25519 key: {e}")))?;
 
@@ -468,7 +471,8 @@ mod tests {
         assert_eq!(config.issuer, "https://test.reliaburger.dev");
 
         // The wrapped key should be unwrappable
-        let pkcs8 = crypto::unwrap_key(&ikm, &config.signing_key_wrapped).unwrap();
+        let pkcs8 =
+            crypto::unwrap_key(&ikm, &config.signing_key_wrapped, OIDC_SIGNING_WRAP_INFO).unwrap();
         assert!(!pkcs8.is_empty());
         // Should parse as a valid Ed25519 keypair
         Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();

@@ -757,6 +757,16 @@ impl super::Grill for ProcessGrill {
             .unwrap_or_default()
     }
 
+    /// A leased host process dies with its owner only where it runs in a
+    /// cgroup of its own, which the owner's guardian empties (#3269): an
+    /// owned runtime on rootful cgroup v2 Linux. The parent-death signal
+    /// alone reaches only the owner's direct child, not a script's children
+    /// or a server's workers, and a set-uid binary's `exec` clears it
+    /// (#3284). macOS has neither.
+    fn enforces_writer_lease(&self) -> bool {
+        self.places_host_processes()
+    }
+
     /// The owned execution gate joins the spec's cgroup before it runs the
     /// command, on rootful cgroup v2 Linux.
     fn places_host_processes(&self) -> bool {
@@ -799,6 +809,16 @@ impl super::Grill for ProcessGrill {
             })?;
         if let Err(problem) = check {
             return Err(refused(problem));
+        }
+        // Without a durable owner nothing outlives Bun to enforce a writer
+        // lease (#2114), so an app with a standby can't run here.
+        if spec.writer_lease && self.control.is_none() {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "an app with a standby needs a workload owner to enforce its writer \
+                         lease, and this runtime has none"
+                    .into(),
+            });
         }
         if let Some(control) = &self.control {
             return control.prepare(instance, spec).await.map_err(|error| {
@@ -912,6 +932,15 @@ impl super::Grill for ProcessGrill {
         // follow the foreground contract. Detached groups are unsupported.
         #[cfg(unix)]
         cmd.process_group(0);
+        // A Bun started ignoring a stop signal must not hand that on: the
+        // workload would never see its stop.
+        //
+        // SAFETY: the closure runs in the forked child before `exec` and
+        // calls only `signal(2)`, which is async-signal-safe and allocates
+        // nothing.
+        unsafe {
+            cmd.pre_exec(super::stop::restore_default_stop_signals);
+        }
 
         cmd.env_clear();
         cmd.envs(host_environment(&entry.spec.process.env));
@@ -1045,6 +1074,40 @@ impl super::Grill for ProcessGrill {
         entry.log_stem = log_stem;
         entry.state = ContainerState::Running;
         Ok(())
+    }
+
+    async fn renew_writer_lease(
+        &self,
+        instance: &InstanceId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> Result<u64, GrillError> {
+        let failure = |reason: String| GrillError::WriterLease {
+            instance: instance.clone(),
+            reason,
+        };
+        let control = self
+            .control
+            .as_ref()
+            .ok_or_else(|| failure("this runtime has no workload owner".into()))?;
+        control
+            .renew_writer_lease(instance, lease)
+            .await
+            .map_err(|error| failure(error.to_string()))
+    }
+
+    async fn revoke_writer_lease(&self, instance: &InstanceId) -> Result<(), GrillError> {
+        let failure = |reason: String| GrillError::WriterLease {
+            instance: instance.clone(),
+            reason,
+        };
+        let control = self
+            .control
+            .as_ref()
+            .ok_or_else(|| failure("this runtime has no workload owner".into()))?;
+        control
+            .revoke_writer_lease(instance)
+            .await
+            .map_err(|error| failure(error.to_string()))
     }
 
     async fn stop(&self, instance: &InstanceId) -> Result<(), GrillError> {
@@ -1782,6 +1845,7 @@ pub(crate) mod tests {
             reusable_executor: false,
             host_process: true,
             initialiser: false,
+            writer_lease: false,
             port_mapping: None,
             stop: None,
             root: OciRoot {
@@ -1964,6 +2028,20 @@ pub(crate) mod tests {
                 assert_eq!(grill.exit_code(&id).await.unwrap(), Some(exit));
             }
         }
+    }
+
+    /// #3284 review: the parent-death signal reaches only the owner's
+    /// direct child, so a script's children or a forking server's workers
+    /// would outlive an owner the OOM killer took. A host process enforces
+    /// a writer lease only where it runs in a cgroup of its own, which the
+    /// owner's guardian empties (#3269): an owned runtime on rootful cgroup
+    /// v2 Linux. A runtime with no owners, as here, can't, on any OS.
+    #[test]
+    fn host_processes_enforce_a_writer_lease_only_in_a_cgroup_of_their_own() {
+        let grill = ProcessGrill::new();
+        assert!(!grill.places_host_processes());
+        assert!(!grill.enforces_writer_lease());
+        assert!(!crate::grill::AnyGrill::Process(grill).enforces_writer_lease());
     }
 
     #[tokio::test]

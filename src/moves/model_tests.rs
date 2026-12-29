@@ -79,6 +79,15 @@ const STEP_MS: u64 = 1_000;
 struct Rng(u64);
 
 impl Rng {
+    /// Spread the seed with splitmix64 first: xorshift needs a non-zero
+    /// state, and `seed | 1` would give seeds 2k and 2k + 1 the same run.
+    fn seeded(seed: u64) -> Self {
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Self((z ^ (z >> 31)).max(1))
+    }
+
     fn next(&mut self) -> u64 {
         // xorshift64*
         self.0 ^= self.0 >> 12;
@@ -219,7 +228,7 @@ impl Simulation {
             stopping_for: None,
         });
         Self {
-            rng: Rng(seed | 1),
+            rng: Rng::seeded(seed),
             council: Council {
                 moves: Moves::default(),
                 placed_on: 0,
@@ -255,6 +264,8 @@ impl Simulation {
             max_unavailable: 1,
             others_unavailable: 0,
             step_held: false,
+            replicas: Some(1),
+            stopped: false,
         }
     }
 
@@ -318,6 +329,8 @@ impl Simulation {
                 volumes: Vec::new(),
                 peer: None,
                 sized: false,
+                failover_cut: None,
+                restore: None,
             };
             if record.source == me {
                 moves.outgoing.push(order.clone());
@@ -453,6 +466,8 @@ impl Simulation {
                     now_unix_ms: now,
                     import: None,
                     hashing: None,
+                    app_stopped: false,
+                    transfer: None,
                 },
             ) {
                 changes.push((change, index_of(&record.target)));
@@ -701,6 +716,7 @@ impl Simulation {
                             transport: crate::moves::VolumeTransport::NodeCertificates,
                             at_unix_ms: self.now_ms,
                             council_id: "model".into(),
+                            restore: None,
                         },
                         target,
                     );
@@ -923,6 +939,7 @@ fn start_move(simulation: &mut Simulation, target: usize) {
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: at,
                 council_id: "model".into(),
+                restore: None,
             },
             target,
         )
@@ -974,6 +991,25 @@ fn a_target_that_dies_after_activation_doesnt_pin_the_replica() {
     let record = simulation.council.moves.records.values().next().unwrap();
     assert_eq!(record.phase, MovePhase::Released);
     assert_ne!(simulation.council.placed_on, 2);
+}
+
+/// Every seed proptest hands over is its own case: seeds 2k and 2k + 1 must
+/// not draw the same faults (#3250).
+#[test]
+fn adjacent_seeds_draw_different_faults() {
+    for even in [0u64, 2, 6, 1 << 40] {
+        let mut first = Simulation::new(even);
+        let mut second = Simulation::new(even + 1);
+        let draws = |simulation: &mut Simulation| -> Vec<u64> {
+            (0..8).map(|_| simulation.rng.next()).collect()
+        };
+        assert_ne!(
+            draws(&mut first),
+            draws(&mut second),
+            "seeds {even} and {} draw the same faults",
+            even + 1
+        );
+    }
 }
 
 /// Across many seeds, the faults still let moves complete, cancel and

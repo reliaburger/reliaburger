@@ -240,7 +240,7 @@ The item around it names the app and instance, and the envelope's
 `untrusted_notice` says once that every wrapper is data, not instructions.
 
 `origin` says who wrote it: `workload_log`, `event_message`, `probe_body`,
-`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason` or `fault_reason`. Before printing, `relish` strips ANSI
+`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason`, `fault_reason` or `archive_manifest`. Before printing, `relish` strips ANSI
 escapes and control characters (tabs stay), redacts anything shaped like a
 secret (`rbrg_` tokens, `ENC[AGE:…]` values, age identities, PEM private
 keys, passwords in URLs, JWTs, and the value after any key that names a
@@ -1040,6 +1040,13 @@ the cluster, so ask your human first.
 `relish local status -o json` is plain JSON, but a missing cluster is an
 envelope, as start/stop/destroy do: `not_found`, the create command in
 `hint`, exit 5.
+
+A recovery rehearsal (`relish snapshot rehearse`, see `images-and-volumes`)
+never touches the app it rehearses, but it does start a scratch copy in a test
+lease, so it needs a deployer token that isn't an agent's: run it yourself, or
+from a cron job. A read-only agent reads the results: `relish snapshot
+rehearsals -o json`, the `last_rehearsal` in `relish inspect -o json`, and the
+`rehearsal-failed` finding in `relish agent diagnose`.
 
 ## Plugging it into your agent
 

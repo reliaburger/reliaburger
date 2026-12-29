@@ -245,6 +245,10 @@ The steps run in this order, whatever order you name them in, and each leaves `r
 
 A step that couldn't run stops the lane and leaves no marker. A check that ran and failed is a `fail` line in `results/verdicts.tsv`, which the record turns into its table, and the lane carries on, so one bad check doesn't cost the afternoon. `LAB_UNATTENDED=1` turns every question into a failure instead of a wait, and records the console check as not checked. If the lane stops half way, through Ctrl-C or a failed command, it switches back on any plug it turned off and lifts a network cut before it exits.
 
+### The 0.4.2 exit test
+
+0.4.2's exit test (#2114) cuts the power to the node running a PostgreSQL with a standby, and checks that it serves again from the standby within its window, that it lost no more than its `max_loss`, that the old node comes back as the standby, and that a second writer never ran. [`hardware/exit-test-0.4.2.md`](hardware/exit-test-0.4.2.md) is its run sheet, with [`hardware/workloads/exit-test.toml`](hardware/workloads/exit-test.toml). It also pulls a running home's cable, restores from an archive onto another node and rehearses the archive. It's a draft that has never been run, and it runs by hand after `claim`: its steps move into `run-lab.sh` once they've passed once.
+
 ### Bun upgrades on the lab
 
 A cluster bun upgrade needs two signatures: the release key's, and the operator's, checked against each node's `[upgrades] external_signing_key` ([Upgrading bun](../../docs/manual/12_operations.md#upgrading-bun)). A claim without that key leaves nodes that refuse every `relish upgrade start` with a 409 ([#3101](https://github.com/reliaburger/reliaburger/issues/3101)). So the `claim` step makes an operator key on the Mac the first time, with `relish dev keygen`, keeps it in the lab folder as `operator-key/release.key` and `release.pub`, and passes the public half to the claim with `--external-signing-key`. A second claim in the same folder reuses it. relish records it in `cluster/fleet.json`, so a unit added later with `relish machines claim` trusts it too.

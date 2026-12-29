@@ -1300,7 +1300,10 @@ and most workloads move once per rollout. The leader reboots the node only
 once nothing that moves is left on it and the node's own report shows the
 old replicas stopped. While a node drains and updates it takes no new work,
 `relish nodes` and `relish status` say it's cordoned by the OS rollout and
-its drain, and `relish drain status <node>` shows what's still moving.
+its drain, and `relish drain status <node>` shows what's still moving. That
+holds while the node is back from its reboot but hasn't reported yet: its
+ALLOCATED column reads `-` until it does, and it stays cordoned until the
+rollout marks it done.
 `relish uncordon` ends a drain of your own on the node, but the rollout's
 drain stays (or comes back, in the same step) until the node is done;
 `relish os abort` ends that one. `relish drain status`, `relish wtf` and
@@ -1328,7 +1331,9 @@ to go that you'd rather have down for a minute), `relish os resume
 --skip-drain <node>` reboots that node without waiting any more: what still
 runs there goes down with it, as before drains. It only works on a node
 whose drain has stalled, and the audit log records it
-(`os.rollout_resumed`, with `skip_drain`).
+(`os.rollout_resumed`, with `skip_drain`). It skips that one drain: if the
+node's update then fails and you resume the rollout, the node drains again
+before its next reboot.
 
 If a node comes back on its old version, because the new one failed its boot
 check on both tries, or doesn't come back within 45 minutes, the rollout

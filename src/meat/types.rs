@@ -294,6 +294,14 @@ pub enum UnplacedReason {
     /// Every node is cordoned (#2106): the cordon record keeps new work off
     /// them all. Appended last, after the variants older entries name.
     EveryNodeCordoned,
+    /// The app has a standby (#2114), and no ready node with its labels
+    /// that could otherwise run it has its volumes directory on Btrfs.
+    NoVolumeSnapshots,
+    /// The app has a standby, and no ready node with the labels can stop it
+    /// when its workload owner dies, as its writer lease needs: they all
+    /// run rootless runc, Apple Container or host processes outside a
+    /// cgroup of their own (#3284).
+    NoWriterLease,
 }
 
 impl fmt::Display for UnplacedReason {
@@ -313,6 +321,14 @@ impl fmt::Display for UnplacedReason {
             }
             UnplacedReason::NoRoom => "no node that can run it has room",
             UnplacedReason::EveryNodeCordoned => "every node is cordoned; relish nodes says why",
+            UnplacedReason::NoVolumeSnapshots => {
+                "it has [standby], and no ready node that could run it has its volumes \
+                 directory on Btrfs"
+            }
+            UnplacedReason::NoWriterLease => {
+                "it has a standby, and no ready node can stop it if its workload owner dies \
+                 (rootless runc can't); it needs a node on rootful runc"
+            }
         })
     }
 }

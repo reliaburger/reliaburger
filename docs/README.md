@@ -77,6 +77,8 @@ availability starts at three. Lose a node and the scheduler moves its
 workloads to the survivors. Lose the whole
 council and `relish council recover` rebuilds it from a backup, fencing off the
 old voters if they return (writes after that backup are lost); `relish council status` shows every node's view.
+Lose every machine and `relish council recovery-identity` signs, offline from
+the root CA backup, the one-off identity that lets a new machine recover it.
 A bare-metal or `setup --ssh` cluster's saved context lists every node, so
 when node 1 is down `relish` falls over to another and says on stderr which
 one it used.
@@ -421,6 +423,14 @@ source keeps its old copy for a day. `relish move status` and `relish move
 cancel` follow and stop moves, and `relish drain --move-volumes` moves a
 node's volume apps as it drains
 ([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
+
+On the 0.4.2 train, `[app.NAME.standby] max_loss = "5m"` gives a volume app
+with one replica a standby: the leader picks a second node with its volumes
+on Btrfs, and every half of `max_loss` that node pulls a consistent copy, the
+whole volume first and then only what changed, as `btrfs send` streams
+checked by SHA-256. The leader records each complete copy, so the cluster
+knows how old it is. Failing over onto it is still to come
+([manual](manual/11_images-and-volumes.md#standby-copies), #2114).
 
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
@@ -1681,13 +1691,31 @@ retain = 7                            # newest N kept per volume
 upload_url = "s3://backups/burger"    # optional; file:// and gs:// work too
 ```
 
-Snapshot archives upload as `.tar.gz` through `object_store`; credentials come
+Snapshot archives upload sealed (`.tar.gz.sealed`) through `object_store`; credentials come
 from each backend's standard environment variables. On non-Btrfs filesystems
 snapshots return a clear error (sized volumes fall back to loop-mounted ext4).
 A snapshot request may only name the app's own managed volumes and a custom
 name of 1–128 characters from `[A-Za-z0-9._-]` (no leading dot); anything else
 is a 400. A multi-volume snapshot shares one name, so `restore` and `delete` of
 that name take `--volume`. `retain` must be at least 1 when `interval_secs` is set.
+
+From 0.4.2 an archive comes back onto any node, Btrfs or not:
+`relish snapshot restore APP --from URL [--archive KEY] [--to NODE]` is a cold
+move whose source is the archive. Stop the app first; when gossip can't see
+its home, add `--node-is-off NODE` to state that the home is powered off. The
+target unpacks the archive into private staging with the volume's size, and
+activation switches it in and makes the target the app's home; a stopped app
+stays stopped until you apply it again. `relish move status` follows it, and
+a failed archive is reported by its code (`corrupted`, `wrong_key`,
+`no_space`, ...).
+
+`relish snapshot rehearse APP --from URL [--validate CMD...]` proves an archive
+restores without touching the app: it fills a scratch copy in a test lease's
+own namespace from the archives, starts it with no ingress, no secrets and its
+egress denied, runs the check inside it and removes it. The report gives the
+recovery point, how long each step took, the outcome by code and whether the
+copy was confirmed gone; `relish snapshot rehearsals`, `relish inspect` and
+`relish wtf` show the last ones. Rehearse on a schedule from a cron job.
 
 ### Apps
 
