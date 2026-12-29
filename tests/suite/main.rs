@@ -104,6 +104,7 @@ mod port_forward;
 mod process_owner;
 mod reconstruction;
 mod recovery_from_log;
+mod recovery_identity;
 mod recovery_seeds;
 mod recovery_transaction;
 mod registry_authority;

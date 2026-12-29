@@ -106,10 +106,27 @@ impl std::fmt::Display for Shown {
             "{} {}: {} -> {}, {}",
             record.id,
             record.replica,
-            record.source,
+            from_label(record),
             record.target,
             outcome(record)
         )?;
+        if let Some(restore) = &record.restore {
+            writeln!(f, "  restore from: {}", restore.from)?;
+            writeln!(f, "  old home:     {}", record.source)?;
+            if let Some(off) = &restore.home_off {
+                writeln!(
+                    f,
+                    "  stated off:   {off} ({})",
+                    crate::moves::restore::node_is_off_flag()
+                )?;
+            }
+            for archive in &restore.archives {
+                writeln!(f, "  archive:      {} {}", archive.volume, archive.manifest)?;
+            }
+            if let Some(failure) = &restore.failure {
+                writeln!(f, "  failure:      {failure}")?;
+            }
+        }
         writeln!(f, "  phase:        {}", record.phase)?;
         writeln!(f, "  epoch:        {}", record.epoch)?;
         writeln!(f, "  requested by: {}", record.requested_by)?;
@@ -137,8 +154,31 @@ impl std::fmt::Display for Listed {
     }
 }
 
+/// Where a move's data comes from, for a listing: its source, or for a
+/// restore the archive (#2115).
+fn from_label(record: &MoveRecord) -> String {
+    if record.is_restore() {
+        "archive".to_string()
+    } else {
+        record.source.to_string()
+    }
+}
+
 /// The outcome in words, which `relish move status` leads with.
 pub fn outcome(record: &MoveRecord) -> &'static str {
+    if let Some(restore) = &record.restore {
+        return match record.phase {
+            MovePhase::Completed if restore.app_stopped => {
+                "restored; the app stays stopped on its new home: apply it again (`relish apply`) to start it"
+            }
+            MovePhase::Completed => "restored",
+            MovePhase::Cancelled => "cancelled; the app's volumes are as they were",
+            MovePhase::RecoveryRequired => "needs recovery",
+            MovePhase::Released => "released; ordinary scheduling places the replica",
+            phase if phase.activated() => "the restored copy is the app's; finishing",
+            _ => "in progress; nothing has changed yet",
+        };
+    }
     match record.phase {
         MovePhase::Completed => "moved",
         MovePhase::Cancelled => "cancelled; it stays on its source",
@@ -166,6 +206,23 @@ pub fn transfer_line(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
 /// What's still open about a move, if anything.
 pub fn unresolved(record: &MoveRecord) -> Option<String> {
     use MovePhase::*;
+    if record.is_restore() {
+        match record.phase {
+            Prepared => {
+                return Some(format!(
+                    "waiting for {} to fence the replica (a dead home is skipped)",
+                    record.source
+                ));
+            }
+            SourceFenced | StateReady => {
+                return Some(format!(
+                    "waiting for {} to unpack the archives",
+                    record.target
+                ));
+            }
+            _ => {}
+        }
+    }
     Some(match record.phase {
         Requested => format!("waiting for {} to get ready", record.target),
         Prepared => format!(
@@ -205,7 +262,7 @@ pub fn render_moves(moves: &[MoveRecord]) -> String {
             "{:<5} {:<30} {:<21} {}\n",
             record.id.to_string(),
             record.replica.to_string(),
-            format!("{} -> {}", record.source, record.target),
+            format!("{} -> {}", from_label(record), record.target),
             record.phase
         ));
     }
@@ -242,6 +299,8 @@ mod tests {
             imported_bytes: 0,
             imported_entries: 0,
             transfer,
+            restore: None,
+            failover: None,
             reason: None,
             stopped_in: None,
         }

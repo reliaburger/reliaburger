@@ -963,6 +963,14 @@ impl super::Grill for RuncGrill {
         !self.rootless
     }
 
+    /// Rootful runc's guardian kills a leased container's cgroup when its
+    /// owner dies (#3269). Rootless runc clears the cgroup path, so nothing
+    /// could kill the container, which would outlive its owner and run
+    /// past its lease (#3284).
+    fn enforces_writer_lease(&self) -> bool {
+        !self.rootless
+    }
+
     async fn adopt(
         &self,
         instance: &InstanceId,
@@ -1317,6 +1325,26 @@ mod tests {
             .await
             .unwrap();
         assert!(!leftover.exists());
+    }
+
+    /// #3284: rootless runc has no cgroup the guardian can kill when a
+    /// container's owner dies, so it can't run an app with a standby;
+    /// rootful runc can.
+    #[test]
+    fn only_rootful_runc_enforces_a_writer_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grill = |rootless| {
+            RuncGrill::new(
+                tmp.path().join(format!("bundles-{rootless}")),
+                pinned_image_store(tmp.path()),
+                rootless,
+                tmp.path().join(format!("state-{rootless}")),
+                test_owner(),
+            )
+            .unwrap()
+        };
+        assert!(grill(false).enforces_writer_lease());
+        assert!(!grill(true).enforces_writer_lease());
     }
 
     #[tokio::test]
@@ -3959,6 +3987,130 @@ mod tests {
             opened.output
         );
         assert_eq!(control.output.trim(), "opened", "{}", control.output);
+    }
+
+    /// #3336: a host-path volume is mounted `nosuid,nodev` too, so a
+    /// setuid binary or a device node in the operator's directory gives the
+    /// app nothing. `holds_devices = true` keeps both flags off for a directory
+    /// that really holds devices: there the device opens. (A setuid binary
+    /// still runs as the app's user, because of `noNewPrivileges`.) A
+    /// host-path config file is always `nosuid,nodev`: a device node swapped
+    /// in for it can't be opened, whatever its volume says.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        for (ordinal, holds_devices) in [(0, false), (1, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            // /tmp may be a nodev tmpfs, whose flags a container's mount
+            // namespace can't clear; /var/tmp sits on the root filesystem.
+            let host = tempfile::tempdir_in("/var/tmp").unwrap();
+            std::fs::set_permissions(host.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let world_writable_null = |path: &std::path::Path| {
+                nix::sys::stat::mknod(
+                    path,
+                    nix::sys::stat::SFlag::S_IFCHR,
+                    nix::sys::stat::Mode::from_bits_truncate(0o666),
+                    nix::sys::stat::makedev(1, 3),
+                )
+                .unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            };
+            // A config file's source must exist before the container is
+            // built; the volume's contents are planted once it runs.
+            let config_files = tempfile::tempdir_in("/var/tmp").unwrap();
+            std::fs::set_permissions(config_files.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let config_source = config_files.path().join("burger.conf");
+            world_writable_null(&config_source);
+            let id = InstanceId(format!("default__hostpath-{ordinal}"));
+            remove_test_network(&id);
+            let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+            // Debian's `id` reports the effective uid; see the managed test.
+            let (grill, spec) = image_app(
+                tmp.path(),
+                &id,
+                &format!(
+                    "image = \"{REDIS_IMAGE}\"\nrun_as_user = 999\nrun_as_group = 999\n\
+                     command = [\"sleep\", \"361{ordinal}\"]\n[[volumes]]\npath = \"/data\"\n\
+                     source = {:?}\nholds_devices = {holds_devices}\n\
+                     [[config_file]]\npath = \"/etc/burger.conf\"\nsource = {:?}\n",
+                    host.path().to_str().unwrap(),
+                    config_source.to_str().unwrap()
+                ),
+            );
+            grill.create(&id, &spec).await.unwrap();
+            grill.start(&id).await.unwrap();
+            let target = container_process(format!("sleep\x00361{ordinal}\x00").as_bytes());
+
+            let planted = host.path().join("id");
+            std::fs::copy(format!("/proc/{target}/root/usr/bin/id"), &planted).unwrap();
+            let root = crate::grill::userns::HOST_ID_BASE;
+            std::os::unix::fs::chown(&planted, Some(root), Some(root)).unwrap();
+            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o4755)).unwrap();
+            world_writable_null(&host.path().join("null"));
+
+            let run = |command: &[&str]| {
+                let argv: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+                let grill = &grill;
+                let id = &id;
+                async move { grill.exec(id, &argv).await.unwrap() }
+            };
+            let euid = run(&["/data/id", "-u"]).await;
+            let opened = run(&["sh", "-c", "echo burger > /data/null && echo opened"]).await;
+            let mounted = run(&["grep", " /data ", "/proc/self/mounts"]).await;
+            let config = run(&["sh", "-c", "cat /etc/burger.conf && echo opened"]).await;
+            let config_mounted = run(&["grep", " /etc/burger.conf ", "/proc/self/mounts"]).await;
+            grill.kill(&id).await.unwrap();
+
+            assert_ne!(
+                config.exit_code, 0,
+                "the config file's device opened: {}; it's mounted {}",
+                config.output, config_mounted.output
+            );
+            assert!(
+                config.output.contains("denied"),
+                "refused by nodev, not something else: {}",
+                config.output
+            );
+
+            assert_eq!(euid.exit_code, 0, "{}", euid.output);
+            assert_eq!(euid.output.trim(), "999", "the setuid bit took effect");
+            let flags: Vec<&str> = mounted
+                .output
+                .split_whitespace()
+                .nth(3)
+                .unwrap_or_else(|| panic!("no /data mount: {}", mounted.output))
+                .split(',')
+                .collect();
+            if holds_devices {
+                assert_eq!(opened.output.trim(), "opened", "{}", opened.output);
+                assert!(
+                    !flags.contains(&"nodev") && !flags.contains(&"nosuid"),
+                    "{}",
+                    mounted.output
+                );
+            } else {
+                assert_ne!(
+                    opened.exit_code, 0,
+                    "the device opened: {}; /data is {}",
+                    opened.output, mounted.output
+                );
+                assert!(
+                    opened.output.contains("denied"),
+                    "refused by nodev, not something else: {}",
+                    opened.output
+                );
+                assert!(
+                    flags.contains(&"nodev") && flags.contains(&"nosuid"),
+                    "{}",
+                    mounted.output
+                );
+            }
+        }
     }
 
     /// The capabilities a container can't use whatever it holds: the kernel

@@ -467,6 +467,15 @@ Four built-in alert rules catch the most common failure modes:
 3. **memory_high** — memory above 85% for 10 minutes (warning)
 4. **disk_high** — disk above 80% for 5 minutes (warning)
 
+0.4.2 added four about standby copies, each a warning once it has held for
+a minute: **standby_stale**, an app's copy older than its `max_loss`;
+**standby_seeding_slow**, a first copy still on its way an hour past it;
+**standby_lost**, no node able to hold one; and **standby_new_volume**, an
+app on a new volume while its standby keeps the old one's last copy, which
+waits five minutes instead of one. Unlike the first four, they read series with an `app` label,
+which the app's node writes; Chapter 21 explains why that node and not the
+standby.
+
 Until 0.3.6 the memory rules were 85% and 70%, and the thresholds were baked
 into the code. Then #2732 had Bun lock its own code into memory (Chapter 15
 tells that story), which pins 100 MB or more the kernel can't reclaim, and the
@@ -482,8 +491,8 @@ page cache the kernel can drop, so a node full of cached files doesn't look
 full. Pages Bun has locked aren't available, which is why the lock showed up
 in the alert at all.
 
-`builtin_rules(&thresholds)` builds the four rules from an
-`AlertThresholds` value, and formats each description from its threshold,
+`builtin_rules(&thresholds)` builds the eight rules from an
+`AlertThresholds` value, and formats each pressure rule's description from its threshold,
 so an alert on a node set to 90% says "Memory usage above 90% for 10
 minutes", not the default's text:
 

@@ -1983,6 +1983,12 @@ fn print_standalone_council(
 /// on `api_port`, whether it still serves a council, and refuses if one does
 /// or if the state names no voters (#694). It also refuses a data directory
 /// another recovery has already fenced. `force` overrides both.
+///
+/// With `recovery_identity`, a new machine with no node identity becomes a
+/// member: the recovery identity (#3308) is checked against the restored
+/// root and exchanged for a node identity from the restored Node CA, written
+/// into the identity directory, and the use goes into the node's audit log.
+#[allow(clippy::too_many_arguments)]
 pub async fn council_recover(
     data_dir: &std::path::Path,
     from: Option<&str>,
@@ -1990,6 +1996,7 @@ pub async fn council_recover(
     master_key_path: Option<&std::path::Path>,
     api_port: u16,
     force: bool,
+    recovery_identity: Option<RecoveryIdentityUse<'_>>,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
     use crate::council::recovery::{
@@ -2020,6 +2027,11 @@ pub async fn council_recover(
                 .map_err(|e| RelishError::Recovery(format!("load master key: {e}")))
         })
         .transpose()?;
+    // Read and check the recovery identity before anything is downloaded.
+    // BLOCKING-OK: relish CLI, one small local file and a directory listing, nothing else on its runtime
+    let recovery = recovery_identity
+        .map(|recovery| prepare_recovery_identity(data_dir, recovery, master_key.is_some()))
+        .transpose()?;
 
     let source = match from {
         Some(url) => RecoverySource::BackupUrl {
@@ -2029,7 +2041,7 @@ pub async fn council_recover(
         None => RecoverySource::NodeDataDir(data_dir.to_path_buf()),
     };
 
-    let state = load_recovery_state(&source, master_key.as_ref())
+    let mut state = load_recovery_state(&source, master_key.as_ref())
         .await
         .map_err(|e| RelishError::Recovery(e.to_string()))?;
     let app_count = state.apps.len();
@@ -2050,8 +2062,29 @@ pub async fn council_recover(
             .map_err(|refusal| RelishError::Recovery(refusal.to_string()))?;
     }
 
+    // Exchange the recovery identity against the restored state before the
+    // state is written, so the state that's installed is the one that
+    // records the new leaf and the spent recovery identity.
+    let recovered = match (&recovery, master_key.as_ref()) {
+        (Some(prepared), Some(master_key)) => Some(
+            crate::sesame::recovery_identity::exchange(
+                &mut state.security_state,
+                &prepared.identity,
+                master_key,
+                std::time::SystemTime::now(),
+            )
+            .map_err(|e| RelishError::Recovery(e.to_string()))?,
+        ),
+        _ => None,
+    };
     let claim = recover_data_dir(data_dir, state, force)
         .map_err(|e| RelishError::Recovery(e.to_string()))?;
+    let node_identity = match (recovery, recovered) {
+        (Some(prepared), Some(recovered)) => {
+            Some(install_recovered_identity(data_dir, &prepared, &recovered, &claim).await?)
+        }
+        _ => None,
+    };
     print_output(
         &RecoveryReport {
             restored_apps: app_count,
@@ -2060,9 +2093,194 @@ pub async fn council_recover(
             recovery_epoch: claim.epoch,
             recovery_id: claim.id.map(|id| id.to_string()),
             data_dir: data_dir.to_path_buf(),
+            node_identity,
         },
         output,
     )
+}
+
+/// A recovery identity file for `relish council recover`, and where the
+/// node identity it's exchanged for goes.
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryIdentityUse<'a> {
+    /// The file `relish council recovery-identity` wrote.
+    pub file: &'a Path,
+    /// The node's identity directory; `identity/` under the data directory
+    /// when `None`.
+    pub identity_dir: Option<&'a Path>,
+}
+
+/// A recovery identity read and checked, with the directory its node
+/// identity goes into.
+struct PreparedRecoveryIdentity {
+    identity: crate::sesame::recovery_identity::RecoveryIdentity,
+    identity_dir: PathBuf,
+}
+
+/// Read the recovery identity and check the machine can take it: there's a
+/// master key to unwrap the Node CA with, and no identity in the way.
+fn prepare_recovery_identity(
+    data_dir: &Path,
+    recovery: RecoveryIdentityUse<'_>,
+    have_master_key: bool,
+) -> Result<PreparedRecoveryIdentity, RelishError> {
+    use crate::sesame::{identity_store, recovery_identity::RecoveryIdentity};
+    if !have_master_key {
+        return Err(RelishError::Recovery(
+            "a recovery identity needs the master key: pass --master-key".into(),
+        ));
+    }
+    let text = fs::read_to_string(recovery.file).map_err(|e| {
+        RelishError::Recovery(format!(
+            "read the recovery identity {}: {e}",
+            recovery.file.display()
+        ))
+    })?;
+    let identity = RecoveryIdentity::from_pem(&text)
+        .map_err(|e| RelishError::Recovery(format!("{}: {e}", recovery.file.display())))?;
+    let identity_dir = recovery
+        .identity_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| identity_store::identity_dir(data_dir));
+    match identity_store::load(&identity_dir) {
+        Ok(None) => {}
+        Ok(Some(existing)) => {
+            return Err(RelishError::Recovery(format!(
+                "{} already holds node {}'s identity: a recovery identity is for a machine with \
+                 none. Recover without --recovery-identity, or remove that directory first",
+                identity_dir.display(),
+                existing.node_id
+            )));
+        }
+        Err(error) => {
+            return Err(RelishError::Recovery(format!(
+                "{} holds part of an identity ({error}): remove it first",
+                identity_dir.display()
+            )));
+        }
+    }
+    Ok(PreparedRecoveryIdentity {
+        identity,
+        identity_dir,
+    })
+}
+
+/// Write the node identity a recovery identity was exchanged for, and
+/// record the exchange in the node's audit log, which `relish audit` and
+/// `relish timeline` read once Bun starts.
+async fn install_recovered_identity(
+    data_dir: &Path,
+    prepared: &PreparedRecoveryIdentity,
+    recovered: &crate::sesame::recovery_identity::RecoveredNode,
+    claim: &crate::council::types::RecoveryClaim,
+) -> Result<RecoveredIdentityReport, RelishError> {
+    // BLOCKING-OK: relish CLI, a handful of small files written once, nothing else on its runtime
+    crate::sesame::identity_store::save(&prepared.identity_dir, &recovered.identity).map_err(
+        |e| {
+            RelishError::Recovery(format!(
+                "the council was recovered, but the node identity couldn't be written to {}: \
+                 {e}. The recovered state already records this recovery identity as used: \
+                 remove that directory, mint a new recovery identity and run the recovery again",
+                prepared.identity_dir.display()
+            ))
+        },
+    )?;
+    let identity = &recovered.identity;
+    let recovery = &prepared.identity;
+    let mut details = std::collections::BTreeMap::from([
+        ("recovery_serial".to_string(), recovery.serial.0.to_string()),
+        ("recovery_fingerprint".to_string(), recovery.fingerprint()),
+        ("node_serial".to_string(), identity.serial.0.to_string()),
+        (
+            "root_fingerprint".to_string(),
+            crate::sesame::identity_store::root_ca_fingerprint(&identity.root_ca_der),
+        ),
+        ("recovery_epoch".to_string(), claim.epoch.to_string()),
+    ]);
+    if let Some(id) = claim.id {
+        details.insert("recovery_id".to_string(), id.to_string());
+    }
+    if let Some(replaced) = recovered.replaced_serial {
+        details.insert("replaced_serial".to_string(), replaced.0.to_string());
+    }
+    let replaced = recovered
+        .replaced_serial
+        .map(|serial| {
+            format!(
+                "; the certificate {} held before (serial {serial}) is revoked",
+                identity.node_id
+            )
+        })
+        .unwrap_or_default();
+    let event = crate::bun::events::AuditEvent {
+        timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or_default(),
+        kind: crate::bun::events::EventKind::Identity,
+        severity: crate::bun::events::EventSeverity::Warning,
+        action: RECOVERY_IDENTITY_AUDIT_ACTION.to_string(),
+        principal: format!("recovery-identity:{}", recovery.serial.0),
+        principal_kind: crate::sesame::types::PrincipalKind::Human,
+        app: None,
+        namespace: None,
+        node: Some(identity.node_id.clone()),
+        source_address: None,
+        details,
+        message: format!(
+            "{} recovered the council on epoch {} with a recovery identity the root CA signed \
+             (serial {}){replaced}",
+            identity.node_id, claim.epoch, recovery.serial
+        ),
+    };
+    // The audit log is this node's own: the record stays on this machine.
+    // What the council replicates is the CRL entry `exchange` added.
+    // No bound: this log may belong to a survivor whose `[storage]
+    // audit_max_bytes` is larger than the default, and opening it with a
+    // smaller bound would trim its history. Bun applies its own on start.
+    // BLOCKING-OK: relish CLI, opens one directory once, nothing else on its runtime
+    let audited = match crate::bun::audit::AuditLog::open(
+        data_dir.join(crate::bun::audit::AUDIT_DIRECTORY),
+        crate::bun::audit::AuditLimits::from_total(u64::MAX),
+    ) {
+        Ok(log) => log.submit(event).written().await,
+        Err(error) => {
+            eprintln!("warning: couldn't open the audit log: {error}");
+            false
+        }
+    };
+    if !audited {
+        eprintln!(
+            "warning: the recovery identity's use isn't in this node's audit log; the \
+             recovered cluster's revocation list still records it"
+        );
+    }
+    Ok(RecoveredIdentityReport {
+        node: identity.node_id.clone(),
+        serial: identity.serial.0,
+        identity_dir: prepared.identity_dir.clone(),
+        recovery_serial: recovery.serial.0,
+        replaced_serial: recovered.replaced_serial.map(|serial| serial.0),
+        audited,
+    })
+}
+
+/// The audit action a recovery identity's use is recorded under.
+pub const RECOVERY_IDENTITY_AUDIT_ACTION: &str = "council.recovery-identity-used";
+
+/// The node identity `council recover --recovery-identity` wrote.
+#[derive(Debug, serde::Serialize)]
+pub struct RecoveredIdentityReport {
+    pub node: String,
+    pub serial: u64,
+    pub identity_dir: PathBuf,
+    /// The recovery identity's serial, now revoked.
+    pub recovery_serial: u64,
+    /// The serial of the leaf an earlier machine of this name held, now
+    /// revoked.
+    pub replaced_serial: Option<u64>,
+    /// Whether the use reached the node's audit log.
+    pub audited: bool,
 }
 
 /// What `relish council recover` restored.
@@ -2074,6 +2292,9 @@ pub struct RecoveryReport {
     pub recovery_epoch: u64,
     pub recovery_id: Option<String>,
     pub data_dir: PathBuf,
+    /// The node identity a recovery identity was exchanged for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_identity: Option<RecoveredIdentityReport>,
 }
 
 impl std::fmt::Display for RecoveryReport {
@@ -2092,6 +2313,20 @@ impl std::fmt::Display for RecoveryReport {
             self.recovery_id.as_deref().unwrap_or("-")
         )?;
         writeln!(f, "  Data directory:  {}", self.data_dir.display())?;
+        if let Some(identity) = &self.node_identity {
+            writeln!(
+                f,
+                "  Node identity:   {} (serial {}) in {}",
+                identity.node,
+                identity.serial,
+                identity.identity_dir.display()
+            )?;
+            writeln!(
+                f,
+                "  Recovery identity serial {} is now revoked; delete its file.",
+                identity.recovery_serial
+            )?;
+        }
         writeln!(f)?;
         writeln!(
             f,
@@ -5975,6 +6210,150 @@ pub async fn snapshot_list_from(
     Ok(())
 }
 
+/// Pick a restore's archives from what the store holds (#2115): the
+/// manifests `named` (each volume once), or with none named the newest
+/// readable archive of each volume. A named manifest that can't be read
+/// fails with the reader's code.
+pub fn choose_archives(
+    listed: Vec<crate::grill::archive::ListedArchive>,
+    named: &[String],
+) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
+    let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
+    if named.is_empty() {
+        return newest_whole_snapshot(listed);
+    }
+    let mut listed = listed;
+    for key in named {
+        let Some(position) = listed.iter().position(|archive| {
+            &archive.manifest_key == key || archive_key_of(archive) == Some(key)
+        }) else {
+            return Err(RelishError::InvalidArgument {
+                argument: "--archive".into(),
+                reason: format!(
+                    "the store holds no manifest {key} for this app; `relish snapshot list --from` \
+                     lists them"
+                ),
+            });
+        };
+        let archive = listed.swap_remove(position);
+        let manifest = archive.manifest.map_err(|error| {
+            RelishError::Recovery(format!("archive {key}: {}: {error}", error.code()))
+        })?;
+        if chosen
+            .iter()
+            .any(|choice| choice.volume == manifest.volume_path)
+        {
+            return Err(RelishError::InvalidArgument {
+                argument: "--archive".into(),
+                reason: format!(
+                    "two archives name volume {}; name one for each volume",
+                    manifest.volume_path
+                ),
+            });
+        }
+        chosen.push(crate::moves::RestoreChoice {
+            volume: manifest.volume_path,
+            manifest: archive.manifest_key,
+        });
+    }
+    Ok(chosen)
+}
+
+/// The newest snapshot with a readable archive for every volume the store
+/// holds for the app, so the volumes come back from one moment (#3265
+/// review). A snapshot is one node's name for one sweep: every volume's
+/// archive from that node under that name. `listed` is newest first.
+fn newest_whole_snapshot(
+    listed: Vec<crate::grill::archive::ListedArchive>,
+) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
+    let readable: Vec<_> = listed
+        .into_iter()
+        .filter_map(|archive| archive.manifest.ok().map(|m| (archive.manifest_key, m)))
+        .collect();
+    let mut volumes: Vec<&str> = readable
+        .iter()
+        .map(|(_, manifest)| manifest.volume_path.as_str())
+        .collect();
+    volumes.sort_unstable();
+    volumes.dedup();
+    if volumes.is_empty() {
+        return Err(RelishError::Recovery(
+            "the store holds no readable archive for the app; `relish snapshot list --from` \
+             says why"
+                .to_string(),
+        ));
+    }
+    let mut tried: Vec<(&str, &str)> = Vec::new();
+    for (_, newest) in &readable {
+        let snapshot = (newest.node.as_str(), newest.snapshot.as_str());
+        if tried.contains(&snapshot) {
+            continue;
+        }
+        tried.push(snapshot);
+        let mut chosen = Vec::new();
+        for volume in &volumes {
+            if let Some((key, manifest)) = readable.iter().find(|(_, manifest)| {
+                (manifest.node.as_str(), manifest.snapshot.as_str()) == snapshot
+                    && manifest.volume_path == *volume
+            }) {
+                chosen.push(crate::moves::RestoreChoice {
+                    volume: manifest.volume_path.clone(),
+                    manifest: key.clone(),
+                });
+            }
+        }
+        if chosen.len() == volumes.len() {
+            return Ok(chosen);
+        }
+    }
+    Err(RelishError::Recovery(format!(
+        "no snapshot in the store has a readable archive for every volume ({}); name one \
+         archive per volume with --archive",
+        volumes.join(", ")
+    )))
+}
+
+/// The archive key a listed manifest names, so `--archive` takes either.
+fn archive_key_of(archive: &crate::grill::archive::ListedArchive) -> Option<&String> {
+    archive
+        .manifest
+        .as_ref()
+        .ok()
+        .map(|manifest| &manifest.archive)
+}
+
+/// `relish snapshot restore APP --from URL [--archive KEY]... [--to NODE]`
+/// (#2115): restore the app's volumes from archives in an object store onto
+/// a node, as a cold move whose source is the archive. The app must be
+/// stopped, or its home dead. Prints the move; `relish move status` follows
+/// it.
+pub async fn snapshot_restore_from(
+    app: &str,
+    namespace: &str,
+    from: &str,
+    archives: &[String],
+    to: Option<&str>,
+    node_is_off: Option<&str>,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
+    let store = crate::grill::archive::ArchiveStore::from_url(from)
+        .map_err(|e| RelishError::Recovery(format!("{}: {e}", e.code())))?;
+    let listed = store
+        .list(namespace, app)
+        .await
+        .map_err(|e| RelishError::Recovery(format!("{}: {e}", e.code())))?;
+    let command = crate::moves::RestoreCommand {
+        app: app.to_string(),
+        namespace: namespace.to_string(),
+        from: from.to_string(),
+        archives: choose_archives(listed, archives)?,
+        to: to.map(str::to_string),
+        node_is_off: node_is_off.map(str::to_string),
+    };
+    let record = BunClient::default_local().restore_request(&command).await?;
+    print_output(&super::move_cmd::Shown::now(record), output)
+}
+
 /// Restore a snapshot over its live volume (stop the app first).
 /// `volume` picks between volumes that share the snapshot name.
 pub async fn snapshot_restore(
@@ -6058,6 +6437,104 @@ pub async fn snapshot_delete(
 
 #[cfg(test)]
 mod tests {
+
+    fn listed(key: &str, volume: &str) -> crate::grill::archive::ListedArchive {
+        let mut manifest = crate::grill::archive::manifest::tests::sample();
+        manifest.volume_path = volume.to_string();
+        crate::grill::archive::ListedArchive {
+            manifest_key: key.to_string(),
+            manifest: Ok(manifest),
+        }
+    }
+
+    fn taken(
+        key: &str,
+        volume: &str,
+        node: &str,
+        snapshot: &str,
+    ) -> crate::grill::archive::ListedArchive {
+        let mut archive = listed(key, volume);
+        if let Ok(manifest) = archive.manifest.as_mut() {
+            manifest.node = node.to_string();
+            manifest.snapshot = snapshot.to_string();
+        }
+        archive
+    }
+
+    /// #3265 review: with no `--archive`, a restore takes the newest
+    /// snapshot with a readable archive for every volume, so the volumes
+    /// come back from one moment, skipping a newer one that lacks a volume
+    /// (the listing is newest first).
+    #[test]
+    fn a_restore_takes_the_newest_snapshot_that_covers_every_volume() {
+        let unreadable = crate::grill::archive::ListedArchive {
+            manifest_key: "m0".into(),
+            manifest: Err(crate::grill::archive::ArchiveError::ManifestMissing {
+                manifest: "m0".into(),
+            }),
+        };
+        let chosen = super::choose_archives(
+            vec![
+                unreadable,
+                taken("m1", "/data", "a", "300"),
+                taken("m2", "/data", "a", "200"),
+                taken("m3", "/logs", "a", "200"),
+                taken("m4", "/logs", "a", "100"),
+            ],
+            &[],
+        )
+        .unwrap();
+        let picked: Vec<_> = chosen
+            .iter()
+            .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
+            .collect();
+        assert_eq!(picked, [("/data", "m2"), ("/logs", "m3")]);
+        assert!(super::choose_archives(Vec::new(), &[]).is_err());
+        let torn = super::choose_archives(
+            vec![
+                taken("m1", "/data", "a", "300"),
+                taken("m2", "/logs", "b", "300"),
+            ],
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(torn.contains("name one archive per volume"), "{torn}");
+    }
+
+    /// #2115: a named archive must be in the store and readable (its
+    /// reader's code says why not), and name each volume once.
+    #[test]
+    fn a_named_archive_must_be_listed_readable_and_once_per_volume() {
+        let chosen = super::choose_archives(
+            vec![listed("m1", "/data"), listed("m3", "/data")],
+            &["m3".into()],
+        )
+        .unwrap();
+        assert_eq!(chosen[0].manifest, "m3");
+        let missing = super::choose_archives(vec![listed("m1", "/data")], &["nope".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("no manifest nope"), "{missing}");
+        let twice = super::choose_archives(
+            vec![listed("m1", "/data"), listed("m3", "/data")],
+            &["m1".into(), "m3".into()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(twice.contains("two archives name volume /data"), "{twice}");
+        let unreadable = crate::grill::archive::ListedArchive {
+            manifest_key: "m9".into(),
+            manifest: Err(crate::grill::archive::ArchiveError::Manifest {
+                manifest: "m9".into(),
+                problem: crate::grill::archive::ManifestProblem::BeforeSealing,
+            }),
+        };
+        let error = super::choose_archives(vec![unreadable], &["m9".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("manifest_unreadable"), "{error}");
+    }
 
     /// #1667: what `relish acme` prints, without keys or roots.
     #[test]
@@ -8913,6 +9390,7 @@ mod json_shapes {
                 recovery_epoch: 1,
                 recovery_id: Some("r-1".to_string()),
                 data_dir: PathBuf::from("/var/lib/reliaburger"),
+                node_identity: None,
             })
         );
         insta::assert_snapshot!(

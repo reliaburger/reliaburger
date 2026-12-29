@@ -594,10 +594,11 @@ one). A bigger `cpu` or `memory` request doesn't move it, even when its node is
 now short of room. A host-path volume is never chowned: make it readable (or writable) by
 the container's mapped user yourself.
 
-A managed volume is mounted `nosuid,nodev`: a set-uid binary in it gains
-nothing, and a device node in it can't be opened (see `security`). Keep
-set-uid helpers in the image, and ask for a device with the `devices`
-runtime knob.
+Every volume, managed or host path, is mounted `nosuid,nodev`: a set-uid
+binary in it gains nothing, and a device node in it can't be opened (see
+`security`). Keep set-uid helpers in the image, and ask for a device with the
+`devices` runtime knob. A host-path volume whose directory really holds
+device nodes can say so (see "Host paths" below).
 
 Two managed volumes of one app can't nest: an app that asks for both `/data`
 and `/data/sub` is refused at deploy time.
@@ -663,7 +664,10 @@ replica" in [Operations](12_operations.md)). The node removes it a day after
 the move completed, and keeps it while the move didn't complete, since it may
 be the only good copy; its line names the move, for `relish move status m4`.
 It isn't orphaned, so `--orphaned` and `relish wtf` leave it out, but you may
-remove it sooner. Remove one with:
+remove it sooner. A volume shown as `owed a moved copy`, with no disk, is one a
+move or a failover handed to the node whose copy isn't live there yet: its app
+doesn't start there until it is (see "Moving a replica" in
+[Operations](12_operations.md)). Remove one with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1
@@ -759,6 +763,33 @@ container. Two gates stand in the way:
 - **A token with a `[permission]` block needs `host-exec`** as well as
   `deploy` for an app with any `source` (see `security`).
 
+A host-path volume is mounted `nosuid,nodev`, like a managed one: a set-uid
+binary or a device node in the directory gives the app nothing, whoever put
+it there. For a directory that really holds device nodes, say so on the
+volume:
+
+```toml
+[app.capture]
+image = "capture:1"
+
+[[app.capture.volumes]]
+path = "/dev/capture"
+source = "/srv/capture-devices"
+holds_devices = true    # mount without nosuid,nodev
+```
+
+`holds_devices = true` lifts both flags, so a set-uid binary in the
+directory keeps its bit too (it still runs as the app's own user: containers
+run with `noNewPrivileges`). The device cgroup still decides which devices the
+container may open: one outside runc's default set (`/dev/null`, `/dev/zero`
+and the like) needs the `devices` runtime knob naming it as well (see
+`security`). Only a host path may say `holds_devices`: `relish apply` refuses
+it on a managed volume. The node needs no setting of its own for it:
+`allowed_host_paths` already decides which directories an app may mount, and
+`noNewPrivileges` keeps a set-uid binary inert. A host-path `config_file` is
+always mounted `nosuid,nodev`, with no opt-out: a config file is never a
+device.
+
 `relish lint` and `relish apply --dry-run` accept a `source`, since they can't
 see any node's allowlist; `relish apply` prints a line for each one, reminding
 you which nodes will mount it. Managed volumes and inline `config_file`
@@ -779,7 +810,10 @@ relish apply db.toml     # start it again
 ```
 
 Restore overwrites the live volume, so stop the app first. On other
-filesystems, snapshot commands fail with an error saying so.
+filesystems, snapshot commands fail with an error that names the two ways
+out: put `[storage] volumes` on Btrfs, or have the app dump its own data to
+the object store from a cron job. Restoring an archive works on any
+filesystem ([Restoring onto any node](#restoring-onto-any-node)).
 
 A managed volume lives on the node that runs its app, and snapshot commands
 act there whichever node you send them to: the node that receives one asks the
@@ -915,18 +949,119 @@ under another app, node or volume than it names, is listed as `unreadable`,
 with the reason, rather than left out. It reads at most 10,000 manifests of
 up to 64 KiB each.
 
-Restoring an archive onto a node is still to come in 0.4.2
-([#2115](https://github.com/reliaburger/reliaburger/issues/2115)); the reader
-it will use is in place. It checks an archive in order, and each problem
-fails with its own reason (and `code` in JSON output): a manifest it can't read, including one
-from 0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`); a
-manifest that doesn't match its place or its archive, or whose authentication
-fails (`manifest_mismatch`); an archive another cluster wrote (`other_cluster`); a missing archive
+Archives are the one format meant to cross releases before 1.0: the release
+after 0.4.2 will still restore 0.4.2's archives.
+
+### Restoring onto any node
+
+When a node dies with your database on it, or a volume goes bad, put the
+newest archive back on whichever node you like:
+
+```sh
+relish stop db
+relish snapshot restore db --from s3://backups/volumes --to node-2
+relish move status
+relish apply db.toml     # start it again, now on node-2
+```
+
+A restore is a cold move whose source is an archive rather than a node, so
+`relish move status` and the timeline show it the way they show a move, with
+`archive` where a move names its source. The target downloads each volume's
+archive, checks it against its manifest, and unpacks it into private staging
+beside the volume, made the way that node makes a volume: a Btrfs subvolume
+or a loop-mounted image gets the `size` the app's spec gives the volume now.
+Only once every volume is unpacked and synced does the council activate the
+restore, which switches the staged copy in by rename and makes the target the
+app's home at a new ownership epoch. A restore killed at any point leaves the
+old volume or the restored one at the live path, never a half-unpacked one.
+
+A restore leaves the app in the run state it had. A stopped app stays
+stopped, with its home on the target and the archive's data at the live path;
+`relish move status` says so when the restore completes, and `relish apply`
+of the app starts it there. An app that was running (only possible when its
+home is powered off, below) carries on running on the target.
+
+It works onto any backend: unpacking needs no snapshots, so a Btrfs archive
+restores onto a loop-ext4 or plain-directory node, and back.
+
+Without `--to`, the leader picks a live node the app fits on, preferring the
+one with the fewest placements. Without `--archive`, the restore takes the
+newest snapshot that has a readable archive for every volume the store holds
+for the app, so the volumes come back from one moment; if no snapshot covers
+them all, name archives with `--archive`, once per volume, using the manifest
+keys `relish snapshot list --from` prints.
+
+`relish` lists the store with the credentials in its own environment, and
+the target opens it with the credentials in the target's environment, as the
+snapshot schedule does. A `file://` store must be at the same path on both.
+The store URL takes no user, password, query or fragment (no presigned URLs):
+it's kept in the move's record, which any token can read.
+
+A restore is refused while the app runs on a node gossip can see: stop it
+first, so nothing writes to the copy being replaced. "Dead" to gossip only
+means gossip can't see the node. A node cut off from the rest of the cluster
+looks exactly the same, and it keeps running the app and taking writes from
+the clients on its side of the cut; nothing stops it, and when it rejoins,
+the writes it took after the cut are in its old copy, which the restore has
+made a tombstone, not in the restored volume. So whenever gossip can't see
+the app's home, running or stopped, the restore needs your word that the node
+is powered off:
+
+```sh
+relish snapshot restore db --from s3://backups/volumes --to node-2 --node-is-off node-1
+```
+
+`--node-is-off` must name the app's home, and is refused for a node gossip
+still sees. The leader goes on once gossip has called the home dead for 30
+seconds, so a restore you start sooner than that after the home died waits
+out the rest in `requested`; after that, the target takes it within a couple
+of seconds. The record keeps the statement (`restore.home_off`), and the
+audit trail and the timeline name it. The restore then goes on without the
+home's fence and releases the dead home without a decommission; if the node
+comes back, it finds the app's home elsewhere and stops it. Either way, the
+old home's copy becomes a labelled tombstone
+(`<volume>.move-tombstone-<id>-e<epoch>`), which `relish volumes` lists and
+`relish volumes delete` removes, as a move's is. A copy already at the
+target's live path, as in a restore onto the app's own home, is kept aside as
+`<volume>.move-displaced-<id>`. Nothing removes it on its own: `relish
+volumes` lists it as an orphaned volume, and `relish volumes delete` removes
+it once you're sure you don't need it.
+
+Only an app with one replica can be restored: each replica keeps its own copy
+of its volumes, and a restore puts back one. The app needs an archive for
+every managed volume, and the target needs the master key
+(`[security] master_key_path`) to open them.
+
+Before it downloads anything, the target checks the archive's header and the
+manifest's authentication, then that the archive fits: its files in the
+volume's `size`, and the download plus the files in the volumes filesystem's
+free space, with a tenth to spare. The download is spooled beside the volume
+on that filesystem, outside the volume's quota, and removed once the archive
+is unpacked.
+
+A restore that fails is cancelled with the reader's `code` on the record
+(`relish move status -o json` shows it as `restore.failure`), leaving the
+app's volumes as they were: a manifest it can't read, including one from
+0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`), or one
+that's gone (`manifest_missing`); a manifest that doesn't match its archive
+or its place in the store, or whose authentication doesn't hold under the
+master key, as when someone with write access to the bucket edited it
+(`manifest_mismatch`); an archive of another app or volume (`other_volume`);
+an archive another cluster wrote (`other_cluster`); a missing archive
 (`archive_missing`); one shorter than its manifest says (`truncated`); one
 whose bytes don't match its digest or whose seal doesn't hold (`corrupted`);
-and one sealed under another master key (`wrong_key`). A restore that fails
-leaves nothing behind. Archives are the one format meant to cross releases
-before 1.0: the release after 0.4.2 will still restore 0.4.2's archives.
+one sealed under another master key (`wrong_key`); one bigger than the
+volume's `size` (`volume_too_small`); one the volumes filesystem has no room
+for, or that fills it (`no_space`); one that won't unpack (`unpack_failed`); a
+target with no master key (`no_master_key`); and a store URL the target won't
+open (`invalid_source`). For a damaged or tampered archive the reason suggests
+naming an older one with `--archive`. An object store that doesn't answer is
+tried again, from zero, up to five attempts in all, as for any move; the
+sixth cancels the restore with a reason that names the store (`the restore
+of default/db-0's volumes from s3://backups/volumes started again 5 times,
+...`). Check that the store answers from the target, then run the restore
+again. While it copies, `relish move status` counts what it has written in
+bytes and in files, directories and links, as a move's copy does.
 
 A snapshot counts as exported only once its archive and manifest are stored
 and its receipt is written, so a power cut or a restart mid-upload just means
@@ -937,6 +1072,140 @@ at the archive's key that isn't that archive (cut short, or zeroed by a
 before trusting it; S3 and GCS store objects whole, so there it checks the
 size. A multipart upload cut off by a power cut leaves its parts on S3 until
 a lifecycle rule aborts incomplete uploads, so give the bucket one.
+
+### Rehearsing a recovery
+
+An archive that uploads isn't yet a backup anyone has restored. A rehearsal
+restores one, starts your app on it, checks it and throws it away, without
+going near the app itself:
+
+```sh
+relish snapshot rehearse db --from s3://backups/volumes --validate pg_isready -U postgres
+relish snapshot rehearsals db
+```
+
+It takes the newest readable archive of each volume from the store (or the
+ones you name with `--archive`, as for a restore), never the live volume. The
+store URL follows a restore's rules (`file://`, `s3://` or `gs://`, with no
+user, password, query or fragment), and the copy's node checks, before it
+downloads anything, that each archive fits the volume and its free space, as
+a restore's target does.
+
+The council does the rest of the setting up. It builds a scratch copy of the
+app from the spec it holds, creates a test lease with its own `rbtest-*`
+namespace, records the rehearsal as running, and writes the copy into the
+lease's namespace itself. The record keeps the copy's digest, and the
+council admits no other spec for it: a copy with a different command, its
+secrets put back, open egress or an ingress route is refused, so the
+isolation below doesn't depend on whoever runs `relish`. The copy's node
+provisions fresh volumes for it, as it does for `relish test`, and before
+the copy first starts it unpacks each archive into one, with every check a
+restore makes. Then the copy starts on the archive's data. An app is
+rehearsed once at a time: a second rehearsal waits for the first to end.
+
+The copy runs the app's image, command, inline config files, health check
+and managed volumes, as one replica, and nothing that would let it act as
+the app:
+
+- no ingress route, and no connections from other namespaces: its service
+  name is the lease namespace's, never one in your app's;
+- none of the app's secrets (encrypted or provider values), so it runs with
+  no credentials of its own. Inline config files go with it as written, so
+  a password you put in one in plain text goes too;
+- egress denied: its allowlist is its own loopback, so it can resolve names
+  but connect nowhere outside the cluster. Denying egress needs a node that
+  enforces egress allowlists (rootful runc with eBPF), and that same eBPF
+  data path keeps the copy out of every other namespace, so it can't reach
+  your app, its database or its queue either, whatever addresses its plain
+  settings name;
+- no `pre_stop` hook, runtime knobs, metrics scraping, placement
+  preferences (it keeps required labels) or config files from host paths;
+- no `[standby]` and no resilience goals: the copy is thrown away, so it
+  keeps no copy of its own on another node.
+
+`--allow-egress` runs the copy with the app's own allowlist instead, for an
+app that must reach something to start, or a cluster whose nodes can't
+enforce egress allowlists. Be careful with it: on a node without eBPF,
+nothing keeps the copy away from the cluster's live apps, so a copy whose
+settings name a live database or queue can reach it, and a member of a
+clustered database (PostgreSQL with a replica, a Redis cluster) may try to
+rejoin its live peers. The report lists that under what it didn't test.
+
+Apps that run a host process (`exec` or `script`) can't be rehearsed: a host
+process isn't held by the copy's namespace, egress or mounts the way a
+container is. Nor can daemon sets, or apps with a host-path volume.
+
+Once the copy is up (and has passed its health check, if it has one), the
+rehearsal runs `--validate` inside it: exit status 0 passes. Without
+`--validate`, starting and passing its health check is the check. The
+record keeps only the command's program and a SHA-256 of the whole command
+line, because the rest can hold a credential (`psql
+postgres://user:password@...`) that anyone who may read the app's
+rehearsals would otherwise see. Then `relish` releases the lease, which
+stops the copy and removes its volumes, and waits until the cluster
+confirms they're gone. A rehearsal whose cleanup isn't confirmed never
+reports success: the council checks the lease itself, and a pass whose
+lease is still there is recorded as `cleanup_unconfirmed`. The lease's own
+expiry removes the copy later.
+
+The report says what you'd want to know before the real thing:
+
+- the **recovery point**, when the oldest restored archive's snapshot was
+  taken, which is what a restore from these archives gets back to;
+- how long the **restore** (pulling the image and fetching, checking and
+  unpacking the archives), the **start**, the **check** and the **cleanup**
+  took, as `relish` measured them;
+- the **outcome**, and for a failure its code;
+- what it **didn't test**: the ingress route, the secrets, anything outside
+  the copy, and application consistency.
+
+That last one matters. An archive is a snapshot of a running volume, so a
+rehearsal proves the app starts on what a power cut would have left
+(crash-consistent), not that a dump your app wrote is whole. A database that
+recovers from a crash passes; one that needs a clean shutdown fails, and
+that's worth knowing too.
+
+A failure has a code. An archive that won't restore has the reader's
+(`wrong_key`, `corrupted`, `truncated`, `manifest_missing` and the rest listed
+under "Restoring onto any node"); otherwise `unschedulable` (no node could
+place the copy), `start_failed`, `start_timeout` (not running after
+`--timeout` seconds, 600 by default), `validation_failed` (the check exited
+non-zero; the report quotes the end of its output, credentials redacted),
+`validation_error` (it couldn't run), `cancelled` (you pressed Ctrl-C) or
+`cleanup_unconfirmed`. `relish` exits non-zero for any of them.
+
+If `relish` dies part-way, the copy stays until the lease expires, a few
+minutes after `--timeout`. The rehearsal reads as running until then, plus
+half a minute, and after that as `abandoned`, its cleanup confirmed once the
+lease is gone. That includes a rehearsal whose copy passed its check but
+whose `relish` died before it recorded the end: nothing proves the pass, so
+it doesn't count as one.
+
+The council keeps the last five rehearsals of each app. `relish snapshot
+rehearsals` lists them, `relish inspect db` shows the last one, `relish wtf`
+warns when the last one failed (`rehearsal-failed`), and the timeline has a
+`rehearsal` event for each start and end.
+
+To rehearse on a schedule, run it from a cron job. The job needs a `relish`
+in its image, the cluster's address in `RELIABURGER_ENDPOINT`, a deployer token in
+`RELIABURGER_TOKEN` (an encrypted value; see `security`) and the object
+store's credentials:
+
+```toml
+[job.rehearse-db]
+image = "registry.example/ops/relish:0.4.2"
+command = ["relish", "snapshot", "rehearse", "db", "--from", "s3://backups/volumes", "--validate", "pg_isready", "-U", "postgres"]
+schedule = "0 4 * * 0"
+task_timeout_secs = 1800
+```
+
+A rehearsal needs a deployer token that may deploy the app (with
+`--validate`, one not scoped to namespaces, since the check runs in the
+lease's), the master key on the node the copy lands on (the same one a
+restore needs), and the object store's credentials on that node and wherever
+`relish` runs. It doesn't need `[testing] allowed_operations`: the council
+creates the lease for the rehearsal itself, and only that lease's copy may
+fill its volumes from those archives.
 
 ## Standby copies
 
@@ -967,9 +1236,23 @@ a standby-protected app runs under a lease that keeps its node from writing
 after a failover, and it has to start that way; changing `max_loss`
 restarts nothing.
 
-This build keeps the copy: the leader picks the standby node and records it
-in the council, and the standby pulls each copy from the app's node, as
-below. Failing over onto it is still being built on the 0.4.2 train.
+The leader picks the standby node and records it in the council, the
+standby pulls each copy from the app's node, as below, and when the app's
+node dies the leader starts the app on the standby's newest copy
+([failing over](12_operations.md#failing-over-onto-a-standby)). An app that
+only an operator should fail over says so:
+
+```toml
+[app.db]
+image = "postgres:17"
+
+[[app.db.volumes]]
+path = "/var/lib/postgresql/data"
+
+[app.db.standby]
+max_loss = "5m"
+failover = "manual"      # the default, "auto", lets the leader decide
+```
 
 The leader picks the standby node: another node that's ready, carries every
 `placement.required` label of the app, has reported its volumes directory on
@@ -1016,7 +1299,10 @@ confined to it, checks its SHA-256, flushes it to disk, and only then writes
 a receipt: from that moment the copy counts, and the leader records it. A
 copy cut short, by a dropped connection or a power cut on either node,
 leaves the previous one as it was; the next try, after 30 seconds, gets the
-same snapshot again if it's recent, rather than a new one.
+same snapshot again if it's recent, rather than a new one. The flush is of
+the standby's whole volumes filesystem (`syncfs`), so each volume copied also
+writes out whatever other apps on that node have waiting, once per volume
+per copy.
 
 The volumes of an app are snapshotted one after the other, not at one
 instant. For an app with one managed volume that doesn't matter: the copy is
@@ -1044,3 +1330,96 @@ the app's node, proven the same way; a cluster without node certificates
 needs `[security] allow_insecure_volume_transfer = true` on every node, as a
 move does. Each volume sent is recorded in the audit log as
 `standby.volume_sent`.
+
+#### Watching a standby
+
+`relish inspect APP` shows where the copy is and how old:
+
+```text
+  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
+```
+
+The line says `seeding its first copy for ...` before the first copy
+lands, `older than its window` once the copy is older than `max_loss`, `no
+standby: ...` with the reason when no node can hold one, and `the app
+wouldn't fit there today` when the standby node lacks the room to run the
+app if it took over. A first copy sends the whole volume, so it may take
+`max_loss` and an hour more before it counts as slow. `relish apps` and
+`relish status` add the same line as a note under their tables for every
+app whose copy is past its window, which has no standby, or whose first copy
+is slow, and `relish wtf` reports them as `standby-stale`, `standby-lost`
+and `standby-seeding-slow` warnings.
+
+The app's node writes into its own metrics, every collection tick and for
+each app it's the home of, labelled `app="namespace/name"`:
+`reliaburger_standby_copy_age_seconds` and
+`reliaburger_standby_copy_age_ratio` (the age over `max_loss`) once a copy is
+recorded; `reliaburger_standby_seeding_ratio` while a first copy is on its
+way (how long, over `max_loss` plus an hour); `reliaburger_standby_lost`,
+1 while no node can hold one; and `reliaburger_standby_new_volume`, 1 while
+the app runs on a new volume and its standby keeps the old one (below). It computes the ages as it writes them, so
+they keep growing while it can't reach the leader. It's the app's node, not
+the standby, because the alerts matter most when the standby is the node
+that's cut off. Four built-in alerts read them, each once its value has
+held for a minute: `standby_stale` (the age ratio above 1),
+`standby_seeding_slow` (the seeding ratio above 1), `standby_lost` and
+`standby_new_volume` (see `observability`).
+
+`relish wtf` also warns, as `volume-unprotected`, about every app that runs
+one replica with a managed volume, has no `[standby]`, and whose node's
+snapshot schedule uploads no archives (`[storage.snapshots] interval_secs`
+with an `upload_url`): if that node dies, the volume goes with it.
+
+A node that held an app's standby keeps the copies it received after the
+leader hands the standby to another node, or loses it, for as long as no
+node holds a recorded complete copy: while the new node seeds, those copies
+may be the only ones there are. It deletes them 10 minutes after the leader
+releases them: another node now holds a complete copy, or the app or its
+`[standby]` is gone. The app's node deletes the snapshots it took for its
+standby 10 minutes after it stops being the app's node.
+
+If the app's node is written off (decommissioned, or the app's labels
+changed so it no longer matches) and the scheduler starts the app afresh on
+another node, the standby node included, the new volume starts empty. The
+standby doesn't copy from it: that would replace the last copy of the old
+volume with copies of an empty one. The leader keeps the newest complete
+copy, and the node holding it, whether that node is still the standby, a
+new standby is still seeding, or none can hold one. `relish inspect` says
+so, `relish wtf` reports `standby-new-volume` (and says when the node
+holding the copy is down too), and the app's new node writes
+`reliaburger_standby_new_volume`, which raises the `standby_new_volume`
+alert after five minutes (a move's placement can reach a node a moment
+before the epoch it hands the replica). The standby stops copying from the
+written-off node. The new volume has no standby until you drop `[standby]` from the
+app, which releases the old copy, and apply it again.
+
+The same goes for a volume made again in place, on the app's own node: a
+replaced disk, a wiped volumes directory, or a node reinstalled under the
+same name. Each volume gets a random identity when it's created, kept in
+its record beside it (`relish snapshot restore` keeps it), and every copy
+carries the identities of the volumes it was cut from. The leader refuses
+to record a copy of a volume with another identity at the same ownership
+epoch, so the last copy of the old volume stays the recorded one, and notes
+it: `relish inspect` and `relish wtf` (`standby-new-volume`) say `new volume
+in place at <node>`, `reliaburger_standby_new_volume` carries
+`in_place_at="<node>"`, and the standby stops copying. Drop `[standby]` and
+apply it again to start copying the new volume. A move carries the volume
+and hands the replica a new epoch, so it isn't refused. The leader also
+refuses a copy that leaves out a volume the last complete one has, unless
+the app no longer declares it.
+
+Before you drop `[standby]` from such an app, decide whether you need the
+old data. Reliaburger has no command to restore from a standby copy until
+failover lands (0.4.2's next part). With root on the node holding it, the
+copy is a read-only Btrfs subvolume under
+`<volumes>/.standby/<namespace>/<app>/`, one directory per volume and cut,
+beside each whole cut's `<cut>.receipt.json`; the receipt with the highest
+sequence names the newest. Copy its files out (`cp -a`), or `btrfs
+subvolume snapshot` it to a writable copy, first: dropping `[standby]`
+deletes it 10 minutes later.
+
+One known gap: if the council is restored from a backup taken before the
+app had `[standby]`, the restored record doesn't know about the copy, and
+the node holding it deletes it 10 minutes later, like any copy the leader
+doesn't list. Take the copy out first, as above.
+

@@ -954,8 +954,13 @@ with no configuration:
   carried, so a set-uid binary in it runs as the user who starts it, and a
   device node in it can't be opened, even one the device cgroup allows.
   There's no opt-out: an app that needs a device asks for it with the
-  `devices` runtime knob below. A host-path volume is mounted as it is: it's
-  your directory.
+  `devices` runtime knob below.
+- **Host-path volumes mounted `nosuid,nodev` too.** An allowlisted prefix
+  often covers more than you looked at, and whatever writes to it from the
+  node decides what the container could open. A host-path volume whose
+  directory really holds device nodes says `holds_devices = true`, which mounts
+  it without both flags; a managed volume can't. A host-path `config_file` is
+  always mounted `nosuid,nodev`.
 - **Docker's default capability set**, which acts only on what the
   container's own namespaces own. The next section has the details.
 - **Docker's default seccomp filter.** About 370 system calls are allowed
@@ -1539,7 +1544,11 @@ keep running with the values they started with, and the provider isn't asked.
 The root CA is offline. Its private key exists in one place: a backup that
 `relish init` writes for you, sealed to a passphrase or to your own age key.
 No node keeps it, the council never sees it, and nothing on the cluster can
-open it. You need it only to rotate an intermediate CA (below).
+open it. You need it only to rotate an intermediate CA (below), and to bring
+back a cluster that lost every machine: `relish council recovery-identity`
+signs, on your own machine, the one-off identity that lets the first new
+machine recover the council (`operations`, "Restoring onto a clean
+machine").
 
 `relish init` won't finish without somewhere to put it:
 

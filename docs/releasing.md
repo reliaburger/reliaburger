@@ -2108,6 +2108,15 @@ still need a person, so the lane is an afternoon with someone nearby, not a
 night. It doesn't need the quiet Studio: the machines are its own, and only
 the laptop that routes them is busy.
 
+For 0.4.2 the lane also runs the release's exit test by hand
+([#2114](https://github.com/reliaburger/reliaburger/issues/2114)): a power
+cut to the home of a PostgreSQL with a standby, the failover, the old home's
+return as the standby, a running home cut off from the cluster, and a
+restore and a rehearsal from an archive.
+[`image/lab/hardware/exit-test-0.4.2.md`](../image/lab/hardware/exit-test-0.4.2.md)
+is its run sheet, rehearsed on the QEMU lab first. The plan's question 15
+makes the Wyse run the one that gates the tag.
+
 ### Code freeze
 
 The release checklist around a freeze:
@@ -2431,6 +2440,33 @@ the real `curl … | sh` install against it on every host we advertise.
    [operations](qualification/2026-12-19-v0.4.0-operations-lane-trial.md)
    and [SSH](qualification/2026-12-19-v0.4.0-ssh-setup-lane-trial.md),
    with `--base-url`, all PASS.
+
+   From 0.4.2 a fifth lane rehearses losing every machine (#2115, the 0.4.2
+   plan's group 7). It needs Lima and an Apple-silicon Mac, but no quiet
+   host: its VMs are three quickstart nodes, about 2 GiB each.
+
+   ```sh
+   scripts/release/qualify-clean-restore.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.2-clean-restore.md
+   ```
+
+   - **Clean-machine restore** (`qualify-clean-restore.sh`): a three-node
+     quickstart cluster of the candidate, with sealed council backups and
+     volume archives every five minutes to a SeaweedFS bucket on the Mac.
+     It writes known data into a PostgreSQL, a Redis, a BusyBox tree of
+     files (a hardlink, symlinks, a sparse file, odd modes, an owner and an
+     old time) and a small app on node 1, waits for a backup and an archive
+     taken after the writes, writes once more, and powers off and deletes
+     all three VMs. On three new VMs it installs only what an operator
+     keeps (the release, the master key, the configuration and node 1's
+     identity from the bootstrap directory), runs `relish council recover
+     --from`, enrols nodes 2 and 3 under new names, restores each app with
+     `relish snapshot restore` (`--node-is-off` for the homes that are
+     gone), and checks the files byte for byte, the rows and keys by
+     checksum, and that the late writes and an app applied after the backup
+     are gone. The record times each step (list, download, restore, start,
+     first good read) and gives each volume's recovery point. About 20
+     minutes. A failure keeps the restore rows at Beta.
 
    **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
    needs a quiet host, because `relish agent patch build` is a full Rust

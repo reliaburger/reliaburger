@@ -148,7 +148,10 @@ to `StateReady` only on the target's `Imported` report.
 
 Every backend moves (step 3). The data always travels as the verified file
 tree; what changes is how each end holds it. The source's manifest carries
-the volume's recorded size, under the digest, and for a loop-ext4 volume
+the volume's recorded size and the container user its record says it was
+last handed to (`owner`, #3329), both under the digest; the target's record
+takes the owner at the switch, so the first start keeps the files' owners
+rather than handing the tree over. For a loop-ext4 volume it
 leaves out the filesystem's own `lost+found`. The source mounts a loop
 volume's image before it walks it (after a reboot nothing has, and the walk
 would read the empty mountpoint), and unmounts it before it renames it to
@@ -500,7 +503,21 @@ aren't carried yet either.
    the staging takes the live name. Every step is a rename, and the switch
    runs again after a crash at any point. A replica whose copy can't be
    switched in is left out of the assignment: it never starts on an empty
-   volume.
+   volume. Nor does it once no poll lists the move any more (#3320): the
+   first pass past activation that finds the volume not live writes
+   `<volume>.move-owed.json` beside it (the move and its epoch), the switch
+   deletes it, and until then the volume layer refuses to make that volume
+   (`VolumeError::MovedCopyMissing`). A failover's activation writes and
+   clears the same record. An operator accepts an empty start by stopping
+   the app and removing the volume on that node with `relish volumes
+   delete`, which deletes the record. No record is written for a replica
+   the node has an outgoing order for past activation, and the source's
+   tombstone settles one. The switch refuses a receipt whose move or epoch
+   isn't the record's. A staged copy with a complete receipt waits for its
+   switch whether or not a poll lists the move (it's set aside only by
+   `relish volumes delete`); staging without one is still set aside.
+   `relish volumes` lists an owed volume (`owed a moved copy`) and `relish
+   wtf` reports it (`volume-owed-copy`).
 4. **The source's tombstone.** Once the move has activated (or ended, which
    the leader keeps telling the source about for a while), the source renames
    its copy, record and all, to `<volume>.move-tombstone-<id>-e<epoch>`.

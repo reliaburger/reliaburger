@@ -1633,6 +1633,768 @@ async fn a_cold_move_carries_a_volume_and_its_data_to_another_node() {
     }
 }
 
+/// Export one snapshot of `default/db`'s `/data` holding `files`, as
+/// `node` would with `seal`, into the `file://` store at `store`; its
+/// manifest key. The snapshot is a plain directory the export reads as it
+/// would a Btrfs one, so this runs on any filesystem.
+async fn export_archive(
+    store: &std::path::Path,
+    node: &str,
+    seal: &std::sync::Arc<reliaburger::grill::archive::ArchiveSeal>,
+    files: &[(&str, &[u8])],
+) -> String {
+    let source = tempfile::tempdir().unwrap();
+    let meta = reliaburger::grill::snapshot::SnapshotMeta {
+        schema: reliaburger::grill::snapshot::SNAPSHOT_META_SCHEMA,
+        namespace: "default".into(),
+        app: "db".into(),
+        volume_path: "/data".into(),
+        name: "1000".into(),
+        created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+        size_bytes: 0,
+        exports: Vec::new(),
+    };
+    let snapshots = reliaburger::grill::snapshot::SnapshotManager::new(source.path());
+    let dir = snapshots.snapshot_path(&meta);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    snapshots.write_meta(&dir, &meta).unwrap();
+    let uploader = reliaburger::bun::snapshot_worker::SnapshotUploader::from_url(
+        &format!("file://{}", store.display()),
+        node,
+        Duration::from_secs(60),
+        seal.clone(),
+    )
+    .unwrap();
+    let report = reliaburger::bun::snapshot_worker::snapshot_tick(
+        source.path(),
+        7,
+        Some(&uploader),
+        std::time::SystemTime::UNIX_EPOCH,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+    snapshots.list("default", "db").unwrap()[0].exports[0]
+        .manifest
+        .clone()
+}
+
+/// #2115 (0.4.2 group 2): restore a volume app from a `file://` store onto
+/// the other node of two. The restore refuses while the app runs on its
+/// live home; once it's stopped, the target unpacks the archive into the
+/// move's staging, activation switches it in and makes the target the
+/// app's home, the app stays stopped until it's applied again and then
+/// starts there on the archive's data, and the old home keeps its copy as
+/// a tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("r1", base, vec![], &shutdown).await;
+    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [5; 32],
+        "sha256:restore-cluster-test".into(),
+    ));
+    for node in ["r1", "r2"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(seal.clone()));
+    }
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let home = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&home, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    acknowledged_write(&volume.join("rows"), b"written after the backup\n");
+    let store = tempfile::tempdir().unwrap();
+    let manifest = export_archive(
+        store.path(),
+        &home,
+        &seal,
+        &[("rows", b"from the archive\n")],
+    )
+    .await;
+    let target = if home == "r1" { "r2" } else { "r1" };
+    let command = reliaburger::moves::RestoreCommand {
+        app: "db".into(),
+        namespace: "default".into(),
+        from: format!("file://{}", store.path().display()),
+        archives: vec![reliaburger::moves::RestoreChoice {
+            volume: "/data".into(),
+            manifest,
+        }],
+        to: Some(target.into()),
+        node_is_off: None,
+    };
+    let refused = n1.client.restore_request(&command).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("stop it first")),
+        "{refused:?}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(15), n1.client.stop("db", "default"))
+        .await
+        .expect("stop did not hang")
+        .expect("stop succeeded");
+    let mut stopped = false;
+    for _ in 0..120 {
+        if nodes_with_live(&nodes, "db").await.is_empty() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(stopped, "db never stopped");
+    let record = n1
+        .client
+        .restore_request(&command)
+        .await
+        .expect("restore accepted");
+    assert!(record.is_restore(), "{record:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let live = nodes_with_live(&nodes, "db").await;
+        assert!(live.len() <= 1, "db runs on {live:?} at once");
+        let listing = n1.client.moves().await.expect("move listing");
+        let restored = listing.moves.iter().find(|m| m.id == record.id).cloned();
+        let phase = restored.as_ref().map(|m| m.phase);
+        assert!(
+            live.is_empty(),
+            "the stopped app started during its restore: {live:?}"
+        );
+        if phase == Some(reliaburger::moves::MovePhase::Completed) {
+            break;
+        }
+        assert!(
+            !matches!(
+                phase,
+                Some(
+                    reliaburger::moves::MovePhase::Cancelled
+                        | reliaburger::moves::MovePhase::RecoveryRequired
+                        | reliaburger::moves::MovePhase::Released
+                )
+            ),
+            "the restore failed: {restored:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the restore never completed: {restored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        std::fs::read(volume_on(target, "db").join("rows")).unwrap(),
+        b"from the archive\n"
+    );
+    let tombstones: Vec<_> = std::fs::read_dir(volume.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("data.move-tombstone-") && !name.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "the old home keeps its copy: {tombstones:?}"
+    );
+    // The app stays stopped after its restore (#3265 review); applying it
+    // again starts it on its new home, on the archive's data.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        nodes_with_live(&nodes, "db").await.is_empty(),
+        "still stopped"
+    );
+    let started = apply_until_live(&n1, &nodes, db, "db").await;
+    assert_eq!(started, [target.to_string()]);
+    assert_eq!(
+        std::fs::read(volume_on(target, "db").join("rows")).unwrap(),
+        b"from the archive\n"
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// Every file under a `rbtest-*` copy of `db`'s `/data` on any node, with
+/// its contents.
+fn scratch_copies(nodes: &[&str]) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for node in nodes {
+        let Ok(namespaces) = std::fs::read_dir(data_root().join(node).join("volumes")) else {
+            continue;
+        };
+        for namespace in namespaces.flatten() {
+            if !namespace
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rbtest-")
+            {
+                continue;
+            }
+            let rows = namespace.path().join("db/data/rows");
+            if let Ok(bytes) = std::fs::read(&rows) {
+                found.push((rows, bytes));
+            }
+        }
+    }
+    found
+}
+
+/// #632 (0.4.2 group 5): rehearse a volume app's recovery from a `file://`
+/// store on two nodes. The rehearsal restores the archive into a scratch
+/// copy in a test lease's namespace, which starts on the archive's data
+/// while the app keeps running on its own; the lease's cleanup removes the
+/// copy and the report says it's gone. The production volume's bytes, its
+/// snapshots and its instance never change. A rehearsal under another
+/// master key fails as `wrong_key`, and `relish inspect`'s evidence shows
+/// the last rehearsal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let auth = NodeFaultAuth::admin("rehearsal-test");
+    let n1 = start_node_with_auth("h1", base, vec![], &shutdown, Some(auth.clone())).await;
+    let n2 = start_node_with_auth("h2", base + 4, vec![local(base)], &shutdown, Some(auth)).await;
+    let nodes = [&n1, &n2];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [5; 32],
+        "sha256:rehearsal-cluster-test".into(),
+    ));
+    for node in ["h1", "h2"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(seal.clone()));
+    }
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let home = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&home, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    acknowledged_write(&volume.join("rows"), b"written after the backup\n");
+    let store = tempfile::tempdir().unwrap();
+    let manifest = export_archive(
+        store.path(),
+        &home,
+        &seal,
+        &[("rows", b"from the archive\n")],
+    )
+    .await;
+    let production_before = (
+        std::fs::read(volume.join("rows")).unwrap(),
+        n1.client.snapshot_list("db", "default").await.ok(),
+        n1.client
+            .cluster_status()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.instance.namespace == "default" && row.instance.app_name == "db")
+            .map(|row| (row.node, row.instance.id))
+            .collect::<Vec<_>>(),
+    );
+
+    // Watch for the copy's data while the rehearsal runs: it lives under
+    // the lease's namespace, never under `default`.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watching = CancellationToken::new();
+    let watcher = {
+        let seen = seen.clone();
+        let watching = watching.clone();
+        tokio::spawn(async move {
+            while !watching.is_cancelled() {
+                let found = scratch_copies(&["h1", "h2"]);
+                if !found.is_empty() {
+                    seen.lock().unwrap().extend(found);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let options = reliaburger::relish::rehearse::RehearseOptions {
+        app: "db".into(),
+        namespace: "default".into(),
+        from: format!("file://{}", store.path().display()),
+        archives: Vec::new(),
+        validate: None,
+        // No eBPF on the wired harness, so no node could enforce a denied
+        // egress; the unit tests cover the copy's denied allowlist.
+        allow_egress: true,
+        timeout: Duration::from_secs(90),
+    };
+    let record = tokio::time::timeout(
+        Duration::from_secs(180),
+        reliaburger::relish::rehearse::rehearse(&n1.client, &options),
+    )
+    .await
+    .expect("the rehearsal finished")
+    .expect("the rehearsal ran");
+    watching.cancel();
+    watcher.await.unwrap();
+    assert_eq!(
+        record.outcome,
+        reliaburger::rehearsal::Outcome::Passed,
+        "{record:#?}"
+    );
+    assert_eq!(record.cleanup, reliaburger::rehearsal::Cleanup::Confirmed);
+    assert!(record.timings.restore_ms.is_some() && record.timings.start_ms.is_some());
+    assert_eq!(record.archives[0].manifest, manifest);
+    assert_eq!(record.archives[0].taken_at_unix_ms, 1_000_000);
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(path, bytes)| bytes == b"from the archive\n"
+                && path.to_string_lossy().contains(&record.scratch_namespace)),
+        "the copy never ran on the archive's data: {seen:?}"
+    );
+    assert!(
+        scratch_copies(&["h1", "h2"]).is_empty(),
+        "the copy's volume outlived its lease"
+    );
+    let production_after = (
+        std::fs::read(volume.join("rows")).unwrap(),
+        n1.client.snapshot_list("db", "default").await.ok(),
+        n1.client
+            .cluster_status()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.instance.namespace == "default" && row.instance.app_name == "db")
+            .map(|row| (row.node, row.instance.id))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        production_before, production_after,
+        "the rehearsal touched production"
+    );
+    let evidence = n1.client.desired_apps().await.unwrap();
+    let last = evidence
+        .iter()
+        .find(|app| app.namespace == "default" && app.app == "db")
+        .and_then(|app| app.last_rehearsal.clone())
+        .expect("inspect's evidence names the rehearsal");
+    assert_eq!(last.id, record.id);
+    assert_eq!(last.outcome, reliaburger::rehearsal::Outcome::Passed);
+
+    // An archive the cluster can't open fails by the reader's code, and
+    // its copy is still removed.
+    let other_key = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [6; 32],
+        "sha256:rehearsal-cluster-test".into(),
+    ));
+    for node in ["h1", "h2"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(other_key.clone()));
+    }
+    let failed = tokio::time::timeout(
+        Duration::from_secs(180),
+        reliaburger::relish::rehearse::rehearse(&n1.client, &options),
+    )
+    .await
+    .expect("the rehearsal finished")
+    .expect("the rehearsal ran");
+    assert!(
+        matches!(&failed.outcome, reliaburger::rehearsal::Outcome::Failed { code, .. } if code == "wrong_key"),
+        "{failed:#?}"
+    );
+    assert_eq!(failed.cleanup, reliaburger::rehearsal::Cleanup::Confirmed);
+    assert!(scratch_copies(&["h1", "h2"]).is_empty());
+    let listed = n1.client.rehearsals().await.unwrap().rehearsals;
+    assert_eq!(listed.len(), 2, "{listed:#?}");
+    assert_eq!(listed[0].id, failed.id, "newest first");
+
+    // Whatever ran a rehearsal dies after the council started it: nobody
+    // finishes it, its short lease expires and is cleaned up, and once the
+    // finishing grace has passed it reads as abandoned with its cleanup
+    // confirmed.
+    let started = n1
+        .client
+        .rehearsal_start(&reliaburger::rehearsal::RehearsalStart {
+            id: "0d1e2a3d0d1e2a3d".into(),
+            app: "db".into(),
+            namespace: "default".into(),
+            from: format!("file://{}", store.path().display()),
+            archives: record.archives.clone(),
+            validation: reliaburger::rehearsal::Validation::Health,
+            allow_egress: true,
+            ttl_seconds: 2,
+        })
+        .await
+        .expect("the rehearsal started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let abandoned = loop {
+        let seen = n1.client.rehearsals().await.ok().and_then(|listing| {
+            listing
+                .rehearsals
+                .into_iter()
+                .find(|r| r.id == started.record.id)
+        });
+        if let Some(seen) = seen
+            && seen.cleanup == reliaburger::rehearsal::Cleanup::Confirmed
+        {
+            break seen;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the abandoned rehearsal's lease was never cleaned up"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert!(
+        matches!(&abandoned.outcome, reliaburger::rehearsal::Outcome::Failed { code, .. } if code == "abandoned"),
+        "{abandoned:#?}"
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// Three nodes for #3310's restore tests: `db` pinned to zone b, so on f3,
+/// with an archive of its volume in a `file://` store. f1 and f2 have
+/// tokens of their own, so a test can restart them.
+struct RestoreSetup {
+    _ports: PortBlockReservation,
+    base: u16,
+    root: CancellationToken,
+    tokens: [CancellationToken; 3],
+    nodes: [Option<Node>; 3],
+    /// When the nodes started: their move loops watch gossip from then.
+    started: tokio::time::Instant,
+    store: tempfile::TempDir,
+    manifest: String,
+}
+
+/// A #3310 node: placements on a lost node stay put for the whole test, so
+/// only the restore takes db off its dead home.
+fn restore_node_setup(zone: &str, keep_data_dir: bool) -> NodeSetup {
+    NodeSetup {
+        labels: [("zone".to_string(), zone.to_string())].into(),
+        stale_node_grace: Some(Duration::from_secs(600)),
+        keep_data_dir,
+        ..NodeSetup::default()
+    }
+}
+
+const RESTORE_NODES: [(&str, &str); 3] = [("f1", "a"), ("f2", "a"), ("f3", "b")];
+
+async fn start_restore_node(setup: &RestoreSetup, index: usize, keep_data_dir: bool) -> Node {
+    let (name, zone) = RESTORE_NODES[index];
+    let port = setup.base + 4 * index as u16;
+    let seeds = if index == 0 {
+        vec![]
+    } else {
+        vec![local(setup.base)]
+    };
+    start_node_with(
+        name,
+        port,
+        seeds,
+        &setup.tokens[index],
+        None,
+        restore_node_setup(zone, keep_data_dir),
+    )
+    .await
+}
+
+async fn wait_for_a_leader(nodes: &[&Node]) {
+    let ready = wait_until(Duration::from_secs(60), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+}
+
+async fn restore_setup() -> RestoreSetup {
+    let root = CancellationToken::new();
+    let ports = reserve_port_block_lease(4 * PORTS_PER_NODE);
+    let mut setup = RestoreSetup {
+        base: ports.base,
+        _ports: ports,
+        tokens: [root.child_token(), root.child_token(), root.child_token()],
+        root,
+        nodes: [None, None, None],
+        started: tokio::time::Instant::now(),
+        store: tempfile::tempdir().unwrap(),
+        manifest: String::new(),
+    };
+    for index in 0..3 {
+        setup.nodes[index] = Some(start_restore_node(&setup, index, false).await);
+    }
+    let live: Vec<&Node> = setup.nodes.iter().flatten().collect();
+    wait_for_a_leader(&live).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [7; 32],
+        "sha256:restore-pickup-test".into(),
+    ));
+    for node in ["f1", "f2", "f3", "f4"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(seal.clone()));
+    }
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [app.db.placement]
+        required = ["zone=b"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let home = apply_until_live(live[0], &live, db, "db").await;
+    assert_eq!(home, ["f3"], "db is pinned to zone b");
+    let volume = volume_on("f3", "db");
+    let provisioned = wait_until(Duration::from_secs(45), || volume.is_dir()).await;
+    assert!(provisioned, "f3 never provisioned db's volume");
+    setup.manifest = export_archive(
+        setup.store.path(),
+        "f3",
+        &seal,
+        &[("rows", b"from the archive\n")],
+    )
+    .await;
+    setup
+}
+
+/// Stop `index`'s Bun, as a power cut or `systemctl stop` would.
+async fn stop_restore_node(setup: &mut RestoreSetup, index: usize) {
+    let node = setup.nodes[index].take().unwrap();
+    setup.tokens[index].cancel();
+    if let Some(council) = &node.handle.council {
+        council.shutdown().await.ok();
+    }
+    drop(node);
+}
+
+/// f3, db's home, loses power; when f1's API stopped listing it.
+async fn power_off_the_home(setup: &mut RestoreSetup) -> tokio::time::Instant {
+    stop_restore_node(setup, 2).await;
+    for observer in setup.nodes.iter().flatten() {
+        assert!(
+            wait_until_api_view_drops(observer, "f3", Duration::from_secs(60)).await,
+            "{} still lists f3 as live",
+            observer.name
+        );
+    }
+    tokio::time::Instant::now()
+}
+
+/// A fresh machine, f4, joins in zone b.
+async fn start_the_fresh_target(setup: &RestoreSetup) -> Node {
+    let n4 = start_node_with(
+        "f4",
+        setup.base + 12,
+        vec![local(setup.base)],
+        &setup.root,
+        None,
+        restore_node_setup("b", false),
+    )
+    .await;
+    let observer = setup.nodes[0].as_ref().unwrap();
+    let joined = wait_until(Duration::from_secs(30), || {
+        peer_state(observer, "f4") == Some(reliaburger::mustard::state::NodeState::Alive)
+    })
+    .await;
+    assert!(joined, "f4 never joined");
+    n4
+}
+
+/// Restore db onto f4 through f1, saying f3 is powered off, and follow it
+/// to completion: when it was requested, and when it was first seen
+/// prepared.
+async fn restore_onto_the_fresh_target(
+    setup: &RestoreSetup,
+) -> (tokio::time::Instant, tokio::time::Instant) {
+    use reliaburger::moves::MovePhase;
+
+    let client = &setup.nodes[0].as_ref().unwrap().client;
+    let command = reliaburger::moves::RestoreCommand {
+        app: "db".into(),
+        namespace: "default".into(),
+        from: format!("file://{}", setup.store.path().display()),
+        archives: vec![reliaburger::moves::RestoreChoice {
+            volume: "/data".into(),
+            manifest: setup.manifest.clone(),
+        }],
+        to: Some("f4".into()),
+        node_is_off: Some("f3".into()),
+    };
+    let mut record = None;
+    for _ in 0..40 {
+        match client.restore_request(&command).await {
+            Ok(accepted) => {
+                record = Some(accepted);
+                break;
+            }
+            // The new node's API address reaches the API's view a moment
+            // after gossip calls it alive.
+            Err(error) => eprintln!("restore not accepted yet: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let record = record.expect("restore accepted");
+    let requested = tokio::time::Instant::now();
+    let mut prepared = None;
+    let mut last = MovePhase::Requested;
+    let deadline = requested + Duration::from_secs(150);
+    loop {
+        let listing = client.moves().await.expect("move listing");
+        let restored = listing.moves.iter().find(|m| m.id == record.id).cloned();
+        let phase = restored.as_ref().map(|m| m.phase);
+        if let Some(phase) = phase
+            && phase != last
+        {
+            last = phase;
+            prepared.get_or_insert(tokio::time::Instant::now());
+            eprintln!(
+                "restore: {phase} at +{:.1} s",
+                requested.elapsed().as_secs_f64()
+            );
+        }
+        if phase == Some(MovePhase::Completed) {
+            break;
+        }
+        assert!(
+            !matches!(
+                phase,
+                Some(MovePhase::Cancelled | MovePhase::RecoveryRequired | MovePhase::Released)
+            ),
+            "the restore failed: {restored:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the restore never completed: {restored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        std::fs::read(volume_on("f4", "db").join("rows")).unwrap(),
+        b"from the archive\n"
+    );
+    (requested, prepared.expect("the restore left requested"))
+}
+
+async fn tear_down_restore_setup(setup: RestoreSetup, n4: Node) {
+    setup.root.cancel();
+    for n in setup.nodes.iter().flatten().chain([&n4]) {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
+/// #3310 review: the leader calls a home down once gossip has called it
+/// dead for 30 s, whatever the move. A restore requested five seconds after
+/// the home died, on a cluster whose Buns have run for longer than that,
+/// waits out the rest; it's never taken on the strength of one fresh Dead
+/// verdict (the first fix of #3310 did that, because its move loop read
+/// only the live members and never saw a node go Dead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_restore_requested_soon_after_its_home_died_waits_out_the_down_delay() {
+    let down_after = reliaburger::bun::moves::DOWN_AFTER;
+    let mut setup = restore_setup().await;
+    tokio::time::sleep_until(setup.started + down_after + Duration::from_secs(5)).await;
+    let dead_at = power_off_the_home(&mut setup).await;
+    let n4 = start_the_fresh_target(&setup).await;
+    tokio::time::sleep_until(dead_at + Duration::from_secs(5)).await;
+    let (requested, prepared) = restore_onto_the_fresh_target(&setup).await;
+    eprintln!(
+        "requested {:.1} s and prepared {:.1} s after f3 died",
+        (requested - dead_at).as_secs_f64(),
+        (prepared - dead_at).as_secs_f64()
+    );
+    // f1's API drops a member once its gossip calls it dead; the leader's
+    // own gossip may have called it so a moment before.
+    assert!(
+        prepared - dead_at >= down_after - Duration::from_secs(5),
+        "taken {:?} after the home died, inside the down delay",
+        prepared - dead_at
+    );
+    assert!(
+        prepared - dead_at <= down_after + Duration::from_secs(10),
+        "taken {:?} after the home died",
+        prepared - dead_at
+    );
+    tear_down_restore_setup(setup, n4).await;
+}
+
+/// #3310: the clean-machine drill's restores sat in `requested` for about
+/// 30 s before their target said it was ready, while the download, check
+/// and unpack took 2 to 4 s. The homes were machines the recovered cluster
+/// never saw, and the leader started its 30 s down clock when a move first
+/// named them. Now a node a Bun's gossip never listed counts as gone from
+/// that Bun's first look at its members.
+///
+/// db's home dies, and the two other nodes restart, so neither Bun ever saw
+/// the home alive, as a recovered council's nodes don't. Once they have
+/// watched gossip for the down delay, a fresh node joins and the operator
+/// restores db onto it: the target takes it within a few seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seconds() {
+    let mut setup = restore_setup().await;
+    power_off_the_home(&mut setup).await;
+    for index in [0, 1] {
+        stop_restore_node(&mut setup, index).await;
+        setup.tokens[index] = setup.root.child_token();
+    }
+    for index in [0, 1] {
+        setup.nodes[index] = Some(start_restore_node(&setup, index, true).await);
+    }
+    let restarted = tokio::time::Instant::now();
+    let live: Vec<&Node> = setup.nodes.iter().flatten().collect();
+    wait_for_a_leader(&live).await;
+    let n4 = start_the_fresh_target(&setup).await;
+    tokio::time::sleep_until(
+        restarted + reliaburger::bun::moves::DOWN_AFTER + Duration::from_secs(3),
+    )
+    .await;
+    let (requested, prepared) = restore_onto_the_fresh_target(&setup).await;
+    assert!(
+        prepared - requested < Duration::from_secs(6),
+        "the fresh target took {:?} to take the restore",
+        prepared - requested
+    );
+    tear_down_restore_setup(setup, n4).await;
+}
+
 /// How big the sparse file is whose hash must outlast the source's hold
 /// on an ask for its manifests (#3181). A hole reads back as zeros at
 /// memory speed and SHA-256 is built optimised even in tests, so only size

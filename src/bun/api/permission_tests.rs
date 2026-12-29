@@ -339,6 +339,9 @@ struct Fixture {
     council: Arc<crate::council::CouncilNode>,
     principals: Arc<std::sync::RwLock<HashMap<String, AuthContext>>>,
     stop: CancellationToken,
+    /// One client for every request, so the matrix's thousand-odd probes
+    /// don't each build a client of their own.
+    client: reqwest::Client,
 }
 
 impl Fixture {
@@ -396,6 +399,7 @@ impl Fixture {
             council,
             principals,
             stop,
+            client: reqwest::Client::new(),
         }
     }
 
@@ -424,7 +428,8 @@ impl Fixture {
         if probe.websocket {
             return self.websocket_status(probe, principal).await;
         }
-        let mut request = reqwest::Client::new()
+        let mut request = self
+            .client
             .request(
                 probe.method.clone(),
                 format!("http://{}{}", self.address, probe.path),
@@ -687,7 +692,9 @@ fn fan_out_runs_as_the_system_principal_which_no_spec_can_gate() {
 }
 
 async fn get_body(fixture: &Fixture, path: &str, principal: Option<&str>) -> (StatusCode, String) {
-    let mut request = reqwest::Client::new().get(format!("http://{}{path}", fixture.address));
+    let mut request = fixture
+        .client
+        .get(format!("http://{}{path}", fixture.address));
     if let Some(principal) = principal {
         request = request.header(PRINCIPAL_HEADER, principal);
     }
@@ -927,8 +934,9 @@ async fn send(
     body: Option<serde_json::Value>,
     principal: Option<&str>,
 ) -> (StatusCode, String) {
-    let mut request =
-        reqwest::Client::new().request(method, format!("http://{}{path}", fixture.address));
+    let mut request = fixture
+        .client
+        .request(method, format!("http://{}{path}", fixture.address));
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -1621,10 +1629,12 @@ fn principal_body(path: &str) -> Option<&'static str> {
         "/v1/moves" => r#"{"app":"web","namespace":"default","to":"node-2"}"#,
         "/v1/moves/report" => r#"{"node":"node-1","reports":[]}"#,
         "/v1/standby/report" => {
-            r#"{"node":"node-1","app":{"name":"db","namespace":"default"},"generation":1,"cut":{"name":"g1-1","sequence":1,"taken_at_unix_ms":1,"recorded_at_unix_ms":0,"epoch":0,"bytes":0}}"#
+            r#"{"node":"node-1","app":{"name":"db","namespace":"default"},"generation":1,"cut":{"name":"g1-1","sequence":1,"taken_at_unix_ms":1,"recorded_at_unix_ms":0,"epoch":0,"bytes":0,"volume_ids":{}}}"#
         }
         "/v1/standby/cut" => r#"{"app":{"name":"db","namespace":"default"},"generation":1}"#,
-        "/v1/moves/writer-leases/renew" => r#"{"node_id":"node-1","replicas":[]}"#,
+        "/v1/moves/writer-leases/renew" => {
+            r#"{"node_id":"node-1","replicas":[],"recovery_epoch":0}"#
+        }
         "/v1/rollouts/failed" => {
             r#"{"app_name":"web","namespace":"default","node":"node-1","fingerprint":"0","reason":"test"}"#
         }

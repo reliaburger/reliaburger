@@ -718,7 +718,7 @@ name = "Host-path volumes"
 status = "ready"
 since = "0.1.0"
 summary = "A volume can mount a host directory that the node's `allowed_host_paths` covers."
-restrictions = "Refused by default. Rootless Bun can't mount, so it re-opens each path without following links just before `runc run` and runc mounts it by name: a narrow window remains there. Rootful Bun mounts what it opened, so a path swapped for a symlink fails the start."
+restrictions = "Refused by default. Rootless Bun can't mount, so it re-opens each path without following links just before `runc run` and runc mounts it by name: a narrow window remains there. Rootful Bun mounts what it opened, so a path swapped for a symlink fails the start. From 0.4.2 a host path is mounted `nosuid,nodev` in the container, like a managed volume; a volume whose directory holds device nodes says `holds_devices = true`. A host-path config file is mounted `nosuid,nodev` too."
 issues = []
 docs = ["docs/manual/11_images-and-volumes.md#host-paths"]
 evidence = "Allowlist since 0.2.0 (#675 to #691); since 0.3.3 a restart re-checks an instance's host paths against the node's list (#1316, #2335). Since 0.4.0 rootful Bun bind-mounts the descriptor it opened with O_NOFOLLOW, and `runc_never_mounts_a_host_path_swapped_for_a_symlink_after_the_check` reproduces the old race on real runc (#2644). Gate from 0.3.6: scripts/release/soak_features/kitchen.py reads a node token through a host path in every instance, and it passed in every 0.3.6 soak (401 reads, 0 wrong, in qualification/2026-12-11-v0.3.6-jobs-final.md). The maintainer decided (4 December 2026) to fix the race, then mark the row Ready once a host path is in the soak. Both are done: kitchen.py's host-path check passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.4.0's candidate (in the final, 410 reads, 0 wrong, 0 stale heartbeats; qualification/2026-12-17-v0.4.0-jobs-final.md). Ready from the 0.4.0 review."
@@ -728,9 +728,9 @@ name = "Snapshots and scheduled backups"
 status = "ready"
 since = "0.1.0"
 summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, uploaded off the node."
-restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. Restoring an archive onto a node is still to come (#2115)."
-issues = [2115]
-docs = ["docs/manual/11_images-and-volumes.md#snapshots", "docs/manual/11_images-and-volumes.md#sealed-archives"]
+restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. From 0.4.2 `relish snapshot restore --from` puts an archive back onto any node, Btrfs or not, for an app with one replica that's stopped or whose home is dead. From 0.4.2 `relish snapshot rehearse` restores an app's archives into an isolated scratch copy in a test lease, checks it and removes it, with crash-consistent evidence only (no snapshot hooks, no council-state rehearsals); its copy runs without the app's secrets and with its egress denied, which also keeps it from the cluster's other apps, unless `--allow-egress` on a node without eBPF; host-process apps can't be rehearsed, and no gate lane rehearses yet."
+issues = []
+docs = ["docs/manual/11_images-and-volumes.md#snapshots", "docs/manual/11_images-and-volumes.md#sealed-archives", "docs/manual/11_images-and-volumes.md#restoring-onto-any-node", "docs/manual/11_images-and-volumes.md#rehearsing-a-recovery"]
 evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations), but its guests kept volumes on ext4, which refuses snapshots, so no soak before 0.4.2 made an archive. From 0.4.2 nodes 1 and 3 keep volumes on Btrfs (scripts/release/sustained/node-loss.sh), and the rehearsal lane (scripts/release/soak_features/rehearsal.py, on probation) restores the newest sealed archive of soak-vault from S3 into a leased namespace every fourth cycle and checks it passes, cleans up and starts from a recovery point at most two intervals and five minutes old; no gate has run it yet. Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]
@@ -748,10 +748,10 @@ name = "Standby copies of a volume"
 status = "planned"
 milestone = "0.4.2"
 summary = "`[app.x.standby] max_loss = \"5m\"`: a second node keeps a copy of a one-replica app's managed volumes, no older than the window the app states, and the app fails over onto it when its node dies."
-restrictions = "In progress on the 0.4.2 train: the leader places and records the standby, and nothing is copied yet. Btrfs volumes only, one replica, no host paths; asynchronous copies, so a failover loses up to `max_loss`. The failure-domain preference waits for #631."
+restrictions = "In progress on the 0.4.2 train: the copy, its visibility and the failover (automatic after two minutes dead, or by an operator's command) are built; the exit test on powered-off hardware and the soak's failover lane are still to come. Btrfs volumes only, one replica, no host paths; asynchronous copies, so a failover loses the writes since the last copy, up to `max_loss`. A failover by hand skips the writer lease's wait, so it's only safe for a home that's powered off. The failure-domain preference waits for #631."
 issues = [2114, 631]
-docs = ["docs/manual/11_images-and-volumes.md#standby-copies"]
-evidence = "Not shipped. On the 0.4.2 train the spec, its refusals, the council record and the leader's placement are unit- and property-tested, with `make test-cluster` and `make test-linux` passing; nothing copies or fails over yet."
+docs = ["docs/manual/11_images-and-volumes.md#standby-copies", "docs/manual/12_operations.md#failing-over-onto-a-standby"]
+evidence = "Not shipped. On the 0.4.2 train the spec, the council record, the leader's placement, the copy and the failover entry are unit- and property-tested; spike F1's writer-lease model runs the product's failover pieces, including writes whose outcome the leader never learns and leaders lost mid-commit, and holds one writer throughout; the activation of a received cut runs on real Btrfs in `make test-linux`. No hardware has failed over yet."
 
 # --- Registry and images -----------------------------------------------------
 
@@ -943,8 +943,8 @@ name = "OS updates"
 status = "beta"
 since = "0.3.0"
 summary = "Signed A/B updates of the appliance OS, rolled across the cluster by `relish os`, workers first and the leader last."
-restrictions = "It updates the appliance OS, and the appliance is itself Alpha (see Bare metal in an hour). Up to 0.4.0 the rollout moves a node's workloads itself, break before make, so an app can run short of replicas while a node reboots. From 0.4.1 it drains each node through `relish drain`'s planner first, surge before stop, and pauses naming what's left if a drain takes over 30 minutes (#661). A volume app still waits on its node through the reboot: an OS rollout doesn't move volumes. A stalled download fails a node's staging, but that hasn't been shown on the hardware yet (#2625). Known in 0.4.1: most of a rollout's own events are lost to its reboots (#3212), `relish nodes` can show a node the rollout still holds as uncordoned for a few seconds (#3215), and `relish os resume --skip-drain` outlives the drain it was for (#3197)."
-issues = [661, 2625, 3197, 3212, 3215]
+restrictions = "It updates the appliance OS, and the appliance is itself Alpha (see Bare metal in an hour). Up to 0.4.0 the rollout moves a node's workloads itself, break before make, so an app can run short of replicas while a node reboots. From 0.4.1 it drains each node through `relish drain`'s planner first, surge before stop, and pauses naming what's left if a drain takes over 30 minutes (#661). A volume app still waits on its node through the reboot: an OS rollout doesn't move volumes. A stalled download fails a node's staging, but that hasn't been shown on the hardware yet (#2625). From 0.4.2 the timeline reads a rollout's steps from its record in the council, so its reboots no longer lose them. Known in 0.4.1: `relish nodes` can show a node the rollout still holds as uncordoned for a few seconds (#3215), and `relish os resume --skip-drain` outlives the drain it was for (#3197)."
+issues = [661, 2625, 3197, 3215]
 docs = ["docs/manual/17_appliance.md#updating-the-os"]
 evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change, and a train's gate PR into main waits for it (#2484); the release soaks don't cover it. On three Wyse 3040s a cluster OS update finished on 0.3.2 (Phase 3) and on 0.3.5's wave 8a build (Phase 5: 2026.49.395 to .396 in about 10 minutes, quorum 3 of 3 throughout), after #2602 let a node be offered a version whose tries ran out (qualification/2026-11-20-wyse-3040.md). Since 0.3.5 `relish os upgrade` refuses an image with other cluster formats (#2566). On a 0.4.1 train build, on 24 December 2026, a rollout drained three Wyse 3040s before each reboot (2026.52.859 to .860 in 628 s, the six-replica app never below six ready in any poll, the volume app not ready for about 147 s while its node rebooted; qualification/2026-12-24-wyse-3040-os-rollout-drain.md). Beta from the 0.3.5 review."
 
@@ -988,7 +988,7 @@ evidence = "Gate: SIGKILL of the leader and of followers, six times each in the 
 name = "Recovering a lost council"
 status = "beta"
 since = "0.1.0"
-summary = "`relish council recover` rebuilds the council from a stopped voter's data or a sealed backup, and fences the old voters if they return."
+summary = "`relish council recover` rebuilds the council from a stopped voter's data or a sealed backup, and fences the old voters if they return. From 0.4.2 a recovery identity, signed offline with the root CA backup (`relish council recovery-identity`), lets it start the cluster on a new machine when every machine was lost."
 restrictions = "Writes after the last backup are lost. The gate loses quorum and turns every node off, but never runs `council recover`."
 issues = []
 docs = ["docs/manual/12_operations.md#backing-up-the-council"]

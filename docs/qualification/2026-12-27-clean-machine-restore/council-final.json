@@ -1,0 +1,131 @@
+{
+  "summary": {
+    "epoch": 1,
+    "epochs": {
+      "1": [
+        "rb-2bab105530f4-1",
+        "rb-crd2b90b-2",
+        "rb-crd2b90b-3"
+      ]
+    },
+    "leaders": [
+      "rb-2bab105530f4-1"
+    ],
+    "fenced": [],
+    "voters": [
+      "rb-2bab105530f4-1",
+      "rb-crd2b90b-2",
+      "rb-crd2b90b-3"
+    ],
+    "voters_answering": [
+      "rb-2bab105530f4-1",
+      "rb-crd2b90b-2",
+      "rb-crd2b90b-3"
+    ],
+    "lagging": [],
+    "unanswered": [],
+    "fence_unpersisted": [],
+    "retired_identities": {
+      "count": 2,
+      "limit": 65536
+    }
+  },
+  "nodes": [
+    {
+      "node_id": "rb-2bab105530f4-1",
+      "error": null,
+      "role": "leader",
+      "recovery_epoch": 1,
+      "fenced_by": null,
+      "split_with": null,
+      "fence_persist_error": null,
+      "leader": "rb-2bab105530f4-1",
+      "term": 1,
+      "last_applied": 65,
+      "last_log_index": 65,
+      "members": [
+        {
+          "name": "rb-2bab105530f4-1",
+          "voter": true
+        },
+        {
+          "name": "rb-crd2b90b-2",
+          "voter": true
+        },
+        {
+          "name": "rb-crd2b90b-3",
+          "voter": true
+        }
+      ],
+      "council_size": null,
+      "retired_identities": {
+        "count": 2,
+        "limit": 65536
+      }
+    },
+    {
+      "node_id": "rb-crd2b90b-2",
+      "error": null,
+      "role": "follower",
+      "recovery_epoch": 1,
+      "fenced_by": null,
+      "split_with": null,
+      "fence_persist_error": null,
+      "leader": "rb-2bab105530f4-1",
+      "term": 1,
+      "last_applied": 65,
+      "last_log_index": 65,
+      "members": [
+        {
+          "name": "rb-2bab105530f4-1",
+          "voter": true
+        },
+        {
+          "name": "rb-crd2b90b-2",
+          "voter": true
+        },
+        {
+          "name": "rb-crd2b90b-3",
+          "voter": true
+        }
+      ],
+      "council_size": null,
+      "retired_identities": {
+        "count": 2,
+        "limit": 65536
+      }
+    },
+    {
+      "node_id": "rb-crd2b90b-3",
+      "error": null,
+      "role": "follower",
+      "recovery_epoch": 1,
+      "fenced_by": null,
+      "split_with": null,
+      "fence_persist_error": null,
+      "leader": "rb-2bab105530f4-1",
+      "term": 1,
+      "last_applied": 65,
+      "last_log_index": 65,
+      "members": [
+        {
+          "name": "rb-2bab105530f4-1",
+          "voter": true
+        },
+        {
+          "name": "rb-crd2b90b-2",
+          "voter": true
+        },
+        {
+          "name": "rb-crd2b90b-3",
+          "voter": true
+        }
+      ],
+      "council_size": null,
+      "retired_identities": {
+        "count": 2,
+        "limit": 65536
+      }
+    }
+  ]
+}
