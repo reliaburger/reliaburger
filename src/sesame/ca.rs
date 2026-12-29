@@ -620,7 +620,7 @@ pub fn ip_sans(cert_der: &[u8]) -> Vec<std::net::IpAddr> {
         .collect()
 }
 
-fn bound_leaf_validity(
+pub(crate) fn bound_leaf_validity(
     params: &mut CertificateParams,
     issuer: &CertificateParams,
 ) -> Result<(), CaError> {
@@ -838,7 +838,10 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // Precise validity shared by all CA and node issuance paths.
 // ---------------------------------------------------------------------------
 
-fn set_validity(params: &mut CertificateParams, lifetime: Duration) -> Result<(), CaError> {
+pub(crate) fn set_validity(
+    params: &mut CertificateParams,
+    lifetime: Duration,
+) -> Result<(), CaError> {
     // X.509 encodes whole seconds. Use that same instant for storage metadata.
     let now = time::OffsetDateTime::now_utc();
     let now = time::OffsetDateTime::from_unix_timestamp(now.unix_timestamp())

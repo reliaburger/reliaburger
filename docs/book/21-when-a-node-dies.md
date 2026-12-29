@@ -1419,8 +1419,18 @@ import:
    tag was checked.
 3. Download the archive beside the staging, check its length and digest,
    then unpack it, counting bytes as it goes, so the leader's stall deadline
-   sees a large restore making progress rather than a stuck one.
+   sees a large restore making progress rather than a stuck one. It counts
+   the files, directories and links it makes as well, into the same
+   `ImportProgress` a cold move's copy uses, whose two counters are each an
+   `Arc<AtomicU64>`: the archive reader runs on a blocking thread and holds
+   its own clone of each, so neither side needs a lock. Before it did, a
+   restore's note read "0 entries" all the way through.
 4. Sync every file and directory, then write the receipt, durably.
+
+A store that keeps failing makes the copy start again, from zero, as a cold
+move's does, and the sixth start cancels it. For a restore the reason names
+the store and says to check it and run the restore again, since a flaky
+bucket, not the target, is the usual cause.
 
 The receipt is the commit point. Without one, the staging is nothing, and the
 next pass starts again. With one, the restore is done here, and activation
@@ -1556,30 +1566,312 @@ refuses to start. It needs a node identity, a certificate the cluster's CA
 signed, and a brand-new machine has none.
 
 On a running cluster a new machine gets one with a join token, from a member.
-With no member left, there's nobody to ask. The root CA backup can't help
-directly either: nothing in `relish` signs a node certificate offline. What
-does work is the identity of a node that existed. A quickstart keeps node 1's
-in its bootstrap directory, the one the setup report tells you to back up, so
-the first new machine takes node 1's name and identity, recovers the council,
-and starts as node 1 come back. The other two join it with join tokens under
+With no member left, there's nobody to ask. When the drill was written, the
+root CA backup couldn't help directly either: nothing in `relish` signed a
+node certificate offline. What did work was the identity of a node that
+existed. A quickstart keeps node 1's in its bootstrap directory, the one the
+setup report tells you to back up, so the first new machine took node 1's
+name and identity, recovered the council, and started as node 1 come back. The other two join it with join tokens under
 new names, exactly as they'd join any cluster.
 
-That's a fact about the system worth stating rather than discovering under
-pressure, so the manual's new "Restoring onto a clean machine" section lists
-the three things to keep, and says that a cluster built with `relish init`
-must keep node 1's identity directory off the cluster too.
+That works, and it's a trap. The quickstart keeps that directory, but a
+cluster built with `relish init` keeps it nowhere unless you think of it, and
+you find out you didn't on the worst day. Issue #3308 asked for a way that
+doesn't depend on keeping anything a node had.
+
+### A certificate only recovery accepts
+
+What the operator does keep is the root CA backup, and the root signs
+everything else. So the obvious answer is to sign a node certificate offline
+with it. The obvious answer is also dangerous. A node certificate the root
+vouches for is accepted by anything that trusts the root, and an operator
+who mints one for `node-02` while `node-02` is actually alive (wrong cluster,
+wrong day, a partial loss mistaken for a total one) has just made a second
+`node-02`.
+
+So we asked what a live cluster checks, and built something that fails every
+one of those checks on purpose:
+
+- Every node verifier anchors on the Node CAs, not the root (PKI2, from
+  "Locking It Down"), so it accepts only certificates a Node CA signed
+  directly. The root signs the recovery identity itself, with no Node CA in
+  between.
+- `relish`'s own verifier does trust the root, because it has to talk to
+  whichever node it's pointed at. It recognises a node by the
+  `spiffe://reliaburger/node/NAME` URI in the certificate. The recovery
+  identity names its node as `urn:reliaburger:recovery-identity:NAME`
+  instead, so `relish` doesn't take it for a node either.
+- It carries no DNS name and no IP address, so nothing that checks a
+  hostname accepts it as a server. And it says `CA:FALSE`, so it can't sign.
+
+The first version shipped the certificate with its private key, and a
+security review found the hole in that list. `trust::workload_ca_bundle`
+puts every trusted root in each workload's `ca.pem`, so any workload that
+accepts "chains to `ca.pem`" as a client check anchors on the root too. A
+certificate with no extended key usage counts as good for anything, so the
+file was a perfectly valid client certificate for every such workload.
+Two changes closed it. The file no longer holds a key: `mint` signs the
+certificate over a throwaway key pair and drops the private half before it
+returns, so the file is a signed voucher nobody can complete a handshake
+with. And the certificate's extended key usage now names one private OID
+and nothing else, so rustls and webpki refuse it for server and client auth
+whatever they anchor on. A test builds exactly that workload's verifier,
+anchored on the root, and checks it says no.
+
+`relish council recovery-identity` runs on the operator's machine, where the
+backup lives, and never talks to a cluster. The heart of it is a handful of
+certificate parameters:
+
+```rust
+params.is_ca = IsCa::ExplicitNoCa;
+params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+params.serial_number = Some(RcgenSerial::from_slice(&serial.0.to_be_bytes()));
+let uri = format!("{RECOVERY_URI_PREFIX}{node_id}")
+    .try_into()
+    .map_err(|e: rcgen::Error| RecoveryIdentityError::SignFailed(e.to_string()))?;
+params.subject_alt_names = vec![SanType::URI(uri)];
+```
+
+That `|e: rcgen::Error|` is worth a second look. `try_into` returns whatever
+error the conversion defines, and Rust works out which conversion you mean
+from where the result goes: here, into `SanType::URI` two lines later. But
+the compiler checks the closure first, and calling `e.to_string()` on a value
+whose type it doesn't know yet is an error ("type annotations needed"). Naming
+the argument's type settles it. In Go you'd never meet this, because the
+error is always `error`; in Rust every conversion brings its own.
+
+rcgen can describe an extended key usage it knows, but our OID is a UUID OID
+(`2.25.` followed by a 128-bit number), and rcgen's `Other(Vec<u64>)` can't
+hold a 128-bit arc. So the extension is a `CustomExtension` whose bytes we
+encode ourselves: a DER `SEQUENCE` holding one `OBJECT IDENTIFIER`, 24 bytes
+in all, with the OID's content as a `const` byte array. It's the one place in
+the codebase that writes DER by hand, and the test that reads the certificate
+back with x509-parser is what keeps it honest.
+
+The one command that accepts the file is `relish council recover
+--recovery-identity`. It already runs offline on the new machine with the
+master key, so it has everything it needs to turn the recovery identity into
+a real node identity on the spot. `exchange`, in
+`src/sesame/recovery_identity.rs`, checks that a root in the restored state
+signed it, that it's inside its hour, that the state doesn't already
+record it as used, and that nobody decommissioned the name. Then it unwraps
+the Node CA with the master key, signs a leaf for a key it makes there and
+then, and changes the restored state the way a join would: the next serial,
+the node's leaf record. Before recover writes the state, `exchange` also
+revokes two certificates: whatever leaf an old machine of the same name held,
+and the recovery identity itself.
+
+That second revocation is the cluster's durable record that someone spent a
+recovery identity. We thought about a new field in the security state, and a
+revocation list entry does the job without one: the council replicates it,
+every later backup holds it, and a recovery from such a backup refuses the
+same file as `AlreadyUsed`. Recovery serials are random numbers between 2^62
+and 2^63. The council's counter starts near 1 and moves by one per
+certificate, so it would never get there, but "never" rests on nobody
+hand-editing a state, so the counter now refuses outright at 2^62
+(`SecurityState::next_serial` returns a `Result`, and every place that
+bumped the counter by hand goes through it). The CRL entry can't revoke a
+real certificate by accident. The record people read is an audit entry,
+`council.recovery-identity-used`, which recover writes straight into the
+node's audit log before Bun starts, so `relish audit` and `relish timeline`
+show it from the recovered node's first minute. That log is the node's own;
+only the revocation travels with the council.
+
+Now the honest part. None of these checks is a security boundary. Whoever
+holds a council backup and the master key can unwrap the Node CA and sign
+node certificates with no recovery identity at all; that's what recover
+itself does. What the recovery identity adds is the operator's explicit,
+root-signed consent, and a trace of it. "Revoked" means this recovered
+council won't take it again, nothing more: a council restored from an older
+backup, from before the revocation, takes the same file again until it
+expires, and the recovering machine's clock is the one that decides when
+that is. That's why the default lifetime is an hour, not the day the first
+version had. And nothing stops someone with the root backup and its
+passphrase from minting, because the root key signs anything it's asked to.
+The design is about the file that gets copied around on a bad day: if it
+leaks, its holder can't complete a TLS handshake with it, and has at most an
+hour before it's useless.
+
+So the manual's "Restoring onto a clean machine" now asks you to keep three
+things: the bucket, the master key, and the root backup with whatever opens
+it. The drill throws node 1's identity away with the VMs, mints a recovery
+identity on the Mac instead, and checks the recovered node's audit log for
+the use.
 
 Taking node 1's name has a consequence the drill also shows. The recovered
 council still thinks node 1 is the home of whatever volume app ran there, and
-now a node of that name is alive again, with an empty disk. So the app starts
-there, on a new, empty volume. Nothing is lost (the archive is still in the
-bucket) but the app is running on nothing. The drill's `cr-one` lives on node
-1 to show exactly this, and the fix is the restore you'd expect: stop it,
-restore it onto its own home, and apply it again. The empty volume is kept
-aside as an orphan rather than deleted. Apps whose homes were node 2 and node
-3 are the other case: those names never come back, so the council keeps them
-waiting, and `relish snapshot restore --node-is-off` releases each one onto a
-new node.
+now a node of that name is alive again, with an empty disk. The drill's first
+runs started the app there, on a new, empty volume. Nothing already archived
+was lost, but the app served an empty database, and anything written to it
+before the operator restored would have gone when the restore replaced the
+volume. That's issue #3309, and the next section is its fix. Apps whose homes
+were node 2 and node 3 are the other case: those names never come back, so
+the council keeps them waiting, and `relish snapshot restore --node-is-off`
+releases each one onto a new node.
+
+### Holding what the council can't vouch for
+
+The council's record says where each volume lives. After a recovery, that
+record is a claim about machines the council hasn't heard from since, and
+the claim can be wrong in exactly one dangerous way: the name is back, the
+disk isn't. Who knows which? Only the node itself. The council has no report
+of which volumes a node holds, and the volume identity that would let it
+compare (#3288, a random id in each volume's provisioning record) was still
+on its own branch when this was written.
+
+So the fix splits the work along that line. Entering a recovery epoch records
+a hold on every managed-volume app's homes, in a new field of the desired
+state:
+
+```rust
+/// The managed-volume apps a council recovery holds, each with a node
+/// that held its data (#3309). ...
+#[serde(default)]
+pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
+```
+
+A `BTreeSet` of `(AppId, NodeId)` tuples is the simplest shape that fits: a
+set because a pair is either held or it isn't, ordered so two replicas
+serialise the same state byte for byte, and tuples because Rust compares and
+orders them field by field for free (`AppId` and `NodeId` both derive `Ord`).
+In JSON it's a list of two-element arrays, which `serde` writes without help.
+
+`enter_recovery_epoch`, the function `relish council recover` already calls
+to bump the epoch, fills it from `volume_homes`, the same function the
+scheduler uses to send a stopped app back to its data:
+
+```rust
+pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<(AppId, NodeId)> {
+    desired
+        .apps
+        .iter()
+        .filter(|(app, _)| !crate::testkit::lease::valid_test_namespace(&app.namespace))
+        .flat_map(|(app, spec)| {
+            crate::cluster::orchestrate::volume_homes(desired, app, spec)
+                .into_iter()
+                .map(|node| (app.clone(), node))
+        })
+        .collect()
+}
+```
+
+`flat_map` turns each app into zero or more pairs (none for an app without a
+managed volume, one per home for the rest), and `collect` builds whatever
+collection the return type names, here the set. Doing this inside the state
+machine, rather than as a later write from the leader, means every replica
+of the recovered council holds the same apps from the first entry on.
+
+The leader then marks the assignment it hands a held node,
+`existing_volumes_only: true` on the `/v1/placements/{node}` answer, and the
+node's placement reconciler checks its own disk before it deploys:
+
+```rust
+pub fn missing_volumes(volumes_dir: &Path, assignment: &NodeAssignment) -> Vec<String> {
+    if !assignment.existing_volumes_only {
+        return Vec::new();
+    }
+    let held = crate::grill::volume::VolumeManager::new(volumes_dir)
+        .provisioned_volumes(&assignment.namespace, &assignment.name);
+    crate::bun::volume_retirement::declared_managed_volumes(&assignment.spec)
+        .into_iter()
+        .filter(|volume| !held.contains(volume))
+        .collect()
+}
+```
+
+`provisioned_volumes` reads the provisioning records Bun writes beside every
+volume it makes, the same ones a restore's switch-in writes. A machine that
+kept its disk has them, so nothing changes for it: the recovery onto the old
+machines that most recoveries are runs every app where it ran. A new machine
+under an old name has none, so it logs which volume it lacks and leaves the
+app alone. The check reads the disk, which blocks, so the reconciler runs it
+under `tokio::task::spawn_blocking`, as it does every other volume check.
+
+The hold comes off when the operator says so, and the word for that is a
+command they already know: `relish stop`. Stopping an app is taking charge
+of it, and the restore needs the app stopped anyway (it refuses to replace
+the volume of an app placed on a live node). After the stop, `relish
+snapshot restore --from ... --to node-01` and an apply bring the data back,
+or the apply alone starts the app on an empty volume, for the cache that
+never needed one. The state machine drops the app's pairs on `AppStop` and
+on delete, with `retain`, which keeps the elements its closure returns
+`true` for; `|(held, _)|` takes each tuple apart in the closure's argument,
+ignoring the node.
+
+A hold that never ended would be a trap. Picture the home that kept its
+disk: the app runs there, and months later someone adds a second
+`[[volumes]]` to it. The node, still told to start the app only on volumes
+it has, never makes the new one, so the new spec never deploys, and nothing
+says why, because the app is running. So the leader ends holds on its own.
+Each pass it proposes `VolumeHoldsReleased` for every pair whose node now
+reports the app running (proof it had the volume) or that is no longer one
+of the app's homes, because a restore, a move or a failover took the app
+somewhere else:
+
+```rust
+.filter(|(app, node)| match desired.apps.get(app) {
+    None => true,
+    Some(spec) => {
+        runs_there(app, node)
+            || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
+    }
+})
+```
+
+The state machine only removes the pairs it's given, so a release planned
+from a slightly old view can't hold anything new. On the empty machine the
+app never runs, so its hold stays until the operator acts.
+
+What about a move or failover whose target is the machine that came back
+empty? That one doesn't need the hold. Past activation, a target switches in
+the copy it received, and when there's none on disk it leaves the replica
+out of what it deploys, every poll, rather than make a volume for it. A test
+in `move_guard` pins that down for a cold move, and the failover's
+activation of a standby's cut does the same when the cut isn't there.
+
+`relish wtf` reports a held app that isn't running as the critical finding
+`volume-held-after-recovery`, and `relish inspect` adds a `Held:` line, both
+naming the held node and the two ways out. A held app that runs (its home
+kept the disk) has nothing to report.
+
+The tests in `src/cluster/volume_hold.rs` walk the three cases the issue
+named, each through the real recovery and the real placement index: a
+recovered council's app on a home with an empty volumes directory is handed
+`existing_volumes_only` and is missing its volume; the same app on a home
+where `VolumeManager` already made the volume is missing nothing; and in
+`council::state_machine`, an apply alone keeps the hold while a stop and an
+apply lift it, so the next assignment starts the app. Another follows the
+trap above to its end: a home that kept its disk runs the app, the leader's
+release clears the hold, and a spec with a second volume then deploys there.
+Each was seen failing against stubs before the code went in.
+
+### What we didn't do
+
+The issue suggested comparing the volume's identity with the one the council
+last recorded. That's the more precise check: it would also catch a node
+that kept its disk but lost one volume and remade it. It needs the identity
+on every volume, reported to the council, and the council recording it at
+every placement; the standby work adds the identity, but not yet the
+reporting. The node-side check needs none of that, and catches the case that
+happened. When the identity lands, it can tighten the hold, not replace it.
+
+We also considered the leader judging from node reports: hold the app until
+its home reports the volume. Right after a recovery, though, the leader has
+heard from nobody, and an assignment withheld from a node that hasn't
+reported yet tells a node that kept its disk to stop a healthy app. Letting
+the node decide avoids that race entirely.
+
+Daemon sets aren't held either, even with a managed volume. A daemon set
+runs a copy on every eligible node, each with its own volume, and nothing
+records a home for it: the scheduler places it on whatever nodes exist, and
+a copy on a new node starts on a new volume by design. Its volumes are each
+node's own working state, not one database with one home. Holding it would
+keep it off every new machine until someone stopped it, which is a worse
+failure than the one it prevents.
+
+And we didn't add a flag to `relish apply` for "empty is fine". GitOps
+re-applies on every sync, and anything an apply can lift, a sync lifts
+without anyone deciding. A stop is a person's act.
 
 ### The bug only PostgreSQL had
 

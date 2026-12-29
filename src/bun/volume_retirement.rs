@@ -277,6 +277,7 @@ mod tests {
             scheduled_replicas: placed.len() as u32,
             placements: placed.iter().map(|node| (node.to_string(), 1)).collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,

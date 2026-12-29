@@ -191,3 +191,71 @@ async fn an_owned_workload_that_ignores_its_signal_is_killed_after_its_grace() {
     );
     assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
 }
+
+/// Sets the listed signals to be ignored by this test process, and puts back
+/// what they were when dropped. Nextest runs every test in a process of its
+/// own, so no other test's children see the change.
+struct Ignoring(Vec<(nix::sys::signal::Signal, nix::sys::signal::SigHandler)>);
+
+impl Ignoring {
+    fn signals(signals: &[StopSignal]) -> Self {
+        use nix::sys::signal::{SigHandler, signal};
+        Self(
+            signals
+                .iter()
+                .map(|stop| {
+                    let number = stop.to_nix();
+                    // SAFETY: SIG_IGN installs no handler, so no code runs
+                    // when the signal arrives; the previous disposition is
+                    // kept and put back on drop.
+                    let previous = unsafe { signal(number, SigHandler::SigIgn) }.unwrap();
+                    (number, previous)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for Ignoring {
+    fn drop(&mut self) {
+        for (number, previous) in &self.0 {
+            // SAFETY: puts back the disposition `signals` found, which this
+            // process had before the test changed it.
+            unsafe { nix::sys::signal::signal(*number, *previous) }.unwrap();
+        }
+    }
+}
+
+/// A Bun started in the background of a script inherits SIGINT and SIGQUIT
+/// ignored, and its owners and their exec gates inherit that from it. The
+/// gate gives the workload every stop signal's default action back before
+/// it runs it, so the app's own signal still arrives.
+#[tokio::test]
+async fn an_owned_workload_gets_a_stop_signal_bun_was_started_ignoring() {
+    let _ignoring = Ignoring::signals(&StopSignal::ALL);
+    let dir = crate::root_processes::tempdir_in("/tmp");
+    let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
+    let grill = runtime(&dir.path().join("owners"));
+    let id = InstanceId("default__owned-inherited-0".into());
+    let policy = StopPolicy {
+        signal: Some(StopSignal::Quit),
+        grace: Some(Duration::from_secs(30)),
+        pre_stop: None,
+    };
+    let script = format!(
+        "trap \"echo QUIT >> {log}; exit 0\" QUIT; touch {ready}; while :; do sleep 0.05; done",
+        log = log.display(),
+        ready = ready.display()
+    );
+    started(&grill, &id, &workload(&script, policy.clone()), &ready).await;
+
+    let stop = InstanceStop::for_policy(Some(&policy), Duration::from_secs(120));
+    stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
+        .await
+        .unwrap();
+
+    // Ignored, it would have been killed once the grace ran out, having
+    // logged nothing.
+    assert_eq!(lines(&log), ["QUIT"], "SIGQUIT never reached the workload");
+    assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
+}

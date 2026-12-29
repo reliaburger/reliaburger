@@ -253,6 +253,10 @@ pub struct ReplicaObservation {
     /// the cluster and the app waits for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The nodes a council recovery holds the app on, each starting it
+    /// only on a volume it already has (#3309).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_held_on: Vec<String>,
     /// The scheduler placed only some replicas, and why the rest have no
     /// node (#702). It's the scheduler's own value, so a dead node an app
     /// is pinned to can be told from a lack of room (#2809).
