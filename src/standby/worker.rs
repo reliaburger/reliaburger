@@ -110,6 +110,10 @@ pub struct CutTaken {
     pub epoch: u64,
     /// Each volume's identity on the home, by mount path.
     pub volume_ids: std::collections::BTreeMap<String, String>,
+    /// The container user each volume had last been handed to, by mount
+    /// path; a volume never handed over isn't listed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub volume_owners: std::collections::BTreeMap<String, crate::grill::volume::VolumeOwner>,
 }
 
 /// What a standby reports to the leader: it holds `cut` whole.
@@ -720,6 +724,7 @@ pub(crate) async fn copy_cut(
             bytes: checked.bytes,
             parent: sent_against,
             identity,
+            owner: taken.volume_owners.get(volume).copied(),
         });
     }
     let receipt = HeldReceipt {

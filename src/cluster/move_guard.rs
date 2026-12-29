@@ -1078,9 +1078,10 @@ async fn activate_failover(
 /// crash at any point. Blocking.
 pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<bool, String> {
     let paths = crate::moves::volume::MovePaths::of(live, id);
-    let size_bytes = crate::moves::volume::read_receipt(&paths.receipt)
-        .map_err(|error| error.to_string())?
-        .and_then(|receipt| receipt.size_bytes);
+    let receipt =
+        crate::moves::volume::read_receipt(&paths.receipt).map_err(|error| error.to_string())?;
+    let size_bytes = receipt.as_ref().and_then(|receipt| receipt.size_bytes);
+    let owner = receipt.and_then(|receipt| receipt.owner);
     if paths.staged.is_dir() {
         // A mountpoint can't be renamed: neither a loop staging nor an old
         // loop-mounted copy at the live path, which the switch moves aside
@@ -1096,7 +1097,7 @@ pub(crate) fn switch_volume(live: &Path, id: crate::moves::MoveId) -> Result<boo
     // So the next deploy takes it as provisioned, as the backend this node
     // made it with, not as a new volume to make over it (#657 step 2
     // review, S2-1; step 3).
-    crate::grill::volume::record_moved_volume(live, size_bytes)
+    crate::grill::volume::record_moved_volume_owned(live, size_bytes, owner)
         .map_err(|error| error.to_string())?;
     Ok(true)
 }

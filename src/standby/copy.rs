@@ -176,6 +176,24 @@ pub struct TakenCut {
     pub taken_at_unix_ms: u64,
     /// Each volume's identity when it was taken, by mount path.
     pub volume_ids: BTreeMap<String, String>,
+    /// The container user each volume had last been handed to when it was
+    /// taken, by mount path; a volume never handed over isn't listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volume_owners: BTreeMap<String, crate::grill::volume::VolumeOwner>,
+}
+
+/// What a cut records of its volumes as it takes them, by mount path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TakenVolumes {
+    /// Each volume's identity
+    /// ([`crate::grill::volume::VolumeManager::identity_of`]).
+    pub ids: BTreeMap<String, String>,
+    /// The container user each volume was last handed to
+    /// ([`crate::grill::volume::VolumeManager::owner_of`]); a volume never
+    /// handed over isn't listed. A Btrfs send keeps every file's owner, and
+    /// with this the new home's first start after a failover keeps them
+    /// too, instead of handing the whole tree to the container user.
+    pub owners: BTreeMap<String, crate::grill::volume::VolumeOwner>,
 }
 
 /// Sort cut names in the order they were taken; names that aren't cuts'
@@ -400,9 +418,9 @@ impl HomeCuts {
         app: &str,
         volumes: &[String],
         name: &str,
-    ) -> Result<BTreeMap<String, String>, CopyError> {
+    ) -> Result<TakenVolumes, CopyError> {
         let manager = crate::grill::volume::VolumeManager::new(&self.volumes_dir);
-        let mut volume_ids = BTreeMap::new();
+        let mut taken = TakenVolumes::default();
         for volume in volumes {
             let live = crate::grill::volume::managed_host_path(
                 &self.volumes_dir,
@@ -421,7 +439,13 @@ impl HomeCuts {
             let identity = manager
                 .identity_of(&live)
                 .map_err(|error| CopyError::Invalid(error.to_string()))?;
-            volume_ids.insert(volume.clone(), identity);
+            taken.ids.insert(volume.clone(), identity);
+            if let Some(owner) = manager
+                .owner_of(&live)
+                .map_err(|error| CopyError::Invalid(error.to_string()))?
+            {
+                taken.owners.insert(volume.clone(), owner);
+            }
             let dest = self.path(namespace, app, volume, name)?;
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -431,7 +455,7 @@ impl HomeCuts {
             ))
             .map_err(CopyError::Btrfs)?;
         }
-        Ok(volume_ids)
+        Ok(taken)
     }
 
     fn taken_path(&self, namespace: &str, app: &str, name: &str) -> Result<PathBuf, CopyError> {
@@ -447,20 +471,21 @@ impl HomeCuts {
     }
 
     /// Record that cut `name` is taken whole, at `taken_at_unix_ms`, of the
-    /// volumes `volume_ids` names.
+    /// volumes `volumes` names.
     pub fn mark_taken(
         &self,
         namespace: &str,
         app: &str,
         name: &str,
         taken_at_unix_ms: u64,
-        volume_ids: &BTreeMap<String, String>,
+        volumes: &TakenVolumes,
     ) -> Result<(), CopyError> {
         let path = self.taken_path(namespace, app, name)?;
         let json = serde_json::to_vec(&TakenCut {
             name: name.to_string(),
             taken_at_unix_ms,
-            volume_ids: volume_ids.clone(),
+            volume_ids: volumes.ids.clone(),
+            volume_owners: volumes.owners.clone(),
         })
         .map_err(io::Error::other)?;
         crate::sesame::identity::atomic_write(&path, &json)?;
@@ -661,6 +686,12 @@ pub struct ReceivedVolume {
     /// The volume's identity on the home when it was cut
     /// ([`crate::grill::volume::VolumeManager::identity_of`]).
     pub identity: String,
+    /// The container user the home had last handed the volume to when it
+    /// was cut ([`crate::grill::volume::VolumeManager::owner_of`]); `None`
+    /// for one never handed over. A failover's live volume is recorded with
+    /// it, so its first start keeps the owners the receive kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::grill::volume::VolumeOwner>,
 }
 
 impl HeldReceipt {
@@ -1083,14 +1114,25 @@ pub(crate) mod tests {
             cuts.reusable("default", "db", &volumes, 1, Some(1), 0),
             None
         );
-        cuts.mark_taken("default", "db", "g1-2", 5_000, &BTreeMap::new())
+        // The container user each volume was last handed to goes with the
+        // cut, so a failover onto it keeps the files' owners (#2114).
+        let owner = crate::grill::volume::VolumeOwner {
+            uid: 2_000_000_999,
+            gid: 2_000_000_999,
+        };
+        let taken = TakenVolumes {
+            ids: BTreeMap::from([("/data".to_string(), "vol-a".to_string())]),
+            owners: BTreeMap::from([("/data".to_string(), owner)]),
+        };
+        cuts.mark_taken("default", "db", "g1-2", 5_000, &taken)
             .unwrap();
         assert_eq!(
             cuts.reusable("default", "db", &volumes, 1, Some(1), 4_000),
             Some(TakenCut {
                 name: "g1-2".into(),
                 taken_at_unix_ms: 5_000,
-                volume_ids: BTreeMap::new(),
+                volume_ids: taken.ids.clone(),
+                volume_owners: taken.owners.clone(),
             })
         );
         // Recorded already, too old, or another generation: not reused.
@@ -1223,6 +1265,7 @@ pub(crate) mod tests {
                 bytes: 10,
                 parent: None,
                 identity: "v1".into(),
+                owner: None,
             }],
         };
         assert!(matches!(
@@ -1321,6 +1364,7 @@ pub(crate) mod tests {
                 bytes: checked.bytes,
                 parent: parent.map(str::to_string),
                 identity: "v1".into(),
+                owner: None,
             }],
         }
     }

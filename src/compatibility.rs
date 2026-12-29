@@ -696,6 +696,11 @@ pub struct Compatibility {
 /// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
 /// read a 0.4.2 answer for an app that has some; the bump above covers it.
 ///
+/// A failed-over volume's owner (#2114): `CutTaken` gains `volume_owners`
+/// in `POST /v1/standby/cut` (protocol), and the home's `TakenCut` and the
+/// standby's `ReceivedVolume`, both denying unknown fields, gain the owner
+/// on disk (state). All under this release's bump.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
