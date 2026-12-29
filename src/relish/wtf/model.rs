@@ -309,6 +309,10 @@ pub struct ReplicaObservation {
     /// archives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unprotected_volume: bool,
+    /// The app's last recovery rehearsal (#632). `None` when it was never
+    /// rehearsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
 }
 
 /// One sidecar as its node reports it (#1315).

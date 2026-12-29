@@ -1839,6 +1839,254 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     }
 }
 
+/// Every file under a `rbtest-*` copy of `db`'s `/data` on any node, with
+/// its contents.
+fn scratch_copies(nodes: &[&str]) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for node in nodes {
+        let Ok(namespaces) = std::fs::read_dir(data_root().join(node).join("volumes")) else {
+            continue;
+        };
+        for namespace in namespaces.flatten() {
+            if !namespace
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rbtest-")
+            {
+                continue;
+            }
+            let rows = namespace.path().join("db/data/rows");
+            if let Ok(bytes) = std::fs::read(&rows) {
+                found.push((rows, bytes));
+            }
+        }
+    }
+    found
+}
+
+/// #632 (0.4.2 group 5): rehearse a volume app's recovery from a `file://`
+/// store on two nodes. The rehearsal restores the archive into a scratch
+/// copy in a test lease's namespace, which starts on the archive's data
+/// while the app keeps running on its own; the lease's cleanup removes the
+/// copy and the report says it's gone. The production volume's bytes, its
+/// snapshots and its instance never change. A rehearsal under another
+/// master key fails as `wrong_key`, and `relish inspect`'s evidence shows
+/// the last rehearsal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it() {
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let auth = NodeFaultAuth::admin("rehearsal-test");
+    let n1 = start_node_with_auth("h1", base, vec![], &shutdown, Some(auth.clone())).await;
+    let n2 = start_node_with_auth("h2", base + 4, vec![local(base)], &shutdown, Some(auth)).await;
+    let nodes = [&n1, &n2];
+    let ready = wait_until(Duration::from_secs(30), || {
+        nodes.iter().any(|n| *n.thinks_leader.borrow())
+    })
+    .await;
+    assert!(ready, "no leader elected");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let seal = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [5; 32],
+        "sha256:rehearsal-cluster-test".into(),
+    ));
+    for node in ["h1", "h2"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(seal.clone()));
+    }
+
+    let db = r#"
+        [app.db]
+        image = "db:v1"
+        command = ["sleep", "600"]
+        [[app.db.volumes]]
+        path = "/data"
+    "#;
+    let home = apply_until_live(&n1, &nodes, db, "db").await[0].clone();
+    let volume = volume_on(&home, "db");
+    let provisioned = wait_until(Duration::from_secs(15), || volume.is_dir()).await;
+    assert!(provisioned, "{} was never provisioned", volume.display());
+    acknowledged_write(&volume.join("rows"), b"written after the backup\n");
+    let store = tempfile::tempdir().unwrap();
+    let manifest = export_archive(
+        store.path(),
+        &home,
+        &seal,
+        &[("rows", b"from the archive\n")],
+    )
+    .await;
+    let production_before = (
+        std::fs::read(volume.join("rows")).unwrap(),
+        n1.client.snapshot_list("db", "default").await.ok(),
+        n1.client
+            .cluster_status()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.instance.namespace == "default" && row.instance.app_name == "db")
+            .map(|row| (row.node, row.instance.id))
+            .collect::<Vec<_>>(),
+    );
+
+    // Watch for the copy's data while the rehearsal runs: it lives under
+    // the lease's namespace, never under `default`.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let watching = CancellationToken::new();
+    let watcher = {
+        let seen = seen.clone();
+        let watching = watching.clone();
+        tokio::spawn(async move {
+            while !watching.is_cancelled() {
+                let found = scratch_copies(&["h1", "h2"]);
+                if !found.is_empty() {
+                    seen.lock().unwrap().extend(found);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let options = reliaburger::relish::rehearse::RehearseOptions {
+        app: "db".into(),
+        namespace: "default".into(),
+        from: format!("file://{}", store.path().display()),
+        archives: Vec::new(),
+        validate: None,
+        // No eBPF on the wired harness, so no node could enforce a denied
+        // egress; the unit tests cover the copy's denied allowlist.
+        allow_egress: true,
+        timeout: Duration::from_secs(90),
+    };
+    let record = tokio::time::timeout(
+        Duration::from_secs(180),
+        reliaburger::relish::rehearse::rehearse(&n1.client, &options),
+    )
+    .await
+    .expect("the rehearsal finished")
+    .expect("the rehearsal ran");
+    watching.cancel();
+    watcher.await.unwrap();
+    assert_eq!(
+        record.outcome,
+        reliaburger::rehearsal::Outcome::Passed,
+        "{record:#?}"
+    );
+    assert_eq!(record.cleanup, reliaburger::rehearsal::Cleanup::Confirmed);
+    assert!(record.timings.restore_ms.is_some() && record.timings.start_ms.is_some());
+    assert_eq!(record.archives[0].manifest, manifest);
+    assert_eq!(record.archives[0].taken_at_unix_ms, 1_000_000);
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|(path, bytes)| bytes == b"from the archive\n"
+                && path.to_string_lossy().contains(&record.scratch_namespace)),
+        "the copy never ran on the archive's data: {seen:?}"
+    );
+    assert!(
+        scratch_copies(&["h1", "h2"]).is_empty(),
+        "the copy's volume outlived its lease"
+    );
+    let production_after = (
+        std::fs::read(volume.join("rows")).unwrap(),
+        n1.client.snapshot_list("db", "default").await.ok(),
+        n1.client
+            .cluster_status()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.instance.namespace == "default" && row.instance.app_name == "db")
+            .map(|row| (row.node, row.instance.id))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        production_before, production_after,
+        "the rehearsal touched production"
+    );
+    let evidence = n1.client.desired_apps().await.unwrap();
+    let last = evidence
+        .iter()
+        .find(|app| app.namespace == "default" && app.app == "db")
+        .and_then(|app| app.last_rehearsal.clone())
+        .expect("inspect's evidence names the rehearsal");
+    assert_eq!(last.id, record.id);
+    assert_eq!(last.outcome, reliaburger::rehearsal::Outcome::Passed);
+
+    // An archive the cluster can't open fails by the reader's code, and
+    // its copy is still removed.
+    let other_key = std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+        [6; 32],
+        "sha256:rehearsal-cluster-test".into(),
+    ));
+    for node in ["h1", "h2"] {
+        reliaburger::moves::restore::set_archive_seal(node, Some(other_key.clone()));
+    }
+    let failed = tokio::time::timeout(
+        Duration::from_secs(180),
+        reliaburger::relish::rehearse::rehearse(&n1.client, &options),
+    )
+    .await
+    .expect("the rehearsal finished")
+    .expect("the rehearsal ran");
+    assert!(
+        matches!(&failed.outcome, reliaburger::rehearsal::Outcome::Failed { code, .. } if code == "wrong_key"),
+        "{failed:#?}"
+    );
+    assert_eq!(failed.cleanup, reliaburger::rehearsal::Cleanup::Confirmed);
+    assert!(scratch_copies(&["h1", "h2"]).is_empty());
+    let listed = n1.client.rehearsals().await.unwrap().rehearsals;
+    assert_eq!(listed.len(), 2, "{listed:#?}");
+    assert_eq!(listed[0].id, failed.id, "newest first");
+
+    // Whatever ran a rehearsal dies after the council started it: nobody
+    // finishes it, its short lease expires and is cleaned up, and once the
+    // finishing grace has passed it reads as abandoned with its cleanup
+    // confirmed.
+    let started = n1
+        .client
+        .rehearsal_start(&reliaburger::rehearsal::RehearsalStart {
+            id: "0d1e2a3d0d1e2a3d".into(),
+            app: "db".into(),
+            namespace: "default".into(),
+            from: format!("file://{}", store.path().display()),
+            archives: record.archives.clone(),
+            validation: reliaburger::rehearsal::Validation::Health,
+            allow_egress: true,
+            ttl_seconds: 2,
+        })
+        .await
+        .expect("the rehearsal started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let abandoned = loop {
+        let seen = n1.client.rehearsals().await.ok().and_then(|listing| {
+            listing
+                .rehearsals
+                .into_iter()
+                .find(|r| r.id == started.record.id)
+        });
+        if let Some(seen) = seen
+            && seen.cleanup == reliaburger::rehearsal::Cleanup::Confirmed
+        {
+            break seen;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the abandoned rehearsal's lease was never cleaned up"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert!(
+        matches!(&abandoned.outcome, reliaburger::rehearsal::Outcome::Failed { code, .. } if code == "abandoned"),
+        "{abandoned:#?}"
+    );
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// Three nodes for #3310's restore tests: `db` pinned to zone b, so on f3,
 /// with an archive of its volume in a `file://` store. f1 and f2 have
 /// tokens of their own, so a test can restart them.

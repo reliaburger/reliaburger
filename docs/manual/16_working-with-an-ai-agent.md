@@ -1041,6 +1041,13 @@ the cluster, so ask your human first.
 envelope, as start/stop/destroy do: `not_found`, the create command in
 `hint`, exit 5.
 
+A recovery rehearsal (`relish snapshot rehearse`, see `images-and-volumes`)
+never touches the app it rehearses, but it does start a scratch copy in a test
+lease, so it needs a deployer token that isn't an agent's: run it yourself, or
+from a cron job. A read-only agent reads the results: `relish snapshot
+rehearsals -o json`, the `last_rehearsal` in `relish inspect -o json`, and the
+`rehearsal-failed` finding in `relish agent diagnose`.
+
 ## Plugging it into your agent
 
 ### Claude Code
