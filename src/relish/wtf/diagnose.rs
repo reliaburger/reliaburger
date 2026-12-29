@@ -2332,6 +2332,30 @@ fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
             "relish volumes delete {} {} -n {} --node {}",
             volume.app, volume.path, volume.namespace, volume.node_id
         );
+        // A volume a move or a failover still owes its node (#3320): the
+        // app doesn't start there until the copy is live.
+        if let Some(by) = &volume.owed_copy {
+            report.critical.push(WtfFinding {
+                id: "volume-owed-copy".to_string(),
+                title: format!(
+                    "volume {} of {}/{} on node {} waits for the copy {by} handed it, so {} \
+                     doesn't start there",
+                    volume.path, volume.namespace, volume.app, volume.node_id, volume.app
+                ),
+                details: vec![volume.reason.clone()],
+                suggestion: format!(
+                    "follow the move with `relish move status {by}`; if the copy is gone for \
+                     good, stop the app (`relish stop {} -n {}`) and run `{remove}` to start it \
+                     on an empty volume, or restore a snapshot",
+                    volume.app, volume.namespace
+                ),
+                correlated_events: Vec::new(),
+                affected_resource: app_resource(&volume.app, &volume.namespace),
+                cause: None,
+                strands: Vec::new(),
+            });
+            continue;
+        }
         let (title, suggestion) = if volume.removing {
             (
                 format!(
@@ -6569,6 +6593,50 @@ pub(super) mod tests {
         );
     }
 
+    /// Review of #3322 (LOW): a volume a move or a failover still owes its
+    /// node a copy of keeps the app from starting there, so it's critical,
+    /// and names the move to follow.
+    #[test]
+    fn a_volume_owed_a_moved_copy_is_critical_and_names_the_move() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.orphan_volumes = available(vec![OrphanVolumeObservation {
+            node_id: "node-2".to_string(),
+            namespace: "prod".to_string(),
+            app: "db".to_string(),
+            path: "/data".to_string(),
+            disk_bytes: 0,
+            reason: "waits for move m4's copy".to_string(),
+            removing: false,
+            owed_copy: Some("m4".to_string()),
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "volume-owed-copy")
+            .expect("a volume-owed-copy finding");
+        assert_eq!(finding.affected_resource, "app.db/prod");
+        assert!(
+            finding.title.contains("/data of prod/db") && finding.title.contains("node-2"),
+            "{}",
+            finding.title
+        );
+        assert!(
+            finding.suggestion.contains("relish move status m4"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "volume-orphaned"),
+            "not an orphan"
+        );
+    }
+
     /// #2121: a volume no app claims holds its disk until someone removes
     /// it; wtf names it, its size and its node, and the exact command.
     #[test]
@@ -6582,6 +6650,7 @@ pub(super) mod tests {
             disk_bytes: 3 << 30,
             reason: "prod/db was deleted".to_string(),
             removing: false,
+            owed_copy: None,
         }]);
 
         let report = diagnose(&inputs);

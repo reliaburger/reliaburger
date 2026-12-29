@@ -32,6 +32,7 @@ fn volume_artifact_paths(path: &Path) -> Vec<PathBuf> {
         ".restore.json",
         ".restore-staged",
         ".restore-old",
+        ".move-owed.json",
     ] {
         paths.push(sibling_artifact_path(path, suffix));
     }
@@ -100,8 +101,29 @@ pub enum VolumeError {
     PathTraversal(String),
     /// A cold move's copy of this volume is staged beside it and not yet in
     /// place (#657).
-    #[error("volume {0} is waiting for a moved copy to be switched in")]
+    #[error(
+        "volume {0} is waiting for a moved copy to be switched in. If no move will switch it in \
+         any more, remove the volume on this node with `relish volumes delete`, which sets the \
+         copy aside as a listed volume"
+    )]
     MovePending(String),
+    /// A cold move or a failover handed this volume to this node, past its
+    /// activation, and its copy isn't here (#3320). Making it now would
+    /// start the app on an empty volume in place of its data.
+    #[error("{}", moved_copy_missing(.namespace, .app, .mount, .handed_by, .node, .listed))]
+    MovedCopyMissing {
+        namespace: String,
+        app: String,
+        mount: String,
+        /// The move, as `relish move status` names it, or why it can't be
+        /// read.
+        handed_by: String,
+        /// The node to remove the volume on, once the agent names it.
+        node: Option<String>,
+        /// The node's latest poll still lists the move: removing the volume
+        /// can't help while the move holds the copy.
+        listed: bool,
+    },
     /// A snapshot restore of this volume was interrupted and hasn't been
     /// recovered yet, so the live name may not hold a complete volume.
     #[error("volume {0} has an interrupted snapshot restore awaiting recovery")]
@@ -133,6 +155,46 @@ pub enum VolumeError {
 }
 
 crate::error_chain::cause_from!(VolumeError::Io(std::io::Error),);
+
+impl VolumeError {
+    /// The same error, naming `node` where it tells an operator which node
+    /// to run a command on.
+    pub fn on_node(mut self, name: &str) -> Self {
+        if let VolumeError::MovedCopyMissing { node, .. } = &mut self {
+            *node = Some(name.to_string());
+        }
+        self
+    }
+}
+
+/// What [`VolumeError::MovedCopyMissing`] says: what's wrong, and the way
+/// out that works now. While the council lists the move, that's the move;
+/// once it doesn't, the removal that accepts an empty start.
+fn moved_copy_missing(
+    namespace: &str,
+    app: &str,
+    mount: &str,
+    handed_by: &str,
+    node: &Option<String>,
+    listed: &bool,
+) -> String {
+    let what = format!(
+        "volume {mount} of {namespace}/{app} was handed to this node by {handed_by}, and its \
+         copy isn't here, so Bun won't make it empty. The app starts once the copy is made live"
+    );
+    if *listed {
+        return format!(
+            "{what}. The council still lists the move for this node: follow it with `relish \
+             move status {handed_by}`, and resolve it there before you give up on the copy"
+        );
+    }
+    let node = node.as_deref().unwrap_or("<this node>");
+    format!(
+        "{what}. To start it on an empty volume instead, stop it (`relish stop {app} -n \
+         {namespace}`), remove the volume on this node (`relish volumes delete {app} {mount} -n \
+         {namespace} --node {node}`) and start it again"
+    )
+}
 
 #[cfg(test)]
 type ProvisionFault = fn(&Path, &Path) -> Result<(), VolumeError>;
@@ -250,16 +312,41 @@ impl VolumeManager {
         // A cold move's copy is staged beside the volume and not switched
         // in yet (#657): while a move this node polls still owes the
         // switch, wait for it rather than start empty. Staging no move owes
-        // any more is set aside as a listed volume instead, so it never
-        // blocks a deploy (#657 step 2 review round 2, R2S-2).
-        if !host_path.exists() && move_import_pending(&host_path) {
+        // and no complete receipt vouches for is set aside as a listed
+        // volume instead, so it never blocks a deploy (#657 step 2 review
+        // round 2, R2S-2; narrowed to staging without a receipt by the
+        // review of #3322).
+        //
+        // A copy this node recorded as owed (#3320) is waited for whether or
+        // not a poll still lists its move: once a move or a failover is past
+        // activation, the only data the app has is that copy.
+        if !host_path.exists() {
             // The same spelling the council records it under ("/data/" is
             // "/data").
             let mount = crate::bun::volume_retirement::mount_path_name(mount_path);
-            if crate::moves::serving::switch_owed(namespace, app_name, &mount) {
-                return Err(VolumeError::MovePending(host_path.display().to_string()));
+            let owed = owed_copy(&host_path);
+            let listed = crate::moves::serving::switch_owed(namespace, app_name, &mount);
+            if move_import_pending(&host_path) {
+                // A complete receipt is proof by itself that a move brought
+                // the copy, even one this node never saw past activation
+                // (review of #3322): only a cancelled move's staging, which
+                // `clear_staging` removes with its receipt, or one without a
+                // complete receipt, is a leftover to set aside.
+                if owed.is_some() || listed || staged_copy_complete(&host_path) {
+                    return Err(VolumeError::MovePending(host_path.display().to_string()));
+                }
+                set_aside_move_leftovers(&host_path)?;
             }
-            set_aside_move_leftovers(&host_path)?;
+            if let Some(handed_by) = owed {
+                return Err(VolumeError::MovedCopyMissing {
+                    namespace: namespace.to_string(),
+                    app: app_name.to_string(),
+                    mount,
+                    handed_by,
+                    node: None,
+                    listed,
+                });
+            }
         }
 
         let size_bytes = size_limit
@@ -392,6 +479,76 @@ impl VolumeManager {
                 .is_some_and(|n| n.ends_with(".restore-staged") || n.ends_with(".restore-old"));
             if !volumes.contains(&subdir) && !restore_copy {
                 Self::walk_sidecars(root, &subdir, out);
+            }
+        }
+    }
+
+    /// Every volume this node owes a moved copy of and doesn't hold yet
+    /// (#3320, review of #3322): `(namespace, app, mount path, move)`,
+    /// sorted. Nothing is on disk for them but the record.
+    pub(crate) fn owed_volumes(&self) -> Vec<(String, String, String, String)> {
+        let mut owed = Vec::new();
+        let Ok(namespaces) = std::fs::read_dir(&self.volumes_dir) else {
+            return owed;
+        };
+        for ns_entry in namespaces.flatten() {
+            let namespace = ns_entry.file_name().to_string_lossy().into_owned();
+            if namespace.starts_with('.')
+                || crate::testkit::lease::valid_test_namespace(&namespace)
+                || !ns_entry.path().is_dir()
+            {
+                continue;
+            }
+            let Ok(apps) = std::fs::read_dir(ns_entry.path()) else {
+                continue;
+            };
+            for app_entry in apps.flatten() {
+                let root = app_entry.path();
+                if !root.is_dir() {
+                    continue;
+                }
+                let app = app_entry.file_name().to_string_lossy().into_owned();
+                let mut found = Vec::new();
+                Self::walk_owed(&root, &root, &mut found);
+                owed.extend(
+                    found
+                        .into_iter()
+                        .map(|(mount, by)| (namespace.clone(), app.clone(), mount, by)),
+                );
+            }
+        }
+        owed.sort();
+        owed
+    }
+
+    /// Collect the records of owed copies under `dir` whose volume isn't
+    /// there, never descending into a volume (its contents are the
+    /// container's) or following a symlink.
+    fn walk_owed(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if file_type.is_dir() {
+                let is_copy = name.contains(".move-") || name.contains(".restore-");
+                if !is_copy && !Self::sidecar_path(&path).exists() {
+                    Self::walk_owed(root, &path, out);
+                }
+            } else if file_type.is_file()
+                && let Some(volume) = name.strip_suffix(".move-owed.json")
+            {
+                let live = path.with_file_name(volume);
+                if live.exists() {
+                    continue;
+                }
+                if let (Ok(relative), Some(by)) = (live.strip_prefix(root), owed_copy(&live)) {
+                    out.push((format!("/{}", relative.to_string_lossy()), by));
+                }
             }
         }
     }
@@ -1107,6 +1264,132 @@ pub(crate) fn adopt_identity(host_path: &Path, identity: &str) -> Result<(), Vol
     write_sidecar(host_path, &sidecar)
 }
 
+/// What a cold move's or a failover's target keeps beside a volume it owes
+/// a copy of (#3320): `<volume>.move-owed.json`, written when its poll
+/// first lists the move past activation and the copy isn't live, removed
+/// when the copy is switched in or an operator removes the volume.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OwedCopy {
+    schema: u32,
+    /// The move or failover that handed the volume here.
+    move_id: crate::moves::MoveId,
+    /// The replica's ownership epoch on this node, from that activation.
+    epoch: u64,
+}
+
+/// The record of a copy owed for the volume at `live`.
+pub(crate) fn owed_copy_path(live: &Path) -> PathBuf {
+    sibling_artifact_path(live, ".move-owed.json")
+}
+
+/// Record, durably, that move `id`'s copy of the volume at `live` is owed
+/// to this node from its activation at `epoch` on (#3320): until it's
+/// switched in, or an operator removes the volume, the volume is never made
+/// empty here, whether or not a poll still lists the move. A record
+/// already there is kept. Blocking.
+pub(crate) fn owe_moved_copy(
+    live: &Path,
+    id: crate::moves::MoveId,
+    epoch: u64,
+) -> Result<(), VolumeError> {
+    let path = owed_copy_path(live);
+    // The same move's record stays; a later move's replaces an earlier
+    // one's, which a switch would otherwise refuse as another copy.
+    if matches!(owed_copy_record(live), Ok(Some((owed, _))) if owed == id) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let record = OwedCopy {
+        schema: 1,
+        move_id: id,
+        epoch,
+    };
+    let json = serde_json::to_vec_pretty(&record).map_err(|error| VolumeError::CreateFailed {
+        path: path.display().to_string(),
+        reason: format!("owed copy serialise: {error}"),
+    })?;
+    crate::sesame::identity::atomic_write(&path, &json)?;
+    Ok(())
+}
+
+/// Forget the copy owed for the volume at `live`: it's been switched in, or
+/// an operator removed the volume and so accepted an empty start. Nothing
+/// owed is fine. Blocking.
+pub(crate) fn settle_moved_copy(live: &Path) -> Result<(), VolumeError> {
+    match std::fs::remove_file(owed_copy_path(live)) {
+        Ok(()) => {
+            if let Some(parent) = live.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The move and epoch of the copy this node owes for the volume at `live`,
+/// if it owes one; an error when the record can't be read.
+pub(crate) fn owed_copy_record(live: &Path) -> Result<Option<(crate::moves::MoveId, u64)>, String> {
+    crate::durable::read_json_if_exists::<OwedCopy>(
+        &owed_copy_path(live),
+        SIDECAR_LIMIT,
+        crate::durable::Access::Regular,
+    )
+    .map(|record| record.map(|record| (record.move_id, record.epoch)))
+    .map_err(|error| error.to_string())
+}
+
+/// Whether a move's staged copy beside the volume at `live` has its
+/// complete receipt, naming the same move: a copy whose import finished,
+/// waiting only for its switch (review of #3322).
+fn staged_copy_complete(live: &Path) -> bool {
+    let (Some(parent), Some(name)) = (live.parent(), live.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy().into_owned();
+    let prefix = format!("{name}.move-staged-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = entry_name
+            .strip_prefix(&prefix)
+            .filter(|id| !id.ends_with(".img"))
+            .and_then(|id| id.parse::<crate::moves::MoveId>().ok())
+        else {
+            return false;
+        };
+        let receipt = crate::moves::volume::MovePaths::of(live, id).receipt;
+        matches!(
+            crate::moves::volume::read_receipt(&receipt),
+            Ok(Some(receipt)) if receipt.move_id == id
+        )
+    })
+}
+
+/// The move that handed the volume at `live` to this node, if this node
+/// still owes its copy. A record that can't be read still counts: reading
+/// it as "nothing owed" would make the volume empty.
+fn owed_copy(live: &Path) -> Option<String> {
+    let path = owed_copy_path(live);
+    match crate::durable::read_json_if_exists::<OwedCopy>(
+        &path,
+        SIDECAR_LIMIT,
+        crate::durable::Access::Regular,
+    ) {
+        Ok(None) => None,
+        Ok(Some(record)) => Some(record.move_id.to_string()),
+        Err(error) => Some(format!(
+            "a move whose record {} can't be read ({error})",
+            path.display()
+        )),
+    }
+}
+
 /// Rename each `<volume>.move-staged-<id>` beside `host_path` to
 /// `<volume>.move-orphan-<id>` with a plain-directory record, so `relish
 /// volumes` lists it and `relish volumes delete` can remove it, and drop
@@ -1724,6 +2007,314 @@ mod tests {
         assert!(!dir.path().join("default/db/data").exists());
     }
 
+    /// A move's imported copy of `live`, staged with its receipt, as an
+    /// import leaves it just before the switch.
+    fn stage_moved_copy(live: &Path, id: crate::moves::MoveId, contents: &[u8]) {
+        let paths = crate::moves::volume::MovePaths::of(live, id);
+        std::fs::create_dir_all(&paths.staged).unwrap();
+        std::fs::write(paths.staged.join("ledger"), contents).unwrap();
+        let receipt = crate::moves::volume::Receipt {
+            move_id: id,
+            epoch: 3,
+            manifest_digest: "sha256:test".into(),
+            size_bytes: None,
+            owner: None,
+        };
+        std::fs::write(&paths.receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    }
+
+    /// #3320: a volume a move or a failover handed to this node, past its
+    /// activation, is never made empty here, even once no poll lists the
+    /// move any more. The refusal names the move and the way out. When the
+    /// copy arrives and is switched in, the volume is the copy.
+    #[test]
+    fn a_volume_owed_a_moved_copy_is_refused_until_the_copy_is_switched_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap_err();
+        assert!(
+            matches!(error, VolumeError::MovedCopyMissing { .. }),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("m4"), "{message}");
+        assert!(
+            message.contains("relish volumes delete db /data -n default"),
+            "{message}"
+        );
+        assert!(!live.exists(), "nothing was made");
+        assert!(read_sidecar(&live).unwrap().is_none());
+        // Every spelling of the mount path is the same volume.
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data/"), None)
+            .unwrap_err();
+        assert!(
+            matches!(error, VolumeError::MovedCopyMissing { .. }),
+            "{error}"
+        );
+
+        stage_moved_copy(&live, crate::moves::MoveId(4), b"moved\n");
+        assert!(crate::cluster::move_guard::switch_volume(&live, crate::moves::MoveId(4)).unwrap());
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(path, live);
+        assert_eq!(std::fs::read(live.join("ledger")).unwrap(), b"moved\n");
+        assert!(!owed_copy_path(&live).exists(), "the switch settles it");
+    }
+
+    /// #3320: the operator's way to accept an empty start is the removal
+    /// that always means "this volume's data is gone": `relish volumes
+    /// delete` (here its node-side call). It takes the record of the owed
+    /// copy away, and the next deploy makes the volume empty.
+    #[test]
+    fn removing_a_volume_owed_a_moved_copy_accepts_an_empty_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+
+        let retired = manager
+            .retire_managed_volume("default", "db", "/data")
+            .unwrap();
+        assert_eq!(retired.freed_bytes, 0);
+        assert!(!owed_copy_path(&live).exists());
+        let path = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0, "empty");
+    }
+
+    /// #3320: a copy staged beside a volume this node owes one for is the
+    /// copy on its way, whether or not the latest poll still lists its
+    /// move: it waits for the switch, and isn't set aside as a leftover.
+    #[test]
+    fn staging_beside_a_volume_owed_a_copy_waits_for_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+        stage_moved_copy(&live, crate::moves::MoveId(4), b"moved\n");
+
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap_err();
+        assert!(matches!(error, VolumeError::MovePending(_)), "{error}");
+        assert!(
+            crate::moves::volume::MovePaths::of(&live, crate::moves::MoveId(4))
+                .staged
+                .is_dir()
+        );
+        assert!(!live.exists());
+    }
+
+    /// #3320: a record of an owed copy that can't be read still refuses.
+    /// Reading it as "nothing owed" would make the volume empty.
+    #[test]
+    fn an_unreadable_record_of_an_owed_copy_still_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+        std::fs::write(owed_copy_path(&live), b"{torn").unwrap();
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap_err();
+        assert!(
+            matches!(error, VolumeError::MovedCopyMissing { .. }),
+            "{error}"
+        );
+        assert!(!live.exists());
+    }
+
+    /// Review of #3322 (a): a staged copy with its complete receipt is
+    /// durable proof a move brought it here, even when this node never saw
+    /// the order past activation and no poll lists it now. It waits for the
+    /// switch instead of being set aside; only a cancelled move's staging,
+    /// which `clear_staging` removes with its receipt, or one without a
+    /// complete receipt, is a leftover.
+    #[test]
+    fn a_staged_copy_with_its_receipt_waits_though_no_poll_lists_its_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        stage_moved_copy(&live, crate::moves::MoveId(4), b"moved\n");
+
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap_err();
+        assert!(matches!(error, VolumeError::MovePending(_)), "{error}");
+        assert!(
+            crate::moves::volume::MovePaths::of(&live, crate::moves::MoveId(4))
+                .staged
+                .is_dir()
+        );
+        assert!(!live.exists());
+    }
+
+    /// Review of #3322 (a): the operator's way out of a copy that will
+    /// never be switched in is the same removal: it sets the copy aside as
+    /// a listed volume (nothing is deleted) and the next deploy starts empty.
+    #[test]
+    fn removing_a_volume_whose_moved_copy_waits_sets_the_copy_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        stage_moved_copy(&live, crate::moves::MoveId(4), b"moved\n");
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+
+        manager
+            .retire_managed_volume("default", "db", "/data")
+            .unwrap();
+        assert!(!owed_copy_path(&live).exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("default/db/data.move-orphan-m4/ledger")).unwrap(),
+            b"moved\n",
+            "nothing is deleted"
+        );
+        let made = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&made).unwrap().count(), 0, "empty");
+    }
+
+    /// Review of #3322 (B): while the council still lists the move for this
+    /// node, removing the volume can't help (the move holds the copy), so
+    /// the refusal says to follow and resolve the move instead.
+    #[test]
+    fn while_the_council_lists_the_move_the_refusal_says_to_resolve_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live =
+            managed_host_path(dir.path(), "default", "owed-listed", Path::new("/data")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-owed-listed",
+            [("default", "owed-listed", "/data")],
+        );
+        let error = manager
+            .create_managed_volume("default", "owed-listed", Path::new("/data"), None)
+            .unwrap_err();
+        crate::moves::serving::record_switches_owed(
+            "volume-test-owed-listed",
+            std::iter::empty::<(&str, &str, &str)>(),
+        );
+        let message = error.to_string();
+        assert!(message.contains("relish move status m4"), "{message}");
+        assert!(!message.contains("volumes delete"), "{message}");
+        assert!(!live.exists());
+    }
+
+    /// Review of #3322 (LOW): the agent fills this node's name into the
+    /// command the refusal offers.
+    #[test]
+    fn the_refusal_names_the_node_to_remove_the_volume_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap_err()
+            .on_node("node-3");
+        let message = error.to_string();
+        assert!(
+            message.contains("relish volumes delete db /data -n default --node node-3"),
+            "{message}"
+        );
+    }
+
+    /// Review of #3322 (LOW): `relish volumes` lists a volume owed a moved
+    /// copy, with the move, though nothing is on disk yet.
+    #[test]
+    fn the_inventory_lists_a_volume_owed_a_moved_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/a/b")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+        let inventory = manager.inventory();
+        assert_eq!(inventory.len(), 1, "{inventory:?}");
+        assert_eq!(inventory[0].path, "/a/b");
+        assert_eq!(inventory[0].owed_copy.as_deref(), Some("m4"));
+        assert_eq!(inventory[0].disk_bytes, 0);
+    }
+
+    /// #3320 as root on Linux: a sized volume owed a moved copy gets no
+    /// loop image and no mount, and accepting an empty start makes the
+    /// ordinary loop volume.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run with make test-linux"]
+    fn a_loop_volume_owed_a_moved_copy_is_never_formatted_empty() {
+        assert!(is_root(), "needs root");
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = managed_host_path(dir.path(), "default", "db", Path::new("/data")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), Some("16Mi"))
+            .unwrap_err();
+        assert!(
+            matches!(error, VolumeError::MovedCopyMissing { .. }),
+            "{error}"
+        );
+        assert!(!live.exists());
+        assert!(!loop_image_path(&live).exists(), "no image was formatted");
+
+        manager
+            .retire_managed_volume("default", "db", "/data")
+            .unwrap();
+        let made = manager
+            .create_managed_volume("default", "db", Path::new("/data"), Some("16Mi"))
+            .unwrap();
+        let mounted = super::super::rootfs::is_mountpoint(&made);
+        let _ = std::process::Command::new("umount").arg(&made).status();
+        assert!(mounted, "the empty start is an ordinary loop volume");
+    }
+
+    /// #3320 on Btrfs, as root: a volume owed a moved copy gets no
+    /// subvolume, and accepting an empty start makes one with its quota.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_a_volume_owed_a_moved_copy_gets_no_subvolume() {
+        assert!(is_root(), "needs root");
+        let filesystem = crate::standby::copy::tests::BtrfsMount::new();
+        let manager = VolumeManager::new(filesystem.mount.clone());
+        let live =
+            managed_host_path(&filesystem.mount, "default", "db", Path::new("/data")).unwrap();
+        owe_moved_copy(&live, crate::moves::MoveId(4), 3).unwrap();
+        let error = manager
+            .create_managed_volume("default", "db", Path::new("/data"), Some("64Mi"))
+            .unwrap_err();
+        assert!(
+            matches!(error, VolumeError::MovedCopyMissing { .. }),
+            "{error}"
+        );
+        assert!(!live.exists(), "no subvolume was made");
+
+        manager
+            .retire_managed_volume("default", "db", "/data")
+            .unwrap();
+        let made = manager
+            .create_managed_volume("default", "db", Path::new("/data"), Some("64Mi"))
+            .unwrap();
+        assert_eq!(
+            recorded_volume(&made).unwrap(),
+            Some((
+                super::super::btrfs::VolumeBackend::BtrfsSubvolume,
+                Some(64 << 20),
+                None
+            ))
+        );
+    }
+
     /// #657 step 3: a target makes its staging with the backend a fresh
     /// volume of that size would get on this node. Unprivileged and off
     /// Btrfs that's a plain directory, so a sized volume is refused, as a
@@ -2143,8 +2734,8 @@ mod tests {
 
     /// #657 step 2 review round 2, R2S-2: staging no move owes any more (its
     /// cancelled record left the council's window, the replica was placed
-    /// elsewhere, or the app was deleted and made again) never blocks a
-    /// deploy. The new volume is made, and the leftover copy is kept as an
+    /// elsewhere, or the app was deleted and made again) and no complete
+    /// receipt vouches for (here an unreadable one) never blocks a deploy. The new volume is made, and the leftover copy is kept as an
     /// ordinary listed volume, `relish volumes delete` can remove.
     #[test]
     fn leftover_staging_no_move_owes_is_kept_aside_and_the_volume_made() {

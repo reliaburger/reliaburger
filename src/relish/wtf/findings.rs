@@ -365,6 +365,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-owed-copy",
+        severities: CRITICAL,
+        meaning: "a cold move or a failover handed a managed volume to a node and its copy isn't live there, so the node won't make the volume empty and the app doesn't start there until the copy is switched in, or an operator stops the app and removes the volume to start it empty",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "move-fence-blocked",
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a node's move fence keeps its placement reconciler from acting: critical when the fence file can't be read (the node acts on no placement), a warning while the leader's answers name a council the fence has left (it follows that council after about a minute)",
