@@ -1,0 +1,8 @@
+m1 default/cr-one-0: archive -> rb-2bab105530f4-1, in progress; nothing has changed yet
+  restore from: s3://clean-restore/volumes
+  old home:     rb-2bab105530f4-1
+  archive:      /data volumes/default/cr-one/rb-2bab105530f4-1/data/manifests/1798387064257293541-1798387064-1aaf36290faef481.json
+  phase:        requested
+  epoch:        0
+  requested by: laptop-admin
+  unresolved:   waiting for rb-2bab105530f4-1 to get ready

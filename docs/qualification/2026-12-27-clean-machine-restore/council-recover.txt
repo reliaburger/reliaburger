@@ -1,0 +1,14 @@
+Council recovery complete.
+  Restored apps:   5
+  API tokens:      1
+  Recovery epoch:  0 -> 1
+  Recovery id:     78ff56f407bef24caf6367e7d22311bf
+  Data directory:  /var/lib/reliaburger/data
+
+Start this node to re-bootstrap a single-voter council; the reconciler
+will regrow it from surviving members. Writes after the last backup are lost.
+
+The voters this council replaces still hold the old one. If they come back where
+they can see this node, they fence themselves; if they can see each other but not
+this node, nothing can tell them. Re-enrol each one before starting it:
+  relish council re-enrol --data-dir <its data directory>

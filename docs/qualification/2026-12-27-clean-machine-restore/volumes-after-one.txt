@@ -1,0 +1,6 @@
+NODE               NAMESPACE  APP     VOLUME                   DISK     STATE
+rb-2bab105530f4-1  default    cr-one  /data                    4.3 MiB  in use
+rb-2bab105530f4-1  default    cr-one  /data.move-displaced-m1  4.3 MiB  orphaned
+
+default/cr-one /data.move-displaced-m1 on rb-2bab105530f4-1: default/cr-one no longer declares /data.move-displaced-m1 as a managed volume
+remove one with `relish volumes delete APP VOLUME -n NAMESPACE --node NODE`; the data is gone for good

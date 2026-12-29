@@ -1621,6 +1621,58 @@ enum CouncilCommand {
         /// recovering a live cluster splits the brain.
         #[arg(long)]
         force: bool,
+        /// A recovery identity from `relish council recovery-identity`, for
+        /// a new machine with no node identity. Recovery checks this
+        /// cluster's root signed it and that it hasn't expired (by this
+        /// machine's clock), issues the machine a node certificate from the
+        /// restored Node CA, revokes the recovery identity in the recovered
+        /// council so it won't take it again, and records the use in this
+        /// node's audit log. A council restored from an older backup could
+        /// still take it until it expires.
+        #[arg(long, requires = "master_key")]
+        recovery_identity: Option<std::path::PathBuf>,
+        /// Where to write the node identity `--recovery-identity` issues:
+        /// the node's `[security] identity_dir`. Defaults to `identity/`
+        /// under `--data-dir`. It must not hold an identity already.
+        #[arg(long, requires = "recovery_identity")]
+        identity_dir: Option<std::path::PathBuf>,
+    },
+    /// Sign a recovery identity offline, from the root CA backup.
+    ///
+    /// For a cluster that lost every machine: a new machine has no node
+    /// identity, and no member is left to issue one. Run this on your own
+    /// machine, where the root backup lives; it never contacts a cluster.
+    /// It writes a short-lived certificate, signed by the root, that names
+    /// one node and carries no private key, so nothing can use it for TLS.
+    /// Copy it to the first new machine and pass it to `relish council
+    /// recover --recovery-identity`, the only command that accepts it.
+    ///
+    /// It's the operator's signed consent to a recovery, not a lock:
+    /// whoever holds a council backup and the master key can issue node
+    /// certificates without it.
+    RecoveryIdentity {
+        /// The sealed root backup `relish init` or `relish ca backup` wrote.
+        #[arg(long)]
+        root_backup: PathBuf,
+        /// The node the new machine becomes: an old node's name, or a new one.
+        #[arg(long)]
+        node_id: String,
+        /// Where to write the recovery identity (owner-only; must not exist).
+        #[arg(long)]
+        out: PathBuf,
+        /// How long it stays usable, by the recovering machine's clock: an
+        /// integer followed by m, h or d (1m to 7d). An hour by default,
+        /// because a council restored from a backup older than its use would
+        /// still take it until then.
+        #[arg(long, default_value = "1h", value_parser = parse_recovery_identity_ttl)]
+        ttl: u64,
+        /// Read the backup's passphrase from the first line of this file
+        /// instead of asking.
+        #[arg(long, conflicts_with = "identity")]
+        passphrase_file: Option<PathBuf>,
+        /// Your age identity file, for a backup sealed with `--recipient`.
+        #[arg(long)]
+        identity: Option<PathBuf>,
     },
     /// List the sealed council backups at an object-store URL.
     ///
@@ -2173,6 +2225,25 @@ enum JoinTokenAction {
         /// The node id whose unused tokens to revoke.
         node_id: String,
     },
+}
+
+fn parse_recovery_identity_ttl(value: &str) -> Result<u64, String> {
+    let (digits, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'm') => (&value[..value.len() - 1], 60_u64),
+        Some(b'h') => (&value[..value.len() - 1], 3_600_u64),
+        Some(b'd') => (&value[..value.len() - 1], 86_400_u64),
+        _ => return Err("TTL must end in m, h or d (for example 24h)".to_string()),
+    };
+    let seconds = digits
+        .parse::<u64>()
+        .map_err(|_| "TTL must start with a whole number".to_string())?
+        .checked_mul(multiplier)
+        .ok_or_else(|| "TTL is too large".to_string())?;
+    use reliaburger::sesame::recovery_identity::{MAX_LIFETIME, MIN_LIFETIME};
+    if !(MIN_LIFETIME.as_secs()..=MAX_LIFETIME.as_secs()).contains(&seconds) {
+        return Err("TTL must be between 1m and 7d".to_string());
+    }
+    Ok(seconds)
 }
 
 fn parse_join_token_ttl(value: &str) -> Result<u64, String> {
@@ -3417,6 +3488,8 @@ async fn main() -> ExitCode {
                 master_key,
                 api_port,
                 force,
+                recovery_identity,
+                identity_dir,
             }) => {
                 commands::council_recover(
                     data_dir,
@@ -3425,9 +3498,40 @@ async fn main() -> ExitCode {
                     master_key.as_deref(),
                     *api_port,
                     *force,
+                    recovery_identity
+                        .as_deref()
+                        .map(|path| commands::RecoveryIdentityUse {
+                            file: path,
+                            identity_dir: identity_dir.as_deref(),
+                        }),
                     cli.output,
                 )
                 .await
+            }
+            Some(CouncilCommand::RecoveryIdentity {
+                root_backup,
+                node_id,
+                out,
+                ttl,
+                passphrase_file,
+                identity,
+            }) => {
+                use reliaburger::relish::ca_cmd::{BackupKey, PassphraseSource};
+                let key = BackupKey {
+                    passphrase: match passphrase_file {
+                        Some(path) => PassphraseSource::File(path.clone()),
+                        None => PassphraseSource::Prompt,
+                    },
+                    identity: identity.clone(),
+                };
+                reliaburger::relish::ca_cmd::council_recovery_identity(
+                    root_backup,
+                    &key,
+                    node_id,
+                    std::time::Duration::from_secs(*ttl),
+                    out,
+                    cli.output,
+                )
             }
         },
         Command::Join(options) => {
@@ -7147,6 +7251,91 @@ mod tests {
             cli.command,
             Command::Council {
                 action: Some(CouncilCommand::ReEnrol { force: false, .. })
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_council_recovery_identity_command() {
+        let cli = parse(&[
+            "relish",
+            "council",
+            "recovery-identity",
+            "--root-backup",
+            "root.age",
+            "--node-id",
+            "node-01",
+            "--out",
+            "recovery.pem",
+            "--ttl",
+            "2d",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Council {
+                action: Some(CouncilCommand::RecoveryIdentity { ttl: 172_800, .. })
+            }
+        ));
+        for ttl in ["30s", "8d", "0m"] {
+            assert!(
+                parse(&[
+                    "relish",
+                    "council",
+                    "recovery-identity",
+                    "--root-backup",
+                    "root.age",
+                    "--node-id",
+                    "node-01",
+                    "--out",
+                    "recovery.pem",
+                    "--ttl",
+                    ttl,
+                ])
+                .is_err(),
+                "{ttl}"
+            );
+        }
+    }
+
+    #[test]
+    fn council_recover_with_a_recovery_identity_needs_the_master_key() {
+        let without = parse(&[
+            "relish",
+            "council",
+            "recover",
+            "--data-dir",
+            "/var/lib/reliaburger/data",
+            "--from",
+            "file:///backups",
+            "--recovery-identity",
+            "recovery.pem",
+        ]);
+        assert!(without.is_err());
+        let with = parse(&[
+            "relish",
+            "council",
+            "recover",
+            "--data-dir",
+            "/var/lib/reliaburger/data",
+            "--from",
+            "file:///backups",
+            "--master-key",
+            "/etc/reliaburger/master.key",
+            "--recovery-identity",
+            "recovery.pem",
+            "--identity-dir",
+            "/etc/reliaburger/identity",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with.command,
+            Command::Council {
+                action: Some(CouncilCommand::Recover {
+                    recovery_identity: Some(_),
+                    identity_dir: Some(_),
+                    ..
+                })
             }
         ));
     }

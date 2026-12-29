@@ -433,10 +433,10 @@ type ImportTask = tokio::task::JoinHandle<Result<(), ImportFailure>>;
 #[derive(Default)]
 struct ImportProgress {
     /// Bytes fetched and written. Shared on its own so a restore's archive
-    /// reader, which counts only bytes, can count into it (#2115).
+    /// reader can count into it (#2115).
     bytes: Arc<AtomicU64>,
-    /// Files, directories and links made (#3176).
-    entries: AtomicU64,
+    /// Files, directories and links made (#3176), shared the same way.
+    entries: Arc<AtomicU64>,
     /// When this attempt started, in milliseconds since the Unix epoch: a
     /// retry starts from zero under a later one (#3175).
     started_at_unix_ms: u64,
@@ -838,7 +838,8 @@ impl MoveGuard {
         }
     }
 
-    async fn volumes_dir(&mut self, links: &VolumeLinks<'_>) -> Option<PathBuf> {
+    /// This node's volumes directory, asked of the agent once and kept.
+    pub(crate) async fn volumes_dir(&mut self, links: &VolumeLinks<'_>) -> Option<PathBuf> {
         if self.volumes_dir.is_none() {
             let (response, answer) = tokio::sync::oneshot::channel();
             let asked = links
@@ -961,11 +962,14 @@ impl MoveGuard {
             started_at_unix_ms: crate::moves::serving::attempt_started_now(),
             ..ImportProgress::default()
         });
-        let counted = progress.bytes.clone();
+        let counts = crate::grill::archive::RestoreCounts {
+            bytes: progress.bytes.clone(),
+            entries: progress.entries.clone(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
-            restore_volumes(volumes_dir, order, seal, counted, stopped).await
+            restore_volumes(volumes_dir, order, seal, counts, stopped).await
         });
         self.imports.insert(id, task);
         self.progress.insert(id, progress);
@@ -983,7 +987,7 @@ async fn restore_volumes(
     volumes_dir: PathBuf,
     order: MoveOrder,
     seal: Arc<crate::grill::archive::ArchiveSeal>,
-    written: Arc<std::sync::atomic::AtomicU64>,
+    counts: crate::grill::archive::RestoreCounts,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ImportFailure> {
     let Some(restore) = order.restore.clone() else {
@@ -1074,7 +1078,7 @@ async fn restore_volumes(
                 &paths.staged,
                 &expect,
                 room,
-                written.clone(),
+                counts.clone(),
             )
             .await
             .map_err(archive_failure)?;
@@ -1896,7 +1900,7 @@ mod tests {
             volumes.to_path_buf(),
             order.clone(),
             seal,
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            crate::grill::archive::RestoreCounts::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -2809,6 +2813,7 @@ mod tests {
                 ordinals,
                 spec,
                 held: false,
+                existing_volumes_only: false,
             }],
             moves: NodeMoves {
                 outgoing: phase
@@ -2829,6 +2834,61 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// #3309 review: after a recovery onto new machines, a move or
+    /// failover record can name a target that came back by name with an
+    /// empty disk. Past activation, the target has no copy to switch in,
+    /// so it leaves the replica out and waits, and makes no volume for it:
+    /// it never starts the replica on an empty one. (#3292's failover
+    /// activation strips the replica the same way when the standby's cut
+    /// isn't on disk.)
+    #[tokio::test]
+    async fn an_activated_move_whose_copy_is_not_on_disk_waits_rather_than_start_empty() {
+        let volumes = tempfile::tempdir().unwrap();
+        let mut guard = MoveGuard {
+            volumes_dir: Some(volumes.path().to_path_buf()),
+            ..MoveGuard::default()
+        };
+        let mut assignments = assigned(vec![0, 1], None);
+        assignments.moves.incoming = vec![MoveOrder {
+            id: MoveId(7),
+            volumes: vec!["/data".into()],
+            peer: None,
+            sized: false,
+            replica: web(1),
+            epoch: 3,
+            phase: MovePhase::ActivationAuthorised,
+            restore: None,
+            failover_cut: None,
+        }];
+        let (cmd_tx, _asked) = remover(volumes.path().to_path_buf());
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "node-02",
+            policy: Default::default(),
+        };
+
+        guard.carry_volumes(&links, &mut assignments).await;
+
+        assert_eq!(assignments.apps[0].ordinals, vec![0], "ordinal 1 waits");
+        let live = crate::grill::volume::managed_host_path(
+            volumes.path(),
+            "default",
+            "web",
+            Path::new("/data"),
+        )
+        .unwrap();
+        assert!(!live.exists(), "no empty volume was made");
+        // The strip is the whole guard: with no staging here at all, the
+        // volume layer's own move check has nothing to see, so the replica
+        // must not reach a deploy while the order is listed.
     }
 
     #[tokio::test]

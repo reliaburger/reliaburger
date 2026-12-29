@@ -1014,6 +1014,13 @@ After activation:
   would be without a move (a volume app waits for the node that holds its
   data, as it always does).
 
+The thirty seconds count from when gossip first called the node dead, as the
+node running the leader saw it, not from when the move started: a move
+that names a node already dead for that long (one you start after the node
+died, or one already under way when it did) is cancelled or released at
+once. A node the leader's Bun has never seen alive, such as one lost before
+a council recovery, counts as dead from the moment that Bun started.
+
 From activation on, the target never makes the moved volume empty. Once its
 poll lists a move past activation and the copy isn't live yet, the target
 writes `<volume>.move-owed.json` beside the volume, naming the move. Until
@@ -1776,9 +1783,14 @@ The whole council is gone, and one worker survives with backups turned on
    ([#3294](https://github.com/reliaburger/reliaburger/issues/3294)). A node
    that has had an answer from the recovered council ignores every answer
    from the old one, grant or refusal, and the old leader refuses it too,
-   saying `this council was replaced by a recovery`. The workload owner remembers the newest council it has had a
-   lease from, so it refuses the old council's extension even after Bun
-   restarts. The old council's lease isn't cut short: nobody extends it,
+   saying `this council was replaced by a recovery`. Bun writes the newest
+   epoch it has heard to `writer-lease/recovery-epoch.json` in its data
+   directory before it acts on it, so a restarted Bun keeps refusing the
+   old council
+   ([#3313](https://github.com/reliaburger/reliaburger/issues/3313)); the
+   file names the kernel boot it was written in, and a reboot starts clean,
+   as the leases do. The workload owner remembers the newest council it
+   has had a lease from too. The old council's lease isn't cut short: nobody extends it,
    so the app stops within a minute, and starts again under the recovered
    council's lease once the hold is over.
 
@@ -1786,11 +1798,15 @@ The whole council is gone, and one worker survives with backups turned on
    council: one cut off with the old majority, such as the node it
    promoted, goes on running under the old council's leases for as long as
    the partition lasts, while the recovered council grants the old home.
-   That's two writers. A Bun that restarts on a node that reaches both
-   forgets which council is newer until the recovered one answers, so it
-   can start an app that isn't running under the old council's lease. So
-   stop the old voters, or cut them off from every worker, before you
-   recover with `--force`.
+   That's two writers. A node that reboots forgets too: its record is from
+   the old boot, so until the recovered council answers it, it can take a
+   lease from the old one. So stop the old voters, or cut them off from
+   every worker, before you recover with `--force`.
+
+   If Bun can't read `writer-lease/recovery-epoch.json` (its journal says
+   `can't read ...`), it asks for no writer lease until it can, so no app
+   with a standby starts on that node. Remove the file only if you know no
+   council was recovered on this boot.
 
 4. Before an old voter comes back, stop it and wipe its replaced council
    state, so it rejoins as a fresh member (next section). It never heard of
@@ -1799,6 +1815,155 @@ The whole council is gone, and one worker survives with backups turned on
    ```sh
    relish council re-enrol --data-dir /var/lib/reliaburger/data --force
    ```
+
+### Restoring onto a clean machine
+
+Sometimes nothing survives: a fire, a flood, or a cloud account closed by
+mistake. Then you rebuild on new machines from what you kept somewhere
+else, and only from that:
+
+- the council's sealed backups (`[cluster.backup] url`), which hold the apps,
+  jobs, tokens and the rest of the desired state;
+- the volumes' sealed archives (`[storage.snapshots] upload_url`), which hold
+  the data;
+- the cluster's keys: the master key, which opens both, and the root CA
+  backup with its passphrase or age identity, kept apart from each other.
+  For a cluster `relish setup` built, the master key and the root backup are
+  in the bootstrap directory its report told you to back up, and the age
+  identity that opens the backup is under `~/.reliaburger/root-backup-keys/`.
+  For one you built with `relish init`, keep the master key file and the root
+  backup off the cluster.
+
+A new machine needs a node identity to start, and on a running cluster it
+gets one from a member with a join token. With every machine gone there's
+no member to ask, so you sign a *recovery identity* yourself, on your own
+machine, from the root CA backup:
+
+```sh
+relish council recovery-identity --root-backup root-ca-backup.age \
+  --node-id node-01 --out recovery-node-01.pem
+```
+
+It asks for the backup's passphrase (or takes `--passphrase-file`, or
+`--identity` for a backup sealed to an age key), and never talks to a
+cluster. The file it writes is a certificate the root signed for one node,
+valid for an hour (`--ttl`, up to `7d`), and nothing else: no private key, so
+nothing can use it for TLS, and a key usage no TLS client or server accepts.
+It isn't a node identity either. The only command that takes it is `relish
+council recover --recovery-identity`, which checks the restored cluster's
+root signed it and that it hasn't expired by the recovering machine's clock,
+gives the machine a node certificate from the restored Node CA with a key
+made on the machine, and revokes two certificates in the recovered council:
+the recovery identity, and whatever certificate an old machine of the same
+name held. It writes the use into that node's audit log as
+`council.recovery-identity-used`, which `relish audit` and `relish timeline`
+show while you ask that node; the audit record stays on that machine, and
+what the council replicates is the revocation.
+
+Be clear about what that buys you. It's a record of your consent, not a
+lock: anyone who holds a council backup and the master key can issue node
+certificates without a recovery identity, so those two are what you guard.
+"Revoked" means the recovered council won't take the same file again; a
+council restored from an older backup, from before the revocation, would
+take it again until it expires. That's why it lasts an hour by default.
+Delete it once the machine has recovered.
+
+Losing every node loses what changed after the newest backup and the newest
+archive. The council comes back as the newest backup has it, and each volume
+as its newest archive has it: apps you applied since the backup aren't there,
+and writes since the archive are gone. Pick `interval_secs` for both with that
+in mind.
+
+Here's the walk-through, as `scripts/release/qualify-clean-restore.sh`
+rehearses it before each release. The bucket is `s3://backups`, and the old
+nodes were `node-01`, `node-02` and `node-03`.
+
+1. Install the same release on three new machines, with the master key at
+   the path the old `node.toml` names, the old configuration with each new
+   machine's address, and the credentials the store needs in Bun's
+   environment. Don't start Bun yet.
+
+2. On your own machine, sign a recovery identity for the first machine. Here
+   it keeps the name `node-01`; a new name works too. Copy the file to that
+   machine.
+
+   ```sh
+   relish council recovery-identity --root-backup root-ca-backup.age \
+     --node-id node-01 --out recovery-node-01.pem
+   ```
+
+3. On the first machine, see what the backups hold, and recover the newest
+   one into its empty data directory with the recovery identity, which
+   writes the node's identity where `node.toml` looks for it:
+
+   ```sh
+   relish council backups --from s3://backups/council
+   relish council recover --data-dir /var/lib/reliaburger/data \
+     --from s3://backups/council --master-key /etc/reliaburger/master.key \
+     --recovery-identity recovery-node-01.pem --identity-dir /etc/reliaburger/identity
+   rm recovery-node-01.pem
+   ```
+
+   The old voters don't answer, so it doesn't need `--force`. Once the
+   cluster is up, decommission the old names that aren't coming back
+   (step 7), so nothing waits for them and they can't be enrolled again.
+
+4. Start Bun on it. It comes up as a one-voter council on a new recovery
+   epoch, with the old apps, tokens and join tokens. Your old administrator
+   token works again.
+
+5. Enrol the other machines under new names, with a join token each, as a
+   new node joins any cluster (`docs/linux-servers.md`, §4):
+
+   ```sh
+   relish join-token create --node-id node-04 --ttl 15m
+   relish join-token create --node-id node-05 --ttl 15m
+   ```
+
+6. `relish apps` now shows every volume app waiting for its old home. See
+   what the store holds for each, and restore it onto a new node, saying the
+   old home is gone:
+
+   ```sh
+   relish snapshot list db --from s3://backups/volumes
+   relish snapshot restore db --from s3://backups/volumes --to node-04 --node-is-off node-02
+   relish move status
+   ```
+
+   An app that was running when the cluster died is still running as far as
+   the council knows, so once the restore completes it starts on the new node,
+   on the archive's data. Check the data before you send traffic to it.
+
+7. Retire the old nodes that won't come back, so nothing waits for them:
+
+   ```sh
+   relish decommission-node node-02 --workloads-stopped --reason "machine lost"
+   relish decommission-node node-03 --workloads-stopped --reason "machine lost"
+   ```
+
+A volume app whose home was the old `node-01` is the one to watch: the new
+first machine has its name, so the council sees the home alive. A recovered
+council doesn't know which homes kept their disks, so it holds every volume
+app's homes: a home that still has the app's volume runs it as before, and
+one that doesn't leaves it unstarted rather than start it on a new, empty
+volume. `relish apps` shows the app not running, and `relish wtf` and
+`relish inspect` say it's held after the recovery. Stop it, which lifts the
+hold, restore it onto `node-01` itself, and apply it again:
+
+```sh
+relish stop db
+relish snapshot restore db --from s3://backups/volumes --to node-01
+relish move status
+relish apply db.toml
+```
+
+If an empty volume is what you want (a cache, say), skip the restore: the
+apply after the stop starts it on one. Applying it without the stop, as
+GitOps does on every sync, keeps the hold.
+
+The drill's last record is
+[2026-12-27-clean-machine-restore.md](../qualification/2026-12-27-clean-machine-restore.md):
+how long each step took, and what it lost.
 
 ### When the old voters come back
 

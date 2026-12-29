@@ -2709,6 +2709,7 @@ mod tests {
         let staging = out.path().join("data.move-staged-m1");
         std::fs::create_dir(&staging).unwrap();
         let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let entries = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let read = read_back(&store)
             .restore_into_staging(
                 &manifest,
@@ -2716,7 +2717,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: entries.clone(),
+                },
             )
             .await
             .unwrap();
@@ -2730,6 +2734,8 @@ mod tests {
             "downloaded then read: {counted} of {}",
             read.archive_bytes
         );
+        // The archive holds one file, `state`: a restore's note counts it.
+        assert_eq!(entries.load(std::sync::atomic::Ordering::Relaxed), 1);
         let left: Vec<_> = std::fs::read_dir(out.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -2764,7 +2770,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2785,7 +2794,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2816,7 +2828,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 cramped,
-                progress.clone(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2836,7 +2851,10 @@ mod tests {
                     &staging,
                     &db_data(),
                     small,
-                    progress.clone(),
+                    crate::grill::archive::RestoreCounts {
+                        bytes: progress.clone(),
+                        entries: Arc::default(),
+                    },
                 )
                 .await
                 .unwrap_err();
@@ -2900,7 +2918,10 @@ mod tests {
                 &staging,
                 &other,
                 ROOMY,
-                progress.clone(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2914,7 +2935,10 @@ mod tests {
                 &staging,
                 &db_data(),
                 ROOMY,
-                progress.clone(),
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
             )
             .await
             .unwrap_err();
@@ -2924,7 +2948,17 @@ mod tests {
         std::fs::remove_file(staging.join("keep")).unwrap();
         let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
         let error = read_back(&store)
-            .restore_into_staging(&manifest, &other_key, &staging, &db_data(), ROOMY, progress)
+            .restore_into_staging(
+                &manifest,
+                &other_key,
+                &staging,
+                &db_data(),
+                ROOMY,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress,
+                    entries: Arc::default(),
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), "wrong_key", "{error}");
@@ -2977,6 +3011,55 @@ mod tests {
                 ("node-a".to_string(), "1000".to_string()),
             ]
         );
+    }
+
+    /// #2115 (the clean-machine drill): a volume whose mount path has
+    /// several segments, as PostgreSQL's `/var/lib/postgresql/data` has, is
+    /// stored under one escaped key segment. Its manifests list as readable
+    /// and it restores, whether the key comes from the listing or from the
+    /// export's receipt.
+    #[tokio::test]
+    async fn a_nested_volume_path_lists_and_restores() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let snapshot = meta("db", "/var/lib/postgresql/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, b"rows");
+        let uploader = store_uploader(store.clone(), "memory:///shared", "node-a");
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+        let receipt = SnapshotManager::new(volumes_dir.path())
+            .list("default", "db")
+            .unwrap()[0]
+            .exports[0]
+            .manifest
+            .clone();
+
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        let manifest = listed[0].manifest.as_ref().expect("a readable manifest");
+        assert_eq!(manifest.volume_path, "/var/lib/postgresql/data");
+        assert_eq!(listed[0].manifest_key, receipt);
+
+        let volume = crate::grill::archive::ArchiveVolume {
+            namespace: "default".into(),
+            app: "db".into(),
+            volume_path: "/var/lib/postgresql/data".into(),
+        };
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("data.move-staged-m1");
+        std::fs::create_dir(&staging).unwrap();
+        read_back(&store)
+            .restore_into_staging(
+                &listed[0].manifest_key,
+                &test_seal(),
+                &staging,
+                &volume,
+                ROOMY,
+                crate::grill::archive::RestoreCounts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(staging.join("state")).unwrap(), b"rows");
     }
 
     /// The same snapshot always seals to the same bytes, so a retried

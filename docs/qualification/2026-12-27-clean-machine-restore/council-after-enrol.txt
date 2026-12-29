@@ -1,0 +1,9 @@
+Epoch:   1
+Leader:  rb-2bab105530f4-1
+Quorum:  1/1 voters, quorum ok
+Retired: 0 of 65536 node identities
+
+NODE               ROLE       EPOCH        TERM   APPLIED       LOG  MEMBER   REACHABLE
+rb-2bab105530f4-1  leader     1               1        14        14  voter    yes
+rb-crd2b90b-2      learner    1               1        14        14  learner  yes
+rb-crd2b90b-3      worker     -               0         -         -  -        yes

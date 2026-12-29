@@ -984,7 +984,6 @@ pub struct WriterRenewRequest {
     /// The newest council recovery epoch this Bun has had an answer from
     /// (#3294); 0 before any, or after no recovery. A leader whose own is
     /// older refuses every replica.
-    #[serde(default)]
     pub recovery_epoch: u64,
 }
 
@@ -1070,6 +1069,13 @@ impl LeaseBook {
     /// The newest council recovery epoch this book has had an answer from.
     pub fn recovery_epoch(&self) -> u64 {
         *self.recovery_epoch_lock()
+    }
+
+    /// Raise the newest council recovery epoch to `epoch`, if it's newer:
+    /// what an earlier Bun on this boot had seen (#3313).
+    pub fn note_recovery_epoch(&self, epoch: u64) {
+        let mut newest = self.recovery_epoch_lock();
+        *newest = (*newest).max(epoch);
     }
 
     fn recovery_epoch_lock(&self) -> std::sync::MutexGuard<'_, u64> {
