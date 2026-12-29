@@ -483,6 +483,10 @@ pub struct PlacementView {
     /// if a failover has. Part (b) of group 4 records it; until then it's
     /// always `None`.
     pub failed_over_at: Option<u64>,
+    /// The replica's latest move and where it stands, if it has one: a
+    /// restore fence ([`WriterContacts::try_begin_restore`]) whose move has
+    /// activated, ended or been replaced is settled from it.
+    pub latest_move: Option<(crate::moves::MoveId, crate::moves::MovePhase)>,
 }
 
 /// Whether the leader, having just proved it leads, may grant `node` a
@@ -558,6 +562,14 @@ pub fn answer_renewal(
         return answer;
     }
     for (grant, view) in asked {
+        // A restore fence this node began and never learned the outcome
+        // of (it lost the lead) ends here if the state read after this
+        // proof says how the restore ended, so a home whose restore was
+        // cancelled under another leader isn't told it's failing over,
+        // which would revoke its lease, before the move loop's first round
+        // of this term settles it (laptop review of #3331). Failovers keep
+        // their own rule.
+        contacts.settle_restore(&grant.replica, view.latest_move, now);
         let decided = grant_decision(view, node, grant.epoch).and_then(|()| {
             if let Some(remaining) = hold {
                 return Err(WriterRefusal::RecoveryHold {
@@ -667,6 +679,10 @@ pub fn placement_view(
         // TODO(#2114): the failover's epoch, from its move record, once
         // part (b) writes failovers.
         failed_over_at: None,
+        latest_move: desired
+            .moves
+            .latest_for(replica)
+            .map(|record| (record.id, record.phase)),
     }
 }
 
@@ -738,6 +754,10 @@ pub fn standby_on_unfenced_node(
 pub struct WriterContacts {
     granted: TermContacts<Replica, Instant>,
     committing: BTreeSet<Replica>,
+    /// The restores this node is activating without their home's fence,
+    /// by replica, each refusing its replica's renewals as `committing`
+    /// does until its outcome is known (#2114).
+    restoring: BTreeMap<Replica, crate::moves::MoveId>,
     /// This term's leader has asked for the write that records a served
     /// recovery hold (#3285), so it doesn't ask on every renewal.
     hold_write_sent: bool,
@@ -826,6 +846,117 @@ impl WriterContacts {
         }
         self.committing.insert(replica.clone());
         true
+    }
+
+    /// How much longer `replica`'s home may hold its writer lease at
+    /// `now` by this leader's count, before a restore that skips its fence
+    /// may activate: `bound` (the lease and its margin) less the replica's
+    /// silence, or what's left of a recovered council's `hold`, whichever
+    /// is longer. Zero once this node is activating it.
+    pub fn restore_wait_left(
+        &self,
+        replica: &Replica,
+        now: Instant,
+        bound: Duration,
+        hold: Option<Duration>,
+    ) -> Duration {
+        if self.restoring.contains_key(replica) {
+            return Duration::ZERO;
+        }
+        bound
+            .saturating_sub(self.silence(replica, now))
+            .max(hold.unwrap_or_default())
+    }
+
+    /// Whether this leader has granted `replica` a lease since it took
+    /// over: its home is renewing.
+    pub fn renewed_this_term(&self, replica: &Replica) -> bool {
+        self.granted.get(replica).is_some()
+    }
+
+    /// Start activating move `id`, a restore of `replica` that skips its
+    /// home's fence: if the home's lease has run out by this leader's
+    /// count (and no recovered council's `hold` is left), refuse its
+    /// renewals from here on and return `Ok`; otherwise how much longer it
+    /// may run. The check and the refusal are one step, as
+    /// [`try_begin_failover`](Self::try_begin_failover)'s are. A restore
+    /// this node is already activating (a write whose outcome it didn't
+    /// learn) goes ahead again: its renewals are still refused.
+    pub fn try_begin_restore(
+        &mut self,
+        replica: &Replica,
+        id: crate::moves::MoveId,
+        now: Instant,
+        bound: Duration,
+        hold: Option<Duration>,
+    ) -> Result<(), Duration> {
+        if self.restoring.get(replica) == Some(&id) {
+            return Ok(());
+        }
+        if let Some(hold) = hold.filter(|hold| !hold.is_zero()) {
+            return Err(hold);
+        }
+        if self.restoring.contains_key(replica) || !self.try_begin_failover(replica, now, bound) {
+            return Err(self
+                .restore_wait_left(replica, now, bound, None)
+                .max(Duration::from_millis(1)));
+        }
+        self.restoring.insert(replica.clone(), id);
+        Ok(())
+    }
+
+    /// Whether this node is activating a restore of `replica`.
+    pub fn restoring(&self, replica: &Replica) -> bool {
+        self.restoring.contains_key(replica)
+    }
+
+    /// The council answered the activation of `replica`'s restore, applied
+    /// or refused: its renewals are answered again, from where the council
+    /// now places it.
+    pub fn finish_restore(&mut self, replica: &Replica, now: Instant) {
+        if self.restoring.remove(replica).is_some() {
+            self.finish_failover(replica, now);
+        }
+    }
+
+    /// End `replica`'s restore fence if `latest`, its latest move in this
+    /// node's applied state, says how the restore's activation ended: the
+    /// move activated or ended, a newer move replaced it, or it's gone. A
+    /// move still before activation keeps it. Applied state only moves
+    /// forward, so a fence is never dropped on an old read.
+    pub fn settle_restore(
+        &mut self,
+        replica: &Replica,
+        latest: Option<(crate::moves::MoveId, crate::moves::MovePhase)>,
+        now: Instant,
+    ) {
+        let Some(id) = self.restoring.get(replica).copied() else {
+            return;
+        };
+        let pending = latest.is_some_and(|(latest, phase)| {
+            latest == id && !phase.past_activation() && !phase.is_finished()
+        });
+        if !pending {
+            self.finish_restore(replica, now);
+        }
+    }
+
+    /// Settle every restore fence from `phases`, each move's phase in this
+    /// node's applied state ([`settle_restore`](Self::settle_restore)).
+    pub fn settle_restores(
+        &mut self,
+        phases: &BTreeMap<crate::moves::MoveId, crate::moves::MovePhase>,
+        now: Instant,
+    ) {
+        let fences: Vec<(Replica, crate::moves::MoveId)> = self
+            .restoring
+            .iter()
+            .map(|(replica, id)| (replica.clone(), *id))
+            .collect();
+        for (replica, id) in fences {
+            let latest = phases.get(&id).map(|phase| (id, *phase));
+            self.settle_restore(&replica, latest, now);
+        }
     }
 
     /// The failover of `replica` committed, and this node has applied it,
@@ -1373,6 +1504,7 @@ mod tests {
             epoch: 4,
             protected: true,
             failed_over_at: None,
+            latest_move: None,
         };
         assert_eq!(grant_decision(&placed, &node("n1"), 4), Ok(()));
         assert_eq!(
@@ -1399,6 +1531,7 @@ mod tests {
             epoch: 4,
             protected: true,
             failed_over_at: None,
+            latest_move: None,
         };
         assert_eq!(
             grant_decision(&unplaced, &node("n1"), 4),
@@ -1415,6 +1548,7 @@ mod tests {
             epoch: 5,
             protected: true,
             failed_over_at: Some(5),
+            latest_move: None,
         };
         let refusal = grant_decision(&failed_over, &node("n1"), 4).unwrap_err();
         assert_eq!(
@@ -1431,6 +1565,7 @@ mod tests {
         // by the reconciler, with its grace: those refusals don't revoke.
         let moved = PlacementView {
             failed_over_at: None,
+            latest_move: None,
             ..failed_over
         };
         let refusal = grant_decision(&moved, &node("n1"), 4).unwrap_err();
@@ -1499,6 +1634,7 @@ mod tests {
             epoch,
             protected: true,
             failed_over_at: None,
+            latest_move: None,
         };
         let asked = |ordinal, epoch| ReplicaGrant {
             replica: replica(ordinal),
@@ -1551,6 +1687,7 @@ mod tests {
             epoch: 1,
             protected: true,
             failed_over_at: None,
+            latest_move: None,
         }
     }
 
@@ -1680,6 +1817,7 @@ mod tests {
             epoch: 2,
             protected: true,
             failed_over_at: Some(2),
+            latest_move: None,
         };
         let answer = answer_renewal(
             &[(
@@ -1803,6 +1941,7 @@ mod tests {
             epoch: 2,
             protected: true,
             failed_over_at: Some(2),
+            latest_move: None,
         };
         contacts.finish_failover(&replica(0), Instant::now());
         true
@@ -1814,6 +1953,7 @@ mod tests {
             epoch: 1,
             protected: true,
             failed_over_at: None,
+            latest_move: None,
         }))
     }
 
@@ -2299,6 +2439,181 @@ mod tests {
         RecoveryEpochs { leader, node_seen }
     }
 
+    const RESTORE: crate::moves::MoveId = crate::moves::MoveId(7);
+
+    /// #2114: a restore that skips its home's fence activates only once
+    /// the home has gone the lease and its margin without a grant, counted
+    /// from its last one, and from the check on every renewal is refused,
+    /// as a failover's are, until the activation's outcome is known.
+    #[test]
+    fn a_restore_fence_waits_out_the_lease_and_then_refuses_renewals() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        assert!(
+            contacts.record(&replica(0), start),
+            "the home's last renewal"
+        );
+        assert!(contacts.renewed_this_term(&replica(0)));
+        let bound = SILENCE_BEFORE_FAILOVER;
+        let ten = start + Duration::from_secs(10);
+        let left = bound - Duration::from_secs(10);
+        assert_eq!(
+            contacts.restore_wait_left(&replica(0), ten, bound, None),
+            left
+        );
+        assert_eq!(
+            contacts.try_begin_restore(&replica(0), RESTORE, ten, bound, None),
+            Err(left)
+        );
+        assert!(!contacts.failing_over(&replica(0)));
+        let done = start + bound;
+        assert_eq!(
+            contacts.try_begin_restore(&replica(0), RESTORE, done, bound, None),
+            Ok(())
+        );
+        assert!(contacts.restoring(&replica(0)));
+        assert!(
+            !contacts.record(&replica(0), done),
+            "the renewal is refused"
+        );
+        assert_eq!(
+            contacts.restore_wait_left(&replica(0), done, bound, None),
+            Duration::ZERO
+        );
+        assert_eq!(
+            contacts.try_begin_restore(&replica(0), RESTORE, done, bound, None),
+            Ok(()),
+            "an activation whose write was lost is written again"
+        );
+        contacts.finish_restore(&replica(0), done);
+        assert!(!contacts.failing_over(&replica(0)));
+        assert!(!contacts.restoring(&replica(0)));
+    }
+
+    /// A new leader counts the home's silence from its takeover, and a
+    /// recovered council's hold counts too (#3285).
+    #[test]
+    fn a_restore_fence_counts_from_a_takeover_and_waits_for_a_recovery_hold() {
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        contacts.record(&replica(0), start);
+        let takeover = start + Duration::from_secs(70);
+        contacts.observe_term(4, takeover);
+        assert!(!contacts.renewed_this_term(&replica(0)));
+        let bound = SILENCE_BEFORE_FAILOVER;
+        let at = takeover + Duration::from_secs(30);
+        assert_eq!(
+            contacts.restore_wait_left(&replica(0), at, bound, None),
+            bound - Duration::from_secs(30)
+        );
+        let silent = takeover + bound;
+        let hold = Some(Duration::from_secs(25));
+        assert_eq!(
+            contacts.restore_wait_left(&replica(0), silent, bound, hold),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            contacts.try_begin_restore(&replica(0), RESTORE, silent, bound, hold),
+            Err(Duration::from_secs(25))
+        );
+        assert!(!contacts.failing_over(&replica(0)));
+    }
+
+    /// A fence ends once applied state says how its activation ended: it
+    /// activated, the restore was cancelled, a newer move replaced it, or
+    /// it's gone. One still before activation keeps refusing.
+    #[test]
+    fn a_restore_fence_is_settled_only_by_how_its_move_ended() {
+        use crate::moves::MovePhase;
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        let bound = SILENCE_BEFORE_FAILOVER;
+        // Each finish counts as a grant, so each case starts a bound later.
+        let mut at = start;
+        for (latest, settled) in [
+            (Some((RESTORE, MovePhase::StateReady)), false),
+            (Some((RESTORE, MovePhase::ActivationAuthorised)), true),
+            (Some((RESTORE, MovePhase::Cancelled)), true),
+            (Some((crate::moves::MoveId(8), MovePhase::Requested)), true),
+            (None, true),
+        ] {
+            at += bound;
+            contacts
+                .try_begin_restore(&replica(0), RESTORE, at, bound, None)
+                .unwrap();
+            contacts.settle_restore(&replica(0), latest, at);
+            assert_eq!(!contacts.restoring(&replica(0)), settled, "{latest:?}");
+            assert_eq!(!contacts.failing_over(&replica(0)), settled, "{latest:?}");
+            contacts.finish_restore(&replica(0), at);
+        }
+        at += bound;
+        contacts
+            .try_begin_restore(&replica(0), RESTORE, at, bound, None)
+            .unwrap();
+        contacts.settle_restores(&BTreeMap::from([(RESTORE, MovePhase::Cancelled)]), at);
+        assert!(!contacts.restoring(&replica(0)));
+    }
+
+    /// Laptop review of #3331: a leader begins a restore's activation and
+    /// loses its lead before it learns the outcome; another leader cancels
+    /// the restore, and the app runs on its home again. When this node
+    /// leads again, the home's first renewal may arrive before its move
+    /// loop's first round. The renewal settles the stale fence from the
+    /// state it reads after the proof and is granted, rather than told the
+    /// replica is failing over, which would revoke a healthy home's lease.
+    #[test]
+    fn a_renewal_settles_a_stale_restore_fence_before_it_is_answered() {
+        use crate::moves::MovePhase;
+        let start = Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(3, start);
+        let begun = start + SILENCE_BEFORE_FAILOVER;
+        contacts
+            .try_begin_restore(&replica(0), RESTORE, begun, SILENCE_BEFORE_FAILOVER, None)
+            .unwrap();
+        // The write's outcome is unknown, and this node stops leading.
+        let again = begun + Duration::from_secs(300);
+        contacts.observe_term(5, again);
+        let home_again = PlacementView {
+            latest_move: Some((RESTORE, MovePhase::Cancelled)),
+            ..placed_home()
+        };
+        let answer = answer_renewal(
+            &[(grant_at(1), home_again)],
+            &node("n1"),
+            &mut contacts,
+            again,
+            None,
+            epochs(0, 0),
+        );
+        assert_eq!(answer, answer_from(0, vec![grant_at(1)], Vec::new()));
+        assert!(!contacts.restoring(&replica(0)));
+        assert!(!contacts.failing_over(&replica(0)));
+
+        // A restore still waiting to activate keeps refusing.
+        let later = again + SILENCE_BEFORE_FAILOVER;
+        contacts
+            .try_begin_restore(&replica(0), RESTORE, later, SILENCE_BEFORE_FAILOVER, None)
+            .unwrap();
+        let waiting = PlacementView {
+            latest_move: Some((RESTORE, MovePhase::StateReady)),
+            ..placed_home()
+        };
+        let answer = answer_renewal(
+            &[(grant_at(1), waiting)],
+            &node("n1"),
+            &mut contacts,
+            later,
+            None,
+            epochs(0, 0),
+        );
+        assert_eq!(answer.refused[0].refusal, WriterRefusal::FailingOver);
+        assert!(contacts.restoring(&replica(0)));
+    }
+
     /// #3294: every answer names the leader's recovery epoch, granting or
     /// refusing, and a node that's behind the leader is answered as usual.
     #[test]
@@ -2341,6 +2656,7 @@ mod tests {
             epoch: 2,
             protected: true,
             failed_over_at: Some(2),
+            latest_move: None,
         };
         let now = start + Duration::from_secs(30);
         let answer = answer_renewal(
@@ -2639,6 +2955,7 @@ mod tests {
                         epoch: 2,
                         protected: true,
                         failed_over_at: Some(2),
+                        latest_move: None,
                     };
                 }
                 CouncilStep::NewHoldEnds => new_held = false,

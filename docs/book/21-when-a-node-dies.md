@@ -1380,24 +1380,43 @@ The leader's plan (`moves::plan::next`) changes in three places:
    The target unpacks the archive meanwhile, so a big archive hides the wait
    entirely.
 
-   The check and the refusals are one step. `LeaseFences::begin` calls the
-   same `WriterContacts::try_begin_failover` a failover does, under the lock
-   the renewal handler holds: if the silence is long enough, every renewal
-   of that replica is refused as failing over from that moment, so the home
+   The check and the refusals are one step. `WriterContacts::try_begin_restore`
+   calls the same `try_begin_failover` a failover does, under the lock the
+   renewal handler holds: if the silence is long enough, every renewal of
+   that replica is refused as failing over from that moment, so the home
    can't slip a renewal in between the check and the activation. The
-   refusals end only when committed state says how the activation ended
-   (`LeaseFences::settle`), and that memory outlives the lead, so a leader
-   whose write timed out keeps refusing until it has read the answer. The
-   plan stays pure: it gets `writer_lease_left_ms` in its context, holds
-   while it's above zero, and notes the end on the record once
+   refusals end only when applied state says how the activation ended
+   (`settle_restore`), and the fence lives in the writer contacts on the
+   council node, so it outlives the lead: a leader whose write timed out
+   keeps refusing until it has read the answer.
+
+   That memory needed one more step, which the review found. Say a leader
+   begins the activation, loses its lead before the write's outcome, and
+   another leader cancels the restore. The app runs on its home again.
+   When the first node leads again, the home's next renewal can arrive
+   before the move loop's first round, find the old fence and be told the
+   replica is failing over, which revokes a healthy home's lease. So the
+   renewal settles its own replica's fence from the state it reads after
+   the leadership proof (`PlacementView::latest_move`), before it answers.
+   A node's applied state only moves forward, so that read can't drop a
+   fence for an activation that might still commit. Failover's own pending
+   writes keep their stricter rule.
+
+   The plan stays pure: it gets a `LeaseCount` in its context, holds while
+   there's time left, and notes the end on the record once
    (`MoveChange::WriterLeaseWait`) so `relish move status` can say
    "waiting 42s for node-1's writer lease to run out". A home that keeps
    renewing isn't off, whatever anyone said, and the ten-minute deadline
-   cancels the restore saying exactly that.
+   cancels the restore saying exactly that. The wait can also outlast the
+   deadline with no renewal at all, when leaders keep changing (each counts
+   from its own takeover) or a recovered council's hold runs; then the
+   reason says so, and to try again.
 
    Two smaller things came out of the same review. The target must report
    the `writer_lease` capability, which the restore's fit check already
-   asks the scheduler (`NoWriterLease`), and a restore onto the app's own
+   asks the scheduler (`NoWriterLease`); a handler with no scheduler to ask
+   refuses an app with a standby by name rather than skip the check. And a
+   restore onto the app's own
    standby makes the old home the new standby seeded in full, not from the
    last common cut: the volume is the archive's now, and descends from no
    cut either node holds.
@@ -1545,10 +1564,12 @@ archive cancels it with the reader's code and a hint. For an app under a
 writer lease, a restore on the operator's word holds in `state-ready` until
 the lease has run out, notes the wait once, activates at zero, needs no wait
 when the home fenced, and is cancelled, saying the home isn't off, when the
-home keeps renewing. `bun::moves`' tests drive `LeaseFences` against a real
-`WriterContacts`: the wait from the last grant and from a new leader's
-takeover, a recovered council's hold, the renewal refused from the check on,
-and the refusals settled only by committed state. The council's tests
+home keeps renewing, or says to retry when no renewal came. The writer
+lease's tests drive the fence on `WriterContacts`: the wait from the last
+grant and from a new leader's takeover, a recovered council's hold, the
+renewal refused from the check on, the refusals settled only by how the
+move ended, and a re-elected leader's first renewal settling a stale fence
+instead of revoking the home. The council's tests
 check that the admission refuses a running app without the statement, a
 statement naming another node, a source URL with credentials or a query, and
 a restore missing a volume, and that activation moves a stopped app's home

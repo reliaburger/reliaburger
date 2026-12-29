@@ -271,6 +271,7 @@ fn grants(view: Placement, from: usize, epoch: u64) -> bool {
         protected: true,
         // Every epoch move in the model is a failover.
         failed_over_at: (view.epoch > 0).then_some(view.epoch),
+        latest_move: None,
     };
     product::grant_decision(&placed, &node_id(from), epoch).is_ok()
 }

@@ -993,7 +993,10 @@ from the leader's takeover if it has changed since), and refuses the home's
 renewals from then on. `relish move status` says how long is left ("waiting
 42s for node-1's writer lease to run out"), and the timeline records the
 wait. A home that keeps renewing isn't powered off: the restore never
-activates, and is cancelled after ten minutes saying so. The target of such
+activates, and is cancelled after ten minutes saying so. If leaders keep
+changing (each counts from its own takeover) or a recovered council holds
+its grants for that long, the restore is cancelled with a reason that says
+so: run it again. The target of such
 an app's restore must be able to stop it if its workload owner dies, as the
 scheduler requires for any node it runs on. The record keeps the statement (`restore.home_off`), and the
 audit trail and the timeline name it. The restore then goes on without the

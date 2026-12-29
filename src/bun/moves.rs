@@ -25,7 +25,6 @@ use crate::council::types::{CouncilResponse, RaftRequest};
 use crate::meat::NodeId;
 use crate::moves::node::MoveReport;
 use crate::moves::plan::{self, Course, HashingPace, ImportPace, NodeHealth};
-use crate::moves::writer_lease::WriterContacts;
 use crate::moves::{MoveId, MovePhase, MoveRecord, Replica};
 use crate::moves::{Transfer, TransferStage};
 use crate::mustard::membership::MembershipSnapshot;
@@ -94,9 +93,6 @@ pub struct Watch {
     /// from the first move that names it.
     on_gossip: bool,
     down_after: Duration,
-    /// The restores this node is activating under a writer lease's wait.
-    /// Kept when this node stops leading ([`Watch::clear`]).
-    fences: LeaseFences,
     /// The silence a writer lease's home must have had before such a
     /// restore activates: the lease and its margin.
     lease_bound: Duration,
@@ -251,7 +247,6 @@ impl Watch {
             watching_since: None,
             on_gossip: false,
             down_after,
-            fences: LeaseFences::default(),
             lease_bound: crate::moves::writer_lease::SILENCE_BEFORE_FAILOVER,
         }
     }
@@ -561,114 +556,6 @@ impl Watch {
     }
 }
 
-/// The restores this leader is activating without their home's fence, on
-/// the operator's word that the home is off, for apps under a writer lease
-/// (#2114).
-///
-/// A home that's cut off rather than powered off keeps its writer lease,
-/// and runs the app, for up to the lease after its last renewal. So such a
-/// restore activates only once the leader has granted the replica nothing
-/// for the lease and its margin, counted from its last grant or this
-/// leader's takeover, as a failover counts. The check and the start of
-/// refusing the home's renewals are one step under the contacts lock
-/// ([`WriterContacts::try_begin_failover`]); the refusals end once the
-/// activation's outcome is known ([`LeaseFences::settle`]).
-///
-/// It outlives the lead, unlike [`Watch`]'s move clocks: a replica whose
-/// renewals this node refuses keeps being refused until this node, leading
-/// again, reads how its activation ended. Renewals only reach a leader, so
-/// a follower's refusals turn nothing away.
-#[derive(Debug, Default)]
-pub struct LeaseFences {
-    activating: std::collections::BTreeMap<Replica, MoveId>,
-}
-
-impl LeaseFences {
-    /// How much longer `replica`'s home may hold its writer lease at
-    /// `now`, by this leader's count: `bound` (the lease and its margin)
-    /// less the replica's silence, or what's left of a recovered council's
-    /// `hold`, whichever is longer. Zero once this leader is activating it.
-    pub fn left(
-        &self,
-        contacts: &WriterContacts,
-        replica: &Replica,
-        now: Instant,
-        bound: Duration,
-        hold: Option<Duration>,
-    ) -> Duration {
-        if self.activating.contains_key(replica) {
-            return Duration::ZERO;
-        }
-        bound
-            .saturating_sub(contacts.silence(replica, now))
-            .max(hold.unwrap_or_default())
-    }
-
-    /// Start activating move `id` of `replica`: if its home's lease has
-    /// run out by this leader's count, refuse its renewals from here on and
-    /// return `Ok`; otherwise how much longer it may run. A replica this
-    /// leader is already activating (a write whose outcome it didn't learn)
-    /// goes ahead again: its renewals are still refused.
-    pub fn begin(
-        &mut self,
-        contacts: &mut WriterContacts,
-        replica: &Replica,
-        id: MoveId,
-        now: Instant,
-        bound: Duration,
-        hold: Option<Duration>,
-    ) -> Result<(), Duration> {
-        if self.activating.contains_key(replica) {
-            return Ok(());
-        }
-        if let Some(hold) = hold.filter(|hold| !hold.is_zero()) {
-            return Err(hold);
-        }
-        if !contacts.try_begin_failover(replica, now, bound) {
-            return Err(self
-                .left(contacts, replica, now, bound, None)
-                .max(Duration::from_millis(1)));
-        }
-        self.activating.insert(replica.clone(), id);
-        Ok(())
-    }
-
-    /// The council answered the activation of `replica`'s move: applied
-    /// or refused, either way known. Its renewals are answered again, from
-    /// where the council now places it.
-    pub fn finish(&mut self, contacts: &mut WriterContacts, replica: &Replica, now: Instant) {
-        if self.activating.remove(replica).is_some() {
-            contacts.finish_failover(replica, now);
-        }
-    }
-
-    /// End the refusals of every replica whose move has left `StateReady`
-    /// in committed state, or is gone: it activated, or it was cancelled,
-    /// and either is final. One still `StateReady` stays refused, and its
-    /// activation is written again.
-    pub fn settle(
-        &mut self,
-        contacts: &mut WriterContacts,
-        phases: &std::collections::BTreeMap<MoveId, MovePhase>,
-        now: Instant,
-    ) {
-        let settled: Vec<Replica> = self
-            .activating
-            .iter()
-            .filter(|(_, id)| phases.get(id) != Some(&MovePhase::StateReady))
-            .map(|(replica, _)| replica.clone())
-            .collect();
-        for replica in settled {
-            self.finish(contacts, &replica, now);
-        }
-    }
-
-    /// Whether this leader is activating `replica`'s restore.
-    pub fn activating(&self, replica: &Replica) -> bool {
-        self.activating.contains_key(replica)
-    }
-}
-
 /// The leader's loop. Every node runs it; followers only wait.
 ///
 /// `roster_rx` is gossip's whole roster, Dead and Left members included
@@ -927,25 +814,25 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
     // What's left of each leased replica's writer lease, read once under
     // the contacts lock, after ending the refusals of activations the
     // council has since settled.
-    let leases_left: std::collections::BTreeMap<MoveId, u64> = {
+    // The restore fences live with the writer contacts, on the council
+    // node, so they outlive this node's lead, and a renewal settles its
+    // replica's fence too, even before this loop's first round of a new
+    // term (`answer_renewal`).
+    let leases: std::collections::BTreeMap<MoveId, plan::LeaseCount> = {
         let mut contacts = council.writer_contacts().lock().await;
         contacts.observe_term(council.current_term(), now);
-        clocks.fences.settle(&mut contacts, &phases, now);
+        contacts.settle_restores(&phases, now);
         let hold = contacts.recovery_hold(recovered.as_ref(), now);
         live.iter()
             .filter(|planned| planned.leased)
             .map(|planned| {
-                let left = clocks.fences.left(
-                    &contacts,
-                    &planned.record.replica,
-                    now,
-                    clocks.lease_bound,
-                    hold,
-                );
-                (
-                    planned.record.id,
-                    u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
-                )
+                let replica = &planned.record.replica;
+                let left = contacts.restore_wait_left(replica, now, clocks.lease_bound, hold);
+                let count = plan::LeaseCount {
+                    left_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+                    renewed: contacts.renewed_this_term(replica),
+                };
+                (planned.record.id, count)
             })
             .collect()
     };
@@ -981,7 +868,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                         hashing: clocks.hashing(record.id, now),
                         app_stopped: planned.stopped,
                         transfer: clocks.transfer(record.id, now, unix_now),
-                        writer_lease_left_ms: leases_left.get(&record.id).copied(),
+                        writer_lease: leases.get(&record.id).copied(),
                     },
                 )
             })
@@ -1021,8 +908,11 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
         if let Some(replica) = &fenced
             && written.is_ok()
         {
-            let mut contacts = council.writer_contacts().lock().await;
-            clocks.fences.finish(&mut contacts, replica, Instant::now());
+            council
+                .writer_contacts()
+                .lock()
+                .await
+                .finish_restore(replica, Instant::now());
         }
         match written {
             Ok(CouncilResponse::Refused { reason }) => {
@@ -1044,7 +934,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
 /// renewals; otherwise how much longer it may run.
 async fn begin_fenced_activation(
     council: &CouncilNode,
-    clocks: &mut Watch,
+    clocks: &Watch,
     change: &crate::moves::MoveChange,
     replica: &Replica,
     recovered: Option<&crate::moves::writer_lease::RecoveredCouncil>,
@@ -1056,9 +946,7 @@ async fn begin_fenced_activation(
     let mut contacts = council.writer_contacts().lock().await;
     contacts.observe_term(council.current_term(), now);
     let hold = contacts.recovery_hold(recovered, now);
-    clocks
-        .fences
-        .begin(&mut contacts, replica, *id, now, clocks.lease_bound, hold)
+    contacts.try_begin_restore(replica, *id, now, clocks.lease_bound, hold)
 }
 
 fn describe(change: &crate::moves::MoveChange) -> String {
@@ -1100,138 +988,6 @@ mod tests {
     use super::*;
     use crate::meat::types::AppId;
     use crate::moves::{MoveMode, Replica};
-
-    fn db() -> Replica {
-        Replica {
-            app: AppId::new("db", "default"),
-            ordinal: 0,
-        }
-    }
-
-    const BOUND: Duration = crate::moves::writer_lease::SILENCE_BEFORE_FAILOVER;
-
-    /// #2114: a restore that skips its home's fence activates only once
-    /// the home has gone the lease and its margin without a grant, counted
-    /// from its last one, and from the check on every renewal is refused,
-    /// as a failover's are, until the activation's outcome is known.
-    #[test]
-    fn a_fenced_activation_waits_out_the_lease_and_its_margin_and_then_refuses_renewals() {
-        let start = Instant::now();
-        let mut contacts = WriterContacts::new();
-        contacts.observe_term(3, start);
-        assert!(contacts.record(&db(), start), "the home's last renewal");
-        let mut fences = LeaseFences::default();
-        let ten = start + Duration::from_secs(10);
-        assert_eq!(
-            fences.left(&contacts, &db(), ten, BOUND, None),
-            BOUND - Duration::from_secs(10)
-        );
-        assert_eq!(
-            fences.begin(&mut contacts, &db(), MoveId(1), ten, BOUND, None),
-            Err(BOUND - Duration::from_secs(10))
-        );
-        assert!(
-            !contacts.failing_over(&db()),
-            "a refused start refuses nothing"
-        );
-        let done = start + BOUND;
-        assert_eq!(
-            fences.left(&contacts, &db(), done, BOUND, None),
-            Duration::ZERO
-        );
-        assert_eq!(
-            fences.begin(&mut contacts, &db(), MoveId(1), done, BOUND, None),
-            Ok(())
-        );
-        assert!(contacts.failing_over(&db()));
-        assert!(
-            !contacts.record(&db(), done),
-            "the home's renewal is refused while the activation commits"
-        );
-        assert!(fences.activating(&db()));
-        assert_eq!(
-            fences.begin(&mut contacts, &db(), MoveId(1), done, BOUND, None),
-            Ok(()),
-            "an activation whose write was lost is written again"
-        );
-        fences.finish(&mut contacts, &db(), done);
-        assert!(!contacts.failing_over(&db()));
-        assert!(!fences.activating(&db()));
-    }
-
-    /// A leader that took over has granted nothing, so it counts the
-    /// home's silence from its takeover: never sooner than a leader with
-    /// full memory would.
-    #[test]
-    fn a_new_leader_counts_the_homes_silence_from_its_takeover() {
-        let start = Instant::now();
-        let mut contacts = WriterContacts::new();
-        contacts.observe_term(3, start);
-        contacts.record(&db(), start);
-        let takeover = start + Duration::from_secs(70);
-        contacts.observe_term(4, takeover);
-        let fences = LeaseFences::default();
-        assert_eq!(
-            fences.left(
-                &contacts,
-                &db(),
-                takeover + Duration::from_secs(30),
-                BOUND,
-                None
-            ),
-            BOUND - Duration::from_secs(30)
-        );
-    }
-
-    /// A recovered council can't know what the lost one granted, so its
-    /// hold counts too (#3285).
-    #[test]
-    fn a_recovered_councils_hold_delays_a_fenced_activation() {
-        let start = Instant::now();
-        let mut contacts = WriterContacts::new();
-        contacts.observe_term(3, start);
-        let mut fences = LeaseFences::default();
-        let silent = start + BOUND;
-        let hold = Some(Duration::from_secs(25));
-        assert_eq!(
-            fences.left(&contacts, &db(), silent, BOUND, hold),
-            Duration::from_secs(25)
-        );
-        assert_eq!(
-            fences.begin(&mut contacts, &db(), MoveId(1), silent, BOUND, hold),
-            Err(Duration::from_secs(25))
-        );
-        assert!(!contacts.failing_over(&db()));
-    }
-
-    /// The refusals end once committed state says how the activation
-    /// ended: it activated, or the restore was cancelled or forgotten. A
-    /// restore still `StateReady` (its write was lost) keeps them.
-    #[test]
-    fn a_fenced_activation_is_settled_from_committed_state() {
-        let start = Instant::now();
-        let mut contacts = WriterContacts::new();
-        contacts.observe_term(3, start);
-        let mut fences = LeaseFences::default();
-        // Each finish counts as a grant, so each round starts a bound later.
-        let mut silent = start;
-        for (phase, settled) in [
-            (Some(MovePhase::StateReady), false),
-            (Some(MovePhase::ActivationAuthorised), true),
-            (Some(MovePhase::Cancelled), true),
-            (None, true),
-        ] {
-            silent += BOUND;
-            fences
-                .begin(&mut contacts, &db(), MoveId(1), silent, BOUND, None)
-                .unwrap();
-            let phases = phase.map(|phase| (MoveId(1), phase)).into_iter().collect();
-            fences.settle(&mut contacts, &phases, silent);
-            assert_eq!(!contacts.failing_over(&db()), settled, "{phase:?}");
-            assert_eq!(!fences.activating(&db()), settled, "{phase:?}");
-            fences.finish(&mut contacts, &db(), silent);
-        }
-    }
 
     fn record(id: u64) -> MoveRecord {
         MoveRecord {
@@ -1589,7 +1345,7 @@ mod tests {
                 hashing: clocks.hashing(moving.id, now),
                 app_stopped: false,
                 transfer: seen,
-                writer_lease_left_ms: None,
+                writer_lease: None,
             },
         )
     }

@@ -198,6 +198,9 @@ struct RestoreSubject {
     stopped: bool,
     /// The archives, each with the size the spec gives its volume now.
     archives: Vec<crate::moves::RestoreArchive>,
+    /// Whether the app has a standby, so its target must be able to
+    /// enforce its writer lease (#2114).
+    standby: bool,
 }
 
 /// Read what a restore needs of its app. The council admits the request;
@@ -254,6 +257,7 @@ fn restore_subject(
         placed: !stopped && placed,
         stopped,
         archives,
+        standby: spec.standby.is_some(),
     })
 }
 
@@ -421,6 +425,24 @@ pub(super) async fn restore_request_handler(
         command.node_is_off.as_deref(),
     ) {
         return refuse(StatusCode::CONFLICT, problem);
+    }
+    // Only the scheduler's fit check knows whether a target can enforce
+    // a standby app's writer lease (`NoWriterLease`), so without it such a
+    // restore is refused, never let through unchecked (#2114).
+    if capacity.is_none() && subject.standby {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "app {} has a standby, so its restore's target{} must be able to enforce its \
+                 writer lease, and this node can't ask the scheduler which nodes can; ask again \
+                 in a few seconds",
+                subject.replica.app,
+                command
+                    .to
+                    .as_deref()
+                    .map_or_else(String::new, |to| format!(" {to}"))
+            ),
+        );
     }
     let fits = async |target: &crate::meat::NodeId| match &capacity {
         Some(capacity) => capacity.move_fit(&subject.replica.app, target).await,
@@ -1382,6 +1404,58 @@ mod tests {
         }
         let records = council.desired_state().await.moves.records.len();
         assert_eq!(records, 1, "nothing invalid reached the council");
+    }
+
+    /// A restore of an app with a standby needs a target that can enforce
+    /// its writer lease, which only the scheduler's fit check knows. A
+    /// handler with no capacity admission can't ask, so it refuses by name
+    /// rather than skip the check.
+    #[tokio::test]
+    async fn a_standby_apps_restore_is_refused_without_the_fit_check() {
+        let council = leader_council().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let router = super::super::router(
+            tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+        );
+        let db = AppId::new("db", "default");
+        let spec: Box<crate::config::app::AppSpec> = Box::new(
+            toml::from_str(
+                "image = 'db:v1'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+            )
+            .unwrap(),
+        );
+        council
+            .write(RaftRequest::AppSpec {
+                app_id: db.clone(),
+                spec,
+            })
+            .await
+            .unwrap();
+        council
+            .write(RaftRequest::AppStop { app_id: db.clone() })
+            .await
+            .unwrap();
+        let command = r#"{"app":"db","namespace":"default","from":"file:///backups",
+            "archives":[{"volume":"/data","manifest":"default/db/node-a/data/manifests/1-x.json"}],
+            "to":"node-b"}"#;
+        let (status, body) = post(&router, "/v1/moves/restore", command).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("app default/db has a standby"), "{body}");
+        assert!(body.contains("node-b"), "{body}");
+        assert!(council.desired_state().await.moves.records.is_empty());
     }
 
     /// #3265 review: whenever gossip can't see the app's home, a restore
