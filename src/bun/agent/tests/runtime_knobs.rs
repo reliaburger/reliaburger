@@ -606,6 +606,7 @@ async fn an_adopted_instance_whose_record_names_no_host_paths_restarts_unchecked
         path: "/data".into(),
         source: Some(source.path().to_path_buf()),
         size: None,
+        holds_devices: false,
     }];
     record.oci_spec.mounts.push(crate::grill::oci::OciMount {
         destination: "/data".into(),

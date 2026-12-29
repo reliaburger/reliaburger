@@ -831,11 +831,13 @@ relish timeline --app web --since 15m
 relish timeline --since 10m --until 1762560000
 ```
 
-It merges three sources into one list, newest first: each node's events
+It merges four sources into one list, newest first: each node's events
 (deploys, restarts, health, placement, alerts, faults, cordons, drains,
 moves, recovery rehearsals, audited operations), the audit log (applies, policy changes, refused deploys, faults, tokens,
-including the ones that have left the events ring) and, with `--app`, the
-app's deploy history. `--since` and `--until` take a duration or epoch
+including the ones that have left the events ring), the steps of the OS
+rollouts the council keeps (each node's drain, update, reboot and return;
+source `os`, kind `os_rollout`; left out with `--app`) and, with `--app`,
+the app's deploy history. `--since` and `--until` take a duration or epoch
 seconds, and a window covers at most a day; `--limit` (100 by default, at most
 500) keeps the newest. Set `--until` to when it broke to see the minutes
 before.

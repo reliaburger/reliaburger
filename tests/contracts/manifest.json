@@ -6276,6 +6276,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_capability_knobs_work_only_where_the_container_owns_the_check",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check",
@@ -7454,6 +7465,17 @@
           "id": "legacy-ci-reliaburger-owned_rootless-rootless_managed_volume_mount_is_nosuid_and_nodev",
           "binary": "reliaburger::owned_rootless",
           "test": "rootless_managed_volume_mount_is_nosuid_and_nodev",
+          "requires": [
+            "rootless-linux"
+          ],
+          "sources": [
+            "tests/owned_rootless.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-owned_rootless-rootless_host_path_volume_mount_is_nosuid_and_nodev",
+          "binary": "reliaburger::owned_rootless",
+          "test": "rootless_host_path_volume_mount_is_nosuid_and_nodev",
           "requires": [
             "rootless-linux"
           ],
@@ -10155,6 +10177,37 @@
       "boundaries": [
         "The slot, sysupdate and the reboot are faked: image/tests/os-update.sh runs them in QEMU, and the Wyse exit test on hardware.",
         "Volume apps can't move until cold moves (#657); process apps can't have volumes, so the unit tests cover them."
+      ]
+    },
+    {
+      "id": "issue-3212-os-rollout-steps-outlive-its-reboots",
+      "issue": 3212,
+      "promise": "An OS rollout's steps (its start, each node's drain, update and return, and its end) are kept in its record in the council, and relish timeline reads them from there, so the leader's reboot doesn't lose them: after the leader is killed mid-rollout and a survivor finishes it, the survivor's timeline has every node's every step, in order.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, the leader's real rollout loop on every node, a fake OS fleet whose nodes stage and come back on the target at once, the leader killed after it tells itself to update, and the timeline read through the survivor's API as relish agent timeline reads it"
+      ],
+      "cases": [
+        {
+          "id": "issue-3212-an_os_rollouts_steps_outlive_the_leader_it_reboots",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_os_rollouts_steps_outlive_the_leader_it_reboots",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/os/rollout.rs",
+            "src/relish/agent/timeline.rs",
+            "src/bun/api/os.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A rollout's record keeps only its newest 512 steps, and the council only the last 20 rollouts; the unit tests in src/os/rollout.rs and src/relish/agent/timeline.rs pin the cap and the partial source."
+      ],
+      "boundaries": [
+        "The reboot is a killed in-process node, and the fake fleet never reports one, so no rebooting step is recorded here; the unit tests in src/os/rollout.rs record it once per update.",
+        "The drain's own events (which replicas moved, cordon marks) still live in the leader's events ring and go with its reboot."
       ]
     },
     {
