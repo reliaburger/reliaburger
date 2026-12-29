@@ -10180,6 +10180,37 @@
       ]
     },
     {
+      "id": "issue-3212-os-rollout-steps-outlive-its-reboots",
+      "issue": 3212,
+      "promise": "An OS rollout's steps (its start, each node's drain, update and return, and its end) are kept in its record in the council, and relish timeline reads them from there, so the leader's reboot doesn't lose them: after the leader is killed mid-rollout and a survivor finishes it, the survivor's timeline has every node's every step, in order.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, the leader's real rollout loop on every node, a fake OS fleet whose nodes stage and come back on the target at once, the leader killed after it tells itself to update, and the timeline read through the survivor's API as relish agent timeline reads it"
+      ],
+      "cases": [
+        {
+          "id": "issue-3212-an_os_rollouts_steps_outlive_the_leader_it_reboots",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_os_rollouts_steps_outlive_the_leader_it_reboots",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/os/rollout.rs",
+            "src/relish/agent/timeline.rs",
+            "src/bun/api/os.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A rollout's record keeps only its newest 512 steps, and the council only the last 20 rollouts; the unit tests in src/os/rollout.rs and src/relish/agent/timeline.rs pin the cap and the partial source."
+      ],
+      "boundaries": [
+        "The reboot is a killed in-process node, and the fake fleet never reports one, so no rebooting step is recorded here; the unit tests in src/os/rollout.rs record it once per update.",
+        "The drain's own events (which replicas moved, cordon marks) still live in the leader's events ring and go with its reboot."
+      ]
+    },
+    {
       "id": "issue-3098-drain-waits-for-requeued-chunks",
       "issue": 3098,
       "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks. Uncordoning the node gives it the run's queued chunks again.",

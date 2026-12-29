@@ -493,6 +493,7 @@ async fn forced_drain_timeline(tag: &str, a_second_after_forcing: bool) -> timel
             warnings: Vec::new(),
         }),
         deploys: None,
+        os_rollouts: None,
     };
     let data = timeline::timeline(inputs, &scope).data;
     assert_eq!(data.entries.len(), count);
@@ -716,6 +717,7 @@ async fn a_drain_that_moves_volumes_reads_back_as_a_timeline() {
             warnings: Vec::new(),
         }),
         deploys: None,
+        os_rollouts: None,
     };
     let scope = timeline::Scope {
         window,
