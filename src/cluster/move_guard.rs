@@ -1071,7 +1071,7 @@ async fn restore_volumes(
 
 /// Remove everything inside a staging root, keeping the root (a subvolume
 /// or a mountpoint). Blocking.
-fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
+pub(crate) fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(staged)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -1084,7 +1084,7 @@ fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
 }
 
 /// Sync every file and directory under `root`, children first. Blocking.
-fn sync_tree(root: &Path) -> Result<(), String> {
+pub(crate) fn sync_tree(root: &Path) -> Result<(), String> {
     let mut dirs = vec![root.to_path_buf()];
     let mut order = Vec::new();
     while let Some(dir) = dirs.pop() {
@@ -1566,7 +1566,7 @@ async fn target_refusal(volumes_dir: &Path, sized: bool) -> Option<String> {
 /// has never held a volume hasn't made yet: it's made here, as the import
 /// would (#657 step 4: a fresh target's import otherwise never started).
 /// Blocking.
-fn free_bytes(volumes_dir: &Path) -> Result<u64, String> {
+pub(crate) fn free_bytes(volumes_dir: &Path) -> Result<u64, String> {
     std::fs::create_dir_all(volumes_dir)
         .map_err(|error| format!("create {}: {error}", volumes_dir.display()))?;
     // The statvfs field types differ between platforms, so the casts are

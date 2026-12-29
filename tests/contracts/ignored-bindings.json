@@ -2956,5 +2956,17 @@
     "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
     "binary": "reliaburger",
     "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it",
+    "binary": "reliaburger::placement",
+    "test": "a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it"
+  },
+  {
+    "source": "src/rehearsal/seed.rs",
+    "function": "btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes",
+    "binary": "reliaburger",
+    "test": "rehearsal::seed::tests::btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes"
   }
 ]

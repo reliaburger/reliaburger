@@ -1210,6 +1210,10 @@ pub fn run_execution_gate(directory: &Path) -> io::Result<()> {
         .ok();
     let (error, errno) = match activate_execution(directory).and_then(|record| {
         let stdin = gate_stdin(&record)?;
+        // The gate inherited any signal Bun was started ignoring, through
+        // its owner. The workload must not, or it never sees its stop
+        // signal and every stop waits out the grace.
+        crate::grill::stop::restore_default_stop_signals()?;
         Ok((record, stdin))
     }) {
         Ok((record, stdin)) => {

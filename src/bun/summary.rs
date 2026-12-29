@@ -2122,6 +2122,7 @@ mod tests {
             owner: None,
             cpu_autoscale: None,
             standby: None,
+            last_rehearsal: None,
         }
     }
 

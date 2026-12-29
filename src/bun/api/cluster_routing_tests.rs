@@ -1726,6 +1726,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         stopped: false,
         cpu_autoscale: None,
         standby: None,
+        last_rehearsal: None,
     }
 }
 

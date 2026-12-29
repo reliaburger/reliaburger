@@ -1059,6 +1059,7 @@ fn collect_replicas(
                     && desired.desired_replicas == 1
                     && !desired.managed_volumes.is_empty()
                     && desired.standby.is_none(),
+                last_rehearsal: desired.last_rehearsal.clone(),
             }
         })
         .collect();
@@ -2028,6 +2029,7 @@ mod tests {
                 rollout_waiting_on: Vec::new(),
                 cpu_autoscale: None,
                 standby: None,
+                last_rehearsal: None,
             }]),
             Ok(Vec::new()),
             None,
@@ -2566,6 +2568,7 @@ mod tests {
             managed_volumes: vec!["/data".into()],
             stopped: false,
             cpu_autoscale: None,
+            last_rehearsal: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             owner: None,
@@ -2709,6 +2712,7 @@ mod tests {
             rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
             standby: None,
+            last_rehearsal: None,
         }]);
         let mut inputs = healthy_inputs();
         inputs.applications.restarts = collect_restarts(&collected, NOW);
