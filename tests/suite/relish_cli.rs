@@ -2147,3 +2147,114 @@ fn exec_under_output_json_refuses_a_session_as_a_usage_error() {
         assert_eq!(output.status.code(), Some(2), "{flags:?}: {output:?}");
     }
 }
+
+/// #2115: `relish snapshot list --from` reads an object store directly,
+/// with no master key and no running cluster, and lists what every node
+/// uploaded for the app, newest first, in JSON.
+#[tokio::test]
+async fn snapshot_list_from_reads_archives_without_a_cluster_or_key() {
+    use reliaburger::grill::snapshot::{SNAPSHOT_META_SCHEMA, SnapshotManager, SnapshotMeta};
+    use std::time::{Duration, SystemTime};
+
+    let destination = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", destination.path().display());
+    for (node, secs) in [("node-a", 1_000), ("node-b", 2_000)] {
+        let volumes = tempfile::tempdir().unwrap();
+        let meta = SnapshotMeta {
+            schema: SNAPSHOT_META_SCHEMA,
+            namespace: "default".to_string(),
+            app: "db".to_string(),
+            volume_path: "/data".to_string(),
+            name: secs.to_string(),
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            size_bytes: 0,
+            exports: Vec::new(),
+        };
+        let snapshots = SnapshotManager::new(volumes.path());
+        let dir = snapshots.snapshot_path(&meta);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state"), node).unwrap();
+        snapshots.write_meta(&dir, &meta).unwrap();
+        let uploader = reliaburger::bun::snapshot_worker::SnapshotUploader::from_url(
+            &url,
+            node,
+            Duration::from_secs(60),
+            std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+                [5; 32],
+                "sha256:suite".to_string(),
+            )),
+        )
+        .unwrap();
+        let report = reliaburger::bun::snapshot_worker::snapshot_tick(
+            volumes.path(),
+            7,
+            Some(&uploader),
+            SystemTime::now(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+    }
+
+    let output = run(&["snapshot", "list", "db", "--from", &url, "-o", "json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = rows.as_array().unwrap();
+    // Every string came from the bucket, unauthenticated: it's marked so.
+    let text = |value: &serde_json::Value| {
+        assert_eq!(value["untrusted"]["origin"], "archive_manifest", "{value}");
+        value["untrusted"]["lines"][0].as_str().unwrap().to_string()
+    };
+    let nodes: Vec<String> = rows.iter().map(|row| text(&row["node"])).collect();
+    assert_eq!(nodes, ["node-b", "node-a"]);
+    assert_eq!(text(&rows[0]["cluster"]), "sha256:suite");
+    assert_eq!(rows[0]["created_at"], "1970-01-01T00:33:20Z");
+    assert!(text(&rows[0]["manifest"]).contains("/manifests/"));
+    assert!(rows[0].get("error").is_none());
+
+    let human = run(&["snapshot", "list", "db", "--from", &url]);
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("node-b") && text.contains("node-a"), "{text}");
+
+    // A snapshot name planted with a terminal escape prints without it.
+    let manifests: Vec<_> = walk(destination.path())
+        .into_iter()
+        .filter(|path| path.to_string_lossy().contains("/manifests/"))
+        .collect();
+    let mut planted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifests[0]).unwrap()).unwrap();
+    planted["snapshot"] = "\u{1b}]0;owned\u{7}evil\u{202e}".into();
+    std::fs::write(&manifests[0], serde_json::to_vec(&planted).unwrap()).unwrap();
+    let planted = run(&["snapshot", "list", "db", "--from", &url]);
+    let printed = String::from_utf8_lossy(&planted.stdout);
+    assert!(printed.contains("evil"), "{printed}");
+    assert!(
+        !printed.contains('\u{1b}') && !printed.contains('\u{202e}'),
+        "{printed:?}"
+    );
+
+    let empty = run(&["snapshot", "list", "web", "--from", &url]);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("no archives for default/web"));
+}
+
+/// Every file under `root`.
+fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}

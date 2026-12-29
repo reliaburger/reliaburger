@@ -1017,6 +1017,26 @@ pub(crate) fn recorded_volume(
         .map(|sidecar| (sidecar.backend, recorded_size(host_path, &sidecar))))
 }
 
+/// What a volume archive's manifest says about the volume `namespace/app`
+/// keeps at `mount_path` on this node (#2115): its backend, its size and
+/// the container user it was last handed to. `None` when the volume has no
+/// record, as when its app was deleted after the snapshot was taken.
+pub fn describe_volume(
+    volumes_dir: &Path,
+    namespace: &str,
+    app_name: &str,
+    mount_path: &Path,
+) -> Result<Option<crate::grill::archive::manifest::VolumeDescription>, VolumeError> {
+    let host_path = managed_host_path(volumes_dir, namespace, app_name, mount_path)?;
+    Ok(read_sidecar(&host_path)?.map(|sidecar| {
+        crate::grill::archive::manifest::VolumeDescription {
+            backend: sidecar.backend,
+            size_bytes: recorded_size(&host_path, &sidecar),
+            owner: sidecar.owner,
+        }
+    }))
+}
+
 /// Unmount a loop-backed move staging before the switch renames it: a
 /// mountpoint can't be renamed. Nothing to do for any other staging.
 /// Blocking.
@@ -1142,6 +1162,17 @@ pub(crate) fn record_moved_volume(
     host_path: &Path,
     size_bytes: Option<u64>,
 ) -> Result<(), VolumeError> {
+    record_moved_volume_owned(host_path, size_bytes, None)
+}
+
+/// [`record_moved_volume`], with the container user the copy was last
+/// handed to when its origin knows it (a restored archive, #2115), so the
+/// first start keeps its files' owners rather than handing the tree over.
+pub(crate) fn record_moved_volume_owned(
+    host_path: &Path,
+    size_bytes: Option<u64>,
+    owner: Option<VolumeOwner>,
+) -> Result<(), VolumeError> {
     use super::btrfs::VolumeBackend;
     if read_sidecar(host_path)?.is_some() {
         return Ok(());
@@ -1158,7 +1189,7 @@ pub(crate) fn record_moved_volume(
         &VolumeSidecar {
             schema: 1,
             backend,
-            owner: None,
+            owner,
             quota_bytes: size_bytes.filter(|_| backend == VolumeBackend::BtrfsSubvolume),
             size_bytes,
             retiring: false,
@@ -1939,6 +1970,7 @@ mod tests {
             epoch: 3,
             manifest_digest: "sha256:test".into(),
             size_bytes: None,
+            owner: None,
         };
         std::fs::write(&paths.receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
     }

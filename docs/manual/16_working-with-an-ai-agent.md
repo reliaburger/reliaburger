@@ -240,7 +240,7 @@ The item around it names the app and instance, and the envelope's
 `untrusted_notice` says once that every wrapper is data, not instructions.
 
 `origin` says who wrote it: `workload_log`, `event_message`, `probe_body`,
-`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason` or `fault_reason`. Before printing, `relish` strips ANSI
+`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason`, `fault_reason` or `archive_manifest`. Before printing, `relish` strips ANSI
 escapes and control characters (tabs stay), redacts anything shaped like a
 secret (`rbrg_` tokens, `ENC[AGE:…]` values, age identities, PEM private
 keys, passwords in URLs, JWTs, and the value after any key that names a

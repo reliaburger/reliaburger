@@ -56,6 +56,10 @@ pub struct MoveOrder {
     /// replica even after the failover has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_cut: Option<crate::standby::StandbyCut>,
+    /// For a restore, the archives the target unpacks instead of pulling
+    /// the volumes from its peer (#2115).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<super::types::RestoreSource>,
 }
 
 /// The moves one node takes part in.
@@ -124,13 +128,21 @@ pub enum MoveReport {
         entries: u64,
         /// Whether the manifests are built: nothing more will grow.
         done: bool,
+        /// When this hashing started, in milliseconds since the Unix epoch
+        /// by the source's clock. A hashing that starts again (one that
+        /// failed, or a Bun restart) counts from zero under a later start,
+        /// and the leader takes it as a new attempt, not as a count that
+        /// went back (#3175).
+        started_at_unix_ms: u64,
     },
     /// The target is importing the replica's managed volumes and has
-    /// written `bytes` so far: the leader's stall deadline runs from the
-    /// last growth, so a large volume isn't cancelled while it copies, and
-    /// it measures the import's pace from the count, starting at the first
-    /// byte. Zero bytes means the target is still waiting for the source's
-    /// manifests.
+    /// written `bytes` and finished `entries` so far: the leader's stall
+    /// deadline runs from the last growth of either, so a large volume
+    /// isn't cancelled while it copies, and it measures the import's pace
+    /// from the counts, starting at the first byte or entry. Each entry
+    /// counts as the hashing's do (#3176): a volume of empty or tiny files
+    /// moves few bytes, and syncs every file. Zero of both means the target
+    /// is still waiting for the source's manifests.
     Importing {
         /// The move.
         id: MoveId,
@@ -138,6 +150,12 @@ pub enum MoveReport {
         node: NodeId,
         /// Bytes written so far.
         bytes: u64,
+        /// Files, directories and links made (and synced) so far.
+        entries: u64,
+        /// When this import started, in milliseconds since the Unix epoch
+        /// by the target's clock. An import that fails and starts again
+        /// counts from zero under a later start (#3175).
+        started_at_unix_ms: u64,
     },
     /// The target holds a durable, verified copy of the replica's managed
     /// volumes for the move at `epoch` (its import receipt is on disk).
@@ -167,6 +185,28 @@ pub enum MoveReport {
         /// The node reporting.
         node: NodeId,
     },
+    /// The target of a restore holds the restored copy at the live path
+    /// (#3265 review): for a stopped app, nothing starts there to say so.
+    Switched {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+    },
+    /// The target of a restore couldn't unpack its archive, and never will
+    /// (#2115): the archive is missing, corrupted, truncated, sealed under
+    /// another key or by another cluster, or this node has no key to open
+    /// it. `code` is the archive reader's stable name for it.
+    RestoreFailed {
+        /// The move.
+        id: MoveId,
+        /// The node reporting.
+        node: NodeId,
+        /// The archive reader's code.
+        code: String,
+        /// Why, in words.
+        reason: String,
+    },
 }
 
 /// What a node posts to the leader's `POST /v1/moves/report`.
@@ -189,6 +229,8 @@ impl MoveReport {
             | MoveReport::Importing { id, .. }
             | MoveReport::Hashing { id, .. }
             | MoveReport::Refused { id, .. }
+            | MoveReport::RestoreFailed { id, .. }
+            | MoveReport::Switched { id, .. }
             | MoveReport::Healthy { id, .. } => *id,
         }
     }
@@ -203,6 +245,8 @@ impl MoveReport {
             | MoveReport::Importing { node, .. }
             | MoveReport::Hashing { node, .. }
             | MoveReport::Refused { node, .. }
+            | MoveReport::RestoreFailed { node, .. }
+            | MoveReport::Switched { node, .. }
             | MoveReport::Healthy { node, .. } => node,
         }
     }
@@ -504,6 +548,7 @@ mod tests {
             peer: None,
             sized: false,
             failover_cut: None,
+            restore: None,
         }
     }
 

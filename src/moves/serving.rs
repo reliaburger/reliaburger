@@ -36,6 +36,8 @@ pub struct HashProgress {
     entries: AtomicU64,
     done: AtomicBool,
     stop: AtomicBool,
+    /// When the job started, in milliseconds since the Unix epoch (#3175).
+    started_at_unix_ms: u64,
     #[cfg(test)]
     gate: Option<HashGate>,
 }
@@ -64,13 +66,48 @@ impl HashProgress {
         !self.stop.load(Ordering::Relaxed)
     }
 
-    /// Bytes read, entries described, and whether the manifests are built.
-    pub fn counts(&self) -> (u64, u64, bool) {
-        (
-            self.bytes.load(Ordering::Relaxed),
-            self.entries.load(Ordering::Relaxed),
-            self.done.load(Ordering::Relaxed),
-        )
+    /// Bytes read, entries described, whether the manifests are built,
+    /// and when the job started.
+    pub fn counts(&self) -> HashCounts {
+        HashCounts {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            entries: self.entries.load(Ordering::Relaxed),
+            done: self.done.load(Ordering::Relaxed),
+            started_at_unix_ms: self.started_at_unix_ms,
+        }
+    }
+}
+
+/// How far a hashing job is, read at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashCounts {
+    /// Bytes read.
+    pub bytes: u64,
+    /// Files, directories and links described.
+    pub entries: u64,
+    /// Whether the manifests are built.
+    pub done: bool,
+    /// When the job started, in milliseconds since the Unix epoch: a job
+    /// that starts again has a later one (#3175).
+    pub started_at_unix_ms: u64,
+}
+
+/// Now, in milliseconds since the Unix epoch, and never the same twice in
+/// one process: two attempts that start within a millisecond still tell
+/// apart.
+pub fn attempt_started_now() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default();
+    let mut last = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last.saturating_add(1));
+        match LAST.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => last = actual,
+        }
     }
 }
 
@@ -205,10 +242,14 @@ pub fn manifest_job(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(node)
             .cloned(),
+        started_at_unix_ms: attempt_started_now(),
         ..HashProgress::default()
     });
     #[cfg(not(test))]
-    let progress = Arc::new(HashProgress::default());
+    let progress = Arc::new(HashProgress {
+        started_at_unix_ms: attempt_started_now(),
+        ..HashProgress::default()
+    });
     let (tx, built) = watch::channel(None);
     let job = ManifestJob {
         progress: progress.clone(),
@@ -245,8 +286,8 @@ fn forget_job(key: &(String, MoveId), progress: &Arc<HashProgress>) {
 }
 
 /// How far `node`'s hashing for the move is, once a target has asked for
-/// its manifests: bytes read, entries described, and whether they're built.
-pub fn hashing(node: &str, id: MoveId) -> Option<(u64, u64, bool)> {
+/// its manifests.
+pub fn hashing(node: &str, id: MoveId) -> Option<HashCounts> {
     served()
         .get(&(node.to_string(), id))
         .and_then(|served| served.job.as_ref())
@@ -421,6 +462,7 @@ mod tests {
             peer: Some(NodeId("b".into())),
             sized: false,
             failover_cut: None,
+            restore: None,
         }
     }
 
@@ -475,7 +517,7 @@ mod tests {
         )
         .unwrap();
         until("the hashing counts", || {
-            hashing(node, MoveId(1)).is_some_and(|(bytes, _, done)| bytes > 0 && !done)
+            hashing(node, MoveId(1)).is_some_and(|counts| counts.bytes > 0 && !counts.done)
         })
         .await;
         // The next poll lists the move again: the job goes on.
@@ -483,7 +525,7 @@ mod tests {
         release.store(true, Ordering::Relaxed);
         let built = first.built().await.unwrap();
         assert!(Arc::ptr_eq(&built, &again.built().await.unwrap()));
-        let (bytes, _, done) = hashing(node, MoveId(1)).unwrap();
+        let HashCounts { bytes, done, .. } = hashing(node, MoveId(1)).unwrap();
         assert!(done && bytes > 0);
         let later = manifest_job(node, MoveId(1), ending(Err("hashed again".to_string()))).unwrap();
         assert!(Arc::ptr_eq(&built, &later.built().await.unwrap()));
@@ -509,7 +551,7 @@ mod tests {
             record_outgoing(node, &[order(2, MovePhase::SourceFenced)]);
             let job = manifest_job(node, MoveId(2), held(never.clone())).unwrap();
             until("the hashing counts", || {
-                hashing(node, MoveId(2)).is_some_and(|(bytes, _, _)| bytes > 0)
+                hashing(node, MoveId(2)).is_some_and(|counts| counts.bytes > 0)
             })
             .await;
             record_outgoing(node, &ended);
@@ -525,11 +567,10 @@ mod tests {
     async fn a_hashing_that_fails_is_tried_again_at_the_next_ask() {
         let node = "job-fails";
         record_outgoing(node, &[order(3, MovePhase::SourceFenced)]);
-        let failed = manifest_job(node, MoveId(3), ending(Err("the disk said no".to_string())));
-        assert_eq!(
-            failed.unwrap().built().await.unwrap_err(),
-            "the disk said no"
-        );
+        let failed =
+            manifest_job(node, MoveId(3), ending(Err("the disk said no".to_string()))).unwrap();
+        let first_start = failed.progress().counts().started_at_unix_ms;
+        assert_eq!(failed.built().await.unwrap_err(), "the disk said no");
         assert_eq!(hashing(node, MoveId(3)), None);
         let retried = manifest_job(node, MoveId(3), |progress| {
             tokio::task::spawn_blocking(move || {
@@ -538,7 +579,12 @@ mod tests {
             })
         });
         assert!(retried.unwrap().built().await.is_ok());
-        assert_eq!(hashing(node, MoveId(3)), Some((0, 1, true)));
+        let counts = hashing(node, MoveId(3)).unwrap();
+        assert_eq!((counts.bytes, counts.entries, counts.done), (0, 1, true));
+        assert!(
+            counts.started_at_unix_ms > first_start,
+            "the retry is a new attempt, which the leader tells by its later start (#3175)"
+        );
         record_outgoing(node, &[]);
     }
 
