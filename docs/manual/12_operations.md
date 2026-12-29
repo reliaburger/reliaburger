@@ -1731,9 +1731,24 @@ nodes were `node-01`, `node-02` and `node-03`.
    ```
 
 A volume app whose home was the old `node-01` is the one to watch: the new
-first machine has its name, so the council sees the home alive, and the app
-starts there on an empty volume. Stop it, restore it onto `node-01` itself
-(the empty volume is kept aside as an orphan), and apply it again.
+first machine has its name, so the council sees the home alive. A recovered
+council doesn't know which homes kept their disks, so it holds every volume
+app's homes: a home that still has the app's volume runs it as before, and
+one that doesn't leaves it unstarted rather than start it on a new, empty
+volume. `relish apps` shows the app not running, and `relish wtf` and
+`relish inspect` say it's held after the recovery. Stop it, which lifts the
+hold, restore it onto `node-01` itself, and apply it again:
+
+```sh
+relish stop db
+relish snapshot restore db --from s3://backups/volumes --to node-01
+relish move status
+relish apply db.toml
+```
+
+If an empty volume is what you want (a cache, say), skip the restore: the
+apply after the stop starts it on one. Applying it without the stop, as
+GitOps does on every sync, keeps the hold.
 
 The drill's last record is
 [2026-12-27-clean-machine-restore.md](../qualification/2026-12-27-clean-machine-restore.md):

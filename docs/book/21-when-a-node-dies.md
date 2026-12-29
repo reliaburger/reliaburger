@@ -1571,15 +1571,178 @@ must keep node 1's identity directory off the cluster too.
 
 Taking node 1's name has a consequence the drill also shows. The recovered
 council still thinks node 1 is the home of whatever volume app ran there, and
-now a node of that name is alive again, with an empty disk. So the app starts
-there, on a new, empty volume. Nothing is lost (the archive is still in the
-bucket) but the app is running on nothing. The drill's `cr-one` lives on node
-1 to show exactly this, and the fix is the restore you'd expect: stop it,
-restore it onto its own home, and apply it again. The empty volume is kept
-aside as an orphan rather than deleted. Apps whose homes were node 2 and node
-3 are the other case: those names never come back, so the council keeps them
-waiting, and `relish snapshot restore --node-is-off` releases each one onto a
-new node.
+now a node of that name is alive again, with an empty disk. The drill's first
+runs started the app there, on a new, empty volume. Nothing already archived
+was lost, but the app served an empty database, and anything written to it
+before the operator restored would have gone when the restore replaced the
+volume. That's issue #3309, and the next section is its fix. Apps whose homes
+were node 2 and node 3 are the other case: those names never come back, so
+the council keeps them waiting, and `relish snapshot restore --node-is-off`
+releases each one onto a new node.
+
+### Holding what the council can't vouch for
+
+The council's record says where each volume lives. After a recovery, that
+record is a claim about machines the council hasn't heard from since, and
+the claim can be wrong in exactly one dangerous way: the name is back, the
+disk isn't. Who knows which? Only the node itself. The council has no report
+of which volumes a node holds, and the volume identity that would let it
+compare (#3288, a random id in each volume's provisioning record) was still
+on its own branch when this was written.
+
+So the fix splits the work along that line. Entering a recovery epoch records
+a hold on every managed-volume app's homes, in a new field of the desired
+state:
+
+```rust
+/// The managed-volume apps a council recovery holds, each with a node
+/// that held its data (#3309). ...
+#[serde(default)]
+pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
+```
+
+A `BTreeSet` of `(AppId, NodeId)` tuples is the simplest shape that fits: a
+set because a pair is either held or it isn't, ordered so two replicas
+serialise the same state byte for byte, and tuples because Rust compares and
+orders them field by field for free (`AppId` and `NodeId` both derive `Ord`).
+In JSON it's a list of two-element arrays, which `serde` writes without help.
+
+`enter_recovery_epoch`, the function `relish council recover` already calls
+to bump the epoch, fills it from `volume_homes`, the same function the
+scheduler uses to send a stopped app back to its data:
+
+```rust
+pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<(AppId, NodeId)> {
+    desired
+        .apps
+        .iter()
+        .filter(|(app, _)| !crate::testkit::lease::valid_test_namespace(&app.namespace))
+        .flat_map(|(app, spec)| {
+            crate::cluster::orchestrate::volume_homes(desired, app, spec)
+                .into_iter()
+                .map(|node| (app.clone(), node))
+        })
+        .collect()
+}
+```
+
+`flat_map` turns each app into zero or more pairs (none for an app without a
+managed volume, one per home for the rest), and `collect` builds whatever
+collection the return type names, here the set. Doing this inside the state
+machine, rather than as a later write from the leader, means every replica
+of the recovered council holds the same apps from the first entry on.
+
+The leader then marks the assignment it hands a held node,
+`existing_volumes_only: true` on the `/v1/placements/{node}` answer, and the
+node's placement reconciler checks its own disk before it deploys:
+
+```rust
+pub fn missing_volumes(volumes_dir: &Path, assignment: &NodeAssignment) -> Vec<String> {
+    if !assignment.existing_volumes_only {
+        return Vec::new();
+    }
+    let held = crate::grill::volume::VolumeManager::new(volumes_dir)
+        .provisioned_volumes(&assignment.namespace, &assignment.name);
+    crate::bun::volume_retirement::declared_managed_volumes(&assignment.spec)
+        .into_iter()
+        .filter(|volume| !held.contains(volume))
+        .collect()
+}
+```
+
+`provisioned_volumes` reads the provisioning records Bun writes beside every
+volume it makes, the same ones a restore's switch-in writes. A machine that
+kept its disk has them, so nothing changes for it: the recovery onto the old
+machines that most recoveries are runs every app where it ran. A new machine
+under an old name has none, so it logs which volume it lacks and leaves the
+app alone. The check reads the disk, which blocks, so the reconciler runs it
+under `tokio::task::spawn_blocking`, as it does every other volume check.
+
+The hold comes off when the operator says so, and the word for that is a
+command they already know: `relish stop`. Stopping an app is taking charge
+of it, and the restore needs the app stopped anyway (it refuses to replace
+the volume of an app placed on a live node). After the stop, `relish
+snapshot restore --from ... --to node-01` and an apply bring the data back,
+or the apply alone starts the app on an empty volume, for the cache that
+never needed one. The state machine drops the app's pairs on `AppStop` and
+on delete, with `retain`, which keeps the elements its closure returns
+`true` for; `|(held, _)|` takes each tuple apart in the closure's argument,
+ignoring the node.
+
+A hold that never ended would be a trap. Picture the home that kept its
+disk: the app runs there, and months later someone adds a second
+`[[volumes]]` to it. The node, still told to start the app only on volumes
+it has, never makes the new one, so the new spec never deploys, and nothing
+says why, because the app is running. So the leader ends holds on its own.
+Each pass it proposes `VolumeHoldsReleased` for every pair whose node now
+reports the app running (proof it had the volume) or that is no longer one
+of the app's homes, because a restore, a move or a failover took the app
+somewhere else:
+
+```rust
+.filter(|(app, node)| match desired.apps.get(app) {
+    None => true,
+    Some(spec) => {
+        runs_there(app, node)
+            || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
+    }
+})
+```
+
+The state machine only removes the pairs it's given, so a release planned
+from a slightly old view can't hold anything new. On the empty machine the
+app never runs, so its hold stays until the operator acts.
+
+What about a move or failover whose target is the machine that came back
+empty? That one doesn't need the hold. Past activation, a target switches in
+the copy it received, and when there's none on disk it leaves the replica
+out of what it deploys, every poll, rather than make a volume for it. A test
+in `move_guard` pins that down for a cold move, and the failover's
+activation of a standby's cut does the same when the cut isn't there.
+
+`relish wtf` reports a held app that isn't running as the critical finding
+`volume-held-after-recovery`, and `relish inspect` adds a `Held:` line, both
+naming the held node and the two ways out. A held app that runs (its home
+kept the disk) has nothing to report.
+
+The tests in `src/cluster/volume_hold.rs` walk the three cases the issue
+named, each through the real recovery and the real placement index: a
+recovered council's app on a home with an empty volumes directory is handed
+`existing_volumes_only` and is missing its volume; the same app on a home
+where `VolumeManager` already made the volume is missing nothing; and in
+`council::state_machine`, an apply alone keeps the hold while a stop and an
+apply lift it, so the next assignment starts the app. Another follows the
+trap above to its end: a home that kept its disk runs the app, the leader's
+release clears the hold, and a spec with a second volume then deploys there.
+Each was seen failing against stubs before the code went in.
+
+### What we didn't do
+
+The issue suggested comparing the volume's identity with the one the council
+last recorded. That's the more precise check: it would also catch a node
+that kept its disk but lost one volume and remade it. It needs the identity
+on every volume, reported to the council, and the council recording it at
+every placement; the standby work adds the identity, but not yet the
+reporting. The node-side check needs none of that, and catches the case that
+happened. When the identity lands, it can tighten the hold, not replace it.
+
+We also considered the leader judging from node reports: hold the app until
+its home reports the volume. Right after a recovery, though, the leader has
+heard from nobody, and an assignment withheld from a node that hasn't
+reported yet tells a node that kept its disk to stop a healthy app. Letting
+the node decide avoids that race entirely.
+
+Daemon sets aren't held either, even with a managed volume. A daemon set
+runs a copy on every eligible node, each with its own volume, and nothing
+records a home for it: the scheduler places it on whatever nodes exist, and
+a copy on a new node starts on a new volume by design. Its volumes are each
+node's own working state, not one database with one home. Holding it would
+keep it off every new machine until someone stopped it, which is a worse
+failure than the one it prevents.
+
+And we didn't add a flag to `relish apply` for "empty is fine". GitOps
+re-applies on every sync, and anything an apply can lift, a sync lifts
+without anyone deciding. A stop is a person's act.
 
 ### The bug only PostgreSQL had
 

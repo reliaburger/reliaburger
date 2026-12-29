@@ -118,6 +118,7 @@ async fn assignment_of(council: &CouncilNode, node: &str, app: &str) -> NodeAssi
             ordinals,
             spec: desired.apps[&web].clone(),
             held: false,
+            existing_volumes_only: false,
         });
     }
     NodeAssignments {
