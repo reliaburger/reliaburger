@@ -9015,6 +9015,142 @@ async fn every_restart_after_an_exit_records_one_restart_event() {
     agent.stop_app("web", "default").await.unwrap();
 }
 
+/// The replica `id` names, for the writer-lease tests.
+fn replica_of(id: &InstanceId) -> crate::moves::Replica {
+    let identity = crate::grill::InstanceIdentity::parse(&id.0).unwrap();
+    crate::moves::Replica {
+        app: crate::meat::types::AppId::new(&identity.app, &identity.namespace),
+        ordinal: identity.ordinal,
+    }
+}
+
+/// #3351: a home cut off from the cluster loses its replica's writer
+/// lease, and its owner stops the app. Bun mustn't start it again without
+/// one, and those refused starts aren't restarts: counted as restarts,
+/// `relish wtf` called a healthy failover a crash loop and advised a
+/// rollback. The instance waits, stopped, recorded once, and starts (one
+/// real restart) as soon as a leader grants the lease again.
+#[tokio::test]
+async fn a_start_the_writer_lease_refuses_waits_and_is_no_restart() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    agent
+        .supervisor
+        .get_instance_mut(&id)
+        .unwrap()
+        .oci_spec
+        .as_mut()
+        .unwrap()
+        .writer_lease = true;
+    let count = |events: &crate::bun::events::EventStore, kind, rule: Option<&str>| {
+        events
+            .recent(100, None, None)
+            .iter()
+            .filter(|event| event.kind == kind)
+            .filter(|event| {
+                rule.is_none_or(|rule| event.details.get("rule").map(String::as_str) == Some(rule))
+            })
+            .count()
+    };
+
+    // The lease ran out and the owner stopped the app. This node's book
+    // holds no lease for it.
+    grill.set_state(&id, ContainerState::Stopped);
+    agent.check_apps().await;
+    for _ in 0..3 {
+        if let Some(instance) = agent.supervisor.get_instance_mut(&id) {
+            instance.last_restart = Some(Instant::now() - std::time::Duration::from_secs(600));
+        }
+        agent.drive_pending_restarts_to_completion().await;
+    }
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Stopped);
+    assert_eq!(instance.restart_count, 0);
+    assert!(instance.retry_pending);
+    {
+        let events = events.read().await;
+        assert_eq!(
+            count(&events, crate::bun::events::EventKind::Restart, None),
+            0
+        );
+        assert_eq!(
+            count(
+                &events,
+                crate::bun::events::EventKind::Stop,
+                Some("restart.awaits_writer_lease")
+            ),
+            1
+        );
+    }
+
+    // A leader grants it again: the instance starts, one real restart.
+    let replica = replica_of(&id);
+    let book = crate::moves::writer_lease::book();
+    let now = crate::onion::lease::boot_clock_ns();
+    book.place(
+        &std::collections::BTreeMap::from([(replica.clone(), 0)]),
+        now,
+    );
+    book.grant(&replica, 0, now).unwrap();
+    agent.drive_pending_restarts_to_completion().await;
+    agent.drive_pending_restarts_to_completion().await;
+    let instance = agent.supervisor.get_instance(&id).unwrap();
+    assert_eq!(instance.state, ContainerState::Running);
+    assert_eq!(instance.restart_count, 1);
+    assert_eq!(
+        count(
+            &*events.read().await,
+            crate::bun::events::EventKind::Restart,
+            None
+        ),
+        1
+    );
+    agent.stop_app("web", "default").await.unwrap();
+}
+
+/// #3352: when a cut-off home's writer lease runs out, its owner stops the
+/// app on its own, and Bun says so then, in its log and on the timeline,
+/// not when the link comes back.
+#[tokio::test]
+async fn a_writer_lease_that_runs_out_is_recorded_when_it_does() {
+    let (mut agent, _, _, _) = test_agent_with_grill();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    let lease = crate::moves::writer_lease::WriterLease {
+        epoch: 0,
+        expires_ns: crate::onion::lease::boot_clock_ns() + 9_000_000_000,
+        recovery_epoch: 0,
+    };
+    agent
+        .push_writer_leases(vec![crate::moves::writer_lease::LeasePush::Lapsed {
+            replica: replica_of(&id),
+            lease,
+        }])
+        .await;
+    let recorded = events.read().await.recent(100, None, None);
+    let stops = recorded
+        .iter()
+        .filter(|event| event.kind == crate::bun::events::EventKind::Stop)
+        .collect::<Vec<_>>();
+    assert_eq!(stops.len(), 1, "{recorded:?}");
+    assert!(stops[0].message.contains(&id.0), "{}", stops[0].message);
+    assert!(
+        stops[0].message.contains("writer lease"),
+        "{}",
+        stops[0].message
+    );
+    agent.stop_app("web", "default").await.unwrap();
+}
+
 /// An exit that finds the restart budget spent fails the instance and says
 /// so, as a restart that waited out its backoff does.
 #[tokio::test]

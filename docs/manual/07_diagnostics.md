@@ -12,7 +12,10 @@ It doesn't just list problems. It links a crashloop to the recent deploy and
 the error log line behind it. A crashloop is three `restart` events for one
 app inside 15 minutes; Bun records one for every restart, so `relish events`
 shows the same history `wtf` read. A high lifetime restart count in
-`relish apps` on its own isn't one.
+`relish apps` on its own isn't one, and nor is an app with a standby that
+waits for its writer lease on a node cut off from the leader: the node
+doesn't try to start it without one, so it records no restarts
+([#3351](https://github.com/reliaburger/reliaburger/issues/3351)).
 
 You only need to reach one node. `wtf`, `inspect`, `path`, `test`, `exec` and
 `port-forward` send every per-node request through the node you're connected to
@@ -878,6 +881,7 @@ have no node.
 | `placement.move_no_target` | A drain should move a volume replica cold and no node can take it, so it stays and the drain waits. The evidence gives the leader's reason; recorded once per wait. A replica that has a node to go to and waits for its app's budget, a rollout or another relocation isn't recorded here: `relish drain status` says why it has no move yet |
 | `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |
+| `restart.awaits_writer_lease` | The instance stopped, and it runs under a writer lease the node doesn't hold: the lease ran out with no leader to renew it, or the app failed over. The node doesn't start it again, and counts no restart, until a leader grants the lease. Recorded once per wait, as a `stop` event; `refusal` says why ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)) |
 | `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node withdrew it from traffic, and it went on failing for `restart_after`, so the node restarted it. The evidence names the probe, `not_ready_seconds` and `restart_after_seconds` |
 | `restart.budget_exhausted` | The instance used its whole restart budget, so the node gave up and marked it failed |
 | `restart.never_healthy` | The instance never passed its health check within its `startup_timeout` (in the evidence as `startup_timeout_seconds`), so the node stopped it and marked it failed instead of restarting it. When the node couldn't run the probe at all, `probe_error` says why |

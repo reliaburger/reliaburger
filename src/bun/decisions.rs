@@ -319,6 +319,19 @@ pub const RULES: &[DecisionRule] = &[
         evidence: RESTART_EVIDENCE,
     },
     DecisionRule {
+        id: "restart.awaits_writer_lease",
+        kind: DecisionKind::Restart,
+        meaning: "the instance's workload stopped, and it runs under a writer lease this node \
+                  doesn't hold: the lease ran out with no leader to renew it (the node is cut \
+                  off), or the app failed over to another node. The node doesn't start it \
+                  again, and doesn't count a restart, until a leader grants the lease; an app \
+                  that failed over is retired here once the node hears of it",
+        evidence: &[
+            ("instance", "the instance that waits"),
+            ("refusal", "why the node's lease book won't start it"),
+        ],
+    },
+    DecisionRule {
         id: "restart.identity_missing",
         kind: DecisionKind::Restart,
         meaning: "the instance never passed its health check during its startup grace while \

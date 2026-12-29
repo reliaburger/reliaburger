@@ -127,8 +127,9 @@ pub async fn load_recovery_epoch(book: &LeaseBook, record: &RecoveryEpochRecord)
 }
 
 /// One renewal: ask for every protected replica in `book`, apply the
-/// answer, and return what the owners must be told. Nothing to renew sends
-/// nothing.
+/// answer, and return what the owners must be told, and each lease that
+/// has run out unrenewed since the last one (#3352), answer or no answer.
+/// Nothing to renew sends nothing.
 ///
 /// An answer from a council newer than any the book has seen is acted on
 /// only once `record` holds its recovery epoch (#3313), so a Bun restarted
@@ -136,6 +137,18 @@ pub async fn load_recovery_epoch(book: &LeaseBook, record: &RecoveryEpochRecord)
 /// is dropped, as if it never came. With no record, the book alone
 /// remembers.
 pub async fn renew_once<L: RenewalLink>(
+    link: &L,
+    book: &LeaseBook,
+    record: Option<&RecoveryEpochRecord>,
+    node_name: &str,
+) -> Vec<LeasePush> {
+    let mut pushes = ask_leader(link, book, record, node_name).await;
+    pushes.extend(book.take_lapsed(boot_clock_ns()));
+    pushes
+}
+
+/// [`renew_once`]'s request and the answer's changes.
+async fn ask_leader<L: RenewalLink>(
     link: &L,
     book: &LeaseBook,
     record: Option<&RecoveryEpochRecord>,
@@ -177,11 +190,18 @@ pub async fn renew_once<L: RenewalLink>(
 /// [`RENEW_EVERY`]; a lease missing, or nothing placed yet, looks again
 /// every [`RETRY_EVERY`], so a replica placed here gets its first lease
 /// within a second, not ten. Looking at an empty book costs one lock.
+/// It never waits past the moment an owner stops a replica whose lease
+/// runs out, so that renewal reports the lapse on time (#3352).
 pub fn next_renewal(book: &LeaseBook) -> Duration {
-    if !book.renewals().is_empty() && book.all_leased(boot_clock_ns()) {
+    let now = boot_clock_ns();
+    let wait = if !book.renewals().is_empty() && book.all_leased(now) {
         RENEW_EVERY
     } else {
         RETRY_EVERY
+    };
+    match book.next_stop_ns() {
+        Some(stop) => wait.min(Duration::from_nanos(stop.saturating_sub(now))),
+        None => wait,
     }
 }
 
@@ -236,7 +256,11 @@ mod tests {
     use crate::meat::types::AppId;
     use crate::moves::Replica;
     use crate::moves::node::ReplicaGrant;
-    use crate::moves::writer_lease::{LEASE, WriterRefusal, WriterRefused};
+    use crate::moves::writer_lease::{LEASE, STOP_BUDGET, WriterRefusal, WriterRefused};
+
+    fn nanos(duration: Duration) -> u64 {
+        u64::try_from(duration.as_nanos()).unwrap()
+    }
 
     fn replica() -> Replica {
         Replica {
@@ -328,6 +352,44 @@ mod tests {
         book.place(&BTreeMap::from([(replica(), 0)]), 0);
         assert!(renew_once(&link, &book, None, "n1").await.is_empty());
         assert_eq!(next_renewal(&book), RETRY_EVERY);
+    }
+
+    /// #3352: cut off, no leader answers; the lease runs out and the
+    /// owner stops the replica on its own. The renewal that finds it so
+    /// says so once, for Bun to log then, not when the link comes back.
+    #[tokio::test]
+    async fn a_lease_that_runs_out_cut_off_is_reported_once() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(), 0)]), 0);
+        let long_ago = boot_clock_ns().saturating_sub(nanos(LEASE - STOP_BUDGET) + 1_000_000_000);
+        let lease = book.grant(&replica(), 0, long_ago).unwrap();
+        let silent = Granting {
+            silent: true,
+            ..Granting::default()
+        };
+        assert_eq!(
+            renew_once(&silent, &book, None, "n1").await,
+            vec![LeasePush::Lapsed {
+                replica: replica(),
+                lease
+            }]
+        );
+        assert!(renew_once(&silent, &book, None, "n1").await.is_empty());
+    }
+
+    /// #3352: the next renewal comes by the moment the owner stops a
+    /// replica, so the lapse is logged then, not up to ten seconds late.
+    #[tokio::test]
+    async fn the_next_renewal_comes_by_the_next_stop() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(), 0)]), 0);
+        // Granted long enough ago that its owner stops it in about 3 s.
+        let sent = boot_clock_ns().saturating_sub(nanos(LEASE - STOP_BUDGET) - 3_000_000_000);
+        book.grant(&replica(), 0, sent).unwrap();
+        assert!(book.all_leased(boot_clock_ns()));
+        let wait = next_renewal(&book);
+        assert!(wait <= Duration::from_secs(3), "{wait:?}");
+        assert!(wait >= Duration::from_secs(2), "{wait:?}");
     }
 
     #[tokio::test]

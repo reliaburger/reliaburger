@@ -1164,8 +1164,20 @@ What you'll notice:
   leader answers, normally within a second.
 - If the council loses quorum for more than about 40 seconds, every app with
   a standby stops. The home can't tell "I'm cut off" from "nobody can
-  answer", so it stops; it starts again once a leader answers. The owner's
-  journal says `the writer lease runs out in ... ms; stopping the workload`.
+  answer", so it stops; it starts again once a leader answers. Bun's
+  journal says so when it happens: `writer lease: writer lease on
+  default__db-0 runs out in 10 s and no leader has renewed it, so its owner
+  stops it now`, and `relish events` has the same line as a `stop` event.
+  The owner's own log (`owner.log` beside the workload) says `the writer
+  lease runs out in ... ms; stopping the workload`.
+- While it has no lease, the node doesn't try to start the app again: it
+  waits, stopped, and starts it as soon as a leader grants the lease. Its
+  journal says `waits for a writer lease to start again`, once, and the
+  timeline has one `stop` event with the decision
+  `restart.awaits_writer_lease`. Those waits aren't restarts: `relish apps`
+  doesn't count them and `relish wtf` doesn't call them a crash loop
+  ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)). If the
+  app failed over meanwhile, the node retires it once it hears.
 - An app with a standby needs a runtime whose workload owner can enforce the
   lease, and that stops the app if the owner itself dies: rootful `runc`,
   or `process` on a node where Bun runs as root on cgroup v2, so each host
@@ -1288,6 +1300,11 @@ the home dead aren't in it beyond that. That event is a warning, and
 critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
 `cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
 them under `failover` (`loss_bound_ms`).
+
+**While the old home is cut off but running**, it stops the app when its
+lease runs out and logs it then, and it doesn't start it again without a
+lease ([the writer lease](#the-writer-lease)). `relish wtf` run once the
+link is back finds no crash loop there: the waits aren't restarts.
 
 **When the old home comes back** it never starts the app: the leader answers
 its lease renewal with "failed over", which kills the app at once if it's
