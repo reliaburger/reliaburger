@@ -2561,6 +2561,7 @@ mod tests {
             epoch: 3,
             phase: MovePhase::ActivationAuthorised,
             restore: None,
+            failover_cut: None,
         }];
         let (cmd_tx, _asked) = remover(volumes.path().to_path_buf());
         let http = crate::cluster::ClusterHttp::plaintext();
