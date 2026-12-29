@@ -365,6 +365,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-owed-copy",
+        severities: CRITICAL,
+        meaning: "a cold move or a failover handed a managed volume to a node and its copy isn't live there, so the node won't make the volume empty and the app doesn't start there until the copy is switched in, or an operator stops the app and removes the volume to start it empty",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "move-fence-blocked",
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a node's move fence keeps its placement reconciler from acting: critical when the fence file can't be read (the node acts on no placement), a warning while the leader's answers name a council the fence has left (it follows that council after about a minute)",
@@ -654,6 +660,59 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "standby-stale",
+        severities: WARNING,
+        meaning: "an app's standby copy is older than the max_loss it states: a failover now would lose more than it accepted",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "standby-lost",
+        severities: WARNING,
+        meaning: "an app has [standby], but no node holds its copy",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "standby-seeding-slow",
+        severities: WARNING,
+        meaning: "an app's standby has been seeding its first copy for longer than its max_loss and an hour more",
+        thresholds: &[Threshold {
+            constant: "SEED_ALLOWANCE_SECS",
+            value: crate::standby::types::SEED_ALLOWANCE_SECS,
+            unit: Unit::Seconds,
+            meaning: "added to the app's max_loss: how long a first copy may take",
+        }],
+    },
+    FindingKind {
+        id: "standby-new-volume",
+        severities: WARNING,
+        meaning: "an app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "failover-needs-recovery",
+        severities: WARNING,
+        meaning: "an app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "failover-withheld",
+        severities: WARNING,
+        meaning: "an app isn't running, and the leader won't fail it over by itself (failover = \"manual\", an old or unsettled copy, a cordoned node or a standby node that can't fence it)",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-unprotected",
+        severities: WARNING,
+        meaning: "an app with one replica and a managed volume has no standby, and its node uploads no archives: the volume dies with the node",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-held-after-recovery",
+        severities: CRITICAL,
+        meaning: "after a council recovery, a managed-volume app isn't started on a home that doesn't hold its volume; `relish stop`, then restore and apply, or apply to start it empty",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-home-away",
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
@@ -684,6 +743,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "rehearsal-failed",
+        severities: WARNING,
+        meaning: "an app's last recovery rehearsal failed, so its archives may not bring it back; the finding gives the code and whether the scratch copy is gone",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "rollout-waiting",
         severities: WARNING,
         meaning: "a node out of the cluster holds a step of an app's rollout, and with it part of the rollout's budget, so the rest of the rollout waits",
@@ -699,6 +764,12 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "jobs-waiting-on-nodes",
         severities: WARNING,
         meaning: "a job run waits because every node that could run it is withheld from new work: not ready, egress enforcement degraded, retired, or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault). It names each node with its cause, and every reason a cordoned one is held for and who set it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "resilience-goal-unmet",
+        severities: WARNING,
+        meaning: "an app declares a resilience goal under `[placement]` (`survive_node_loss`, or `spread_across` a node label) that the cluster can't meet today. Each detail is one loss it doesn't come through, from the leader's placement pass run without the lost nodes: it stops serving, no survivor can take a replacement, its volume is only there, or the council loses its majority",
         thresholds: &[],
     },
     FindingKind {

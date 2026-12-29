@@ -155,6 +155,7 @@ async fn assignment_of(council: &CouncilNode, node: &str, app: &str) -> NodeAssi
             ordinals,
             spec: desired.apps[&web].clone(),
             held: false,
+            existing_volumes_only: false,
         });
     }
     NodeAssignments {
@@ -296,6 +297,7 @@ async fn a_start_that_runs_and_then_errors_is_treated_as_possibly_active() {
             ordinals: vec![0],
             spec: council.desired_state().await.apps[&web].clone(),
             held: false,
+            existing_volumes_only: false,
         }],
         ..Default::default()
     };

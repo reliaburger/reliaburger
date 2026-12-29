@@ -2101,6 +2101,15 @@ still need a person, so the lane is an afternoon with someone nearby, not a
 night. It doesn't need the quiet Studio: the machines are its own, and only
 the laptop that routes them is busy.
 
+For 0.4.2 the lane also runs the release's exit test by hand
+([#2114](https://github.com/reliaburger/reliaburger/issues/2114)): a power
+cut to the home of a PostgreSQL with a standby, the failover, the old home's
+return as the standby, a running home cut off from the cluster, and a
+restore and a rehearsal from an archive.
+[`image/lab/hardware/exit-test-0.4.2.md`](../image/lab/hardware/exit-test-0.4.2.md)
+is its run sheet, rehearsed on the QEMU lab first. The plan's question 15
+makes the Wyse run the one that gates the tag.
+
 ### Code freeze
 
 The release checklist around a freeze:
@@ -2411,6 +2420,33 @@ the real `curl … | sh` install against it on every host we advertise.
    [operations](qualification/2026-12-19-v0.4.0-operations-lane-trial.md)
    and [SSH](qualification/2026-12-19-v0.4.0-ssh-setup-lane-trial.md),
    with `--base-url`, all PASS.
+
+   From 0.4.2 a fifth lane rehearses losing every machine (#2115, the 0.4.2
+   plan's group 7). It needs Lima and an Apple-silicon Mac, but no quiet
+   host: its VMs are three quickstart nodes, about 2 GiB each.
+
+   ```sh
+   scripts/release/qualify-clean-restore.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.2-clean-restore.md
+   ```
+
+   - **Clean-machine restore** (`qualify-clean-restore.sh`): a three-node
+     quickstart cluster of the candidate, with sealed council backups and
+     volume archives every five minutes to a SeaweedFS bucket on the Mac.
+     It writes known data into a PostgreSQL, a Redis, a BusyBox tree of
+     files (a hardlink, symlinks, a sparse file, odd modes, an owner and an
+     old time) and a small app on node 1, waits for a backup and an archive
+     taken after the writes, writes once more, and powers off and deletes
+     all three VMs. On three new VMs it installs only what an operator
+     keeps (the release, the master key, the configuration and node 1's
+     identity from the bootstrap directory), runs `relish council recover
+     --from`, enrols nodes 2 and 3 under new names, restores each app with
+     `relish snapshot restore` (`--node-is-off` for the homes that are
+     gone), and checks the files byte for byte, the rows and keys by
+     checksum, and that the late writes and an app applied after the backup
+     are gone. The record times each step (list, download, restore, start,
+     first good read) and gives each volume's recovery point. About 20
+     minutes. A failure keeps the restore rows at Beta.
 
    **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
    needs a quiet host, because `relish agent patch build` is a full Rust
@@ -3045,6 +3081,85 @@ the real `curl … | sh` install against it on every host we advertise.
    check). A final owes 4 counts and 2 skipped applies
    (`feature:controller:scale`, `owner`).
 
+   0.4.2's gate adds four features for "When a node dies" (the
+   [0.4.2 plan](https://github.com/reliaburger/reliaburger/blob/main/docs/plans/2026-12-11-plan-0.4.2.md)'s group 8 and "What 0.4.2
+   adds to the gate"), all on probation in their first gate. Each checks
+   that the candidate has its feature and, if it doesn't, is dropped at
+   setup on probation with the reason (`the candidate has no standby
+   copies (0.4.2 group 3)` and so on), so the lanes run on any candidate
+   and judge only what it has. Their shared pieces are
+   [`sustained/node-loss.sh`](../scripts/release/sustained/node-loss.sh)
+   and [`node_loss.py`](../scripts/release/node_loss.py). Standby copies and
+   snapshots need Btrfs, and the quickstart's guests keep volumes on ext4,
+   so nodes 1 and 3 get a 4 GiB Btrfs loop file mounted before Bun starts
+   and `[storage] volumes` on it (a deviation the record lists); node 2
+   keeps ext4 for `soak-writer`. Their apps are applied from the lanes' own
+   manifests once the cluster runs, not from `features/NAME.toml`, so the
+   core's applies never meet syntax an older candidate refuses.
+
+   The `standby` feature (#2114) runs `soak-standby` on a node labelled
+   `soak-standby` (1 or 3), a busybox writer that appends a ledger line a
+   second to its volume, `SEQ BOOT RUN EPOCH`: the node's boot id, a nonce
+   drawn at each start, and the time, with `max_loss = "2m"`. Every settle
+   and heavy check samples its `standby` in `/v1/diagnostics/apps` and
+   `standby_stale` in the home's `/v1/alerts`. Outside fault windows the
+   copy may not stay past its window for more than 420 s, the alert must
+   fire once the copy has been past its window for 150 s, and must not
+   stay firing 150 s after it's back. Every fourth cycle from cycle 0 the
+   slot cuts the standby's TCP to the home's API port (an nftables table
+   on the standby) for 270 s, wants the alert to fire, heals it and wants
+   the alert to clear within 240 s (`feature:standby:probe`, 2 in a final,
+   1 in a fast tier). The product's `relish wtf` entries about
+   `soak-standby` are the lane's, held to the core's limits.
+
+   The `failover` feature (#2114) is the "Standby failover" fault kind. On
+   odd cycles (cycles 1, 5, … on the compressed schedule, whose ten-minute
+   cycles can't take a slot of up to half an hour every other time) its
+   slot reads the ledger's last line on `soak-standby`'s
+   home, powers the home off in a fault window, waits up to 360 s for the
+   app on another node, sums up the new home's ledger, finds the
+   failover's record in `relish move status`, powers the old home on and
+   waits up to 480 s for it to be the standby again with a current copy.
+   The checker wants the app serving within 300 s of the cut, the loss
+   (the last line the old home wrote that the new home holds, against the
+   cut) within `max_loss` and within the age the failover record gives its
+   cut, every line written before the cut was taken present, the old home
+   the standby within 420 s, and never two writers: no ledger run writes
+   after another started, runs never overlap in time, and no copy the old
+   home kept aside (`*.move-tombstone-m*`) holds a line written after its
+   failover was decided. Every check also counts the failovers the
+   cluster recorded, the core's own power-offs' too. A final owes 4
+   (`feature:failover:failover`), a fast tier 1.
+
+   The `rehearsal` feature (#632) runs `soak-vault`, a sequence file on a
+   managed volume pinned to node 1, whose snapshots node 1 uploads to the
+   `soak-volumes` bucket on the s3 feature's SeaweedFS (so it needs that
+   feature; every node's Bun gets the server's address from a systemd
+   drop-in). Every fourth cycle from cycle 2 the slot runs `relish snapshot
+   rehearse soak-vault --from s3://soak-volumes/volumes --validate ...` from
+   the Mac; the validation checks the sequence file is whole. The checker
+   wants the outcome passed, cleanup confirmed, the copy in an `rbtest-*`
+   namespace, a recovery point at most two snapshot intervals and five
+   minutes old (540 s compressed, 2,100 s full), production's instance
+   unchanged and its file not shorter, and no rehearsal in `GET
+   /v1/rehearsals` running past its lease. A final owes 2
+   (`feature:rehearsal:rehearse`), a fast tier 1. The harness runs it, not
+   a cron job: the manual's cron example needs a relish image and a
+   deployer token in a job, and makes the same API call.
+
+   The `resilience` feature (#631) compares `GET /v1/resilience`, taken
+   just before a node loss while every node is up, with what the loss did:
+   every five seconds until the node is back, each app's serving instances
+   on the other nodes and whether there's a leader. The losses are the
+   failover lane's, or, without it, the lane's own power-off of a node the
+   seed picks, for 210 s on the same cycles. An optimistic answer fails (an app
+   predicted to keep serving that had no instance in two reads in a row, a
+   replacement predicted that hadn't come after 180 s, quorum predicted and
+   no leader); a pessimistic one is recorded, since the assessment doesn't
+   know standby copies yet and calls `soak-standby` stopped every time. It
+   also applies `soak-spread` (two replicas, `survive_node_loss = true`).
+   A final owes 4 losses (`feature:resilience:loss`), a fast tier 1.
+
    Either tier also fails on a slow agent loop. Every settle and heavy check
    reads each node's `bun_agent_loop_turn_seconds` histogram from
    `/v1/metrics`, and the checker fails the tier (`agent-loop-turn`) on any
@@ -3391,7 +3506,9 @@ the real `curl … | sh` install against it on every host we advertise.
     `python3 scripts/ci/features_page.py check-closing N...` with the gate
     PR's `Fixes` numbers, and update every row that links an issue the gate
     closes on the train before the gate PR merges: `features.yml`'s
-    `closing` job refuses the gate PR otherwise. A row fix after the release
+    `closing` job refuses the gate PR otherwise. Run
+    `python3 scripts/ci/flakes_register.py check-closing N...` with the same
+    numbers for the flakes register's Open rows, which the same job checks. A row fix after the release
     goes to main directly, not to the next train
     ([#2492](https://github.com/reliaburger/reliaburger/issues/2492)).
 

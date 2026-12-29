@@ -2071,6 +2071,23 @@ it closes. The plain process runtime didn't. It spawned the command with
 `tokio::process::Command`, whose child carries on after its handle is
 dropped unless you ask otherwise, so `exec` now sets `kill_on_drop(true)`.
 
+A stop can also reach an instance that's already stopped, and then the
+hook has nowhere to run. The 0.4.1 Wyse lab saw it on every node an OS
+rollout drained: a second or two after the drain's last replica had run its
+pre-stop and exited, `bun` logged `pre_stop could not run: ... runtime exec
+admission is sealed` for it (#3216). Two paths can stop an instance again. The
+orchestrator retries a retirement whose finish failed, because the other
+nodes hadn't yet confirmed the service's backend was gone, and each retry
+began the whole app stop afresh. And Bun's own shutdown, for the reboot,
+stops every instance it still lists. It skips one the runtime reports
+stopped, but a runc instance whose retirement has sealed its intent record
+refuses that question too, and an unanswered state reads as "maybe
+running". Neither was
+wrong to ask the runtime again: that confirms the exit and finishes any
+cleanup. But the hook had already run once. So `instance_stop`, which builds
+the `InstanceStop` for both, leaves out the pre-stop for an instance the
+supervisor already records as `Stopped`, and logs that it did.
+
 `InstanceStop::for_policy` turns a policy into the grace and pre-stop for
 one stop, with the caller's own grace wherever the app names none. That
 keeps the old behaviour exactly: a deploy still gives an old instance its
@@ -4241,6 +4258,69 @@ test reads the handler's source to make sure both call it. While we were
 there, `?follow=true` learned to stream every node's events, as the
 dashboard's WebSocket already did; it used to stream only the node you asked.
 
+That merge is why a leader change doesn't touch a controller's stream. The
+node you ask serves it: it subscribes to its own store and opens a feed to
+every other member, `?follow=true&local=true`, reopening any feed that ends
+on its next pass, every two seconds. Nothing in it goes through the leader.
+The 0.4.1 soaks showed it: a controller on a follower never saw a leader kill
+on another node, and its stream dropped only when its own node's Bun went
+down (#3220, and the soak's side of that story is in chapter 15).
+
+Looking at it turned up one hole, though. A feed only reopens once it ends,
+and a member that loses power never ends it. TCP notices a dead peer only
+when it sends something, and a reader that only reads never does, so the
+feed would wait forever and the stream would go deaf to that member without
+a word. The fix leans on something the stream already sent: axum's `Sse`
+writes a keep-alive comment when it has nothing else to say, every 15
+seconds by default. We now set that interval by name, `FOLLOW_KEEP_ALIVE` in `bun::events`, and
+each feed treats three missed ones as death:
+
+```rust
+loop {
+    let Ok(next) = tokio::time::timeout(idle, body.next()).await else {
+        return Err(format!(
+            "node {node}: event feed silent for {}s",
+            idle.as_secs_f64()
+        ));
+    };
+    let Some(chunk) = next else {
+        return Ok(());
+    };
+    // ... decode the chunk's events and pass them on
+}
+```
+
+`tokio::time::timeout` wraps any future and gives back a `Result`: `Ok` with
+the future's own output if it finished in time, `Err(Elapsed)` if it didn't.
+`body.next()` gives an `Option`, `None` once the peer closes the stream. So
+there are two layers to peel, and `let ... else` peels each one: bind the
+pattern if it matches, or run the `else` block, which has to leave the
+function (or the loop). It reads like Go's early return on error, without
+the nesting a `match` would add. A keep-alive is a chunk like any other, so
+it resets the timer, though the decoder finds no event in it. The ended feed
+is reopened on the next pass. While the member stays gone, each attempt gives
+up after five seconds if it can't start, and the next pass tries again, so
+the feed is back within seconds of the member.
+
+The manual now tells controller writers the same thing: expect a keep-alive
+every 15 seconds, and treat 45 seconds of silence as a dead connection. The
+soak's own controller used to wait 600.
+
+`relish tui` had the same hole one level up. Its events view reads
+`/v1/ws/events`, a WebSocket, and the server sends nothing on it while the
+cluster is quiet, so silence proved nothing. Its logs view, on
+`/v1/ws/logs`, had it too. WebSockets have their own
+keep-alive, though: a ping frame, which the other side must answer with a
+pong. axum answers pings for us as long as the session keeps reading, and it
+does. So the TUI pings every `FOLLOW_KEEP_ALIVE` and treats `FOLLOW_IDLE`
+without any frame, pongs included, as a dead socket. One `SocketFollow::read`
+does it for both views; each passes a closure that turns a text frame into
+what its view shows (`impl FnMut(&str) -> StreamItem`, a parameter that
+takes any closure of that shape, which the compiler specialises per caller,
+like a generic, rather than calling through a pointer). Both constants now live
+in `bun::events`, beside the events they're about, so the server and the TUI
+can't drift apart.
+
 **The owner is one field.** `AppSpec` gains `owner: Option<String>`, with
 `#[serde(default, skip_serializing_if = "Option::is_none")]` so an app without
 one serialises exactly as before. Policies see the spec as JSON, so they got
@@ -4912,7 +4992,7 @@ to a log and exits.
 - `the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_grace`
   sets `stop_signal = SIGINT` and traps TERM, INT and QUIT. The log must
   read `INT` alone, the exit code must be 0 (it left by itself), and the
-  stop must finish well inside its 10 s grace.
+  stop must finish in under 30 s, well inside its 45 s grace.
 - `a_workload_that_ignores_its_signal_is_killed_once_the_grace_runs_out`
   ignores SIGTERM with a 1 s grace. The stop must take at least the grace,
   and not much more, which also proves the app's grace beat the caller's
@@ -4931,6 +5011,56 @@ Those drive the in-process runtime. Two more in the integration suite,
 the same story through the production path, where every workload sits under
 its own `bun` owner process. There it's the owner, not Bun, that picks the
 signal, so only these tests prove the owner reads the spec.
+
+The first of those tests timed out once, in a full `make ci` on a loaded
+Mac on 28 December 2026, and passed alone straight after. The stop's SIGINT
+reached a shell whose trap never ran, and the stop waited out the whole 60 s
+grace, as long as nextest's limit. The workload sits in a process group of
+its own, so when nextest killed the test, the shell lived on, looping. We
+found it still running an hour later.
+
+Chasing it turned up a real bug, though not, in the end, this one. A command
+a non-interactive shell starts with `&` begins with SIGINT and SIGQUIT
+ignored, and `nohup` does the same to SIGHUP. An ignored signal stays
+ignored across `fork` and `exec`, and POSIX says a non-interactive shell
+can't trap a signal that was ignored when it started. So when we started the
+test's loop in the background of a script, every run failed the same way:
+`trap ... INT` did nothing and the SIGINT went nowhere. The leftover shell
+from the original failure, though, had its SIGINT *caught*, not ignored (on
+macOS, `sysctl` with `KERN_PROC_PID` reads a process's dispositions), so its
+trap had been installed, and a SIGINT sent to it by hand the next day ended
+it at once. The stop had sent its own SIGINT to that same pid. Under six parallel loops beside the whole library
+suite, 3 of 6,000 runs hung the same way, and a pure-shell copy of the stop
+never did. Why is still open
+([#3328](https://github.com/reliaburger/reliaburger/issues/3328)), so the
+test now asks the question itself: if the workload is still running 30 s
+into the stop, it sends a second SIGINT straight to the shell and says in
+its failure message whether that one reached the trap. Its grace is now
+45 s, so a recurrence fails the test's own assertion, with the workload
+killed, instead of a nextest timeout that leaves the shell behind.
+
+That's not only a test's problem. A Bun started as `bun ... &` from a script,
+or under `nohup`, hands the same ignored signals to every process workload,
+and an app whose `stop_signal` is one of them never sees its stop. So each
+runtime now gives the workload a clean slate before it runs it:
+`grill::stop::restore_default_stop_signals` sets every signal a stop can
+send back to its default action. The in-process runtime calls it in a
+`pre_exec` closure, and the owner's exec gate calls it just before it
+`exec`s the workload. `pre_exec` is `unsafe`, because the closure runs in
+the forked child, where another thread may have held a lock at the moment of
+the fork. Only async-signal-safe calls are allowed there, and `signal(2)` is
+one. A process that sets a signal to ignored itself, as `trap '' TERM` does,
+keeps it: the reset happens before the workload runs, not after.
+
+`a_stop_signal_bun_was_started_ignoring_still_reaches_the_workload` ignores
+all seven stop signals in the test process, then stops three workloads with
+SIGINT, SIGQUIT and SIGHUP and wants each logged.
+`an_owned_workload_gets_a_stop_signal_bun_was_started_ignoring` does the
+same through an owner and its gate with SIGQUIT. Changing a signal's
+disposition affects the whole process, which is safe here because nextest
+runs each test in a process of its own, and a guard puts the old
+disposition back when the test ends. Before the fix, both failed with an
+empty log.
 
 The wiring tests use the mock runtime and read its call log: an operator
 stop calls `exec` before `stop`, an app with no `pre_stop` never calls

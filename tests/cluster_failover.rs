@@ -267,6 +267,8 @@ impl Fixture {
             task_arrays_on_agent_budget: None,
             process_only: false,
             council_size_cap: None,
+            node_identity: None,
+            producer_release: false,
         }
     }
 }
@@ -3978,6 +3980,184 @@ async fn an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after
     fixture.root.cancel();
 }
 
+/// #3212: an OS rollout reboots every node, the leader last, and each
+/// reboot empties that node's events ring, so the rollout's own story used
+/// to vanish from `relish timeline` exactly when an operator read it back.
+/// Here the leader is killed (its reboot, as far as its memory goes) right
+/// after it tells itself to update. A survivor takes over and finishes the
+/// rollout, and the timeline, read from it, still has every node's every
+/// step: the steps are in the rollout's record in Raft, not in a ring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn an_os_rollouts_steps_outlive_the_leader_it_reboots() {
+    use reliaburger::os::rollout::{OsNodePhase, OsRolloutPhase};
+    assert!(cluster_tests_enabled());
+
+    let operator = reliaburger::sesame::token::create_token(
+        "alice",
+        reliaburger::sesame::types::ApiRole::Admin,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let bearer = operator.plaintext.as_str();
+    let mut fixture = Fixture::new();
+    let with_tasks = || NodePlacement {
+        task_arrays: true,
+        ..NodePlacement::default()
+    };
+    let mut nodes = vec![
+        fixture
+            .start_node_with(
+                390,
+                vec![],
+                true,
+                Some(operator.token.clone()),
+                with_tasks(),
+            )
+            .await,
+    ];
+    for index in 391..393 {
+        let seed = fixture.gossip(390);
+        nodes.push(
+            fixture
+                .start_node_with(
+                    index,
+                    vec![seed],
+                    true,
+                    Some(operator.token.clone()),
+                    with_tasks(),
+                )
+                .await,
+        );
+    }
+    let all = [0, 1, 2];
+    let (leader, others) = settled_roles(&nodes).await;
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    let staged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for node in &nodes {
+        tokio::spawn(reliaburger::os::rollout::run_rollout(
+            node.council.clone(),
+            FakeOsFleet {
+                council: node.council.clone(),
+                staged: staged.clone(),
+            },
+            node.name.clone(),
+            reliaburger::os::rollout::LeaderViews {
+                membership_rx: node.membership_rx.clone(),
+                aggregated_rx: node.aggregated_rx.clone(),
+                task_arrays: node.task_arrays.clone(),
+                known_members: node.known_members.clone(),
+            },
+            fixture.root.child_token(),
+        ));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rollout = reliaburger::os::rollout::plan(
+        "os-steps",
+        OS_TARGET,
+        "https://example/os-channel.json",
+        &nodes[leader].name,
+        nodes
+            .iter()
+            .map(|node| (node.name.clone(), node.name.clone(), true, OS_FROM.into()))
+            .collect(),
+        now,
+    );
+    let order: Vec<String> = rollout.nodes.iter().map(|n| n.node_id.clone()).collect();
+    assert_eq!(order[2], nodes[leader].name, "the leader goes last");
+    let response = write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        },
+    )
+    .await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+
+    // The leader tells itself to update: it "reboots", and takes its ring
+    // with it.
+    wait_until(
+        "the leader told to update itself",
+        Duration::from_secs(300),
+        async || {
+            let desired = nodes[leader].council.desired_state().await;
+            desired.os_rollout.as_ref().is_some_and(|rollout| {
+                rollout.nodes[2].phase == OsNodePhase::Updating
+                    || rollout.phase != OsRolloutPhase::Running
+            })
+        },
+    )
+    .await;
+    kill(&nodes[leader]).await;
+
+    let survivor = wait_for_leader(&nodes, &others, Duration::from_secs(60)).await;
+    wait_until(
+        "the rollout finished by the new leader",
+        Duration::from_secs(120),
+        async || {
+            let desired = nodes[survivor].council.desired_state().await;
+            desired.os_rollout.is_none()
+                && desired
+                    .os_rollout_history
+                    .last()
+                    .is_some_and(|ended| ended.rollout_id == "os-steps")
+        },
+    )
+    .await;
+    let desired = nodes[survivor].council.desired_state().await;
+    let ended = desired.os_rollout_history.last().unwrap();
+    assert_eq!(ended.phase, OsRolloutPhase::Completed, "{ended:?}");
+
+    let entries = cluster_timeline(&nodes[survivor], Some(bearer)).await;
+    // The first node's drain started under the old leader, which recorded
+    // it in its own ring: that's gone.
+    assert_eq!(
+        drain_changes(&entries, &order[0], "started"),
+        0,
+        "the old leader's ring should be gone with it"
+    );
+    let steps: Vec<(Option<&str>, &str)> = entries
+        .iter()
+        .rev()
+        .filter(|entry| entry.kind == "os_rollout")
+        .map(|entry| {
+            assert_eq!(
+                entry.details.get("rollout").map(String::as_str),
+                Some("os-steps")
+            );
+            (entry.node.as_deref(), entry.details["change"].as_str())
+        })
+        .collect();
+    let mut wanted = vec![(None, "started")];
+    for node in &order {
+        for change in ["draining", "updating", "back"] {
+            wanted.push((Some(node.as_str()), change));
+        }
+    }
+    wanted.push((None, "completed"));
+    assert_eq!(steps, wanted, "every step of every node, in order");
+    fixture.root.cancel();
+}
+
 /// The drain on `node` as `leader` answers it: from its desired state and
 /// the drained node's fresh report, as the API's status route does. These
 /// nodes have no task executor, so they run no job chunks; the task-array
@@ -6523,4 +6703,146 @@ async fn a_failover_address_has_one_holder_through_crashes_handovers_and_a_leade
     );
     let next = address_generation(&nodes, &alive).await;
     assert!(next > generation, "generation {next} after {generation}");
+}
+
+/// How long after a leader change a controller's event stream must carry
+/// events again: the soak's bound for your own controllers (#3220).
+const EVENT_STREAM_RESUME: Duration = Duration::from_secs(120);
+
+/// Follow `node`'s `/v1/events?follow=true` the way a controller does: each
+/// event's message arrives on the channel, and `None` once the stream ends.
+fn follow_events(node: &WiredNode) -> tokio::sync::mpsc::UnboundedReceiver<Option<String>> {
+    use futures_util::StreamExt as _;
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let url = format!("http://127.0.0.1:{}/v1/events?follow=true", node.api_port);
+    tokio::spawn(async move {
+        let response = reqwest::Client::new()
+            .get(url)
+            .send()
+            .await
+            .expect("the event stream opens");
+        assert!(response.status().is_success(), "{}", response.status());
+        let mut decoder = reliaburger::ketchup::sse::SseDecoder::default();
+        let mut body = response.bytes_stream();
+        while let Some(Ok(chunk)) = body.next().await {
+            for frame in decoder.push(&chunk) {
+                if let Ok(event) =
+                    serde_json::from_str::<reliaburger::bun::events::ClusterEvent>(&frame.data)
+                    && sender.send(Some(event.message)).is_err()
+                {
+                    return;
+                }
+            }
+        }
+        let _ = sender.send(None);
+    });
+    receiver
+}
+
+/// Record an event on `node` whose message is `marker`.
+async fn record_marker(node: &WiredNode, marker: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    node.event_store.write().await.record(
+        now,
+        reliaburger::bun::events::EventKind::Operation,
+        reliaburger::bun::events::EventSeverity::Info,
+        None,
+        None,
+        None,
+        marker.to_string(),
+    );
+}
+
+/// Read `stream` until every one of `markers` has arrived, by `deadline`.
+/// The error names what's missing, or that the stream ended.
+async fn wait_for_markers(
+    stream: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+    markers: &[&str],
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let mut missing: BTreeSet<&str> = markers.iter().copied().collect();
+    while !missing.is_empty() {
+        match tokio::time::timeout_at(deadline, stream.recv()).await {
+            Ok(Some(Some(message))) => {
+                missing.remove(message.as_str());
+            }
+            Ok(Some(None) | None) => {
+                return Err(format!(
+                    "the event stream ended; still waiting for {missing:?}"
+                ));
+            }
+            Err(_) => return Err(format!("the event stream didn't carry {missing:?} in time")),
+        }
+    }
+    Ok(())
+}
+
+/// #3220: a controller follows `/v1/events?follow=true` on the node it runs
+/// on, which merges every member's events. A leader change must leave that
+/// stream carrying every survivor's events, within the soak's bound and
+/// without the controller having to open it again: the node it asked serves
+/// it, not the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let mut fixture = Fixture::new();
+    let mut nodes = vec![fixture.start_node(100, vec![], true, None).await];
+    for index in 101..103 {
+        let seed = fixture.gossip(100);
+        nodes.push(fixture.start_node(index, vec![seed], true, None).await);
+    }
+    let (leader, [watcher, other]) = settled_roles(&nodes).await;
+    let mut stream = follow_events(&nodes[watcher]);
+
+    // Every member's feed is open before the kill. The stream opens its
+    // members' feeds on its first pass and an event recorded before a feed
+    // opens isn't sent, so record a fresh pair until one lands whole.
+    wait_until(
+        "the stream carries every member's events",
+        Duration::from_secs(30),
+        async || {
+            record_marker(&nodes[leader], "before-leader").await;
+            record_marker(&nodes[other], "before-other").await;
+            let within = tokio::time::Instant::now() + Duration::from_secs(3);
+            match wait_for_markers(&mut stream, &["before-leader", "before-other"], within).await {
+                Ok(()) => true,
+                Err(error) if error.contains("ended") => panic!("{error}"),
+                Err(_) => false,
+            }
+        },
+    )
+    .await;
+
+    let killed_at = tokio::time::Instant::now();
+    kill(&nodes[leader]).await;
+    let new_leader = wait_for_leader(&nodes, &[watcher, other], Duration::from_secs(90)).await;
+    eprintln!(
+        "{} took over from {} in {:?}",
+        nodes[new_leader].name,
+        nodes[leader].name,
+        killed_at.elapsed()
+    );
+    record_marker(&nodes[other], "after-other").await;
+    record_marker(&nodes[watcher], "after-watcher").await;
+    wait_for_markers(
+        &mut stream,
+        &["after-other", "after-watcher"],
+        killed_at + EVENT_STREAM_RESUME,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    eprintln!(
+        "the same stream carried both survivors' events {:?} after the kill",
+        killed_at.elapsed()
+    );
+
+    fixture.root.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
 }

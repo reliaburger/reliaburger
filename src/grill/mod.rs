@@ -5,6 +5,7 @@
 /// port allocation, cgroup configuration, and OCI spec generation.
 #[cfg(target_os = "macos")]
 pub mod apple;
+pub mod archive;
 pub mod btrfs;
 mod bundle;
 pub mod capture;
@@ -333,6 +334,12 @@ pub enum GrillError {
 
     #[error("image pull failed: {0}")]
     ImagePull(image::ImageError),
+    /// The instance's writer lease (#2114) couldn't be extended or ended.
+    #[error("container {instance} writer lease: {reason}")]
+    WriterLease {
+        instance: InstanceId,
+        reason: String,
+    },
 }
 
 crate::error_chain::cause_from!(
@@ -640,6 +647,34 @@ pub trait Grill: Send + Sync {
         std::future::ready(Ok(None))
     }
 
+    /// Extend a running instance's writer lease (#2114) to `lease`'s expiry
+    /// on the boot clock, for the epoch the instance runs at. Returns the expiry its workload owner now holds,
+    /// which never moves earlier. A runtime whose owner can't enforce a
+    /// lease refuses.
+    fn renew_writer_lease(
+        &self,
+        instance: &InstanceId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> impl std::future::Future<Output = Result<u64, GrillError>> + Send {
+        let _ = lease;
+        std::future::ready(Err(GrillError::WriterLease {
+            instance: instance.clone(),
+            reason: "this runtime can't enforce a writer lease".into(),
+        }))
+    }
+
+    /// End a running instance's writer lease now (#2114): its workload
+    /// owner kills it, and no later grant revives the lease.
+    fn revoke_writer_lease(
+        &self,
+        instance: &InstanceId,
+    ) -> impl std::future::Future<Output = Result<(), GrillError>> + Send {
+        std::future::ready(Err(GrillError::WriterLease {
+            instance: instance.clone(),
+            reason: "this runtime can't enforce a writer lease".into(),
+        }))
+    }
+
     /// Identities this runtime keeps metadata for although no backend has a
     /// launch for them, so nothing they record can still run. Candidates for
     /// [`Grill::forget_retired`] at startup; most runtimes have none.
@@ -728,6 +763,19 @@ pub trait Grill: Send + Sync {
     /// can. The default declines: the process runtime has no namespace to
     /// share, and an Apple Container VM has its own network stack.
     fn shares_network_namespaces(&self) -> bool {
+        false
+    }
+    /// Whether this runtime can run an app with a standby (#3284): its
+    /// workload owner enforces the app's writer lease (#2114), and the app
+    /// dies with its owner, so an owner the OOM killer took can't leave it
+    /// writing past its lease. Rootful runc's guardian kills the
+    /// container's cgroup (#3269), and an owned host process on rootful
+    /// cgroup v2 Linux runs in a cgroup the guardian empties the same way.
+    /// The default declines: rootless runc has no cgroup to kill, Apple
+    /// Container has no workload owner, and a host process outside a
+    /// cgroup of its own has only the parent-death signal, which misses its
+    /// children.
+    fn enforces_writer_lease(&self) -> bool {
         false
     }
     /// Per-workload enforcement: whether this workload's process will run in
@@ -1041,6 +1089,17 @@ impl Grill for AnyGrill {
         self.runtime_kind() == kind
     }
     async fn create(&self, instance: &InstanceId, spec: &OciSpec) -> Result<(), GrillError> {
+        // Apple Container has no workload owner to enforce a writer lease
+        // (#2114), so it can't run an app with a standby.
+        #[cfg(target_os = "macos")]
+        if spec.writer_lease && matches!(self, AnyGrill::Apple(_)) {
+            return Err(GrillError::StartFailed {
+                instance: instance.clone(),
+                reason: "an app with a standby needs a runtime whose workload owner enforces \
+                         its writer lease; Apple Container has none"
+                    .into(),
+            });
+        }
         match self {
             AnyGrill::Process(g) => g.create(instance, spec).await,
             #[cfg(target_os = "linux")]
@@ -1061,6 +1120,34 @@ impl Grill for AnyGrill {
             AnyGrill::Mixed(g) => g.start(instance).await,
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(g) => g.start(instance).await,
+        }
+    }
+
+    async fn renew_writer_lease(
+        &self,
+        instance: &InstanceId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> Result<u64, GrillError> {
+        match self {
+            AnyGrill::Process(g) => g.renew_writer_lease(instance, lease).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.renew_writer_lease(instance, lease).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.renew_writer_lease(instance, lease).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.renew_writer_lease(instance, lease).await,
+        }
+    }
+
+    async fn revoke_writer_lease(&self, instance: &InstanceId) -> Result<(), GrillError> {
+        match self {
+            AnyGrill::Process(g) => g.revoke_writer_lease(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.revoke_writer_lease(instance).await,
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.revoke_writer_lease(instance).await,
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(g) => g.revoke_writer_lease(instance).await,
         }
     }
 
@@ -1293,6 +1380,17 @@ impl Grill for AnyGrill {
             AnyGrill::Runc(g) => g.shares_network_namespaces(),
             #[cfg(target_os = "linux")]
             AnyGrill::Mixed(g) => g.shares_network_namespaces(),
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(_) => false,
+        }
+    }
+    fn enforces_writer_lease(&self) -> bool {
+        match self {
+            AnyGrill::Process(g) => g.enforces_writer_lease(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.enforces_writer_lease(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.enforces_writer_lease(),
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(_) => false,
         }

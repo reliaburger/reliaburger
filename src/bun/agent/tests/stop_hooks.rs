@@ -25,6 +25,7 @@ fn workload(script: &str, stop: StopPolicy) -> OciSpec {
         reusable_executor: false,
         host_process: true,
         initialiser: false,
+        writer_lease: false,
         root: OciRoot {
             path: crate::grill::oci::HOST_ROOT.into(),
             readonly: false,
@@ -101,8 +102,11 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     let policy = StopPolicy {
         signal: Some(StopSignal::Int),
         // Far past the bound below, so a busy host can't blur a stop that
-        // waited out its grace with one that didn't (#2955).
-        grace: Some(Duration::from_secs(60)),
+        // waited out its grace with one that didn't (#2955), and short of
+        // nextest's 60 s limit, so a signal that never arrives fails the
+        // assertions below and the kill reaps the workload. At 60 s the test
+        // timed out instead, and the workload outlived it.
+        grace: Some(Duration::from_secs(45)),
         pre_stop: None,
     };
     started(
@@ -113,16 +117,26 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     )
     .await;
 
+    let pid = grill
+        .pid(&id)
+        .await
+        .unwrap()
+        .expect("a running workload has a pid");
     let begun = Instant::now();
     let stop = InstanceStop::for_policy(Some(&policy), Duration::from_secs(30));
-    stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
-        .await
-        .unwrap();
+    let (stopped, second_signal) = tokio::join!(
+        stop_runtime_instance(&grill, &id, &stop, CONFIRMATION),
+        second_signal_after(&grill, &id, pid, &log, Duration::from_secs(30)),
+    );
+    stopped.unwrap();
 
     assert!(
         begun.elapsed() < Duration::from_secs(30),
-        "a workload that exits on its signal mustn't wait out the grace: {:?}",
-        begun.elapsed()
+        "a workload that exits on its signal mustn't wait out the grace: took {:?}, \
+         logged {:?}, exit code {:?}; {second_signal}",
+        begun.elapsed(),
+        lines(&log),
+        grill.exit_code(&id).await.unwrap(),
     );
     assert_eq!(lines(&log), ["INT"], "SIGINT, not SIGTERM, must arrive");
     assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
@@ -131,6 +145,117 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
         Some(0),
         "it exited by itself, not by the kill"
     );
+}
+
+/// What a second SIGINT, sent straight to the workload once `after` has
+/// passed with it still running, did. It says whether a stop that hung lost
+/// its signal (the second one ends it) or reached a shell that can't act on
+/// it (#3328). Nothing is sent once the workload has stopped.
+async fn second_signal_after(
+    grill: &ProcessGrill,
+    id: &InstanceId,
+    pid: u32,
+    log: &Path,
+    after: Duration,
+) -> String {
+    let deadline = Instant::now() + after;
+    while Instant::now() < deadline {
+        if grill.state(id).await.unwrap() == ContainerState::Stopped {
+            return "no second SIGINT was needed".into();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let shell = nix::unistd::Pid::from_raw(pid as i32);
+    // The stop may reap it in between; then there's nothing to signal.
+    if nix::sys::signal::kill(shell, nix::sys::signal::Signal::SIGINT).is_err() {
+        return "the workload exited as the second SIGINT was sent".into();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !lines(log).is_empty() {
+            return format!(
+                "a second SIGINT sent {after:?} in reached its trap, which logged {:?}",
+                lines(log)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    format!("a second SIGINT sent {after:?} in didn't reach its trap within 5 s either")
+}
+
+/// Sets the listed signals to be ignored by this test process, and puts back
+/// what they were when dropped. Nextest runs every test in a process of its
+/// own, so no other test's children see the change.
+struct Ignoring(Vec<(nix::sys::signal::Signal, nix::sys::signal::SigHandler)>);
+
+impl Ignoring {
+    fn signals(signals: &[StopSignal]) -> Self {
+        use nix::sys::signal::{SigHandler, signal};
+        Self(
+            signals
+                .iter()
+                .map(|stop| {
+                    let number = stop.to_nix();
+                    // SAFETY: SIG_IGN installs no handler, so no code runs
+                    // when the signal arrives; the previous disposition is
+                    // kept and put back on drop.
+                    let previous = unsafe { signal(number, SigHandler::SigIgn) }.unwrap();
+                    (number, previous)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for Ignoring {
+    fn drop(&mut self) {
+        for (number, previous) in &self.0 {
+            // SAFETY: puts back the disposition `signals` found, which this
+            // process had before the test changed it.
+            unsafe { nix::sys::signal::signal(*number, *previous) }.unwrap();
+        }
+    }
+}
+
+/// A Bun started in the background of a script (`bun … &`, or a `make ci`
+/// run the same way) inherits SIGINT and SIGQUIT ignored, and `nohup`
+/// ignores SIGHUP. Ignored signals stay ignored across `exec`, and a
+/// non-interactive shell can't trap a signal it was started ignoring, so
+/// the workload never saw its stop signal and every stop waited out the
+/// grace. That's how
+/// `the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_grace`
+/// timed out in a backgrounded `make ci` (28 Dec 2026).
+#[tokio::test]
+async fn a_stop_signal_bun_was_started_ignoring_still_reaches_the_workload() {
+    let _ignoring = Ignoring::signals(&StopSignal::ALL);
+    for signal in [StopSignal::Int, StopSignal::Quit, StopSignal::Hup] {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
+        let grill = ProcessGrill::new();
+        let id = InstanceId("default__inherited-0".into());
+        let policy = StopPolicy {
+            signal: Some(signal),
+            grace: Some(Duration::from_secs(20)),
+            pre_stop: None,
+        };
+        let name = &signal.name()["SIG".len()..];
+        let script = format!(
+            "trap \"echo {name} >> {log}; exit 0\" {name}; touch {ready}; \
+             while :; do sleep 0.05; done",
+            log = log.display(),
+            ready = ready.display()
+        );
+        started(&grill, &id, &workload(&script, policy.clone()), &ready).await;
+
+        let stop = InstanceStop::for_policy(Some(&policy), Duration::from_secs(30));
+        stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
+            .await
+            .unwrap();
+
+        // Ignored, it would have been killed once the grace ran out, having
+        // logged nothing.
+        assert_eq!(lines(&log), [name], "{signal} never reached the workload");
+    }
 }
 
 /// #3162: a replica the runtime never created (a reservation a failed
@@ -356,6 +481,30 @@ async fn an_operator_stop_runs_the_pre_stop_command_before_the_signal() {
         matches!((exec, stop), (Some(exec), Some(stop)) if exec < stop),
         "pre_stop must run before the signal: {operations:?}"
     );
+}
+
+/// #3216: a second stop of an instance that's already stopped doesn't run
+/// its pre-stop command again. The orchestrator retries a retirement whose
+/// first finish failed (the producer release still waits for the other
+/// nodes), and each retry stopped the app again from the top: the exec in a
+/// container already stopped and sealed logged `pre_stop could not run`.
+/// The stop itself still goes to the runtime, which treats it as done.
+#[tokio::test]
+async fn a_second_stop_of_a_stopped_instance_runs_no_pre_stop() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, hooked_web("myapp:v1")).await);
+    let id = InstanceId("default__web-0".into());
+    agent.stop_app("web", "default").await.unwrap();
+    assert_eq!(
+        agent.supervisor.get_instance(&id).unwrap().state,
+        ContainerState::Stopped
+    );
+    let from = grill.calls().len();
+
+    agent.stop_app("web", "default").await.unwrap();
+
+    let operations = operations_on(&grill, &id, from);
+    assert!(!operations.contains(&"exec".to_string()), "{operations:?}");
 }
 
 #[tokio::test]
@@ -589,6 +738,26 @@ async fn a_node_shutdown_runs_pre_stop_and_gives_the_app_its_own_grace() {
         took >= Duration::from_secs(2) && took < Duration::from_millis(2500),
         "the app's stop_grace of 2s must be the wait: {took:?}"
     );
+}
+
+/// #3216: the node's shutdown before an OS rollout's reboot stops every
+/// instance it still lists, the last one the drain already stopped among
+/// them. It skips one the runtime reports stopped, but a runc instance
+/// whose retirement sealed its intent can't answer, as here. That one runs
+/// no pre-stop command again.
+#[tokio::test]
+async fn a_node_shutdown_runs_no_pre_stop_in_an_instance_already_stopped() {
+    let (mut agent, _tx, _shutdown, grill) = test_agent_with_grill();
+    expect_complete(&drain_deploy(&mut agent, hooked_web("myapp:v1")).await);
+    let id = InstanceId("default__web-0".into());
+    agent.stop_app("web", "default").await.unwrap();
+    grill.set_state_unavailable_times(&id, 1);
+    let from = grill.calls().len();
+
+    agent.shutdown_all().await;
+
+    let operations = operations_on(&grill, &id, from);
+    assert!(!operations.contains(&"exec".to_string()), "{operations:?}");
 }
 
 #[tokio::test]

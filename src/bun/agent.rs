@@ -123,6 +123,7 @@ mod status;
 mod status_snapshot;
 mod trace;
 mod volumes;
+mod writer_leases;
 
 use app_stop::{PendingStops, StopPurpose};
 pub use commands::{
@@ -375,32 +376,13 @@ impl InstanceStop {
     }
 }
 
-/// Drain then stop a single instance using cloneable handles, so the wait can
-/// run on a spawned deploy task instead of the command loop (M7): start the
-/// drain (new traffic is routed away; the Wrapper proxy shares this drain
-/// tracker, so the wait reflects real in-flight HTTP/WebSocket traffic), let
-/// in-flight requests finish (up to `drain_timeout`), then stop and wait for
-/// exit, killing if it overruns the grace (DEP5). Every deploy retire — the
-/// per-step rolling retire, the rolling scale-down surplus, and the blue-green
-/// bulk cut-over — funnels through here on the worker.
-async fn drain_and_stop_instance<G: Grill>(
-    drains: &crate::wrapper::draining::SharedDrains,
-    grill: &G,
-    id: &InstanceId,
-    drain_timeout: std::time::Duration,
-    stop: &InstanceStop,
-    confirmation_timeout: std::time::Duration,
-) -> Result<(), BunError> {
-    drain_instance(drains, id, drain_timeout).await;
-    stop_runtime_instance(grill, id, stop, confirmation_timeout).await
-}
-
 /// Route new ingress traffic away from `id` and wait until its in-flight
 /// requests finish, or `drain_timeout` passes.
 ///
 /// This sees only connections that come through this node's Wrapper. Other
-/// nodes connect to the backend directly; a rolling retirement waits for
-/// them separately, before the stop (#1355).
+/// nodes connect to the backend directly; a rolling retirement (#1355) and
+/// an app leaving this node (#3221) wait for them separately, before the
+/// stop.
 async fn drain_instance(
     drains: &crate::wrapper::draining::SharedDrains,
     id: &InstanceId,
@@ -832,6 +814,9 @@ pub struct BunAgent<G: Grill> {
     /// Hard per-node concurrency bound for workload connectivity traces.
     trace_slots: std::sync::Arc<tokio::sync::Semaphore>,
     volumes_dir: PathBuf,
+    /// Whether `volumes_dir` takes consistent cuts (#2114), read once when
+    /// it's set: the capability report says so on every tick.
+    volume_snapshots: bool,
     /// Where the cgroup v2 hierarchy is mounted: `/sys/fs/cgroup`, except in
     /// tests that stand a directory in for it.
     cgroup_mount: PathBuf,
@@ -1282,6 +1267,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             loop_stalls: Arc::default(),
             trace_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRACES)),
             volumes_dir: crate::config::node::StorageSection::default().volumes,
+            volume_snapshots: false,
             cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
             volume_maintenance: Default::default(),
             #[cfg(test)]
@@ -1457,6 +1443,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             loop_stalls: Arc::default(),
             trace_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRACES)),
             volumes_dir: crate::config::node::StorageSection::default().volumes,
+            volume_snapshots: false,
             cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
             volume_maintenance: Default::default(),
             #[cfg(test)]
@@ -1518,8 +1505,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .0,
             dns_faults_tx: tokio::sync::watch::channel(crate::onion::dns::DnsFaultState::default())
                 .0,
+            // Until the cluster's first view lands, a host this node has no
+            // route for may still be served elsewhere: answer 503, not 404
+            // (#3213).
             routing_table: std::sync::Arc::new(tokio::sync::RwLock::new(
-                crate::wrapper::routing::RoutingTable::new(),
+                crate::wrapper::routing::RoutingTable::awaiting_cluster_view(),
             )),
             ingress_configs: std::collections::HashMap::new(),
             cluster_ingress_configs: std::collections::HashMap::new(),
@@ -1792,6 +1782,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Set the base directory for managed volumes (`[storage] volumes`).
     /// The constructors default it; the binary overrides from config.
     pub fn set_volumes_dir(&mut self, dir: std::path::PathBuf) {
+        self.volume_snapshots = crate::grill::btrfs::takes_consistent_cuts(&dir);
         self.volumes_dir = dir;
     }
 

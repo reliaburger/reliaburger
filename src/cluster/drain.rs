@@ -888,7 +888,7 @@ impl fmt::Display for WaitingWorkload {
 /// highest ordinals). Council state doesn't say which replicas serve, so
 /// this takes the lowest ordinals: the same replicas whenever every leaving
 /// one serves, and always the same number.
-fn waiting_for_a_node(
+pub(crate) fn waiting_for_a_node(
     desired: &crate::council::types::DesiredState,
     app: &AppId,
     spec: &AppSpec,
@@ -963,6 +963,10 @@ pub struct ColdMoveWorkload {
     /// a drain or rollout relocating it), or that the leader is still to
     /// find a node for it.
     pub waiting: Option<String>,
+    /// How far the move's volumes have got, as the leader last noted it
+    /// (#3178).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<crate::moves::Transfer>,
 }
 
 /// Whether a move from a draining node still holds the drain: anything but
@@ -1016,13 +1020,19 @@ impl ColdMoveWorkload {
     }
 
     /// How far the replica has got: `move m4 to node-3 is source-fenced`
-    /// (with [`asked`](Self::asked)), or [`no_move_yet`](Self::no_move_yet).
-    /// `relish drain status` and `relish wtf` print it after the replica's
-    /// name.
+    /// (with [`asked`](Self::asked), and while its volumes are carried
+    /// how far they are: `; the source is hashing the volumes: ...`), or
+    /// [`no_move_yet`](Self::no_move_yet). `relish drain status` and
+    /// `relish wtf` print it after the replica's name.
     pub fn progress(&self) -> String {
         match (self.move_id, self.phase, &self.target) {
             (Some(id), Some(phase), Some(target)) => {
-                format!("move {id} to {target} is {phase}{}", self.asked())
+                let transfer = self
+                    .transfer
+                    .filter(|_| phase == crate::moves::MovePhase::SourceFenced)
+                    .map(|transfer| format!("; {}", transfer.describe()))
+                    .unwrap_or_default();
+                format!("move {id} to {target} is {phase}{}{transfer}", self.asked())
             }
             _ => self.no_move_yet(),
         }
@@ -1056,6 +1066,7 @@ impl ColdMoveWorkload {
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: 0,
                 council_id: String::new(),
+                restore: None,
             };
             match moves.admissible(&ask, &crate::moves::admission(desired, &ask)) {
                 Ok(()) => COLD_MOVE_FINDING_A_NODE.to_string(),
@@ -1072,6 +1083,7 @@ impl ColdMoveWorkload {
             requested_by: current.map(|record| record.requested_by.clone()),
             cause: current.map(|record| record.cause.clone()),
             waiting,
+            transfer: current.and_then(|record| record.transfer),
         }
     }
 }
@@ -1884,6 +1896,7 @@ pub fn cold_move_plan(
                     // The council keeps the first id it admits (#3099), as
                     // for a move the API proposes.
                     council_id: format!("{:032x}", rand::random::<u128>()),
+                    restore: None,
                 };
                 // Ask the council's own question first: a request it would
                 // refuse (a rollout in flight, the app's budget spent, a
@@ -1972,6 +1985,7 @@ mod tests {
             path: "/data".into(),
             source: source.map(Into::into),
             size: None,
+            holds_devices: false,
         });
         spec
     }
@@ -2030,8 +2044,12 @@ mod tests {
             requested_at_unix_ms: 200_000,
             changed_at_unix_ms: 250_000,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
             reason: None,
             stopped_in: None,
+            failover: None,
+            restore: None,
         }
     }
 
@@ -2592,6 +2610,7 @@ mod tests {
             path: "/srv".into(),
             source: Some("/srv/cache".into()),
             size: None,
+            holds_devices: false,
         });
         assert_eq!(classify(&both, cold), AppDrain::Blocked(Blocker::HostPath));
         assert_eq!(classify(&spec(r#"image = "web:1""#), cold), AppDrain::Moves);

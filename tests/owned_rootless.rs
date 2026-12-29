@@ -154,6 +154,91 @@ async fn rootless_short_job_has_network_before_its_first_instruction() {
     assert!(!root.path().join("state").join(&id.0).exists());
 }
 
+/// #3274: rootless runc takes a managed volume's `nosuid,nodev` too (a
+/// user namespace may add mount flags, never clear them), and the
+/// container sees both on the mount.
+#[tokio::test]
+#[ignore = "requires unprivileged Linux user, rootless runc, slirp4netns and static busybox; run with make test-rootless-runc"]
+async fn rootless_managed_volume_mount_is_nosuid_and_nodev() {
+    assert!(!nix::unistd::geteuid().is_root());
+    let root = tempfile::tempdir().unwrap();
+    let id = InstanceId("rootless-nosuid".into());
+    let runtime = runtime(root.path());
+    let mut spec = specification(
+        root.path(),
+        "/bin/busybox grep ' /work ' /proc/self/mounts; exit 0",
+    );
+    let work = spec
+        .mounts
+        .iter_mut()
+        .find(|mount| mount.destination == Path::new("/work"))
+        .unwrap();
+    work.options = reliaburger::grill::oci::VOLUME_MOUNT_OPTIONS
+        .iter()
+        .map(|option| option.to_string())
+        .collect();
+    runtime.create(&id, &spec).await.unwrap();
+    install_fixture(root.path(), &id);
+    runtime.start(&id).await.unwrap();
+    stopped(&runtime, &id).await;
+    let logs = runtime.logs(&id).await.unwrap();
+    assert_eq!(runtime.exit_code(&id).await.unwrap(), Some(0), "{logs}");
+    let options = logs
+        .split_whitespace()
+        .nth(3)
+        .unwrap_or_else(|| panic!("no /work mount: {logs}"));
+    let options: Vec<_> = options.split(',').collect();
+    assert!(
+        options.contains(&"nosuid") && options.contains(&"nodev"),
+        "{logs}"
+    );
+}
+
+/// #3336: rootless runc mounts a host-path volume `nosuid,nodev` too, with
+/// the options the spec builder picks for one.
+#[tokio::test]
+#[ignore = "requires unprivileged Linux user, rootless runc, slirp4netns and static busybox; run with make test-rootless-runc"]
+async fn rootless_host_path_volume_mount_is_nosuid_and_nodev() {
+    assert!(!nix::unistd::geteuid().is_root());
+    let root = tempfile::tempdir().unwrap();
+    let id = InstanceId("rootless-hostpath".into());
+    let runtime = runtime(root.path());
+    let mut spec = specification(
+        root.path(),
+        "/bin/busybox grep ' /work ' /proc/self/mounts; exit 0",
+    );
+    let work = spec
+        .mounts
+        .iter_mut()
+        .find(|mount| mount.destination == Path::new("/work"))
+        .unwrap();
+    let volume = reliaburger::config::types::VolumeSpec {
+        path: work.destination.clone(),
+        source: work.source.clone(),
+        size: None,
+        holds_devices: false,
+    };
+    work.options = reliaburger::grill::oci::volume_mount_options(&volume)
+        .iter()
+        .map(|option| option.to_string())
+        .collect();
+    runtime.create(&id, &spec).await.unwrap();
+    install_fixture(root.path(), &id);
+    runtime.start(&id).await.unwrap();
+    stopped(&runtime, &id).await;
+    let logs = runtime.logs(&id).await.unwrap();
+    assert_eq!(runtime.exit_code(&id).await.unwrap(), Some(0), "{logs}");
+    let options = logs
+        .split_whitespace()
+        .nth(3)
+        .unwrap_or_else(|| panic!("no /work mount: {logs}"));
+    let options: Vec<_> = options.split(',').collect();
+    assert!(
+        options.contains(&"nosuid") && options.contains(&"nodev"),
+        "{logs}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires unprivileged Linux user, rootless runc, slirp4netns and static busybox; run with make test-rootless-runc"]
 async fn rootless_port_and_launcher_survive_recovery_and_helper_replacement() {

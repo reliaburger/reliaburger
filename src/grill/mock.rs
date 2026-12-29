@@ -49,6 +49,9 @@ pub struct MockGrill {
     /// What `shares_network_namespaces` answers: true unless a test models
     /// a runtime that can't run sidecars (#1120).
     shares_network: Arc<AtomicBool>,
+    /// What `enforces_writer_lease` answers: true unless a test models a
+    /// runtime that can't run an app with a standby (#3284).
+    enforces_writer_lease: Arc<AtomicBool>,
     runtime_kind: Arc<Mutex<crate::grill::records::RuntimeKind>>,
     pid: Arc<Mutex<Option<u32>>>,
     /// The processes `workload_pids` names, when they differ from `pid`.
@@ -89,6 +92,9 @@ pub struct MockGrill {
     inventory_delay: Arc<Mutex<Option<std::time::Duration>>>,
     /// One launch inventory answer read before a concurrent change.
     stale_inventory: Arc<Mutex<Option<Vec<super::RuntimeLaunch>>>>,
+    /// How many of the next launch inventory reads fail, as a read that
+    /// meets a record its writer keeps replacing does (#3270).
+    failing_inventory_reads: Arc<Mutex<usize>>,
     /// Time each force-kill request takes, as `runc kill` does on a loaded host.
     kill_delay: Arc<Mutex<Option<std::time::Duration>>>,
     pid_delay: Arc<Mutex<Option<std::time::Duration>>>,
@@ -182,6 +188,7 @@ impl Default for MockGrill {
             honours_cgroup_path: Arc::default(),
             applies_runtime_knobs: Arc::default(),
             shares_network: Arc::new(AtomicBool::new(true)),
+            enforces_writer_lease: Arc::new(AtomicBool::new(true)),
             runtime_kind: Arc::new(Mutex::new(crate::grill::records::RuntimeKind::Process)),
             pid: Arc::default(),
             workload_pids: Arc::default(),
@@ -212,6 +219,7 @@ impl Default for MockGrill {
             fail_stop: Arc::default(),
             inventory_delay: Arc::default(),
             stale_inventory: Arc::default(),
+            failing_inventory_reads: Arc::default(),
             kill_delay: Arc::default(),
             pid_delay: Arc::default(),
             workload_cgroup_delay: Arc::default(),
@@ -569,6 +577,12 @@ impl MockGrill {
         self.shares_network.store(value, Ordering::SeqCst);
     }
 
+    /// Make `enforces_writer_lease()` report `value`, as rootless runc
+    /// would with `false` (#3284).
+    pub fn set_enforces_writer_lease(&self, value: bool) {
+        self.enforces_writer_lease.store(value, Ordering::SeqCst);
+    }
+
     /// Make `runtime_kind()` report `kind`, so tests can model a runc/Apple
     /// node (which enforces cgroup limits) versus the process runtime.
     #[allow(dead_code)]
@@ -684,6 +698,13 @@ impl MockGrill {
     #[allow(dead_code)]
     pub fn answer_next_inventory_with(&self, launches: Vec<super::RuntimeLaunch>) {
         *self.stale_inventory.lock().unwrap() = Some(launches);
+    }
+
+    /// Fail the next `reads` launch inventory reads, as a runtime whose
+    /// route record is being replaced too fast to read does (#3270). Later
+    /// reads answer as usual.
+    pub fn fail_next_inventory_reads(&self, reads: usize) {
+        *self.failing_inventory_reads.lock().unwrap() = reads;
     }
 
     /// Delay every pid read, as a runtime waiting on a busy lifecycle lock would.
@@ -873,6 +894,18 @@ impl super::Grill for MockGrill {
         let delay = *self.inventory_delay.lock().unwrap();
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
+        }
+        let failing = {
+            let mut left = self.failing_inventory_reads.lock().unwrap();
+            let failing = *left > 0;
+            *left = left.saturating_sub(1);
+            failing
+        };
+        if failing {
+            return Err(GrillError::StateUnavailable {
+                instance: InstanceId("inventory".into()),
+                reason: "record replaced too often while reading".into(),
+            });
         }
         if let Some(stale) = self.stale_inventory.lock().unwrap().take() {
             return Ok(Some(stale));
@@ -1196,6 +1229,10 @@ impl super::Grill for MockGrill {
 
     fn shares_network_namespaces(&self) -> bool {
         self.shares_network.load(Ordering::SeqCst)
+    }
+
+    fn enforces_writer_lease(&self) -> bool {
+        self.enforces_writer_lease.load(Ordering::SeqCst)
     }
 
     async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {

@@ -83,6 +83,9 @@ struct Seen {
     /// recovery or was released got past activation too, and by then its
     /// phase no longer says whether this leader recorded that.
     said_activated: bool,
+    /// Whether its wait for its home's writer lease has been recorded
+    /// (#2114).
+    said_lease_wait: bool,
 }
 
 /// The leader's memory of the cluster's moves between two ticks.
@@ -114,6 +117,7 @@ impl MoveObserver {
                     let seen = Seen {
                         phase: record.phase,
                         said_activated: record.phase.past_activation(),
+                        said_lease_wait: lease_until(record).is_some(),
                     };
                     (record.id, seen)
                 })
@@ -125,13 +129,23 @@ impl MoveObserver {
         let mut next = BTreeMap::new();
         for record in moves.records.values() {
             let before = seen.get(&record.id).copied();
-            if before.is_none() {
+            let mut said_activated = before.is_some_and(|before| before.said_activated);
+            if before.is_none() && record.mode == crate::moves::MoveMode::Failover {
+                // A failover is requested and activated in one entry: one
+                // event says both, with what it lost.
+                said_activated = true;
+                events.push(failover_event(record));
+            } else if before.is_none() {
                 events.push(requested_event(record));
             }
-            let mut said_activated = before.is_some_and(|before| before.said_activated);
             if !said_activated && record.phase.past_activation() {
                 said_activated = true;
                 events.push(activated_event(record));
+            }
+            let mut said_lease_wait = before.is_some_and(|before| before.said_lease_wait);
+            if !said_lease_wait && let Some(until) = lease_until(record) {
+                said_lease_wait = true;
+                events.push(lease_wait_event(record, until));
             }
             if before.is_none_or(|before| before.phase != record.phase) {
                 events.extend(ending_event(record));
@@ -141,6 +155,7 @@ impl MoveObserver {
                 Seen {
                     phase: record.phase,
                     said_activated,
+                    said_lease_wait,
                 },
             );
         }
@@ -192,7 +207,10 @@ fn clipped(reason: &str) -> String {
 fn asked_by(record: &MoveRecord) -> String {
     match &record.cause {
         MoveCause::Drain { node } => format!("the drain of {node}"),
-        MoveCause::Operator => record.requested_by.clone(),
+        MoveCause::Failover { automatic: true } => "the leader".to_string(),
+        MoveCause::Operator | MoveCause::Failover { automatic: false } => {
+            record.requested_by.clone()
+        }
     }
 }
 
@@ -226,7 +244,29 @@ fn life_details(change: &str, record: &MoveRecord) -> BTreeMap<String, String> {
     if let Some(phase) = record.stopped_in {
         details.insert("stopped_in".to_string(), phase.as_str().to_string());
     }
+    if let Some(restore) = &record.restore {
+        details.insert("mode".to_string(), "restore".to_string());
+        details.insert("from".to_string(), clipped(&restore.from));
+        if let Some(failure) = &restore.failure {
+            details.insert("failure".to_string(), failure.clone());
+        }
+        if let Some(off) = &restore.home_off {
+            details.insert("node_is_off".to_string(), off.clone());
+        }
+        if restore.app_stopped {
+            details.insert("app_stopped".to_string(), "true".to_string());
+        }
+    }
     details
+}
+
+/// What a move is called in its events: a restore is one too (#2115).
+fn noun(record: &MoveRecord) -> &'static str {
+    if record.is_restore() {
+        "restore"
+    } else {
+        "move"
+    }
 }
 
 fn life_event(
@@ -257,14 +297,33 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
         (true, 0 | 1) => ", with its volume".to_string(),
         (true, several) => format!(", with its {several} volumes"),
     };
-    let message = format!(
-        "move {} requested by {}: {} from {} to {}, cold{volumes}",
-        record.id,
-        asked_by(record),
-        replica_name(&record.replica),
-        record.source,
-        record.target,
-    );
+    let message = match &record.restore {
+        Some(restore) => format!(
+            "restore {} requested by {}: {} from the archives in {} to {}{volumes}, replacing \
+             its copy on {}{}",
+            record.id,
+            asked_by(record),
+            replica_name(&record.replica),
+            clipped(&restore.from),
+            record.target,
+            record.source,
+            restore
+                .home_off
+                .as_ref()
+                .map_or_else(String::new, |off| format!(
+                    ", on {}'s word that {off} is powered off",
+                    asked_by(record)
+                )),
+        ),
+        None => format!(
+            "move {} requested by {}: {} from {} to {}, cold{volumes}",
+            record.id,
+            asked_by(record),
+            replica_name(&record.replica),
+            record.source,
+            record.target,
+        ),
+    };
     let mut event = life_event("requested", record, EventSeverity::Info, message);
     event.details.insert(
         "phase".to_string(),
@@ -279,16 +338,80 @@ fn requested_event(record: &MoveRecord) -> MoveEvent {
     event
 }
 
-/// The one-way door: the replica is the target's.
-fn activated_event(record: &MoveRecord) -> MoveEvent {
-    let message = format!(
-        "move {} activated: {} is {}'s now, which starts it; {} stopped and fenced it, and the \
-         move can't be cancelled any more",
+/// A failover (#2114): who decided it, where the replica went, the cut it
+/// started from, how old that was, and the window the app stated, so the
+/// timeline says how much was lost and whether the promise held.
+fn failover_event(record: &MoveRecord) -> MoveEvent {
+    let mut message = format!(
+        "move {} failed {} over from {} to {}, decided by {}",
         record.id,
         replica_name(&record.replica),
-        record.target,
         record.source,
+        record.target,
+        asked_by(record),
     );
+    let mut details = BTreeMap::new();
+    let mut severity = EventSeverity::Warning;
+    if let Some(facts) = &record.failover {
+        let age = facts.cut_age_ms / 1000;
+        let lost = facts.loss_bound_ms / 1000;
+        let window = facts.max_loss_ms / 1000;
+        message.push_str(&format!(
+            ": it starts from cut {}, taken {} before; the writes {} took in up to {} after \
+             that cut (to its last word to the leader, and under its last lease after) are on \
+             its copy, kept aside, and not on {}; the app's max_loss is {}",
+            facts.cut.name,
+            duration_words(age),
+            record.source,
+            duration_words(lost),
+            record.target,
+            duration_words(window),
+        ));
+        if facts.over_window() {
+            message.push_str(", and the loss is past it");
+            severity = EventSeverity::Critical;
+        }
+        details.insert("cut".to_string(), facts.cut.name.clone());
+        details.insert(
+            "cut_taken_at_unix_ms".to_string(),
+            facts.cut.taken_at_unix_ms.to_string(),
+        );
+        details.insert("lost_ms".to_string(), facts.loss_bound_ms.to_string());
+        details.insert("cut_age_ms".to_string(), facts.cut_age_ms.to_string());
+        details.insert("max_loss_ms".to_string(), facts.max_loss_ms.to_string());
+        if let Some(dead) = facts.home_dead_for_ms {
+            details.insert("home_dead_for_ms".to_string(), dead.to_string());
+        }
+    }
+    let mut event = life_event("failed_over", record, severity, message);
+    event.details.extend(details);
+    event.details.insert(
+        "phase".to_string(),
+        MovePhase::ActivationAuthorised.as_str().to_string(),
+    );
+    event
+}
+
+/// The one-way door: the replica is the target's.
+fn activated_event(record: &MoveRecord) -> MoveEvent {
+    let message = if record.is_restore() {
+        format!(
+            "restore {} activated: {} is {}'s now, on the archive's data, which starts it; the \
+             restore can't be cancelled any more",
+            record.id,
+            replica_name(&record.replica),
+            record.target,
+        )
+    } else {
+        format!(
+            "move {} activated: {} is {}'s now, which starts it; {} stopped and fenced it, and \
+             the move can't be cancelled any more",
+            record.id,
+            replica_name(&record.replica),
+            record.target,
+            record.source,
+        )
+    };
     let mut event = life_event("activated", record, EventSeverity::Info, message);
     event.details.insert(
         "phase".to_string(),
@@ -297,6 +420,29 @@ fn activated_event(record: &MoveRecord) -> MoveEvent {
     // How it ended is the ending's to say.
     event.details.remove("reason");
     event.details.remove("stopped_in");
+    event
+}
+
+/// When a restore's wait for its home's writer lease ends, if the leader
+/// has noted one (#2114).
+fn lease_until(record: &MoveRecord) -> Option<u64> {
+    record.restore.as_ref()?.writer_lease_until_unix_ms
+}
+
+/// A restore that skips its home's fence waits for the home's writer
+/// lease before it activates (#2114).
+fn lease_wait_event(record: &MoveRecord, until_unix_ms: u64) -> MoveEvent {
+    let message = format!(
+        "restore {} waits for {home}'s writer lease to run out before it activates: {home} was \
+         stated off, and a node that's only cut off runs {} until its lease does",
+        record.id,
+        replica_name(&record.replica),
+        home = record.source,
+    );
+    let mut event = life_event("lease_wait", record, EventSeverity::Info, message);
+    event
+        .details
+        .insert("lease_until_unix_ms".to_string(), until_unix_ms.to_string());
     event
 }
 
@@ -319,11 +465,22 @@ fn ending_event(record: &MoveRecord) -> Option<MoveEvent> {
                 .changed_at_unix_ms
                 .saturating_sub(record.requested_at_unix_ms)
                 / 1000;
-            let message = format!(
-                "move {id} completed after {}: {replica} runs healthy on {}",
-                duration_words(took),
-                record.target
-            );
+            let message = if record.restore.as_ref().is_some_and(|r| r.app_stopped) {
+                format!(
+                    "restore {id} completed after {}: {replica}'s volumes are the archive's on \
+                     {}, its home; the app stays stopped until you apply it again (`relish \
+                     apply`)",
+                    duration_words(took),
+                    record.target
+                )
+            } else {
+                format!(
+                    "{} {id} completed after {}: {replica} runs healthy on {}",
+                    noun(record),
+                    duration_words(took),
+                    record.target
+                )
+            };
             let mut event = life_event("completed", record, EventSeverity::Info, message);
             event
                 .details
@@ -334,10 +491,17 @@ fn ending_event(record: &MoveRecord) -> Option<MoveEvent> {
             "cancelled",
             record,
             EventSeverity::Warning,
-            format!(
-                "move {id} cancelled{stopped}: {reason}; {replica} stays on {}",
-                record.source
-            ),
+            if record.is_restore() {
+                format!(
+                    "restore {id} cancelled{stopped}: {reason}; {replica}'s volumes stay as they \
+                     were"
+                )
+            } else {
+                format!(
+                    "move {id} cancelled{stopped}: {reason}; {replica} stays on {}",
+                    record.source
+                )
+            },
         )),
         MovePhase::RecoveryRequired => Some(life_event(
             "recovery_required",
@@ -471,8 +635,12 @@ mod tests {
             requested_at_unix_ms: 200_000,
             changed_at_unix_ms: 242_500,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
             reason: None,
             stopped_in: None,
+            failover: None,
+            restore: None,
         }
     }
 
@@ -485,6 +653,7 @@ mod tests {
                 .collect(),
             epochs: BTreeMap::new(),
             council_id: None,
+            failed_over: BTreeMap::new(),
         }
     }
 
@@ -500,6 +669,210 @@ mod tests {
             .iter()
             .map(|event| event.details[CHANGE_KEY].as_str())
             .collect()
+    }
+
+    /// #2114: a failover is one event, a warning, that says the cut it
+    /// started from, what that lost and the window; past the window it's
+    /// critical. It then completes like any move.
+    #[test]
+    fn a_failover_is_one_event_that_says_what_it_lost() {
+        let mut failover = record(4, MovePhase::ActivationAuthorised);
+        failover.mode = MoveMode::Failover;
+        failover.cause = MoveCause::Failover { automatic: true };
+        failover.failover = Some(crate::moves::types::FailoverFacts {
+            cut: crate::standby::StandbyCut {
+                name: "g3-7".into(),
+                sequence: 7,
+                taken_at_unix_ms: 1_000,
+                recorded_at_unix_ms: 1_500,
+                epoch: 0,
+                bytes: 1,
+                volume_ids: Default::default(),
+            },
+            generation: 3,
+            automatic: true,
+            max_loss_ms: 300_000,
+            // Activated past the window, but the home stopped writing
+            // well inside it: the loss is judged up to its last contact.
+            cut_age_ms: 330_000,
+            loss_bound_ms: 130_000,
+            home_dead_for_ms: Some(125_000),
+        });
+        let mut observer = leading();
+        let events = observer.observe(&moves(std::slice::from_ref(&failover)));
+        assert_eq!(changes(&events), vec!["failed_over"]);
+        let event = &events[0];
+        assert_eq!(event.severity, EventSeverity::Warning);
+        assert!(
+            event.message.contains("decided by the leader"),
+            "{}",
+            event.message
+        );
+        assert!(
+            event.message.contains("cut g3-7, taken 5m30s before")
+                && event.message.contains("in up to 2m10s after"),
+            "{}",
+            event.message
+        );
+        assert!(
+            event.message.contains("max_loss is 5m"),
+            "{}",
+            event.message
+        );
+        assert_eq!(event.details["lost_ms"], "130000");
+        assert_eq!(event.details["cut"], "g3-7");
+        failover.phase = MovePhase::Completed;
+        assert_eq!(
+            changes(&observer.observe(&moves(std::slice::from_ref(&failover)))),
+            vec!["completed"]
+        );
+
+        let mut late = failover.clone();
+        late.id = MoveId(5);
+        late.phase = MovePhase::ActivationAuthorised;
+        late.failover.as_mut().unwrap().loss_bound_ms = 400_000;
+        let events = leading().observe(&moves(&[late]));
+        assert_eq!(events[0].severity, EventSeverity::Critical);
+        assert!(
+            events[0].message.contains("past it"),
+            "{}",
+            events[0].message
+        );
+    }
+
+    /// #2115: a restore reads back in the timeline as one: its request
+    /// names the archive's store and the home it replaces, and a failed
+    /// archive's cancel carries the reader's code.
+    #[test]
+    fn a_restore_reads_back_as_a_restore_with_its_store_and_failure_code() {
+        let restore = |phase| MoveRecord {
+            mode: MoveMode::Restore,
+            cause: crate::moves::MoveCause::Operator,
+            requested_by: "alice".into(),
+            restore: Some(crate::moves::RestoreSource {
+                from: "s3://backups/volumes".into(),
+                archives: Vec::new(),
+                failure: (phase == MovePhase::Cancelled).then(|| "corrupted".to_string()),
+                home_off: None,
+                app_stopped: false,
+                writer_lease_until_unix_ms: None,
+            }),
+            reason: (phase == MovePhase::Cancelled)
+                .then(|| "n3 couldn't restore the archive (corrupted): digest".to_string()),
+            stopped_in: (phase == MovePhase::Cancelled).then_some(MovePhase::SourceFenced),
+            ..record(4, phase)
+        };
+        let mut observer = leading();
+        let requested = observer.observe(&moves(&[restore(MovePhase::Requested)]));
+        assert_eq!(changes(&requested), ["requested"]);
+        assert!(
+            requested[0]
+                .message
+                .contains("from the archives in s3://backups/volumes to n3"),
+            "{}",
+            requested[0].message
+        );
+        assert!(requested[0].message.contains("replacing its copy on n1"));
+        assert_eq!(requested[0].details["mode"], "restore");
+        let cancelled = observer.observe(&moves(&[restore(MovePhase::Cancelled)]));
+        assert_eq!(changes(&cancelled), ["cancelled"]);
+        assert!(
+            cancelled[0].message.starts_with("restore m4 cancelled"),
+            "{}",
+            cancelled[0].message
+        );
+        assert_eq!(cancelled[0].details["failure"], "corrupted");
+    }
+
+    /// #3265 review: the timeline names the operator's statement that the
+    /// home is powered off, and a stopped app's completed restore says the
+    /// app stays stopped and how to start it.
+    #[test]
+    fn a_restore_names_the_off_statement_and_a_stopped_apps_next_step() {
+        let restore = |phase| MoveRecord {
+            mode: MoveMode::Restore,
+            cause: crate::moves::MoveCause::Operator,
+            requested_by: "alice".into(),
+            restore: Some(crate::moves::RestoreSource {
+                from: "s3://backups/volumes".into(),
+                archives: Vec::new(),
+                failure: None,
+                home_off: Some("n1".into()),
+                app_stopped: true,
+                writer_lease_until_unix_ms: None,
+            }),
+            ..record(4, phase)
+        };
+        let mut observer = leading();
+        let requested = observer.observe(&moves(&[restore(MovePhase::Requested)]));
+        assert!(
+            requested[0]
+                .message
+                .contains("on alice's word that n1 is powered off"),
+            "{}",
+            requested[0].message
+        );
+        assert_eq!(requested[0].details["node_is_off"], "n1");
+        let done = observer.observe(&moves(&[restore(MovePhase::Completed)]));
+        let completed = done
+            .iter()
+            .find(|event| event.details[CHANGE_KEY] == "completed")
+            .unwrap();
+        assert!(
+            completed
+                .message
+                .contains("stays stopped until you apply it again"),
+            "{}",
+            completed.message
+        );
+    }
+
+    /// #2114: a restore that skips its home's fence says once, in the
+    /// timeline, that it waits for the home's writer lease before it
+    /// activates, and when the lease runs out by the leader's count.
+    #[test]
+    fn a_restore_waiting_for_the_homes_writer_lease_says_so_once() {
+        let restore = |until| MoveRecord {
+            mode: MoveMode::Restore,
+            cause: crate::moves::MoveCause::Operator,
+            requested_by: "alice".into(),
+            restore: Some(crate::moves::RestoreSource {
+                from: "s3://backups/volumes".into(),
+                archives: Vec::new(),
+                failure: None,
+                home_off: Some("n1".into()),
+                app_stopped: false,
+                writer_lease_until_unix_ms: until,
+            }),
+            ..record(4, MovePhase::StateReady)
+        };
+        let mut observer = leading();
+        assert_eq!(
+            changes(&observer.observe(&moves(&[restore(None)]))),
+            ["requested"]
+        );
+        let waiting = observer.observe(&moves(&[restore(Some(81_000))]));
+        assert_eq!(changes(&waiting), ["lease_wait"]);
+        assert!(
+            waiting[0].message.starts_with(
+                "restore m4 waits for n1's writer lease to run out before it activates"
+            ),
+            "{}",
+            waiting[0].message
+        );
+        assert_eq!(waiting[0].details["lease_until_unix_ms"], "81000");
+        assert!(
+            observer
+                .observe(&moves(&[restore(Some(95_000))]))
+                .is_empty(),
+            "a longer wait is the same wait"
+        );
+        let mut seeded = MoveObserver::default();
+        assert!(seeded.observe(&moves(&[restore(Some(81_000))])).is_empty());
+        assert!(
+            seeded.observe(&moves(&[restore(Some(81_000))])).is_empty(),
+            "a new leader doesn't say it again"
+        );
     }
 
     /// A new leader finds moves its predecessor already recorded. It seeds
