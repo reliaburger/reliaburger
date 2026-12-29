@@ -744,6 +744,10 @@ pub struct Compatibility {
 /// home. The two state fields are required, not defaulted. All under this
 /// release's bump.
 ///
+/// A moved volume's owner (#3329): `VolumeManifest` gains `owner`, which
+/// its digest covers, in a cold move's `GET /v1/moves/{id}/volumes`
+/// (protocol). Under this release's bump.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
