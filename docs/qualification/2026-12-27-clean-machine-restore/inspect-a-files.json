@@ -1,0 +1,54 @@
+{
+  "name": "cr-files",
+  "desired": [
+    {
+      "app": "cr-files",
+      "namespace": "default",
+      "desired_replicas": 1,
+      "scheduled_replicas": 1,
+      "placements": {
+        "rb-2bab105530f4-2": 1
+      },
+      "service_port": null,
+      "volume_homes": [
+        "rb-2bab105530f4-2"
+      ],
+      "managed_volumes": [
+        "/data"
+      ]
+    }
+  ],
+  "desired_error": null,
+  "nodes": [
+    {
+      "answer": "answered",
+      "node": "rb-2bab105530f4-2",
+      "instances": [
+        {
+          "id": "default__cr-files-0",
+          "app_name": "cr-files",
+          "namespace": "default",
+          "state": "ready",
+          "runtime_state": "running",
+          "restart_count": 0,
+          "host_port": null,
+          "pid": 3008,
+          "status_age_ms": 507,
+          "age_seconds": 18,
+          "image": "public.ecr.aws/docker/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028",
+          "data_on_node": true
+        }
+      ]
+    },
+    {
+      "answer": "answered",
+      "node": "rb-2bab105530f4-3",
+      "instances": []
+    },
+    {
+      "answer": "answered",
+      "node": "rb-2bab105530f4-1",
+      "instances": []
+    }
+  ]
+}

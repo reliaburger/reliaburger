@@ -1,0 +1,11 @@
+[app.cr-one]
+image = "public.ecr.aws/docker/library/busybox:1.37"
+memory = "16Mi"
+command = ["sh", "-c", "[ -f /data/marker ] || { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /data/marker; sync; }; exec sleep 2147483647"]
+
+[app.cr-one.placement]
+required = ["clean-restore=c"]
+
+[[app.cr-one.volumes]]
+path = "/data"
+size = "64Mi"

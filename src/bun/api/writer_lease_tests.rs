@@ -49,7 +49,8 @@ async fn the_leader_refuses_a_lease_on_an_app_without_a_standby() {
     .await;
     let renewal = serde_json::json!({
         "node_id": "node-1",
-        "replicas": [{"replica": {"app": {"name": "db", "namespace": "default"}, "ordinal": 0}, "epoch": 0}]
+        "replicas": [{"replica": {"app": {"name": "db", "namespace": "default"}, "ordinal": 0}, "epoch": 0}],
+        "recovery_epoch": 0,
     });
 
     let (status, body) = renew(&app, None, renewal.clone()).await;
@@ -93,6 +94,7 @@ async fn an_oversized_renewal_is_refused() {
     let renewal = serde_json::json!({
         "node_id": "node-1",
         "replicas": vec![replica; 4097],
+        "recovery_epoch": 0,
     });
     let (status, body) = renew(&app, Some(&service), renewal).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");

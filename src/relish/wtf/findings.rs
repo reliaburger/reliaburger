@@ -701,6 +701,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-held-after-recovery",
+        severities: CRITICAL,
+        meaning: "after a council recovery, a managed-volume app isn't started on a home that doesn't hold its volume; `relish stop`, then restore and apply, or apply to start it empty",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-home-away",
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",

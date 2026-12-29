@@ -2940,6 +2940,18 @@
     "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two"
   },
   {
+    "source": "tests/placement.rs",
+    "function": "a_restore_requested_soon_after_its_home_died_waits_out_the_down_delay",
+    "binary": "reliaburger::placement",
+    "test": "a_restore_requested_soon_after_its_home_died_waits_out_the_down_delay"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seconds",
+    "binary": "reliaburger::placement",
+    "test": "a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seconds"
+  },
+  {
     "source": "src/cluster/move_guard.rs",
     "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
     "binary": "reliaburger",
