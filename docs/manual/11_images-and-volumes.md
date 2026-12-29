@@ -659,12 +659,17 @@ scaling up again may use one. `relish wtf` reports each one as a
 its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
 says nothing, but you may remove it, and the app then starts on an empty
 volume next time. A volume named like `/data.move-tombstone-m4-e2` is a
-`tombstone`: the old copy a move left on its source node (see "Moving a
-replica" in [Operations](12_operations.md)). The node removes it a day after
-the move completed, and keeps it while the move didn't complete, since it may
-be the only good copy; its line names the move, for `relish move status m4`.
-It isn't orphaned, so `--orphaned` and `relish wtf` leave it out, but you may
-remove it sooner. A volume shown as `owed a moved copy`, with no disk, is one a
+`tombstone`: the old copy a move or a failover left on its source node (see
+"Moving a replica" in [Operations](12_operations.md)). Its line says which.
+After a cold move or a restore, the node removes it a day after the move
+completed, and keeps it while the move didn't complete, since it may be the
+only good copy. After a failover it's kept until you remove it, since it may
+hold the writes the failover lost. Either way its line names the move, for
+`relish move status m4`. It isn't orphaned, so `--orphaned` and `relish wtf`
+leave it out, but you may remove it sooner. A tombstone isn't one of the
+app's volumes: the snapshot schedule and `relish snapshot create` leave it
+out, and so do the copies named `.move-orphan-` and `.move-displaced-` that
+a move sets aside. A volume shown as `owed a moved copy`, with no disk, is one a
 move or a failover handed to the node whose copy isn't live there yet: its app
 doesn't start there until it is (see "Moving a replica" in
 [Operations](12_operations.md)). Remove one with:
@@ -986,10 +991,11 @@ restores onto a loop-ext4 or plain-directory node, and back.
 
 Without `--to`, the leader picks a live node the app fits on, preferring the
 one with the fewest placements. Without `--archive`, the restore takes the
-newest snapshot that has a readable archive for every volume the store holds
-for the app, so the volumes come back from one moment; if no snapshot covers
+newest snapshot that has a readable archive for every volume the app's spec
+declares, so the volumes come back from one moment; if no snapshot covers
 them all, name archives with `--archive`, once per volume, using the manifest
-keys `relish snapshot list --from` prints.
+keys `relish snapshot list --from` prints. Archives of any other volume, such
+as one the app no longer declares, are ignored, and naming one is refused.
 
 `relish` lists the store with the credentials in its own environment, and
 the target opens it with the credentials in the target's environment, as the
@@ -1098,8 +1104,9 @@ relish snapshot rehearse db --from s3://backups/volumes --validate pg_isready -U
 relish snapshot rehearsals db
 ```
 
-It takes the newest readable archive of each volume from the store (or the
-ones you name with `--archive`, as for a restore), never the live volume. The
+It takes the newest snapshot with a readable archive of each volume the
+app's spec declares (or the archives you name with `--archive`, as for a
+restore), never the live volume. The
 store URL follows a restore's rules (`file://`, `s3://` or `gs://`, with no
 user, password, query or fragment), and the copy's node checks, before it
 downloads anything, that each archive fits the volume and its free space, as

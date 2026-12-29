@@ -179,14 +179,19 @@ pub async fn rehearse(
             Some((archive.manifest_key.clone(), u64::try_from(ms).ok()?))
         })
         .collect();
+    super::commands::require_a_readable_archive(&listed).map_err(|error| match error {
+        RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
+        other => other,
+    })?;
+    let declared =
+        super::commands::declared_volumes(client, &options.app, &options.namespace).await?;
     // `choose_archives` speaks for a restore; say it's the rehearsal.
-    let chosen =
-        super::commands::choose_archives(listed, &options.archives).map_err(
-            |error| match error {
-                RelishError::Recovery(reason) => RelishError::Rehearsal(reason),
-                other => other,
-            },
-        )?;
+    let chosen = super::commands::choose_archives(listed, &options.archives, &declared).map_err(
+        |error| match error {
+            RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
+            other => other,
+        },
+    )?;
     let archives: Vec<RehearsedArchive> = chosen
         .into_iter()
         .map(|choice| RehearsedArchive {

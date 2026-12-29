@@ -15235,6 +15235,53 @@ async fn send_as(app: &Router, token: &str, method: &str, uri: &str) -> (StatusC
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// #3353 through the real router and agent: the listing says what set a
+/// tombstone aside, from the node's ledger, so `relish volumes` can say a
+/// failover's is kept until someone removes it.
+#[tokio::test]
+async fn the_volume_listing_names_a_failovers_tombstone() {
+    let volumes_dir = tempfile::tempdir().unwrap();
+    let volumes = crate::grill::volume::VolumeManager::new(volumes_dir.path());
+    let live = volumes
+        .create_managed_volume("prod", "tombdb", std::path::Path::new("/data"), None)
+        .unwrap();
+    crate::moves::volume::tombstone(&live, crate::moves::MoveId(7), 1).unwrap();
+    let mut ledger = crate::moves::tombstones::TombstoneLedger::default();
+    let mut tombstone = crate::moves::tombstones::Tombstone::set_aside(
+        crate::moves::Replica {
+            app: crate::meat::types::AppId::new("tombdb", "prod"),
+            ordinal: 0,
+        },
+        crate::moves::MoveId(7),
+        1,
+        "/data".into(),
+    );
+    tombstone.failover = true;
+    ledger.note(tombstone);
+    // The test router has no node name, so it answers as `local`.
+    crate::moves::tombstones::record_held("local", &ledger);
+    let (app, token, shutdown) = volume_router(volumes_dir.path()).await;
+
+    let (status, body) = send_as(&app, &token, "GET", "/v1/volumes").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed: crate::bun::volume_retirement::NodeVolumes = serde_json::from_str(&body).unwrap();
+    let origins: Vec<_> = listed
+        .volumes
+        .iter()
+        .map(|volume| (volume.path.as_str(), volume.tombstone))
+        .collect();
+    assert_eq!(
+        origins,
+        [(
+            "/data.move-tombstone-m7-e1",
+            Some(crate::moves::tombstones::TombstoneOrigin::Failover)
+        )]
+    );
+    assert!(body.contains(r#""tombstone":"failover""#), "{body}");
+    crate::moves::tombstones::record_held("local", &Default::default());
+    shutdown.cancel();
+}
+
 /// #2121 through the real router and agent: the listing shows the
 /// caller's volumes, an orphaned owned volume goes, and a traversal, an
 /// unowned directory, another namespace and a pattern all leave the disk

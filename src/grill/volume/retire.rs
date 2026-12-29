@@ -50,6 +50,11 @@ pub struct ManagedVolumeRecord {
     /// the copy is switched in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed_copy: Option<String>,
+    /// What set it aside, when it's a tombstone a move or a failover left
+    /// on this node and the node's ledger holds it (#3353): a failover's is
+    /// kept until an operator removes it. The listing route fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone: Option<crate::moves::tombstones::TombstoneOrigin>,
 }
 
 /// What a removal took away.
@@ -83,6 +88,7 @@ impl VolumeManager {
                     backend: sidecar.backend,
                     retiring: sidecar.retiring,
                     owed_copy: None,
+                    tombstone: None,
                     namespace: namespace.clone(),
                     app: app.clone(),
                     path,
@@ -101,6 +107,7 @@ impl VolumeManager {
                 disk_bytes: 0,
                 retiring: false,
                 owed_copy: Some(by),
+                tombstone: None,
             });
         }
         records.sort_by(|left, right| {
