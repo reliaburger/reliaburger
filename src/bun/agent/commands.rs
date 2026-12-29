@@ -687,6 +687,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                                 .unwrap_or(u32::MAX),
                             placements: Default::default(),
                             service_port: spec.port,
+                            volume_held_on: Vec::new(),
                             blocked: None,
                             volume_home_away: None,
                             unschedulable: None,
@@ -701,6 +702,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             owner: spec.owner.clone(),
                             // Only a council leader runs the autoscaler.
                             cpu_autoscale: None,
+                            standby: None,
+                            last_rehearsal: None,
                         },
                     )
                     .collect::<Vec<_>>();

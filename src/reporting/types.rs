@@ -370,6 +370,8 @@ mod tests {
                 .runtime
                 .knob_allowlist(),
                 shared_network: true,
+                volume_snapshots: true,
+                writer_lease: true,
             },
             egress_enforcement: vec![EgressEnforcementEvidence {
                 app_name: "web".to_string(),
@@ -392,6 +394,8 @@ mod tests {
         assert_eq!(decoded.capabilities.runtime_knobs.sysctls.len(), 1);
         assert_eq!(decoded.capabilities.runtime_knobs.devices.len(), 1);
         assert!(decoded.capabilities.shared_network);
+        assert!(decoded.capabilities.volume_snapshots);
+        assert!(decoded.capabilities.writer_lease);
         assert_eq!(
             decoded.egress_enforcement[0].status,
             EgressEnforcementStatus::Enforced

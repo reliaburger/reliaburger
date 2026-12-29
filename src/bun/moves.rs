@@ -25,7 +25,7 @@ use crate::council::types::{CouncilResponse, RaftRequest};
 use crate::meat::NodeId;
 use crate::moves::node::MoveReport;
 use crate::moves::plan::{self, Course, HashingPace, ImportPace, NodeHealth};
-use crate::moves::{MoveId, MovePhase, MoveRecord};
+use crate::moves::{MoveId, MovePhase, MoveRecord, Replica};
 use crate::moves::{Transfer, TransferStage};
 use crate::mustard::membership::MembershipSnapshot;
 use crate::mustard::state::NodeState;
@@ -37,10 +37,12 @@ pub const ROUND_EVERY: Duration = Duration::from_secs(1);
 /// leader treats it as down. SWIM marks a node Suspect after a missed probe
 /// and Dead only after its suspicion timeout, so a node that's merely Suspect
 /// is never down here; on top of that, a Dead verdict must hold for this
-/// long in this leader's own view. That rides out a gossip blip, and a new
-/// leader whose view of the members hasn't settled yet, without cancelling
-/// or releasing every move at once. Thirty seconds is a few suspicion
-/// timeouts: long next to a blip, short next to the ten-minute deadlines.
+/// long in this node's own view of gossip, timed from when gossip first
+/// called the node dead (#3310). That rides out a gossip blip, and a node
+/// that has only just started and whose view of the members hasn't settled
+/// yet, without cancelling or releasing every move at once. Thirty seconds
+/// is a few suspicion timeouts: long next to a blip, short next to the
+/// ten-minute deadlines.
 pub const DOWN_AFTER: Duration = Duration::from_secs(30);
 
 /// The most reports the leader keeps. Every report names a move that holds
@@ -54,9 +56,19 @@ fn now_unix_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// One move the leader plans for: the record, the app's spec fingerprint,
-/// and where its replica is placed.
-type Planned = (MoveRecord, Option<String>, Option<NodeId>);
+/// One move the leader plans for, as council state has it.
+#[derive(Debug, Clone)]
+struct Planned {
+    record: MoveRecord,
+    /// The app's spec fingerprint, or `None` when the app is gone.
+    fingerprint: Option<String>,
+    /// Where its replica is placed.
+    placed_on: Option<NodeId>,
+    /// Whether the app is stopped.
+    stopped: bool,
+    /// Whether its replica runs under a writer lease (#2114).
+    leased: bool,
+}
 
 /// When this leader first saw each move in its current phase, and each node
 /// down.
@@ -69,8 +81,21 @@ pub struct Watch {
     /// Each source's hashing as this leader has followed it, and whether
     /// the source has said it's done.
     hashes: HashMap<MoveId, HashWatch>,
+    /// When gossip first called each member dead or gone, in this node's
+    /// view ([`Watch::watch_members`]).
     down_since: HashMap<NodeId, Instant>,
+    /// When this node last saw each member alive or suspect.
+    last_seen_up: HashMap<NodeId, Instant>,
+    /// When this node first looked at a roster that listed anyone.
+    watching_since: Option<Instant>,
+    /// Whether gossip's roster feeds this watch ([`Watch::on_gossip`]).
+    /// The leader-only model and the tests that leave it out time a node
+    /// from the first move that names it.
+    on_gossip: bool,
     down_after: Duration,
+    /// The silence a writer lease's home must have had before such a
+    /// restore activates: the lease and its margin.
+    lease_bound: Duration,
 }
 
 /// One source's hashing as this leader has followed it.
@@ -218,18 +243,91 @@ impl Watch {
             imports: HashMap::new(),
             hashes: HashMap::new(),
             down_since: HashMap::new(),
+            last_seen_up: HashMap::new(),
+            watching_since: None,
+            on_gossip: false,
             down_after,
+            lease_bound: crate::moves::writer_lease::SILENCE_BEFORE_FAILOVER,
+        }
+    }
+
+    /// The same watch, waiting `bound` instead of the writer lease and its
+    /// margin before a restore activates without its home's fence (tests).
+    pub fn with_lease_bound(self, bound: Duration) -> Self {
+        Self {
+            lease_bound: bound,
+            ..self
+        }
+    }
+
+    /// Note this round's view of gossip: its whole roster, Dead and Left
+    /// members included. Every node calls this every round, leader or not,
+    /// so a node's down clock starts when gossip first calls it dead, not
+    /// when a move first names it (#3310): the first restore from a home
+    /// that died minutes ago used to wait the whole [`DOWN_AFTER`] again.
+    ///
+    /// A node gossip no longer lists at all (it removes down members, after
+    /// its cleanup timeout or at once) counts from when this node last saw
+    /// it alive or suspect; one it never saw so counts from this node's
+    /// first look at a roster that listed anyone: a recovered council's
+    /// lost machines. An empty roster (gossip not started yet) changes
+    /// nothing.
+    pub fn watch_members(&mut self, roster: &[(NodeId, NodeState)], now: Instant) {
+        if roster.is_empty() {
+            return;
+        }
+        self.watching_since.get_or_insert(now);
+        for (node, state) in roster {
+            if state.is_down() {
+                self.down_since.entry(node.clone()).or_insert(now);
+            } else {
+                self.down_since.remove(node);
+                self.last_seen_up.insert(node.clone(), now);
+            }
+        }
+        let listed = |node: &NodeId| roster.iter().any(|(member, _)| member == node);
+        // A node gone from the roster is timed from its last sighting below,
+        // which comes no later than its death.
+        self.down_since.retain(|node, _| listed(node));
+        // Once a sighting is a whole delay old it can't hold a node up, and
+        // the first look (earlier still) says the same: forget it.
+        let down_after = self.down_after;
+        self.last_seen_up
+            .retain(|node, seen| listed(node) || now.saturating_duration_since(*seen) < down_after);
+    }
+
+    /// The move loop's watch, which [`Watch::watch_members`] feeds from
+    /// gossip's roster every round. Until it has seen a roster it calls no
+    /// node down: a Bun whose gossip stayed silent would otherwise call
+    /// every node down once a move had named it for [`DOWN_AFTER`].
+    pub fn on_gossip() -> Self {
+        Self {
+            on_gossip: true,
+            ..Self::default()
         }
     }
 
     /// Whether `node` has been dead or gone (not in `not_dead`) for at
-    /// least [`DOWN_AFTER`] in this leader's view.
+    /// least [`DOWN_AFTER`] in this node's view of gossip.
     pub(crate) fn down(&mut self, node: &NodeId, not_dead: &[NodeId], now: Instant) -> bool {
         if not_dead.contains(node) {
             self.down_since.remove(node);
             return false;
         }
-        let since = *self.down_since.entry(node.clone()).or_insert(now);
+        let since = match (self.down_since.get(node), self.watching_since) {
+            (Some(since), _) => *since,
+            // Gone from the roster: since this node last saw it up, or since
+            // it started watching if it never did.
+            (None, Some(watching)) => self
+                .last_seen_up
+                .get(node)
+                .map_or(watching, |seen| (*seen).max(watching)),
+            // No roster seen yet: gossip hasn't said anything about it.
+            (None, None) if self.on_gossip => return false,
+            // A model of the leader alone, with no gossip: from the first
+            // time a move named it.
+            (None, None) => *self.down_since.entry(node.clone()).or_insert(now),
+        };
         now.saturating_duration_since(since) >= self.down_after
     }
 
@@ -437,48 +535,59 @@ impl Watch {
         }
     }
 
-    /// Forget every clock: this node stopped leading.
+    /// Forget the moves' clocks: this node stopped leading. The members'
+    /// clocks stay: they are this node's view of gossip, which doesn't
+    /// change with the lead.
     pub fn clear(&mut self) {
         self.since.clear();
         self.imports.clear();
         self.hashes.clear();
-        self.down_since.clear();
     }
 
     fn retain(&mut self, live: &[Planned]) {
         self.imports
-            .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|planned| planned.record.id == *id));
         self.hashes
-            .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|planned| planned.record.id == *id));
         self.since.retain(|(id, phase), _| {
             live.iter()
-                .any(|(record, _, _)| record.id == *id && record.phase == *phase)
+                .any(|planned| planned.record.id == *id && planned.record.phase == *phase)
         });
     }
 }
 
 /// The leader's loop. Every node runs it; followers only wait.
+///
+/// `roster_rx` is gossip's whole roster, Dead and Left members included
+/// (`MembershipTable::roster`), not the live-only membership watch: the
+/// down clock needs to see a member go Dead to time it from then (#3310).
 pub async fn run_move_leader(
     council: Arc<CouncilNode>,
-    membership_rx: watch::Receiver<Vec<MembershipSnapshot>>,
+    roster_rx: watch::Receiver<Vec<MembershipSnapshot>>,
     shutdown: CancellationToken,
 ) {
     let mut interval = tokio::time::interval(ROUND_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut clocks = Watch::default();
+    let mut clocks = Watch::on_gossip();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = interval.tick() => {}
         }
-        // Copy what's needed out of the borrow in one statement. Suspect
-        // isn't dead: only Dead and Left (or gone from the table) count.
-        let not_dead: Vec<NodeId> = membership_rx
+        // Copy what's needed out of the borrow in one statement.
+        let roster: Vec<(NodeId, NodeState)> = roster_rx
             .borrow()
             .iter()
-            .filter(|member| matches!(member.state, NodeState::Alive | NodeState::Suspect))
-            .map(|member| member.node_id.clone())
+            .map(|member| (member.node_id.clone(), member.state))
             .collect();
+        // Suspect isn't dead: only Dead and Left (or gone from the roster)
+        // count.
+        let not_dead: Vec<NodeId> = roster
+            .iter()
+            .filter(|(_, state)| !state.is_down())
+            .map(|(node, _)| node.clone())
+            .collect();
+        clocks.watch_members(&roster, Instant::now());
         leader_round(&council, &not_dead, &mut clocks).await;
     }
 }
@@ -590,6 +699,16 @@ pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
         MoveReport::Refused { node, reason, .. } => {
             (*node == record.source || *node == record.target) && reason.len() <= MAX_REFUSAL_BYTES
         }
+        // Only a restore's target unpacks an archive.
+        MoveReport::RestoreFailed {
+            node, code, reason, ..
+        } => {
+            record.is_restore()
+                && *node == record.target
+                && crate::moves::restore::known_code(code)
+                && reason.len() <= MAX_REFUSAL_BYTES
+        }
+        MoveReport::Switched { node, .. } => record.is_restore() && *node == record.target,
         MoveReport::Prepared { node, .. }
         | MoveReport::Started { node, .. }
         | MoveReport::Imported { node, .. }
@@ -607,7 +726,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
         clocks.clear();
         return;
     }
-    let (live, cordoned, retired) = council
+    let (live, cordoned, retired, phases, recovered) = council
         .read_desired(|desired| {
             let live: Vec<Planned> = desired
                 .moves
@@ -621,10 +740,7 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                             .is_some_and(|latest| latest.id == record.id)
                 })
                 .map(|record| {
-                    let fingerprint = desired
-                        .apps
-                        .get(&record.replica.app)
-                        .map(crate::meat::deploy_types::rollout_fingerprint);
+                    let spec = desired.apps.get(&record.replica.app);
                     let placed_on = desired
                         .scheduling
                         .get(&record.replica.app)
@@ -634,12 +750,23 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                                 .find(|placement| placement.ordinal == record.replica.ordinal)
                         })
                         .map(|placement| placement.node_id.clone());
-                    (record.clone(), fingerprint, placed_on)
+                    Planned {
+                        record: record.clone(),
+                        fingerprint: spec.map(crate::meat::deploy_types::rollout_fingerprint),
+                        placed_on,
+                        stopped: desired.stopped_apps.contains(&record.replica.app),
+                        leased: spec.is_some_and(crate::moves::writer_lease::standby_protected),
+                    }
                 })
                 .collect();
             let involved: BTreeSet<String> = live
                 .iter()
-                .flat_map(|(record, _, _)| [record.source.0.clone(), record.target.0.clone()])
+                .flat_map(|planned| {
+                    [
+                        planned.record.source.0.clone(),
+                        planned.record.target.0.clone(),
+                    ]
+                })
                 .collect();
             let cordoned: BTreeSet<String> = involved
                 .iter()
@@ -651,14 +778,21 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                 .filter(|node| desired.security_state.crl.retired_nodes.contains_key(*node))
                 .cloned()
                 .collect();
-            (live, cordoned, retired)
+            let phases: std::collections::BTreeMap<MoveId, MovePhase> = desired
+                .moves
+                .records
+                .iter()
+                .map(|(id, record)| (*id, record.phase))
+                .collect();
+            (live, cordoned, retired, phases, desired.recovered_council)
         })
         .await;
-    let records: Vec<MoveRecord> = live.iter().map(|(record, _, _)| record.clone()).collect();
+    let records: Vec<MoveRecord> = live.iter().map(|planned| planned.record.clone()).collect();
     clocks.retain(&live);
     let now = Instant::now();
     let mut health_of = std::collections::BTreeMap::new();
-    for (record, _, _) in &live {
+    for planned in &live {
+        let record = &planned.record;
         for node in [&record.source, &record.target] {
             if health_of.contains_key(node) {
                 continue;
@@ -677,12 +811,44 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
     }
     let health = |node: &NodeId| health_of.get(node).copied().unwrap_or(NodeHealth::Up);
     let unix_now = now_unix_ms();
-    let changes: Vec<_> = {
+    // What's left of each leased replica's writer lease, read once under
+    // the contacts lock, after ending the refusals of activations the
+    // council has since settled.
+    // The restore fences live with the writer contacts, on the council
+    // node, so they outlive this node's lead, and a renewal settles its
+    // replica's fence too, even before this loop's first round of a new
+    // term (`answer_renewal`).
+    let leases: std::collections::BTreeMap<MoveId, plan::LeaseCount> = {
+        let mut contacts = council.writer_contacts().lock().await;
+        contacts.observe_term(council.current_term(), now);
+        contacts.settle_restores(&phases, now);
+        let hold = contacts.recovery_hold(recovered.as_ref(), now);
+        live.iter()
+            .filter(|planned| planned.leased)
+            .map(|planned| {
+                let replica = &planned.record.replica;
+                let left = contacts.restore_wait_left(replica, now, clocks.lease_bound, hold);
+                let count = plan::LeaseCount {
+                    left_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+                    renewed: contacts.renewed_this_term(replica),
+                };
+                (planned.record.id, count)
+            })
+            .collect()
+    };
+    let (changes, fenced_activations): (Vec<_>, BTreeSet<MoveId>) = {
         let mut reports = council.move_reports().lock().await;
         prune_reports(&mut reports, &records);
         clocks.observe_reports(&records, &reports, now);
-        live.iter()
-            .filter_map(|(record, fingerprint, placed_on)| {
+        let fenced_activations = live
+            .iter()
+            .filter(|planned| planned.leased && plan::skips_home_fence(&planned.record, &reports))
+            .map(|planned| planned.record.id)
+            .collect();
+        let changes = live
+            .iter()
+            .filter_map(|planned| {
+                let record = &planned.record;
                 let waited_ms = clocks
                     .waited(record, now)
                     .as_millis()
@@ -692,36 +858,95 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                     record,
                     plan::Context {
                         reports: &reports,
-                        spec_fingerprint: fingerprint.as_deref(),
-                        placed_on: placed_on.as_ref(),
+                        spec_fingerprint: planned.fingerprint.as_deref(),
+                        placed_on: planned.placed_on.as_ref(),
                         source: health(&record.source),
                         target: health(&record.target),
                         waited_ms,
                         now_unix_ms: unix_now,
                         import: clocks.pace(record.id),
                         hashing: clocks.hashing(record.id, now),
+                        app_stopped: planned.stopped,
                         transfer: clocks.transfer(record.id, now, unix_now),
+                        writer_lease: leases.get(&record.id).copied(),
                     },
                 )
             })
-            .collect()
+            .collect();
+        (changes, fenced_activations)
     };
     for change in changes {
         let described = describe(&change);
-        match council
-            .write_within(Duration::from_secs(3), RaftRequest::Move(Box::new(change)))
-            .await
+        // An activation that skips a leased home's fence waits for its
+        // lease, and refuses its renewals from the check until the outcome
+        // is known (#2114).
+        let fenced = match &change {
+            crate::moves::MoveChange::Advance {
+                id,
+                to: MovePhase::ActivationAuthorised,
+                ..
+            } if fenced_activations.contains(id) => records
+                .iter()
+                .find(|record| record.id == *id)
+                .map(|record| record.replica.clone()),
+            _ => None,
+        };
+        if let Some(replica) = &fenced
+            && let Err(left) =
+                begin_fenced_activation(council, clocks, &change, replica, recovered.as_ref()).await
         {
+            crate::diag!(
+                "moves: {described} waits {}s more for the home's writer lease on {replica} to \
+                 run out",
+                left.as_secs().max(1)
+            );
+            continue;
+        }
+        let written = council
+            .write_within(Duration::from_secs(3), RaftRequest::Move(Box::new(change)))
+            .await;
+        if let Some(replica) = &fenced
+            && written.is_ok()
+        {
+            council
+                .writer_contacts()
+                .lock()
+                .await
+                .finish_restore(replica, Instant::now());
+        }
+        match written {
             Ok(CouncilResponse::Refused { reason }) => {
                 crate::diag!("moves: refused {described}: {reason}");
             }
             Ok(_) => crate::diag!("moves: {described}"),
             Err(error) => {
+                // An activation whose outcome isn't known keeps refusing
+                // the home's renewals until a later round reads it.
                 crate::diag!("moves: could not write {described}: {error}");
                 return;
             }
         }
     }
+}
+
+/// Check, under the contacts lock, that the home's writer lease on
+/// `replica` has run out by this leader's count, and start refusing its
+/// renewals; otherwise how much longer it may run.
+async fn begin_fenced_activation(
+    council: &CouncilNode,
+    clocks: &Watch,
+    change: &crate::moves::MoveChange,
+    replica: &Replica,
+    recovered: Option<&crate::moves::writer_lease::RecoveredCouncil>,
+) -> Result<(), Duration> {
+    let crate::moves::MoveChange::Advance { id, .. } = change else {
+        return Ok(());
+    };
+    let now = Instant::now();
+    let mut contacts = council.writer_contacts().lock().await;
+    contacts.observe_term(council.current_term(), now);
+    let hold = contacts.recovery_hold(recovered, now);
+    contacts.try_begin_restore(replica, *id, now, clocks.lease_bound, hold)
 }
 
 fn describe(change: &crate::moves::MoveChange) -> String {
@@ -741,7 +966,16 @@ fn describe(change: &crate::moves::MoveChange) -> String {
             "{id}: {:?}, {} bytes and {} entries",
             transfer.stage, transfer.bytes, transfer.entries
         ),
+        MoveChange::WriterLeaseWait {
+            id, until_unix_ms, ..
+        } => format!(
+            "{id} waits, before it activates, for its home's writer lease to run out (at \
+             {until_unix_ms} ms)"
+        ),
         MoveChange::Cancel { id, reason, .. } => format!("{id} cancelled: {reason}"),
+        MoveChange::RestoreFailed {
+            id, code, reason, ..
+        } => format!("{id} cancelled, its archive failed ({code}): {reason}"),
         MoveChange::RecoveryRequired { id, reason, .. } => {
             format!("{id} needs recovery: {reason}")
         }
@@ -780,6 +1014,8 @@ mod tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            failover: None,
+            restore: None,
         }
     }
 
@@ -846,6 +1082,149 @@ mod tests {
         // Back again: the clock starts over.
         assert!(!clocks.down(&b, std::slice::from_ref(&b), start + DOWN_AFTER));
         assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 2 - Duration::from_secs(1)));
+    }
+
+    fn roster(members: &[(&str, NodeState)]) -> Vec<(NodeId, NodeState)> {
+        members
+            .iter()
+            .map(|(name, state)| (NodeId((*name).into()), *state))
+            .collect()
+    }
+
+    /// The node itself is always in gossip's roster.
+    fn with_self(members: &[(&str, NodeState)]) -> Vec<(NodeId, NodeState)> {
+        let mut all = roster(&[("self", NodeState::Alive)]);
+        all.extend(roster(members));
+        all
+    }
+
+    /// #3310: the down clock starts when gossip calls the node dead, not
+    /// when a move first names it. A restore from a home that died long
+    /// ago used to wait the whole delay.
+    #[test]
+    fn a_node_gossip_called_dead_before_any_move_named_it_is_down_on_time() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), start);
+        let died = start + Duration::from_secs(40);
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), died);
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), died + DOWN_AFTER / 2);
+        // A move names b only now: b has been dead for the whole delay.
+        assert!(!clocks.down(&b, &[], died + DOWN_AFTER - Duration::from_secs(1)));
+        assert!(clocks.down(&b, &[], died + DOWN_AFTER));
+    }
+
+    /// #3311 review: a single Dead verdict on a node this Bun saw alive a
+    /// moment ago is not a node dead for the whole delay, however long the
+    /// Bun has run, even once gossip drops it from the roster (it removes
+    /// down members, sometimes at once).
+    #[test]
+    fn a_node_seen_alive_and_then_gone_from_the_roster_is_timed_from_its_last_sighting() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        let alive = with_self(&[("b", NodeState::Alive)]);
+        clocks.watch_members(&alive, start);
+        let last_seen = start + Duration::from_secs(60);
+        clocks.watch_members(&alive, last_seen);
+        // Gone from the roster altogether, as a reaped member is.
+        let reaped = last_seen + Duration::from_secs(1);
+        clocks.watch_members(&with_self(&[]), reaped);
+        assert!(!clocks.down(&b, &[], reaped + Duration::from_secs(5)));
+        assert!(!clocks.down(&b, &[], last_seen + DOWN_AFTER - Duration::from_secs(1)));
+        assert!(clocks.down(&b, &[], last_seen + DOWN_AFTER));
+    }
+
+    /// A node this Bun never saw alive (a recovered council's lost machines)
+    /// has been gone for as long as this Bun has watched gossip.
+    #[test]
+    fn a_node_never_seen_alive_is_down_once_this_node_has_watched_for_the_delay() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let gone = NodeId("gone".into());
+        clocks.watch_members(&with_self(&[]), start);
+        assert!(
+            !clocks.down(&gone, &[], start + DOWN_AFTER / 2),
+            "only just watching"
+        );
+        assert!(clocks.down(&gone, &[], start + DOWN_AFTER));
+    }
+
+    /// #3311 re-check: the move loop's watch calls nobody down before it
+    /// has seen a roster, however long that takes and however often a move
+    /// names a node: otherwise a Bun whose gossip stayed silent for 30 s
+    /// would call every node down.
+    #[test]
+    fn a_watch_on_gossip_with_no_roster_yet_never_calls_a_node_down() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        assert!(!clocks.down(&b, &[], start));
+        clocks.watch_members(&[], start + DOWN_AFTER);
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 2));
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 10));
+        // Once it has a roster, the node counts from then.
+        let first = start + DOWN_AFTER * 10;
+        clocks.watch_members(&with_self(&[]), first);
+        assert!(!clocks.down(&b, &[], first + DOWN_AFTER / 2));
+        assert!(clocks.down(&b, &[], first + DOWN_AFTER));
+    }
+
+    /// Gossip's roster is empty until it starts: watching starts with the
+    /// first roster that lists anyone.
+    #[test]
+    fn watching_starts_at_the_first_roster_that_lists_anyone() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let gone = NodeId("gone".into());
+        clocks.watch_members(&[], start);
+        let first = start + Duration::from_secs(20);
+        clocks.watch_members(&with_self(&[]), first);
+        assert!(!clocks.down(&gone, &[], start + DOWN_AFTER));
+        assert!(clocks.down(&gone, &[], first + DOWN_AFTER));
+    }
+
+    /// A briefly empty roster forgets nobody.
+    #[test]
+    fn an_empty_roster_forgets_no_sighting() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), start);
+        let last_seen = start + Duration::from_secs(60);
+        clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), last_seen);
+        clocks.watch_members(&[], last_seen + Duration::from_secs(1));
+        assert!(!clocks.down(&b, &[], last_seen + DOWN_AFTER - Duration::from_secs(1)));
+    }
+
+    /// The membership clocks are this node's view of gossip, not its
+    /// leadership: they survive a step down and come back with the lead.
+    #[test]
+    fn stepping_down_keeps_the_membership_clocks() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), start);
+        clocks.clear();
+        assert!(clocks.down(&b, &[], start + DOWN_AFTER));
+    }
+
+    /// A node that came back and died again is timed from its second death.
+    #[test]
+    fn a_node_that_comes_back_is_timed_again_from_its_next_death() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), start);
+        clocks.watch_members(
+            &with_self(&[("b", NodeState::Suspect)]),
+            start + Duration::from_secs(10),
+        );
+        let again = start + Duration::from_secs(20);
+        clocks.watch_members(&with_self(&[("b", NodeState::Left)]), again);
+        assert!(!clocks.down(&b, &[], again + DOWN_AFTER - Duration::from_secs(1)));
+        assert!(clocks.down(&b, &[], again + DOWN_AFTER));
     }
 
     #[test]
@@ -965,7 +1344,9 @@ mod tests {
                 now_unix_ms: unix_ms,
                 import: clocks.pace(moving.id),
                 hashing: clocks.hashing(moving.id, now),
+                app_stopped: false,
                 transfer: seen,
+                writer_lease: None,
             },
         )
     }
@@ -1428,6 +1809,8 @@ mod tests {
                 max_unavailable: 1,
                 others_unavailable: 0,
                 step_held: false,
+                replicas: Some(1),
+                stopped: false,
             };
             let mut moves = crate::moves::Moves::default();
             moves.records.insert(self.moving.id, self.moving.clone());

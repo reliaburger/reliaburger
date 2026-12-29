@@ -25,6 +25,7 @@ mod egress_owners;
 pub mod events;
 pub mod exec_wire;
 pub mod execution_budget;
+pub mod failover;
 mod fence_file;
 pub mod gpu;
 mod grant_fence;
@@ -50,6 +51,9 @@ pub mod reusable_executor;
 pub mod runtime_threads;
 pub mod snapshot_worker;
 pub mod spec_read;
+pub mod standby;
+#[cfg(test)]
+mod standby_tests;
 pub mod summary;
 pub mod supervisor;
 pub mod task_array_api;

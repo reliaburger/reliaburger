@@ -342,6 +342,10 @@ pub fn rollout_fingerprint(spec: &crate::config::app::AppSpec) -> String {
     version.ordinals = None;
     version.owner = None;
     version.provenance = None;
+    // A standby (#2114): a replica of a protected app is started under the
+    // writer lease, so having one is part of the version and declaring or
+    // removing it rolls each replica once; its window isn't.
+    version.standby = crate::standby::StandbySpec::protection_marker(version.standby.as_ref());
     version.clear_resilience_goals();
     // Serialising a spec can't fail: every field is plain data. An empty
     // string would still be a stable (if useless) fingerprint.
@@ -1992,6 +1996,28 @@ mod tests {
         let mut claimed = spec.clone();
         claimed.owner = Some("pg-failover".into());
         assert_eq!(rollout_fingerprint(&spec), rollout_fingerprint(&claimed));
+    }
+
+    /// #2114: declaring or removing a standby is a new version (a replica
+    /// of a protected app starts under the writer lease), and changing its
+    /// window isn't.
+    #[test]
+    fn having_a_standby_is_part_of_the_version_and_its_window_isnt() {
+        let spec: crate::config::app::AppSpec =
+            toml::from_str("image = 'db:v1'\n[[volumes]]\npath = '/data'").unwrap();
+        let with = |window: &str| {
+            let mut standby = spec.clone();
+            standby.standby = Some(crate::standby::StandbySpec {
+                max_loss: window.parse().unwrap(),
+                failover: crate::standby::spec::FailoverMode::Auto,
+            });
+            standby
+        };
+        assert_ne!(rollout_fingerprint(&spec), rollout_fingerprint(&with("5m")));
+        assert_eq!(
+            rollout_fingerprint(&with("5m")),
+            rollout_fingerprint(&with("1h"))
+        );
     }
 
     /// #631: a resilience goal is something the assessment checks, not

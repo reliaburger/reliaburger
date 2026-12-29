@@ -106,10 +106,27 @@ impl std::fmt::Display for Shown {
             "{} {}: {} -> {}, {}",
             record.id,
             record.replica,
-            record.source,
+            from_label(record),
             record.target,
             outcome(record)
         )?;
+        if let Some(restore) = &record.restore {
+            writeln!(f, "  restore from: {}", restore.from)?;
+            writeln!(f, "  old home:     {}", record.source)?;
+            if let Some(off) = &restore.home_off {
+                writeln!(
+                    f,
+                    "  stated off:   {off} ({})",
+                    crate::moves::restore::node_is_off_flag()
+                )?;
+            }
+            for archive in &restore.archives {
+                writeln!(f, "  archive:      {} {}", archive.volume, archive.manifest)?;
+            }
+            if let Some(failure) = &restore.failure {
+                writeln!(f, "  failure:      {failure}")?;
+            }
+        }
         writeln!(f, "  phase:        {}", record.phase)?;
         writeln!(f, "  epoch:        {}", record.epoch)?;
         writeln!(f, "  requested by: {}", record.requested_by)?;
@@ -119,7 +136,7 @@ impl std::fmt::Display for Shown {
         if let Some(transfer) = transfer_line(record, self.1) {
             writeln!(f, "  transfer:     {transfer}")?;
         }
-        if let Some(unresolved) = unresolved(record) {
+        if let Some(unresolved) = unresolved(record, self.1) {
             writeln!(f, "  unresolved:   {unresolved}")?;
         }
         Ok(())
@@ -137,8 +154,31 @@ impl std::fmt::Display for Listed {
     }
 }
 
+/// Where a move's data comes from, for a listing: its source, or for a
+/// restore the archive (#2115).
+fn from_label(record: &MoveRecord) -> String {
+    if record.is_restore() {
+        "archive".to_string()
+    } else {
+        record.source.to_string()
+    }
+}
+
 /// The outcome in words, which `relish move status` leads with.
 pub fn outcome(record: &MoveRecord) -> &'static str {
+    if let Some(restore) = &record.restore {
+        return match record.phase {
+            MovePhase::Completed if restore.app_stopped => {
+                "restored; the app stays stopped on its new home: apply it again (`relish apply`) to start it"
+            }
+            MovePhase::Completed => "restored",
+            MovePhase::Cancelled => "cancelled; the app's volumes are as they were",
+            MovePhase::RecoveryRequired => "needs recovery",
+            MovePhase::Released => "released; ordinary scheduling places the replica",
+            phase if phase.activated() => "the restored copy is the app's; finishing",
+            _ => "in progress; nothing has changed yet",
+        };
+    }
     match record.phase {
         MovePhase::Completed => "moved",
         MovePhase::Cancelled => "cancelled; it stays on its source",
@@ -163,9 +203,46 @@ pub fn transfer_line(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
     Some(format!("{}; last grew {ago} ago", transfer.describe()))
 }
 
-/// What's still open about a move, if anything.
-pub fn unresolved(record: &MoveRecord) -> Option<String> {
+/// What's still open about a move at `now_unix_ms`, if anything.
+pub fn unresolved(record: &MoveRecord, now_unix_ms: u64) -> Option<String> {
     use MovePhase::*;
+    if let Some(restore) = &record.restore {
+        match record.phase {
+            Prepared => {
+                return Some(format!(
+                    "waiting for {} to fence the replica (a dead home is skipped)",
+                    record.source
+                ));
+            }
+            // The leader's count, noted on the record (#2114).
+            StateReady => {
+                return Some(
+                    match restore
+                        .writer_lease_until_unix_ms
+                        .filter(|until| *until > now_unix_ms)
+                    {
+                        Some(until) => format!(
+                            "waiting {} for {home}'s writer lease to run out: {home} was stated \
+                             off, and a node that's only cut off runs the app until its lease \
+                             does",
+                            super::apply_wait::human_duration(std::time::Duration::from_millis(
+                                until - now_unix_ms
+                            )),
+                            home = record.source
+                        ),
+                        None => "waiting for activation".to_string(),
+                    },
+                );
+            }
+            SourceFenced => {
+                return Some(format!(
+                    "waiting for {} to unpack the archives",
+                    record.target
+                ));
+            }
+            _ => {}
+        }
+    }
     Some(match record.phase {
         Requested => format!("waiting for {} to get ready", record.target),
         Prepared => format!(
@@ -205,7 +282,7 @@ pub fn render_moves(moves: &[MoveRecord]) -> String {
             "{:<5} {:<30} {:<21} {}\n",
             record.id.to_string(),
             record.replica.to_string(),
-            format!("{} -> {}", record.source, record.target),
+            format!("{} -> {}", from_label(record), record.target),
             record.phase
         ));
     }
@@ -242,6 +319,8 @@ mod tests {
             imported_bytes: 0,
             imported_entries: 0,
             transfer,
+            restore: None,
+            failover: None,
             reason: None,
             stopped_in: None,
         }
@@ -336,5 +415,39 @@ mod tests {
         }));
         done.phase = MovePhase::StateReady;
         assert_eq!(transfer_line(&done, 5_000), None);
+    }
+
+    /// #2114: a restore that skips its home's fence says, while it waits
+    /// for the home's writer lease to run out, how long it has left, and
+    /// once that has passed, that it waits for activation.
+    #[test]
+    fn a_restore_waiting_for_the_homes_writer_lease_says_how_long() {
+        let mut record = fenced(None);
+        record.mode = MoveMode::Restore;
+        record.phase = MovePhase::StateReady;
+        record.restore = Some(crate::moves::RestoreSource {
+            from: "s3://backups/volumes".into(),
+            archives: Vec::new(),
+            failure: None,
+            home_off: Some("node-1".into()),
+            app_stopped: false,
+            writer_lease_until_unix_ms: Some(150_000),
+        });
+        assert_eq!(
+            unresolved(&record, 108_000).as_deref(),
+            Some(
+                "waiting 42s for node-1's writer lease to run out: node-1 was stated off, and a \
+                 node that's only cut off runs the app until its lease does"
+            )
+        );
+        assert!(
+            Shown(record.clone(), 108_000)
+                .to_string()
+                .contains("unresolved:   waiting 42s for node-1's writer lease"),
+        );
+        assert_eq!(
+            unresolved(&record, 151_000).as_deref(),
+            Some("waiting for activation")
+        );
     }
 }

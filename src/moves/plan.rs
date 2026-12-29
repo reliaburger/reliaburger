@@ -276,9 +276,30 @@ pub struct Context<'a> {
     /// The pace of the source's hashing of the move's volumes, once this
     /// leader has heard the source report it.
     pub hashing: Option<HashingPace>,
+    /// Whether the app is stopped (`relish stop`), which a restore reads
+    /// (#2115).
+    pub app_stopped: bool,
     /// How far the move's volumes have got as this leader sees it: the
     /// copy once it has started, the hashing before it.
     pub transfer: Option<Transfer>,
+    /// For an app whose replica runs under a writer lease (#2114), the
+    /// leader's count of its home's lease; `None` for an app with no
+    /// lease. Read only by a restore that skips its home's fence
+    /// ([`skips_home_fence`]).
+    pub writer_lease: Option<LeaseCount>,
+}
+
+/// The leader's count of a replica's writer lease, for a restore that
+/// waits for it (#2114).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseCount {
+    /// How much longer, in milliseconds, the home may still hold the
+    /// lease: the lease and its margin from its last grant or this
+    /// leader's takeover, or a recovered council's hold.
+    pub left_ms: u64,
+    /// Whether this leader has granted the home a lease since it took
+    /// over: the home is renewing, so it isn't powered off.
+    pub renewed: bool,
 }
 
 /// The progress to commit for a move whose target is importing its volumes:
@@ -462,6 +483,51 @@ fn entries(count: u64) -> String {
     }
 }
 
+/// How long a leader holds a running app's restore whose home gossip has
+/// lost but this leader doesn't yet call down, before it cancels: past the
+/// leader's own `DOWN_AFTER`, so a request made just after the home died
+/// isn't cancelled as "home is up" (#3265 review).
+pub const RESTORE_HOME_GRACE_MS: u64 = 2 * 60 * 1000;
+
+/// Whether the operator stated `record`'s home is powered off.
+fn home_stated_off(record: &MoveRecord) -> bool {
+    record
+        .restore
+        .as_ref()
+        .and_then(|restore| restore.home_off.as_deref())
+        == Some(record.source.0.as_str())
+}
+
+/// Whether `record` is a restore going on without its home's fence, on the
+/// operator's word that the home is powered off (#3265 review): the home
+/// hasn't reported `Fenced` for it. Such a home may be cut off rather than
+/// off, so a standby-protected app's restore waits out its writer lease
+/// before activating (#2114).
+pub fn skips_home_fence(record: &MoveRecord, reports: &BTreeSet<MoveReport>) -> bool {
+    record.is_restore()
+        && home_stated_off(record)
+        && !reports.contains(&MoveReport::Fenced {
+            id: record.id,
+            epoch: record.epoch,
+            node: record.source.clone(),
+        })
+}
+
+/// How much later than the noted end a restore's wait for its home's
+/// writer lease must end before the leader notes it again. The note is for
+/// people; a few seconds of a leader's rounds aren't worth a Raft entry.
+pub const LEASE_NOTE_SLACK_MS: u64 = 5_000;
+
+/// How much longer `record`'s home may hold its writer lease, if `record`
+/// must wait for it before activating: a restore that skips its home's
+/// fence, of an app under a lease, whose lease hasn't run out by this
+/// leader's count.
+fn lease_left(record: &MoveRecord, context: &Context<'_>) -> Option<LeaseCount> {
+    context
+        .writer_lease
+        .filter(|count| count.left_ms > 0 && skips_home_fence(record, context.reports))
+}
+
 /// The change that takes `record` one step further, if there is one.
 pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
     let advance = |to: MovePhase| MoveChange::Advance {
@@ -504,7 +570,37 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             }
             Some(_) => {}
         }
-        if context.placed_on != Some(&record.source) {
+        let source_gone = matches!(context.source, NodeHealth::Down | NodeHealth::Retired);
+        if record.is_restore() {
+            // A restore replaces the volumes of an app nothing runs: it's
+            // stopped, or its only home is dead (#2115). Started again, or
+            // with its home back, the app may write to the copy being
+            // replaced, so the restore stops.
+            if let Some(node) = context
+                .placed_on
+                .filter(|node| !context.app_stopped && *node != &record.source)
+            {
+                return Some(cancel(format!(
+                    "{} was placed on {node} before the restore activated",
+                    record.replica
+                )));
+            }
+            // The API admits a running app's restore once gossip can't
+            // see its home, and this leader calls a node down only after
+            // its own [`RESTORE_HOME_GRACE_MS`]-bounded watch: hold while
+            // the two catch up rather than cancel (#3265 review).
+            if !context.app_stopped && !source_gone {
+                if waited <= RESTORE_HOME_GRACE_MS {
+                    return None;
+                }
+                return Some(cancel(format!(
+                    "app {} isn't stopped and its home {} is {}; stop it and restore again",
+                    record.replica.app,
+                    record.source,
+                    context.source.describe()
+                )));
+            }
+        } else if context.placed_on != Some(&record.source) {
             return Some(cancel(format!(
                 "{} is no longer placed on {}: the app was stopped or scaled in",
                 record.replica, record.source
@@ -522,7 +618,24 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             epoch: record.epoch,
             node: record.source.clone(),
         });
-        if matches!(context.source, NodeHealth::Down | NodeHealth::Retired) && !fenced {
+        // A restore reads nothing from its source, and a dead home is the
+        // case it exists for: the epoch activation hands the target keeps a
+        // returning home from running the replica (#2115).
+        // A restore goes on without its home's fence only on the
+        // operator's word that the home is powered off: gossip can't tell a
+        // dead node from a cut-off one still running the app (#3265
+        // review).
+        if source_gone && !fenced && record.is_restore() && !home_stated_off(record) {
+            return Some(cancel(format!(
+                "home {} is {} and never fenced the replica; if it's powered off, restore \
+                 again with {} {}",
+                record.source,
+                context.source.describe(),
+                crate::moves::restore::node_is_off_flag(),
+                record.source
+            )));
+        }
+        if source_gone && !fenced && !record.is_restore() {
             return Some(cancel(format!(
                 "source {} is {} and never fenced the replica; ordinary failover takes it",
                 record.source,
@@ -541,19 +654,61 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             if let Some(reason) = refusal {
                 return Some(cancel(reason));
             }
+            let failed = context.reports.iter().find_map(|report| match report {
+                MoveReport::RestoreFailed {
+                    id,
+                    node,
+                    code,
+                    reason,
+                } if *id == record.id && *node == record.target && record.is_restore() => {
+                    Some((code.clone(), reason.clone()))
+                }
+                _ => None,
+            });
+            if let Some((code, reason)) = failed {
+                return Some(MoveChange::RestoreFailed {
+                    id: record.id,
+                    reason: match crate::moves::restore::hint(&code) {
+                        Some(hint) => format!(
+                            "{} couldn't restore the archive ({code}): {reason}; {hint}",
+                            record.target
+                        ),
+                        None => format!(
+                            "{} couldn't restore the archive ({code}): {reason}",
+                            record.target
+                        ),
+                    },
+                    code,
+                    at_unix_ms: context.now_unix_ms,
+                });
+            }
         }
         if let Some(noted) = record
             .transfer
             .filter(|noted| noted.attempt > MAX_TRANSFER_ATTEMPTS)
         {
-            return Some(cancel(format!(
-                "the transfer of {}'s volumes started again {} times, more than the {} \
-                 attempts a move allows; now {}",
-                record.replica,
-                noted.attempt - 1,
-                MAX_TRANSFER_ATTEMPTS,
-                noted.describe()
-            )));
+            // A restore that keeps starting again is usually a store that
+            // keeps failing: say which, and how to try again.
+            return Some(cancel(match &record.restore {
+                Some(restore) => format!(
+                    "the restore of {}'s volumes from {} started again {} times, more than \
+                     the {} attempts a move allows; now {}. Check that the store answers, \
+                     then run relish snapshot restore again",
+                    record.replica,
+                    restore.from,
+                    noted.attempt - 1,
+                    MAX_TRANSFER_ATTEMPTS,
+                    noted.describe()
+                ),
+                None => format!(
+                    "the transfer of {}'s volumes started again {} times, more than the {} \
+                     attempts a move allows; now {}",
+                    record.replica,
+                    noted.attempt - 1,
+                    MAX_TRANSFER_ATTEMPTS,
+                    noted.describe()
+                ),
+            }));
         }
         if let Some(pace) = too_slow(record, &context) {
             return Some(cancel(format!(
@@ -621,6 +776,23 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         // transfer that keeps to the floor never reaches this.
         if waited > PREPARE_DEADLINE_MS || record_age / RECORD_CLOCK_MARGIN > PREPARE_DEADLINE_MS {
             let why = match record.phase {
+                MovePhase::StateReady
+                    if lease_left(record, &context).is_some_and(|c| c.renewed) =>
+                {
+                    format!(
+                        "{}'s writer lease on {} never ran out: it kept being renewed, so {} \
+                         isn't powered off",
+                        record.source, record.replica, record.source
+                    )
+                }
+                // No renewal, yet the wait never ended: each new leader
+                // counts from its own takeover, and a recovered council
+                // holds every grant.
+                MovePhase::StateReady if lease_left(record, &context).is_some() => format!(
+                    "{}'s writer lease on {} couldn't be waited out (leaders changed, or a \
+                     recovered council's hold ran); retry the restore",
+                    record.source, record.replica
+                ),
                 MovePhase::Requested => format!("target {} never said it was ready", record.target),
                 MovePhase::Prepared => format!(
                     "source {} never confirmed {} stopped (its runtime still lists an instance: \
@@ -642,6 +814,33 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
         // After activation the replica is the target's. If a stop or a
         // scale-in has since taken it away, the target retires it the
         // ordinary way, and there's nothing left to wait for.
+        // A stopped app's restore places nothing: it is done once the
+        // target says the restored copy is at the live path (#3265 review).
+        if record.is_restore()
+            && context.placed_on.is_none()
+            && record.phase == MovePhase::ActivationAuthorised
+            && !seen(MoveReport::Switched {
+                id: record.id,
+                node: record.target.clone(),
+            })
+        {
+            return if matches!(context.target, NodeHealth::Down | NodeHealth::Retired) {
+                Some(release(format!(
+                    "target {} is {} before it switched the restored copy in",
+                    record.target,
+                    context.target.describe()
+                )))
+            } else if waited > START_DEADLINE_MS {
+                Some(hold(format!(
+                    "{} hasn't said the restored copy of {} is in place within {} minutes",
+                    record.target,
+                    record.replica,
+                    START_DEADLINE_MS / 60_000
+                )))
+            } else {
+                None
+            };
+        }
         if context.placed_on != Some(&record.target) {
             return match record.phase {
                 MovePhase::RecoveryRequired => Some(release(format!(
@@ -669,11 +868,15 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             node: record.target.clone(),
         })
         .then(|| advance(MovePhase::Prepared)),
-        MovePhase::Prepared => seen(MoveReport::Fenced {
+        // A restore whose home is dead has nothing to fence: the app's
+        // only copy there is what the archive replaces (#2115).
+        MovePhase::Prepared => (seen(MoveReport::Fenced {
             id: record.id,
             epoch: record.epoch,
             node: record.source.clone(),
-        })
+        }) || (record.is_restore()
+            && home_stated_off(record)
+            && matches!(context.source, NodeHealth::Down | NodeHealth::Retired)))
         .then(|| advance(MovePhase::SourceFenced)),
         // A replica with no managed volume has no state to carry; one with
         // volumes waits for the target's durable, verified copy.
@@ -684,7 +887,27 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
                 node: record.target.clone(),
             }))
         .then(|| advance(MovePhase::StateReady)),
-        MovePhase::StateReady => Some(advance(MovePhase::ActivationAuthorised)),
+        // A home stated off but only cut off still holds its writer lease,
+        // and runs the app until it runs out: activating sooner would start
+        // a second writer (#2114). The leader checks the lease again, and
+        // refuses the home's renewals, as it writes the activation.
+        MovePhase::StateReady => match lease_left(record, &context) {
+            Some(count) => {
+                let until_unix_ms = context.now_unix_ms.saturating_add(count.left_ms);
+                let noted = record
+                    .restore
+                    .as_ref()
+                    .and_then(|restore| restore.writer_lease_until_unix_ms);
+                noted
+                    .is_none_or(|noted| until_unix_ms > noted.saturating_add(LEASE_NOTE_SLACK_MS))
+                    .then_some(MoveChange::WriterLeaseWait {
+                        id: record.id,
+                        epoch: record.epoch,
+                        until_unix_ms,
+                    })
+            }
+            None => Some(advance(MovePhase::ActivationAuthorised)),
+        },
         MovePhase::ActivationAuthorised => {
             if seen(MoveReport::Started {
                 id: record.id,
@@ -762,6 +985,30 @@ mod tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            failover: None,
+            restore: None,
+        }
+    }
+
+    /// A restore of `web` from an archive, its home `a`, onto `b`.
+    fn restore(phase: MovePhase) -> MoveRecord {
+        MoveRecord {
+            mode: MoveMode::Restore,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            restore: Some(crate::moves::RestoreSource {
+                from: "file:///backups".into(),
+                archives: vec![crate::moves::RestoreArchive {
+                    volume: "/data".into(),
+                    manifest: "default/web/a/data/manifests/1-x.json".into(),
+                    size_bytes: None,
+                }],
+                failure: None,
+                home_off: None,
+                app_stopped: false,
+                writer_lease_until_unix_ms: None,
+            }),
+            ..record(phase)
         }
     }
 
@@ -776,7 +1023,9 @@ mod tests {
             now_unix_ms: now,
             import: None,
             hashing: None,
+            app_stopped: false,
             transfer: None,
+            writer_lease: None,
         }
     }
 
@@ -794,13 +1043,376 @@ mod tests {
     fn to(change: Option<MoveChange>) -> Option<MovePhase> {
         match change? {
             MoveChange::Advance { to, .. } => Some(to),
-            MoveChange::Cancel { .. } => Some(MovePhase::Cancelled),
+            MoveChange::Cancel { .. } | MoveChange::RestoreFailed { .. } => {
+                Some(MovePhase::Cancelled)
+            }
             MoveChange::RecoveryRequired { .. } => Some(MovePhase::RecoveryRequired),
             MoveChange::Resolve { .. } => Some(MovePhase::Released),
             MoveChange::Request { .. }
             | MoveChange::Progress { .. }
             | MoveChange::Alive { .. }
-            | MoveChange::Counted { .. } => None,
+            | MoveChange::Counted { .. }
+            | MoveChange::WriterLeaseWait { .. } => None,
+        }
+    }
+
+    /// #2115: a restore of a stopped app waits for its live home to fence
+    /// the replica, as a cold move's source does, before the target
+    /// unpacks anything.
+    #[test]
+    fn a_restore_of_a_stopped_app_waits_for_its_live_home_to_fence() {
+        let none = BTreeSet::new();
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(to(next(&restore(MovePhase::Prepared), stopped)), None);
+        let fenced = BTreeSet::from([MoveReport::Fenced {
+            id: MoveId(1),
+            epoch: 4,
+            node: A.clone(),
+        }]);
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&fenced, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::Prepared), stopped)),
+            Some(MovePhase::SourceFenced)
+        );
+    }
+
+    /// A restore whose operator stated its home `a` is powered off.
+    fn restore_home_off(phase: MovePhase) -> MoveRecord {
+        let mut record = restore(phase);
+        if let Some(restore) = record.restore.as_mut() {
+            restore.home_off = Some("a".into());
+        }
+        record
+    }
+
+    /// #3265 review: with its home down and the operator's word that it's
+    /// powered off, a restore goes on without the home's fence, where a
+    /// cold move would be cancelled. Without that word, gossip's "down"
+    /// might be a cut-off node still running the app, so the restore is
+    /// cancelled and the reason names the flag.
+    #[test]
+    fn a_restore_goes_on_without_a_dead_homes_fence_only_on_the_operators_word() {
+        let none = BTreeSet::new();
+        let dead_home = Context {
+            source: NodeHealth::Down,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore_home_off(MovePhase::Prepared), dead_home)),
+            Some(MovePhase::SourceFenced)
+        );
+        let unstated = next(&restore(MovePhase::Prepared), dead_home);
+        assert!(
+            matches!(&unstated, Some(MoveChange::Cancel { reason, .. })
+                if reason.contains("--node-is-off a")),
+            "{unstated:?}"
+        );
+        let mut elsewhere = restore(MovePhase::Prepared);
+        if let Some(restore) = elsewhere.restore.as_mut() {
+            restore.home_off = Some("c".into());
+        }
+        assert_eq!(
+            to(next(&elsewhere, dead_home)),
+            Some(MovePhase::Cancelled),
+            "a statement about another node says nothing about the home"
+        );
+        assert_eq!(
+            to(next(&record(MovePhase::Prepared), dead_home)),
+            Some(MovePhase::Cancelled),
+            "a cold move needs its source's fence"
+        );
+    }
+
+    /// #3265 review: the API admits a running app's restore once gossip
+    /// can't see its home, a few seconds after it died, while this leader
+    /// still calls the home up until its own down delay passes. The
+    /// restore holds through that, and is cancelled only if the home is
+    /// still up after the grace.
+    #[test]
+    fn a_restore_requested_just_after_its_home_died_holds_until_the_leader_sees_it_down() {
+        let none = BTreeSet::new();
+        let five_seconds_in = Context {
+            waited_ms: 5_000,
+            ..context(&none, 6_000)
+        };
+        assert_eq!(
+            next(&restore_home_off(MovePhase::Requested), five_seconds_in),
+            None
+        );
+        assert!(RESTORE_HOME_GRACE_MS > crate::bun::moves::DOWN_AFTER.as_millis() as u64);
+        let later = Context {
+            waited_ms: RESTORE_HOME_GRACE_MS + 1,
+            ..context(&none, RESTORE_HOME_GRACE_MS + 10_000)
+        };
+        let change = next(&restore_home_off(MovePhase::Requested), later);
+        assert!(
+            matches!(&change, Some(MoveChange::Cancel { reason, .. }) if reason.contains("isn't stopped")),
+            "{change:?}"
+        );
+    }
+
+    /// #2115: a restore stops if the app is placed somewhere else before
+    /// activation.
+    #[test]
+    fn a_restore_is_cancelled_when_the_app_is_placed_elsewhere_before_activation() {
+        let none = BTreeSet::new();
+        let elsewhere = Context {
+            placed_on: Some(&*B),
+            source: NodeHealth::Down,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore_home_off(MovePhase::SourceFenced), elsewhere)),
+            Some(MovePhase::Cancelled)
+        );
+    }
+
+    /// #3265 review: a stopped app's restore places nothing at activation,
+    /// so it waits for the target to say the restored copy is at the live
+    /// path, then completes; the app stays stopped.
+    #[test]
+    fn a_stopped_apps_restore_completes_once_the_target_switched_the_copy_in() {
+        let none = BTreeSet::new();
+        let unplaced = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&none, 2_000)
+        };
+        assert_eq!(
+            next(&restore(MovePhase::ActivationAuthorised), unplaced),
+            None,
+            "not before the switch"
+        );
+        let switched = BTreeSet::from([MoveReport::Switched {
+            id: MoveId(1),
+            node: B.clone(),
+        }]);
+        let unplaced = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&switched, 2_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::ActivationAuthorised), unplaced)),
+            Some(MovePhase::Active)
+        );
+        let late = Context {
+            placed_on: None,
+            app_stopped: true,
+            waited_ms: START_DEADLINE_MS + 1,
+            ..context(&none, START_DEADLINE_MS + 10_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::ActivationAuthorised), late)),
+            Some(MovePhase::RecoveryRequired)
+        );
+    }
+
+    /// #2115: a target that can't unpack the archive says why by the
+    /// reader's code, and the leader cancels the restore with that code.
+    #[test]
+    fn a_failed_archive_cancels_the_restore_with_its_code() {
+        let failed = BTreeSet::from([MoveReport::RestoreFailed {
+            id: MoveId(1),
+            node: B.clone(),
+            code: "corrupted".into(),
+            reason: "its bytes hash to 00".into(),
+        }]);
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            ..context(&failed, 2_000)
+        };
+        match next(&restore(MovePhase::SourceFenced), stopped) {
+            Some(MoveChange::RestoreFailed { code, reason, .. }) => {
+                assert_eq!(code, "corrupted");
+                assert!(reason.contains("(corrupted)"), "{reason}");
+                assert!(reason.contains("older) archive with --archive"), "{reason}");
+            }
+            other => panic!("expected the restore to fail: {other:?}"),
+        }
+        let cold = MoveRecord {
+            carries_volumes: true,
+            ..record(MovePhase::SourceFenced)
+        };
+        assert_eq!(
+            to(next(&cold, context(&failed, 2_000))),
+            None,
+            "only a restore reads that report"
+        );
+    }
+
+    /// A lease with `left_ms` to go, the home not renewing.
+    fn waiting(left_ms: u64) -> LeaseCount {
+        LeaseCount {
+            left_ms,
+            renewed: false,
+        }
+    }
+
+    /// The same record with the wait for the home's lease noted to end at
+    /// `until`.
+    fn noted(mut record: MoveRecord, until: u64) -> MoveRecord {
+        if let Some(restore) = record.restore.as_mut() {
+            restore.writer_lease_until_unix_ms = Some(until);
+        }
+        record
+    }
+
+    /// #2115, #2114: a restore that goes on without its home's fence, on the
+    /// operator's word, holds before activation while the home may still
+    /// hold its writer lease. A home that's cut off rather than powered off
+    /// keeps its lease for up to a minute after its last renewal and runs
+    /// the app until then, so activating sooner starts a second writer.
+    /// The wait is noted once on the record for `relish move status`, then
+    /// the restore activates once the leader says the lease has run out.
+    #[test]
+    fn a_restore_on_the_operators_word_waits_out_the_homes_writer_lease() {
+        let none = BTreeSet::new();
+        let dead_home = |left: Option<u64>| Context {
+            source: NodeHealth::Down,
+            writer_lease: left.map(waiting),
+            ..context(&none, 50_000)
+        };
+        // Its home `a` was stated off and is down, and the target holds
+        // the unpacked copy.
+        let record = restore_home_off(MovePhase::StateReady);
+        match next(&record, dead_home(Some(42_000))) {
+            Some(MoveChange::WriterLeaseWait {
+                id, until_unix_ms, ..
+            }) => {
+                assert_eq!(id, MoveId(1));
+                assert_eq!(until_unix_ms, 92_000);
+            }
+            other => panic!("expected the wait to be noted: {other:?}"),
+        }
+        assert_eq!(
+            next(&noted(record.clone(), 92_000), dead_home(Some(42_000))),
+            None,
+            "noted once, then held"
+        );
+        assert_eq!(
+            next(&noted(record.clone(), 90_000), dead_home(Some(41_000))),
+            None,
+            "a wait within a few seconds of the note isn't noted again"
+        );
+        assert!(
+            matches!(
+                next(&noted(record.clone(), 60_000), dead_home(Some(42_000))),
+                Some(MoveChange::WriterLeaseWait {
+                    until_unix_ms: 92_000,
+                    ..
+                })
+            ),
+            "a wait that got longer (the home renewed, or a new leader counts from its \
+             takeover) is noted again"
+        );
+        assert_eq!(
+            to(next(&noted(record.clone(), 50_000), dead_home(Some(0)))),
+            Some(MovePhase::ActivationAuthorised),
+            "it activates once the lease has run out"
+        );
+        assert_eq!(
+            to(next(&record, dead_home(None))),
+            Some(MovePhase::ActivationAuthorised),
+            "an app with no writer lease has nothing to wait for"
+        );
+    }
+
+    /// A home that fenced the replica stopped the app itself, so its
+    /// restore has no lease to wait out, whatever the leader's count says.
+    #[test]
+    fn a_restore_whose_home_fenced_waits_for_no_lease() {
+        let fenced = BTreeSet::from([MoveReport::Fenced {
+            id: MoveId(1),
+            epoch: 4,
+            node: A.clone(),
+        }]);
+        let stopped = Context {
+            placed_on: None,
+            app_stopped: true,
+            writer_lease: Some(waiting(42_000)),
+            ..context(&fenced, 50_000)
+        };
+        assert_eq!(
+            to(next(&restore(MovePhase::StateReady), stopped)),
+            Some(MovePhase::ActivationAuthorised)
+        );
+        let cold = Context {
+            writer_lease: Some(waiting(42_000)),
+            ..context(&fenced, 50_000)
+        };
+        assert_eq!(
+            to(next(&record(MovePhase::StateReady), cold)),
+            Some(MovePhase::ActivationAuthorised),
+            "a cold move's source always fences"
+        );
+    }
+
+    /// A home that keeps renewing its lease isn't powered off, whatever
+    /// the operator said: the restore never activates, and the deadline
+    /// cancels it saying so.
+    #[test]
+    fn a_restore_whose_home_keeps_renewing_is_cancelled_and_says_why() {
+        let none = BTreeSet::new();
+        let renewing = Context {
+            source: NodeHealth::Down,
+            writer_lease: Some(LeaseCount {
+                left_ms: 75_000,
+                renewed: true,
+            }),
+            waited_ms: PREPARE_DEADLINE_MS + 1,
+            ..context(&none, PREPARE_DEADLINE_MS + 10_000)
+        };
+        let record = noted(
+            restore_home_off(MovePhase::StateReady),
+            PREPARE_DEADLINE_MS + 85_000,
+        );
+        match next(&record, renewing) {
+            Some(MoveChange::Cancel { reason, .. }) => {
+                assert!(reason.contains("a's writer lease"), "{reason}");
+                assert!(reason.contains("isn't powered off"), "{reason}");
+            }
+            other => panic!("expected a cancel: {other:?}"),
+        }
+    }
+
+    /// Laptop review of #3331: the wait can also outlast the deadline with
+    /// no renewal from the home, when leaders keep changing (each counts
+    /// from its own takeover) or a recovered council's hold runs. The
+    /// cancel says so, and to try again, rather than that the home is on.
+    #[test]
+    fn a_restore_whose_lease_wait_never_ends_without_renewals_says_to_retry() {
+        let none = BTreeSet::new();
+        let unsettled = Context {
+            source: NodeHealth::Down,
+            writer_lease: Some(waiting(30_000)),
+            waited_ms: PREPARE_DEADLINE_MS + 1,
+            ..context(&none, PREPARE_DEADLINE_MS + 10_000)
+        };
+        let record = noted(
+            restore_home_off(MovePhase::StateReady),
+            PREPARE_DEADLINE_MS + 40_000,
+        );
+        match next(&record, unsettled) {
+            Some(MoveChange::Cancel { reason, .. }) => {
+                assert!(
+                    reason.contains("a's writer lease on default/web-0 couldn't be waited out"),
+                    "{reason}"
+                );
+                assert!(reason.contains("leaders changed"), "{reason}");
+                assert!(reason.contains("retry"), "{reason}");
+                assert!(!reason.contains("isn't powered off"), "{reason}");
+            }
+            other => panic!("expected a cancel: {other:?}"),
         }
     }
 
@@ -881,6 +1493,8 @@ mod tests {
                         max_unavailable: 1,
                         others_unavailable: 0,
                         step_held: false,
+                        replicas: Some(1),
+                        stopped: false,
                     };
                     moves.apply(&change, &unread).unwrap();
                 }
@@ -1139,6 +1753,34 @@ mod tests {
             "the transfer of default/web-0's volumes started again 5 times, more than the 5 \
              attempts a move allows; now the target is copying the volumes (attempt 6, from \
              zero): 1.0 MiB and 2 entries written"
+        );
+    }
+
+    /// #2115 follow-up: a restore that keeps starting again is usually a
+    /// store that keeps failing, so its cancel names the store and says
+    /// how to try again.
+    #[test]
+    fn a_restore_that_keeps_starting_again_names_its_store_when_cancelled() {
+        use crate::moves::TransferStage::Copying;
+        let none = BTreeSet::new();
+        let mut restoring = restore(MovePhase::SourceFenced);
+        restoring.transfer = Some(Transfer {
+            attempt: MAX_TRANSFER_ATTEMPTS + 1,
+            ..seen(Copying, 1 << 20, 2, 100_000)
+        });
+        let stopped = Context {
+            app_stopped: true,
+            ..context(&none, 200_000)
+        };
+        let Some(MoveChange::Cancel { reason, .. }) = next(&restoring, stopped) else {
+            panic!("the sixth attempt ends the restore");
+        };
+        assert_eq!(
+            reason,
+            "the restore of default/web-0's volumes from file:///backups started again 5 \
+             times, more than the 5 attempts a move allows; now the target is copying the \
+             volumes (attempt 6, from zero): 1.0 MiB and 2 entries written. Check that the \
+             store answers, then run relish snapshot restore again"
         );
     }
 

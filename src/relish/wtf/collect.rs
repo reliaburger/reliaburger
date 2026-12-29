@@ -61,6 +61,7 @@ struct LocalEvidenceSet {
     export_holds: Evidence<Vec<ExportHoldObservation>>,
     image_collection: Evidence<Vec<ImageCollectionObservation>>,
     move_fence: Evidence<Vec<MoveFenceObservation>>,
+    archiving_nodes: Evidence<Vec<String>>,
     cpu_throttling: Evidence<Vec<CpuThrottleObservation>>,
     latency: Evidence<Vec<LatencyObservation>>,
     certificates: Evidence<Vec<CertificateObservation>>,
@@ -352,6 +353,7 @@ pub async fn collect_with_latency(
             image_collection: local.image_collection,
             orphan_volumes,
             move_fence: local.move_fence,
+            archiving_nodes: local.archiving_nodes,
             certificates: local.certificates,
             registry,
             tokens,
@@ -563,7 +565,10 @@ fn collect_orphan_volumes(
             Ok(volumes) => builder.values.extend(
                 crate::relish::volumes_cmd::classify(vec![volumes.clone()], desired)
                     .into_iter()
-                    .filter(crate::relish::volumes_cmd::VolumeRow::is_unclaimed)
+                    .filter(|row| {
+                        row.is_unclaimed()
+                            || row.state == crate::relish::volumes_cmd::VolumeState::Owed
+                    })
                     .map(|row| OrphanVolumeObservation {
                         node_id: row.node,
                         removing: row.state == crate::relish::volumes_cmd::VolumeState::Removing,
@@ -572,6 +577,7 @@ fn collect_orphan_volumes(
                         path: row.volume.path,
                         disk_bytes: row.volume.disk_bytes,
                         reason: row.reason,
+                        owed_copy: row.volume.owed_copy,
                     }),
             ),
             Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
@@ -1041,6 +1047,7 @@ fn collect_replicas(
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
                 volume_home_away: desired.volume_home_away.clone(),
+                volume_held_on: desired.volume_held_on.clone(),
                 unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
                 rollout_waiting_on: desired.rollout_waiting_on.clone(),
@@ -1051,6 +1058,12 @@ fn collect_replicas(
                 health,
                 never_ready,
                 cpu_autoscale: desired.cpu_autoscale,
+                standby: desired.standby.clone(),
+                unprotected_volume: !desired.stopped
+                    && desired.desired_replicas == 1
+                    && !desired.managed_volumes.is_empty()
+                    && desired.standby.is_none(),
+                last_rehearsal: desired.last_rehearsal.clone(),
             }
         })
         .collect();
@@ -1160,6 +1173,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
     let mut export_holds = EvidenceBuilder::default();
     let mut image_collection = EvidenceBuilder::default();
     let mut move_fence = EvidenceBuilder::default();
+    let mut archiving_nodes = EvidenceBuilder::default();
     let mut cpu = EvidenceBuilder::default();
     let mut latency = EvidenceBuilder::default();
     let mut certificates = EvidenceBuilder::default();
@@ -1172,6 +1186,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                 export_holds.unavailable(reason.clone());
                 image_collection.unavailable(reason.clone());
                 move_fence.unavailable(reason.clone());
+                archiving_nodes.unavailable(reason.clone());
                 cpu.unavailable(reason.clone());
                 latency.unavailable(reason.clone());
                 certificates.unavailable(reason);
@@ -1223,6 +1238,9 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
                     since: fence.since,
                 }),
         );
+        if snapshot.archives_volumes {
+            archiving_nodes.values.push(node.node_id.clone());
+        }
         append_diagnostic_source(&snapshot.cpu_throttling, &node.node_id, &mut cpu, |item| {
             CpuThrottleObservation {
                 app: item.app.clone(),
@@ -1269,6 +1287,7 @@ fn collect_local_diagnostics(collected: &[NodeCollection], observed_at: u64) -> 
         export_holds: export_holds.finish(observed_at),
         image_collection: image_collection.finish(observed_at),
         move_fence: move_fence.finish(observed_at),
+        archiving_nodes: archiving_nodes.finish(observed_at),
         cpu_throttling: cpu.finish(observed_at),
         latency: latency.finish(observed_at),
         certificates: certificates.finish(observed_at),
@@ -2003,6 +2022,7 @@ mod tests {
                 scheduled_replicas: 0,
                 placements: Default::default(),
                 service_port: Some(8080),
+                volume_held_on: Vec::new(),
                 blocked: None,
                 volume_home_away: None,
                 unschedulable: None,
@@ -2012,6 +2032,8 @@ mod tests {
                 rollout_failed: None,
                 rollout_waiting_on: Vec::new(),
                 cpu_autoscale: None,
+                standby: None,
+                last_rehearsal: None,
             }]),
             Ok(Vec::new()),
             None,
@@ -2107,6 +2129,7 @@ mod tests {
                 problem: crate::moves::fence::FenceProblem::StaleCouncil,
                 since: 6,
             }),
+            archives_volumes: false,
         };
         let collected = vec![NodeCollection {
             node_id: "node-1".to_string(),
@@ -2501,6 +2524,7 @@ mod tests {
             size_limit_bytes: None,
             disk_bytes: 4096,
             retiring: false,
+            owed_copy: None,
         };
         let node = |name: &str, volumes| NodeCollection {
             node_id: name.to_string(),
@@ -2541,6 +2565,7 @@ mod tests {
             scheduled_replicas: 1,
             placements: [("node-1".to_string(), 1)].into_iter().collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -2548,9 +2573,11 @@ mod tests {
             managed_volumes: vec!["/data".into()],
             stopped: false,
             cpu_autoscale: None,
+            last_rehearsal: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             owner: None,
+            standby: None,
         };
 
         let evidence = collect_orphan_volumes(&Ok(vec![db]), &collected, 10);
@@ -2569,6 +2596,7 @@ mod tests {
                 disk_bytes: 4096,
                 reason: "prod/gone was deleted".into(),
                 removing: false,
+                owed_copy: None,
             }]
         );
         assert!(matches!(
@@ -2679,6 +2707,7 @@ mod tests {
             scheduled_replicas: 1,
             placements: BTreeMap::from([("gym-1".to_string(), 1)]),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -2688,6 +2717,8 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         }]);
         let mut inputs = healthy_inputs();
         inputs.applications.restarts = collect_restarts(&collected, NOW);
@@ -2972,6 +3003,7 @@ mod tests {
                 "cpu_throttling":{"state":"unsupported","reason":"fixture"},
                 "certificates":{"state":"unsupported","reason":"fixture"},
                 "backup":{"state":"unsupported","reason":"fixture"},
+                "archives_volumes":false,
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

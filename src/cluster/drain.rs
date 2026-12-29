@@ -1023,6 +1023,7 @@ impl ColdMoveWorkload {
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: 0,
                 council_id: String::new(),
+                restore: None,
             };
             match moves.admissible(&ask, &crate::moves::admission(desired, &ask)) {
                 Ok(()) => COLD_MOVE_FINDING_A_NODE.to_string(),
@@ -1816,6 +1817,7 @@ pub fn cold_move_plan(
                     // The council keeps the first id it admits (#3099), as
                     // for a move the API proposes.
                     council_id: format!("{:032x}", rand::random::<u128>()),
+                    restore: None,
                 };
                 // Ask the council's own question first: a request it would
                 // refuse (a rollout in flight, the app's budget spent, a
@@ -1889,6 +1891,7 @@ mod tests {
             path: "/data".into(),
             source: source.map(Into::into),
             size: None,
+            holds_devices: false,
         });
         spec
     }
@@ -1951,6 +1954,8 @@ mod tests {
             transfer: None,
             reason: None,
             stopped_in: None,
+            failover: None,
+            restore: None,
         }
     }
 
@@ -2511,6 +2516,7 @@ mod tests {
             path: "/srv".into(),
             source: Some("/srv/cache".into()),
             size: None,
+            holds_devices: false,
         });
         assert_eq!(classify(&both, cold), AppDrain::Blocked(Blocker::HostPath));
         assert_eq!(classify(&spec(r#"image = "web:1""#), cold), AppDrain::Moves);

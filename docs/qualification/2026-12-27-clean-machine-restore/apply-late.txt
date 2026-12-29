@@ -1,0 +1,3 @@
+  cr-late: public.ecr.aws/docker/library/busybox:1.37 → sha256:5b0da975d434... (from the registry)
+  app cr-late: committed to the cluster
+applied 1 app(s); the scheduler places them now (watch with `relish apps`)

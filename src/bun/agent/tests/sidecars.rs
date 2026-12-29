@@ -510,6 +510,21 @@ async fn the_capability_report_says_whether_the_runtime_can_run_sidecars() {
     assert!(!capabilities.shared_network);
 }
 
+/// #3284: the capability report says whether the runtime stops an app
+/// with a standby when its workload owner dies, which the scheduler needs
+/// to keep such an app off rootless runc.
+#[tokio::test]
+async fn the_capability_report_says_whether_the_runtime_enforces_a_writer_lease() {
+    let (agent, _tx, _shutdown, grill) = test_agent_with_grill();
+
+    let (capabilities, _) = agent.live_egress_report_state().await;
+    assert!(capabilities.writer_lease);
+
+    grill.set_enforces_writer_lease(false);
+    let (capabilities, _) = agent.live_egress_report_state().await;
+    assert!(!capabilities.writer_lease);
+}
+
 /// Sidecars with no adoption records of their own (lost, or never written)
 /// are retired at startup with every other unrecorded launch. The adopted
 /// instance gets them back on the next tick, joined to its namespace.

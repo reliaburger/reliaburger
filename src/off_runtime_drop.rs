@@ -48,6 +48,14 @@ impl<T: Send + 'static> DropOffRuntime<T> {
         }
     }
 
+    /// Take the value back, for a caller already off the runtime (inside
+    /// `spawn_blocking`, say) that drops it there itself.
+    pub fn into_inner(self) -> T {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so this is the only take.
+        unsafe { ManuallyDrop::take(&mut this.value) }
+    }
+
     /// Drop the value on the blocking pool and wait until it's gone. A plain
     /// drop is detached, so its effects (a temporary file unlinked, its
     /// space freed) land some time later; a caller that relies on those
