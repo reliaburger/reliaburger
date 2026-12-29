@@ -5028,7 +5028,8 @@ test's loop in the background of a script, every run failed the same way:
 `trap ... INT` did nothing and the SIGINT went nowhere. The leftover shell
 from the original failure, though, had its SIGINT *caught*, not ignored (on
 macOS, `sysctl` with `KERN_PROC_PID` reads a process's dispositions), so its
-trap had been installed. Under six parallel loops beside the whole library
+trap had been installed, and a SIGINT sent to it by hand the next day ended
+it at once. The stop had sent its own SIGINT to that same pid. Under six parallel loops beside the whole library
 suite, 3 of 6,000 runs hung the same way, and a pure-shell copy of the stop
 never did. Why is still open
 ([#3328](https://github.com/reliaburger/reliaburger/issues/3328)), so the
