@@ -11278,6 +11278,7 @@ image = "web:v1"
             stopped: false,
             owner: None,
             cpu_autoscale: None,
+            last_rehearsal: None,
         };
         for node in ["n1", "n2", "n3"] {
             let ownership = volume_ownership(

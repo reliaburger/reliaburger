@@ -2121,6 +2121,7 @@ mod tests {
             rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
+            last_rehearsal: None,
         }
     }
 
