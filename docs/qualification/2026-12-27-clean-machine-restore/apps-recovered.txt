@@ -1,0 +1,10 @@
+NAMESPACE      APP                  STATE      READY   RESTARTS NODES                    AGE
+default        cr-files             down       0/1     0        -                        -
+default        cr-pg                down       0/1     0        -                        -
+default        cr-redis             down       0/1     0        -                        -
+default        hello                down       0/1     0        -                        -
+default        cr-one               running    1/1     0        rb-2bab105530f4-1        9s
+
+cr-files (namespace default) waits for rb-2bab105530f4-2, which holds its volume
+cr-pg (namespace default) waits for rb-2bab105530f4-3, which holds its volume
+cr-redis (namespace default) waits for rb-2bab105530f4-2, which holds its volume

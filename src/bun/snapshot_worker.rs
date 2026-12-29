@@ -3013,6 +3013,55 @@ mod tests {
         );
     }
 
+    /// #2115 (the clean-machine drill): a volume whose mount path has
+    /// several segments, as PostgreSQL's `/var/lib/postgresql/data` has, is
+    /// stored under one escaped key segment. Its manifests list as readable
+    /// and it restores, whether the key comes from the listing or from the
+    /// export's receipt.
+    #[tokio::test]
+    async fn a_nested_volume_path_lists_and_restores() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let snapshot = meta("db", "/var/lib/postgresql/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, b"rows");
+        let uploader = store_uploader(store.clone(), "memory:///shared", "node-a");
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+        let receipt = SnapshotManager::new(volumes_dir.path())
+            .list("default", "db")
+            .unwrap()[0]
+            .exports[0]
+            .manifest
+            .clone();
+
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        let manifest = listed[0].manifest.as_ref().expect("a readable manifest");
+        assert_eq!(manifest.volume_path, "/var/lib/postgresql/data");
+        assert_eq!(listed[0].manifest_key, receipt);
+
+        let volume = crate::grill::archive::ArchiveVolume {
+            namespace: "default".into(),
+            app: "db".into(),
+            volume_path: "/var/lib/postgresql/data".into(),
+        };
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("data.move-staged-m1");
+        std::fs::create_dir(&staging).unwrap();
+        read_back(&store)
+            .restore_into_staging(
+                &listed[0].manifest_key,
+                &test_seal(),
+                &staging,
+                &volume,
+                ROOMY,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(staging.join("state")).unwrap(), b"rows");
+    }
+
     /// The same snapshot always seals to the same bytes, so a retried
     /// export after a lost receipt lands on the archive already there.
     #[tokio::test]

@@ -164,6 +164,16 @@ pub fn archive_salt(
     hasher.finalize().into()
 }
 
+/// An object key as a listing or a receipt prints it, which is already
+/// escaped: parsed as it is, never escaped again. `Path::from` would escape
+/// each `%` once more, so a volume whose mount path has several segments
+/// (`/var/lib/postgresql/data`, stored as `var%252Flib…`) would name an
+/// object that isn't there.
+fn stored_key(key: &str) -> Result<object_store::path::Path, String> {
+    object_store::path::Path::parse(key)
+        .map_err(|error| format!("{key} isn't an object key: {error}"))
+}
+
 /// The last component of an archive's key: its content's digest.
 pub fn archive_file_name(sha256: &str) -> String {
     format!("sha256-{sha256}.tar.gz.sealed")
@@ -552,14 +562,23 @@ impl ArchiveStore {
             .map(|part| part.as_ref().to_string())
             .collect();
         let slug = crate::grill::snapshot::volume_slug(&manifest.volume_path);
-        let expected = [
+        // The key's parts are escaped as the writer's `join` escaped them
+        // (the slug's `%` included), so the expected parts are too.
+        let expected: Vec<String> = [
             manifest.namespace.as_str(),
             manifest.app.as_str(),
             manifest.node.as_str(),
             slug.as_str(),
             "manifests",
-        ];
-        if relative.len() != 6 || relative[..5] != expected {
+        ]
+        .into_iter()
+        .map(|part| {
+            object_store::path::PathPart::from(part)
+                .as_ref()
+                .to_string()
+        })
+        .collect();
+        if relative.len() != 6 || relative[..5] != expected[..] {
             return Err(format!(
                 "it names {}/{} on {} ({}), not the place it's stored",
                 manifest.namespace, manifest.app, manifest.node, manifest.volume_path
@@ -679,7 +698,10 @@ impl ArchiveStore {
             room,
             counts,
         } = unpacking;
-        let key = object_store::path::Path::from(manifest_key);
+        let key = stored_key(manifest_key).map_err(|reason| ArchiveError::Manifest {
+            manifest: manifest_key.to_string(),
+            problem: ManifestProblem::Unreadable(reason),
+        })?;
         let manifest = self.read_manifest(&key).await?;
         if let Some(expect) = expect
             && (manifest.namespace != expect.namespace
@@ -772,7 +794,10 @@ impl ArchiveStore {
         manifest: &ArchiveManifest,
         seal: &ArchiveSeal,
     ) -> Result<(), ArchiveError> {
-        let archive_key = object_store::path::Path::from(manifest.archive.as_str());
+        let archive_key =
+            stored_key(&manifest.archive).map_err(|_| ArchiveError::ArchiveMissing {
+                archive: manifest.archive.clone(),
+            })?;
         let stored = match self.store.head(&archive_key).await {
             Ok(meta) => meta.size,
             Err(object_store::Error::NotFound { .. }) => {
@@ -823,7 +848,10 @@ impl ArchiveStore {
         progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<crate::off_runtime_drop::DropOffRuntime<tempfile::NamedTempFile>, ArchiveError>
     {
-        let archive_key = object_store::path::Path::from(manifest.archive.as_str());
+        let archive_key =
+            stored_key(&manifest.archive).map_err(|_| ArchiveError::ArchiveMissing {
+                archive: manifest.archive.clone(),
+            })?;
         let mut stream = match self.store.get(&archive_key).await {
             Ok(got) => got.into_stream(),
             Err(object_store::Error::NotFound { .. }) => {

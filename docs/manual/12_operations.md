@@ -1634,6 +1634,95 @@ The whole council is gone, and one worker survives with backups turned on
    relish council re-enrol --data-dir /var/lib/reliaburger/data --force
    ```
 
+### Restoring onto a clean machine
+
+Sometimes nothing survives: a fire, a flood, or a cloud account closed by
+mistake. Then you rebuild on new machines from what you kept somewhere
+else, and only from that:
+
+- the council's sealed backups (`[cluster.backup] url`), which hold the apps,
+  jobs, tokens and the rest of the desired state;
+- the volumes' sealed archives (`[storage.snapshots] upload_url`), which hold
+  the data;
+- the cluster's keys: the master key, which opens both, and one node's
+  identity, so that the first new machine can start as a member of the old
+  cluster. For a cluster `relish setup` built, both are in the bootstrap
+  directory its report told you to back up (the first node's identity is
+  under `identity/`). For one you built with `relish init`, keep the master
+  key file and node 1's `/etc/reliaburger/identity` directory off the
+  cluster, with the root CA backup. Without a node identity there's no way
+  yet to start the old cluster on new machines: a new one can only join a
+  running member.
+
+Losing every node loses what changed after the newest backup and the newest
+archive. The council comes back as the newest backup has it, and each volume
+as its newest archive has it: apps you applied since the backup aren't there,
+and writes since the archive are gone. Pick `interval_secs` for both with that
+in mind.
+
+Here's the walk-through, as `scripts/release/qualify-clean-restore.sh`
+rehearses it before each release. The bucket is `s3://backups`, and the old
+nodes were `node-01`, `node-02` and `node-03`.
+
+1. Install the same release on three new machines, with the master key at
+   the path the old `node.toml` names, the old configuration with each new
+   machine's address, and the credentials the store needs in Bun's
+   environment. Put node 1's identity on the first machine, which keeps the
+   name `node-01`. Don't start Bun yet.
+
+2. On the first machine, see what the backups hold, and recover the newest
+   one into its empty data directory:
+
+   ```sh
+   relish council backups --from s3://backups/council
+   relish council recover --data-dir /var/lib/reliaburger/data \
+     --from s3://backups/council --master-key /etc/reliaburger/master.key
+   ```
+
+   The old voters don't answer, so it doesn't need `--force`.
+
+3. Start Bun on it. It comes up as a one-voter council on a new recovery
+   epoch, with the old apps, tokens and join tokens. Your old administrator
+   token works again.
+
+4. Enrol the other machines under new names, with a join token each, as a
+   new node joins any cluster (`docs/linux-servers.md`, §4):
+
+   ```sh
+   relish join-token create --node-id node-04 --ttl 15m
+   relish join-token create --node-id node-05 --ttl 15m
+   ```
+
+5. `relish apps` now shows every volume app waiting for its old home. See
+   what the store holds for each, and restore it onto a new node, saying the
+   old home is gone:
+
+   ```sh
+   relish snapshot list db --from s3://backups/volumes
+   relish snapshot restore db --from s3://backups/volumes --to node-04 --node-is-off node-02
+   relish move status
+   ```
+
+   An app that was running when the cluster died is still running as far as
+   the council knows, so once the restore completes it starts on the new node,
+   on the archive's data. Check the data before you send traffic to it.
+
+6. Retire the old nodes that won't come back, so nothing waits for them:
+
+   ```sh
+   relish decommission-node node-02 --workloads-stopped --reason "machine lost"
+   relish decommission-node node-03 --workloads-stopped --reason "machine lost"
+   ```
+
+A volume app whose home was the old `node-01` is the one to watch: the new
+first machine has its name, so the council sees the home alive, and the app
+starts there on an empty volume. Stop it, restore it onto `node-01` itself
+(the empty volume is kept aside as an orphan), and apply it again.
+
+The drill's last record is
+[2026-12-27-clean-machine-restore.md](../qualification/2026-12-27-clean-machine-restore.md):
+how long each step took, and what it lost.
+
 ### When the old voters come back
 
 The voters you gave up on still hold the old council in their data
