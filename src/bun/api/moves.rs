@@ -183,6 +183,179 @@ pub(super) async fn move_request_handler(
     }
 }
 
+/// `POST /v1/volumes/failover` — fail a standby-protected app over onto its
+/// standby now, on the operator's word that its home is off (admin only,
+/// #2114). It skips gossip's two minutes, never the writer lease's wait
+/// (counted from the home's last grant or this leader's takeover); it's
+/// refused while gossip sees the home alive or suspect, unless the standby
+/// is alive and says it can fence the app, and needs `yes`.
+pub(super) async fn volumes_failover_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<super::KnownMembers>>,
+    timings: Option<axum::Extension<crate::moves::writer_lease::FailoverTimings>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    use crate::mustard::state::NodeState;
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let command: crate::standby::failover::FailoverCommand = match serde_json::from_str(&body) {
+        Ok(command) => command,
+        Err(error) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("invalid failover: {error}"),
+            );
+        }
+    };
+    if !command.yes {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "a failover by hand doesn't wait for gossip's two minutes: confirm with --yes that \
+             the home is powered off, not paused or cut off",
+        );
+    }
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "failover needs a cluster; this node is standalone",
+        );
+    };
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        "/v1/volumes/failover",
+        &headers,
+        &body,
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let app = crate::meat::types::AppId::new(&command.app, &command.namespace);
+    let to = command.to.clone().map(crate::meat::NodeId);
+    let planned = council
+        .read_desired(|desired| crate::standby::failover::manual(desired, &app, to.as_ref()))
+        .await;
+    let mut change = match planned {
+        Ok(change) => change,
+        Err(refusal) => return refuse(StatusCode::CONFLICT, refusal.to_string()),
+    };
+    // The operator's word skips gossip's wait, never the lease's: the home
+    // must be gone in gossip's own roster, and the standby there.
+    let Some(known) = known else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node has no gossip roster to check the home against; ask again in a few \
+             seconds",
+        );
+    };
+    match known.state_of(&change.from).await {
+        Some(NodeState::Dead | NodeState::Left) => {}
+        Some(other) => {
+            let word = match other {
+                NodeState::Alive => "alive",
+                _ => "suspect",
+            };
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "gossip sees {} {word}: a failover now could leave the app running on two \
+                     nodes. Power it off and wait for gossip to call it dead, or move the app \
+                     with `relish move`",
+                    change.from
+                ),
+            );
+        }
+        // Gossip forgets a dead member a minute after declaring it dead, so
+        // a leader started since has never heard of it: it's gone, as far as
+        // gossip can say, and the lease's wait below, counted from this
+        // leader's takeover, is what keeps a home it can't see from writing
+        // beside the standby (re-check of #3292).
+        None => {
+            let retired = council
+                .read_desired(|desired| {
+                    desired
+                        .security_state
+                        .crl
+                        .retired_nodes
+                        .contains_key(&change.from.0)
+                })
+                .await;
+            if retired {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{} is retired, so its volume was released with it; there's nothing \
+                         to fail over from",
+                        change.from
+                    ),
+                );
+            }
+        }
+    }
+    if known.state_of(&change.to).await != Some(NodeState::Alive) {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "the standby {} isn't alive in gossip, so nothing could start the app there",
+                change.to
+            ),
+        );
+    }
+    // Never onto a node that says it can't stop the app if its owner dies
+    // (#3284).
+    let fences = state.aggregated_rx.as_ref().and_then(|rx| {
+        rx.borrow()
+            .capabilities
+            .get(&change.to)
+            .map(|report| report.capabilities.writer_lease)
+    });
+    if fences != Some(true) {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{} hasn't said it can stop the app if its workload owner dies (rootless runc \
+                 and host processes outside a cgroup can't), so the app can't run there under \
+                 its writer lease",
+                change.to
+            ),
+        );
+    }
+    change.requested_by = auth
+        .as_deref()
+        .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
+    change.at_unix_ms = now_unix_ms();
+    let replica = change.replica();
+    let timings = timings.map(|timings| timings.0).unwrap_or_default();
+    let bound = timings.lease.saturating_add(timings.margin);
+    match crate::bun::failover::commit(council, change, bound).await {
+        Ok(crate::moves::writer_lease::FailoverOutcome::Applied) => {
+            let record = council
+                .read_desired(|desired| desired.moves.latest_for(&replica).cloned())
+                .await;
+            match record {
+                Some(record) => Json(record).into_response(),
+                None => refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the failover was committed but has no record; see `relish move status`",
+                ),
+            }
+        }
+        Ok(_) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the failover was proposed but its outcome isn't known yet: it may still commit, \
+             even after a leader change. `relish move status` lists it once it has; don't ask \
+             again until it says",
+        ),
+        Err(reason) => refuse(StatusCode::CONFLICT, reason),
+    }
+}
+
 /// What the council says about an app a restore names (#2115), read from
 /// desired state alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1447,6 +1620,7 @@ mod tests {
             peer: Some(NodeId::new("node-b")),
             sized: false,
             restore: None,
+            failover_cut: None,
         };
         let progress = crate::moves::serving::HashProgress::default();
         let unowned = super::build_manifests(dir.path(), &order, &progress).unwrap();

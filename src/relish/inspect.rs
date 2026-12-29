@@ -453,6 +453,18 @@ pub fn render(inspection: &Inspection) -> String {
                 }
                 if let Some(standby) = &app.standby {
                     let _ = writeln!(out, "  Standby:   {}", standby.describe());
+                    // Review of #3292: say when the leader wouldn't fail
+                    // the app over by itself, and a failover that's stuck.
+                    if let Some(why) = &standby.withheld {
+                        let _ = writeln!(out, "  Failover:  by hand only now: {why}");
+                    }
+                    if let Some(stuck) = &standby.failover_stuck {
+                        let _ = writeln!(
+                            out,
+                            "  Failover:  {} to {} needs recovery (`relish move status {}`)",
+                            stuck.move_id, stuck.target, stuck.move_id
+                        );
+                    }
                 }
                 // #3309: a recovered council's hold, while it keeps the app
                 // from starting.
@@ -1147,6 +1159,8 @@ mod tests {
                     fits: false,
                     seeding_for_secs: None,
                     new_volume: None,
+                    withheld: None,
+                    failover_stuck: None,
                 }),
                 ..desired(1, &[("node-1", 1)])
             }]),

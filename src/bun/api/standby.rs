@@ -155,6 +155,21 @@ pub(super) async fn standby_cut_handler(
             ),
         );
     }
+    // A moved or failed-over volume this node hasn't made live yet isn't the
+    // app's: whatever is at its live path would be cut as if it were
+    // (review of #3292, M2).
+    if let Some(node) = state.node_name.as_deref()
+        && crate::moves::serving::not_live(node, &namespace, &app)
+    {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{}'s volume isn't live on this node yet (its move or failover is still making \
+                 it so); ask again shortly",
+                order.app
+            ),
+        );
+    }
     let cuts = crate::standby::copy::HomeCuts::new(&volumes_dir);
     let (generation, volumes) = (order.generation, order.volumes.clone());
     let recorded = order
@@ -265,13 +280,29 @@ pub(super) async fn standby_stream_handler(
             ),
         );
     }
-    let args = match crate::standby::copy::HomeCuts::new(&volumes_dir).send_args(
-        namespace,
-        app,
-        volume,
-        cut,
-        parent.map(String::as_str),
-    ) {
+    // Before the first cut of a generation a failover started, the parent
+    // may be the cut it activated, which this node holds as the old
+    // standby, not as a cut of its own (#2114).
+    let base = parent.filter(|parent| {
+        order.last_cut.is_none()
+            && order
+                .base
+                .as_ref()
+                .is_some_and(|base| &base.name == *parent)
+    });
+    let home_cuts = crate::standby::copy::HomeCuts::new(&volumes_dir);
+    // After a cancelled move, the base is one of this node's own cuts.
+    let held_base = base.and_then(|base| {
+        crate::standby::copy::HeldCuts::new(&volumes_dir)
+            .path(namespace, app, volume, base)
+            .ok()
+            .filter(|held| held.is_dir())
+    });
+    let built = match held_base {
+        Some(held) => home_cuts.send_args_against(namespace, app, volume, cut, &held),
+        None => home_cuts.send_args(namespace, app, volume, cut, parent.map(String::as_str)),
+    };
+    let args = match built {
         Ok(args) => args,
         // The parent, as opposed to the cut: the standby sends for it whole.
         Err(error @ crate::standby::copy::CopyError::MissingParent(_)) => {

@@ -1205,9 +1205,23 @@ a standby-protected app runs under a lease that keeps its node from writing
 after a failover, and it has to start that way; changing `max_loss`
 restarts nothing.
 
-This build keeps the copy: the leader picks the standby node and records it
-in the council, and the standby pulls each copy from the app's node, as
-below. Failing over onto it is still being built on the 0.4.2 train.
+The leader picks the standby node and records it in the council, the
+standby pulls each copy from the app's node, as below, and when the app's
+node dies the leader starts the app on the standby's newest copy
+([failing over](12_operations.md#failing-over-onto-a-standby)). An app that
+only an operator should fail over says so:
+
+```toml
+[app.db]
+image = "postgres:17"
+
+[[app.db.volumes]]
+path = "/var/lib/postgresql/data"
+
+[app.db.standby]
+max_loss = "5m"
+failover = "manual"      # the default, "auto", lets the leader decide
+```
 
 The leader picks the standby node: another node that's ready, carries every
 `placement.required` label of the app, has reported its volumes directory on

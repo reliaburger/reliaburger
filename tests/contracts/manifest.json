@@ -11071,7 +11071,7 @@
         "A node other than the standby the leader named, or a generation it wasn't handed"
       ],
       "boundaries": [
-        "No failover yet: the copy is kept and recorded, not started from (#2114's second half)",
+        "A failover starts from the newest recorded cut: the writes after it stay on the old home's copy",
         "Several volumes of one app are cut one after the other, not atomically together"
       ],
       "cases": [
@@ -11084,6 +11084,17 @@
           ],
           "sources": [
             "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_failover_activates_the_received_cut_and_sends_back_against_it",
+          "binary": "reliaburger",
+          "test": "standby::activate::tests::btrfs_failover_activates_the_received_cut_and_sends_back_against_it",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/activate.rs"
           ]
         },
         {

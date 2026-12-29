@@ -390,6 +390,8 @@ pub const CHECKS: &[CheckKind] = &[
             "standby-seeding-slow",
             "standby-new-volume",
             "volume-unprotected",
+            "failover-needs-recovery",
+            "failover-withheld",
         ],
         // The app evidence is the replicas check's; this one adds the
         // nodes that upload archives.

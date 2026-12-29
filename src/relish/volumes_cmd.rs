@@ -274,6 +274,101 @@ pub async fn delete(args: &DeleteArgs, output: OutputFormat) -> Result<(), Relis
     print(&removal, output, || render_removal(&removal))
 }
 
+/// What `relish volumes failover` was asked.
+#[derive(Debug, Clone)]
+pub struct FailoverArgs {
+    /// The app.
+    pub app: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The node to start it on; `None` is its standby.
+    pub to: Option<String>,
+    /// The operator's word that the home is off, and not paused.
+    pub yes: bool,
+}
+
+/// The failover as the confirmation and its errors name it.
+fn failover_action(args: &FailoverArgs) -> String {
+    format!("fail {}/{} over to its standby", args.namespace, args.app)
+}
+
+/// The question `relish volumes failover` asks: whether the home is really
+/// off. The command doesn't wait for its writer lease to run out.
+pub fn failover_prompt(namespace: &str, app: &str) -> String {
+    format!(
+        "Fail {namespace}/{app} over to its standby now? This doesn't wait for its home's writer \
+         lease to run out: say yes only if the home is powered off, not paused or cut off, or \
+         the app may run on two nodes at once. [y/N] "
+    )
+}
+
+/// `relish volumes failover APP`: start a standby-protected app on its
+/// standby's newest cut now (#2114), on the operator's word that its home
+/// is off.
+pub async fn failover(args: &FailoverArgs, output: OutputFormat) -> Result<(), RelishError> {
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal();
+    let ask = must_ask(args.yes, output, terminal, &failover_action(args))?;
+    if ask {
+        let prompt = failover_prompt(&args.namespace, &args.app);
+        let action = failover_action(args);
+        tokio::task::spawn_blocking(move || {
+            confirm(&prompt, &action, std::io::stdin().lock(), std::io::stdout())
+        })
+        .await
+        .map_err(|error| RelishError::Io(std::io::Error::other(error)))??;
+    }
+    let command = crate::standby::failover::FailoverCommand {
+        app: args.app.clone(),
+        namespace: args.namespace.clone(),
+        to: args.to.clone(),
+        yes: true,
+    };
+    let record = BunClient::default_local().volume_failover(&command).await?;
+    print(&record, output, || render_failover(&record))
+}
+
+/// What a failover did, in words: where the app went, the cut it started
+/// from, and what it lost.
+pub fn render_failover(record: &crate::moves::MoveRecord) -> String {
+    let mut text = format!(
+        "{} failed over from {} to {} ({}, epoch {}).",
+        record.replica.app,
+        record.source,
+        record.target,
+        record.id,
+        record.target_epoch()
+    );
+    if let Some(facts) = &record.failover {
+        let _ = write!(
+            text,
+            "\nIt starts from cut {}, taken {} before: the writes {} made in up to {} after it \
+             (to its last word to the leader, and under its last lease after) are on its copy, \
+             which it keeps aside, not on {}.",
+            facts.cut.name,
+            crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
+                facts.cut_age_ms
+            )),
+            record.source,
+            crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
+                facts.loss_bound_ms
+            )),
+            record.target
+        );
+        if facts.over_window() {
+            let _ = write!(
+                text,
+                "\nThat's more than the app's max_loss of {}.",
+                crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
+                    facts.max_loss_ms
+                ))
+            );
+        }
+    }
+    text.push_str("\nFollow it with `relish move status`.\n");
+    text
+}
+
 /// The removal as the confirmation and its errors name it.
 fn removal_action(args: &DeleteArgs) -> String {
     format!(

@@ -161,6 +161,7 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     audited(Post, "/v1/cluster/export", "cluster.exported", Operation),
     audited(Post, "/v1/acme/settings", "acme.configured", Operation),
     audited(Post, "/v1/moves", "move.requested", Operation),
+    audited(Post, "/v1/volumes/failover", "volume.failover", Operation),
     audited(
         Post,
         "/v1/moves/restore",

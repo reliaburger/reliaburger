@@ -2883,6 +2883,25 @@ enum VolumesAction {
         #[arg(long)]
         yes: bool,
     },
+    /// Start a standby-protected app on its standby's newest cut now,
+    /// without waiting for the leader's two minutes. Only for a home you
+    /// know is powered off: this doesn't wait for its writer lease to run
+    /// out, so a home that's only paused or cut off would write beside it.
+    Failover {
+        /// The app.
+        app: String,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        /// The node to start it on: its standby, which must hold a whole
+        /// cut. Left out, the standby.
+        #[arg(long)]
+        to: Option<String>,
+        /// Your word that the home is powered off, not paused or cut off
+        /// (required with -o json or without a terminal).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3631,6 +3650,27 @@ async fn main() -> ExitCode {
                     namespace: namespace.clone(),
                     path: volume.clone(),
                     node: node.clone(),
+                    yes,
+                },
+                cli.output,
+            )
+            .await
+        }
+        Command::Volumes {
+            action:
+                Some(VolumesAction::Failover {
+                    ref app,
+                    ref namespace,
+                    ref to,
+                    yes,
+                }),
+            ..
+        } => {
+            reliaburger::relish::volumes_cmd::failover(
+                &reliaburger::relish::volumes_cmd::FailoverArgs {
+                    app: app.clone(),
+                    namespace: namespace.clone(),
+                    to: to.clone(),
                     yes,
                 },
                 cli.output,
@@ -9231,6 +9271,32 @@ mod tests {
             } => assert!(!yes),
             _ => panic!("expected a volume delete"),
         }
+
+        // A failover names its app, and may name its standby.
+        match parse(&[
+            "relish", "volumes", "failover", "db", "--to", "node-2", "--yes",
+        ])
+        .unwrap()
+        .command
+        {
+            Command::Volumes {
+                action:
+                    Some(VolumesAction::Failover {
+                        app,
+                        namespace,
+                        to,
+                        yes,
+                    }),
+                ..
+            } => {
+                assert_eq!(app, "db");
+                assert_eq!(namespace, "default");
+                assert_eq!(to.as_deref(), Some("node-2"));
+                assert!(yes);
+            }
+            _ => panic!("expected a failover"),
+        }
+        assert!(parse(&["relish", "volumes", "failover"]).is_err());
 
         // A removal names its volume: there is no "delete them all".
         assert!(parse(&["relish", "volumes", "delete", "web"]).is_err());

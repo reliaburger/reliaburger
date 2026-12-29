@@ -1256,6 +1256,8 @@ mod tests {
                 fits: true,
                 seeding_for_secs: None,
                 new_volume: None,
+                withheld: None,
+                failover_stuck: None,
             }),
             ..evidence("db", 1)
         };

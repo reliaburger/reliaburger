@@ -512,9 +512,14 @@ pub fn keeps(
 ) -> bool {
     let named = |id: &AppId| &id.namespace == namespace && &id.name == app;
     match side {
-        Side::Home => orders
-            .iter()
-            .any(|order| named(&order.app) && order.home.0 == node),
+        // The old home of a failover keeps the cuts it took while its first
+        // copy as the standby still goes against one of them, the base
+        // (#2114): without it, it would take a full send.
+        Side::Home => orders.iter().any(|order| {
+            named(&order.app)
+                && (order.home.0 == node
+                    || (order.node.0 == node && order.base.is_some() && order.last_cut.is_none()))
+        }),
         Side::Held => {
             orders
                 .iter()
@@ -652,29 +657,16 @@ pub(crate) async fn copy_cut(
         return Err(format!("{} answered with cut {:?}", order.home, taken.name));
     }
     // The parent both sides hold: the cut the leader recorded, if this node
-    // still holds it whole, every volume of it on disk. Checked here, not
-    // left to `btrfs receive` to report, so a missing local parent never
-    // hangs on the wording of its error.
-    let parent = match &order.last_cut {
-        Some(last) => {
-            let held = HeldCuts::new(&volumes_dir);
-            let (namespace, app, name) = (namespace.clone(), app.clone(), last.name.clone());
-            let volumes = order.volumes.clone();
-            tokio::task::spawn_blocking(move || {
-                held.whole(&namespace, &app).map(|whole| {
-                    whole.iter().any(|receipt| receipt.name == name)
-                        && volumes.iter().all(|volume| {
-                            held.path(&namespace, &app, volume, &name)
-                                .is_ok_and(|path| path.is_dir())
-                        })
-                })
-            })
+    // still holds it whole; or, before the first of this generation, the
+    // base a failover left, if this node (the old home) still holds the cut
+    // it took itself.
+    let parent = {
+        let (namespace, app, order) = (namespace.clone(), app.clone(), order.clone());
+        let volumes_dir = volumes_dir.clone();
+        tokio::task::spawn_blocking(move || parent_held(&volumes_dir, &namespace, &app, &order))
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?
-            .then(|| last.name.clone())
-        }
-        None => None,
     };
     let mut volumes = Vec::new();
     for volume in &order.volumes {
@@ -747,6 +739,54 @@ pub(crate) async fn copy_cut(
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     Ok(receipt)
+}
+
+/// The cut an incremental send to this node, the standby of `order`, may
+/// go against: the recorded cut, received here whole, or (before any is
+/// recorded) the failover's base, which this node took as the home and
+/// still holds in every volume. `None`: a full send.
+pub(crate) fn parent_held(
+    volumes_dir: &std::path::Path,
+    namespace: &str,
+    app: &str,
+    order: &StandbyOrder,
+) -> Result<Option<String>, super::copy::CopyError> {
+    if let Some(last) = &order.last_cut {
+        // Every volume of it on disk, checked here, not left to `btrfs
+        // receive` to report, so a missing local parent never hangs on the
+        // wording of its error.
+        let held = HeldCuts::new(volumes_dir);
+        let whole = held.whole(namespace, app)?;
+        let here = whole.iter().any(|receipt| receipt.name == last.name)
+            && order.volumes.iter().all(|volume| {
+                held.path(namespace, app, volume, &last.name)
+                    .is_ok_and(|path| path.is_dir())
+            });
+        return Ok(here.then(|| last.name.clone()));
+    }
+    let Some(base) = &order.base else {
+        return Ok(None);
+    };
+    // The same standby kept through a cancelled move received the base
+    // itself; after a failover, the old home took it as the home.
+    let held = HeldCuts::new(volumes_dir);
+    let received = held
+        .whole(namespace, app)?
+        .iter()
+        .any(|receipt| receipt.name == base.name)
+        && order.volumes.iter().all(|volume| {
+            held.path(namespace, app, volume, &base.name)
+                .is_ok_and(|path| path.is_dir())
+        });
+    if received {
+        return Ok(Some(base.name.clone()));
+    }
+    let home = HomeCuts::new(volumes_dir);
+    let held_everywhere = order.volumes.iter().all(|volume| {
+        home.path(namespace, app, volume, &base.name)
+            .is_ok_and(|path| path.is_dir())
+    });
+    Ok(held_everywhere.then(|| base.name.clone()))
 }
 
 /// Stream one volume's copy in cut `name` from the home into this node.
@@ -878,6 +918,7 @@ mod tests {
                 bytes: 1,
                 volume_ids: Default::default(),
             }),
+            base: None,
             keep_cut: None,
             held_back: false,
         }
@@ -1074,6 +1115,50 @@ mod tests {
             "a",
             &db_on(Side::Held).1,
             &now_home,
+            &unsettled()
+        ));
+    }
+
+    /// #2114: after a failover, the old home (now the standby) keeps the
+    /// cuts it took as home while its first copy still goes against the
+    /// base, whatever the leader says of the app; once a cut of the new
+    /// generation is recorded, they go.
+    #[test]
+    fn the_old_home_keeps_its_cuts_while_the_base_is_still_needed() {
+        let mut after_failover = order("a", "b", None);
+        after_failover.base = Some(StandbyCut {
+            name: "g1-7".into(),
+            sequence: 7,
+            taken_at_unix_ms: 7,
+            recorded_at_unix_ms: 7,
+            epoch: 0,
+            bytes: 1,
+            volume_ids: Default::default(),
+        });
+        let settled = StandbyStanding::default();
+        assert!(keeps(
+            Side::Home,
+            "a",
+            &db_on(Side::Home).1,
+            std::slice::from_ref(&after_failover),
+            &settled
+        ));
+        let mut copied = after_failover.clone();
+        copied.last_cut = order("a", "b", Some(9)).last_cut;
+        assert!(!keeps(
+            Side::Home,
+            "a",
+            &db_on(Side::Home).1,
+            &[copied],
+            &settled
+        ));
+        // The new home's received cut, which the base is, stays while the
+        // app is unsettled (no cut of the new generation yet).
+        assert!(keeps(
+            Side::Held,
+            "b",
+            &db_on(Side::Held).1,
+            &[after_failover],
             &unsettled()
         ));
     }

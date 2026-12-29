@@ -4557,6 +4557,24 @@ impl BunClient {
         })
     }
 
+    /// Fail a standby-protected app over onto its standby now, on the
+    /// operator's word that its home is off (`POST /v1/volumes/failover`,
+    /// #2114).
+    pub async fn volume_failover(
+        &self,
+        command: &crate::standby::failover::FailoverCommand,
+    ) -> Result<crate::moves::MoveRecord, RelishError> {
+        let body = serde_json::to_string(command).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        let value = self.post_json("/v1/volumes/failover", body).await?;
+        serde_json::from_value(value).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("unexpected answer to a failover: {error}"),
+        })
+    }
+
     /// Restore an app's volumes from archives (`POST /v1/moves/restore`,
     /// #2115).
     pub async fn restore_request(

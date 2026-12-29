@@ -525,7 +525,11 @@ no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1
 
 `relish cordon` keeps new work off the node. What it already runs stays where
 it is. `relish nodes` names the cordon and who set it, by the name of their
-token (the audit log has the token's id).
+token (the audit log has the token's id). A cordoned node's downtime counts
+as planned: if it dies, the leader doesn't fail its standby-protected apps
+over by itself ([failing over](#failing-over-onto-a-standby)), so a cordon
+left in place for weeks turns automatic failover off for its apps until you
+`relish uncordon` it.
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
@@ -1109,7 +1113,7 @@ interval plus the old target's stop time, both run it.
 
 ## The writer lease
 
-An app with a standby (#2114, arriving through 0.4.2) runs on its home node
+An app with a standby (#2114) runs on its home node
 only while that node holds a **writer lease** for it. Bun renews the lease
 with the leader every 10 seconds, and each answer lets the app run for 60
 seconds from when Bun sent the renewal. The workload's owner process, which
@@ -1176,12 +1180,136 @@ paused for 90 seconds comes back believing no time has passed
 failed over meanwhile, the old home goes on writing until its next renewal
 is refused, which revokes the lease and kills the app at once: about 10
 seconds, or up to a minute if it can't reach the leader. Those writes stay
-on the old home's copy, not the standby. The manual failover
-0.4.2 adds skips the lease wait on your word that the old home is off: off
-has to mean not paused as well. On arm64 QEMU with KVM,
+on the old home's copy, not the standby. `relish volumes failover` skips
+the lease wait on your word that the old home is off: off has to mean not
+paused as well. On arm64 QEMU with KVM,
 `-cpu host,kvm-no-adjvtime=on` keeps the guest's clocks counting through a
 pause, which closes the gap. Suspending the whole host (a laptop's sleep)
 is fine: the lease's clock, `CLOCK_BOOTTIME`, counts through a suspend.
+
+## Failing over onto a standby
+
+When the node an app with a standby runs on dies, the leader starts the app
+on the standby's newest whole copy (#2114). It does so once all of these
+hold, each counted on the leader's own clock:
+
+- gossip has called the home dead for two minutes. A Wyse reboots in about
+  41 seconds, so a reboot doesn't fail anything over, and a drain moves the
+  app before a planned one;
+- the leader hasn't renewed the home's writer lease for 80 seconds (the
+  60-second lease and a 20-second margin), so the home has stopped the app
+  by itself, Bun or no Bun ([the writer lease](#the-writer-lease));
+- the leader has just proved it holds a quorum;
+- the standby node is alive, reports it can stop the app if its workload
+  owner dies (rootful runc, [#3284](https://github.com/reliaburger/reliaburger/issues/3284)),
+  and holds a whole copy of the app's current placement.
+
+A new leader counts both waits from when it took over, so leaders changing
+quickly delay a failover, and never hasten one. A partition that cuts off
+several homes fails their apps over two at a time, the longest dead first.
+
+The leader leaves the failover to you, and says why in its log, in
+`relish inspect APP` (`Failover:  by hand only now: ...`) and, once the app
+is down, in `relish wtf` (`failover-withheld`), when:
+
+- the app says `failover = "manual"`;
+- the copy was older than the app's `max_loss`, plus a minute, when the
+  home was last heard from: failing over would lose more than the app
+  accepted, and only you can say that's better than waiting;
+- the standby is still seeding and the only whole copy is an earlier
+  standby's, or the standby is held back (its volume was made again);
+- the home is cordoned, by `relish cordon`, a drain, an OS rollout or an
+  upgrade: that's planned downtime, and the app waits for its node rather
+  than lose up to its window. Smoker's node-drain fault isn't planned;
+- the council was just recovered from a backup or with `--force`: it can't
+  know what leases the lost council granted, so it fails nothing over for
+  the lease and its margin.
+
+The failover is one council entry: the app moves to the standby at a new
+ownership epoch, a move record in `failover` mode records it (`relish move
+status` lists it, and it ends `completed` once the app runs healthy there),
+and the old home becomes the new standby. The standby's node makes the copy
+the app's live volume before anything starts: a writable Btrfs snapshot of
+it, so the copy itself stays as it was.
+
+What it costs is in the timeline:
+
+```text
+$ relish timeline --app db
+... move m7 failed db-0 over from node-3 to node-2, decided by the leader: it
+    starts from cut g4-31, taken 4m10s before; the writes node-3 took in up to
+    2m45s after that cut (to its last word to the leader, and under its last
+    lease after) are on its copy, kept aside, and not on node-2; the app's
+    max_loss is 5m
+```
+
+What the failover lost is at most the writes between the cut and the home's
+last contact with the leader, both on the leader's clock, plus the 55
+seconds a home cut off then could still write under its last lease before
+its owner killed the app. The two minutes spent waiting for gossip to call
+the home dead aren't in it beyond that. That event is a warning, and
+critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
+`cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
+them under `failover` (`loss_bound_ms`).
+
+**When the old home comes back** it never starts the app: the leader answers
+its lease renewal with "failed over", which kills the app at once if it's
+somehow still running, and the node fences the app at its old epoch, on
+disk. Its own copy, which may hold the writes the failover lost, is renamed
+aside and kept: `relish volumes` lists it as
+`/data.move-tombstone-m7-e0` (the failover's move and epoch), and it stays
+until you remove it with `relish volumes delete`. The node then becomes the
+standby again, brought up to date by an incremental send against the copy
+both nodes share, not a full one. If it doesn't come back within two minutes
+of the failover, the leader gives the standby to another node, which starts
+from a full copy.
+
+**Failing over by hand.** When you know the home is gone and don't want to
+wait for gossip's two minutes, or the leader has left it to you:
+
+```text
+$ relish volumes failover db --yes
+default/db failed over from node-3 to node-2 (m7, epoch 1).
+It starts from cut g4-31, taken 40s before: writes node-3 made after it are on
+node-3's copy, which it keeps aside, not on node-2.
+Follow it with `relish move status`.
+```
+
+`--yes` skips gossip's wait, never the writer lease's: the failover still
+commits only once the leader hasn't renewed the home's lease for 80 seconds
+(counted from its own takeover if it never has), and until then it's refused
+with the seconds left (`Wait 23s more and ask again`). The leader also
+refuses while its gossip roster calls the home alive or suspect, unless the
+standby is alive and says it can stop the app if its owner dies, and during
+a council's recovery hold. A home the roster no longer knows (gossip forgets
+a dead member after about a minute, so a leader started since never heard
+of it) is taken as gone: the lease's wait from the leader's takeover still
+holds. So a node that's only paused or cut
+off can't be failed over onto while its lease may still run; a VM paused
+longer than that and then thawed is the one case the lease doesn't cover
+([the writer lease](#the-writer-lease)). `--to NODE` names the standby, to
+be sure; any other node is refused. The command asks for your confirmation
+on a terminal and needs `--yes` otherwise, and an admin token. An agent
+shouldn't run it on its own: it's not read-only, and only a person can know
+the node is off. If the answer is that the outcome isn't known (a leader
+change mid-write), `relish move status` lists the failover once it has
+committed; don't ask again until it says.
+
+A failover is refused, by name, when no node holds a whole copy of the
+volume the app runs on, when the copy is on a retired node, and while a
+move of the app is in flight. A copy taken before a move that was then
+cancelled (a drain that gave up, say) still counts: the replica never left.
+While a replacement standby seeds, the last whole copy, on the node that
+held it, is still used by hand.
+
+**A failover that can't start.** If the new home never starts the app (its
+copy was lost, its disk failed), the failover is held for recovery after
+ten minutes, like any move past activation: `relish wtf` reports
+`failover-needs-recovery`, `relish move status m7` says why, and `relish
+move resolve m7` gives the replica back to ordinary scheduling. It no longer
+counts against the two at a time, but no other failover of that app starts
+until it's resolved. If the new home dies, the failover is released by
+itself.
 
 ## Sizing a node's disk
 

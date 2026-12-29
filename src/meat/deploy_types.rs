@@ -2009,6 +2009,7 @@ mod tests {
             let mut standby = spec.clone();
             standby.standby = Some(crate::standby::StandbySpec {
                 max_loss: window.parse().unwrap(),
+                failover: crate::standby::spec::FailoverMode::Auto,
             });
             standby
         };

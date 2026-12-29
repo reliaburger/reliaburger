@@ -739,6 +739,40 @@ impl StateMachineInner {
         None
     }
 
+    /// Apply a failover (#2114): the move and standby records, then the
+    /// replica's placement on its new home, in this one entry.
+    fn apply_failover(
+        &mut self,
+        change: &crate::standby::failover::FailoverChange,
+    ) -> Option<CouncilResponse> {
+        let applied = match crate::standby::failover::apply(&mut self.state, change) {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                return Some(CouncilResponse::Refused {
+                    reason: refusal.to_string(),
+                });
+            }
+        };
+        if let crate::standby::failover::FailoverApplied::Activated { replica, target } = applied {
+            let mut placements = self
+                .state
+                .scheduling
+                .get(&replica.app)
+                .cloned()
+                .unwrap_or_default();
+            for placement in &mut placements {
+                if placement.ordinal == replica.ordinal {
+                    placement.node_id = target.clone();
+                }
+            }
+            self.write_scheduling_decision(&crate::meat::SchedulingDecision {
+                app_id: replica.app.clone(),
+                placements,
+            });
+        }
+        None
+    }
+
     /// Write one checked decision of a placement pass.
     fn write_scheduling_decision(&mut self, decision: &crate::meat::SchedulingDecision) {
         // A stop commits an empty decision; where the app ran must
@@ -3977,6 +4011,11 @@ impl StateMachineInner {
                     Ok(_) => {}
                 }
             }
+            RaftRequest::Failover(change) => {
+                if let Some(refusal) = self.apply_failover(change) {
+                    return Some(refusal);
+                }
+            }
             RaftRequest::Address(change) => {
                 if let Err(refusal) = self.state.addresses.apply(change) {
                     return Some(CouncilResponse::Refused {
@@ -4467,6 +4506,14 @@ impl StateMachineInner {
         // so a re-created app's standby never takes a cut reported for this
         // one.
         self.state.standbys.forget(app_id);
+        // Its moves go too, a failover's included (re-check of #3292): their
+        // orders would otherwise outlive the app, and a node that a new app
+        // of the same name lands on would make the old app's copy its
+        // volume. The replicas' epochs stay, so they're never used again.
+        self.state
+            .moves
+            .records
+            .retain(|_, record| &record.replica.app != app_id);
         // A deleted app leaves no baseline for an override to sit
         // above; drop it so a re-created app of the same name starts
         // from its own spec, not a ghost override (DEP8).
@@ -17105,6 +17152,61 @@ mod tests {
             },
             at_unix_ms: 20,
         }))
+    }
+
+    /// Re-check of #3292, item 3: a failover's order outlives it, and its
+    /// new home makes the cut live on every pass it hears of it. Deleting
+    /// the app forgets its moves, failover included, so a new app of the
+    /// same name on that node is never given the old app's copy; the
+    /// replica's epochs stay, so they're never used again.
+    #[test]
+    fn deleting_an_app_forgets_its_failover_and_keeps_its_epochs() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        let failover = crate::standby::failover::FailoverChange {
+            app: db.clone(),
+            ordinal: 0,
+            from: NodeId::new("a"),
+            epoch: 0,
+            to: NodeId::new("b"),
+            generation: 1,
+            cut: "g1-1".into(),
+            automatic: false,
+            requested_by: "alice".into(),
+            home_dead_for_ms: None,
+            home_heard_unix_ms: Some(15),
+            at_unix_ms: 30,
+        };
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Failover(Box::new(failover)))
+                .is_none()
+        );
+        let (_, orders) = crate::moves::node_view(&inner.state, &NodeId::new("b"));
+        assert_eq!(orders.incoming.len(), 1);
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppDelete { app_id: db.clone() })
+                .is_none()
+        );
+        let replica = crate::moves::Replica {
+            app: db.clone(),
+            ordinal: 0,
+        };
+        assert!(inner.state.moves.latest_for(&replica).is_none());
+        assert_eq!(inner.state.moves.epoch(&replica), 1);
+        // Re-created on the failover's target: no order to make it live.
+        let again = standby_db(&mut inner, "b", true);
+        assert_eq!(again, db);
+        let (_, orders) = crate::moves::node_view(&inner.state, &NodeId::new("b"));
+        assert!(orders.incoming.is_empty(), "{orders:?}");
+        assert!(orders.outgoing.is_empty(), "{orders:?}");
     }
 
     /// #2114: the council admits a standby only for an app whose spec has

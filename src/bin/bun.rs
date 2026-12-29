@@ -2534,6 +2534,14 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     standby_reports.clone(),
                     shutdown.clone(),
                 ));
+                // Failover (#2114): and the failover's.
+                tokio::spawn(reliaburger::bun::failover::run_failover_leader(
+                    Arc::clone(council),
+                    membership_rx.clone(),
+                    standby_reports.clone(),
+                    reliaburger::moves::writer_lease::FailoverTimings::default(),
+                    shutdown.clone(),
+                ));
             }
             address_link = Some(reliaburger::bun::addresses::HttpLeaderLink::new(
                 cluster_http.clone().with_bearer(service_token.clone()),

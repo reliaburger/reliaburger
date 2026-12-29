@@ -592,7 +592,16 @@ pub(super) fn council_app_evidence(
                             (&placement.node_id, epoch)
                         }),
                     now_unix_secs.saturating_mul(1000),
-                ),
+                )
+                .map(|mut standby| {
+                    (standby.withheld, standby.failover_stuck) =
+                        crate::standby::evidence::failover_evidence(
+                            desired,
+                            app_id,
+                            now_unix_secs.saturating_mul(1000),
+                        );
+                    standby
+                }),
                 last_rehearsal: desired
                     .rehearsals
                     .latest(

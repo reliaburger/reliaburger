@@ -34,6 +34,10 @@ pub struct MoveGuard {
     /// cancelled move sets this and clears its staging only once the
     /// import has stopped (#657 step 2 review round 2, R2S-3).
     stops: std::collections::HashMap<crate::moves::MoveId, Arc<AtomicBool>>,
+    /// Moves whose volumes this node has made live (switched in, or a
+    /// failover's cut activated) since it started: until then, the standby
+    /// cut handler takes no cut of their apps.
+    made_live: std::collections::BTreeSet<crate::moves::MoveId>,
     /// Moves this node can't carry the volumes of, and why, found before
     /// the source stops the replica ([`MoveGuard::vet`]).
     refusals: std::collections::BTreeMap<crate::moves::MoveId, String>,
@@ -534,6 +538,7 @@ impl MoveGuard {
             .chain(&assignments.moves.outgoing)
             .any(|order| !order.volumes.is_empty());
         if !carrying {
+            crate::moves::serving::record_not_live(links.node_name, Default::default());
             return;
         }
         let Some(volumes_dir) = self.volumes_dir(links).await else {
@@ -547,6 +552,21 @@ impl MoveGuard {
             .filter(|order| !order.volumes.is_empty())
             .cloned()
             .collect();
+        // Every app whose moved volume this node hasn't made live yet: the
+        // standby cut handler takes no cut of it. Recorded before this pass
+        // acts, so a cut asked for while it does is refused too.
+        let app_of = |order: &MoveOrder| {
+            (
+                order.replica.app.namespace.clone(),
+                order.replica.app.name.clone(),
+            )
+        };
+        let mut not_live: std::collections::BTreeSet<(String, String)> = incoming
+            .iter()
+            .filter(|order| order.phase.past_activation() && !self.made_live.contains(&order.id))
+            .map(app_of)
+            .collect();
+        crate::moves::serving::record_not_live(links.node_name, not_live.clone());
         for order in &incoming {
             match order.phase {
                 MovePhase::SourceFenced
@@ -580,6 +600,22 @@ impl MoveGuard {
                         crate::diag!("moves: can't clear {}'s staged volumes: {reason}", order.id);
                     }
                 }
+                phase if phase.past_activation() && order.failover_cut.is_some() => {
+                    let sizes = volume_sizes(assignments, order);
+                    let activated = activate_failover(&volumes_dir, order, sizes).await;
+                    if activated.is_ok() {
+                        not_live.remove(&app_of(order));
+                        self.made_live.insert(order.id);
+                    }
+                    if let Err(reason) = activated {
+                        crate::diag!(
+                            "moves: {} can't start here yet: the standby's cut it failed over \
+                             to isn't live ({reason})",
+                            order.replica
+                        );
+                        strip_replica(assignments, &order.replica);
+                    }
+                }
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order).await;
                     match switched {
@@ -590,16 +626,23 @@ impl MoveGuard {
                             );
                             strip_replica(assignments, &order.replica);
                         }
-                        Ok(()) if order.restore.is_some() => {
-                            self.switched.insert(order.id);
+                        Ok(()) => {
+                            not_live.remove(&app_of(order));
+                            self.made_live.insert(order.id);
+                            if order.restore.is_some() {
+                                self.switched.insert(order.id);
+                            }
                         }
-                        Ok(()) => {}
                     }
                 }
                 _ => {}
             }
         }
+        crate::moves::serving::record_not_live(links.node_name, not_live);
         let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
+        // A move the leader no longer lists (forgotten, or its app deleted)
+        // owes this node nothing.
+        self.made_live.retain(|id| live.contains(id));
         self.imported.retain(|id| live.contains(id));
         self.switched.retain(|id| live.contains(id));
         // An import whose move this node no longer hears of stops too.
@@ -647,7 +690,9 @@ impl MoveGuard {
                     volume.clone(),
                 ));
         }
-        if order.phase == MovePhase::Completed {
+        // A failover's old copy may hold the writes the failover lost: it's
+        // kept until an operator removes it (#2114, decided question 8).
+        if order.phase == MovePhase::Completed && order.failover_cut.is_none() {
             changed |= self.tombstones.complete(order.id);
         }
         if changed {
@@ -671,7 +716,7 @@ impl MoveGuard {
         let mut changed = false;
         for order in outgoing
             .iter()
-            .filter(|order| order.phase == MovePhase::Completed)
+            .filter(|order| order.phase == MovePhase::Completed && order.failover_cut.is_none())
         {
             changed |= self.tombstones.complete(order.id);
         }
@@ -1267,6 +1312,76 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
     .map_err(|error| error.to_string())?
 }
 
+/// Each of `order`'s volumes with its size limit, from the app's spec in
+/// this pass's assignment.
+fn volume_sizes(assignments: &NodeAssignments, order: &MoveOrder) -> Vec<(String, Option<u64>)> {
+    let spec = assignments
+        .apps
+        .iter()
+        .find(|app| {
+            app.name == order.replica.app.name && app.namespace == order.replica.app.namespace
+        })
+        .map(|app| &app.spec);
+    order
+        .volumes
+        .iter()
+        .map(|volume| {
+            let size = spec.and_then(|spec| {
+                spec.volumes
+                    .iter()
+                    .find(|declared| {
+                        crate::bun::volume_retirement::mount_path_name(&declared.path) == *volume
+                    })
+                    .and_then(|declared| declared.size.as_deref())
+                    .and_then(|size| crate::grill::volume::parse_volume_size(size).ok())
+            });
+            (volume.clone(), size)
+        })
+        .collect()
+}
+
+/// Make the standby's cut a failover started from the live volumes here,
+/// after the failover (#2114). Done already is fine.
+async fn activate_failover(
+    volumes_dir: &Path,
+    order: &MoveOrder,
+    sizes: Vec<(String, Option<u64>)>,
+) -> Result<(), String> {
+    let Some(cut) = order.failover_cut.clone() else {
+        return Ok(());
+    };
+    let volumes_dir = volumes_dir.to_path_buf();
+    let order = order.clone();
+    let activated = tokio::task::spawn_blocking(move || {
+        crate::standby::activate::activate(
+            &volumes_dir,
+            &order.replica.app.namespace,
+            &order.replica.app.name,
+            &sizes,
+            &cut,
+            &order
+                .peer
+                .as_ref()
+                .map(|peer| peer.0.clone())
+                .unwrap_or_default(),
+            order.id,
+            order.epoch + 1,
+        )
+        .map(|name| (name, cut.name, order))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let (name, named, order) = activated;
+    if name != named {
+        crate::diag!(
+            "moves: {} failed over onto cut {name}, newer than the {named} the council \
+             recorded: it loses less than its record says",
+            order.replica
+        );
+    }
+    Ok(())
+}
+
 /// Make move `id`'s imported copy of the volume at `live` the live one and
 /// record it; `false` when there's no imported copy. Runs again after a
 /// crash at any point. Blocking.
@@ -1661,6 +1776,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(NodeId("a".into())),
             sized: false,
+            failover_cut: None,
             restore: Some(crate::moves::RestoreSource {
                 from: from.to_string(),
                 archives: vec![crate::moves::RestoreArchive {
@@ -2148,6 +2264,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(crate::meat::NodeId("b".into())),
             sized: false,
+            failover_cut: None,
             restore: None,
         }
     }
@@ -2410,6 +2527,7 @@ mod tests {
                         volumes: Vec::new(),
                         peer: None,
                         sized: false,
+                        failover_cut: None,
                         replica: web(1),
                         epoch: 0,
                         phase,
@@ -2447,6 +2565,7 @@ mod tests {
             epoch: 3,
             phase: MovePhase::ActivationAuthorised,
             restore: None,
+            failover_cut: None,
         }];
         let (cmd_tx, _asked) = remover(volumes.path().to_path_buf());
         let http = crate::cluster::ClusterHttp::plaintext();

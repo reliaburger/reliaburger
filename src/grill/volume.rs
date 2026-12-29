@@ -1074,6 +1074,24 @@ pub(crate) fn record_moved_volume_owned(
     )
 }
 
+/// Give the volume at `host_path` the identity `identity`: a failover's
+/// new home takes over the volume its standby copied, so its cuts go on
+/// naming the same volume (#2114, review of #3288). The switch that made it
+/// live recorded it with a fresh identity of its own. Blocking.
+pub(crate) fn adopt_identity(host_path: &Path, identity: &str) -> Result<(), VolumeError> {
+    let Some(mut sidecar) = read_sidecar(host_path)? else {
+        return Err(VolumeError::UnreadableRecord {
+            path: VolumeManager::sidecar_path(host_path).display().to_string(),
+            reason: "the volume has no provisioning record".to_string(),
+        });
+    };
+    if sidecar.identity == identity {
+        return Ok(());
+    }
+    sidecar.identity = identity.to_string();
+    write_sidecar(host_path, &sidecar)
+}
+
 /// Rename each `<volume>.move-staged-<id>` beside `host_path` to
 /// `<volume>.move-orphan-<id>` with a plain-directory record, so `relish
 /// volumes` lists it and `relish volumes delete` can remove it, and drop
