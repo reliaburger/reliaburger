@@ -1,12 +1,18 @@
 //! `relish agent timeline` and `relish timeline`: what changed in the window
 //! before a failure, as one list.
 //!
-//! The timeline merges three sources the cluster already keeps: each node's
+//! The timeline merges four sources the cluster already keeps: each node's
 //! events (deploys, restarts with their decisions, health, placement,
 //! alerts, faults, audited operations), the durable audit log (applies,
 //! policy changes, refusals, faults, tokens, including the ones that have
-//! left the events ring) and, for one app, its deploy history. It runs in
-//! `relish` over the endpoints that exist; there's no server-side merge.
+//! left the events ring), the OS rollouts' steps the council keeps (#3212)
+//! and, for one app, its deploy history. It runs in `relish` over the
+//! endpoints that exist; there's no server-side merge.
+//!
+//! An OS rollout's steps come from its record in Raft, not from a ring: the
+//! rollout reboots every node, the leader last, and each reboot empties
+//! that node's ring. A rollout is about nodes, so one app's timeline leaves
+//! it out.
 //!
 //! Every source says how much of it was seen. An events ring holds the
 //! newest 1,024 events per node, so a quiet stretch at the start of a long
@@ -33,6 +39,7 @@ use super::untrusted::{Origin, Untrusted, take_author_text};
 use crate::bun::audit::{AuditFilter, AuditListing, AuditRecord};
 use crate::bun::cluster_view::{ClusterDeployHistory, ClusterEvents};
 use crate::bun::events::{ClusterEvent, EVENT_BUFFER_CAP, EventSeverity};
+use crate::os::rollout::{MAX_STEPS, OsRollout, OsRolloutStep, OsRollouts};
 use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 
@@ -140,6 +147,8 @@ pub enum EntrySource {
     Audit,
     /// An app's deploy history.
     Deploy,
+    /// The steps of the OS rollouts the council keeps (#3212).
+    OsRollout,
 }
 
 impl EntrySource {
@@ -148,6 +157,7 @@ impl EntrySource {
             EntrySource::Event => "event",
             EntrySource::Audit => "audit",
             EntrySource::Deploy => "deploy",
+            EntrySource::OsRollout => "os",
         }
     }
 }
@@ -160,7 +170,8 @@ pub struct TimelineEntry {
     /// The source it came from.
     pub source: EntrySource,
     /// What kind of thing: an event kind such as `restart`, `placement` or
-    /// `operation`, or `deploy` for a deploy history entry.
+    /// `operation`, `deploy` for a deploy history entry, or `os_rollout`
+    /// for an OS rollout's step.
     pub kind: String,
     /// `info`, `warning` or `critical`.
     pub severity: String,
@@ -194,7 +205,8 @@ pub struct TimelineEntry {
     /// What it says, which can quote an app.
     pub message: Untrusted,
     /// Where to find the record: `event <node>#<sequence>`, `audit
-    /// <node>#<sequence>` or `deploy <node>#<id>`.
+    /// <node>#<sequence>`, `deploy <node>#<id>` or `os-rollout
+    /// <rollout>#<step>`.
     pub reference: String,
     /// The node that recorded it and its place in that node's record. One
     /// node's entries within a second sort by these (#3170): timestamps are
@@ -377,6 +389,8 @@ pub struct Inputs {
     pub audit: Result<AuditListing, RelishError>,
     /// The app's deploy history, when an app was named.
     pub deploys: Option<Result<ClusterDeployHistory, RelishError>>,
+    /// The OS rollouts and their steps, unless an app was named.
+    pub os_rollouts: Option<Result<OsRollouts, RelishError>>,
 }
 
 /// The scope of a timeline.
@@ -419,15 +433,25 @@ pub async fn collect(client: &BunClient, scope: &Scope<'_>) -> Inputs {
             None => None,
         }
     };
-    let (events, audit, deploys) = tokio::join!(
+    let os_rollouts = async {
+        match scope.app {
+            Some(_) => None,
+            None => Some(timed(
+                tokio::time::timeout(SOURCE_TIMEOUT, client.os_rollouts()).await,
+            )),
+        }
+    };
+    let (events, audit, deploys, os_rollouts) = tokio::join!(
         tokio::time::timeout(SOURCE_TIMEOUT, client.events_matching(&events_filter)),
         tokio::time::timeout(SOURCE_TIMEOUT, client.audit(&audit_filter, true)),
         deploys,
+        os_rollouts,
     );
     Inputs {
         events: timed(events),
         audit: timed(audit),
         deploys,
+        os_rollouts,
     }
 }
 
@@ -599,6 +623,72 @@ pub fn timeline(inputs: Inputs, scope: &Scope<'_>) -> Answer<TimelineData> {
         )),
     }
 
+    // The OS rollouts' steps, from the council (#3212).
+    match &inputs.os_rollouts {
+        None => {}
+        Some(Ok(rollouts)) => {
+            let records: Vec<&OsRollout> = rollouts
+                .history
+                .iter()
+                .chain(rollouts.active.as_ref())
+                .collect();
+            let mut seen: Vec<TimelineEntry> = records
+                .iter()
+                .flat_map(|record| {
+                    record
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .map(|(index, step)| rollout_entry(record, index, step))
+                })
+                .filter(|entry| scope.window.contains(entry.timestamp))
+                .filter(|entry| {
+                    in_scope(
+                        entry.app.as_deref(),
+                        entry.namespace.as_deref(),
+                        &entry.details,
+                    )
+                })
+                .collect();
+            // A record that has dropped steps may have dropped some of the
+            // window's.
+            let clipped = records.iter().any(|record| {
+                record.steps.len() >= MAX_STEPS
+                    && record
+                        .steps
+                        .first()
+                        .is_some_and(|step| step.at > scope.window.since)
+            });
+            sources.push(SourceState {
+                source: EntrySource::OsRollout,
+                state: if clipped {
+                    SectionState::Partial
+                } else {
+                    SectionState::Known
+                },
+                reason: clipped.then(|| {
+                    format!(
+                        "a rollout's record keeps only its newest {MAX_STEPS} steps, so its \
+                         earlier steps in the window aren't shown"
+                    )
+                }),
+                entries: seen.len(),
+                oldest: records
+                    .iter()
+                    .filter_map(|record| record.steps.first())
+                    .map(|step| step.at)
+                    .min(),
+            });
+            entries.append(&mut seen);
+        }
+        // A node with no council has no rollouts.
+        Some(Err(RelishError::ApiError { status: 503, .. })) => {}
+        Some(Err(error)) => sources.push(unknown(
+            EntrySource::OsRollout,
+            format!("OS rollouts: {error}"),
+        )),
+    }
+
     // Newest first, so the limit and the byte budget drop the oldest. Within
     // a second, one recorder's entries of one source keep the order it
     // recorded them in (#3170), whichever nodes they're about; two
@@ -756,6 +846,38 @@ fn deploy_entry(
         message: message(&format!("deploy {} of {} {result}", row.id.0, row.image)),
         reference: format!("deploy {node}#{}", row.id.0),
         recorded: (Some(node.to_string()), row.id.0),
+    }
+}
+
+/// The entry for `record`'s step `index`.
+fn rollout_entry(record: &OsRollout, index: usize, step: &OsRolloutStep) -> TimelineEntry {
+    let severity = if step.change.needs_attention() {
+        EventSeverity::Warning
+    } else {
+        EventSeverity::Info
+    };
+    let details = BTreeMap::from([
+        ("change".to_string(), step.change.as_str().to_string()),
+        ("rollout".to_string(), step.rollout_id.clone()),
+        ("target".to_string(), record.target.clone()),
+    ]);
+    let recorder = format!("os-rollout {}", record.rollout_id);
+    TimelineEntry {
+        timestamp: step.at,
+        source: EntrySource::OsRollout,
+        kind: "os_rollout".to_string(),
+        severity: severity_word(severity).to_string(),
+        rule: None,
+        action: None,
+        app: None,
+        namespace: None,
+        node: step.node.clone(),
+        principal: None,
+        details: bounded_details(&details),
+        author_text: None,
+        message: message(&step.message),
+        reference: format!("{recorder}#{index}"),
+        recorded: (Some(recorder), index as u64),
     }
 }
 
@@ -1040,6 +1162,7 @@ mod tests {
                     rollout_waiting_on: Vec::new(),
                 })
             }),
+            os_rollouts: None,
         }
     }
 
@@ -1437,6 +1560,162 @@ mod tests {
                 until: NOW - 60
             }
         );
+    }
+
+    /// A rollout of w1 and n1 that started before the window: its start
+    /// is outside it, w1's steps inside it, and it paused on n1.
+    fn os_rollouts() -> crate::os::rollout::OsRollouts {
+        use crate::os::rollout::OsRolloutChange;
+        let mut rollout = crate::os::rollout::plan(
+            "os-3",
+            "2026.42.0",
+            "https://example/os-channel.json",
+            "n1",
+            vec![
+                ("n1".into(), "n1:9117".into(), true, "2026.41.0".into()),
+                ("w1".into(), "w1:9117".into(), false, "2026.41.0".into()),
+            ],
+            NOW - 7200,
+        );
+        rollout.record(
+            NOW - 900,
+            Some("w1"),
+            OsRolloutChange::Draining,
+            "draining w1".into(),
+        );
+        rollout.record(
+            NOW - 600,
+            Some("w1"),
+            OsRolloutChange::Back,
+            "w1 is back".into(),
+        );
+        rollout.record(
+            NOW - 300,
+            Some("n1"),
+            OsRolloutChange::Paused,
+            "paused: n1: not back".into(),
+        );
+        crate::os::rollout::OsRollouts {
+            active: Some(rollout),
+            history: Vec::new(),
+        }
+    }
+
+    /// #3212: an OS rollout reboots every node, the leader last, so the
+    /// events rings lose its story. Its steps are in its record in Raft,
+    /// and the timeline reads them from there.
+    #[test]
+    fn an_os_rollouts_steps_come_from_its_record() {
+        let mut inputs = inputs(Vec::new(), Vec::new(), None);
+        inputs.os_rollouts = Some(Ok(os_rollouts()));
+        let data = timeline(inputs, &scope(None, DEFAULT_ENTRIES)).data;
+        let steps: Vec<(u64, Option<&str>, &str, &str)> = data
+            .entries
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry.source, EntrySource::OsRollout);
+                assert_eq!(entry.kind, "os_rollout");
+                assert_eq!(entry.details["rollout"], "os-3");
+                assert_eq!(entry.details["target"], "2026.42.0");
+                (
+                    entry.timestamp,
+                    entry.node.as_deref(),
+                    entry.details["change"].as_str(),
+                    entry.severity.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (NOW - 300, Some("n1"), "paused", "warning"),
+                (NOW - 600, Some("w1"), "back", "info"),
+                (NOW - 900, Some("w1"), "draining", "info"),
+            ],
+            "the start is before the window"
+        );
+        assert_eq!(data.entries[0].reference, "os-rollout os-3#3");
+        assert_eq!(data.entries[0].message.lines(), ["paused: n1: not back"]);
+        let source = data
+            .sources
+            .iter()
+            .find(|source| source.source == EntrySource::OsRollout)
+            .unwrap();
+        assert_eq!(source.state, SectionState::Known);
+        assert_eq!(source.entries, 3);
+        assert_eq!(source.oldest, Some(NOW - 7200));
+        let json = serde_json::to_value(&data.entries[0]).unwrap();
+        assert_eq!(json["source"], "os_rollout");
+
+        let table = render_table(&data);
+        assert!(table.contains("paused: n1: not back"), "{table}");
+    }
+
+    /// #3212: a record keeps only its newest steps, so one that has
+    /// dropped some the window reaches makes the source partial.
+    #[test]
+    fn a_rollout_that_dropped_steps_in_the_window_is_partial() {
+        use crate::os::rollout::OsRolloutChange;
+        let mut rollouts = os_rollouts();
+        let rollout = rollouts.active.as_mut().unwrap();
+        for offset in 0..MAX_STEPS as u64 {
+            rollout.record(
+                NOW - 1000 + offset,
+                Some("w1"),
+                OsRolloutChange::Rebooting,
+                "again".into(),
+            );
+        }
+        let mut inputs = inputs(Vec::new(), Vec::new(), None);
+        inputs.os_rollouts = Some(Ok(rollouts));
+        let data = timeline(inputs, &scope(None, DEFAULT_ENTRIES)).data;
+        let source = data
+            .sources
+            .iter()
+            .find(|source| source.source == EntrySource::OsRollout)
+            .unwrap();
+        assert_eq!(source.state, SectionState::Partial);
+        assert!(
+            source
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("newest 512 steps")),
+            "{source:?}"
+        );
+    }
+
+    /// #3212: a rollout is about nodes, not apps, so one app's timeline
+    /// leaves it out; and a node with no council has no rollouts to read.
+    #[test]
+    fn an_apps_timeline_and_a_lone_node_have_no_rollout_steps() {
+        let mut inputs = inputs(Vec::new(), Vec::new(), None);
+        inputs.os_rollouts = Some(Ok(os_rollouts()));
+        let data = timeline(inputs, &scope(Some("web"), DEFAULT_ENTRIES)).data;
+        assert!(data.entries.is_empty(), "{:?}", data.entries);
+
+        let mut inputs = super::tests::inputs(Vec::new(), Vec::new(), None);
+        inputs.os_rollouts = Some(Err(RelishError::ApiError {
+            status: 503,
+            body: r#"{"error":"no council on this node"}"#.into(),
+        }));
+        let data = timeline(inputs, &scope(None, DEFAULT_ENTRIES)).data;
+        assert!(
+            data.sources
+                .iter()
+                .all(|source| source.source != EntrySource::OsRollout),
+            "{:?}",
+            data.sources
+        );
+
+        let mut inputs = super::tests::inputs(Vec::new(), Vec::new(), None);
+        inputs.os_rollouts = Some(Err(RelishError::RequestTimeout));
+        let data = timeline(inputs, &scope(None, DEFAULT_ENTRIES)).data;
+        let source = data
+            .sources
+            .iter()
+            .find(|source| source.source == EntrySource::OsRollout)
+            .unwrap();
+        assert_eq!(source.state, SectionState::Unknown);
     }
 
     #[test]

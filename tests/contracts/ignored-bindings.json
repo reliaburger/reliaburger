@@ -181,6 +181,12 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_capability_knobs_work_only_where_the_container_owns_the_check",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check"
@@ -532,6 +538,12 @@
     "function": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after",
     "binary": "reliaburger::cluster_failover",
     "test": "an_os_rollout_drains_each_node_before_its_reboot_and_uncordons_it_after"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
+    "function": "an_os_rollouts_steps_outlive_the_leader_it_reboots",
+    "binary": "reliaburger::cluster_failover",
+    "test": "an_os_rollouts_steps_outlive_the_leader_it_reboots"
   },
   {
     "source": "tests/cluster_failover.rs",
@@ -1660,6 +1672,12 @@
     "function": "rootless_managed_volume_mount_is_nosuid_and_nodev",
     "binary": "reliaburger::owned_rootless",
     "test": "rootless_managed_volume_mount_is_nosuid_and_nodev"
+  },
+  {
+    "source": "tests/owned_rootless.rs",
+    "function": "rootless_host_path_volume_mount_is_nosuid_and_nodev",
+    "binary": "reliaburger::owned_rootless",
+    "test": "rootless_host_path_volume_mount_is_nosuid_and_nodev"
   },
   {
     "source": "tests/owned_rootless.rs",

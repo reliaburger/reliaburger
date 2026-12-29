@@ -716,6 +716,18 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
                 reason: format!("source path {:?} must be absolute", source.display()),
             });
         }
+        // `holds_devices` lifts `nosuid,nodev` from an operator's directory. A
+        // managed volume holds what the app, an archive or a moved copy
+        // wrote, so it never does (#3336).
+        if vol.holds_devices && vol.source.is_none() {
+            return Err(ConfigError::InvalidVolume {
+                name: name.to_string(),
+                reason: format!(
+                    "volume {:?} sets holds_devices, which only a host-path volume (with a source) may",
+                    vol.path.display()
+                ),
+            });
+        }
     }
 
     crate::grill::volume::validate_managed_volume_layout(&app.volumes).map_err(|reason| {
@@ -3170,6 +3182,7 @@ mod tests {
                     path: PathBuf::from(path),
                     source: None,
                     size: Some("16Mi".into()),
+                    holds_devices: false,
                 })
                 .to_vec();
             assert!(
@@ -3190,6 +3203,7 @@ mod tests {
                 path: PathBuf::from(path),
                 source: None,
                 size: Some("16Mi".into()),
+                holds_devices: false,
             })
             .to_vec();
         config_with_app("db", app).validate().unwrap();
@@ -3202,6 +3216,7 @@ mod tests {
             path: PathBuf::from("relative/data"),
             source: None,
             size: None,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         assert!(matches!(
@@ -3217,6 +3232,7 @@ mod tests {
             path: PathBuf::from("/data"),
             source: Some(PathBuf::from("relative/host/path")),
             size: None,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         assert!(matches!(
@@ -3234,6 +3250,7 @@ mod tests {
             path: PathBuf::from("/../../../../etc/cron.d"),
             source: None,
             size: None,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         assert!(matches!(
@@ -3249,9 +3266,44 @@ mod tests {
             path: PathBuf::from("/data"),
             source: Some(PathBuf::from("/host/data")),
             size: None,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         config.validate().unwrap();
+    }
+
+    /// #3336: `holds_devices = true` lifts `nosuid,nodev` from a host directory
+    /// the operator allowlisted. A managed volume holds what the app, an
+    /// archive or a moved copy wrote, so it can't ask for that.
+    #[test]
+    fn only_a_host_path_volume_may_hold_devices() {
+        let volume = |source: &str| {
+            let app: AppSpec = toml::from_str(&format!(
+                "image = \"pg\"\n[[volumes]]\npath = \"/dev-dir\"\n{source}holds_devices = true\n"
+            ))
+            .unwrap();
+            config_with_app("test", app).validate()
+        };
+        volume("source = \"/srv/devices\"\n").unwrap();
+        let refusal = volume("").unwrap_err();
+        assert!(
+            matches!(refusal, ConfigError::InvalidVolume { .. }),
+            "{refusal}"
+        );
+        assert!(
+            refusal.to_string().contains("only a host-path volume"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_volume_holds_no_devices_unless_it_says_so_and_says_nothing_when_it_holds_none() {
+        let app: AppSpec =
+            toml::from_str("image = \"pg\"\n[[volumes]]\npath = \"/data\"\nsource = \"/srv\"\n")
+                .unwrap();
+        assert!(!app.volumes[0].holds_devices);
+        let written = toml::to_string(&app.volumes[0]).unwrap();
+        assert!(!written.contains("devices"), "{written}");
     }
 
     // -----------------------------------------------------------------------

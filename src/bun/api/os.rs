@@ -311,10 +311,10 @@ pub(super) async fn os_rollout_handler(
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "no council on this node");
     };
     let desired = council.desired_state().await;
-    Json(serde_json::json!({
-        "active": desired.os_rollout,
-        "history": desired.os_rollout_history,
-    }))
+    Json(crate::os::rollout::OsRollouts {
+        active: desired.os_rollout,
+        history: desired.os_rollout_history,
+    })
     .into_response()
 }
 
@@ -413,9 +413,7 @@ pub(super) async fn os_rollout_abort_handler(
     let Some(mut rollout) = council.desired_state().await.os_rollout else {
         return refuse(StatusCode::NOT_FOUND, "no OS rollout in progress");
     };
-    rollout.phase = OsRolloutPhase::Aborted {
-        reason: "aborted by the operator".to_string(),
-    };
+    rollout.abort(unix_now(), "aborted by the operator");
     let rollout_id = rollout.rollout_id.clone();
     for request in [
         crate::council::types::RaftRequest::OsRolloutUpdate {

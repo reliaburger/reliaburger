@@ -1085,7 +1085,7 @@ enum Command {
     /// tokens, secrets and audited operations, newest last.
     Events(Box<EventsOptions>),
     /// What changed in a window, newest first: events (with the decisions
-    /// they record), the audit log and an app's deploys.
+    /// they record), the audit log, OS rollouts' steps and an app's deploys.
     Timeline(Box<reliaburger::relish::agent::timeline::TimelineArgs>),
     /// List the managed volumes on every node and whether an app still
     /// claims each, or remove one that no app does.
