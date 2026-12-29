@@ -172,8 +172,8 @@ async fn room_for(
     tokio::task::spawn_blocking(move || {
         let recorded = crate::grill::volume::recorded_volume(&path)
             .map_err(|error| SeedFailure::io(error.to_string()))?;
-        let (backend, volume_size) =
-            recorded.unwrap_or((crate::grill::btrfs::VolumeBackend::Plain, None));
+        let (backend, volume_size, _owner) =
+            recorded.unwrap_or((crate::grill::btrfs::VolumeBackend::Plain, None, None));
         Ok(crate::grill::archive::Room {
             free_bytes: crate::cluster::move_guard::free_bytes(&volumes_dir)
                 .map_err(SeedFailure::io)?,
