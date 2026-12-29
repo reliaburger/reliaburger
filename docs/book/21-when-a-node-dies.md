@@ -3,8 +3,8 @@
 <!-- Draft: written PR by PR through 0.4.2 (#2114, #2115). Spike F1 added the
 opening and the writer lease's design; group 4's first PR adds the lease in
 the product and the paused-VM measurement; group 3 adds the standby copy,
-group 4's second PR the failover, group 2 restore onto any node and group 7
-the clean-machine restore. Rehearsals follow with their group. -->
+group 4's second PR the failover, group 2 restore onto any node, group 7
+the clean-machine restore and group 5 recovery rehearsals. -->
 
 The PostgreSQL on node-3 was doing fine until somebody tripped over node-3's
 power lead. Now what?
@@ -2468,6 +2468,199 @@ and provisioning machines. The script's value isn't the number. It's that
 every release now proves the whole path still works, from an empty Mac to
 data checked byte for byte, and that the manual's walk-through is the one the
 script ran.
+
+## Rehearsals: a restore you throw away
+
+A restore you've never done is a hope. You find out whether last night's
+archive brings the database back at three in the morning, with the database
+down, and that's the worst time to learn that the bucket holds archives sealed
+under a key you rotated, or that PostgreSQL won't start on a crash-consistent
+copy because someone turned `fsync` off. So 0.4.2 lets you do the restore on a
+Tuesday afternoon, into a copy nobody uses, and throw the copy away:
+
+```sh
+relish snapshot rehearse db --from s3://backups/volumes --validate pg_isready -U postgres
+```
+
+The rule that shaped everything here: a rehearsal must never touch
+production. Not the volume, not the instances, not the service name, not the
+payment provider the app calls. Restore (the section above) replaces an app's
+volume, which is the last thing we want, so a rehearsal doesn't use it. It
+uses something older: the test leases that `relish test` has used since
+chapter 15.
+
+### Borrowing `relish test`'s sandbox
+
+A test lease is a council record that owns a namespace called `rbtest-*` and
+everything in it. Apps applied under the lease live in that namespace, their
+volumes are test storage (provisioned fresh, journalled, never shared), and
+when the lease is released or expires the council stops every app it owns,
+removes every volume, and only then forgets the lease. "The lease is gone"
+already means "everything it owned is confirmed gone". That's exactly the
+cleanup evidence #632 asks for, and we didn't have to build it.
+
+So a rehearsal is two requests and a wait. `POST /v1/rehearsals` asks the
+leader to start one: it checks that the caller may deploy the app, builds
+the scratch copy's spec from the app's spec in desired state, creates a
+lease for it, records the rehearsal as running and writes the copy into the
+lease's namespace. `relish` waits for the copy, runs the check and releases
+the lease, and `POST /v1/rehearsals/{id}/finish` records how it went.
+
+Our first version had `relish` apply the copy, like any `relish test` case
+applies its apps. The review caught what that meant: isolation was
+`relish`'s promise, not the council's. A client could apply the copy with
+its own command, its secrets back in and its egress open, and still get the
+archives unpacked into it. So now the council writes the copy itself, and
+the rehearsal's record keeps a SHA-256 of the spec it wrote
+(`copy_digest`, over the spec's JSON, which is the same bytes on every
+replica because every map in a spec is a `BTreeMap`). Any later write of
+that app under the lease has to match it.
+
+The copy is the app with everything that could reach production taken out.
+`scratch_copy` in `src/rehearsal/mod.rs` is a pure function, so its tests
+need no cluster:
+
+```rust
+let mut copy = spec.clone();
+copy.namespace = Some(scratch_namespace.to_string());
+copy.replicas = Replicas::Fixed(1);
+if let Some(ingress) = copy.ingress.take() {
+    untested.push(format!("the ingress route {}", ingress.host));
+}
+copy.env.retain(|_, value| !secret(value));
+copy.egress = Some(EgressSpec {
+    allow: vec![DENIED_EGRESS.to_string()],
+    allow_franchise: Vec::new(),
+});
+copy.restore_from = Some(restore_from);
+```
+
+`Option::take` (new here) moves the value out of an `Option` and leaves
+`None` behind, in one step: we get the ingress route to name in the report,
+and the copy loses it. `retain` keeps only the map entries its closure says
+yes to; the closure borrows `secret`, another closure, which is fine because
+both only read.
+
+Each thing taken out goes in `untested`, so the report says what the
+rehearsal didn't prove. The copy has no secrets because they belong to the
+app's namespace, and #632 is firm that a drill uses its own credentials. Its
+egress allowlist holds one entry, `127.0.0.1:9`, the copy's own loopback:
+Reliaburger has no "deny everything" allowlist, but an allowlist that names
+only yourself is one. (The node's DNS responder stays reachable, as it does
+for every allowlist, so the app can still resolve names. It just can't
+connect to what they point at.) An allowlist only runs on a node with the
+eBPF data path, and that same data path keeps every namespace from every
+other, so the copy can't reach the live app's database or queue inside the
+cluster either. `--allow-egress` gives that up on nodes without eBPF, and the
+report says so.
+
+The `--validate` command gets the same suspicion. A check like `psql
+postgres://user:password@db/app` carries a credential, and the council's
+rehearsals are readable by every token that may read the app. So the record
+keeps the program and a SHA-256 of the command line, and the command itself
+never leaves `relish`.
+
+### Filling a volume that the lease owns
+
+The copy's volumes have to start out holding the archive. A cold move fills
+private staging and renames it into place, because the live path might be in
+use. Here nothing is in use: the volume is brand new, owned by the lease, and
+nobody has started the copy yet. So the node unpacks straight into it, in
+`rehearsal::seed::fill_volumes`, between provisioning the test storage and
+starting the container.
+
+`AppSpec` gains one field to carry the archives to the node, `restore_from`,
+and that field is dangerous: on an ordinary app it would mean "fill my volume
+from this archive", which is a restore without any of restore's safety. The
+council refuses it on any app outside a test lease. Inside one it accepts it
+only for the copy a rehearsal running under *that* lease owns, byte for byte
+the copy the council built (`Rehearsals::copy_refusal`), so a lease can't be
+used to pull another namespace's data into a copy its owner controls.
+
+Which fields does a copy keep? Every field of `AppSpec` is listed in
+`rehearsal::COPY_FIELDS` with what the copy does with it (keep, change,
+strip, or refuse the rehearsal), and a test fails when a field isn't
+listed. That's the only way to be sure the next field someone adds to a spec
+(a standby, say) gets thought about before it reaches a scratch copy, rather
+than copied over because `spec.clone()` copies everything.
+
+Unpacking uses the reader from group 1 (`restore_into_staging`), so every
+check and every failure code is the restore's: `wrong_key`, `corrupted`,
+`truncated` and the rest. A node that fails writes the code into the deploy
+failure's reason, `rehearsal restore failed (wrong_key): ...`, and `relish`
+reads it back out of the instance's status. Then the journal that already
+records the lease's volumes marks each one `seeded`, after a `sync` of the
+whole tree, so a copy that restarts doesn't get unpacked over again, and a
+node that crashed half-way through unpacking sees an unmarked volume, empties
+it and starts over.
+
+### Never passing without proof
+
+The rule we cared most about: a rehearsal whose copy isn't confirmed gone
+never reads as passed. The council enforces it twice. `RehearsalRecord::refusal`
+refuses a passed record whose cleanup isn't `Confirmed`. And the finish
+handler doesn't take `relish`'s word for the cleanup at all: it looks for the
+lease in desired state. Gone means confirmed. Still there means the pass
+becomes a failure with the code `cleanup_unconfirmed`.
+
+What if `relish` dies half-way? Then nobody posts the finish, and the record
+says "running" for ever. Instead of a sweeper, the reader works it out:
+`RehearsalRecord::as_seen` takes the leases and returns what the record means
+now.
+
+```rust
+match leases.get(&self.lease_id).map(|lease| &lease.state) {
+    Some(TestLeaseState::Active) => return seen,
+    Some(TestLeaseState::Cleaning { .. }) => seen.cleanup = Cleanup::Pending,
+    None => seen.cleanup = Cleanup::Confirmed,
+}
+```
+
+A running rehearsal whose lease expired reads as `abandoned`, and its cleanup
+as confirmed once the lease is gone. Nothing is written, so nothing can race.
+
+### Seeing it
+
+`relish inspect db` gets a `Rehearsed:` line from the council's desired-apps
+answer, which now carries each app's last rehearsal, and `relish wtf` warns
+with `rehearsal-failed` when that one failed. The start and the end are
+`rehearsal` events in the timeline, recorded by the leader that admitted them.
+
+### What we didn't do
+
+Application-consistent rehearsals. A snapshot of a running volume is what a
+power cut would leave, so a rehearsal proves the app recovers from a crash,
+not that a `pg_dump` is whole. Pre- and post-snapshot hooks would change the
+snapshot path every volume uses, and they're for a release that can test them
+on their own. Council-state rehearsals (restoring a council backup somewhere
+harmless) are a separate follow-up, by #632's own words.
+
+We also didn't build a scheduler for rehearsals. A cron job running `relish
+snapshot rehearse` already has retries, timeouts, overlap control and a
+history, and `relish` exits non-zero when the rehearsal fails, so the job's
+own record says so too.
+
+### Testing it
+
+The pure parts have unit tests: the scratch copy (isolation, secrets left
+behind, refusals for host paths and daemon sets), the record's rules (passes
+need confirmed cleanup, a rehearsal ends once, five per app), the read-time
+view of an abandoned one, and the council's admission of a copy only for a
+running rehearsal under its own lease. `rehearsal::seed`'s tests fill a test
+volume from a real exported archive in a `file://` store, find it filled on
+a restart, empty and refill one a crash left half done, fail with
+`wrong_key`, `no_master_key`, `manifest_missing`, `corrupted` and
+`truncated`, and leave a production volume and its snapshots byte for byte
+alone.
+
+`make test-cluster` runs a whole rehearsal on two in-process nodes: the copy
+starts on the archive's data in its own namespace while the app keeps
+running, the lease's release removes it, the report says passed with the
+cleanup confirmed, and the production volume, its snapshots and its instance
+are unchanged. Then it swaps the master key and rehearses again: `wrong_key`,
+cleaned up all the same. `make test-linux` fills a copy's volume as root on a
+Btrfs subvolume with a quota, a loop-ext4 image and a plain directory, and
+retires each.
 
 ## Proving it in the soak
 

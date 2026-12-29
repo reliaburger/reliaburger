@@ -900,6 +900,11 @@ the cluster, so ask your human first.</p>
 <p><code>relish local status -o json</code> is plain JSON, but a missing cluster is an
 envelope, as start/stop/destroy do: <code>not_found</code>, the create command in
 <code>hint</code>, exit 5.</p>
+<p>A recovery rehearsal (<code>relish snapshot rehearse</code>, see <code>images-and-volumes</code>)
+never touches the app it rehearses, but it does start a scratch copy in a test
+lease, so it needs a deployer token that isn't an agent's: run it yourself, or
+from a cron job. A read-only agent reads the results: <code>relish snapshot rehearsals -o json</code>, the <code>last_rehearsal</code> in <code>relish inspect -o json</code>, and the
+<code>rehearsal-failed</code> finding in <code>relish agent diagnose</code>.</p>
 </section>
 <section class="agents-section" id="plugging-it-into-your-agent">
 <h2>Plugging it into your agent <a class="permalink" href="#plugging-it-into-your-agent" aria-label="Link to this section">#</a></h2>
