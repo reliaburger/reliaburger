@@ -87,6 +87,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_volume_protection(inputs, &mut report);
     check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
+    check_rehearsals(inputs, &mut report);
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
     check_cpu_throttling(inputs, &mut report);
@@ -1618,6 +1619,83 @@ fn check_health(inputs: &WtfInputs, report: &mut WtfReport) {
             });
         }
     }
+}
+
+/// #632: an app's last recovery rehearsal failed, or its scratch copy
+/// wasn't confirmed gone. A failed rehearsal says the archives may not
+/// bring the app back; a pass says nothing here.
+fn check_rehearsals(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        if let Some(finding) = app
+            .last_rehearsal
+            .as_ref()
+            .and_then(|last| rehearsal_finding(app, last))
+        {
+            report.warnings.push(finding);
+        }
+    }
+}
+
+fn rehearsal_finding(
+    app: &ReplicaObservation,
+    last: &crate::rehearsal::LastRehearsal,
+) -> Option<WtfFinding> {
+    let when = |ms: u64| {
+        crate::relish::commands::rfc3339(ms / 1000).unwrap_or_else(|| "earlier".to_string())
+    };
+    let cleanup = match &last.cleanup {
+        crate::rehearsal::Cleanup::Confirmed => None,
+        crate::rehearsal::Cleanup::Pending => {
+            Some("its scratch copy is still being removed".to_string())
+        }
+        crate::rehearsal::Cleanup::Unconfirmed { reason } => {
+            Some(format!("its scratch copy wasn't confirmed gone: {reason}"))
+        }
+    };
+    let (title, mut details) = match &last.outcome {
+        crate::rehearsal::Outcome::Failed { code, reason } => (
+            format!(
+                "app {}/{}'s last recovery rehearsal failed ({code})",
+                app.app, app.namespace
+            ),
+            vec![
+                format!(
+                    "rehearsal {} started {}: {reason}",
+                    last.id,
+                    when(last.started_at_unix_ms)
+                ),
+                "its archives may not bring the app back; until a rehearsal passes, treat \
+                 them as untested"
+                    .to_string(),
+            ],
+        ),
+        // A pass always has its cleanup confirmed; a running one is
+        // nobody's problem yet.
+        crate::rehearsal::Outcome::Running | crate::rehearsal::Outcome::Passed => return None,
+    };
+    details.extend(cleanup);
+    Some(WtfFinding {
+        id: "rehearsal-failed".to_string(),
+        title,
+        details,
+        suggestion: format!(
+            "`relish snapshot rehearsals {app}` shows the report; fix what it names and \
+             `relish snapshot rehearse {app} --from <url>` again (a code such as wrong_key or \
+             corrupted is the archive's, and `relish snapshot list {app} --from <url>` lists \
+             the others); a scratch copy left behind is removed when its test lease expires",
+            app = app.app
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    })
 }
 
 fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
@@ -5064,6 +5142,7 @@ pub(super) mod tests {
                     cpu_autoscale: None,
                     standby: None,
                     unprotected_volume: false,
+                    last_rehearsal: None,
                 }]),
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
@@ -5325,6 +5404,7 @@ pub(super) mod tests {
             cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 
@@ -7949,6 +8029,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         inputs
     }
@@ -8277,6 +8358,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8339,6 +8421,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8392,6 +8475,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8441,6 +8525,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8500,6 +8585,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8541,6 +8627,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -8580,6 +8667,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -8640,6 +8728,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         inputs
     }
@@ -8746,6 +8835,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
             volume_held_on: Vec::new(),
         }]);
 
@@ -8800,6 +8890,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8871,6 +8962,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         inputs
     }
@@ -9021,6 +9113,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -9261,6 +9354,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -9319,6 +9413,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -9335,6 +9430,89 @@ pub(super) mod tests {
         assert_eq!(finding.details, ["api-g1-0 failed its health check"]);
         assert!(finding.suggestion.contains("relish rollback api"));
         assert!(report.ok.iter().any(|ok| ok.id == "replicas"));
+    }
+
+    /// #632: an app whose last recovery rehearsal failed is a warning with
+    /// the code and the cleanup; a passing or running one says nothing.
+    #[test]
+    fn a_failed_rehearsal_is_a_warning_and_a_pass_is_quiet() {
+        let observation = |last: crate::rehearsal::LastRehearsal| ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+            last_rehearsal: Some(last),
+            standby: None,
+            unprotected_volume: false,
+            volume_held_on: Vec::new(),
+        };
+        let last = |outcome, cleanup| crate::rehearsal::LastRehearsal {
+            id: "5f0c2a9d".to_string(),
+            started_at_unix_ms: 1_766_000_000_000,
+            finished_at_unix_ms: Some(1_766_000_060_000),
+            recovery_point_unix_ms: Some(1_765_990_000_000),
+            outcome,
+            cleanup,
+        };
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![observation(last(
+            crate::rehearsal::Outcome::Failed {
+                code: "wrong_key".to_string(),
+                reason: "sealed under another master key".to_string(),
+            },
+            crate::rehearsal::Cleanup::Unconfirmed {
+                reason: "timed out".to_string(),
+            },
+        ))]);
+        let report = diagnose(&inputs);
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "rehearsal-failed")
+            .expect("a failed rehearsal is a warning");
+        assert_eq!(
+            finding.title,
+            "app db/default's last recovery rehearsal failed (wrong_key)"
+        );
+        assert!(finding.details[0].contains("sealed under another master key"));
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|d| d.contains("wasn't confirmed gone"))
+        );
+        assert!(finding.suggestion.contains("relish snapshot rehearse db"));
+
+        for outcome in [
+            crate::rehearsal::Outcome::Passed,
+            crate::rehearsal::Outcome::Running,
+        ] {
+            let mut inputs = healthy_inputs();
+            inputs.applications.replicas = available(vec![observation(last(
+                outcome,
+                crate::rehearsal::Cleanup::Pending,
+            ))]);
+            let report = diagnose(&inputs);
+            assert!(
+                !report.warnings.iter().any(|f| f.id == "rehearsal-failed"),
+                "{:?}",
+                report.warnings
+            );
+        }
     }
 
     /// #3082: a rollout step held by a node out of the cluster is a warning
@@ -9370,6 +9548,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -9423,6 +9602,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -9457,6 +9637,7 @@ pub(super) mod tests {
             volume_held_on: vec!["node-01".to_string()],
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -9540,6 +9721,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -9594,6 +9776,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.critical.is_empty(), "{:?}", report.critical);
@@ -9625,6 +9808,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.warnings.is_empty());
@@ -10209,9 +10393,9 @@ pub(super) mod tests {
             imported_bytes: 0,
             imported_entries: 0,
             transfer: None,
-            restore: None,
             sized_volumes: false,
             reason: None,
+            restore: None,
             stopped_in: None,
         }
     }
@@ -10343,6 +10527,7 @@ pub(super) mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 

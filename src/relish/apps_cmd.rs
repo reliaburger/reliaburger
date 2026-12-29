@@ -802,6 +802,7 @@ mod tests {
             stopped: false,
             cpu_autoscale: None,
             standby: None,
+            last_rehearsal: None,
         }
     }
 

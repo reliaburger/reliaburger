@@ -586,6 +586,10 @@ pub struct DesiredAppEvidence {
     /// old its copy is. `None` for an app without `[standby]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby: Option<crate::standby::evidence::StandbyEvidence>,
+    /// The app's last recovery rehearsal (#632), as a reader should see
+    /// it. `None` when it was never rehearsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
 }
 
 /// An app's CPU autoscaler (#2880): how many replicas it wants now and the

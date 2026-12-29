@@ -487,6 +487,16 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "deploy-an-app",
     },
     CheckKind {
+        id: "rehearsals",
+        findings: &["rehearsal-failed"],
+        sources: &[],
+        tests: "Reads each app's last recovery rehearsal from the council (#632). One that \
+                failed is a warning, with its code and whether its scratch copy is gone. A \
+                pass, one still running, or an app never rehearsed gives no row.",
+        docs: "11_images-and-volumes.md#rehearsing-a-recovery",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "deploys",
         findings: &["deploy-stuck"],
         sources: &["deploys"],

@@ -1516,6 +1516,7 @@ mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 
@@ -2983,6 +2984,7 @@ mod tests {
             cpu_autoscale: None,
             standby: None,
             unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 
