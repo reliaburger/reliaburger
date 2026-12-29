@@ -602,15 +602,13 @@ the node has heard:
 pub struct WriterRenewRequest {
     pub node_id: String,
     pub replicas: Vec<ReplicaGrant>,
-    #[serde(default)]
     pub recovery_epoch: u64,
 }
 ```
 
-`#[serde(default)]` lets a request without the field parse as epoch 0, the
-epoch a council no recovery started is at. We don't need it for
-compatibility (there's none before 1.0); it just makes 0 mean what it
-already means.
+Epoch 0 is a council no recovery started. The field is required: a node
+from before this change can't join anyway, since 0.4.2's protocol bump
+keeps it out, and a default would only hide a renewal that forgot it.
 
 Three rules use the number, one per party:
 
@@ -620,9 +618,9 @@ Three rules use the number, one per party:
   extending it, so the lease runs out on its own.
 - **The workload owner** remembers the newest epoch it has taken an
   extension from, starting with the lease it was launched under, and
-  refuses one from an older council. Bun forgets everything when it
-  restarts; the owner doesn't, because it outlives Bun. That's condition 1
-  of the spike again: the part that must hold is the part that survives.
+  refuses one from an older council. The owner outlives Bun, so a running
+  app keeps the rule through a Bun restart. That's condition 1 of the
+  spike again: the part that must hold is the part that survives.
 - **The old leader** refuses every replica in a renewal that names a newer
   epoch than its own, with `OlderCouncil`, and records nothing. The node
   would ignore its grant anyway. The refusal is there so the old council's
@@ -663,6 +661,56 @@ an old grant once it has seen the new council, the owner never extends by
 one once it has taken a newer grant, and the old council never grants a
 node that names the new one. Switch off the owner's check and the test
 finds the Bun restart that breaks it.
+
+### Surviving a Bun restart
+
+The book lives in Bun's memory, and the first version stopped there. The
+owner covers a running app, but what about one that isn't running yet? A
+Bun that restarts on a node reaching both councils starts with an empty
+book, asks whoever leads, and if the old council answers first, it grants
+a lease the restarted Bun happily starts an app under (#3313).
+
+So the newest epoch goes on disk, in `writer-lease/recovery-epoch.json`
+under the data directory, as `RecoveryEpochRecord`. Two details make it
+right.
+
+**It's per boot.** A lease never survives a reboot, so the epoch shouldn't
+either: after a reboot, the node is as new as its leases. The record names
+the kernel's boot identity (`current_boot_id`, the same one a process
+owner's record carries: `/proc/sys/kernel/random/boot_id` on Linux,
+`kern.bootsessionuuid` on macOS), and one from another boot loads as 0.
+
+**It's written before it's acted on.** `renew_once` stores a newer epoch
+before it applies the answer that brought it:
+
+```rust
+if let Some(record) = record
+    && answer.recovery_epoch > book.recovery_epoch()
+{
+    let (record, epoch) = (record.clone(), answer.recovery_epoch);
+    let stored = tokio::task::spawn_blocking(move || record.store(epoch)).await;
+    if let Err(error) = stored.map_err(io::Error::other).and_then(|stored| stored) {
+        // log it
+        return Vec::new();
+    }
+}
+book.apply(&answer, sent_ns)
+```
+
+`if let ... && ...` is a let chain, stable since Rust 1.88 in the 2024
+edition: the pattern and the condition in one `if`. The store syncs the file and its directory, so
+it's blocking I/O, and goes to `spawn_blocking`, which runs it on tokio's
+thread pool for blocking work. `.await` on that gives a `Result` of the
+task, wrapping the store's own `Result`; `map_err` and `and_then` flatten
+the two. If the store fails, the answer is dropped, as if it never came.
+Apply first and a crash between the two would bring Bun back with the old
+epoch and a lease from the new council already in the owner's hands; the
+owner would hold, but the book wouldn't.
+
+Loading is the other end. `run_writer_lease_renewals` loads the record
+before its first renewal, and if the file is there but can't be read, it
+asks for no lease at all until it can. A corrupt file might hide a newer
+epoch, and guessing 0 is the one guess that could make two writers.
 
 What the epoch can't do is reach a node that never hears from the recovered
 council. The node the old council promoted, cut off on the old side, keeps
@@ -1278,6 +1326,45 @@ The leader's plan (`moves::plan::next`) changes in three places:
    home is up". So the leader now holds a running app's restore for up to
    two minutes (`RESTORE_HOME_GRACE_MS`, which a test keeps above the
    leader's `DOWN_AFTER`) before it believes the home is really back.
+
+   The clean-machine drill then timed it. Each restore from a dead home sat
+   in `requested` for 30.4 seconds before its target took it, while the
+   download, the check and the unpack together took two to four. The
+   homes had been dead for minutes. But the leader's clock for "dead for
+   30 seconds" only started when a move first named the node, so every
+   restore from a new dead home waited the whole delay again (#3310).
+
+   Our first fix had every node note, once a round, which members gossip
+   calls dead, and start a node's clock there. It made the test pass in
+   1.8 seconds, and it was wrong. The move loop read the membership watch
+   the scheduler uses, and that watch lists only live members: a node
+   that goes Dead simply drops out of it. So the loop never saw anyone
+   die. Every missing node fell back to "gone since this Bun started", and
+   on any Bun up for 30 seconds a single fresh Dead verdict made a node
+   down at once. The review caught it before it merged. Our own test was
+   the clean-machine case, a home dead for a long while, so it couldn't
+   tell the two apart.
+
+   The second version reads gossip's roster instead, which still lists
+   Dead and Left members until gossip reaps them. `Watch::watch_members`
+   times a node from the round gossip first calls it dead. For a node the
+   roster no longer lists at all, it uses the last time this Bun saw it
+   alive or suspect. Gossip removes down members after its cleanup
+   timeout, and sometimes at once, so the roster alone can't be trusted
+   to remember a death. Only a node this Bun never saw alive, as a
+   recovered council's lost machines aren't, counts from the Bun's first
+   look at a roster that lists anyone. An empty roster, before gossip
+   starts, starts nothing, and until the loop has seen a roster it calls no
+   node down at all (`Watch::on_gossip`). The clocks also outlive a change of leader,
+   since they're the Bun's view of gossip, not of its lead.
+
+   Two cluster tests pin the difference down. In the first, a restore is
+   requested five seconds after its home died, on Buns that have run for
+   longer than 30 seconds. It waits out the rest of the delay. In the
+   second, the two surviving nodes restart, so neither Bun ever saw the
+   home alive. Once they've watched gossip for 30 seconds, a fresh node
+   takes the restore in under two seconds: one pass of the target's
+   reconcile loop (every two seconds) and one leader round (every second).
 3. **A failed archive cancels with its code.** The target reports
    `RestoreFailed { code, reason }`, and the leader cancels the restore with
    `MoveChange::RestoreFailed`, which records the reader's code on the
