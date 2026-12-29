@@ -3423,6 +3423,16 @@ the source tree and failing on a bare `reqwest::Client::builder()`, `Client::new
 server offering `h2` gets `http/1.1`, ring is the installed provider, and a client handed
 the wrong cluster CA is still refused.
 
+Test code may still call `Client::new()`, and that read of the CA bundle cost us a flake
+there. The permission matrix test in `src/bun/api/permission_tests.rs` sends about 1,170
+requests, and it built a fresh client for each one. On a Mac that's 8 µs a client, because
+macOS asks its own trust store only when a certificate needs checking. On Linux each build
+parses the host's whole bundle: 8 ms a client in a debug build, so about 9 s of the test
+went on clients for plain `http://` requests. On CI's coverage run, eight tests at a time on
+a four-CPU runner, the test took 25 to 56 s, and on 29 December it ran out of nextest's
+60 s. The fixture now builds one client and every request shares it. In a Linux VM the
+test went from 8.5 s to 0.36 s; even on a Mac it takes a third of its old time.
+
 Proxies, the other default people worry about, didn't move. Both versions read
 `HTTP_PROXY` and friends from the environment, and neither reads macOS or Windows proxy
 settings unless the `system-proxy` feature is on, and nothing in our graph enables it.
