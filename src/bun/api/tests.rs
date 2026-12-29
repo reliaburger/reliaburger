@@ -15622,6 +15622,7 @@ async fn a_forced_drains_first_answer_lists_the_replica_as_stopping_not_blocked(
         path: "/data".into(),
         source: None,
         size: None,
+        holds_devices: false,
     });
     for request in [
         crate::council::RaftRequest::AppSpec {
