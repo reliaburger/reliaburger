@@ -148,7 +148,10 @@ to `StateReady` only on the target's `Imported` report.
 
 Every backend moves (step 3). The data always travels as the verified file
 tree; what changes is how each end holds it. The source's manifest carries
-the volume's recorded size, under the digest, and for a loop-ext4 volume
+the volume's recorded size and the container user its record says it was
+last handed to (`owner`, #3329), both under the digest; the target's record
+takes the owner at the switch, so the first start keeps the files' owners
+rather than handing the tree over. For a loop-ext4 volume it
 leaves out the filesystem's own `lost+found`. The source mounts a loop
 volume's image before it walks it (after a reboot nothing has, and the walk
 would read the empty mountpoint), and unmounts it before it renames it to
