@@ -48,13 +48,14 @@ node_loss_btrfs() {
 set -e
 image=$1 mount=$2 size=$3
 command -v mkfs.btrfs > /dev/null
+# Mounted at every boot before Bun starts, and Bun won't start without it;
+# after the root is writable, or the loop device comes up read-only. An
+# entry an older harness wrote is replaced, mounted or not.
+fstab=${FSTAB:-/etc/fstab}; entry="$image $mount btrfs loop,x-systemd.after=systemd-remount-fs.service,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0"; kept=$(grep -v " $mount btrfs " "$fstab" || true); printf '%s\n%s\n' "$kept" "$entry" > "$fstab" # fstab-entry
+systemctl daemon-reload
 if ! findmnt -n -t btrfs "$mount" > /dev/null; then
     [ -f "$image" ] || { truncate -s "$size" "$image"; mkfs.btrfs -q "$image"; }
     mkdir -p "$mount"
-    # Mounted before Bun starts at every boot, and Bun won't start without it.
-    grep -q " $mount btrfs " /etc/fstab \
-        || echo "$image $mount btrfs loop,x-systemd.after=systemd-remount-fs.service,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0" >> /etc/fstab
-    systemctl daemon-reload
     mount "$mount"
 fi
 findmnt -n -t btrfs "$mount" > /dev/null

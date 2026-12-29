@@ -488,13 +488,15 @@ configure() { # INDEX
     gsh_in "$index" <<GUEST >>"$evidence/btrfs-$index.txt" 2>&1 || return 1
 set -eu
 image=/var/lib/reliaburger-btrfs.img
+# After the root is writable, or a reboot brings the loop device up
+# read-only; an older entry for the mount is replaced (node-loss.sh does the
+# same for the soak).
+fstab=/etc/fstab; entry="\$image $mount_point btrfs loop,x-systemd.after=systemd-remount-fs.service,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0"; kept=\$(grep -v " $mount_point btrfs " "\$fstab" || true); printf '%s\n%s\n' "\$kept" "\$entry" > "\$fstab" # fstab-entry
+systemctl daemon-reload
 if [ "\$(stat -f -c %T $mount_point 2>/dev/null)" != btrfs ]; then
-    truncate -s 4G "\$image"
-    mkfs.btrfs -q "\$image"
+    [ -f "\$image" ] || { truncate -s 4G "\$image"; mkfs.btrfs -q "\$image"; }
     mkdir -p $mount_point
-    mount -o loop "\$image" $mount_point
-    echo "\$image $mount_point btrfs loop,x-systemd.after=systemd-remount-fs.service,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0" >> /etc/fstab
-    systemctl daemon-reload
+    mount $mount_point
 fi
 mkdir -p $volumes
 stat -f -c %T $volumes
@@ -636,8 +638,9 @@ finish_failover() { # [RESTORE-COMMAND...]
     wait_rejoined 480 "$back_from" || say "  $s_home isn't the standby 480 s after it came back"
 }
 record_scenario() {
-    local home_index ledger_text copies serving_end failovers new_home
+    local home_index standby_index ledger_text copies standby_copies serving_end failovers new_home
     home_index=$(index_of "$s_home" 2>/dev/null || echo 0)
+    standby_index=$(index_of "$s_standby" 2>/dev/null || echo 0)
     avoid=0
     # Let the app settle on one node before reading what serves.
     sleep 10
@@ -648,13 +651,18 @@ record_scenario() {
     copies='{}'
     [[ $home_index == 0 || ${down[home_index]} == 1 ]] || copies=$(copies_json "$home_index")
     [[ -n $copies ]] || copies='{}'
+    # The other labelled node's copies too: every ledger a writer could have
+    # touched, for the check that no two writers' runs overlap.
+    standby_copies='{}'
+    [[ $standby_index == 0 || ${down[standby_index]} == 1 ]] || standby_copies=$(copies_json "$standby_index")
+    [[ -n $standby_copies ]] || standby_copies='{}'
     failovers=$(failovers_since "$s_since_ms")
     [[ $s_move != null ]] || s_move=$(failover_since "$s_since_ms")
     S_NAME=$s_name S_T=$s_t S_HOME=$s_home S_STANDBY=$s_standby S_BYSTANDER=$s_bystander S_LEADER=$s_leader \
         S_CUT_AT=$s_cut_at S_PRE=$s_pre S_KIND=$s_fault_kind S_NODE=$s_fault_node S_AT=$s_fault_at S_PHASE=$s_phase \
         S_IN_FLIGHT=$s_in_flight S_RESUMED_AT=$s_resumed_at S_SERVING_AFTER=$s_serving_after \
         S_REJOINED_AFTER=$s_rejoined_after S_SERVING_END=$serving_end S_BOOTS=$s_boots S_MOVE=$s_move \
-        S_FAILOVERS=$failovers S_LEDGER=$ledger_text S_COPIES=$copies S_ERROR=$s_error \
+        S_FAILOVERS=$failovers S_LEDGER=$ledger_text S_COPIES=$copies S_STANDBY_COPIES=$standby_copies S_ERROR=$s_error \
         python3 - "$evidence/scenarios.jsonl" <<'PY'
 import json, os, sys
 e = os.environ
@@ -669,7 +677,8 @@ record = dict(scenario=e["S_NAME"], t=int(e["S_T"]), home=e["S_HOME"], standby=e
                          in_flight=j("S_IN_FLIGHT"), resumed_at=j("S_RESUMED_AT")),
               serving_after=j("S_SERVING_AFTER"), rejoined_after=j("S_REJOINED_AFTER"),
               serving_end=e["S_SERVING_END"].split(), boots=j("S_BOOTS", {}), move=j("S_MOVE"),
-              failovers=int(e["S_FAILOVERS"] or 0), ledger=e["S_LEDGER"], copies=j("S_COPIES", {}))
+              failovers=int(e["S_FAILOVERS"] or 0), ledger=e["S_LEDGER"], copies=j("S_COPIES", {}),
+              standby_copies=j("S_STANDBY_COPIES", {}))
 if e["S_ERROR"]:
     record["error"] = e["S_ERROR"]
 with open(sys.argv[1], "a") as handle:

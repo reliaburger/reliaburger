@@ -1368,9 +1368,11 @@ becomes the standby again; the home back before two minutes, and back the
 moment the failover commits; the home cut off from both peers with its Bun
 running, and again with its Bun hung; and a home whose Bun freezes with a
 lease renewal in flight and wakes up after the failover. After each, it
-reads the app's own ledger on every node and checks that there was never a
-second writer, that the loss was within `max_loss`, that the app ended up
-on exactly one node, and that the old home became the standby again.
+reads the app's own ledger in every copy on the two nodes that can run it
+and checks that no two writers' runs overlapped, that nothing reached a
+copy set aside after the failover was decided, that the loss was within
+`max_loss`, that the app ended up on exactly one node, and that the old home
+became the standby again.
 
 ```sh
 scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \

@@ -25,14 +25,17 @@ while the app writes, waits for it to settle, and writes one JSON line:
    "failovers" (how many failover records the app gained), "ledger"
    (LEDGER_SUMMARY of the serving copy at the end), "copies" ({path:
    summary} of every copy of the volume on the old home at the end: what it
-   kept aside, and its live copy if it still has one), or "error"}
+   kept aside, and its live copy if it still has one), "standby_copies" (the
+   same on the other labelled node), or "error"}
 
 Every scenario that fails over is judged as the soak's failover lane judges
 one (soak_features/failover.py's slot_problems: served within its bound,
 loss within max_loss and the record's window by the ledger, the old home the
 standby again, no write in a copy kept aside after the decision), and on top
-of that: exactly one node serving at the end, exactly one failover, and the
-check its fault is there for. Run as a script it judges a scenarios.jsonl
+of that: no two writers' runs overlapping across every ledger read (the
+serving copy and every copy on both labelled nodes), exactly one node
+serving at the end, exactly one failover, and the check its fault is there
+for. Run as a script it judges a scenarios.jsonl
 (`judge FILE`), lists the scenarios (`scenarios`), or splits the copies a
 node printed (`copies`).
 """
@@ -136,6 +139,30 @@ def old_home_writes(record):
     return last
 
 
+def writer_overlaps(record):
+    """Two writers, read across every ledger the scenario collected (the
+    serving copy, every copy on the old home and on the other labelled
+    node): runs whose times overlap. A run seen in two copies (the part a
+    cut carried over) is one run, its times the union of both."""
+    runs = {}
+    texts = [record.get("ledger")] + list((record.get("copies") or {}).values()) \
+        + list((record.get("standby_copies") or {}).values())
+    for text in texts:
+        for run in (node_loss.parse_summary(text) or {}).get("runs", ()):
+            seen = runs.setdefault(run["run"], dict(run))
+            seen["first_t"] = min(seen["first_t"], run["first_t"])
+            seen["last_t"] = max(seen["last_t"], run["last_t"])
+    ordered = sorted(runs.values(), key=lambda run: run["first_t"])
+    found = []
+    for index, earlier in enumerate(ordered):
+        for later in ordered[index + 1:]:
+            if later["first_t"] < earlier["last_t"] - node_loss.CLOCK_SKEW:
+                found.append(f"two writers overlap: run {later['run']} (boot {later['boot'][:8]}) started at "
+                             f"{later['first_t']}, while run {earlier['run']} (boot {earlier['boot'][:8]}) wrote "
+                             f"until {earlier['last_t']}")
+    return found
+
+
 def phase_problem(scenario, record):
     """Whether the fault landed where its scenario says, as a sentence, or None."""
     rule = scenario["phase"]
@@ -189,7 +216,7 @@ def problems(record):
         return [f"unknown scenario {name!r}"]
     if record.get("error"):
         return [f"the scenario couldn't run: {record['error']}"]
-    found = []
+    found = writer_overlaps(record)
     serving = record.get("serving_end") or []
     if len(serving) != 1:
         found.append(f"{APP} served from {len(serving)} nodes once the scenario settled ({', '.join(serving)}), "
@@ -229,7 +256,10 @@ def problems(record):
         runs = list(summary["runs"])
         for text in (record.get("copies") or {}).values():
             runs += (node_loss.parse_summary(text) or {"runs": []})["runs"]
-        if again and any(run["boot"] == again for run in runs):
+        if not again:
+            found.append(f"no boot id after it came back for {record.get('home')}: can't tell whether it ran "
+                         f"the app again")
+        elif any(run["boot"] == again for run in runs):
             found.append(f"{record.get('home')} ran the app again after it came back mid-failover")
     if scenario["fault"] in ("partition", "freeze"):
         cut = int(record.get("cut_at") or 0)

@@ -3016,14 +3016,32 @@ pass to size its volume, found nothing, and made the copy live with no size.
 Every deploy after that refused it. Nothing was lost and nothing wrote
 twice: the app simply stayed down until the failover was held for recovery.
 
-The fix is two conditions. A target hears only of a replica's latest move,
-because a later one has taken the replica on since. And a failover's
+The fix is two conditions. A target hears only of a replica's latest move
+that wasn't cancelled, because a later one has taken the replica on since
+(a cancelled one never did, so it doesn't count). And a failover's
 activation waits for a pass that carries the app's spec, rather than record
 a volume it can't size. A unit test pins each, and neither needed a crash:
 the crash only happened to land on the third failover. That's why the
 profile chains its scenarios on one cluster rather than building a fresh
 one for each. A clean cluster for every scenario would have tested twelve
 first failovers.
+
+The review of that fix found the same mistake on the other end, and it was
+worse ([#3345](https://github.com/reliaburger/reliaburger/issues/3345)). A
+source also hears of a move after it ends, so it can label its old copy as
+the move's tombstone. It heard of every such move, for good. When a replica
+left a node and came back, and the first move's tombstone was gone (a cold
+move's expires after a day, and an operator can delete a failover's), the
+next pass found no tombstone, took the copy at the live path for the old
+one and renamed it aside. That copy was the live one, freshly switched in by
+the move back. The app kept writing into the renamed directory, which the
+node would age and delete. This had been possible for cold moves since
+0.4.1. Now the source, like the target, hears only of the replica's latest
+move that wasn't cancelled, and the node's guard also skips a move away when
+a later move in the same answer has brought the replica back, in case a
+leader's state lags. The test runs the outgoing pass on a node that a cold
+move, and then a failover, brought the replica back to, and checks the live
+copy is still there with its writes.
 
 ### Twelve out of twelve, twice
 

@@ -213,6 +213,12 @@ class HomeReturns(unittest.TestCase):
         problems = profile.problems(entry)
         self.assertTrue(any("failed over a home that was back" in problem for problem in problems), problems)
 
+    def test_without_the_old_homes_new_boot_the_check_fails_rather_than_passes(self):
+        entry = record("home-returns-committing", boots={"n1": BOOT_A, "n3": BOOT_B},
+                       fault={"kind": "power-on", "node": "n1", "at": DECIDED + 1, "phase": "activation-authorised"})
+        problems = profile.problems(entry)
+        self.assertTrue(any("boot id after it came back" in problem for problem in problems), problems)
+
     def test_an_old_home_back_mid_failover_never_runs_the_app_again(self):
         entry = record("home-returns-committing",
                        fault={"kind": "power-on", "node": "n1", "at": DECIDED + 1, "phase": "activation-authorised"})
@@ -225,6 +231,34 @@ class HomeReturns(unittest.TestCase):
         problems = profile.problems(entry)
         self.assertTrue(any("ran the app again after it came back" in problem for problem in problems), problems)
         self.assertEqual(text.count("RUN"), 2)
+
+
+class Overlap(unittest.TestCase):
+    """Review of #3344: every scenario checks, across every ledger the
+    profile read (the serving copy, the old home's copies and the other
+    node's), that no two writers' runs overlap in time."""
+
+    def test_a_second_writer_on_the_standby_while_the_home_was_back_fails(self):
+        home = summarise(ledger((1, 600, BOOT_A, "r1", NOW), (601, 700, BOOT_A_AGAIN, "r2", CUT_AT + 50)))
+        stray = summarise(ledger((601, 640, BOOT_B, "r7", CUT_AT + 60)))
+        entry = record("home-returns-waiting", move=None, failovers=0, serving_end=["n1"], ledger=home,
+                       copies={}, rejoined_after=None, serving_after=50,
+                       standby_copies={f"/v/default/{profile.APP}/data/ledger": stray})
+        problems = profile.problems(entry)
+        self.assertTrue(any("overlap" in problem for problem in problems), problems)
+
+    def test_a_crash_scenario_whose_old_home_wrote_on_after_the_new_one_started_fails(self):
+        # The new home's run starts at DECIDED + 20; the old home's copy has
+        # its own run writing on to DECIDED + 40, over the new run.
+        aside = summarise(ledger((1, DECIDED + 40 - NOW + 1, BOOT_A, "r1", NOW)))
+        entry = record("new-home-crash-serving", fault={"kind": "bun-kill", "node": "n3", "at": DECIDED + 40,
+                                                         "phase": "completed"},
+                       copies={TOMBSTONE: aside})
+        problems = profile.problems(entry)
+        self.assertTrue(any("overlap" in problem for problem in problems), problems)
+
+    def test_one_run_seen_in_two_copies_is_one_writer(self):
+        self.assertEqual(profile.problems(record(standby_copies={"/v/x/ledger": new_home_ledger()})), [])
 
 
 class Zombies(unittest.TestCase):

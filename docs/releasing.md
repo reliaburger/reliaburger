@@ -2478,8 +2478,9 @@ the real `curl … | sh` install against it on every host we advertise.
      writing by its writer lease; and spike F1's m3, a home whose Bun
      freezes with a renewal in flight (its renewals held back 1.5 s by
      netem) and thaws only once the failover is committed. Each scenario
-     reads every copy of the volume and judges, from the ledger: never two
-     writers, a loss within `max_loss` and within the failover record's
+     reads every copy of the volume on both labelled nodes and judges, from
+     the ledger: no two writers' runs overlapping, nothing in a copy set
+     aside after the decision, a loss within `max_loss` and within the failover record's
      window, the app on exactly one node, one failover per loss, and the
      old home the standby again. A fault that missed its phase fails the
      scenario. About 40 minutes. A failure keeps the "Standby copies of a

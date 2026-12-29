@@ -93,7 +93,14 @@ pub fn node_view(
         // two of its polls.
         // ... and of one waiting for an operator's recovery, whose old copy
         // it must keep however old its tombstone is.
+        // The replica's latest move, a cancelled one not counted: it never
+        // took the replica on. A move a later one superseded owes nothing
+        // to either end (review of #3344): its target may hold the replica
+        // again only by a later move, and its source may have taken it
+        // back, so labelling its "old" copy would set the live one aside.
+        let latest = latest_taken(&state.moves, &record.replica) == Some(record.id);
         let handed_on = record.carries_volumes
+            && latest
             && matches!(
                 record.phase,
                 MovePhase::Completed | MovePhase::Released | MovePhase::RecoveryRequired
@@ -126,10 +133,6 @@ pub fn node_view(
         // owes nothing, even when the replica is placed here again (it
         // failed over here, away and back), and its staged copy is long
         // gone, so asking for its switch would hold the replica out.
-        let latest = state
-            .moves
-            .latest_for(&record.replica)
-            .is_some_and(|latest| latest.id == record.id);
         let switch_owed = record.carries_volumes
             && record.phase.past_activation()
             && latest
@@ -140,6 +143,17 @@ pub fn node_view(
         }
     }
     (grants, moves)
+}
+
+/// The id of the replica's latest move that wasn't cancelled: the one that
+/// last took the replica on (or is taking it on now).
+fn latest_taken(moves: &Moves, replica: &Replica) -> Option<MoveId> {
+    moves
+        .records
+        .values()
+        .rev()
+        .find(|record| &record.replica == replica && record.phase != MovePhase::Cancelled)
+        .map(|record| record.id)
 }
 
 /// The nodes whose copy of `app`'s volumes a move holds: the source and
@@ -417,6 +431,57 @@ mod view_tests {
         let (_, moves) = node_view(&state, &NodeId("b".into()));
         let heard: Vec<MoveId> = moves.incoming.iter().map(|order| order.id).collect();
         assert_eq!(heard, vec![MoveId(6)]);
+        // Review of #3344: nor does b hear, as a source, of the move that
+        // took the replica away (5): it came back since, and labelling the
+        // old copy would set the live one aside. a hears only of 6.
+        let outgoing = |node: &str| -> Vec<MoveId> {
+            node_view(&state, &NodeId(node.into()))
+                .1
+                .outgoing
+                .iter()
+                .map(|order| order.id)
+                .collect()
+        };
+        assert_eq!(outgoing("b"), Vec::<MoveId>::new());
+        assert_eq!(outgoing("a"), vec![MoveId(6)]);
+    }
+
+    /// Review of #3344: a later move that was cancelled never took the
+    /// replica on, so it doesn't stop the move before it being the latest:
+    /// b still owes the switch of the copy that move brought it.
+    #[test]
+    fn a_cancelled_later_move_leaves_the_move_before_it_the_latest() {
+        let mut state = with_move(MovePhase::Completed);
+        let first = state.moves.records[&MoveId(4)].clone();
+        let cancelled = MoveRecord {
+            id: MoveId(5),
+            source: first.target.clone(),
+            target: NodeId("c".into()),
+            epoch: 3,
+            phase: MovePhase::Cancelled,
+            ..first.clone()
+        };
+        state.moves.records.insert(cancelled.id, cancelled);
+        state.scheduling.insert(
+            first.replica.app.clone(),
+            vec![crate::meat::Placement {
+                node_id: NodeId("b".into()),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+        let (_, moves) = node_view(&state, &NodeId("b".into()));
+        let heard: Vec<MoveId> = moves.incoming.iter().map(|order| order.id).collect();
+        assert_eq!(heard, vec![MoveId(4)]);
+        let (_, source) = node_view(&state, &NodeId("a".into()));
+        assert_eq!(
+            source
+                .outgoing
+                .iter()
+                .map(|order| order.id)
+                .collect::<Vec<_>>(),
+            vec![MoveId(4)]
+        );
     }
 }
 

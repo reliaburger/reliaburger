@@ -48,7 +48,22 @@ class BtrfsAtBoot(unittest.TestCase):
     on 29 December 2026 found a rebooted old home that never came back."""
 
     def fstab_lines(self, path):
-        return [line for line in path.read_text().splitlines() if "btrfs loop" in line and "fstab" in line]
+        return [line for line in path.read_text().splitlines() if "# fstab-entry" in line]
+
+    def test_an_older_entry_is_replaced_not_kept(self):
+        # The soak's line, run on a copy of a node's fstab that has the
+        # entry an older harness wrote: one entry for the mount, the new one.
+        line = self.fstab_lines(SHARED)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            fstab = Path(directory) / "fstab"
+            fstab.write_text("LABEL=root / ext4 defaults 0 1\n"
+                             "/img /mnt/v btrfs loop,x-systemd.before=reliaburger.service 0 0\n")
+            subprocess.run(["bash", "-c", f"image=/img mount=/mnt/v; {line}"], check=True,
+                           env=dict(os.environ, FSTAB=str(fstab)))
+            entries = [entry for entry in fstab.read_text().splitlines() if " /mnt/v btrfs " in entry]
+            self.assertEqual(len(entries), 1, fstab.read_text())
+            self.assertIn("x-systemd.after=systemd-remount-fs.service", entries[0])
+            self.assertIn("LABEL=root / ext4", fstab.read_text())
 
     def test_every_fstab_entry_waits_for_the_root_to_be_writable(self):
         for path in (SHARED, RELEASE / "qualify-failover-recovery.sh"):
