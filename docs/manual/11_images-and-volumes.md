@@ -775,16 +775,20 @@ image = "capture:1"
 [[app.capture.volumes]]
 path = "/dev/capture"
 source = "/srv/capture-devices"
-devices = true    # mount without nosuid,nodev
+holds_devices = true    # mount without nosuid,nodev
 ```
 
-`devices = true` lifts both flags, so a set-uid binary in the directory keeps
-its bit too (it still runs as the app's own user: containers run with
-`noNewPrivileges`). The device cgroup still decides which devices the
+`holds_devices = true` lifts both flags, so a set-uid binary in the
+directory keeps its bit too (it still runs as the app's own user: containers
+run with `noNewPrivileges`). The device cgroup still decides which devices the
 container may open: one outside runc's default set (`/dev/null`, `/dev/zero`
 and the like) needs the `devices` runtime knob naming it as well (see
-`security`). Only a host path may say `devices`: `relish apply` refuses it on
-a managed volume.
+`security`). Only a host path may say `holds_devices`: `relish apply` refuses
+it on a managed volume. The node needs no setting of its own for it:
+`allowed_host_paths` already decides which directories an app may mount, and
+`noNewPrivileges` keeps a set-uid binary inert. A host-path `config_file` is
+always mounted `nosuid,nodev`, with no opt-out: a config file is never a
+device.
 
 `relish lint` and `relish apply --dry-run` accept a `source`, since they can't
 see any node's allowlist; `relish apply` prints a line for each one, reminding

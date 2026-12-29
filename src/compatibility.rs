@@ -771,7 +771,7 @@ pub struct Compatibility {
 /// on disk (state). All under this release's bump.
 ///
 /// Host-path volumes that hold devices (#3336): `VolumeSpec` gains
-/// `devices`, defaulted and left out when false, in every applied config
+/// `holds_devices`, defaulted and left out when false, in every applied config
 /// the council stores (state) and every node's share of an app (protocol).
 /// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
 /// it; under this release's bumps.

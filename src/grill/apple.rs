@@ -860,13 +860,13 @@ mod tests {
 
     /// #3336: Apple Container can't mount `nosuid,nodev`, so it refuses a
     /// host-path volume rather than mount it without them, and takes one
-    /// that says `devices = true`.
+    /// that says `holds_devices = true`.
     #[test]
     fn a_host_path_volume_is_refused_unless_it_holds_devices() {
-        let args = |devices: bool| {
+        let args = |holds_devices: bool| {
             let app: crate::config::app::AppSpec = toml::from_str(&format!(
                 "image = \"example:v1\"\n[[volumes]]\npath = \"/data\"\n\
-                 source = \"/srv/data\"\ndevices = {devices}\n"
+                 source = \"/srv/data\"\nholds_devices = {holds_devices}\n"
             ))
             .unwrap();
             let spec = crate::grill::oci::generate_oci_spec(

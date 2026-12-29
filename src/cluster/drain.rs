@@ -1891,7 +1891,7 @@ mod tests {
             path: "/data".into(),
             source: source.map(Into::into),
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         spec
     }
@@ -2516,7 +2516,7 @@ mod tests {
             path: "/srv".into(),
             source: Some("/srv/cache".into()),
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         assert_eq!(classify(&both, cold), AppDrain::Blocked(Blocker::HostPath));
         assert_eq!(classify(&spec(r#"image = "web:1""#), cold), AppDrain::Moves);

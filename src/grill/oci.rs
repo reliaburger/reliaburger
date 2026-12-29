@@ -822,20 +822,26 @@ fn write_inline_config(path: &Path, content: &str) -> std::io::Result<()> {
 /// opened (#3274, #3336).
 pub const VOLUME_MOUNT_OPTIONS: [&str; 4] = ["bind", "rw", "nosuid", "nodev"];
 
-/// How a host-path volume that says `devices = true` is mounted: its
+/// How a host-path volume that says `holds_devices = true` is mounted: its
 /// device nodes and setuid bits keep their meaning (#3336).
 pub const DEVICE_VOLUME_MOUNT_OPTIONS: [&str; 2] = ["bind", "rw"];
 
 /// The mount options for one volume: [`VOLUME_MOUNT_OPTIONS`], unless it's
-/// a host path that holds devices. Validation refuses `devices` on a
+/// a host path that holds devices. Validation refuses `holds_devices` on a
 /// managed volume; a managed volume that slips through still gets the flags.
 pub fn volume_mount_options(volume: &crate::config::types::VolumeSpec) -> &'static [&'static str] {
-    if volume.devices && volume.source.is_some() {
+    if volume.holds_devices && volume.source.is_some() {
         &DEVICE_VOLUME_MOUNT_OPTIONS
     } else {
         &VOLUME_MOUNT_OPTIONS
     }
 }
+
+/// How a host-path config file (`source` on a `config_file`) is mounted:
+/// read-only, and a device node or set-uid binary swapped in on the node
+/// means nothing in the container. A config file is never a device, so
+/// there's no opt-out (#3336).
+pub const HOST_CONFIG_FILE_MOUNT_OPTIONS: [&str; 4] = ["bind", "ro", "nosuid", "nodev"];
 
 fn build_mounts(
     spec: &AppSpec,
@@ -855,6 +861,11 @@ fn build_mounts(
     // two files with one basename can't collide and a rollout never
     // rewrites the file under a running instance (#701).
     for cf in &spec.config_file {
+        let options: &[&str] = if cf.source.is_some() {
+            &HOST_CONFIG_FILE_MOUNT_OPTIONS
+        } else {
+            &["bind", "ro"]
+        };
         let source = if let Some(ref source_path) = cf.source {
             host_paths.push(PathBuf::from(source_path));
             Some(PathBuf::from(source_path))
@@ -878,7 +889,7 @@ fn build_mounts(
             destination: cf.path.clone(),
             source,
             mount_type: Some("bind".to_string()),
-            options: vec!["bind".to_string(), "ro".to_string()],
+            options: options.iter().map(|option| option.to_string()).collect(),
         });
     }
 
@@ -2519,7 +2530,10 @@ mod tests {
             cf_mount.source,
             Some(PathBuf::from("/host/configs/app.conf"))
         );
-        assert!(cf_mount.options.contains(&"ro".to_string()));
+        // #3336: a host file could be a device node or a set-uid binary
+        // whoever writes to the node put there; it's never meant as one.
+        assert_eq!(cf_mount.options, HOST_CONFIG_FILE_MOUNT_OPTIONS);
+        assert_eq!(cf_mount.options, ["bind", "ro", "nosuid", "nodev"]);
     }
 
     #[test]
@@ -2566,7 +2580,7 @@ mod tests {
             path: PathBuf::from("/data"),
             source: Some(PathBuf::from("/host/data")),
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         let oci = generate_oci_spec(
             "web",
@@ -2595,7 +2609,7 @@ mod tests {
             path: PathBuf::from("/data"),
             source: None,
             size: Some("10Gi".to_string()),
-            devices: false,
+            holds_devices: false,
         });
         let volumes_dir = PathBuf::from("/var/lib/reliaburger/volumes");
         let oci = generate_oci_spec(
@@ -2626,12 +2640,12 @@ mod tests {
     /// #3274, #3336: a volume holds whatever the app, a restored archive,
     /// a moved copy or whatever else writes to a host directory put there,
     /// so a setuid binary or a device node in it means nothing inside the
-    /// container. Only a host-path volume that says `devices = true` is
+    /// container. Only a host-path volume that says `holds_devices = true` is
     /// mounted without the two flags.
     #[test]
     fn every_volume_is_mounted_nosuid_and_nodev_unless_a_host_path_holds_devices() {
         let mut spec = minimal_app();
-        for (path, source, devices) in [
+        for (path, source, holds_devices) in [
             ("/data", None, false),
             ("/logs", Some("/host/logs"), false),
             ("/gpu", Some("/host/gpu"), true),
@@ -2640,7 +2654,7 @@ mod tests {
                 path: PathBuf::from(path),
                 source: source.map(PathBuf::from),
                 size: None,
-                devices,
+                holds_devices,
             });
         }
         let volumes_dir = PathBuf::from("/var/lib/reliaburger/volumes");
@@ -2681,13 +2695,13 @@ mod tests {
             path: PathBuf::from("/data"),
             source: Some(PathBuf::from("/host/data")),
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         spec.volumes.push(VolumeSpec {
             path: PathBuf::from("/logs"),
             source: None,
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         let oci = generate_oci_spec(
             "web",

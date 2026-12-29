@@ -829,7 +829,7 @@ impl Importer<'_> {
                     path: target,
                     source: None,
                     size: None,
-                    devices: false,
+                    holds_devices: false,
                 }),
                 VolumeSource::Named(name) => {
                     self.volume_users
@@ -840,7 +840,7 @@ impl Importer<'_> {
                         path: target,
                         source: None,
                         size: None,
-                        devices: false,
+                        holds_devices: false,
                     });
                 }
                 VolumeSource::Host(path) => {
@@ -859,7 +859,7 @@ impl Importer<'_> {
                         path: target,
                         source: Some(host),
                         size: None,
-                        devices: false,
+                        holds_devices: false,
                     });
                 }
             }

@@ -216,7 +216,7 @@ async fn rootless_host_path_volume_mount_is_nosuid_and_nodev() {
         path: work.destination.clone(),
         source: work.source.clone(),
         size: None,
-        devices: false,
+        holds_devices: false,
     };
     work.options = reliaburger::grill::oci::volume_mount_options(&volume)
         .iter()

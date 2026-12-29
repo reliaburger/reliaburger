@@ -1798,17 +1798,17 @@ image = "capture:1"
 [[app.capture.volumes]]
 path = "/dev/capture"
 source = "/srv/capture-devices"
-devices = true
+holds_devices = true
 ```
 
 On the Rust side that's one more field on `VolumeSpec`, and one function that picks the options:
 
 ```rust
 #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-pub devices: bool,
+pub holds_devices: bool,
 
 pub fn volume_mount_options(volume: &VolumeSpec) -> &'static [&'static str] {
-    if volume.devices && volume.source.is_some() {
+    if volume.holds_devices && volume.source.is_some() {
         &DEVICE_VOLUME_MOUNT_OPTIONS
     } else {
         &VOLUME_MOUNT_OPTIONS
@@ -1818,7 +1818,7 @@ pub fn volume_mount_options(volume: &VolumeSpec) -> &'static [&'static str] {
 
 `#[serde(default)]` lets a config leave the field out, and `skip_serializing_if` leaves it out again when it's `false`. That attribute takes the path of a function from `&bool` to `bool`; `std::ops::Not::not` is the function behind the `!` operator, so it reads "skip when not set". The return type `&'static [&'static str]` is a slice borrowed for the whole program: both arrays are constants, so a reference to either lives forever, and the caller copies out only the strings it needs. The constant lost its `MANAGED_` prefix, since it now covers every volume.
 
-Validation refuses `devices` on a managed volume: that's the one whose contents an app, an archive or a moved copy chose. The function still checks `source` as well, so a spec that skipped validation (an old test fixture, say) gets the flags rather than losing them. The runc test runs the same container twice over a host directory in `/var/tmp` (not `/tmp`, which may be a `nodev` tmpfs, and a container's mount namespace can't clear a flag it inherited): without `devices` the planted device refuses the write, with it the write succeeds. The set-uid `id` answers the app's own uid both times, because `noNewPrivileges` is still on: `devices = true` brings back device nodes, not privilege.
+Validation refuses `holds_devices` on a managed volume: that's the one whose contents an app, an archive or a moved copy chose. The function still checks `source` as well, so a spec that skipped validation (an old test fixture, say) gets the flags rather than losing them. The runc test runs the same container twice over a host directory in `/var/tmp` (not `/tmp`, which may be a `nodev` tmpfs, and a container's mount namespace can't clear a flag it inherited): without `holds_devices` the planted device refuses the write, with it the write succeeds. The set-uid `id` answers the app's own uid both times, because `noNewPrivileges` is still on: `holds_devices = true` brings back device nodes, not privilege. The field isn't called plain `devices` because the runtime knob of that name, a list of device paths, sits a few lines away in the same app config. A host-path `config_file` gets `ro,nosuid,nodev` with no opt-out (a config file is never a device), and the same runc test mounts one whose source is a device node, which the app can't open either time.
 
 Why delete only the spec and not the whole bundle directory? Because the bundle also holds the instance's private overlay upper, and we promised in chapter 5 that a restart of `default__web-0` on the same image keeps its files. Removing the spec keeps that promise and still takes the secret off the disk. It also sidesteps a nasty failure mode: a `remove_dir_all` through a rootfs that is still mounted would happily delete files inside the container's view.
 

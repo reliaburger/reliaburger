@@ -521,7 +521,7 @@ pub struct VolumeSpec {
     /// volume is mounted `nosuid,nodev` in the container (#3274, #3336).
     /// Only a host-path volume may set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub devices: bool,
+    pub holds_devices: bool,
 }
 
 // ---------------------------------------------------------------------------

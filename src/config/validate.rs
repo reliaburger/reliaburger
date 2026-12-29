@@ -716,14 +716,14 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
                 reason: format!("source path {:?} must be absolute", source.display()),
             });
         }
-        // `devices` lifts `nosuid,nodev` from an operator's directory. A
+        // `holds_devices` lifts `nosuid,nodev` from an operator's directory. A
         // managed volume holds what the app, an archive or a moved copy
         // wrote, so it never does (#3336).
-        if vol.devices && vol.source.is_none() {
+        if vol.holds_devices && vol.source.is_none() {
             return Err(ConfigError::InvalidVolume {
                 name: name.to_string(),
                 reason: format!(
-                    "volume {:?} sets devices, which only a host-path volume (with a source) may",
+                    "volume {:?} sets holds_devices, which only a host-path volume (with a source) may",
                     vol.path.display()
                 ),
             });
@@ -3182,7 +3182,7 @@ mod tests {
                     path: PathBuf::from(path),
                     source: None,
                     size: Some("16Mi".into()),
-                    devices: false,
+                    holds_devices: false,
                 })
                 .to_vec();
             assert!(
@@ -3203,7 +3203,7 @@ mod tests {
                 path: PathBuf::from(path),
                 source: None,
                 size: Some("16Mi".into()),
-                devices: false,
+                holds_devices: false,
             })
             .to_vec();
         config_with_app("db", app).validate().unwrap();
@@ -3216,7 +3216,7 @@ mod tests {
             path: PathBuf::from("relative/data"),
             source: None,
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         assert!(matches!(
@@ -3232,7 +3232,7 @@ mod tests {
             path: PathBuf::from("/data"),
             source: Some(PathBuf::from("relative/host/path")),
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         assert!(matches!(
@@ -3250,7 +3250,7 @@ mod tests {
             path: PathBuf::from("/../../../../etc/cron.d"),
             source: None,
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         assert!(matches!(
@@ -3266,20 +3266,20 @@ mod tests {
             path: PathBuf::from("/data"),
             source: Some(PathBuf::from("/host/data")),
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         let config = config_with_app("test", app);
         config.validate().unwrap();
     }
 
-    /// #3336: `devices = true` lifts `nosuid,nodev` from a host directory
+    /// #3336: `holds_devices = true` lifts `nosuid,nodev` from a host directory
     /// the operator allowlisted. A managed volume holds what the app, an
     /// archive or a moved copy wrote, so it can't ask for that.
     #[test]
     fn only_a_host_path_volume_may_hold_devices() {
         let volume = |source: &str| {
             let app: AppSpec = toml::from_str(&format!(
-                "image = \"pg\"\n[[volumes]]\npath = \"/dev-dir\"\n{source}devices = true\n"
+                "image = \"pg\"\n[[volumes]]\npath = \"/dev-dir\"\n{source}holds_devices = true\n"
             ))
             .unwrap();
             config_with_app("test", app).validate()
@@ -3301,7 +3301,7 @@ mod tests {
         let app: AppSpec =
             toml::from_str("image = \"pg\"\n[[volumes]]\npath = \"/data\"\nsource = \"/srv\"\n")
                 .unwrap();
-        assert!(!app.volumes[0].devices);
+        assert!(!app.volumes[0].holds_devices);
         let written = toml::to_string(&app.volumes[0]).unwrap();
         assert!(!written.contains("devices"), "{written}");
     }

@@ -958,8 +958,9 @@ with no configuration:
 - **Host-path volumes mounted `nosuid,nodev` too.** An allowlisted prefix
   often covers more than you looked at, and whatever writes to it from the
   node decides what the container could open. A host-path volume whose
-  directory really holds device nodes says `devices = true`, which mounts it
-  without both flags; a managed volume can't.
+  directory really holds device nodes says `holds_devices = true`, which mounts
+  it without both flags; a managed volume can't. A host-path `config_file` is
+  always mounted `nosuid,nodev`.
 - **Docker's default capability set**, which acts only on what the
   container's own namespaces own. The next section has the details.
 - **Docker's default seccomp filter.** About 370 system calls are allowed

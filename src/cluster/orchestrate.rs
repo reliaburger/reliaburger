@@ -11142,7 +11142,7 @@ image = "web:v1"
             path: "/data".into(),
             source: None,
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         spec
     }
@@ -12258,7 +12258,7 @@ image = "web:v1"
             path: "/data".into(),
             source: Some("/srv/data".into()),
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         spec
     }
@@ -16214,7 +16214,7 @@ mod revalidation_in_place {
             path: "/data".into(),
             source: None,
             size: None,
-            devices: false,
+            holds_devices: false,
         });
         spec
     }
