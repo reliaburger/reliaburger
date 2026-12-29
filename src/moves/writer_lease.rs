@@ -2230,6 +2230,52 @@ mod tests {
         assert!(book.renewals().is_empty());
     }
 
+    /// Spike F1's m3, in the product's book and owner: a renewal sent at
+    /// 10 s, whose grant is held up past the whole silence and lands at
+    /// 150 s, the instant the home is back in touch and before it has
+    /// heard of the failover (its book still places it). The lease runs
+    /// from the send, so the grant extends it only to 70 s, already past:
+    /// nothing may start, and the owner that takes the extension kills at
+    /// once. The `failover-recovery` profile's `late-grant` scenario does
+    /// the same to a real Bun with `SIGSTOP`.
+    #[test]
+    fn a_grant_that_lands_after_the_whole_silence_starts_nothing() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 2)]), 0);
+        assert_eq!(
+            book.grant(&replica(0), 2, 0),
+            Some(at(2, LEASE.as_nanos() as u64))
+        );
+        let mut owner = OwnerLease::new(at(2, LEASE.as_nanos() as u64));
+        let back = 150 * SECOND;
+        assert_eq!(owner.verdict(back), OwnerVerdict::Kill);
+
+        let late = WriterRenewAnswer {
+            granted: vec![grant_at(2)],
+            refused: vec![],
+            recovery_epoch: 0,
+        };
+        let pushes = book.apply(&late, 10 * SECOND);
+        assert_eq!(
+            pushes,
+            vec![LeasePush::Extend {
+                replica: replica(0),
+                lease: at(2, 70 * SECOND)
+            }]
+        );
+        assert!(!book.all_leased(back));
+        assert!(matches!(
+            book.start_lease(&replica(0), back),
+            Err(StartRefusal::NoLease { .. })
+        ));
+        for push in pushes {
+            if let LeasePush::Extend { lease, .. } = push {
+                assert_eq!(owner.extend(lease), Ok(70 * SECOND));
+            }
+        }
+        assert_eq!(owner.verdict(back), OwnerVerdict::Kill);
+    }
+
     #[test]
     fn an_answer_extends_grants_and_revokes_only_a_failover() {
         let book = LeaseBook::default();

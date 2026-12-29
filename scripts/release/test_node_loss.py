@@ -38,6 +38,27 @@ def summarise(text):
     return result.stdout
 
 
+class BtrfsAtBoot(unittest.TestCase):
+    """The loop-mounted Btrfs volumes come back writable after a power cut.
+
+    A mount that systemd starts before the root filesystem is remounted
+    read-write opens its loop file read-only, so the whole filesystem comes
+    up `ro` and Bun can't start on it ("cannot retire artifacts ...:
+    Read-only file system"): the failover-recovery profile's first power-off
+    on 29 December 2026 found a rebooted old home that never came back."""
+
+    def fstab_lines(self, path):
+        return [line for line in path.read_text().splitlines() if "btrfs loop" in line and "fstab" in line]
+
+    def test_every_fstab_entry_waits_for_the_root_to_be_writable(self):
+        for path in (SHARED, RELEASE / "qualify-failover-recovery.sh"):
+            lines = self.fstab_lines(path)
+            self.assertTrue(lines, path)
+            for line in lines:
+                self.assertIn("x-systemd.after=systemd-remount-fs.service", line, path)
+                self.assertIn("x-systemd.before=reliaburger.service", line, path)
+
+
 class Summary(unittest.TestCase):
     def test_one_writer_then_another_after_a_failover_is_two_runs_and_no_problem(self):
         text = ledger((1, 100, BOOT_A, "r1", 1000), (101, 150, BOOT_B, "r2", 1300))

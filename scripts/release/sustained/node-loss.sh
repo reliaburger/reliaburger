@@ -53,7 +53,7 @@ if ! findmnt -n -t btrfs "$mount" > /dev/null; then
     mkdir -p "$mount"
     # Mounted before Bun starts at every boot, and Bun won't start without it.
     grep -q " $mount btrfs " /etc/fstab \
-        || echo "$image $mount btrfs loop,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0" >> /etc/fstab
+        || echo "$image $mount btrfs loop,x-systemd.after=systemd-remount-fs.service,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0" >> /etc/fstab
     systemctl daemon-reload
     mount "$mount"
 fi

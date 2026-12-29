@@ -1,0 +1,353 @@
+"""The failover-recovery profile (#2114, the 0.4.2 plan's gate row
+"`failover-recovery` profile"): its scenarios and its checks, without a
+cluster.
+
+qualify-failover-recovery.sh breaks a three-node quickstart cluster in one
+way per scenario while a standby-protected app writes its ledger, and
+writes one JSON line per scenario; failover_recovery.py judges each line
+from the ledger, the failover record and what the cluster said."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+import failover_recovery as profile
+from test_node_loss import BOOT_A, BOOT_B, ledger, summarise
+
+RELEASE = Path(__file__).resolve().parent
+REPOSITORY = RELEASE.parent.parent
+SCRIPT = RELEASE / "qualify-failover-recovery.sh"
+NOW = 1_790_000_000
+BOOT_A_AGAIN = "c" * 36
+
+CUT_AT = NOW + 600          # the fault began
+TAKEN = CUT_AT - 50         # the cut the standby holds was taken 50 s before
+DECIDED = CUT_AT + 130      # the leader decided
+
+
+def move(decided=DECIDED, taken=TAKEN, move_id=7, phase="completed", dead_for=124):
+    return {"id": move_id, "mode": "failover", "source": "n1", "target": "n3", "phase": phase,
+            "replica": {"app": {"name": profile.APP, "namespace": "default"}, "ordinal": 0},
+            "requested_at_unix_ms": decided * 1000,
+            "failover": {"cut": {"name": "g1-9", "taken_at_unix_ms": taken * 1000},
+                         "cut_age_ms": (decided - taken) * 1000, "max_loss_ms": 120_000, "automatic": True,
+                         "generation": 1, "home_dead_for_ms": dead_for * 1000}}
+
+
+def new_home_ledger(old_last_t=TAKEN, new_first_t=DECIDED + 20, new_boot=BOOT_B):
+    """The old home's writes up to the cut (one a second from NOW), then the
+    new home's from where the cut ended."""
+    last = old_last_t - NOW + 1
+    return summarise(ledger((1, last, BOOT_A, "r1", NOW), (last + 1, last + 60, new_boot, "r2", new_first_t)))
+
+
+def old_copy(last_t=CUT_AT, boot=BOOT_A):
+    """The copy the old home kept aside: its writes up to LAST_T."""
+    return summarise(ledger((1, last_t - NOW + 1, boot, "r1", NOW)))
+
+
+TOMBSTONE = f"/v/default/{profile.APP}/data.move-tombstone-m7-e0/ledger"
+
+
+def record(scenario="power-off", **fields):
+    entry = dict(scenario=scenario, t=NOW, home="n1", standby="n3", bystander="n2", leader="n2", cut_at=CUT_AT,
+                 pre={"seq": TAKEN - NOW - 20, "t": TAKEN - 20}, serving_after=170, rejoined_after=90,
+                 serving_end=["n3"], boots={"n1": BOOT_A, "n3": BOOT_B, "n1+": BOOT_A_AGAIN},
+                 move=move(), failovers=1, ledger=new_home_ledger(), copies={TOMBSTONE: old_copy()},
+                 fault={"kind": "power-off", "node": "n1", "at": CUT_AT})
+    entry.update(fields)
+    return entry
+
+
+class Catalogue(unittest.TestCase):
+    def test_the_profile_covers_what_the_plan_and_the_spike_ask_for(self):
+        names = [scenario["name"] for scenario in profile.SCENARIOS]
+        # The plan's gate row: Bun crashes at each phase, a leader change,
+        # the zombie home, the home returning mid-failover; spike F1's m3: a
+        # grant landing late.
+        for name in ("power-off", "standby-crash-waiting", "standby-crash-activating", "leader-crash-waiting",
+                     "leader-crash-committing", "new-home-crash-serving", "old-home-crash-rejoining",
+                     "home-returns-waiting", "home-returns-committing", "zombie-partitioned",
+                     "zombie-hung-bun", "late-grant"):
+            self.assertIn(name, names)
+        self.assertEqual(len(names), len(set(names)))
+        for scenario in profile.SCENARIOS:
+            self.assertTrue(scenario["proves"].strip(), scenario["name"])
+            self.assertIn(scenario["fault"], profile.FAULTS, scenario["name"])
+
+    def test_the_lease_constants_are_the_products(self):
+        source = (REPOSITORY / "src" / "moves" / "writer_lease.rs").read_text()
+
+        def seconds(name):
+            found = re.search(rf"pub const {name}: Duration = Duration::from_secs\((\d+)\);", source)
+            self.assertIsNotNone(found, name)
+            return int(found.group(1))
+
+        self.assertEqual(profile.LEASE, seconds("LEASE"))
+        self.assertEqual(profile.FAILOVER_AFTER, seconds("FAILOVER_AFTER"))
+        self.assertEqual(profile.SILENCE, seconds("LEASE") + seconds("MARGIN"))
+
+    def test_the_script_runs_every_scenario_the_checker_knows_and_no_other(self):
+        text = SCRIPT.read_text()
+        found = re.findall(r"^scenario_([a-z_]+)\(\)", text, flags=re.MULTILINE)
+        self.assertEqual(sorted(name.replace("_", "-") for name in found),
+                         sorted(scenario["name"] for scenario in profile.SCENARIOS))
+
+    def test_the_script_is_valid_bash_and_explains_itself(self):
+        subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
+        result = subprocess.run(["bash", str(SCRIPT), "--help"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("failover-recovery", result.stdout)
+
+    def test_the_script_refuses_an_unknown_scenario_before_it_builds_anything(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(["bash", str(SCRIPT), "--record", f"{directory}/r.md", "--only", "nonsense"],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unknown scenario nonsense", result.stderr)
+
+
+class Failovers(unittest.TestCase):
+    def test_a_failover_within_every_bound_passes(self):
+        self.assertEqual(profile.problems(record()), [])
+
+    def test_two_serving_copies_at_the_end_fail(self):
+        problems = profile.problems(record(serving_end=["n1", "n3"]))
+        self.assertTrue(any("served from 2 nodes" in problem for problem in problems), problems)
+
+    def test_no_serving_copy_at_the_end_fails(self):
+        problems = profile.problems(record(serving_end=[]))
+        self.assertTrue(any("served from 0 nodes" in problem for problem in problems), problems)
+
+    def test_a_second_failover_of_the_same_loss_fails(self):
+        problems = profile.problems(record(failovers=2))
+        self.assertTrue(any("2 failovers" in problem for problem in problems), problems)
+
+    def test_interleaved_writers_fail(self):
+        text = summarise(ledger((1, 550, BOOT_A, "r1", NOW), (551, 560, BOOT_B, "r2", DECIDED + 20),
+                                (561, 570, BOOT_A, "r1", DECIDED + 30)))
+        problems = profile.problems(record(ledger=text))
+        self.assertTrue(any("two writers" in problem for problem in problems), problems)
+
+    def test_a_loss_past_max_loss_fails(self):
+        problems = profile.problems(record(ledger=new_home_ledger(old_last_t=CUT_AT - 200),
+                                           move=move(taken=CUT_AT - 200)))
+        self.assertTrue(any("past the app's 120 s max_loss" in problem for problem in problems), problems)
+
+    def test_a_copy_kept_aside_with_a_write_after_the_decision_fails(self):
+        problems = profile.problems(record(copies={TOMBSTONE: old_copy(last_t=DECIDED + 10)}))
+        self.assertTrue(any("two writers" in problem for problem in problems), problems)
+
+    def test_an_old_home_that_never_rejoins_fails(self):
+        problems = profile.problems(record(rejoined_after=None))
+        self.assertTrue(any("didn't come back as the standby" in problem for problem in problems), problems)
+
+    def test_the_problems_name_the_profiles_app(self):
+        problems = profile.problems(record(serving_after=None))
+        self.assertTrue(any(profile.APP in problem for problem in problems), problems)
+        self.assertFalse(any("soak-standby" in problem for problem in problems), problems)
+
+
+class Phases(unittest.TestCase):
+    def test_a_crash_that_landed_in_its_phase_passes(self):
+        entry = record("standby-crash-activating",
+                       fault={"kind": "bun-kill", "node": "n3", "at": DECIDED + 1,
+                              "phase": "activation-authorised"})
+        self.assertEqual(profile.problems(entry), [])
+
+    def test_a_crash_that_missed_its_phase_says_so(self):
+        entry = record("standby-crash-activating",
+                       fault={"kind": "bun-kill", "node": "n3", "at": DECIDED + 40, "phase": "completed"})
+        problems = profile.problems(entry)
+        self.assertTrue(any("missed its phase" in problem and "completed" in problem for problem in problems),
+                        problems)
+
+    def test_a_crash_while_the_leader_waits_must_land_before_the_decision(self):
+        entry = record("standby-crash-waiting", fault={"kind": "bun-kill", "node": "n3", "at": DECIDED + 3})
+        problems = profile.problems(entry)
+        self.assertTrue(any("missed its phase" in problem for problem in problems), problems)
+        entry = record("standby-crash-waiting", fault={"kind": "bun-kill", "node": "n3", "at": CUT_AT + 60})
+        self.assertEqual(profile.problems(entry), [])
+
+    def test_a_new_leader_counts_the_whole_wait_from_its_own_takeover(self):
+        kill = CUT_AT + 100
+        # The decision came 120 s after the kill, with the new leader's own
+        # count: the wait started again.
+        ok = record("leader-crash-waiting", leader="n2", serving_after=260,
+                    fault={"kind": "bun-kill", "node": "n2", "at": kill},
+                    move=move(decided=kill + 124, dead_for=122), ledger=new_home_ledger(new_first_t=kill + 140))
+        self.assertEqual(profile.problems(ok), [])
+        # One that trusted the old leader's count decided too soon.
+        early = record("leader-crash-waiting", leader="n2",
+                       fault={"kind": "bun-kill", "node": "n2", "at": kill},
+                       move=move(decided=kill + 30), ledger=new_home_ledger(new_first_t=kill + 50))
+        problems = profile.problems(early)
+        self.assertTrue(any("trusted a silence it didn't see" in problem for problem in problems), problems)
+
+    def test_a_leader_crash_while_committing_must_land_on_the_record(self):
+        entry = record("leader-crash-committing", fault={"kind": "bun-kill", "node": "n2", "at": DECIDED + 1,
+                                                         "phase": "active"})
+        self.assertEqual(profile.problems(entry), [])
+
+    def test_a_crash_of_the_old_home_while_rejoining_needs_the_rejoin_in_flight(self):
+        entry = record("old-home-crash-rejoining",
+                       fault={"kind": "bun-kill", "node": "n1", "at": DECIDED + 200, "phase": "seeding"})
+        self.assertEqual(profile.problems(entry), [])
+        entry = record("old-home-crash-rejoining",
+                       fault={"kind": "bun-kill", "node": "n1", "at": DECIDED + 200, "phase": "current"})
+        problems = profile.problems(entry)
+        self.assertTrue(any("missed its phase" in problem for problem in problems), problems)
+
+
+class HomeReturns(unittest.TestCase):
+    def test_a_home_back_before_failover_after_keeps_its_app_and_nothing_fails_over(self):
+        text = summarise(ledger((1, 600, BOOT_A, "r1", NOW), (601, 700, BOOT_A_AGAIN, "r2", CUT_AT + 50)))
+        entry = record("home-returns-waiting", move=None, failovers=0, serving_end=["n1"], ledger=text,
+                       copies={}, rejoined_after=None, serving_after=50)
+        self.assertEqual(profile.problems(entry), [])
+
+    def test_failing_over_a_home_that_came_back_in_time_fails(self):
+        entry = record("home-returns-waiting", failovers=1)
+        problems = profile.problems(entry)
+        self.assertTrue(any("failed over a home that was back" in problem for problem in problems), problems)
+
+    def test_an_old_home_back_mid_failover_never_runs_the_app_again(self):
+        entry = record("home-returns-committing",
+                       fault={"kind": "power-on", "node": "n1", "at": DECIDED + 1, "phase": "activation-authorised"})
+        self.assertEqual(profile.problems(entry), [])
+        text = new_home_ledger() + ""
+        restarted = summarise(ledger((1, 551, BOOT_A, "r1", NOW), (552, 560, BOOT_A_AGAIN, "r3", DECIDED + 10),
+                                     (561, 600, BOOT_B, "r2", DECIDED + 25)))
+        entry = record("home-returns-committing", ledger=restarted,
+                       fault={"kind": "power-on", "node": "n1", "at": DECIDED + 1, "phase": "activation-authorised"})
+        problems = profile.problems(entry)
+        self.assertTrue(any("ran the app again after it came back" in problem for problem in problems), problems)
+        self.assertEqual(text.count("RUN"), 2)
+
+
+class Zombies(unittest.TestCase):
+    def zombie(self, scenario="zombie-partitioned", old_last_t=CUT_AT + 52, decided=DECIDED, **fields):
+        entry = record(scenario, fault={"kind": "partition", "node": "n1", "at": CUT_AT},
+                       move=move(decided=decided), copies={TOMBSTONE: old_copy(last_t=old_last_t)})
+        entry.update(fields)
+        return entry
+
+    def test_a_zombie_that_stops_by_its_lease_passes(self):
+        self.assertEqual(profile.problems(self.zombie()), [])
+        self.assertEqual(profile.problems(self.zombie("zombie-hung-bun")), [])
+
+    def test_a_zombie_that_writes_past_its_lease_fails_even_before_the_failover(self):
+        problems = profile.problems(self.zombie(old_last_t=CUT_AT + profile.LEASE + 20))
+        self.assertTrue(any("past its writer lease" in problem for problem in problems), problems)
+
+    def test_a_failover_before_the_lease_and_margin_ran_out_fails(self):
+        problems = profile.problems(self.zombie(decided=CUT_AT + 70, old_last_t=CUT_AT + 50,
+                                                ledger=new_home_ledger(new_first_t=CUT_AT + 75)))
+        self.assertTrue(any("before the lease and its margin" in problem for problem in problems), problems)
+
+    def test_a_zombies_last_write_is_read_from_its_live_copy_too(self):
+        live = f"/v/default/{profile.APP}/data/ledger"
+        problems = profile.problems(self.zombie(copies={live: old_copy(last_t=CUT_AT + 90)}))
+        self.assertTrue(any("past its writer lease" in problem for problem in problems), problems)
+
+    def test_a_zombie_whose_writes_cant_be_read_fails(self):
+        problems = profile.problems(self.zombie(copies={}))
+        self.assertTrue(any("no copy of the old home's" in problem for problem in problems), problems)
+
+
+class LateGrant(unittest.TestCase):
+    def late(self, **fields):
+        entry = record("late-grant", fault={"kind": "freeze", "node": "n1", "at": CUT_AT, "in_flight": True,
+                                            "resumed_at": DECIDED + 2},
+                       copies={TOMBSTONE: old_copy(last_t=CUT_AT + 50)})
+        entry.update(fields)
+        return entry
+
+    def test_a_grant_that_lands_after_the_failover_restarts_nothing(self):
+        self.assertEqual(profile.problems(self.late()), [])
+
+    def test_a_home_that_writes_again_once_its_bun_resumes_fails(self):
+        problems = profile.problems(self.late(copies={TOMBSTONE: summarise(
+            ledger((1, 650, BOOT_A, "r1", NOW), (651, 660, BOOT_A, "r9", DECIDED + 5)))}))
+        self.assertTrue(any("past its writer lease" in problem for problem in problems), problems)
+
+    def test_no_renewal_in_flight_is_a_note_not_a_failure(self):
+        entry = self.late(fault={"kind": "freeze", "node": "n1", "at": CUT_AT, "in_flight": False,
+                                 "resumed_at": DECIDED + 2})
+        self.assertEqual(profile.problems(entry), [])
+        self.assertTrue(any("no renewal" in note for note in profile.notes(entry)), profile.notes(entry))
+
+    def test_a_home_resumed_before_the_failover_missed_its_phase(self):
+        entry = self.late(fault={"kind": "freeze", "node": "n1", "at": CUT_AT, "in_flight": True,
+                                 "resumed_at": DECIDED - 10})
+        problems = profile.problems(entry)
+        self.assertTrue(any("missed its phase" in problem for problem in problems), problems)
+
+
+class Verdicts(unittest.TestCase):
+    def test_judge_reads_one_line_per_scenario_and_says_pass_or_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scenarios.jsonl"
+            path.write_text(json.dumps(record()) + "\n" + json.dumps(record("zombie-partitioned", failovers=2))
+                            + "\nnot json\n")
+            result = subprocess.run(["python3", str(RELEASE / "failover_recovery.py"), "judge", str(path)],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        lines = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([(line["scenario"], line["verdict"]) for line in lines],
+                         [("power-off", "PASS"), ("zombie-partitioned", "FAIL")])
+        self.assertIn("2 failovers", lines[1]["detail"])
+
+    def test_an_unknown_scenario_fails(self):
+        self.assertIn("unknown scenario", profile.problems(record("made-up"))[0])
+
+    def test_a_scenario_that_errored_fails_with_its_reason(self):
+        self.assertEqual(profile.problems({"scenario": "power-off", "error": "no current copy"}),
+                         ["the scenario couldn't run: no current copy"])
+
+    def test_the_copies_on_a_node_are_split_by_path(self):
+        text = f"@@ /v/a/ledger\nLINES 0 TORN 0 GAPS 0 DUPS 0\n@@ {TOMBSTONE}\nLINES 1 TORN 0 GAPS 0 DUPS 0\n"
+        self.assertEqual(sorted(profile.parse_copies(text)), ["/v/a/ledger", TOMBSTONE])
+
+
+class Readers(unittest.TestCase):
+    def run_helper(self, *arguments, document=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "document.json"
+            path.write_text(json.dumps(document))
+            return subprocess.run(["python3", str(RELEASE / "failover_recovery.py"),
+                                   *[str(path) if argument == "FILE" else argument for argument in arguments]],
+                                  capture_output=True, text=True)
+
+    def test_the_leader_is_the_one_node_that_says_so(self):
+        nodes = [{"node_id": "n1", "is_leader": False}, {"node_id": "n2", "is_leader": True}]
+        self.assertEqual(self.run_helper("leader", "FILE", document=nodes).stdout.strip(), "n2")
+        self.assertEqual(self.run_helper("leader", "FILE", document=[{"node_id": "n1"}]).returncode, 1)
+
+    def test_the_apps_failovers_since_a_moment_are_picked_out(self):
+        moves = {"moves": [move(decided=NOW - 10, move_id=1), move(decided=NOW + 10, move_id=2),
+                           dict(move(decided=NOW + 20, move_id=3),
+                                replica={"app": {"name": "other", "namespace": "default"}, "ordinal": 0})]}
+        found = self.run_helper("failover", "FILE", str(NOW * 1000), document=moves)
+        self.assertEqual(json.loads(found.stdout)["id"], 2)
+        self.assertEqual(self.run_helper("failovers", "FILE", str(NOW * 1000), document=moves).stdout.strip(), "1")
+        self.assertEqual(self.run_helper("failover", "FILE", str((NOW + 60) * 1000), document=moves).stdout.strip(),
+                         "null")
+
+    def test_the_serving_nodes_leave_out_the_ones_named(self):
+        instances = [{"node": "n1", "app_name": profile.APP, "state": "running"},
+                     {"node": "n3", "app_name": profile.APP, "state": "ready"},
+                     {"node": "n2", "app_name": profile.APP, "state": "starting"},
+                     {"node": "n2", "app_name": "other", "state": "running"}]
+        self.assertEqual(self.run_helper("serving", "FILE", document=instances).stdout.strip(), "n1 n3")
+        self.assertEqual(self.run_helper("serving", "FILE", "n1", document=instances).stdout.strip(), "n3")
+
+    def test_the_apps_standby_is_read_by_its_name(self):
+        rows = [{"app": profile.APP, "namespace": "default", "standby": {"node": "n3", "state": "current"}}]
+        self.assertEqual(json.loads(self.run_helper("standby", "FILE", document=rows).stdout)["node"], "n3")
+
+
+if __name__ == "__main__":
+    unittest.main()

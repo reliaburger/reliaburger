@@ -2864,3 +2864,112 @@ file, mounted from `/etc/fstab` before Bun starts at every boot
 (`x-systemd.required-by=reliaburger.service`, so Bun can't start on the bare
 directory underneath and find every volume empty), and node 2 keeps ext4 so
 the soak's original writer still covers loop volumes.
+
+## Breaking the failover on purpose
+
+The soak's failover lane cuts the power and waits. That's the easy case: the
+home is gone, cleanly, and everything else keeps running. The failures that
+break failover systems are the ones in between. A process dies halfway
+through the one step that mattered. A leader changes while it's counting. A
+node that everyone has written off is still alive, and still writing. The
+0.4.2 plan asked for a profile that does those on purpose, in the shape of
+0.4.1's planned `move-recovery`: Bun killed at each phase, a leader change,
+the zombie home, and the home coming back mid-failover. Spike F1 added one
+more, its mutant m3: a grant delayed past the whole silence, landing on a
+home the instant it's back in touch.
+
+### Why a script, not `relish test --chaos`
+
+The obvious home for it was `relish test --chaos --profile
+failover-recovery`, next to the chaos scenarios from
+[chapter 8](08-breaking-things-on-purpose.md). We didn't put it there,
+because that suite can't do any of the faults it needs. It works through
+Bun's own API, under the cluster's test policy, and that's the point of it:
+a cluster can say which faults it accepts. But Bun can't `kill -9` itself
+at a moment chosen from outside, it can't power off its own VM, and
+Smoker's `node-kill` doesn't kill anything. It closes the node's gossip and
+Raft transports and leaves Bun running, so the home's writer-lease renewals,
+which go over HTTPS to the leader, keep arriving. A home that renews its
+lease is never failed over. That's the right answer for a node that's
+still talking to the leader, and the wrong fault for this profile.
+
+So `scripts/release/qualify-failover-recovery.sh` is a release lane, like
+the clean-machine restore before it. It builds its own three-node
+quickstart cluster, gives nodes 1 and 3 Btrfs volumes, and runs
+`failover-ledger`, the soak's ledger writer under another name, with a
+standby. It has a shell on every VM, so every fault is the real thing:
+
+| Fault | How |
+|---|---|
+| Bun crashes | `kill -9` of `reliaburger.service`'s main process. `KillMode=process` keeps the containers, and systemd restarts Bun, as after a real crash |
+| Power cut | `limactl stop --force` |
+| Partition | an nftables table on the home that drops everything to and from its two peers, leaving the Mac's own connections alone |
+| Hung Bun | `SIGSTOP` |
+| Late answer | `tc` netem holding the home's traffic to the leader's API back 1.5 s |
+
+`failover_recovery.py` lists the twelve scenarios and says what each one
+proves, and it judges what the script records. The scenarios run back to
+back on one cluster, each from wherever the last one left the app, so the
+home and the standby swap sides as it goes.
+
+### Twelve ways to break one failover
+
+The phases are few, because the failover is one Raft entry. Before it, the
+leader waits: two minutes of gossip calling the home dead, 80 seconds of
+silence. Then the entry commits, the standby makes its cut the live volume
+and starts the app, and the record runs through `active` to `completed`.
+Then the old home comes back and becomes the standby. A crash can land in
+each, on each node that has a part in it:
+
+- **`standby-crash-waiting` and `standby-crash-activating`.** The standby's
+  Bun dies while the leader waits, and again the moment the record
+  appears, mid-activation. The activation is built to finish after a crash
+  from its receipt, and a new home never starts on an empty volume; this is
+  where that gets tested with a real process and real Btrfs.
+- **`leader-crash-waiting`.** A leader change mid-failover: the leader's
+  Bun dies 100 seconds into the wait, 20 seconds before it would have
+  decided. Spike F1's m4 says a new leader must not trust a silence it
+  didn't see, so the check is a number: the failover must come at least
+  `failover_after` after the crash. A leader that carried the old count
+  over would decide within seconds.
+- **`leader-crash-committing`.** The leader dies the moment its entry is in
+  the log, before it learns the outcome. The next leader reads the entry and
+  writes no second one: the scenario counts the app's failover records.
+- **`new-home-crash-serving` and `old-home-crash-rejoining`.** After the
+  decision, the crash moves to the nodes doing the work: the new home once
+  it serves, and the old home while it's being made the standby again.
+- **`home-returns-waiting` and `home-returns-committing`.** The home comes
+  back 30 seconds into the wait, when nothing should fail over, and again
+  the instant the failover commits, when its placement checkpoint still
+  names it and it must not start the app.
+- **`zombie-partitioned` and `zombie-hung-bun`.** The home is cut off with
+  its container running, once with its Bun alive and once with its Bun hung
+  as well. Here the ledger earns its keep: the old home's own copy, read
+  from its disk while it's still cut off and again from the copy it keeps
+  aside, must hold no write later than 60 seconds after the cut. The lease
+  ran from a renewal sent before the cut, so that's its longest life.
+- **`late-grant`.** Spike F1's m3. The home's renewals are held back
+  1.5 seconds, Bun is frozen, and `ss` is asked whether Bun's connection to
+  the leader has sent data more recently than it received any: if so, a
+  request was in flight when it froze, and its answer is now sitting in
+  the socket. Bun stays frozen through the whole failover and wakes the
+  moment the record appears, before it can have heard of the new placement.
+  The answer it reads first was sent more than two minutes ago. Because the
+  lease runs from the send, that grant has already expired, and nothing
+  restarts. `ss` can't tell a renewal from any other request, and tokio may
+  poll the request's two-second timeout before the answer, so the record
+  says whether a request was caught in flight, and the deterministic half
+  of the check is a unit test on the product's own book and owner,
+  `a_grant_that_lands_after_the_whole_silence_starts_nothing`.
+
+Every scenario that fails over is then judged the way the soak's lane
+judges one, by the same function: served again within its bound, the loss
+by the ledger within `max_loss` and within what the record names, every line
+written before the cut present on the new home, no write in a copy kept
+aside after the decision, and the old home the standby again. On top of
+that, exactly one node writes at the end (read from the ledgers' newest
+lines, not from the reports, because a partitioned node's last report still
+says `running`), exactly one failover per loss, and the fault landed where
+its scenario says. A crash meant for the activation that found the record
+already `completed` missed its phase, and fails rather than passing a test
+it never ran.
