@@ -981,7 +981,10 @@ relish snapshot restore db --from s3://backups/volumes --to node-2 --node-is-off
 ```
 
 `--node-is-off` must name the app's home, and is refused for a node gossip
-still sees. The record keeps the statement (`restore.home_off`), and the
+still sees. The leader goes on once gossip has called the home dead for 30
+seconds, so a restore you start sooner than that after the home died waits
+out the rest in `requested`; after that, the target takes it within a couple
+of seconds. The record keeps the statement (`restore.home_off`), and the
 audit trail and the timeline name it. The restore then goes on without the
 home's fence and releases the dead home without a decommission; if the node
 comes back, it finds the app's home elsewhere and stops it. Either way, the
@@ -1022,7 +1025,12 @@ for, or that fills it (`no_space`); one that won't unpack (`unpack_failed`); a
 target with no master key (`no_master_key`); and a store URL the target won't
 open (`invalid_source`). For a damaged or tampered archive the reason suggests
 naming an older one with `--archive`. An object store that doesn't answer is
-tried again.
+tried again, from zero, up to five attempts in all, as for any move; the
+sixth cancels the restore with a reason that names the store (`the restore
+of default/db-0's volumes from s3://backups/volumes started again 5 times,
+...`). Check that the store answers from the target, then run the restore
+again. While it copies, `relish move status` counts what it has written in
+bytes and in files, directories and links, as a move's copy does.
 
 A snapshot counts as exported only once its archive and manifest are stored
 and its receipt is written, so a power cut or a restart mid-upload just means

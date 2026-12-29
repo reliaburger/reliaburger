@@ -427,6 +427,13 @@ pub fn render(inspection: &Inspection) -> String {
                 if let Some(standby) = &app.standby {
                     let _ = writeln!(out, "  Standby:   {}", standby.describe());
                 }
+                // #3309: a recovered council's hold, while it keeps the app
+                // from starting.
+                if !app.volume_held_on.is_empty()
+                    && running < usize::try_from(app.desired_replicas).unwrap_or(usize::MAX)
+                {
+                    let _ = writeln!(out, "  Held:      {}", held_after_recovery(app));
+                }
                 for replicas in &unseen {
                     let _ = writeln!(out, "  Unknown:   {}", replicas.describe());
                 }
@@ -481,6 +488,28 @@ pub fn render(inspection: &Inspection) -> String {
         out.push('\n');
     }
     out
+}
+
+/// What `relish inspect` says of an app a council recovery holds (#3309),
+/// with the two ways to start it.
+fn held_after_recovery(app: &DesiredAppEvidence) -> String {
+    let nodes = app.volume_held_on.join(", ");
+    let target = app.volume_held_on.first().map_or("NODE", String::as_str);
+    let (stop_ns, restore_ns) = if app.namespace == "default" {
+        (String::new(), String::new())
+    } else {
+        (
+            format!(" --namespace {}", app.namespace),
+            format!(" -n {}", app.namespace),
+        )
+    };
+    let name = &app.app;
+    format!(
+        "after the council recovery, {nodes} starts it only on the volume it had there; \
+         restore it (relish stop {name}{stop_ns}, then relish snapshot restore \
+         {name}{restore_ns} --from URL --to {target}, then relish apply), or start it empty \
+         (relish stop {name}{stop_ns}, then relish apply)"
+    )
 }
 
 /// What losing a node would do to the app in `namespace` (#631): a line
@@ -616,6 +645,7 @@ mod tests {
                 .map(|(node, count)| (node.to_string(), *count))
                 .collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -1101,6 +1131,36 @@ mod tests {
             output.contains(
                 "  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m); the app wouldn't \
                  fit there today\n"
+            ),
+            "{output}"
+        );
+    }
+
+    /// #3309: a volume app a council recovery holds says why it isn't
+    /// running, and the two ways out.
+    #[test]
+    fn a_volume_app_held_after_a_recovery_says_why_and_how_to_start_it() {
+        let inspection = Inspection {
+            name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
+            desired: Ok(vec![DesiredAppEvidence {
+                volume_held_on: vec!["node-01".to_string()],
+                ..desired(1, &[("node-01", 1)])
+            }]),
+            nodes: vec![NodeReport {
+                node: "node-01".to_string(),
+                answer: NodeAnswer::Answered(Vec::new()),
+            }],
+            resilience: None,
+        };
+
+        let output = render(&inspection);
+        assert!(
+            output.contains(
+                "  Held:      after the council recovery, node-01 starts it only on the volume \
+                 it had there; restore it (relish stop hello, then relish snapshot restore \
+                 hello --from URL --to node-01, then relish apply), or start it empty \
+                 (relish stop hello, then relish apply)\n"
             ),
             "{output}"
         );

@@ -618,8 +618,8 @@ pub struct Compatibility {
 /// `RecoveryHold` in the renewal's answer. A 0.4.1 node can't apply the
 /// new entry or read the new refusal; both sit under this release's bump.
 /// Renewals carry the council's recovery epoch (#3294): `WriterRenewRequest`
-/// gains `recovery_epoch` (defaulted), `WriterRenewAnswer` a required
-/// `recovery_epoch`, and `WriterRefusal` gains `OlderCouncil`; the workload
+/// and `WriterRenewAnswer` gain a required `recovery_epoch` (#3313 made
+/// the request's required too), and `WriterRefusal` gains `OlderCouncil`; the workload
 /// owner's `lease` request gains `recovery_epoch` (defaulted) and its
 /// command line `--writer-lease-recovery-epoch`. A 0.4.1 node can't read
 /// the new answer; this rides on the release's protocol bump (65 -> 66).
@@ -630,6 +630,10 @@ pub struct Compatibility {
 /// `Unschedulable`. A 0.4.1 leader can't decode a 0.4.2 node's capability
 /// report, and a 0.4.1 `relish` can't read the new reason; both sit under
 /// this release's bump.
+/// Bun keeps the newest council recovery epoch it has heard in
+/// `writer-lease/recovery-epoch.json` under its data directory (#3313),
+/// scoped to the kernel boot; it isn't council state, and a file from
+/// another boot loads as 0.
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps
@@ -720,6 +724,17 @@ pub struct Compatibility {
 /// `MoveMode` gains `restore`, `MoveChange` gains `RestoreFailed` (state);
 /// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
 /// (protocol). All under this release's bump.
+///
+/// Holding a volume app after a council recovery (#3309):
+/// `DesiredState::volume_holds` (state), which entering a recovery epoch
+/// fills and `AppStop` and `AppDelete` empty for their app;
+/// `NodeAssignment::existing_volumes_only` on `GET /v1/placements/{node}`
+/// (protocol), which a 0.4.1 node would ignore and start the app empty;
+/// `DesiredAppEvidence::volume_held_on` in `GET /v1/diagnostics/apps`,
+/// which denies unknown fields; and `RaftRequest::VolumeHoldsReleased`,
+/// which the leader writes once a held node runs the app or stops being its
+/// home. The two state fields are required, not defaulted. All under this
+/// release's bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

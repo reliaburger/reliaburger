@@ -1,0 +1,26 @@
+Reliaburger diagnosis: laptop (3 nodes)
+collected at unix 1798387272
+
+CHECK                STATUS    SUMMARY
+volumes              warning   volume /data.move-displaced-m1 of default/cr-one on node rb-2bab105530f4-1 belongs to no app (4.3 MiB)
+registry             warning   Pickle is degraded on node rb-2bab105530f4-1 (+2 more)
+nodes                ok
+builds               ok
+runc                 ok        rb-crd2b90b-3, rb-2bab105530f4-1, rb-crd2b90b-2: runc 1.4.0 can miss a fast exec's exit (runc#5208, https://github.com/opencontainers/runc/issues/5208); Reliaburger works around it; upgrade to runc 1.3.6 or 1.4.2 (or later) when your distro ships it
+council              ok
+faults               ok
+disks                ok
+certificates         ok
+tokens               ok
+environment          ok
+namespace-isolation  ok
+backups              ok
+crashloops           ok
+orphaned-workloads   ok
+services             ok
+replicas             ok
+deploys              ok
+alerts               ok
+cpu-throttling       ok
+
+Summary: 0 critical, 4 warning, 0 unknown, 18 OK
