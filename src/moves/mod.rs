@@ -122,8 +122,18 @@ pub fn node_view(
                 .last_placed_nodes
                 .get(&record.replica.app)
                 .is_some_and(|homes| homes.contains(node));
-        let switch_owed =
-            record.carries_volumes && record.phase.past_activation() && (placed_here || home_here);
+        // Only for the replica's latest move: one a later move superseded
+        // owes nothing, even when the replica is placed here again (it
+        // failed over here, away and back), and its staged copy is long
+        // gone, so asking for its switch would hold the replica out.
+        let latest = state
+            .moves
+            .latest_for(&record.replica)
+            .is_some_and(|latest| latest.id == record.id);
+        let switch_owed = record.carries_volumes
+            && record.phase.past_activation()
+            && latest
+            && (placed_here || home_here);
         let staging_to_clear = record.carries_volumes && record.phase == MovePhase::Cancelled;
         if &record.target == node && (live || switch_owed || staging_to_clear) {
             moves.incoming.push(order(&record.source));
@@ -366,6 +376,47 @@ mod view_tests {
             let (_, moves) = node_view(&with_move(phase), &source);
             assert_eq!(!moves.outgoing.is_empty(), heard, "{phase}");
         }
+    }
+
+    /// Found by the `failover-recovery` profile (#2114): a replica that
+    /// fails over a → b, back b → a, and a → b again is placed on b once
+    /// more, which made b hear of the first failover too. Its staged copy
+    /// was long gone, so b failed to make it live, left the replica out of
+    /// the pass, made the third failover's copy live without the app's
+    /// spec (so without its size), and never started the app: "volume
+    /// /data already exists with size none". A target owes the switch only
+    /// for the replica's latest move: a later one has taken it on since.
+    #[test]
+    fn a_target_hears_only_the_latest_move_of_a_replica_placed_on_it_again() {
+        let mut state = with_move(MovePhase::Completed);
+        let first = state.moves.records[&MoveId(4)].clone();
+        let back = MoveRecord {
+            id: MoveId(5),
+            source: first.target.clone(),
+            target: first.source.clone(),
+            epoch: 3,
+            ..first.clone()
+        };
+        let again = MoveRecord {
+            id: MoveId(6),
+            epoch: 4,
+            phase: MovePhase::ActivationAuthorised,
+            ..first.clone()
+        };
+        for record in [back, again] {
+            state.moves.records.insert(record.id, record);
+        }
+        state.scheduling.insert(
+            first.replica.app.clone(),
+            vec![crate::meat::Placement {
+                node_id: NodeId("b".into()),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+        let (_, moves) = node_view(&state, &NodeId("b".into()));
+        let heard: Vec<MoveId> = moves.incoming.iter().map(|order| order.id).collect();
+        assert_eq!(heard, vec![MoveId(6)]);
     }
 }
 

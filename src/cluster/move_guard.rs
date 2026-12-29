@@ -631,9 +631,12 @@ impl MoveGuard {
                 // standby keeps the old copy aside, and refusing an empty
                 // volume wherever a whole cut is held would block that start.
                 phase if phase.past_activation() && order.failover_cut.is_some() => {
-                    let sizes = volume_sizes(assignments, order);
-                    let activated =
-                        activate_failover(&volumes_dir, order, sizes, owes(order)).await;
+                    let activated = match volume_sizes(assignments, order) {
+                        Some(sizes) => {
+                            activate_failover(&volumes_dir, order, sizes, owes(order)).await
+                        }
+                        None => Err("this pass doesn't carry the app's spec".to_string()),
+                    };
                     if activated.is_ok() {
                         not_live.remove(&app_of(order));
                         self.made_live.insert(order.id);
@@ -1347,31 +1350,38 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder, owe: bool) -> Result<(
 }
 
 /// Each of `order`'s volumes with its size limit, from the app's spec in
-/// this pass's assignment.
-fn volume_sizes(assignments: &NodeAssignments, order: &MoveOrder) -> Vec<(String, Option<u64>)> {
-    let spec = assignments
+/// this pass's assignment; `None` when this pass doesn't carry the app's
+/// spec. A copy made live without it would be recorded with no size, and
+/// every deploy of the app would then refuse it ("volume /data already
+/// exists with size none"), so the caller waits for a pass that does.
+fn volume_sizes(
+    assignments: &NodeAssignments,
+    order: &MoveOrder,
+) -> Option<Vec<(String, Option<u64>)>> {
+    let spec = &assignments
         .apps
         .iter()
         .find(|app| {
             app.name == order.replica.app.name && app.namespace == order.replica.app.namespace
-        })
-        .map(|app| &app.spec);
-    order
-        .volumes
-        .iter()
-        .map(|volume| {
-            let size = spec.and_then(|spec| {
-                spec.volumes
+        })?
+        .spec;
+    Some(
+        order
+            .volumes
+            .iter()
+            .map(|volume| {
+                let size = spec
+                    .volumes
                     .iter()
                     .find(|declared| {
                         crate::bun::volume_retirement::mount_path_name(&declared.path) == *volume
                     })
                     .and_then(|declared| declared.size.as_deref())
-                    .and_then(|size| crate::grill::volume::parse_volume_size(size).ok())
-            });
-            (volume.clone(), size)
-        })
-        .collect()
+                    .and_then(|size| crate::grill::volume::parse_volume_size(size).ok());
+                (volume.clone(), size)
+            })
+            .collect(),
+    )
 }
 
 /// Make the standby's cut a failover started from the live volumes here,
@@ -2805,6 +2815,26 @@ mod tests {
         pass_on(dir.path(), &mut guard, &mut source).await;
         assert!(!live.exists(), "the source set its copy aside");
         assert!(!crate::grill::volume::owed_copy_path(&live).exists());
+    }
+
+    /// Found by the `failover-recovery` profile (#2114): a failover's copy
+    /// made live in a pass that didn't carry the app's spec was recorded
+    /// with no size, and every deploy then refused it. The sizes come only
+    /// from a pass that carries the spec; without it the activation waits.
+    #[test]
+    fn a_failover_copy_takes_its_size_only_from_a_pass_that_carries_the_spec() {
+        let mut order = order(7, MovePhase::ActivationAuthorised);
+        order.replica = web(1);
+        let mut assignments = assigned(vec![0, 1], None);
+        assignments.apps[0].spec =
+            toml::from_str("image = \"web:v1\"\n[[volumes]]\npath = \"/data\"\nsize = \"128Mi\"\n")
+                .unwrap();
+        assert_eq!(
+            volume_sizes(&assignments, &order),
+            Some(vec![("/data".to_string(), Some(128 * 1024 * 1024))])
+        );
+        assignments.apps.clear();
+        assert_eq!(volume_sizes(&assignments, &order), None);
     }
 
     fn assigned(ordinals: Vec<u32>, phase: Option<MovePhase>) -> NodeAssignments {
