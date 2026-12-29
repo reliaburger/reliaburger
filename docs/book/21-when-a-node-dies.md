@@ -361,6 +361,58 @@ its containers no cgroup at all, so it refuses an app with a standby up
 front, and the scheduler keeps such apps off it
 (#3284; "What the lease can't promise" below says why we stopped there).
 
+### An exec inside a leased container
+
+The rehearsal of this release's exit test found that `relish exec` into an
+app with a standby always failed, with nothing more than `exec command was
+interrupted` (#3347). Every command, even `echo`.
+
+An exec runs through the workload's owner, which starts a helper owner of
+its own for the command. The helper's record began as a copy of the
+workload's:
+
+```rust
+let mut launch = parent_record.launch.clone();
+launch.spec.process.args = command.clone();
+launch.spec.process.env.clear();
+launch.spec.port_mapping = None;
+```
+
+`clone()` copies every field, and the code then overwrites the ones an
+exec does differently. The writer lease flag wasn't one of them, so the
+helper's record said it ran under a lease. Nothing gave it one: only the
+workload's launcher holds the lease. The owner's own check, the one that
+"holds even if Bun didn't", refused to start the command, marked the helper
+cancelled and exited. The exec's answer only knew the command had produced
+no exit code.
+
+What should an exec under a lease be? An exec lives and dies with its
+workload. Its command runs inside the container: `runc exec` puts it in the
+container's cgroup and its process namespace. The workload's own fence
+already covers it. When the lease runs out, the owner stops the container
+and then cancels every exec it's running, and when the container's PID 1
+dies, the kernel kills everything left in its namespace. When the owner
+dies, the guardian empties the cgroup, the exec's command included. A
+second lease for the helper would add nothing. A second guardian would
+fence the same cgroup twice. So the fix is one line, `launch.spec.writer_lease
+= false`, with the reason beside it, and two tests in each runtime: an exec
+into a leased workload answers with its command's exit code, and an exec'd
+command that ignores `SIGTERM` is gone before the lease is, whether the
+lease ran out or the owner was killed.
+
+The other half of the fix is the message. A helper that its owner refuses
+is cancelled with no report from the gate, and the owner has written why to
+the helper's log. The exec's answer now reads the last line of that log
+and says `exec command never started: ...`, so the next refusal of this
+kind names itself.
+
+The same rehearsal showed one more line, once, at start: `the runtime role
+has no bound command`. A lease extension reached an instance between its
+create and its start, before its owner existed. The start takes its lease
+from the book, which had applied the extension before the push went out,
+so nothing was lost. Now an extension skips instances that haven't started
+yet, while a revoke still goes to every instance.
+
 ### Bun: a book, and a gate
 
 Bun keeps its leases in a `LeaseBook`: for each standby-protected replica
