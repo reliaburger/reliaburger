@@ -1014,6 +1014,7 @@ mod tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            failover: None,
             restore: None,
         }
     }

@@ -84,6 +84,7 @@ pub fn node_view(
             volumes: volumes(),
             peer: Some(peer.clone()),
             sized: record.sized_volumes,
+            failover_cut: record.failover.as_ref().map(|facts| facts.cut.clone()),
             restore: record.restore.clone(),
         };
         let live = !record.phase.is_finished();
@@ -344,6 +345,7 @@ mod view_tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            failover: None,
             restore: None,
         };
         state.moves.records.insert(record.id, record);

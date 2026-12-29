@@ -34,6 +34,10 @@ pub struct MoveGuard {
     /// cancelled move sets this and clears its staging only once the
     /// import has stopped (#657 step 2 review round 2, R2S-3).
     stops: std::collections::HashMap<crate::moves::MoveId, Arc<AtomicBool>>,
+    /// Moves whose volumes this node has made live (switched in, or a
+    /// failover's cut activated) since it started: until then, the standby
+    /// cut handler takes no cut of their apps.
+    made_live: std::collections::BTreeSet<crate::moves::MoveId>,
     /// Moves this node can't carry the volumes of, and why, found before
     /// the source stops the replica ([`MoveGuard::vet`]).
     refusals: std::collections::BTreeMap<crate::moves::MoveId, String>,
@@ -429,10 +433,10 @@ type ImportTask = tokio::task::JoinHandle<Result<(), ImportFailure>>;
 #[derive(Default)]
 struct ImportProgress {
     /// Bytes fetched and written. Shared on its own so a restore's archive
-    /// reader, which counts only bytes, can count into it (#2115).
+    /// reader can count into it (#2115).
     bytes: Arc<AtomicU64>,
-    /// Files, directories and links made (#3176).
-    entries: AtomicU64,
+    /// Files, directories and links made (#3176), shared the same way.
+    entries: Arc<AtomicU64>,
     /// When this attempt started, in milliseconds since the Unix epoch: a
     /// retry starts from zero under a later one (#3175).
     started_at_unix_ms: u64,
@@ -534,6 +538,7 @@ impl MoveGuard {
             .chain(&assignments.moves.outgoing)
             .any(|order| !order.volumes.is_empty());
         if !carrying {
+            crate::moves::serving::record_not_live(links.node_name, Default::default());
             return;
         }
         let Some(volumes_dir) = self.volumes_dir(links).await else {
@@ -547,6 +552,21 @@ impl MoveGuard {
             .filter(|order| !order.volumes.is_empty())
             .cloned()
             .collect();
+        // Every app whose moved volume this node hasn't made live yet: the
+        // standby cut handler takes no cut of it. Recorded before this pass
+        // acts, so a cut asked for while it does is refused too.
+        let app_of = |order: &MoveOrder| {
+            (
+                order.replica.app.namespace.clone(),
+                order.replica.app.name.clone(),
+            )
+        };
+        let mut not_live: std::collections::BTreeSet<(String, String)> = incoming
+            .iter()
+            .filter(|order| order.phase.past_activation() && !self.made_live.contains(&order.id))
+            .map(app_of)
+            .collect();
+        crate::moves::serving::record_not_live(links.node_name, not_live.clone());
         for order in &incoming {
             match order.phase {
                 MovePhase::SourceFenced
@@ -580,6 +600,22 @@ impl MoveGuard {
                         crate::diag!("moves: can't clear {}'s staged volumes: {reason}", order.id);
                     }
                 }
+                phase if phase.past_activation() && order.failover_cut.is_some() => {
+                    let sizes = volume_sizes(assignments, order);
+                    let activated = activate_failover(&volumes_dir, order, sizes).await;
+                    if activated.is_ok() {
+                        not_live.remove(&app_of(order));
+                        self.made_live.insert(order.id);
+                    }
+                    if let Err(reason) = activated {
+                        crate::diag!(
+                            "moves: {} can't start here yet: the standby's cut it failed over \
+                             to isn't live ({reason})",
+                            order.replica
+                        );
+                        strip_replica(assignments, &order.replica);
+                    }
+                }
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order).await;
                     match switched {
@@ -590,16 +626,23 @@ impl MoveGuard {
                             );
                             strip_replica(assignments, &order.replica);
                         }
-                        Ok(()) if order.restore.is_some() => {
-                            self.switched.insert(order.id);
+                        Ok(()) => {
+                            not_live.remove(&app_of(order));
+                            self.made_live.insert(order.id);
+                            if order.restore.is_some() {
+                                self.switched.insert(order.id);
+                            }
                         }
-                        Ok(()) => {}
                     }
                 }
                 _ => {}
             }
         }
+        crate::moves::serving::record_not_live(links.node_name, not_live);
         let live: std::collections::BTreeSet<_> = incoming.iter().map(|order| order.id).collect();
+        // A move the leader no longer lists (forgotten, or its app deleted)
+        // owes this node nothing.
+        self.made_live.retain(|id| live.contains(id));
         self.imported.retain(|id| live.contains(id));
         self.switched.retain(|id| live.contains(id));
         // An import whose move this node no longer hears of stops too.
@@ -647,7 +690,9 @@ impl MoveGuard {
                     volume.clone(),
                 ));
         }
-        if order.phase == MovePhase::Completed {
+        // A failover's old copy may hold the writes the failover lost: it's
+        // kept until an operator removes it (#2114, decided question 8).
+        if order.phase == MovePhase::Completed && order.failover_cut.is_none() {
             changed |= self.tombstones.complete(order.id);
         }
         if changed {
@@ -671,7 +716,7 @@ impl MoveGuard {
         let mut changed = false;
         for order in outgoing
             .iter()
-            .filter(|order| order.phase == MovePhase::Completed)
+            .filter(|order| order.phase == MovePhase::Completed && order.failover_cut.is_none())
         {
             changed |= self.tombstones.complete(order.id);
         }
@@ -762,7 +807,8 @@ impl MoveGuard {
         }
     }
 
-    async fn volumes_dir(&mut self, links: &VolumeLinks<'_>) -> Option<PathBuf> {
+    /// This node's volumes directory, asked of the agent once and kept.
+    pub(crate) async fn volumes_dir(&mut self, links: &VolumeLinks<'_>) -> Option<PathBuf> {
         if self.volumes_dir.is_none() {
             let (response, answer) = tokio::sync::oneshot::channel();
             let asked = links
@@ -885,11 +931,14 @@ impl MoveGuard {
             started_at_unix_ms: crate::moves::serving::attempt_started_now(),
             ..ImportProgress::default()
         });
-        let counted = progress.bytes.clone();
+        let counts = crate::grill::archive::RestoreCounts {
+            bytes: progress.bytes.clone(),
+            entries: progress.entries.clone(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let task = tokio::spawn(async move {
-            restore_volumes(volumes_dir, order, seal, counted, stopped).await
+            restore_volumes(volumes_dir, order, seal, counts, stopped).await
         });
         self.imports.insert(id, task);
         self.progress.insert(id, progress);
@@ -907,7 +956,7 @@ async fn restore_volumes(
     volumes_dir: PathBuf,
     order: MoveOrder,
     seal: Arc<crate::grill::archive::ArchiveSeal>,
-    written: Arc<std::sync::atomic::AtomicU64>,
+    counts: crate::grill::archive::RestoreCounts,
     stop: Arc<AtomicBool>,
 ) -> Result<(), ImportFailure> {
     let Some(restore) = order.restore.clone() else {
@@ -998,7 +1047,7 @@ async fn restore_volumes(
                 &paths.staged,
                 &expect,
                 room,
-                written.clone(),
+                counts.clone(),
             )
             .await
             .map_err(archive_failure)?;
@@ -1022,7 +1071,7 @@ async fn restore_volumes(
 
 /// Remove everything inside a staging root, keeping the root (a subvolume
 /// or a mountpoint). Blocking.
-fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
+pub(crate) fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(staged)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
@@ -1035,7 +1084,7 @@ fn clear_staging_contents(staged: &Path) -> std::io::Result<()> {
 }
 
 /// Sync every file and directory under `root`, children first. Blocking.
-fn sync_tree(root: &Path) -> Result<(), String> {
+pub(crate) fn sync_tree(root: &Path) -> Result<(), String> {
     let mut dirs = vec![root.to_path_buf()];
     let mut order = Vec::new();
     while let Some(dir) = dirs.pop() {
@@ -1263,6 +1312,76 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder) -> Result<(), String> 
     .map_err(|error| error.to_string())?
 }
 
+/// Each of `order`'s volumes with its size limit, from the app's spec in
+/// this pass's assignment.
+fn volume_sizes(assignments: &NodeAssignments, order: &MoveOrder) -> Vec<(String, Option<u64>)> {
+    let spec = assignments
+        .apps
+        .iter()
+        .find(|app| {
+            app.name == order.replica.app.name && app.namespace == order.replica.app.namespace
+        })
+        .map(|app| &app.spec);
+    order
+        .volumes
+        .iter()
+        .map(|volume| {
+            let size = spec.and_then(|spec| {
+                spec.volumes
+                    .iter()
+                    .find(|declared| {
+                        crate::bun::volume_retirement::mount_path_name(&declared.path) == *volume
+                    })
+                    .and_then(|declared| declared.size.as_deref())
+                    .and_then(|size| crate::grill::volume::parse_volume_size(size).ok())
+            });
+            (volume.clone(), size)
+        })
+        .collect()
+}
+
+/// Make the standby's cut a failover started from the live volumes here,
+/// after the failover (#2114). Done already is fine.
+async fn activate_failover(
+    volumes_dir: &Path,
+    order: &MoveOrder,
+    sizes: Vec<(String, Option<u64>)>,
+) -> Result<(), String> {
+    let Some(cut) = order.failover_cut.clone() else {
+        return Ok(());
+    };
+    let volumes_dir = volumes_dir.to_path_buf();
+    let order = order.clone();
+    let activated = tokio::task::spawn_blocking(move || {
+        crate::standby::activate::activate(
+            &volumes_dir,
+            &order.replica.app.namespace,
+            &order.replica.app.name,
+            &sizes,
+            &cut,
+            &order
+                .peer
+                .as_ref()
+                .map(|peer| peer.0.clone())
+                .unwrap_or_default(),
+            order.id,
+            order.epoch + 1,
+        )
+        .map(|name| (name, cut.name, order))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let (name, named, order) = activated;
+    if name != named {
+        crate::diag!(
+            "moves: {} failed over onto cut {name}, newer than the {named} the council \
+             recorded: it loses less than its record says",
+            order.replica
+        );
+    }
+    Ok(())
+}
+
 /// Make move `id`'s imported copy of the volume at `live` the live one and
 /// record it; `false` when there's no imported copy. Runs again after a
 /// crash at any point. Blocking.
@@ -1447,7 +1566,7 @@ async fn target_refusal(volumes_dir: &Path, sized: bool) -> Option<String> {
 /// has never held a volume hasn't made yet: it's made here, as the import
 /// would (#657 step 4: a fresh target's import otherwise never started).
 /// Blocking.
-fn free_bytes(volumes_dir: &Path) -> Result<u64, String> {
+pub(crate) fn free_bytes(volumes_dir: &Path) -> Result<u64, String> {
     std::fs::create_dir_all(volumes_dir)
         .map_err(|error| format!("create {}: {error}", volumes_dir.display()))?;
     // The statvfs field types differ between platforms, so the casts are
@@ -1657,6 +1776,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(NodeId("a".into())),
             sized: false,
+            failover_cut: None,
             restore: Some(crate::moves::RestoreSource {
                 from: from.to_string(),
                 archives: vec![crate::moves::RestoreArchive {
@@ -1681,7 +1801,7 @@ mod tests {
             volumes.to_path_buf(),
             order.clone(),
             seal,
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            crate::grill::archive::RestoreCounts::default(),
             Arc::new(AtomicBool::new(false)),
         )
         .await
@@ -1895,7 +2015,11 @@ mod tests {
             let (switched, recorded, data) =
                 checked.unwrap_or_else(|e| panic!("{expected:?}: {e}"));
             assert!(switched, "{expected:?}");
-            assert_eq!(recorded, Some((expected, size)), "{expected:?}");
+            assert_eq!(
+                recorded.map(|(backend, size, _)| (backend, size)),
+                Some((expected, size)),
+                "{expected:?}"
+            );
             assert_eq!(data, b"from the archive", "{expected:?}");
         }
     }
@@ -1996,7 +2120,7 @@ mod tests {
         let manifest = |size| {
             crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
                 .unwrap()
-                .shaped(size, false)
+                .shaped(size, None, false)
         };
         assert!(files_fit(&manifest(None)).is_ok(), "unsized");
         assert!(files_fit(&manifest(Some(8192))).is_ok());
@@ -2014,7 +2138,7 @@ mod tests {
         sparse.set_len(1 << 30).unwrap();
         let manifest = crate::moves::volume::build_manifest(source.path(), MoveId(4), 1, "/data")
             .unwrap()
-            .shaped(Some(64 << 20), false);
+            .shaped(Some(64 << 20), None, false);
         assert!(files_fit(&manifest).is_ok(), "{manifest:?}");
     }
 
@@ -2141,6 +2265,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(crate::meat::NodeId("b".into())),
             sized: false,
+            failover_cut: None,
             restore: None,
         }
     }
@@ -2394,6 +2519,7 @@ mod tests {
                 ordinals,
                 spec,
                 held: false,
+                existing_volumes_only: false,
             }],
             moves: NodeMoves {
                 outgoing: phase
@@ -2402,6 +2528,7 @@ mod tests {
                         volumes: Vec::new(),
                         peer: None,
                         sized: false,
+                        failover_cut: None,
                         replica: web(1),
                         epoch: 0,
                         phase,
@@ -2413,6 +2540,61 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// #3309 review: after a recovery onto new machines, a move or
+    /// failover record can name a target that came back by name with an
+    /// empty disk. Past activation, the target has no copy to switch in,
+    /// so it leaves the replica out and waits, and makes no volume for it:
+    /// it never starts the replica on an empty one. (#3292's failover
+    /// activation strips the replica the same way when the standby's cut
+    /// isn't on disk.)
+    #[tokio::test]
+    async fn an_activated_move_whose_copy_is_not_on_disk_waits_rather_than_start_empty() {
+        let volumes = tempfile::tempdir().unwrap();
+        let mut guard = MoveGuard {
+            volumes_dir: Some(volumes.path().to_path_buf()),
+            ..MoveGuard::default()
+        };
+        let mut assignments = assigned(vec![0, 1], None);
+        assignments.moves.incoming = vec![MoveOrder {
+            id: MoveId(7),
+            volumes: vec!["/data".into()],
+            peer: None,
+            sized: false,
+            replica: web(1),
+            epoch: 3,
+            phase: MovePhase::ActivationAuthorised,
+            restore: None,
+            failover_cut: None,
+        }];
+        let (cmd_tx, _asked) = remover(volumes.path().to_path_buf());
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "node-02",
+            policy: Default::default(),
+        };
+
+        guard.carry_volumes(&links, &mut assignments).await;
+
+        assert_eq!(assignments.apps[0].ordinals, vec![0], "ordinal 1 waits");
+        let live = crate::grill::volume::managed_host_path(
+            volumes.path(),
+            "default",
+            "web",
+            Path::new("/data"),
+        )
+        .unwrap();
+        assert!(!live.exists(), "no empty volume was made");
+        // The strip is the whole guard: with no staging here at all, the
+        // volume layer's own move check has nothing to see, so the replica
+        // must not reach a deploy while the order is listed.
     }
 
     #[tokio::test]

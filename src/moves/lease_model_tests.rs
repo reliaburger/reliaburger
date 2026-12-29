@@ -125,6 +125,17 @@ struct Params {
     lease_survives_reboot: bool,
     /// A node's clock counts while its processes are frozen.
     clock_counts_while_frozen: bool,
+    /// The failover's Raft write takes time, sometimes longer than the
+    /// leader waits for it, and a leader can lose its leadership while it
+    /// waits. Off: it commits in the step it's decided, as in spike F1.
+    slow_commits: bool,
+    /// A leader that doesn't learn its write's outcome ends the refusals
+    /// anyway (the review of #3263's B, broken). Off: it keeps refusing
+    /// until it knows.
+    finish_on_unknown: bool,
+    /// How long every failover's write takes, for a directed case; `None`
+    /// draws it.
+    commit_delay_us: Option<u64>,
 }
 
 impl Params {
@@ -147,6 +158,9 @@ impl Params {
             owner_enforces: true,
             lease_survives_reboot: false,
             clock_counts_while_frozen: true,
+            slow_commits: true,
+            finish_on_unknown: false,
+            commit_delay_us: None,
         }
     }
 }
@@ -358,9 +372,16 @@ impl Node {
 #[derive(Clone)]
 struct Leader {
     node: usize,
+    /// Its Raft term.
+    term: u64,
     /// When it granted the app's lease, on its clock, counting from its
     /// takeover: the product's memory, which a new term starts afresh.
+    /// It lives as long as the node's Bun, so a node that leads again
+    /// keeps the failovers it was committing.
     contacts: product::WriterContacts,
+    /// The failovers it proposed and doesn't know the outcome of: the
+    /// product's, keyed by the epoch they failed over from.
+    pending: product::PendingFailovers<u64>,
     /// When it first saw each node unreachable, on its clock.
     unreachable_since: std::collections::BTreeMap<usize, u64>,
     /// The placement it believes in (a deposed leader's goes stale).
@@ -373,6 +394,26 @@ enum Message {
     Grant { boot: u64, epoch: u64, sent_us: u64 },
     Assign(Placement),
 }
+
+/// A failover's Raft entry, proposed and not yet committed or lost.
+#[derive(Debug, Clone, Copy)]
+struct Proposal {
+    /// The leader that proposed it, and its term.
+    leader: usize,
+    term: u64,
+    /// The placement it fails over from.
+    from: Placement,
+    /// True time it was proposed, and when it commits if its leader holds.
+    proposed_at: u64,
+    commit_at: u64,
+    /// The leader stopped waiting for the answer: the outcome is unknown
+    /// to it.
+    timed_out: bool,
+}
+
+/// How long the model's leader waits for a failover's write, in true time:
+/// the product's `WRITE_WITHIN`.
+const WRITE_WITHIN_US: u64 = 5 * SECOND;
 
 struct InFlight {
     deliver_at: u64,
@@ -400,6 +441,12 @@ struct Stats {
     checkpoint_waits: u64,
     leader_changes: u64,
     power_cuts: u64,
+    /// A failover write the leader stopped waiting for.
+    unknown_outcomes: u64,
+    /// A failover that committed after its leader stopped leading.
+    late_commits: u64,
+    /// Renewals refused while a failover committed.
+    committing_refusals: u64,
 }
 
 struct Simulation {
@@ -425,6 +472,13 @@ struct Simulation {
     terms: u64,
     /// Where every node's clock reads zero, as the product's `Instant`.
     epoch: Instant,
+    /// The failover entry in flight, if one is.
+    proposal: Option<Proposal>,
+    /// An invariant broken where no `Result` could carry it (an election).
+    violation: Option<String>,
+    /// Each node's leader memory, kept while its Bun lives, for when it
+    /// leads again.
+    memory: Vec<Option<(product::WriterContacts, product::PendingFailovers<u64>)>>,
 }
 
 impl Simulation {
@@ -476,6 +530,9 @@ impl Simulation {
             standby_serving_at: None,
             terms: 0,
             epoch: Instant::now(),
+            proposal: None,
+            violation: None,
+            memory: (0..NODES).map(|_| None).collect(),
         };
         for node in 0..NODES {
             simulation.nodes[node].rate_ppm = simulation.draw_rate();
@@ -487,11 +544,15 @@ impl Simulation {
 
     fn new_leader(&mut self, node: usize) -> Leader {
         self.terms += 1;
-        let mut contacts = product::WriterContacts::new();
+        let (mut contacts, pending) = self.memory[node]
+            .take()
+            .unwrap_or_else(|| (product::WriterContacts::new(), Default::default()));
         contacts.observe_term(self.terms, self.instant(self.nodes[node].now_us()));
         Leader {
             node,
+            term: self.terms,
             contacts,
+            pending,
             unreachable_since: std::collections::BTreeMap::new(),
             view: self.placement,
         }
@@ -574,18 +635,20 @@ impl Simulation {
 
     // ---------------------------------------------------------------- faults
 
-    fn crash_bun(&mut self, node: usize, back_after_us: u64) {
-        let node = &mut self.nodes[node];
+    fn crash_bun(&mut self, index: usize, back_after_us: u64) {
+        let node = &mut self.nodes[index];
         if !node.powered {
             return;
         }
         node.bun_alive = false;
         node.assignment = None;
         node.bun_back_at = Some(self.now + back_after_us);
+        self.memory[index] = None;
     }
 
     fn power_off(&mut self, node: usize, on_after_us: Option<u64>) {
         self.stats.power_cuts += 1;
+        self.memory[node] = None;
         let now = self.now;
         let node = &mut self.nodes[node];
         node.powered = false;
@@ -659,8 +722,17 @@ impl Simulation {
                 self.power_off(node, on_after);
             }
         }
-        if self.every(120 * SECOND) && self.leader.is_some() {
-            self.leader = None;
+        // A leader steps down now and then, and more often while a
+        // failover it proposed is in flight, the window the commit's
+        // outcome is unknown in.
+        let committing = self.proposal.is_some();
+        if (self.every(120 * SECOND) || (committing && self.every(10 * SECOND)))
+            && let Some(mut leader) = self.leader.take()
+        {
+            // It steps down: whatever it was committing commits or is lost
+            // by Raft's rules, and its node keeps its memory.
+            self.end_proposal_of(&mut leader);
+            self.memory[leader.node] = Some((leader.contacts, leader.pending));
             self.election_at = Some(self.now + SECOND + self.rng.below(30 * SECOND));
         }
         if self.every(30 * SECOND) {
@@ -768,7 +840,12 @@ impl Simulation {
             .leader
             .as_ref()
             .is_some_and(|leader| !leads(self, leader.node));
-        if deposed && let Some(leader) = self.leader.take() {
+        if deposed && let Some(mut leader) = self.leader.take() {
+            self.end_proposal_of(&mut leader);
+            let node = &self.nodes[leader.node];
+            if node.powered && node.bun_alive {
+                self.memory[leader.node] = Some((leader.contacts.clone(), leader.pending.clone()));
+            }
             let node = &self.nodes[leader.node];
             if node.powered && node.bun_alive {
                 // Cut off or frozen: it still believes it leads.
@@ -855,8 +932,15 @@ impl Simulation {
                 return;
             }
             let now = self.instant(leader_now);
-            if let Some(leader) = self.leader.as_mut() {
-                leader.contacts.record(&replica(), now);
+            let recorded = self
+                .leader
+                .as_mut()
+                .is_some_and(|leader| leader.contacts.record(&replica(), now));
+            if !recorded {
+                // A failover is committing: the product refuses (and
+                // revokes).
+                self.stats.committing_refusals += 1;
+                return;
             }
         } else if self.stale.as_ref().is_some_and(|stale| stale.node == to) {
             // A deposed leader: its proof fails, unless it skips the proof.
@@ -1038,32 +1122,152 @@ impl Simulation {
                 quorum: true,
                 standby_ready: self.seeded && self.can_talk(leader.node, self.standby),
             };
-            if should_fail_over(&view, &self.params) {
-                // The product's commit window: renewals refused while it
-                // commits, and the new home's silence counted from it. The
-                // model commits in one step, so both happen at once.
+            if self.proposal.is_none()
+                && !leader.pending.is_pending(&replica())
+                && should_fail_over(&view, &self.params)
+            {
+                // The product's order: the silence check and the refusals
+                // start together; the write goes out; the refusals end only
+                // once the outcome is known.
                 let now = self.instant(leader_now);
                 let bound = Duration::from_micros(self.params.lease_us + self.params.margin_us);
                 if !leader.contacts.try_begin_failover(&replica(), now, bound) {
                     return Err("the product refused a failover the model decided".into());
                 }
-                self.check_old_lease_expired()?;
-                leader.contacts.finish_failover(&replica(), now);
-                self.placement = Placement {
-                    home: self.standby,
-                    epoch: self.placement.epoch + 1,
+                let delay = if let Some(delay) = self.params.commit_delay_us {
+                    delay
+                } else if !self.params.slow_commits {
+                    0
+                } else {
+                    match self.rng.below(100) {
+                        0..=69 => self.rng.below(2 * SECOND),
+                        // Longer than the leader waits: the outcome is unknown.
+                        _ => WRITE_WITHIN_US + self.rng.below(20 * SECOND),
+                    }
                 };
-                self.standby = home;
-                self.seeded = false;
-                self.seed_progress_us = 0;
-                self.stats.failovers += 1;
-                for node in 0..NODES {
-                    self.send(leader.node, node, Message::Assign(self.placement));
-                }
+                self.proposal = Some(Proposal {
+                    leader: leader.node,
+                    term: leader.term,
+                    from: self.placement,
+                    proposed_at: self.now,
+                    commit_at: self.now + delay,
+                    timed_out: false,
+                });
             }
         }
+        self.drive_proposal(&mut leader)?;
         leader.view = self.placement;
         self.leader = Some(leader);
+        Ok(())
+    }
+
+    /// Learn what the leader can of its failovers, and take the one in
+    /// flight a step further: it commits when its time comes, and the
+    /// leader stops waiting for the answer after [`WRITE_WITHIN_US`].
+    fn drive_proposal(&mut self, leader: &mut Leader) -> Result<(), String> {
+        let leader_now = self.instant(self.nodes[leader.node].now_us());
+        let epoch_now = self.placement.epoch;
+        // The model's leader holds a quorum, so its proof holds.
+        let _ = leader.pending.resolve(
+            &mut leader.contacts,
+            leader.term,
+            |from| epoch_now > *from,
+            leader_now,
+        );
+        let Some(mut proposal) = self
+            .proposal
+            .filter(|proposal| proposal.leader == leader.node && proposal.term == leader.term)
+        else {
+            return Ok(());
+        };
+        if self.now >= proposal.commit_at {
+            self.proposal = None;
+            self.commit(proposal)?;
+            if !proposal.timed_out {
+                leader.pending.settle(
+                    &mut leader.contacts,
+                    &replica(),
+                    proposal.from.epoch,
+                    leader.term,
+                    product::FailoverOutcome::Applied,
+                    leader_now,
+                );
+            }
+            return Ok(());
+        }
+        if !proposal.timed_out && self.now >= proposal.proposed_at + WRITE_WITHIN_US {
+            proposal.timed_out = true;
+            self.proposal = Some(proposal);
+            self.stats.unknown_outcomes += 1;
+            if self.params.finish_on_unknown {
+                leader.contacts.finish_failover(&replica(), leader_now);
+            } else {
+                leader.pending.settle(
+                    &mut leader.contacts,
+                    &replica(),
+                    proposal.from.epoch,
+                    leader.term,
+                    product::FailoverOutcome::Unknown,
+                    leader_now,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `leader` stops leading with a failover in flight: by Raft's rules the
+    /// entry commits (it reached a quorum, and the next leader's first entry
+    /// commits it) or is lost. Either way the leader never heard.
+    fn end_proposal_of(&mut self, leader: &mut Leader) {
+        let Some(proposal) = self
+            .proposal
+            .filter(|proposal| proposal.leader == leader.node && proposal.term == leader.term)
+        else {
+            return;
+        };
+        self.proposal = None;
+        if !proposal.timed_out {
+            let now = self.instant(self.nodes[leader.node].now_us());
+            if self.params.finish_on_unknown {
+                leader.contacts.finish_failover(&replica(), now);
+            } else {
+                leader.pending.settle(
+                    &mut leader.contacts,
+                    &replica(),
+                    proposal.from.epoch,
+                    leader.term,
+                    product::FailoverOutcome::Unknown,
+                    now,
+                );
+            }
+        }
+        if self.rng.chance(50) {
+            self.stats.late_commits += 1;
+            if let Err(violation) = self.commit(proposal) {
+                self.violation.get_or_insert(violation);
+            }
+        }
+    }
+
+    /// The failover entry commits: the standby is the home at the next
+    /// epoch, once I3 holds.
+    fn commit(&mut self, proposal: Proposal) -> Result<(), String> {
+        if self.placement != proposal.from {
+            return Err("a failover committed against a placement that had changed".into());
+        }
+        self.check_old_lease_expired()?;
+        let home = self.placement.home;
+        self.placement = Placement {
+            home: self.standby,
+            epoch: self.placement.epoch + 1,
+        };
+        self.standby = home;
+        self.seeded = false;
+        self.seed_progress_us = 0;
+        self.stats.failovers += 1;
+        for node in 0..NODES {
+            self.send(proposal.leader, node, Message::Assign(self.placement));
+        }
         Ok(())
     }
 
@@ -1110,6 +1314,9 @@ impl Simulation {
 
     /// I1 and I2, after every step.
     fn check(&mut self) -> Result<(), String> {
+        if let Some(violation) = self.violation.take() {
+            return Err(violation);
+        }
         let writers: Vec<usize> = (0..NODES)
             .filter(|&index| {
                 let node = &self.nodes[index];
@@ -1555,6 +1762,51 @@ fn a_grant_that_arrives_after_the_failover_restarts_nothing() {
 }
 
 /// The first violation random faults find in `seeds` runs, if any.
+fn unknown_outcome_case(finish_on_unknown: bool) -> Result<Stats, String> {
+    let params = Params {
+        failover_after_us: 0,
+        detect_us: 0,
+        commit_delay_us: Some(20 * SECOND),
+        finish_on_unknown,
+        ..Params::recommended()
+    };
+    let mut simulation = Simulation::new(5, params);
+    simulation.faults = false;
+    while simulation.nodes[HOME].container.is_none() {
+        simulation.tick()?;
+    }
+    // Cut the home off until the leader decides, then heal it while the
+    // failover's write is still on its way: the home asks for its lease
+    // again at once.
+    simulation.nodes[HOME].island = 1;
+    for _ in 0..10_000 {
+        if simulation.proposal.is_some() {
+            break;
+        }
+        simulation.tick()?;
+    }
+    assert!(simulation.proposal.is_some(), "the leader never decided");
+    simulation.nodes[HOME].island = 0;
+    simulation.run_for(60 * SECOND)?;
+    Ok(simulation.stats)
+}
+
+/// Review of #3263, B: a failover whose write the leader stopped waiting
+/// for keeps the old home's renewals refused until the outcome is known.
+/// The home, back in touch while the entry is still on its way, gets
+/// nothing, and the entry commits with its lease long gone. A leader that
+/// ended the refusals on the unknown outcome grants it a fresh lease, and
+/// the commit lands on a home that may write: I3 breaks.
+#[test]
+fn an_unknown_outcome_keeps_the_old_home_refused_until_it_is_known() {
+    let stats = unknown_outcome_case(false).unwrap();
+    assert_eq!(stats.failovers, 1);
+    assert!(stats.unknown_outcomes >= 1);
+    assert!(stats.committing_refusals > 0, "{stats:?}");
+    let error = unknown_outcome_case(true).unwrap_err();
+    assert!(error.starts_with("I3"), "{error}");
+}
+
 fn random_runs_find(params: Params, seeds: u64) -> Option<String> {
     (0..seeds).find_map(|seed| run(seed, params, 900 * SECOND).err())
 }
@@ -1563,7 +1815,14 @@ fn random_runs_find(params: Params, seeds: u64) -> Option<String> {
 /// the design switched off.
 #[test]
 fn random_faults_find_each_missing_piece() {
-    let base = params_with(10_000, 0);
+    // Spike F1's search, with its failovers committing in the step they're
+    // decided: a slow commit's outcome has its own directed case
+    // (`an_unknown_outcome_keeps_the_old_home_refused_until_it_is_known`),
+    // and the proptests run both together.
+    let base = Params {
+        slow_commits: false,
+        ..params_with(10_000, 0)
+    };
     for (name, params) in [
         (
             "a deposed leader that skips the proof",
@@ -1625,6 +1884,8 @@ fn the_required_margin_is_tight() {
                 drift_ppm: drift,
                 max_delay_us: 0,
                 step_us: MS,
+                // The bound is about the instant the failover commits.
+                slow_commits: false,
                 ..Params::recommended()
             };
             let mut simulation = Simulation::new(17, params);
@@ -1733,6 +1994,9 @@ fn the_model_reaches_every_fault() {
         total.leader_changes += stats.leader_changes;
         total.power_cuts += stats.power_cuts;
         total.grants += stats.grants;
+        total.unknown_outcomes += stats.unknown_outcomes;
+        total.late_commits += stats.late_commits;
+        total.committing_refusals += stats.committing_refusals;
     }
     for (name, count) in [
         ("failovers", total.failovers),
@@ -1743,6 +2007,15 @@ fn the_model_reaches_every_fault() {
         ("checkpoint waits", total.checkpoint_waits),
         ("leader changes", total.leader_changes),
         ("power cuts", total.power_cuts),
+        ("unknown failover outcomes", total.unknown_outcomes),
+        (
+            "failovers committed after their leader went",
+            total.late_commits,
+        ),
+        (
+            "renewals refused while a failover committed",
+            total.committing_refusals,
+        ),
     ] {
         assert!(count > 0, "no {name} in 64 runs: {total:?}");
     }

@@ -83,8 +83,11 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_orphaned_workloads(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
+    check_standbys(inputs, &mut report);
+    check_volume_protection(inputs, &mut report);
     check_health(inputs, &mut report);
     check_rollouts(inputs, &mut report);
+    check_rehearsals(inputs, &mut report);
     check_deploys(inputs, &mut report);
     check_alerts(inputs, &mut report);
     check_cpu_throttling(inputs, &mut report);
@@ -206,6 +209,12 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
         report,
     );
     record_unknown("move_fence", &evidence.move_fence, "cluster", report);
+    record_unknown(
+        "archiving_nodes",
+        &evidence.archiving_nodes,
+        "cluster",
+        report,
+    );
     record_unknown("certificates", &evidence.certificates, "cluster", report);
     record_unknown("registry", &evidence.registry, "cluster", report);
     record_unknown("tokens", &evidence.tokens, "cluster", report);
@@ -1330,6 +1339,11 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             });
             continue;
         }
+        // #3309: a recovered council's hold, which only the operator lifts.
+        if !app.volume_held_on.is_empty() {
+            report.critical.push(volume_held_finding(app));
+            continue;
+        }
         // Not a lost replica the scheduler will replace: it holds the app
         // back on purpose, because anywhere else the volume would be empty.
         if let Some(home) = &app.volume_home_away {
@@ -1607,6 +1621,83 @@ fn check_health(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// #632: an app's last recovery rehearsal failed, or its scratch copy
+/// wasn't confirmed gone. A failed rehearsal says the archives may not
+/// bring the app back; a pass says nothing here.
+fn check_rehearsals(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        if let Some(finding) = app
+            .last_rehearsal
+            .as_ref()
+            .and_then(|last| rehearsal_finding(app, last))
+        {
+            report.warnings.push(finding);
+        }
+    }
+}
+
+fn rehearsal_finding(
+    app: &ReplicaObservation,
+    last: &crate::rehearsal::LastRehearsal,
+) -> Option<WtfFinding> {
+    let when = |ms: u64| {
+        crate::relish::commands::rfc3339(ms / 1000).unwrap_or_else(|| "earlier".to_string())
+    };
+    let cleanup = match &last.cleanup {
+        crate::rehearsal::Cleanup::Confirmed => None,
+        crate::rehearsal::Cleanup::Pending => {
+            Some("its scratch copy is still being removed".to_string())
+        }
+        crate::rehearsal::Cleanup::Unconfirmed { reason } => {
+            Some(format!("its scratch copy wasn't confirmed gone: {reason}"))
+        }
+    };
+    let (title, mut details) = match &last.outcome {
+        crate::rehearsal::Outcome::Failed { code, reason } => (
+            format!(
+                "app {}/{}'s last recovery rehearsal failed ({code})",
+                app.app, app.namespace
+            ),
+            vec![
+                format!(
+                    "rehearsal {} started {}: {reason}",
+                    last.id,
+                    when(last.started_at_unix_ms)
+                ),
+                "its archives may not bring the app back; until a rehearsal passes, treat \
+                 them as untested"
+                    .to_string(),
+            ],
+        ),
+        // A pass always has its cleanup confirmed; a running one is
+        // nobody's problem yet.
+        crate::rehearsal::Outcome::Running | crate::rehearsal::Outcome::Passed => return None,
+    };
+    details.extend(cleanup);
+    Some(WtfFinding {
+        id: "rehearsal-failed".to_string(),
+        title,
+        details,
+        suggestion: format!(
+            "`relish snapshot rehearsals {app}` shows the report; fix what it names and \
+             `relish snapshot rehearse {app} --from <url>` again (a code such as wrong_key or \
+             corrupted is the archive's, and `relish snapshot list {app} --from <url>` lists \
+             the others); a scratch copy left behind is removed when its test lease expires",
+            app = app.app
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    })
+}
+
 fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
@@ -1703,6 +1794,48 @@ fn rollout_waiting_finding(
             "bring {node} back (start bun, or the machine) and the rollout carries on; if \
              {node} is gone for good, `relish decommission-node {node} --workloads-stopped \
              --reason <why>` retires it, its replicas move and the step ends"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// #3309: after a council recovery, the app's held homes start it only on
+/// the volume they had. A home that came back on an empty disk leaves it
+/// unstarted until the operator restores it, or stops and applies it to
+/// start it on an empty volume.
+fn volume_held_finding(app: &ReplicaObservation) -> WtfFinding {
+    let nodes = app.volume_held_on.join(", ");
+    let target = app.volume_held_on.first().map_or("NODE", String::as_str);
+    let namespace = |flag: &str| {
+        if app.namespace == "default" {
+            String::new()
+        } else {
+            format!(" {flag} {}", app.namespace)
+        }
+    };
+    WtfFinding {
+        id: "volume-held-after-recovery".to_string(),
+        title: format!(
+            "app {}/{} isn't started: after the council recovery, {nodes} starts it only on \
+             the volume it had there",
+            app.app, app.namespace
+        ),
+        details: vec![format!(
+            "a node that came back under an old name on an empty disk would otherwise start \
+             it on a new, empty volume, and what it wrote there would be lost when you \
+             restored; {nodes} logs which volume it lacks"
+        )],
+        suggestion: format!(
+            "stop it (`relish stop {app}{stop_ns}`), then bring its data back with `relish \
+             snapshot restore {app}{restore_ns} --from URL --to {target}` and `relish apply` \
+             its file; or, if an empty volume is what you want, `relish apply` its file \
+             straight after the stop",
+            app = app.app,
+            stop_ns = namespace("--namespace"),
+            restore_ns = namespace("-n"),
         ),
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
@@ -2352,6 +2485,271 @@ fn sustained_throttling(instances: &[&CpuThrottleObservation], now_minute: u64) 
 /// burst raises nothing and an episode clears within five minutes of
 /// ending. It's a warning at most. While a CPU autoscaler on the app is
 /// below its max, scaling is the answer, and it's an OK row that says so.
+/// #2114: each app's standby copy against the window it stated. A copy
+/// older than `max_loss` means a failover now would lose more than the app
+/// accepted; no standby at all means its node's death loses the volume.
+fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    let (mut current, mut seeding) = (0, 0);
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let Some(standby) = &app.standby else {
+            continue;
+        };
+        let warn = |id: &str, title: String, details: Vec<String>, suggestion: String| WtfFinding {
+            id: id.to_string(),
+            title,
+            details,
+            suggestion,
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
+        };
+        let window = crate::standby::evidence::short_duration(standby.max_loss_secs);
+        // Review of #3292: a failover that couldn't make the copy live,
+        // and an app that's down and won't fail over by itself.
+        if let Some(stuck) = &standby.failover_stuck {
+            report.warnings.push(warn(
+                "failover-needs-recovery",
+                format!(
+                    "app {}/{}'s failover {} to {} needs recovery",
+                    app.app, app.namespace, stuck.move_id, stuck.target
+                ),
+                stuck.reason.iter().cloned().collect(),
+                format!(
+                    "`relish move status {}` says why the copy didn't start on {}; once the \
+                     cause is fixed it keeps trying, and `relish move resolve {}` gives the \
+                     replica back to ordinary scheduling. Until then no other failover of the \
+                     app starts",
+                    stuck.move_id, stuck.target, stuck.move_id
+                ),
+            ));
+        }
+        if let Some(why) = &standby.withheld
+            && app.desired_replicas > 0
+            && app.running.values().sum::<u32>() == 0
+        {
+            report.warnings.push(warn(
+                "failover-withheld",
+                format!(
+                    "app {}/{} isn't running, and the leader won't fail it over by itself",
+                    app.app, app.namespace
+                ),
+                vec![why.clone()],
+                format!(
+                    "once you know its node is powered off (not paused or cut off), `relish \
+                     volumes failover {} -n {} --yes` starts it on its standby's copy",
+                    app.app, app.namespace
+                ),
+            ));
+        }
+        if let Some(moved) = &standby.new_volume {
+            let mut details = vec![standby.describe()];
+            // The copy is all that's left of the old volume: say so when
+            // the node holding it is down too.
+            let holder = standby.node.as_deref().unwrap_or("the standby node");
+            if let Some(down) = inputs.cluster.nodes.value().and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|node| node.node_id == holder && node.membership_state != "Alive")
+            }) {
+                details.push(format!(
+                    "{holder}, which holds that copy, is {}: until it's back, nothing holds \
+                     the old volume's data",
+                    down.membership_state
+                ));
+            }
+            let (title, suggestion) = match &moved.in_place_volume {
+                Some(volume) => (
+                    format!(
+                        "app {}/{} has a new volume in place at {}: {volume} was made again, \
+                         and its standby keeps the last copy of the old one",
+                        app.app, app.namespace, moved.now_on
+                    ),
+                    format!(
+                        "{} lost its volume (a replaced disk, a wiped volumes directory, a \
+                         reinstall); the copy on {holder} is kept, and nothing copies the new \
+                         volume, until you drop `[standby]` from the app (which deletes the \
+                         copy) and apply it again",
+                        moved.now_on
+                    ),
+                ),
+                None => (
+                    format!(
+                        "app {}/{} runs on {} with a new volume; its standby keeps the last \
+                         copy of the one it had on {}",
+                        app.app, app.namespace, moved.now_on, moved.old_home
+                    ),
+                    format!(
+                        "the app was started afresh after {} was written off; the copy on \
+                         {holder} is kept until you drop `[standby]` from the app (which \
+                         deletes it) and apply it again to protect the new volume",
+                        moved.old_home
+                    ),
+                ),
+            };
+            report
+                .warnings
+                .push(warn("standby-new-volume", title, details, suggestion));
+            continue;
+        }
+        match standby.state {
+            crate::standby::StandbyState::Stale => {
+                let age = standby
+                    .copy_age_secs
+                    .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                report.warnings.push(warn(
+                    "standby-stale",
+                    format!(
+                        "app {}/{}'s standby copy is {age} old, past its max_loss of {window}",
+                        app.app, app.namespace
+                    ),
+                    vec![format!(
+                        "if its node died now, the app would lose {age} of writes; {}",
+                        standby.describe()
+                    )],
+                    format!(
+                        "check that {} is up and reachable from the app's node; `relish \
+                         timeline {}` and its node's log (`relish logs` on it, lines starting \
+                         `standby:`) say why the copies stopped",
+                        standby.node.as_deref().unwrap_or("the standby node"),
+                        app.app
+                    ),
+                ));
+            }
+            crate::standby::StandbyState::Lost => {
+                report.warnings.push(warn(
+                    "standby-lost",
+                    format!(
+                        "app {}/{} has [standby], but no node holds a copy",
+                        app.app, app.namespace
+                    ),
+                    vec![
+                        standby
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "no node can hold it".to_string()),
+                    ],
+                    "give the cluster another ready node with the app's required labels and \
+                     its `[storage] volumes` on Btrfs, or uncordon one"
+                        .to_string(),
+                ));
+            }
+            crate::standby::StandbyState::Seeding if standby.seeding_slow() => {
+                let took = standby
+                    .seeding_for_secs
+                    .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                report.warnings.push(warn(
+                    "standby-seeding-slow",
+                    format!(
+                        "app {}/{}'s standby has been seeding its first copy for {took}",
+                        app.app, app.namespace
+                    ),
+                    vec![format!(
+                        "a first copy may take its max_loss of {window} and an hour more; until \
+                         it lands, the app's node's death loses the volume; {}",
+                        standby.describe()
+                    )],
+                    format!(
+                        "check that {} is up and reachable from the app's node, and its node's \
+                         log (`relish logs` on it, lines starting `standby:`); a large volume on \
+                         a slow link may just need longer",
+                        standby.node.as_deref().unwrap_or("the standby node")
+                    ),
+                ));
+            }
+            crate::standby::StandbyState::Seeding => seeding += 1,
+            crate::standby::StandbyState::Current => current += 1,
+        }
+    }
+    let mut held = Vec::new();
+    if current > 0 {
+        held.push(format!(
+            "{current} standby {} within {} window",
+            if current == 1 {
+                "copy is"
+            } else {
+                "copies are"
+            },
+            if current == 1 { "its" } else { "their" }
+        ));
+    }
+    if seeding > 0 {
+        held.push(format!(
+            "{seeding} {} seeding {} first copy",
+            if seeding == 1 {
+                "standby is"
+            } else {
+                "standbys are"
+            },
+            if seeding == 1 { "its" } else { "their" }
+        ));
+    }
+    if !held.is_empty() {
+        report.ok.push(WtfOk {
+            id: "standby".to_string(),
+            description: held.join("; "),
+        });
+    }
+}
+
+/// #2114, the whitepaper's promise since 0.1.0: an app with one replica and
+/// a managed volume, no standby, on a node whose snapshot schedule uploads
+/// no archives, loses its data with its node. Only judged where the node's
+/// own answer says so: a node that didn't answer is no evidence.
+fn check_volume_protection(inputs: &WtfInputs, report: &mut WtfReport) {
+    let (Some(apps), Some(archiving)) = (
+        inputs.applications.replicas.value(),
+        inputs.cluster.archiving_nodes.value(),
+    ) else {
+        return;
+    };
+    // The nodes whose diagnostics answered: each reports its disks.
+    let answered: std::collections::BTreeSet<&str> = inputs
+        .cluster
+        .disks
+        .value()
+        .map(|disks| disks.iter().map(|disk| disk.node_id.as_str()).collect())
+        .unwrap_or_default();
+    for app in apps
+        .iter()
+        .filter(|app| app.unprotected_volume && app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let Some(home) = app.placed.keys().next() else {
+            continue;
+        };
+        if !answered.contains(home.as_str()) || archiving.iter().any(|node| node == home) {
+            continue;
+        }
+        report.warnings.push(WtfFinding {
+            id: "volume-unprotected".to_string(),
+            title: format!(
+                "app {}/{} keeps its only copy of its volume on {home}",
+                app.app, app.namespace
+            ),
+            details: vec![format!(
+                "it runs one replica, has no [standby], and {home}'s snapshot schedule uploads no \
+                 archives: if {home} dies, the volume goes with it"
+            )],
+            suggestion: format!(
+                "give it a standby (`[app.{}.standby] max_loss = \"5m\"`, on nodes with Btrfs \
+                 volumes), or upload archives from {home} (`[storage.snapshots] interval_secs` \
+                 and `upload_url`)",
+                app.app
+            ),
+            correlated_events: Vec::new(),
+            affected_resource: app_resource(&app.app, &app.namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 fn check_cpu_throttling(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(observations) = inputs.applications.cpu_throttling.value() else {
         return;
@@ -4712,6 +5110,7 @@ pub(super) mod tests {
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
                 move_fence: available(Vec::new()),
+                archiving_nodes: available(vec!["node-1".to_string()]),
                 certificates: available(vec![CertificateObservation {
                     certificate_kind: "node".to_string(),
                     identity: "node-1".to_string(),
@@ -4783,6 +5182,7 @@ pub(super) mod tests {
                     unanswered: Vec::new(),
                     blocked: None,
                     volume_home_away: None,
+                    volume_held_on: Vec::new(),
                     unschedulable: None,
                     rollout_failed: None,
                     rollout_waiting_on: Vec::new(),
@@ -4793,6 +5193,9 @@ pub(super) mod tests {
                     never_ready: Vec::new(),
                     launch_failures: Vec::new(),
                     cpu_autoscale: None,
+                    standby: None,
+                    unprotected_volume: false,
+                    last_rehearsal: None,
                 }]),
                 alerts: available(Vec::new()),
                 cpu_throttling: available(Vec::new()),
@@ -4823,6 +5226,7 @@ pub(super) mod tests {
                 image_collection: gone(),
                 orphan_volumes: gone(),
                 move_fence: gone(),
+                archiving_nodes: gone(),
                 certificates: gone(),
                 registry: gone(),
                 tokens: gone(),
@@ -5040,6 +5444,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -5050,6 +5455,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 
@@ -7661,6 +8069,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7671,8 +8080,298 @@ pub(super) mod tests {
             health,
             never_ready,
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         inputs
+    }
+
+    /// `db`, one replica on node-1, changed by `change`.
+    fn db_with(change: impl FnOnce(&mut ReplicaObservation)) -> WtfInputs {
+        let mut inputs = db_with_health(Vec::new(), Vec::new());
+        let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+        db.running = BTreeMap::from([("node-1".to_string(), 1)]);
+        change(&mut db);
+        inputs.applications.replicas = available(vec![db]);
+        inputs
+    }
+
+    fn standby(
+        state: crate::standby::StandbyState,
+        age: Option<u64>,
+    ) -> crate::standby::evidence::StandbyEvidence {
+        crate::standby::evidence::StandbyEvidence {
+            node: Some("node-2".to_string()),
+            state,
+            max_loss_secs: 300,
+            copy_age_secs: age,
+            reason: Some("no other node is ready".to_string()),
+            fits: true,
+            seeding_for_secs: None,
+            new_volume: None,
+            withheld: None,
+            failover_stuck: None,
+        }
+    }
+
+    /// Review of #3292: a failover that needs recovery names its move and
+    /// how to resolve it; a down app the leader leaves to its operator
+    /// says why, and nothing is said while the app runs.
+    #[test]
+    fn a_stuck_or_withheld_failover_is_a_warning() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            let mut evidence = standby(StandbyState::Current, Some(10));
+            evidence.failover_stuck = Some(crate::standby::evidence::FailoverStuck {
+                move_id: "m7".into(),
+                target: "node-2".into(),
+                reason: Some("node-2 hasn't said it started db-0 within 10 minutes".into()),
+            });
+            db.standby = Some(evidence);
+        }));
+        let stuck = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "failover-needs-recovery")
+            .expect("a failover-needs-recovery warning");
+        assert!(
+            stuck.suggestion.contains("relish move resolve m7"),
+            "{}",
+            stuck.suggestion
+        );
+
+        let withheld = |running: bool| {
+            diagnose(&db_with(|db| {
+                let mut evidence = standby(StandbyState::Current, Some(10));
+                evidence.withheld = Some("the app says failover = \"manual\"".into());
+                db.standby = Some(evidence);
+                if !running {
+                    db.running = BTreeMap::new();
+                }
+            }))
+        };
+        let report = withheld(false);
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "failover-withheld")
+            .expect("a failover-withheld warning");
+        assert!(
+            finding.suggestion.contains("relish volumes failover db"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(
+            withheld(true)
+                .warnings
+                .iter()
+                .all(|finding| finding.id != "failover-withheld")
+        );
+    }
+
+    /// #2114: a copy past its window is a warning that says how much a
+    /// failover would lose; no standby at all is one too; a current copy is
+    /// fine.
+    #[test]
+    fn a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Stale, Some(420)));
+        }));
+        let stale = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-stale")
+            .expect("a standby-stale warning");
+        assert!(stale.title.contains("7m old"), "{}", stale.title);
+        assert!(stale.title.contains("max_loss of 5m"), "{}", stale.title);
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Lost, None));
+        }));
+        let lost = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-lost")
+            .expect("a standby-lost warning");
+        assert_eq!(lost.details, vec!["no other node is ready".to_string()]);
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Current, Some(10)));
+        }));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|finding| !finding.id.starts_with("standby")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(report.ok.iter().any(|ok| ok.id == "standby"));
+    }
+
+    /// Review of #3288: a first copy is fine until its window and an hour
+    /// more have passed, then a warning; the OK line tells seeding from
+    /// within the window.
+    #[test]
+    fn a_first_copy_is_fine_until_an_hour_past_its_window() {
+        use crate::standby::StandbyState;
+        let seeding_for = |secs| {
+            diagnose(&db_with(|db| {
+                let mut seeding = standby(StandbyState::Seeding, None);
+                seeding.seeding_for_secs = Some(secs);
+                db.standby = Some(seeding);
+            }))
+        };
+        let early = seeding_for(300 + 3600);
+        assert!(
+            early
+                .warnings
+                .iter()
+                .all(|finding| !finding.id.starts_with("standby"))
+        );
+        let ok = early.ok.iter().find(|ok| ok.id == "standby").unwrap();
+        assert_eq!(ok.description, "1 standby is seeding its first copy");
+        let late = seeding_for(300 + 3601);
+        let slow = late
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-seeding-slow")
+            .expect("a standby-seeding-slow warning");
+        assert!(slow.title.contains("for 1h 5m 1s"), "{}", slow.title);
+
+        let current = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Current, Some(10)));
+        }));
+        let ok = current.ok.iter().find(|ok| ok.id == "standby").unwrap();
+        assert_eq!(ok.description, "1 standby copy is within its window");
+    }
+
+    /// Review of #3288, check 5: an app started afresh on another node is a
+    /// warning that names both nodes, not a stale copy.
+    #[test]
+    fn an_app_started_afresh_elsewhere_names_the_kept_copy() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            let mut kept = standby(StandbyState::Stale, Some(900));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-3".into(),
+                in_place_volume: None,
+            });
+            db.standby = Some(kept);
+        }));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .expect("a standby-new-volume warning");
+        assert!(
+            finding.title.contains("runs on node-3"),
+            "{}",
+            finding.title
+        );
+        assert!(finding.title.contains("on node-1"), "{}", finding.title);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|finding| finding.id != "standby-stale")
+        );
+        assert_eq!(finding.details.len(), 1, "{:?}", finding.details);
+
+        // Review of #3288: the node holding the copy is down as well.
+        let mut inputs = db_with(|db| {
+            let mut kept = standby(StandbyState::Current, Some(10));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-3".into(),
+                in_place_volume: None,
+            });
+            db.standby = Some(kept);
+        });
+        inputs.cluster.nodes = available(vec![NodeObservation {
+            unreachable_since_unix_ms: None,
+            node_id: "node-2".to_string(),
+            membership_state: "Dead".to_string(),
+            agent_reachable: false,
+        }]);
+        let report = diagnose(&inputs);
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .unwrap();
+        assert!(
+            finding.details[1].starts_with("node-2, which holds that copy, is Dead"),
+            "{:?}",
+            finding.details
+        );
+    }
+
+    /// Follow-up to #3288: a volume made again in place says so, and where.
+    #[test]
+    fn a_volume_made_again_in_place_says_where() {
+        use crate::standby::StandbyState;
+        let report = diagnose(&db_with(|db| {
+            let mut kept = standby(StandbyState::Stale, Some(900));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-1".into(),
+                in_place_volume: Some("/data".into()),
+            });
+            db.standby = Some(kept);
+        }));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .expect("a standby-new-volume warning");
+        assert!(
+            finding.title.contains("new volume in place at node-1"),
+            "{}",
+            finding.title
+        );
+        assert!(
+            finding.details[0].starts_with("new volume in place at node-1: /data was made again"),
+            "{:?}",
+            finding.details
+        );
+    }
+
+    /// #2114, the whitepaper's promise: one replica, a managed volume, no
+    /// standby and no archives from its node is a warning; archives from
+    /// the node, or a node that didn't answer, aren't.
+    #[test]
+    fn an_unprotected_volume_app_is_a_warning_unless_its_node_archives() {
+        let warned = |inputs: &WtfInputs| {
+            diagnose(inputs)
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "volume-unprotected")
+        };
+        let mut inputs = db_with(|db| db.unprotected_volume = true);
+        inputs.cluster.archiving_nodes = available(Vec::new());
+        assert!(warned(&inputs));
+        let finding = diagnose(&inputs)
+            .warnings
+            .into_iter()
+            .find(|finding| finding.id == "volume-unprotected")
+            .unwrap();
+        assert!(
+            finding.suggestion.contains("standby"),
+            "{}",
+            finding.suggestion
+        );
+        inputs.cluster.archiving_nodes = available(vec!["node-1".to_string()]);
+        assert!(!warned(&inputs));
+        inputs.cluster.archiving_nodes = Evidence::Unavailable {
+            reason: "node-1 didn't answer".to_string(),
+        };
+        assert!(!warned(&inputs));
+        let protected = db_with(|db| db.unprotected_volume = false);
+        assert!(!warned(&protected));
     }
 
     fn observed(
@@ -7784,6 +8483,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7798,6 +8498,9 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -7842,6 +8545,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7857,6 +8561,9 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -7892,6 +8599,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7907,6 +8615,9 @@ pub(super) mod tests {
             health: Vec::new(),
             never_ready: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -7939,6 +8650,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7953,6 +8665,9 @@ pub(super) mod tests {
                 reason: "binary not found: /opt/ghost/server".to_string(),
             }],
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -7999,6 +8714,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8009,6 +8725,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8037,6 +8756,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8047,6 +8767,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -8073,6 +8796,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8083,6 +8807,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         let finding = report
@@ -8126,6 +8853,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: desired_replicas,
@@ -8140,6 +8868,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         inputs
     }
@@ -8244,6 +8975,10 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
+            volume_held_on: Vec::new(),
         }]);
 
         let report = diagnose(&inputs);
@@ -8280,6 +9015,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 1,
                 wanted: 3,
@@ -8294,6 +9030,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8352,6 +9091,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8362,6 +9102,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         inputs
     }
@@ -8499,6 +9242,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8509,6 +9253,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8736,6 +9483,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: Some(reason.to_string()),
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8746,6 +9494,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8786,6 +9537,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: Some(crate::meat::deploy_types::RolloutFailure {
                 fingerprint: "abc".to_string(),
@@ -8801,6 +9553,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8819,6 +9574,89 @@ pub(super) mod tests {
         assert!(report.ok.iter().any(|ok| ok.id == "replicas"));
     }
 
+    /// #632: an app whose last recovery rehearsal failed is a warning with
+    /// the code and the cleanup; a passing or running one says nothing.
+    #[test]
+    fn a_failed_rehearsal_is_a_warning_and_a_pass_is_quiet() {
+        let observation = |last: crate::rehearsal::LastRehearsal| ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "default".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-1".to_string(), 1)]),
+            running: BTreeMap::from([("node-1".to_string(), 1)]),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+            last_rehearsal: Some(last),
+            standby: None,
+            unprotected_volume: false,
+            volume_held_on: Vec::new(),
+        };
+        let last = |outcome, cleanup| crate::rehearsal::LastRehearsal {
+            id: "5f0c2a9d".to_string(),
+            started_at_unix_ms: 1_766_000_000_000,
+            finished_at_unix_ms: Some(1_766_000_060_000),
+            recovery_point_unix_ms: Some(1_765_990_000_000),
+            outcome,
+            cleanup,
+        };
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = available(vec![observation(last(
+            crate::rehearsal::Outcome::Failed {
+                code: "wrong_key".to_string(),
+                reason: "sealed under another master key".to_string(),
+            },
+            crate::rehearsal::Cleanup::Unconfirmed {
+                reason: "timed out".to_string(),
+            },
+        ))]);
+        let report = diagnose(&inputs);
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "rehearsal-failed")
+            .expect("a failed rehearsal is a warning");
+        assert_eq!(
+            finding.title,
+            "app db/default's last recovery rehearsal failed (wrong_key)"
+        );
+        assert!(finding.details[0].contains("sealed under another master key"));
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|d| d.contains("wasn't confirmed gone"))
+        );
+        assert!(finding.suggestion.contains("relish snapshot rehearse db"));
+
+        for outcome in [
+            crate::rehearsal::Outcome::Passed,
+            crate::rehearsal::Outcome::Running,
+        ] {
+            let mut inputs = healthy_inputs();
+            inputs.applications.replicas = available(vec![observation(last(
+                outcome,
+                crate::rehearsal::Cleanup::Pending,
+            ))]);
+            let report = diagnose(&inputs);
+            assert!(
+                !report.warnings.iter().any(|f| f.id == "rehearsal-failed"),
+                "{:?}",
+                report.warnings
+            );
+        }
+    }
+
     /// #3082: a rollout step held by a node out of the cluster is a warning
     /// that names the node and both ways out.
     #[test]
@@ -8833,6 +9671,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
@@ -8849,6 +9688,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8883,6 +9725,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
@@ -8899,6 +9742,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8915,6 +9761,81 @@ pub(super) mod tests {
         assert!(finding.suggestion.contains("relish drain status node-2"));
     }
 
+    /// #3309: after a council recovery, a volume app whose home came back
+    /// on an empty disk isn't started there. That's an outage only the
+    /// operator ends, so it's critical, and it names both ways out.
+    #[test]
+    fn a_volume_app_held_after_a_recovery_is_critical_and_names_both_ways_out() {
+        let mut inputs = healthy_inputs();
+        let mut held = ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "prod".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-01".to_string(), 1)]),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            volume_held_on: vec!["node-01".to_string()],
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        };
+        inputs.applications.replicas = available(vec![held.clone()]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "volume-held-after-recovery")
+            .expect("a held volume app is critical");
+        assert_eq!(
+            finding.title,
+            "app db/prod isn't started: after the council recovery, node-01 starts it only \
+             on the volume it had there"
+        );
+        for way_out in [
+            "relish snapshot restore db -n prod --from URL --to node-01",
+            "relish stop db --namespace prod",
+            "relish apply",
+        ] {
+            assert!(
+                finding.suggestion.contains(way_out),
+                "{way_out}: {}",
+                finding.suggestion
+            );
+        }
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "under-replicated"),
+            "the hold replaces the generic finding"
+        );
+
+        // Running on the volume it kept, it has nothing to report.
+        held.running = BTreeMap::from([("node-01".to_string(), 1)]);
+        inputs.applications.replicas = available(vec![held]);
+        let report = diagnose(&inputs);
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "volume-held-after-recovery")
+        );
+    }
+
     /// #423: a volume app waiting for its home node is an outage, so it is
     /// critical, and it names the node and both ways out.
     #[test]
@@ -8929,6 +9850,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: Some("node-2".to_string()),
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8939,6 +9861,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -8980,6 +9905,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8990,6 +9916,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.critical.is_empty(), "{:?}", report.critical);
@@ -9008,6 +9937,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -9018,6 +9948,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }]);
         let report = diagnose(&inputs);
         assert!(report.warnings.is_empty());
@@ -9602,10 +10535,11 @@ pub(super) mod tests {
             imported_bytes: 0,
             imported_entries: 0,
             transfer: None,
-            restore: None,
             sized_volumes: false,
             reason: None,
+            restore: None,
             stopped_in: None,
+            failover: None,
         }
     }
 
@@ -9723,6 +10657,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -9733,6 +10668,9 @@ pub(super) mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 

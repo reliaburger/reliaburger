@@ -331,6 +331,40 @@ pub fn record_switches_owed<'a>(
     }
 }
 
+/// The apps on each node whose moved or failed-over volumes aren't live
+/// there yet: the switch-in, or a failover's activation, hasn't finished
+/// (review of #3292, M2). Whatever is at such an app's live path isn't the
+/// app's volume, so the node takes no standby cut of it.
+type NotLiveApps = BTreeMap<String, BTreeSet<(String, String)>>;
+
+static NOT_LIVE: LazyLock<Mutex<NotLiveApps>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn not_live_apps() -> std::sync::MutexGuard<'static, NotLiveApps> {
+    // Short synchronous critical sections only, as for `SERVED`.
+    NOT_LIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Record the apps (namespace, name) whose incoming volumes aren't live on
+/// `node` after its latest pass, replacing what it recorded before.
+pub fn record_not_live(node: &str, apps: BTreeSet<(String, String)>) {
+    let mut recorded = not_live_apps();
+    if apps.is_empty() {
+        recorded.remove(node);
+    } else {
+        recorded.insert(node.to_string(), apps);
+    }
+}
+
+/// Whether `node`'s latest pass left `namespace/app`'s incoming volumes
+/// not yet live.
+pub fn not_live(node: &str, namespace: &str, app: &str) -> bool {
+    not_live_apps()
+        .get(node)
+        .is_some_and(|apps| apps.contains(&(namespace.to_string(), app.to_string())))
+}
+
 /// The volumes an incoming order owes a switch-in for: every volume of a
 /// move this node is the target of, unless the move was cancelled.
 pub fn switches_owed_by(incoming: &[MoveOrder]) -> Vec<(&str, &str, &str)> {
@@ -427,6 +461,7 @@ mod tests {
             volumes: vec!["/data".into()],
             peer: Some(NodeId("b".into())),
             sized: false,
+            failover_cut: None,
             restore: None,
         }
     }
@@ -569,6 +604,19 @@ mod tests {
             switch_owed("default", "web", "/cache"),
             "another node's stays"
         );
+    }
+
+    /// Review of #3292, M2: a node remembers which apps' volumes aren't
+    /// live yet, per node, until its next pass says otherwise.
+    #[test]
+    fn an_app_whose_volume_is_not_live_is_recorded_per_node() {
+        let db = ("default".to_string(), "db".to_string());
+        record_not_live("live-a", BTreeSet::from([db.clone()]));
+        assert!(not_live("live-a", "default", "db"));
+        assert!(!not_live("live-b", "default", "db"));
+        assert!(!not_live("live-a", "default", "web"));
+        record_not_live("live-a", BTreeSet::new());
+        assert!(!not_live("live-a", "default", "db"));
     }
 
     #[test]

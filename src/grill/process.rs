@@ -932,6 +932,15 @@ impl super::Grill for ProcessGrill {
         // follow the foreground contract. Detached groups are unsupported.
         #[cfg(unix)]
         cmd.process_group(0);
+        // A Bun started ignoring a stop signal must not hand that on: the
+        // workload would never see its stop.
+        //
+        // SAFETY: the closure runs in the forked child before `exec` and
+        // calls only `signal(2)`, which is async-signal-safe and allocates
+        // nothing.
+        unsafe {
+            cmd.pre_exec(super::stop::restore_default_stop_signals);
+        }
 
         cmd.env_clear();
         cmd.envs(host_environment(&entry.spec.process.env));

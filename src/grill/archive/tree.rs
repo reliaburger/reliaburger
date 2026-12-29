@@ -179,7 +179,13 @@ struct RootAttributes {
 /// Ownership is restored only when Bun runs as root (a plain user can't
 /// give files away); modes, times, links and holes always are. Entries
 /// that would land outside `destination` are refused by the `tar` crate.
-pub fn unpack_tree<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
+/// `entries`, if given, counts each file, directory and link made, for a
+/// restore's progress (the root is `destination` itself, not one made).
+pub fn unpack_tree<R: Read>(
+    reader: R,
+    destination: &Path,
+    entries: Option<&std::sync::atomic::AtomicU64>,
+) -> io::Result<()> {
     let as_root = nix::unistd::geteuid().is_root();
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
@@ -234,17 +240,25 @@ pub fn unpack_tree<R: Read>(reader: R, destination: &Path) -> io::Result<()> {
             directories.push(entry);
         } else {
             unpack_one(&mut entry, destination)?;
+            count(entries);
         }
     }
     directories.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
     for mut directory in directories {
         unpack_one(&mut directory, destination)?;
+        count(entries);
     }
 
     if let Some(root) = root {
         apply_root(destination, &root, as_root)?;
     }
     Ok(())
+}
+
+fn count(entries: Option<&std::sync::atomic::AtomicU64>) {
+    if let Some(entries) = entries {
+        entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Unpack one entry inside `destination`. The crate answers `Ok(false)` for
@@ -297,8 +311,27 @@ mod tests {
         let stats = append_tree(&mut builder, source).unwrap();
         let bytes = builder.into_inner().unwrap();
         let out = tempfile::tempdir().unwrap();
-        unpack_tree(bytes.as_slice(), out.path()).unwrap();
+        unpack_tree(bytes.as_slice(), out.path(), None).unwrap();
         (out, stats)
+    }
+
+    /// #2115 follow-up: a restore's transfer note counts the entries it
+    /// makes, as a cold move's does, so it never reads "0 entries". The
+    /// volume's root is the staging itself, not an entry it makes.
+    #[test]
+    fn unpacking_counts_each_entry_it_makes() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir(source.path().join("dir")).unwrap();
+        std::fs::write(source.path().join("dir/file"), b"data").unwrap();
+        std::fs::write(source.path().join("top"), b"more").unwrap();
+        std::os::unix::fs::symlink("top", source.path().join("link")).unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tree(&mut builder, source.path()).unwrap();
+        let bytes = builder.into_inner().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let entries = std::sync::atomic::AtomicU64::new(0);
+        unpack_tree(bytes.as_slice(), out.path(), Some(&entries)).unwrap();
+        assert_eq!(entries.load(std::sync::atomic::Ordering::Relaxed), 4);
     }
 
     fn mode(path: &Path) -> u32 {
@@ -430,7 +463,7 @@ mod tests {
             bytes.len()
         );
         let out = tempfile::tempdir().unwrap();
-        unpack_tree(bytes.as_slice(), out.path()).unwrap();
+        unpack_tree(bytes.as_slice(), out.path(), None).unwrap();
 
         let restored = std::fs::metadata(out.path().join("sparse")).unwrap();
         assert_eq!(restored.len(), 256 * 1024 * 1024);
@@ -534,7 +567,7 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let bytes = hostile(entries);
         assert!(
-            unpack_tree(bytes.as_slice(), out.path()).is_err(),
+            unpack_tree(bytes.as_slice(), out.path(), None).is_err(),
             "{entries:?} was accepted"
         );
         out
@@ -546,7 +579,7 @@ mod tests {
         let destination = parent.path().join("restored");
         std::fs::create_dir(&destination).unwrap();
         let bytes = hostile(&[("../escaped", tar::EntryType::Regular, None, b"x")]);
-        assert!(unpack_tree(bytes.as_slice(), &destination).is_err());
+        assert!(unpack_tree(bytes.as_slice(), &destination, None).is_err());
         assert!(!parent.path().join("escaped").exists());
     }
 
@@ -554,7 +587,7 @@ mod tests {
     fn an_absolute_path_lands_inside_the_destination() {
         let out = tempfile::tempdir().unwrap();
         let bytes = hostile(&[("/etc/planted-by-test", tar::EntryType::Regular, None, b"x")]);
-        unpack_tree(bytes.as_slice(), out.path()).unwrap();
+        unpack_tree(bytes.as_slice(), out.path(), None).unwrap();
         assert!(out.path().join("etc/planted-by-test").exists());
         assert!(!Path::new("/etc/planted-by-test").exists());
     }
@@ -627,7 +660,7 @@ mod tests {
         let bytes = builder.into_inner().unwrap();
 
         let out = tempfile::tempdir().unwrap();
-        assert!(unpack_tree(bytes.as_slice(), out.path()).is_err());
+        assert!(unpack_tree(bytes.as_slice(), out.path(), None).is_err());
         assert!(!Path::new("/planted").exists());
     }
 }

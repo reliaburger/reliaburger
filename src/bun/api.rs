@@ -72,6 +72,8 @@ pub(crate) mod policies;
 mod port_forward;
 pub(crate) mod proposals;
 mod registry;
+mod rehearsals;
+use rehearsals::{rehearsal_finish_handler, rehearsal_start_handler, rehearsals_handler};
 mod resilience;
 mod secrets;
 mod snapshots;
@@ -153,7 +155,7 @@ use metrics::{
 use moves::{
     move_cancel_handler, move_report_handler, move_request_handler, move_resolve_handler,
     move_volume_chunk_handler, move_volumes_handler, moves_handler, restore_request_handler,
-    writer_lease_renew_handler,
+    volumes_failover_handler, writer_lease_renew_handler,
 };
 use node_info::{
     DesiredAppsSource, app_spec_handler, capabilities_handler, cluster_capabilities_handler,
@@ -993,6 +995,7 @@ pub fn router_with_upgrade(
             axum::routing::delete(snapshot_delete_handler),
         )
         .route("/v1/volumes", get(volumes_handler))
+        .route("/v1/volumes/failover", post(volumes_failover_handler))
         .route(
             "/v1/volumes/{namespace}/{app}",
             axum::routing::delete(volume_delete_handler),
@@ -1048,6 +1051,11 @@ pub fn router_with_upgrade(
         .route("/v1/moves", get(moves_handler).post(move_request_handler))
         .route("/v1/moves/report", post(move_report_handler))
         .route("/v1/moves/restore", post(restore_request_handler))
+        .route(
+            "/v1/rehearsals",
+            get(rehearsals_handler).post(rehearsal_start_handler),
+        )
+        .route("/v1/rehearsals/{id}/finish", post(rehearsal_finish_handler))
         .route(
             "/v1/moves/writer-leases/renew",
             post(writer_lease_renew_handler),

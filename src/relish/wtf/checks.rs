@@ -383,6 +383,29 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "deploy-an-app",
     },
     CheckKind {
+        id: "standby",
+        findings: &[
+            "standby-stale",
+            "standby-lost",
+            "standby-seeding-slow",
+            "standby-new-volume",
+            "volume-unprotected",
+            "failover-needs-recovery",
+            "failover-withheld",
+        ],
+        // The app evidence is the replicas check's; this one adds the
+        // nodes that upload archives.
+        sources: &["archiving_nodes"],
+        tests: "For every app with [standby], reads the leader's record of its copy: older \
+                than the app's max_loss is a warning, and so is no node holding one, a \
+                first copy still on its way an hour past max_loss, and an app started \
+                afresh on another node while its standby keeps the old volume. An app \
+                with one replica, a managed volume and no standby, on a node whose snapshot \
+                schedule uploads no archives, is a warning too.",
+        docs: "11_images-and-volumes.md#standby-copies",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "replicas",
         findings: &[
             "launch-failed",
@@ -390,6 +413,7 @@ pub const CHECKS: &[CheckKind] = &[
             "sidecar-crash-loop",
             "sidecar-down",
             "quota-blocked",
+            "volume-held-after-recovery",
             "volume-home-away",
             "replicas-unknown",
             "unschedulable",
@@ -463,6 +487,16 @@ pub const CHECKS: &[CheckKind] = &[
                 With none there's no row.",
         docs: "01_deploy-an-app.md#rolling-deploys",
         manual: "deploy-an-app",
+    },
+    CheckKind {
+        id: "rehearsals",
+        findings: &["rehearsal-failed"],
+        sources: &[],
+        tests: "Reads each app's last recovery rehearsal from the council (#632). One that \
+                failed is a warning, with its code and whether its scratch copy is gone. A \
+                pass, one still running, or an app never rehearsed gives no row.",
+        docs: "11_images-and-volumes.md#rehearsing-a-recovery",
+        manual: "images-and-volumes",
     },
     CheckKind {
         id: "deploys",

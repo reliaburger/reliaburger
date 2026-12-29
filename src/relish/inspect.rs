@@ -330,6 +330,33 @@ impl serde::Serialize for Inspection {
     }
 }
 
+/// One line for an app's last recovery rehearsal (#632): how it went,
+/// when, the recovery point it restored and whether its copy is gone.
+pub fn describe_rehearsal(last: &crate::rehearsal::LastRehearsal) -> String {
+    let when = |ms: u64| {
+        crate::relish::commands::rfc3339(ms / 1000).unwrap_or_else(|| "an unknown time".into())
+    };
+    let outcome = match &last.outcome {
+        crate::rehearsal::Outcome::Running => "running".to_string(),
+        crate::rehearsal::Outcome::Passed => "passed".to_string(),
+        crate::rehearsal::Outcome::Failed { code, .. } => format!("failed ({code})"),
+    };
+    let point = last
+        .recovery_point_unix_ms
+        .map(|ms| format!(", recovery point {}", when(ms)))
+        .unwrap_or_default();
+    let cleanup = match &last.cleanup {
+        crate::rehearsal::Cleanup::Confirmed => "scratch copy removed",
+        crate::rehearsal::Cleanup::Pending => "scratch copy not yet removed",
+        crate::rehearsal::Cleanup::Unconfirmed { .. } => "scratch copy not confirmed removed",
+    };
+    format!(
+        "{outcome}, started {}{point}; {cleanup} (rehearsal {})",
+        when(last.started_at_unix_ms),
+        last.id
+    )
+}
+
 /// Render an inspection for people: a replica summary per namespace, a line
 /// for every node that didn't answer, then every instance with its node.
 pub fn render(inspection: &Inspection) -> String {
@@ -424,8 +451,33 @@ pub fn render(inspection: &Inspection) -> String {
                         "  Waiting:   for {home}, which holds its volume and is out of the cluster"
                     );
                 }
+                if let Some(standby) = &app.standby {
+                    let _ = writeln!(out, "  Standby:   {}", standby.describe());
+                    // Review of #3292: say when the leader wouldn't fail
+                    // the app over by itself, and a failover that's stuck.
+                    if let Some(why) = &standby.withheld {
+                        let _ = writeln!(out, "  Failover:  by hand only now: {why}");
+                    }
+                    if let Some(stuck) = &standby.failover_stuck {
+                        let _ = writeln!(
+                            out,
+                            "  Failover:  {} to {} needs recovery (`relish move status {}`)",
+                            stuck.move_id, stuck.target, stuck.move_id
+                        );
+                    }
+                }
+                // #3309: a recovered council's hold, while it keeps the app
+                // from starting.
+                if !app.volume_held_on.is_empty()
+                    && running < usize::try_from(app.desired_replicas).unwrap_or(usize::MAX)
+                {
+                    let _ = writeln!(out, "  Held:      {}", held_after_recovery(app));
+                }
                 for replicas in &unseen {
                     let _ = writeln!(out, "  Unknown:   {}", replicas.describe());
+                }
+                if let Some(last) = &app.last_rehearsal {
+                    let _ = writeln!(out, "  Rehearsed: {}", describe_rehearsal(last));
                 }
                 // #702: some replicas found no node; say how many and why.
                 // The scheduler records an app pinned to a lost node as
@@ -478,6 +530,28 @@ pub fn render(inspection: &Inspection) -> String {
         out.push('\n');
     }
     out
+}
+
+/// What `relish inspect` says of an app a council recovery holds (#3309),
+/// with the two ways to start it.
+fn held_after_recovery(app: &DesiredAppEvidence) -> String {
+    let nodes = app.volume_held_on.join(", ");
+    let target = app.volume_held_on.first().map_or("NODE", String::as_str);
+    let (stop_ns, restore_ns) = if app.namespace == "default" {
+        (String::new(), String::new())
+    } else {
+        (
+            format!(" --namespace {}", app.namespace),
+            format!(" -n {}", app.namespace),
+        )
+    };
+    let name = &app.app;
+    format!(
+        "after the council recovery, {nodes} starts it only on the volume it had there; \
+         restore it (relish stop {name}{stop_ns}, then relish snapshot restore \
+         {name}{restore_ns} --from URL --to {target}, then relish apply), or start it empty \
+         (relish stop {name}{stop_ns}, then relish apply)"
+    )
 }
 
 /// What losing a node would do to the app in `namespace` (#631): a line
@@ -613,6 +687,7 @@ mod tests {
                 .map(|(node, count)| (node.to_string(), *count))
                 .collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -622,6 +697,8 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         }
     }
 
@@ -1065,6 +1142,75 @@ mod tests {
         );
     }
 
+    /// #2114: an app with a standby says where its copy is and how old,
+    /// against the window it states.
+    #[test]
+    fn a_standby_app_says_where_its_copy_is_and_how_old() {
+        let inspection = Inspection {
+            name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
+            desired: Ok(vec![DesiredAppEvidence {
+                standby: Some(crate::standby::evidence::StandbyEvidence {
+                    node: Some("node-2".to_string()),
+                    state: crate::standby::StandbyState::Current,
+                    max_loss_secs: 300,
+                    copy_age_secs: Some(130),
+                    reason: None,
+                    fits: false,
+                    seeding_for_secs: None,
+                    new_volume: None,
+                    withheld: None,
+                    failover_stuck: None,
+                }),
+                ..desired(1, &[("node-1", 1)])
+            }]),
+            nodes: vec![NodeReport {
+                node: "node-1".to_string(),
+                answer: NodeAnswer::Answered(Vec::new()),
+            }],
+            resilience: None,
+        };
+
+        let output = render(&inspection);
+        assert!(
+            output.contains(
+                "  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m); the app wouldn't \
+                 fit there today\n"
+            ),
+            "{output}"
+        );
+    }
+
+    /// #3309: a volume app a council recovery holds says why it isn't
+    /// running, and the two ways out.
+    #[test]
+    fn a_volume_app_held_after_a_recovery_says_why_and_how_to_start_it() {
+        let inspection = Inspection {
+            name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
+            desired: Ok(vec![DesiredAppEvidence {
+                volume_held_on: vec!["node-01".to_string()],
+                ..desired(1, &[("node-01", 1)])
+            }]),
+            nodes: vec![NodeReport {
+                node: "node-01".to_string(),
+                answer: NodeAnswer::Answered(Vec::new()),
+            }],
+            resilience: None,
+        };
+
+        let output = render(&inspection);
+        assert!(
+            output.contains(
+                "  Held:      after the council recovery, node-01 starts it only on the volume \
+                 it had there; restore it (relish stop hello, then relish snapshot restore \
+                 hello --from URL --to node-01, then relish apply), or start it empty \
+                 (relish stop hello, then relish apply)\n"
+            ),
+            "{output}"
+        );
+    }
+
     #[test]
     fn unknown_desired_state_is_said_not_guessed() {
         let inspection = Inspection {
@@ -1190,5 +1336,26 @@ mod tests {
         .unwrap();
         assert_eq!(json["desired"], serde_json::Value::Null);
         assert_eq!(json["desired_error"], "council unreachable");
+    }
+
+    /// #632: an app's last rehearsal is one line under its replicas.
+    #[test]
+    fn an_apps_last_rehearsal_is_one_line() {
+        let line = super::describe_rehearsal(&crate::rehearsal::LastRehearsal {
+            id: "5f0c2a9d".into(),
+            started_at_unix_ms: 1_766_829_731_000,
+            finished_at_unix_ms: None,
+            recovery_point_unix_ms: Some(1_766_804_400_000),
+            outcome: crate::rehearsal::Outcome::Failed {
+                code: "wrong_key".into(),
+                reason: "sealed under another key".into(),
+            },
+            cleanup: crate::rehearsal::Cleanup::Confirmed,
+        });
+        assert_eq!(
+            line,
+            "failed (wrong_key), started 2025-12-27T10:02:11Z, recovery point \
+             2025-12-27T03:00:00Z; scratch copy removed (rehearsal 5f0c2a9d)"
+        );
     }
 }

@@ -61,6 +61,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         scheduled_replicas: 1,
         placements: Default::default(),
         service_port: Some(8080),
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: None,
@@ -70,6 +71,8 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         managed_volumes: Vec::new(),
         stopped: false,
         cpu_autoscale: None,
+        standby: None,
+        last_rehearsal: None,
     };
 
     let visible = filter_desired_apps_for_scope(
@@ -9979,6 +9982,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         scheduled_replicas: 0,
         placements: std::collections::BTreeMap::from([("node-3".to_string(), 1)]),
         service_port: None,
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: Some(crate::meat::types::Unschedulable {
@@ -9992,6 +9996,8 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         managed_volumes: Vec::new(),
         stopped: false,
         cpu_autoscale: None,
+        standby: None,
+        last_rehearsal: None,
     };
     let unreachable =
         std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
@@ -10033,6 +10039,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             scheduled_replicas: 2,
             placements: Default::default(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -10042,6 +10049,8 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
@@ -10053,6 +10062,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             scheduled_replicas: 0,
             placements: Default::default(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -10062,6 +10072,8 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         },
     ];
     let rows = statuses_to_dashboard_apps(
@@ -15324,6 +15336,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                         scheduled_replicas: 0,
                         placements: Default::default(),
                         service_port: None,
+                        volume_held_on: Vec::new(),
                         blocked: None,
                         volume_home_away: None,
                         unschedulable: None,
@@ -15334,6 +15347,8 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                         owner: None,
                         stopped: true,
                         cpu_autoscale: None,
+                        standby: None,
+                        last_rehearsal: None,
                     }]);
                 }
                 AgentCommand::VolumeRemove { response, .. } => {
@@ -15387,6 +15402,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         scheduled_replicas: 1,
                         placements: [("local".to_string(), 1)].into_iter().collect(),
                         service_port: None,
+                        volume_held_on: Vec::new(),
                         blocked: None,
                         volume_home_away: None,
                         unschedulable: None,
@@ -15397,6 +15413,8 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         owner: None,
                         stopped: false,
                         cpu_autoscale: None,
+                        standby: None,
+                        last_rehearsal: None,
                     }]);
                 }
                 AgentCommand::VolumeRemove { response, .. } => {

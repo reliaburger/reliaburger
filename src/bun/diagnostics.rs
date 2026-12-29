@@ -79,6 +79,9 @@ pub struct DiagnosticStaticEvidence {
     /// The node's image store: unpacked sizes and how its last collection
     /// pass went (#2524). Unset on a node whose runtime pulls no images.
     pub image_store: crate::grill::image::ImageStoreStatus,
+    /// Whether the node's snapshot schedule uploads archives
+    /// (`[storage.snapshots]` with an interval and an `upload_url`).
+    pub archives_volumes: bool,
 }
 
 /// A store whose export is failing (#2062). With an export destination set,
@@ -486,6 +489,10 @@ pub struct LocalDiagnosticSnapshot {
     /// acting (#3099 review F1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_fence: Option<MoveFenceEvidence>,
+    /// Whether the node's snapshot schedule uploads archives of its volumes
+    /// to an object store (#2114): a volume app with no standby on a node
+    /// that doesn't is lost with the node.
+    pub archives_volumes: bool,
 }
 
 /// Desired service state used to distinguish an intentionally empty service
@@ -516,6 +523,13 @@ pub struct DesiredAppEvidence {
     /// start it elsewhere on an empty volume (#423). `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The nodes a council recovery holds the app on (#3309): each starts
+    /// it only on a volume it already has, so a home that came back on an
+    /// empty disk leaves it unstarted until the operator restores it, or
+    /// stops and applies it to start it empty. Empty when it isn't held,
+    /// and for a stopped app.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_held_on: Vec<String>,
     /// The scheduler placed only some of the app's replicas: how many, out
     /// of how many, and why the rest have no node (#702). `None` when every
     /// replica is placed.
@@ -568,6 +582,14 @@ pub struct DesiredAppEvidence {
     /// which runs no autoscaler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<CpuAutoscaleEvidence>,
+    /// The app's standby copy (#2114): its node, where it stands and how
+    /// old its copy is. `None` for an app without `[standby]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<crate::standby::evidence::StandbyEvidence>,
+    /// The app's last recovery rehearsal (#632), as a reader should see
+    /// it. `None` when it was never rehearsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
 }
 
 /// An app's CPU autoscaler (#2880): how many replicas it wants now and the
@@ -1050,6 +1072,7 @@ mod tests {
             export_holds: Vec::new(),
             image_collection: None,
             move_fence: None,
+            archives_volumes: false,
         };
 
         let json = serde_json::to_string(&snapshot).unwrap();

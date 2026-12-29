@@ -189,6 +189,27 @@ impl VolumeManager {
         owned::prepare(self, namespace, app, spec)
     }
 
+    /// A rehearsal copy's provisioned test volumes not yet filled from
+    /// their archives, as `(mount path, host path)` (#632).
+    pub fn unseeded_test_volumes(
+        &self,
+        namespace: &str,
+        app: &str,
+    ) -> Result<Vec<(PathBuf, PathBuf)>, VolumeError> {
+        owned::unseeded(self, namespace, app)
+    }
+
+    /// Record that a rehearsal copy's test volume at `mount` holds its
+    /// archive, synced, so it's never filled again (#632).
+    pub fn mark_test_volume_seeded(
+        &self,
+        namespace: &str,
+        app: &str,
+        mount: &std::path::Path,
+    ) -> Result<(), VolumeError> {
+        owned::mark_seeded(self, namespace, app, mount)
+    }
+
     /// Delete only journal-owned test storage after every workload has stopped.
     /// Ordinary application namespaces refuse before any filesystem mutation.
     pub fn retire_test_storage(&self, namespace: &str, app: &str) -> Result<(), VolumeError> {
@@ -408,6 +429,18 @@ impl VolumeManager {
         apps
     }
 
+    /// The volume's identity, from its provisioning record: a random id it
+    /// was given when created, which a volume made again at the same path
+    /// doesn't share (#2114, review of #3288).
+    pub fn identity_of(&self, host_path: &Path) -> Result<String, VolumeError> {
+        read_sidecar(host_path)?
+            .map(|sidecar| sidecar.identity)
+            .ok_or_else(|| VolumeError::UnreadableRecord {
+                path: Self::sidecar_path(host_path).display().to_string(),
+                reason: "the volume has no provisioning record".to_string(),
+            })
+    }
+
     /// The recorded backend of a provisioned volume, if any.
     ///
     /// An unreadable record reads as `None` here: callers only use it to
@@ -443,6 +476,7 @@ impl VolumeManager {
                 quota_bytes,
                 size_bytes,
                 retiring: false,
+                identity: new_volume_identity(),
             },
         )
     }
@@ -750,6 +784,18 @@ struct VolumeSidecar {
     /// again completes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retiring: bool,
+    /// A random id given the volume when it's created (#2114, review of
+    /// #3288): a volume made again at the same path, on a replaced disk or
+    /// a wiped volumes directory, gets another, so a standby can tell it
+    /// from the one it copied. A restore in place keeps it. Required: a
+    /// record without one is from before 0.4.2's state, which a node
+    /// doesn't carry over.
+    identity: String,
+}
+
+/// A new volume identity: 128 random bits, in hex.
+fn new_volume_identity() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 /// The size `host_path` was created with. A sidecar written before sizes
@@ -826,14 +872,26 @@ pub(crate) fn recorded_backend(
     Ok(read_sidecar(host_path)?.map(|sidecar| sidecar.backend))
 }
 
-/// A volume's recorded backend and size, if it has a record (#657 step 3:
-/// the source's manifest carries the size).
-pub(crate) fn recorded_volume(
-    host_path: &Path,
-) -> Result<Option<(super::btrfs::VolumeBackend, Option<u64>)>, VolumeError> {
-    Ok(read_sidecar(host_path)?
-        .map(|sidecar| (sidecar.backend, recorded_size(host_path, &sidecar))))
+/// A volume's recorded backend, size and the container user it was last
+/// handed to, if it has a record (#657 step 3, #3329: the source's manifest
+/// carries the size and the owner).
+pub(crate) fn recorded_volume(host_path: &Path) -> Result<Option<RecordedVolume>, VolumeError> {
+    Ok(read_sidecar(host_path)?.map(|sidecar| {
+        (
+            sidecar.backend,
+            recorded_size(host_path, &sidecar),
+            sidecar.owner,
+        )
+    }))
 }
+
+/// What [`recorded_volume`] reads from a volume's record: its backend, its
+/// size and the container user it was last handed to.
+pub(crate) type RecordedVolume = (
+    super::btrfs::VolumeBackend,
+    Option<u64>,
+    Option<VolumeOwner>,
+);
 
 /// What a volume archive's manifest says about the volume `namespace/app`
 /// keeps at `mount_path` on this node (#2115): its backend, its size and
@@ -1011,8 +1069,27 @@ pub(crate) fn record_moved_volume_owned(
             quota_bytes: size_bytes.filter(|_| backend == VolumeBackend::BtrfsSubvolume),
             size_bytes,
             retiring: false,
+            identity: new_volume_identity(),
         },
     )
+}
+
+/// Give the volume at `host_path` the identity `identity`: a failover's
+/// new home takes over the volume its standby copied, so its cuts go on
+/// naming the same volume (#2114, review of #3288). The switch that made it
+/// live recorded it with a fresh identity of its own. Blocking.
+pub(crate) fn adopt_identity(host_path: &Path, identity: &str) -> Result<(), VolumeError> {
+    let Some(mut sidecar) = read_sidecar(host_path)? else {
+        return Err(VolumeError::UnreadableRecord {
+            path: VolumeManager::sidecar_path(host_path).display().to_string(),
+            reason: "the volume has no provisioning record".to_string(),
+        });
+    };
+    if sidecar.identity == identity {
+        return Ok(());
+    }
+    sidecar.identity = identity.to_string();
+    write_sidecar(host_path, &sidecar)
 }
 
 /// Rename each `<volume>.move-staged-<id>` beside `host_path` to
@@ -1577,6 +1654,38 @@ pub fn parse_volume_size(s: &str) -> Result<u64, VolumeError> {
 mod tests {
     use super::*;
 
+    /// Review of #3288: a volume keeps its identity for its life, and one
+    /// made again at the same path (a wiped volumes directory) has another.
+    #[test]
+    fn a_volume_made_again_at_the_same_path_has_another_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let first = manager.identity_of(&live).unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(manager.identity_of(&live).unwrap(), first);
+        manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(manager.identity_of(&live).unwrap(), first);
+
+        std::fs::remove_dir_all(dir.path().join("default")).unwrap();
+        let again = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_ne!(manager.identity_of(&again).unwrap(), first);
+
+        // A record from before identities isn't one this node reads.
+        std::fs::write(
+            VolumeManager::sidecar_path(&again),
+            br#"{"schema":1,"backend":"plain"}"#,
+        )
+        .unwrap();
+        assert!(manager.identity_of(&again).is_err());
+    }
+
     /// #657 step 2 review, S2-2: a moved copy staged beside a volume and not
     /// switched in yet is never provisioned over with an empty volume.
     #[test]
@@ -1640,7 +1749,7 @@ mod tests {
         record_moved_volume(&plain, None).unwrap();
         assert_eq!(
             recorded_volume(&plain).unwrap(),
-            Some((super::super::btrfs::VolumeBackend::Plain, None))
+            Some((super::super::btrfs::VolumeBackend::Plain, None, None))
         );
         let looped = dir.path().join("default/db/logs");
         std::fs::create_dir_all(&looped).unwrap();
@@ -1648,7 +1757,11 @@ mod tests {
         record_moved_volume(&looped, Some(1 << 30)).unwrap();
         assert_eq!(
             recorded_volume(&looped).unwrap(),
-            Some((super::super::btrfs::VolumeBackend::LoopMount, Some(1 << 30)))
+            Some((
+                super::super::btrfs::VolumeBackend::LoopMount,
+                Some(1 << 30),
+                None
+            ))
         );
     }
 
@@ -1668,12 +1781,12 @@ mod tests {
             .unwrap();
         std::fs::write(live.join("ledger"), b"write 1\n").unwrap();
         source.prepare_move_source(&live).unwrap();
-        let (backend, size) = recorded_volume(&live).unwrap().unwrap();
+        let (backend, size, _) = recorded_volume(&live).unwrap().unwrap();
         assert_eq!(backend, super::super::btrfs::VolumeBackend::LoopMount);
         let id = crate::moves::MoveId(4);
         let manifest = crate::moves::volume::build_manifest(&live, id, 1, "/data")
             .unwrap()
-            .shaped(size, true);
+            .shaped(size, None, true);
 
         let target_dir = tempfile::tempdir().unwrap();
         let target = VolumeManager::new(target_dir.path().to_path_buf());
@@ -1907,13 +2020,13 @@ mod tests {
             source
                 .prepare_move_source(&live)
                 .map_err(|e| e.to_string())?;
-            let (_, size) = recorded_volume(&live)
+            let (_, size, _) = recorded_volume(&live)
                 .map_err(|e| e.to_string())?
                 .ok_or("the source has no record")?;
             let id = crate::moves::MoveId(4);
             let manifest = crate::moves::volume::build_manifest(&live, id, 1, "/data")
                 .map_err(|e| e.to_string())?
-                .shaped(size, true);
+                .shaped(size, None, true);
             let target = VolumeManager::new(mount.clone());
             let moved = mount.join("default/db/data");
             let paths = crate::moves::volume::MovePaths::of(&moved, id);
@@ -1932,7 +2045,13 @@ mod tests {
             crate::moves::volume::switch(&paths, id).map_err(|e| e.to_string())?;
             record_moved_volume(&moved, receipt.size_bytes).map_err(|e| e.to_string())?;
             let recorded = recorded_volume(&moved).map_err(|e| e.to_string())?;
-            if recorded != Some((super::super::btrfs::VolumeBackend::BtrfsSubvolume, size)) {
+            if recorded
+                != Some((
+                    super::super::btrfs::VolumeBackend::BtrfsSubvolume,
+                    size,
+                    None,
+                ))
+            {
                 return Err(format!("recorded as {recorded:?}"));
             }
             let path = target
@@ -2873,6 +2992,114 @@ mod tests {
             read_sidecar(&path).unwrap().unwrap().owner,
             Some(mapped(1000))
         );
+    }
+
+    /// Move default/db's `/data` from `source` to `target` as a cold move
+    /// does: the source's manifest from its record (as
+    /// `bun::api::moves::build_manifests` makes it), the target's import into
+    /// a staging made as it makes a volume, the switch, and the first start's
+    /// provisioning. The path the container mounts.
+    #[cfg(target_os = "linux")]
+    fn cold_moved(
+        source: &VolumeManager,
+        target: &VolumeManager,
+        id: u64,
+        size: Option<&str>,
+    ) -> PathBuf {
+        let id = crate::moves::MoveId(id);
+        let live = source.volumes_dir().join("default/db/data");
+        source.prepare_move_source(&live).unwrap();
+        let (backend, size_bytes, owner) = recorded_volume(&live).unwrap().unwrap();
+        let manifest = crate::moves::volume::build_manifest(&live, id, 2, "/data")
+            .unwrap()
+            .shaped(
+                size_bytes,
+                owner,
+                backend == super::super::btrfs::VolumeBackend::LoopMount,
+            );
+        let moved = target.volumes_dir().join("default/db/data");
+        let paths = crate::moves::volume::MovePaths::of(&moved, id);
+        target
+            .prepare_move_staging(&paths.staged, Path::new("/data"), size_bytes)
+            .unwrap();
+        let fetch =
+            |path: &str, offset, len| crate::moves::volume::read_chunk(&live, path, offset, len);
+        crate::moves::volume::import(&manifest, id, 2, &paths, fetch, |_| false).unwrap();
+        assert!(crate::cluster::move_guard::switch_volume(&moved, id).unwrap());
+        target
+            .create_managed_volume("default", "db", Path::new("/data"), size)
+            .unwrap()
+    }
+
+    /// #3329, as root on Linux: a moved volume whose files an entrypoint
+    /// gave to a service user (its root too, at mode 0700, as PostgreSQL's
+    /// does) keeps every owner and its root's mode through the target's
+    /// first start, for a plain and a loop volume. A volume never handed
+    /// over before the move is still handed over on its first start.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root with mkfs.ext4 and loop devices; run with make test-linux"]
+    fn a_cold_moved_volume_keeps_its_files_owners_through_the_first_start() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert!(is_root(), "chowning into the container range needs root");
+        let mode_of = |path: &Path| std::fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+
+        for size in [None, Some("64Mi")] {
+            let source_dir = tempfile::tempdir().unwrap();
+            let source = VolumeManager::new(source_dir.path());
+            let live = source
+                .create_managed_volume("default", "db", Path::new("/data"), size)
+                .unwrap();
+            std::fs::create_dir(live.join("base")).unwrap();
+            std::fs::write(live.join("base/rows"), b"1").unwrap();
+            std::fs::write(live.join("config"), b"2").unwrap();
+            assert_eq!(
+                hand_to_container_user(source.volumes_dir(), &live, mapped(0)).unwrap(),
+                OwnershipPlan::HandOver
+            );
+            // What PostgreSQL's entrypoint does: the data directory and its
+            // files go to its service user, the root to mode 0700. One file
+            // stays the image user's.
+            let service = mapped(999);
+            for path in [live.clone(), live.join("base"), live.join("base/rows")] {
+                std::os::unix::fs::lchown(&path, Some(service.uid), Some(service.gid)).unwrap();
+            }
+            std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let target_dir = tempfile::tempdir().unwrap();
+            let target = VolumeManager::new(target_dir.path());
+            let arrived = cold_moved(&source, &target, 4, size);
+            let plan = hand_to_container_user(target.volumes_dir(), &arrived, mapped(0));
+            let kept = (
+                owner_of(&arrived),
+                mode_of(&arrived),
+                owner_of(&arrived.join("base/rows")),
+                owner_of(&arrived.join("config")),
+            );
+            if size.is_some() {
+                let _ = std::process::Command::new("umount").arg(&arrived).status();
+                let _ = std::process::Command::new("umount").arg(&live).status();
+            }
+            assert_eq!(plan.unwrap(), OwnershipPlan::Keep, "size {size:?}");
+            assert_eq!(kept, (service, 0o700, service, mapped(0)), "size {size:?}");
+        }
+
+        // Never handed over on the source: the first start hands it over.
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = VolumeManager::new(source_dir.path());
+        let live = source
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        std::fs::write(live.join("seed"), b"3").unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = VolumeManager::new(target_dir.path());
+        let arrived = cold_moved(&source, &target, 5, None);
+        assert_eq!(
+            hand_to_container_user(target.volumes_dir(), &arrived, mapped(0)).unwrap(),
+            OwnershipPlan::HandOver
+        );
+        assert_eq!(owner_of(&arrived.join("seed")), mapped(0));
+        assert_eq!(mode_of(&arrived), 0o755);
     }
 
     /// Btrfs snapshots carry ownership with the data, and the sidecar

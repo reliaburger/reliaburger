@@ -1953,6 +1953,7 @@ mod tests {
             transfer: None,
             reason: None,
             stopped_in: None,
+            failover: None,
             restore: None,
         }
     }

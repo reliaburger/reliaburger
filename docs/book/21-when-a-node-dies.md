@@ -2,9 +2,9 @@
 
 <!-- Draft: written PR by PR through 0.4.2 (#2114, #2115). Spike F1 added the
 opening and the writer lease's design; group 4's first PR adds the lease in
-the product and the paused-VM measurement; group 3 adds the standby copy and
-group 2 restore onto any node; group 7 the clean-machine restore. Failover
-and rehearsals follow with their groups. -->
+the product and the paused-VM measurement; group 3 adds the standby copy,
+group 4's second PR the failover, group 2 restore onto any node, group 7
+the clean-machine restore and group 5 recovery rehearsals. -->
 
 The PostgreSQL on node-3 was doing fine until somebody tripped over node-3's
 power lead. Now what?
@@ -1221,6 +1221,526 @@ parent (the home's `404` says so in a header, or `btrfs receive` says it
 can't find it), never on any error: a full send of a large volume is too
 expensive a way to retry a dropped connection.
 
+The `syncfs` has a cost worth saying out loud. It flushes the standby's whole
+volumes filesystem, not just the cut, so every volume copied also writes out
+whatever the other apps on that node have waiting, once per volume per copy.
+A file-at-a-time `fsync` over every file in the received tree would flush
+less, but it would walk the tree, and a database volume can hold a lot of
+files. We'll measure what it costs on the Wyse lab before deciding it needs
+changing.
+
+Two of the review's points came back in a second read. Matching `btrfs
+receive`'s error text for "cannot find parent subvolume" is matching English
+a later btrfs-progs could reword, and if it did, a standby that had lost its
+own parent would retry the increment for ever instead of asking for a full
+copy. So the worker now checks, before it asks for an increment, that every
+volume of the parent cut is on its disk; a missing one means it asks for a
+full copy straight away. The text match stays as the second line of defence,
+with `btrfs receive` run under `LC_ALL=C`, and a Btrfs test that sends an
+increment to a standby without its parent pins the match to whatever the
+installed btrfs-progs says.
+
+## Seeing the copy
+
+A copy nobody can see the age of is a copy nobody trusts. Four places show
+it, and they all start from the same piece of evidence the leader builds for
+each app with a standby, `StandbyEvidence` in `src/standby/evidence.rs`:
+which node holds the copy, its state (`Seeding`, `Current`, `Stale` or
+`Lost`), the window, the copy's age, and whether the app would fit on the
+standby today. One `describe` method turns it into the line every view
+prints, so `relish inspect`, `relish apps` and `relish wtf` can't drift
+apart in what they call a stale copy:
+
+```text
+  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
+```
+
+The alert is the fourth place, and it's the one that has to work when
+things are going wrong. Which node should raise it? Not the standby: when
+the standby is the node that's cut off, it can't tell anyone. The app's home
+keeps hearing the leader, so the home writes the standby's state into its
+own metrics. `src/standby/gauge.rs` keeps what the leader last said in a
+`LazyLock<Mutex<BTreeMap<...>>>`, the same pattern Chapter 1 used for the
+workload groups: the worker stores it once a pass, and Mayo's collector
+reads it on its tick. The lock is a `std::sync::Mutex` because neither side
+holds it across an `.await`: it guards a swap and a clone. The
+`reliaburger_standby_` prefix is reserved, so an app's own metrics can't
+take the names and fake or hide the alerts.
+
+The first version of this had two flaws, both found in review, and both
+the kind that make an alert lie when it matters. It computed the copy's age
+when the leader's answer arrived, and stored the number. A home that lost
+touch with the leader then went on reporting the age it last heard, frozen,
+while the real copy grew older. Now the worker stores when the cut was
+taken and the window, and the collector computes the age as it reads it.
+The second flaw: there was only one series, the age of a recorded copy. A
+standby being re-seeded on a new node, or lost altogether, has no recorded
+copy, so the series vanished, and a firing `standby_stale` alert resolved
+itself just as things got worse. Now each phase writes its own series:
+`reliaburger_standby_copy_age_ratio` with a copy (`standby_stale` past 1),
+`reliaburger_standby_seeding_ratio` while a first copy is on its way, over
+the window plus an hour (`standby_seeding_slow` past 1), and
+`reliaburger_standby_lost` at 1 while no node can hold one
+(`standby_lost`). The hour is `SEED_ALLOWANCE_SECS`: a first copy sends the
+whole volume, and holding it to the window alone would flag every large
+one. `relish wtf` uses the same deadline for `standby-seeding-slow`, so the
+two never disagree about what's slow.
+
+`relish wtf` gains a finding that isn't about standbys at all, but about
+apps without one. The whitepaper has promised since 0.1.0 that a volume app
+isn't lost with its node, and until now nothing said when that promise
+didn't hold. `volume-unprotected` names every app that runs one replica with
+a managed volume, has no `[standby]`, and lives on a node whose snapshot
+schedule uploads no archives. It's judged only from evidence: each node now
+says in its diagnostics whether it uploads archives, and a node that didn't
+answer isn't taken to be one that doesn't.
+
+### Deleting a copy
+
+Last, the copies a node no longer needs, and the hardest call in this part:
+when may a node delete data? Our first answer was "when no order has named
+the app for ten minutes", and review showed what that costs. A standby
+drops out of its orders at exactly the wrong moments: when the leader
+replaces it with a new node, which may seed for hours; when the leader
+writes `Lose` because no node is ready; or when gossip loses it one way. In
+each case, if the home died next, the copy just deleted was the only one.
+Absence from the orders is not evidence that a copy is unneeded.
+
+So the leader now says so in words. Every placement poll carries a
+`StandbyStanding` beside the orders: `unsettled`, every app with `[standby]`
+whose standby doesn't yet hold a recorded whole cut of its current
+generation, and `homes`, which the gauges read. A node deletes the copies
+it received of an app only when that app is in none of its orders *and* not
+unsettled: the app is gone, its `[standby]` is gone, or another node holds a
+complete copy of the current generation. The decision is one pure function,
+
+```rust
+pub fn keeps(
+    side: Side,
+    node: &str,
+    (namespace, app): &(String, String),
+    orders: &[StandbyOrder],
+    standing: &StandbyStanding,
+) -> bool {
+```
+
+The parameter `(namespace, app): &(String, String)` destructures the
+borrowed tuple in the signature itself, the way a `let` would, so the body
+names its two halves directly. `Side` is an enum with two variants, `Home`
+for the snapshots a home took to send and `Held` for the copies a standby
+received, because the two follow different rules: a home's own snapshots
+are only a means of sending, and may go ten minutes after it stops being
+the home. `orphans_due` then applies the ten-minute wait to whatever `keeps`
+doesn't want, with the time passed in, so its tests walk the clock forward
+without sleeping. It uses `Instant`, the monotonic clock, for the same
+reason the copy schedule does: a wall clock that jumps shouldn't decide
+when data is deleted.
+
+Review also asked a question we hadn't: when a standby-protected app's
+home dies, can the scheduler start the app somewhere else with an empty
+volume, so that the standby re-seeds from nothing and prunes the last good
+copy? Not by itself: a replica with a managed volume stays placed on its
+node, dead or not (`keeps_volume_home` in the scheduler), and waits for it.
+But an operator can write the node off, by decommissioning it or changing
+the app's labels, and then the scheduler does start it afresh. The leader
+can tell, because a move that carries a volume always hands the replica a
+new ownership epoch: a replica on another node at no later epoch is on a
+new volume.
+
+The first guard we wrote for this took a second review to get right, and
+its holes are worth listing, because each one deleted the only copy. It
+was checked after the rule for a replica that lands on its own standby, so
+a fresh start *on* the standby node slipped past it. It applied only while
+the record was `Current`, so a fresh start while a new standby was still
+seeding, or while none could be found, slipped past it too: the record
+had already forgotten the old copy, since a new assignment cleared
+`last_cut`. And it said nothing about a volume made again on the *same*
+node, a replaced disk, which the full-send fallback would happily copy.
+
+The fix starts with what the record remembers. `StandbyRecord` gains
+
+```rust
+pub last_whole_cut: Option<WholeCut>,
+```
+
+the newest whole cut recorded for any generation, with the node that holds
+it and the generation it was received for. A new assignment and a loss
+carry it over; only a newer whole cut replaces it. `last_cut` stays what it
+was, the current generation's newest cut, the parent of its next
+increment. Two methods read the new field: `settled()`, true once the
+current generation's standby holds a whole cut, which is what the
+placement poll's `unsettled` list is now made of; and `usable_cut()`, the
+copy a failover could start from, which no longer goes blank while a new
+standby seeds. The guard, `new_volume_elsewhere`, is now "the replica is on
+another node at no later epoch, and some node holds a whole cut", and
+`place::next` checks it before anything else, since every other rule
+assumes the replica's volume is the one the record copies.
+
+The same-node case needs something the epoch can't give: a way to tell one
+volume from another at the same path. Each managed volume now gets a random
+128-bit identity when it's created, kept in the provisioning record beside
+it (`VolumeManager::identity_of`). `relish snapshot restore` swaps the
+subvolume but keeps the record, so a restore in place keeps the identity;
+a wiped volumes directory, a new disk or a reinstalled node makes a new
+one. The home sends each volume's identity with the cut, the standby writes
+it into its receipt, and the council refuses to record a cut whose
+identities differ from the last whole cut's at the same epoch, with
+`StandbyRefusal::OtherVolume`. A move's new epoch skips the check, since
+the move carried the data.
+
+A refusal alone left a loop, though: the standby kept asking for a full
+copy of the new volume every half window, and the council kept saying no.
+So a refused cut of a volume made again in place now changes the record as
+well, setting `new_volume_in_place`, and `Standbys::apply` returns
+`StandbyApplied::HeldBack(refusal)`, which the state machine answers as the
+refusal it carries. It's the one change that both refuses and records: the
+Raft entry is applied the same way on every replica, so the note is
+deterministic, and the standby still hears the reason. Each order now
+carries `held_back`, and a held-back order copies nothing until the
+operator drops `[standby]`, which clears the record. The order also names
+`keep_cut`, the last whole cut, when its standby holds it, so the prune
+never takes the copy a failover would use, whatever generation it's of. And
+a cut that leaves out a volume the last whole one has is refused outright,
+unless the app no longer declares it: a cut that's missing half a database
+isn't a copy of it.
+
+### What the tests check
+
+- `a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok` and
+  `an_unprotected_volume_app_is_a_warning_unless_its_node_archives` drive
+  `relish wtf`'s diagnosis from fixed evidence.
+- `a_standby_app_says_where_its_copy_is_and_how_old` pins `relish inspect`'s
+  line, and `a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not`
+  the note under `relish apps`.
+- `standby_stale_fires_past_the_window_and_clears_after_a_new_copy` runs
+  the alert rule against a ratio that crosses 1 and comes back.
+- `the_leader_refuses_a_standby_by_what_the_nodes_report` applies a standby
+  app through a real leader's API, once with no Btrfs node and once with one.
+- `copies_stay_until_another_node_holds_a_recorded_whole_cut` checks what
+  the leader lists as unsettled through assignment, a cut, a replacement, a
+  loss and a dropped `[standby]`; `a_received_copy_waits_for_the_leader_s_release`
+  keeps a replaced or lost standby's copy for as long as that lasts and
+  deletes it once released;
+  `a_home_s_cuts_go_after_the_grace_once_it_is_no_longer_the_home` and
+  `after_a_role_change_each_side_is_judged_on_its_own` cover the rest, and
+  `forgetting_an_app_takes_every_cut_and_receipt_and_leaves_the_others` the
+  deleting itself.
+- `a_replica_started_afresh_elsewhere_never_reseeds_over_the_last_copy`,
+  `a_replica_started_afresh_on_its_standby_keeps_the_copy` and
+  `a_replica_started_afresh_while_reseeding_or_lost_keeps_the_copy` write a
+  home off in each of the ways review found, and check the record, and so
+  the copy, stays; `the_last_whole_cut_outlives_a_reseed_and_a_loss` and
+  `a_cut_of_a_volume_recreated_in_place_is_refused` pin the record's side,
+  and `a_volume_made_again_at_the_same_path_has_another_identity` the
+  volume's.
+- `seeding_and_lost_standbys_have_their_own_series`,
+  `the_age_grows_between_polls` and
+  `a_slow_seed_and_a_lost_standby_fire_their_own_rules` cover the alerts'
+  two fixes; `a_first_copy_is_fine_until_an_hour_past_its_window` the
+  matching `wtf` finding.
+- Two new Btrfs tests: `btrfs_receive_s_missing_parent_error_is_recognised`
+  pins the error text, and
+  `btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume`
+  restores a volume in place on the home with `relish snapshot restore`'s
+  code, which doesn't move the ownership epoch and so doesn't re-seed the
+  standby, and checks the next increment brings the standby the restored
+  volume.
+
+## Failing over
+
+Back to node-3, its power lead on the floor. Everything so far was
+preparation: a lease the old home keeps for itself, and a copy on node-2
+that knows how old it is. Now the leader has to act on them, and the
+interesting part is how little it gets to decide. Spike F1 already wrote
+the rule, `should_fail_over`: gossip has called the home dead for two
+minutes (the policy), the leader hasn't renewed the home's lease for the
+lease plus its margin (the safety), the leader has just proved its quorum,
+and the standby holds a whole cut. The leader's loop,
+`bun::failover::run_failover_leader`, only gathers those four facts every
+two seconds and asks.
+
+```rust
+pub fn decide(
+    candidates: Vec<Candidate>,
+    in_flight: usize,
+    quorum: bool,
+    timings: &FailoverTimings,
+) -> Vec<Candidate> {
+```
+
+`decide` is pure, so the storm rule is easy to test: of the apps whose
+homes are dead, the ones dead longest go first, at most two failovers in
+flight across the cluster. A switch that drops half the rack shouldn't have
+the survivors activating and starting ten databases in the same second.
+
+### One entry, every change in it
+
+A cold move takes a replica through eight phases because its source is alive
+and has to stop, fence and hand its volume over. A failover's source is
+dead (or, as far as anyone can tell, behaving as if it were), so there's
+nothing to wait for. It's one Raft entry, `RaftRequest::Failover`, and the
+state machine applies all of it or none:
+
+- the replica's ownership epoch goes up by one, and the council places it
+  on the standby node at that epoch;
+- a move record in a new mode, `MoveMode::Failover`, is written already at
+  `activation-authorised`, the one-way door of Chapter 20, so `relish move
+  status` shows it, and the ordinary move loop walks it to `completed` once
+  the new home says the app is healthy;
+- `Moves::failed_over` remembers the epoch it handed the replica on at,
+  which is what makes the old home's next renewal come back as
+  `FailedOver`, the one refusal that kills at once;
+- the standby record is rewritten for the new home: a new generation, the
+  old home as its standby, and the cut the failover started from as its
+  `base`.
+
+Putting the standby record in the same entry matters more than it looks.
+Group 3's record pins a copy when a replica turns up on another node at no
+later epoch: that's how a home written off by an operator, its app started
+afresh elsewhere, never has its last copy re-seeded away. A failover also
+puts the replica on another node, but at a new epoch and with the record
+already rewritten, so nobody reading the council between two entries ever
+sees "the app is on node-2, the record says node-3".
+
+`admit` checks the entry against desired state on every replica of the log:
+the app still has its standby, the replica is still on the home the leader
+named at the epoch it named, no move holds it, and the cut is the newest
+the council recorded, on the node the leader named. The leader built the
+change from the same state a moment earlier, so a refusal means something
+changed in between, and the next round plans again.
+
+### The write the leader doesn't hear back from
+
+Spike F1's model committed a failover in the step the leader decided it.
+Raft doesn't. `write_within` can time out, and the leader can lose its
+leadership while it waits, and in both cases the entry may still commit a
+minute later. Review of the lease's first PR spelled out what that means
+for the lease: the leader marks the replica as *committing* before it
+writes, and refuses every renewal of it while the mark stands; if it
+cleared the mark on a timeout, the old home could ask again, be granted
+sixty fresh seconds, and then the entry would commit under it. So an
+unknown outcome keeps the mark, in `PendingFailovers`:
+
+```rust
+pub fn resolve(
+    &mut self,
+    contacts: &mut WriterContacts,
+    term: u64,
+    applied: impl Fn(&C) -> bool,
+    now: Instant,
+) -> Vec<(Replica, C)> {
+```
+
+`resolve` runs right after the leader proves it leads, and that proof is
+what makes the answer knowable: openraft's `ensure_linearizable` waits
+until this node has applied every entry committed before its term. So a
+failover found applied is done, and one *not* found applied in a later term
+than its own never will be. Either way the mark goes, and the replica's
+silence starts counting again from now, which can only make the next
+failover later. One of the same term that's been waiting half a minute is
+proposed again, which is safe because the change is idempotent (`admit`
+answers "already applied" for the same failover) and the replica has been
+refused all along.
+
+`C` there is a generic: `PendingFailovers<C>` doesn't care what a change
+is, only that it can be cloned (`C: Clone`) to propose again. The product
+keeps `FailoverChange`s in it; the model keeps the epoch a failover started
+from, a `u64`. If you know Go's generics this is the same idea, with one
+difference worth seeing: the bound is checked where `PendingFailovers` is
+defined, not where it's used, so `resolve` can call `.clone()` without the
+compiler having seen a single caller.
+
+The lock follows the order of the review too. `commit` takes the contacts
+lock to check the silence and set the mark in one step, lets it go, writes
+and waits, then takes it again to settle. Holding a `tokio::sync::Mutex`
+across a five-second Raft write would have made every node's renewals queue
+behind one failover. The mark does the lock's job for exactly the replica
+that needs it.
+
+### The model, extended
+
+`lease_model_tests.rs` now runs the leader's side as the product does. A
+failover's entry takes up to two seconds to commit, or (three times in ten)
+longer than the leader waits; a leader steps down more often while one is in
+flight; and a leader that steps down leaves its entry to Raft, which commits
+it with the next leader's first entry or loses it, a coin toss. Each node
+keeps its `WriterContacts` and `PendingFailovers` across its own terms, as
+the product's `CouncilNode` does, and loses them with its Bun. I3 is checked
+at the moment the entry commits, wherever that falls.
+
+Both proptests hold with all of that, and
+`an_unknown_outcome_keeps_the_old_home_refused_until_it_is_known` shows the
+model catches the mistake the review warned of. It cuts the home off until
+the leader decides, then heals it while a twenty-second write is still on
+its way. With the product's rule, the home's renewals are refused until the
+entry commits. With a knob that clears the mark on the timeout, the home is
+granted a fresh lease and starts its database, and the entry lands on top
+of it: I3 fails.
+
+### On the new home
+
+Node-2 hears of the failover in its next placement poll, as the target of a
+move whose order carries `failover_cut`. Before anything deploys,
+`standby::activate` makes that cut the app's live volume. The cut itself is
+read-only and has to stay that way, because it's the base the old home will
+later be brought up to date against, so the live volume is a *writable*
+snapshot of it: `btrfs subvolume snapshot` without `-r`, which shares every
+block until the database writes. The steps reuse the cold move's switch,
+so a crash anywhere is finished by the next pass: snapshot to the move's
+staging name, write its receipt (naming `standby-cut:g4-31` where a move's
+names a manifest digest), switch the staging in, record the volume as
+provisioned. Until all of that is done the replica is left out of the
+pass, so it never starts on an empty volume.
+
+Which cut, exactly? The failover names the newest whole cut the council
+recorded, `last_whole_cut`, which a standby being replaced keeps until its
+successor holds one, so a failover can still start from the copy kept for
+it. But the node may have pruned that cut and kept a newer one. Then
+`activate` takes the newest whole cut there that's no older than the one
+named and copies the same volume (each cut carries the home volume's
+identity, a random id in its provisioning record), says so in its log, and
+the live volume adopts that identity: it *is* the volume the standby
+copied, so the new home's next cut isn't refused as another volume's. The
+record keeps the named cut's age as what the failover lost, an upper bound:
+a newer cut only loses less. Then the app starts the
+ordinary way, under a lease the leader grants at the new epoch.
+
+### When node-3 comes back
+
+Its Bun starts with an empty lease book, so it starts nothing protected
+from its checkpoint. Its first renewal is answered `FailedOver`, which
+would kill the database if anything were still running it. The move it
+hears of as the source fences the replica at the old epoch, on disk, even
+though the failover has long since completed: a source normally fences
+only while a move is live, and a failover's source is never there for
+that. Its volume is renamed aside, `data.move-tombstone-m7-e0`, and unlike a
+cold move's tombstone it's never deleted after a day: it may hold the writes
+the failover lost (question 8), so it stays listed in `relish volumes` until
+an operator removes it.
+
+And then it's the standby. Its first copy goes against the base: node-2
+sends `btrfs send -p` with the cut it received as the parent, and node-3
+receives it against the cut it took itself, which `btrfs receive` finds by
+UUID (a received subvolume remembers the UUID it was sent from). Node-3
+keeps its own old cuts for exactly as long as that first copy needs them.
+If it doesn't come back within two minutes, the leader hands the standby to
+another node, which seeds in full.
+
+### By hand
+
+`relish volumes failover db --yes` is the same `commit`, with the
+operator's name in `requested_by` and gossip's two minutes skipped: the
+operator has seen the node is off. The lease's wait isn't skipped (see the
+reviews, below), and the home must be dead in gossip's roster. Spike F1 was
+blunt about the rest: a paused VM isn't off, and if it's paused for longer
+than the lease and then thawed, it writes until its next renewal is
+refused.
+
+### What two reviews changed
+
+Two independent reviews of the first version found no way for the
+automatic path to make two writers, and five places where it was too
+eager or too stuck.
+
+The manual path was the dangerous one. `relish volumes failover --yes`
+used to skip the writer lease's wait altogether, on the operator's word
+that the home was off, and the only check was that this leader's gossip
+table didn't list the home as alive. A leader that had just restarted has
+an empty table; a home cut off by a partition is "suspect", not dead, and
+still writing for up to a minute. So `--yes` now skips only gossip's two
+minutes. The lease's 80 seconds always hold, counted as the automatic path
+counts them, and the refusal says how many are left. The home must be dead
+or gone in the node's own gossip roster, and the standby alive.
+
+The automatic path was too willing to lose data the app never agreed to
+lose. A standby that was dead for a week and came back for a minute could
+be failed over onto, losing a week. So the leader now asks, in
+`standby::failover::withheld`, how old the copy was when the home was last
+heard from (now minus the home's silence, on the leader's own clock) and
+leaves anything past `max_loss` plus a minute to the operator. The minute
+is the slack the copy's own plumbing needs: a cut is recorded only after
+the standby has received and reported it, seconds to half a minute after
+it was taken, and the leader hears from the home only every ten seconds.
+It also leaves a cordoned home alone: a node someone is draining, or an OS
+rollout is rebooting, is planned downtime, and failing over would trade a
+known wait for up to `max_loss` of lost writes.
+
+Then the case nobody had thought of. A drain asks for a cold move; the
+move is cancelled (the target refused, say), which hands the replica back
+to its source at the *next* epoch; and then the source dies. Its standby
+holds a perfectly good copy, but it was taken at the old epoch, and
+`usable_for` insisted on the current one. The copy was right to be
+suspicious of: an epoch change usually means the volume moved. But a
+cancelled move never activated, so the volume never left.
+`bridged_by_cancels` checks exactly that, epoch by epoch, from the move
+records: every epoch between the cut's and the replica's came from a move
+that ended cancelled. A forgotten record proves nothing, so it doesn't
+bridge.
+
+A failover whose new home can't start the copy (it was pruned, the disk
+failed) is held for recovery by the ordinary move loop after ten minutes,
+which also stops it counting against the two-at-a-time limit; `relish wtf`
+now says `failover-needs-recovery`. And a home whose failed-over volume
+wasn't live yet could still answer a standby's "take a cut" with whatever
+was at the live path, so the cut handler now refuses until the switch is
+done.
+
+One more came from the gate's own lanes. The first version judged the loss
+by the cut's age when the failover *activated*, which includes the two
+minutes the leader waits before calling the home dead. Nothing is written
+in those two minutes, so any app with a window under about three and a half
+minutes would have every failover flagged as breaking its promise. The loss
+is now measured from the cut to the home's last contact with the leader,
+both on the leader's clock, plus the 55 seconds a home cut off at that
+moment could still write under its last lease before its owner killed the
+app (`FailoverFacts::loss_bound_ms`): a bound, so the timeline says "up to".
+The age at activation stays only for display.
+
+A re-check found three more. A home gossip had forgotten (it reaps a dead
+member after a minute) couldn't be failed over by hand by any leader
+started since: the roster check refused a node it didn't know. The lease's
+wait from the leader's takeover is the real guard, so an unknown home is
+now taken as gone. A standby that hadn't said whether it can fence the app
+is refused by hand as well as automatically. And deleting an app now forgets
+its moves, failover included: the failover's order used to outlive it, so a
+new app of the same name landing on the failover's target would have been
+handed the old app's copy as its volume.
+
+### What the tests check
+
+- `a_failover_activates_the_standbys_cut_in_one_entry` and its refusals
+  (`a_failover_without_a_usable_cut_is_refused`,
+  `a_cut_of_an_earlier_epoch_is_no_use`) apply the entry to desired state;
+  `the_same_failover_twice_changes_nothing` is the idempotence a retry
+  rests on, and `a_failover_is_not_a_new_volume_elsewhere` the pin above.
+- `after_a_failover_the_old_home_is_told_so_and_the_new_one_is_granted`
+  runs the writer lease's grant decision on the result.
+- `the_leader_fails_over_only_onto_a_copy_within_its_window`,
+  `a_planned_downtime_waits_rather_than_fail_over`,
+  `a_cancelled_move_leaves_the_copy_usable` and
+  `a_failover_that_never_starts_needs_recovery_and_stops_counting` cover the
+  reviews' items, and through the API
+  `a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead` and
+  `the_leader_leaves_a_week_old_copy_to_its_operator`.
+- `the_leader_fails_over_the_longest_dead_first_a_few_at_a_time` is the
+  storm rule, and `a_held_back_standby_is_failed_over_only_by_an_operator`
+  keeps the leader away from a copy kept for a volume the app no longer
+  runs on.
+- `an_unknown_outcome_keeps_refusing_until_it_is_known` and
+  `a_renewal_during_a_failover_is_refused_and_after_it_reads_what_it_committed`
+  test the lock order and the pending outcomes directly.
+- Through a real in-memory council and the API,
+  `the_leader_fails_over_a_dead_silent_home_onto_a_live_standby` runs the
+  leader's round against gossip states, and
+  `a_failover_by_hand_needs_the_operators_word_and_a_whole_cut` the manual
+  path, down to the old home's renewal being refused.
+- `standby::activate`'s tests crash it after each step with plain
+  directories, and `a_pruned_cut_gives_way_to_a_newer_one_of_the_same_volume`
+  checks the fallback and its refusal of another volume's cut, and `btrfs_failover_activates_the_received_cut_and_sends_back_against_it`
+  runs it on real Btrfs: a seed and an increment, the failover's writable
+  snapshot, a write on the new home, and the incremental send back to the
+  old home against the base.
+
 ## Restore: a move whose source is an archive
 
 Picture the standby gone too. The home node is a smoking Wyse, the node that
@@ -1474,8 +1994,18 @@ import:
    tag was checked.
 3. Download the archive beside the staging, check its length and digest,
    then unpack it, counting bytes as it goes, so the leader's stall deadline
-   sees a large restore making progress rather than a stuck one.
+   sees a large restore making progress rather than a stuck one. It counts
+   the files, directories and links it makes as well, into the same
+   `ImportProgress` a cold move's copy uses, whose two counters are each an
+   `Arc<AtomicU64>`: the archive reader runs on a blocking thread and holds
+   its own clone of each, so neither side needs a lock. Before it did, a
+   restore's note read "0 entries" all the way through.
 4. Sync every file and directory, then write the receipt, durably.
+
+A store that keeps failing makes the copy start again, from zero, as a cold
+move's does, and the sixth start cancels it. For a restore the reason names
+the store and says to check it and run the restore again, since a flaky
+bucket, not the target, is the usual cause.
 
 The receipt is the commit point. Without one, the staging is nothing, and the
 next pass starts again. With one, the restore is done here, and activation
@@ -1620,30 +2150,312 @@ refuses to start. It needs a node identity, a certificate the cluster's CA
 signed, and a brand-new machine has none.
 
 On a running cluster a new machine gets one with a join token, from a member.
-With no member left, there's nobody to ask. The root CA backup can't help
-directly either: nothing in `relish` signs a node certificate offline. What
-does work is the identity of a node that existed. A quickstart keeps node 1's
-in its bootstrap directory, the one the setup report tells you to back up, so
-the first new machine takes node 1's name and identity, recovers the council,
-and starts as node 1 come back. The other two join it with join tokens under
+With no member left, there's nobody to ask. When the drill was written, the
+root CA backup couldn't help directly either: nothing in `relish` signed a
+node certificate offline. What did work was the identity of a node that
+existed. A quickstart keeps node 1's in its bootstrap directory, the one the
+setup report tells you to back up, so the first new machine took node 1's
+name and identity, recovered the council, and started as node 1 come back. The other two join it with join tokens under
 new names, exactly as they'd join any cluster.
 
-That's a fact about the system worth stating rather than discovering under
-pressure, so the manual's new "Restoring onto a clean machine" section lists
-the three things to keep, and says that a cluster built with `relish init`
-must keep node 1's identity directory off the cluster too.
+That works, and it's a trap. The quickstart keeps that directory, but a
+cluster built with `relish init` keeps it nowhere unless you think of it, and
+you find out you didn't on the worst day. Issue #3308 asked for a way that
+doesn't depend on keeping anything a node had.
+
+### A certificate only recovery accepts
+
+What the operator does keep is the root CA backup, and the root signs
+everything else. So the obvious answer is to sign a node certificate offline
+with it. The obvious answer is also dangerous. A node certificate the root
+vouches for is accepted by anything that trusts the root, and an operator
+who mints one for `node-02` while `node-02` is actually alive (wrong cluster,
+wrong day, a partial loss mistaken for a total one) has just made a second
+`node-02`.
+
+So we asked what a live cluster checks, and built something that fails every
+one of those checks on purpose:
+
+- Every node verifier anchors on the Node CAs, not the root (PKI2, from
+  "Locking It Down"), so it accepts only certificates a Node CA signed
+  directly. The root signs the recovery identity itself, with no Node CA in
+  between.
+- `relish`'s own verifier does trust the root, because it has to talk to
+  whichever node it's pointed at. It recognises a node by the
+  `spiffe://reliaburger/node/NAME` URI in the certificate. The recovery
+  identity names its node as `urn:reliaburger:recovery-identity:NAME`
+  instead, so `relish` doesn't take it for a node either.
+- It carries no DNS name and no IP address, so nothing that checks a
+  hostname accepts it as a server. And it says `CA:FALSE`, so it can't sign.
+
+The first version shipped the certificate with its private key, and a
+security review found the hole in that list. `trust::workload_ca_bundle`
+puts every trusted root in each workload's `ca.pem`, so any workload that
+accepts "chains to `ca.pem`" as a client check anchors on the root too. A
+certificate with no extended key usage counts as good for anything, so the
+file was a perfectly valid client certificate for every such workload.
+Two changes closed it. The file no longer holds a key: `mint` signs the
+certificate over a throwaway key pair and drops the private half before it
+returns, so the file is a signed voucher nobody can complete a handshake
+with. And the certificate's extended key usage now names one private OID
+and nothing else, so rustls and webpki refuse it for server and client auth
+whatever they anchor on. A test builds exactly that workload's verifier,
+anchored on the root, and checks it says no.
+
+`relish council recovery-identity` runs on the operator's machine, where the
+backup lives, and never talks to a cluster. The heart of it is a handful of
+certificate parameters:
+
+```rust
+params.is_ca = IsCa::ExplicitNoCa;
+params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+params.serial_number = Some(RcgenSerial::from_slice(&serial.0.to_be_bytes()));
+let uri = format!("{RECOVERY_URI_PREFIX}{node_id}")
+    .try_into()
+    .map_err(|e: rcgen::Error| RecoveryIdentityError::SignFailed(e.to_string()))?;
+params.subject_alt_names = vec![SanType::URI(uri)];
+```
+
+That `|e: rcgen::Error|` is worth a second look. `try_into` returns whatever
+error the conversion defines, and Rust works out which conversion you mean
+from where the result goes: here, into `SanType::URI` two lines later. But
+the compiler checks the closure first, and calling `e.to_string()` on a value
+whose type it doesn't know yet is an error ("type annotations needed"). Naming
+the argument's type settles it. In Go you'd never meet this, because the
+error is always `error`; in Rust every conversion brings its own.
+
+rcgen can describe an extended key usage it knows, but our OID is a UUID OID
+(`2.25.` followed by a 128-bit number), and rcgen's `Other(Vec<u64>)` can't
+hold a 128-bit arc. So the extension is a `CustomExtension` whose bytes we
+encode ourselves: a DER `SEQUENCE` holding one `OBJECT IDENTIFIER`, 24 bytes
+in all, with the OID's content as a `const` byte array. It's the one place in
+the codebase that writes DER by hand, and the test that reads the certificate
+back with x509-parser is what keeps it honest.
+
+The one command that accepts the file is `relish council recover
+--recovery-identity`. It already runs offline on the new machine with the
+master key, so it has everything it needs to turn the recovery identity into
+a real node identity on the spot. `exchange`, in
+`src/sesame/recovery_identity.rs`, checks that a root in the restored state
+signed it, that it's inside its hour, that the state doesn't already
+record it as used, and that nobody decommissioned the name. Then it unwraps
+the Node CA with the master key, signs a leaf for a key it makes there and
+then, and changes the restored state the way a join would: the next serial,
+the node's leaf record. Before recover writes the state, `exchange` also
+revokes two certificates: whatever leaf an old machine of the same name held,
+and the recovery identity itself.
+
+That second revocation is the cluster's durable record that someone spent a
+recovery identity. We thought about a new field in the security state, and a
+revocation list entry does the job without one: the council replicates it,
+every later backup holds it, and a recovery from such a backup refuses the
+same file as `AlreadyUsed`. Recovery serials are random numbers between 2^62
+and 2^63. The council's counter starts near 1 and moves by one per
+certificate, so it would never get there, but "never" rests on nobody
+hand-editing a state, so the counter now refuses outright at 2^62
+(`SecurityState::next_serial` returns a `Result`, and every place that
+bumped the counter by hand goes through it). The CRL entry can't revoke a
+real certificate by accident. The record people read is an audit entry,
+`council.recovery-identity-used`, which recover writes straight into the
+node's audit log before Bun starts, so `relish audit` and `relish timeline`
+show it from the recovered node's first minute. That log is the node's own;
+only the revocation travels with the council.
+
+Now the honest part. None of these checks is a security boundary. Whoever
+holds a council backup and the master key can unwrap the Node CA and sign
+node certificates with no recovery identity at all; that's what recover
+itself does. What the recovery identity adds is the operator's explicit,
+root-signed consent, and a trace of it. "Revoked" means this recovered
+council won't take it again, nothing more: a council restored from an older
+backup, from before the revocation, takes the same file again until it
+expires, and the recovering machine's clock is the one that decides when
+that is. That's why the default lifetime is an hour, not the day the first
+version had. And nothing stops someone with the root backup and its
+passphrase from minting, because the root key signs anything it's asked to.
+The design is about the file that gets copied around on a bad day: if it
+leaks, its holder can't complete a TLS handshake with it, and has at most an
+hour before it's useless.
+
+So the manual's "Restoring onto a clean machine" now asks you to keep three
+things: the bucket, the master key, and the root backup with whatever opens
+it. The drill throws node 1's identity away with the VMs, mints a recovery
+identity on the Mac instead, and checks the recovered node's audit log for
+the use.
 
 Taking node 1's name has a consequence the drill also shows. The recovered
 council still thinks node 1 is the home of whatever volume app ran there, and
-now a node of that name is alive again, with an empty disk. So the app starts
-there, on a new, empty volume. Nothing is lost (the archive is still in the
-bucket) but the app is running on nothing. The drill's `cr-one` lives on node
-1 to show exactly this, and the fix is the restore you'd expect: stop it,
-restore it onto its own home, and apply it again. The empty volume is kept
-aside as an orphan rather than deleted. Apps whose homes were node 2 and node
-3 are the other case: those names never come back, so the council keeps them
-waiting, and `relish snapshot restore --node-is-off` releases each one onto a
-new node.
+now a node of that name is alive again, with an empty disk. The drill's first
+runs started the app there, on a new, empty volume. Nothing already archived
+was lost, but the app served an empty database, and anything written to it
+before the operator restored would have gone when the restore replaced the
+volume. That's issue #3309, and the next section is its fix. Apps whose homes
+were node 2 and node 3 are the other case: those names never come back, so
+the council keeps them waiting, and `relish snapshot restore --node-is-off`
+releases each one onto a new node.
+
+### Holding what the council can't vouch for
+
+The council's record says where each volume lives. After a recovery, that
+record is a claim about machines the council hasn't heard from since, and
+the claim can be wrong in exactly one dangerous way: the name is back, the
+disk isn't. Who knows which? Only the node itself. The council has no report
+of which volumes a node holds, and the volume identity that would let it
+compare (#3288, a random id in each volume's provisioning record) was still
+on its own branch when this was written.
+
+So the fix splits the work along that line. Entering a recovery epoch records
+a hold on every managed-volume app's homes, in a new field of the desired
+state:
+
+```rust
+/// The managed-volume apps a council recovery holds, each with a node
+/// that held its data (#3309). ...
+#[serde(default)]
+pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
+```
+
+A `BTreeSet` of `(AppId, NodeId)` tuples is the simplest shape that fits: a
+set because a pair is either held or it isn't, ordered so two replicas
+serialise the same state byte for byte, and tuples because Rust compares and
+orders them field by field for free (`AppId` and `NodeId` both derive `Ord`).
+In JSON it's a list of two-element arrays, which `serde` writes without help.
+
+`enter_recovery_epoch`, the function `relish council recover` already calls
+to bump the epoch, fills it from `volume_homes`, the same function the
+scheduler uses to send a stopped app back to its data:
+
+```rust
+pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<(AppId, NodeId)> {
+    desired
+        .apps
+        .iter()
+        .filter(|(app, _)| !crate::testkit::lease::valid_test_namespace(&app.namespace))
+        .flat_map(|(app, spec)| {
+            crate::cluster::orchestrate::volume_homes(desired, app, spec)
+                .into_iter()
+                .map(|node| (app.clone(), node))
+        })
+        .collect()
+}
+```
+
+`flat_map` turns each app into zero or more pairs (none for an app without a
+managed volume, one per home for the rest), and `collect` builds whatever
+collection the return type names, here the set. Doing this inside the state
+machine, rather than as a later write from the leader, means every replica
+of the recovered council holds the same apps from the first entry on.
+
+The leader then marks the assignment it hands a held node,
+`existing_volumes_only: true` on the `/v1/placements/{node}` answer, and the
+node's placement reconciler checks its own disk before it deploys:
+
+```rust
+pub fn missing_volumes(volumes_dir: &Path, assignment: &NodeAssignment) -> Vec<String> {
+    if !assignment.existing_volumes_only {
+        return Vec::new();
+    }
+    let held = crate::grill::volume::VolumeManager::new(volumes_dir)
+        .provisioned_volumes(&assignment.namespace, &assignment.name);
+    crate::bun::volume_retirement::declared_managed_volumes(&assignment.spec)
+        .into_iter()
+        .filter(|volume| !held.contains(volume))
+        .collect()
+}
+```
+
+`provisioned_volumes` reads the provisioning records Bun writes beside every
+volume it makes, the same ones a restore's switch-in writes. A machine that
+kept its disk has them, so nothing changes for it: the recovery onto the old
+machines that most recoveries are runs every app where it ran. A new machine
+under an old name has none, so it logs which volume it lacks and leaves the
+app alone. The check reads the disk, which blocks, so the reconciler runs it
+under `tokio::task::spawn_blocking`, as it does every other volume check.
+
+The hold comes off when the operator says so, and the word for that is a
+command they already know: `relish stop`. Stopping an app is taking charge
+of it, and the restore needs the app stopped anyway (it refuses to replace
+the volume of an app placed on a live node). After the stop, `relish
+snapshot restore --from ... --to node-01` and an apply bring the data back,
+or the apply alone starts the app on an empty volume, for the cache that
+never needed one. The state machine drops the app's pairs on `AppStop` and
+on delete, with `retain`, which keeps the elements its closure returns
+`true` for; `|(held, _)|` takes each tuple apart in the closure's argument,
+ignoring the node.
+
+A hold that never ended would be a trap. Picture the home that kept its
+disk: the app runs there, and months later someone adds a second
+`[[volumes]]` to it. The node, still told to start the app only on volumes
+it has, never makes the new one, so the new spec never deploys, and nothing
+says why, because the app is running. So the leader ends holds on its own.
+Each pass it proposes `VolumeHoldsReleased` for every pair whose node now
+reports the app running (proof it had the volume) or that is no longer one
+of the app's homes, because a restore, a move or a failover took the app
+somewhere else:
+
+```rust
+.filter(|(app, node)| match desired.apps.get(app) {
+    None => true,
+    Some(spec) => {
+        runs_there(app, node)
+            || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
+    }
+})
+```
+
+The state machine only removes the pairs it's given, so a release planned
+from a slightly old view can't hold anything new. On the empty machine the
+app never runs, so its hold stays until the operator acts.
+
+What about a move or failover whose target is the machine that came back
+empty? That one doesn't need the hold. Past activation, a target switches in
+the copy it received, and when there's none on disk it leaves the replica
+out of what it deploys, every poll, rather than make a volume for it. A test
+in `move_guard` pins that down for a cold move, and the failover's
+activation of a standby's cut does the same when the cut isn't there.
+
+`relish wtf` reports a held app that isn't running as the critical finding
+`volume-held-after-recovery`, and `relish inspect` adds a `Held:` line, both
+naming the held node and the two ways out. A held app that runs (its home
+kept the disk) has nothing to report.
+
+The tests in `src/cluster/volume_hold.rs` walk the three cases the issue
+named, each through the real recovery and the real placement index: a
+recovered council's app on a home with an empty volumes directory is handed
+`existing_volumes_only` and is missing its volume; the same app on a home
+where `VolumeManager` already made the volume is missing nothing; and in
+`council::state_machine`, an apply alone keeps the hold while a stop and an
+apply lift it, so the next assignment starts the app. Another follows the
+trap above to its end: a home that kept its disk runs the app, the leader's
+release clears the hold, and a spec with a second volume then deploys there.
+Each was seen failing against stubs before the code went in.
+
+### What we didn't do
+
+The issue suggested comparing the volume's identity with the one the council
+last recorded. That's the more precise check: it would also catch a node
+that kept its disk but lost one volume and remade it. It needs the identity
+on every volume, reported to the council, and the council recording it at
+every placement; the standby work adds the identity, but not yet the
+reporting. The node-side check needs none of that, and catches the case that
+happened. When the identity lands, it can tighten the hold, not replace it.
+
+We also considered the leader judging from node reports: hold the app until
+its home reports the volume. Right after a recovery, though, the leader has
+heard from nobody, and an assignment withheld from a node that hasn't
+reported yet tells a node that kept its disk to stop a healthy app. Letting
+the node decide avoids that race entirely.
+
+Daemon sets aren't held either, even with a managed volume. A daemon set
+runs a copy on every eligible node, each with its own volume, and nothing
+records a home for it: the scheduler places it on whatever nodes exist, and
+a copy on a new node starts on a new volume by design. Its volumes are each
+node's own working state, not one database with one home. Holding it would
+keep it off every new machine until someone stopped it, which is a worse
+failure than the one it prevents.
+
+And we didn't add a flag to `relish apply` for "empty is fine". GitOps
+re-applies on every sync, and anything an apply can lift, a sync lifts
+without anyone deciding. A stop is a person's act.
 
 ### The bug only PostgreSQL had
 
@@ -1720,6 +2532,199 @@ and provisioning machines. The script's value isn't the number. It's that
 every release now proves the whole path still works, from an empty Mac to
 data checked byte for byte, and that the manual's walk-through is the one the
 script ran.
+
+## Rehearsals: a restore you throw away
+
+A restore you've never done is a hope. You find out whether last night's
+archive brings the database back at three in the morning, with the database
+down, and that's the worst time to learn that the bucket holds archives sealed
+under a key you rotated, or that PostgreSQL won't start on a crash-consistent
+copy because someone turned `fsync` off. So 0.4.2 lets you do the restore on a
+Tuesday afternoon, into a copy nobody uses, and throw the copy away:
+
+```sh
+relish snapshot rehearse db --from s3://backups/volumes --validate pg_isready -U postgres
+```
+
+The rule that shaped everything here: a rehearsal must never touch
+production. Not the volume, not the instances, not the service name, not the
+payment provider the app calls. Restore (the section above) replaces an app's
+volume, which is the last thing we want, so a rehearsal doesn't use it. It
+uses something older: the test leases that `relish test` has used since
+chapter 15.
+
+### Borrowing `relish test`'s sandbox
+
+A test lease is a council record that owns a namespace called `rbtest-*` and
+everything in it. Apps applied under the lease live in that namespace, their
+volumes are test storage (provisioned fresh, journalled, never shared), and
+when the lease is released or expires the council stops every app it owns,
+removes every volume, and only then forgets the lease. "The lease is gone"
+already means "everything it owned is confirmed gone". That's exactly the
+cleanup evidence #632 asks for, and we didn't have to build it.
+
+So a rehearsal is two requests and a wait. `POST /v1/rehearsals` asks the
+leader to start one: it checks that the caller may deploy the app, builds
+the scratch copy's spec from the app's spec in desired state, creates a
+lease for it, records the rehearsal as running and writes the copy into the
+lease's namespace. `relish` waits for the copy, runs the check and releases
+the lease, and `POST /v1/rehearsals/{id}/finish` records how it went.
+
+Our first version had `relish` apply the copy, like any `relish test` case
+applies its apps. The review caught what that meant: isolation was
+`relish`'s promise, not the council's. A client could apply the copy with
+its own command, its secrets back in and its egress open, and still get the
+archives unpacked into it. So now the council writes the copy itself, and
+the rehearsal's record keeps a SHA-256 of the spec it wrote
+(`copy_digest`, over the spec's JSON, which is the same bytes on every
+replica because every map in a spec is a `BTreeMap`). Any later write of
+that app under the lease has to match it.
+
+The copy is the app with everything that could reach production taken out.
+`scratch_copy` in `src/rehearsal/mod.rs` is a pure function, so its tests
+need no cluster:
+
+```rust
+let mut copy = spec.clone();
+copy.namespace = Some(scratch_namespace.to_string());
+copy.replicas = Replicas::Fixed(1);
+if let Some(ingress) = copy.ingress.take() {
+    untested.push(format!("the ingress route {}", ingress.host));
+}
+copy.env.retain(|_, value| !secret(value));
+copy.egress = Some(EgressSpec {
+    allow: vec![DENIED_EGRESS.to_string()],
+    allow_franchise: Vec::new(),
+});
+copy.restore_from = Some(restore_from);
+```
+
+`Option::take` (new here) moves the value out of an `Option` and leaves
+`None` behind, in one step: we get the ingress route to name in the report,
+and the copy loses it. `retain` keeps only the map entries its closure says
+yes to; the closure borrows `secret`, another closure, which is fine because
+both only read.
+
+Each thing taken out goes in `untested`, so the report says what the
+rehearsal didn't prove. The copy has no secrets because they belong to the
+app's namespace, and #632 is firm that a drill uses its own credentials. Its
+egress allowlist holds one entry, `127.0.0.1:9`, the copy's own loopback:
+Reliaburger has no "deny everything" allowlist, but an allowlist that names
+only yourself is one. (The node's DNS responder stays reachable, as it does
+for every allowlist, so the app can still resolve names. It just can't
+connect to what they point at.) An allowlist only runs on a node with the
+eBPF data path, and that same data path keeps every namespace from every
+other, so the copy can't reach the live app's database or queue inside the
+cluster either. `--allow-egress` gives that up on nodes without eBPF, and the
+report says so.
+
+The `--validate` command gets the same suspicion. A check like `psql
+postgres://user:password@db/app` carries a credential, and the council's
+rehearsals are readable by every token that may read the app. So the record
+keeps the program and a SHA-256 of the command line, and the command itself
+never leaves `relish`.
+
+### Filling a volume that the lease owns
+
+The copy's volumes have to start out holding the archive. A cold move fills
+private staging and renames it into place, because the live path might be in
+use. Here nothing is in use: the volume is brand new, owned by the lease, and
+nobody has started the copy yet. So the node unpacks straight into it, in
+`rehearsal::seed::fill_volumes`, between provisioning the test storage and
+starting the container.
+
+`AppSpec` gains one field to carry the archives to the node, `restore_from`,
+and that field is dangerous: on an ordinary app it would mean "fill my volume
+from this archive", which is a restore without any of restore's safety. The
+council refuses it on any app outside a test lease. Inside one it accepts it
+only for the copy a rehearsal running under *that* lease owns, byte for byte
+the copy the council built (`Rehearsals::copy_refusal`), so a lease can't be
+used to pull another namespace's data into a copy its owner controls.
+
+Which fields does a copy keep? Every field of `AppSpec` is listed in
+`rehearsal::COPY_FIELDS` with what the copy does with it (keep, change,
+strip, or refuse the rehearsal), and a test fails when a field isn't
+listed. That's the only way to be sure the next field someone adds to a spec
+(a standby, say) gets thought about before it reaches a scratch copy, rather
+than copied over because `spec.clone()` copies everything.
+
+Unpacking uses the reader from group 1 (`restore_into_staging`), so every
+check and every failure code is the restore's: `wrong_key`, `corrupted`,
+`truncated` and the rest. A node that fails writes the code into the deploy
+failure's reason, `rehearsal restore failed (wrong_key): ...`, and `relish`
+reads it back out of the instance's status. Then the journal that already
+records the lease's volumes marks each one `seeded`, after a `sync` of the
+whole tree, so a copy that restarts doesn't get unpacked over again, and a
+node that crashed half-way through unpacking sees an unmarked volume, empties
+it and starts over.
+
+### Never passing without proof
+
+The rule we cared most about: a rehearsal whose copy isn't confirmed gone
+never reads as passed. The council enforces it twice. `RehearsalRecord::refusal`
+refuses a passed record whose cleanup isn't `Confirmed`. And the finish
+handler doesn't take `relish`'s word for the cleanup at all: it looks for the
+lease in desired state. Gone means confirmed. Still there means the pass
+becomes a failure with the code `cleanup_unconfirmed`.
+
+What if `relish` dies half-way? Then nobody posts the finish, and the record
+says "running" for ever. Instead of a sweeper, the reader works it out:
+`RehearsalRecord::as_seen` takes the leases and returns what the record means
+now.
+
+```rust
+match leases.get(&self.lease_id).map(|lease| &lease.state) {
+    Some(TestLeaseState::Active) => return seen,
+    Some(TestLeaseState::Cleaning { .. }) => seen.cleanup = Cleanup::Pending,
+    None => seen.cleanup = Cleanup::Confirmed,
+}
+```
+
+A running rehearsal whose lease expired reads as `abandoned`, and its cleanup
+as confirmed once the lease is gone. Nothing is written, so nothing can race.
+
+### Seeing it
+
+`relish inspect db` gets a `Rehearsed:` line from the council's desired-apps
+answer, which now carries each app's last rehearsal, and `relish wtf` warns
+with `rehearsal-failed` when that one failed. The start and the end are
+`rehearsal` events in the timeline, recorded by the leader that admitted them.
+
+### What we didn't do
+
+Application-consistent rehearsals. A snapshot of a running volume is what a
+power cut would leave, so a rehearsal proves the app recovers from a crash,
+not that a `pg_dump` is whole. Pre- and post-snapshot hooks would change the
+snapshot path every volume uses, and they're for a release that can test them
+on their own. Council-state rehearsals (restoring a council backup somewhere
+harmless) are a separate follow-up, by #632's own words.
+
+We also didn't build a scheduler for rehearsals. A cron job running `relish
+snapshot rehearse` already has retries, timeouts, overlap control and a
+history, and `relish` exits non-zero when the rehearsal fails, so the job's
+own record says so too.
+
+### Testing it
+
+The pure parts have unit tests: the scratch copy (isolation, secrets left
+behind, refusals for host paths and daemon sets), the record's rules (passes
+need confirmed cleanup, a rehearsal ends once, five per app), the read-time
+view of an abandoned one, and the council's admission of a copy only for a
+running rehearsal under its own lease. `rehearsal::seed`'s tests fill a test
+volume from a real exported archive in a `file://` store, find it filled on
+a restart, empty and refill one a crash left half done, fail with
+`wrong_key`, `no_master_key`, `manifest_missing`, `corrupted` and
+`truncated`, and leave a production volume and its snapshots byte for byte
+alone.
+
+`make test-cluster` runs a whole rehearsal on two in-process nodes: the copy
+starts on the archive's data in its own namespace while the app keeps
+running, the lease's release removes it, the report says passed with the
+cleanup confirmed, and the production volume, its snapshots and its instance
+are unchanged. Then it swaps the master key and rehearses again: `wrong_key`,
+cleaned up all the same. `make test-linux` fills a copy's volume as root on a
+Btrfs subvolume with a quota, a loop-ext4 image and a plain directory, and
+retires each.
 
 ## Proving it in the soak
 

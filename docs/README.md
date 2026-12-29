@@ -77,6 +77,8 @@ availability starts at three. Lose a node and the scheduler moves its
 workloads to the survivors. Lose the whole
 council and `relish council recover` rebuilds it from a backup, fencing off the
 old voters if they return (writes after that backup are lost); `relish council status` shows every node's view.
+Lose every machine and `relish council recovery-identity` signs, offline from
+the root CA backup, the one-off identity that lets a new machine recover it.
 A bare-metal or `setup --ssh` cluster's saved context lists every node, so
 when node 1 is down `relish` falls over to another and says on stderr which
 one it used.
@@ -1706,6 +1708,14 @@ activation switches it in and makes the target the app's home; a stopped app
 stays stopped until you apply it again. `relish move status` follows it, and
 a failed archive is reported by its code (`corrupted`, `wrong_key`,
 `no_space`, ...).
+
+`relish snapshot rehearse APP --from URL [--validate CMD...]` proves an archive
+restores without touching the app: it fills a scratch copy in a test lease's
+own namespace from the archives, starts it with no ingress, no secrets and its
+egress denied, runs the check inside it and removes it. The report gives the
+recovery point, how long each step took, the outcome by code and whether the
+copy was confirmed gone; `relish snapshot rehearsals`, `relish inspect` and
+`relish wtf` show the last ones. Rehearse on a schedule from a cron job.
 
 ### Apps
 

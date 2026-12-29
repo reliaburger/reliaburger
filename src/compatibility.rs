@@ -669,6 +669,34 @@ pub struct Compatibility {
 /// `<volumes>/.standby/` with each received cut's `*.receipt.json` (schema
 /// 1), are new node state. The release's 66/82 bumps keep older nodes out
 /// of a cluster that has any of them.
+/// Seeing a standby (#2114): `NodeAssignments::standby_standing` in the
+/// placement poll (protocol) and `LocalDiagnosticSnapshot::archives_volumes`
+/// in `GET /v1/diagnostics`, both required; and `DesiredAppEvidence::standby`
+/// in the desired-apps answer, with its `seeding_for_secs` and
+/// `new_volume`, left out when unset. The release's bumps keep older nodes
+/// out; an older `relish` ignores the fields it doesn't know.
+/// Failover (#2114): `RaftRequest::Failover` (`FailoverChange`), the
+/// leader's entry that fails a replica over onto its standby; `MoveMode`
+/// gains `failover`, `MoveCause` gains `failover`, and `MoveRecord` keeps a
+/// failover's `FailoverFacts` (left out when unset); `Moves::failed_over`,
+/// defaulted and left out when empty; `StandbySpec::failover` (`"auto"`, the
+/// default and left out, or `"manual"`) in every stored spec (state). In
+/// the placement poll, `MoveOrder::failover_cut` and `StandbyOrder::base`,
+/// left out when unset (protocol); a new admin route,
+/// `POST /v1/volumes/failover`. On the new home's disk a failover's receipt
+/// beside the volume names `standby-cut:<cut>` where a move's names a
+/// manifest digest. All under this release's 66/82 bumps.
+/// The volume's identity (#2114, review of #3288):
+/// `StandbyRecord::last_whole_cut` and `StandbyCut::volume_ids`, both
+/// required, in council state and its Raft entries (state); `volume_ids` in
+/// the cut a home answers and in `POST /v1/standby/report` (protocol), and
+/// each `ReceivedVolume::identity` in a standby's receipts and the
+/// `*.taken.json` marks (node state). A managed volume's record gains a
+/// required `identity` (node state): a node with volumes from before it
+/// can't read their records, which a fresh node never has.
+/// `StandbyRecord::new_volume_in_place` (state) and
+/// `StandbyOrder::{keep_cut, held_back}` in the placement poll (protocol),
+/// all required.
 /// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
@@ -711,6 +739,29 @@ pub struct Compatibility {
 /// gains `writer_lease_until_unix_ms` (defaulted, left out when absent) and
 /// `MoveChange` gains `WriterLeaseWait` (state), in council state and `GET
 /// /v1/moves`. A 0.4.1 node can't apply the entry; under the same bump.
+///
+/// Recovery rehearsals (#632): `DesiredState::rehearsals` and
+/// `RaftRequest::Rehearsal` (state); `AppSpec::restore_from`, which a
+/// scratch copy's assignment carries to its node, the `rehearsal` event
+/// kind in `/v1/events`, `DesiredAppEvidence::last_rehearsal` and the
+/// `/v1/rehearsals` routes (protocol); and a test volume's `seeded` flag in
+/// the node's test-storage journal (node state). All under this release's
+/// bump.
+///
+/// Holding a volume app after a council recovery (#3309):
+/// `DesiredState::volume_holds` (state), which entering a recovery epoch
+/// fills and `AppStop` and `AppDelete` empty for their app;
+/// `NodeAssignment::existing_volumes_only` on `GET /v1/placements/{node}`
+/// (protocol), which a 0.4.1 node would ignore and start the app empty;
+/// `DesiredAppEvidence::volume_held_on` in `GET /v1/diagnostics/apps`,
+/// which denies unknown fields; and `RaftRequest::VolumeHoldsReleased`,
+/// which the leader writes once a held node runs the app or stops being its
+/// home. The two state fields are required, not defaulted. All under this
+/// release's bump.
+///
+/// A moved volume's owner (#3329): `VolumeManifest` gains `owner`, which
+/// its digest covers, in a cold move's `GET /v1/moves/{id}/volumes`
+/// (protocol). Under this release's bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

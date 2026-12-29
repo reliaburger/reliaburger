@@ -155,6 +155,21 @@ pub(super) async fn standby_cut_handler(
             ),
         );
     }
+    // A moved or failed-over volume this node hasn't made live yet isn't the
+    // app's: whatever is at its live path would be cut as if it were
+    // (review of #3292, M2).
+    if let Some(node) = state.node_name.as_deref()
+        && crate::moves::serving::not_live(node, &namespace, &app)
+    {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{}'s volume isn't live on this node yet (its move or failover is still making \
+                 it so); ask again shortly",
+                order.app
+            ),
+        );
+    }
     let cuts = crate::standby::copy::HomeCuts::new(&volumes_dir);
     let (generation, volumes) = (order.generation, order.volumes.clone());
     let recorded = order
@@ -182,7 +197,12 @@ pub(super) async fn standby_cut_handler(
             cuts.reusable(&namespace, &app, &volumes, generation, recorded, not_before)
         {
             let sequence = parse_cut_name(&taken.name).map_or(0, |(_, sequence)| sequence);
-            return Ok((taken.name, sequence, taken.taken_at_unix_ms));
+            return Ok((
+                taken.name,
+                sequence,
+                taken.taken_at_unix_ms,
+                taken.volume_ids,
+            ));
         }
         if let Some(full) = floor_refusal_at(cuts.root())? {
             return Err(CopyError::Full(full));
@@ -190,17 +210,18 @@ pub(super) async fn standby_cut_handler(
         let sequence = cuts.next_sequence(&namespace, &app, &volumes, generation, recorded)?;
         let name = cut_name(generation, sequence);
         let taken_at_unix_ms = now_unix_ms();
-        cuts.take(&namespace, &app, &volumes, &name)?;
-        cuts.mark_taken(&namespace, &app, &name, taken_at_unix_ms)?;
-        Ok::<_, CopyError>((name, sequence, taken_at_unix_ms))
+        let volume_ids = cuts.take(&namespace, &app, &volumes, &name)?;
+        cuts.mark_taken(&namespace, &app, &name, taken_at_unix_ms, &volume_ids)?;
+        Ok::<_, CopyError>((name, sequence, taken_at_unix_ms, volume_ids))
     })
     .await;
     match taken {
-        Ok(Ok((name, sequence, taken_at_unix_ms))) => Json(CutTaken {
+        Ok(Ok((name, sequence, taken_at_unix_ms, volume_ids))) => Json(CutTaken {
             name,
             sequence,
             taken_at_unix_ms,
             epoch: order.epoch,
+            volume_ids,
         })
         .into_response(),
         Ok(Err(error)) => refuse(StatusCode::CONFLICT, error.to_string()),
@@ -259,13 +280,29 @@ pub(super) async fn standby_stream_handler(
             ),
         );
     }
-    let args = match crate::standby::copy::HomeCuts::new(&volumes_dir).send_args(
-        namespace,
-        app,
-        volume,
-        cut,
-        parent.map(String::as_str),
-    ) {
+    // Before the first cut of a generation a failover started, the parent
+    // may be the cut it activated, which this node holds as the old
+    // standby, not as a cut of its own (#2114).
+    let base = parent.filter(|parent| {
+        order.last_cut.is_none()
+            && order
+                .base
+                .as_ref()
+                .is_some_and(|base| &base.name == *parent)
+    });
+    let home_cuts = crate::standby::copy::HomeCuts::new(&volumes_dir);
+    // After a cancelled move, the base is one of this node's own cuts.
+    let held_base = base.and_then(|base| {
+        crate::standby::copy::HeldCuts::new(&volumes_dir)
+            .path(namespace, app, volume, base)
+            .ok()
+            .filter(|held| held.is_dir())
+    });
+    let built = match held_base {
+        Some(held) => home_cuts.send_args_against(namespace, app, volume, cut, &held),
+        None => home_cuts.send_args(namespace, app, volume, cut, parent.map(String::as_str)),
+    };
+    let args = match built {
         Ok(args) => args,
         // The parent, as opposed to the cut: the standby sends for it whole.
         Err(error @ crate::standby::copy::CopyError::MissingParent(_)) => {

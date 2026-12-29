@@ -37,6 +37,38 @@ pub const MAX_MAX_LOSS: Duration = Duration::from_secs(24 * 3600);
 pub struct StandbySpec {
     /// The data-loss window the app accepts, such as `"5m"`.
     pub max_loss: MaxLoss,
+    /// Who fails the app over when its home dies: the leader, by itself,
+    /// once the home has been dead for two minutes (`"auto"`, the default),
+    /// or only an operator, with `relish volumes failover` (`"manual"`).
+    #[serde(default, skip_serializing_if = "FailoverMode::is_auto")]
+    pub failover: FailoverMode,
+}
+
+/// Who fails a standby-protected app over (the plan's decided question 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailoverMode {
+    /// The leader, once the home has been dead for `failover_after` and
+    /// silent for the writer lease and its margin.
+    #[default]
+    Auto,
+    /// Only `relish volumes failover`.
+    Manual,
+}
+
+impl FailoverMode {
+    /// Whether it's the default.
+    pub fn is_auto(&self) -> bool {
+        *self == FailoverMode::Auto
+    }
+
+    /// The word the spec and `relish inspect` use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailoverMode::Auto => "auto",
+            FailoverMode::Manual => "manual",
+        }
+    }
 }
 
 impl StandbySpec {
@@ -46,10 +78,12 @@ impl StandbySpec {
     /// under the writer lease, and the process owner takes a lease only for
     /// a workload started leased (#2114, group 4's #3263), so declaring or
     /// removing a standby rolls each replica once. The window is the
-    /// leader's and the copy loop's, so changing it restarts nothing.
+    /// leader's and the copy loop's, so changing it restarts nothing; nor
+    /// does choosing who fails it over.
     pub fn protection_marker(standby: Option<&StandbySpec>) -> Option<StandbySpec> {
         standby.map(|_| StandbySpec {
             max_loss: MaxLoss(MAX_MAX_LOSS),
+            failover: FailoverMode::Auto,
         })
     }
 
@@ -237,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn a_standby_table_takes_only_max_loss() {
+    fn a_standby_table_takes_only_max_loss_and_failover() {
         let error =
             toml::from_str::<AppSpec>(&format!("{DB}[standby]\nmax_loss = '5m'\nnode = 'b'\n"))
                 .unwrap_err()
@@ -246,13 +280,50 @@ mod tests {
         assert!(toml::from_str::<AppSpec>(&format!("{DB}[standby]\n")).is_err());
     }
 
+    /// #2114, the plan's question 2: an app may say only an operator fails
+    /// it over. The leader's default isn't written back.
+    #[test]
+    fn failover_is_automatic_unless_the_app_says_manual() {
+        let auto = app(&format!("{DB}[standby]\nmax_loss = '5m'\n"))
+            .standby
+            .unwrap();
+        assert_eq!(auto.failover, FailoverMode::Auto);
+        assert_eq!(
+            serde_json::to_string(&auto).unwrap(),
+            r#"{"max_loss":"300s"}"#
+        );
+        let manual = app(&format!(
+            "{DB}[standby]\nmax_loss = '5m'\nfailover = 'manual'\n"
+        ))
+        .standby
+        .unwrap();
+        assert_eq!(manual.failover, FailoverMode::Manual);
+        assert_eq!(
+            serde_json::to_string(&manual).unwrap(),
+            r#"{"max_loss":"300s","failover":"manual"}"#
+        );
+        let error = toml::from_str::<AppSpec>(&format!(
+            "{DB}[standby]\nmax_loss = '5m'\nfailover = 'sometimes'\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown variant"), "{error}");
+        // Who fails it over is the leader's business: it restarts nothing.
+        assert_eq!(
+            StandbySpec::protection_marker(Some(&auto)),
+            StandbySpec::protection_marker(Some(&manual))
+        );
+    }
+
     #[test]
     fn the_protection_marker_keeps_that_there_is_a_standby_not_its_window() {
         let five = StandbySpec {
             max_loss: "5m".parse().unwrap(),
+            failover: FailoverMode::Auto,
         };
         let hour = StandbySpec {
             max_loss: "1h".parse().unwrap(),
+            failover: FailoverMode::Auto,
         };
         assert_eq!(
             StandbySpec::protection_marker(Some(&five)),

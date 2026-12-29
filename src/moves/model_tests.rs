@@ -329,6 +329,7 @@ impl Simulation {
                 volumes: Vec::new(),
                 peer: None,
                 sized: false,
+                failover_cut: None,
                 restore: None,
             };
             if record.source == me {

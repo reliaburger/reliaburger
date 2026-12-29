@@ -687,14 +687,28 @@ pub fn next(record: &MoveRecord, context: Context<'_>) -> Option<MoveChange> {
             .transfer
             .filter(|noted| noted.attempt > MAX_TRANSFER_ATTEMPTS)
         {
-            return Some(cancel(format!(
-                "the transfer of {}'s volumes started again {} times, more than the {} \
-                 attempts a move allows; now {}",
-                record.replica,
-                noted.attempt - 1,
-                MAX_TRANSFER_ATTEMPTS,
-                noted.describe()
-            )));
+            // A restore that keeps starting again is usually a store that
+            // keeps failing: say which, and how to try again.
+            return Some(cancel(match &record.restore {
+                Some(restore) => format!(
+                    "the restore of {}'s volumes from {} started again {} times, more than \
+                     the {} attempts a move allows; now {}. Check that the store answers, \
+                     then run relish snapshot restore again",
+                    record.replica,
+                    restore.from,
+                    noted.attempt - 1,
+                    MAX_TRANSFER_ATTEMPTS,
+                    noted.describe()
+                ),
+                None => format!(
+                    "the transfer of {}'s volumes started again {} times, more than the {} \
+                     attempts a move allows; now {}",
+                    record.replica,
+                    noted.attempt - 1,
+                    MAX_TRANSFER_ATTEMPTS,
+                    noted.describe()
+                ),
+            }));
         }
         if let Some(pace) = too_slow(record, &context) {
             return Some(cancel(format!(
@@ -971,6 +985,7 @@ mod tests {
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            failover: None,
             restore: None,
         }
     }
@@ -1738,6 +1753,34 @@ mod tests {
             "the transfer of default/web-0's volumes started again 5 times, more than the 5 \
              attempts a move allows; now the target is copying the volumes (attempt 6, from \
              zero): 1.0 MiB and 2 entries written"
+        );
+    }
+
+    /// #2115 follow-up: a restore that keeps starting again is usually a
+    /// store that keeps failing, so its cancel names the store and says
+    /// how to try again.
+    #[test]
+    fn a_restore_that_keeps_starting_again_names_its_store_when_cancelled() {
+        use crate::moves::TransferStage::Copying;
+        let none = BTreeSet::new();
+        let mut restoring = restore(MovePhase::SourceFenced);
+        restoring.transfer = Some(Transfer {
+            attempt: MAX_TRANSFER_ATTEMPTS + 1,
+            ..seen(Copying, 1 << 20, 2, 100_000)
+        });
+        let stopped = Context {
+            app_stopped: true,
+            ..context(&none, 200_000)
+        };
+        let Some(MoveChange::Cancel { reason, .. }) = next(&restoring, stopped) else {
+            panic!("the sixth attempt ends the restore");
+        };
+        assert_eq!(
+            reason,
+            "the restore of default/web-0's volumes from file:///backups started again 5 \
+             times, more than the 5 attempts a move allows; now the target is copying the \
+             volumes (attempt 6, from zero): 1.0 MiB and 2 entries written. Check that the \
+             store answers, then run relish snapshot restore again"
         );
     }
 

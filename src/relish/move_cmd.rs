@@ -320,6 +320,7 @@ mod tests {
             imported_entries: 0,
             transfer,
             restore: None,
+            failover: None,
             reason: None,
             stopped_in: None,
         }

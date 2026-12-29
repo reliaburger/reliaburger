@@ -2815,6 +2815,12 @@
   },
   {
     "source": "src/grill/volume.rs",
+    "function": "a_cold_moved_volume_keeps_its_files_owners_through_the_first_start",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_cold_moved_volume_keeps_its_files_owners_through_the_first_start"
+  },
+  {
+    "source": "src/grill/volume.rs",
     "function": "btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
     "binary": "reliaburger",
     "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota"
@@ -2904,10 +2910,28 @@
     "test": "standby::copy::tests::btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams"
   },
   {
+    "source": "src/standby/activate.rs",
+    "function": "btrfs_failover_activates_the_received_cut_and_sends_back_against_it",
+    "binary": "reliaburger",
+    "test": "standby::activate::tests::btrfs_failover_activates_the_received_cut_and_sends_back_against_it"
+  },
+  {
     "source": "src/standby/copy.rs",
     "function": "btrfs_standby_cuts_match_the_home_under_a_steady_write_load",
     "binary": "reliaburger",
     "test": "standby::copy::tests::btrfs_standby_cuts_match_the_home_under_a_steady_write_load"
+  },
+  {
+    "source": "src/standby/copy.rs",
+    "function": "btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume",
+    "binary": "reliaburger",
+    "test": "standby::copy::tests::btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume"
+  },
+  {
+    "source": "src/standby/copy.rs",
+    "function": "btrfs_receive_s_missing_parent_error_is_recognised",
+    "binary": "reliaburger",
+    "test": "standby::copy::tests::btrfs_receive_s_missing_parent_error_is_recognised"
   },
   {
     "source": "src/standby/api_tests.rs",
@@ -2938,5 +2962,17 @@
     "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
     "binary": "reliaburger",
     "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it",
+    "binary": "reliaburger::placement",
+    "test": "a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it"
+  },
+  {
+    "source": "src/rehearsal/seed.rs",
+    "function": "btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes",
+    "binary": "reliaburger",
+    "test": "rehearsal::seed::tests::btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes"
   }
 ]

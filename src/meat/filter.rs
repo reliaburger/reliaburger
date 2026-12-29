@@ -189,8 +189,8 @@ pub fn node_can_run(node: &SchedulerNodeState, requirements: &WorkloadRequiremen
     node.ready
         && runs_its_kind(node, requirements)
         && (!requirements.requires_shared_network || node.capabilities.shared_network)
-        && enforces_its_lease(node, requirements)
         && (!requirements.requires_volume_snapshots || node.capabilities.volume_snapshots)
+        && enforces_its_lease(node, requirements)
         && (!requirements.requires_egress || node.capabilities.egress.can_enforce_allowlist())
         && (!requirements.requires_dns || node.capabilities.dns.can_resolve_internal())
         && requirements
@@ -977,6 +977,8 @@ mod tests {
         let mut cluster = two_ready_nodes();
         let mut btrfs = node_state("n2", 2000, 4096, BTreeMap::new(), true);
         btrfs.capabilities.volume_snapshots = true;
+        // It can fence the app's writer (#3284): only Btrfs is in question.
+        btrfs.capabilities.writer_lease = true;
         cluster.set_node(btrfs);
         let spec: AppSpec = toml::from_str(
             "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
@@ -985,7 +987,9 @@ mod tests {
         let needs = WorkloadRequirements::for_app(&spec, false);
         assert!(needs.requires_volume_snapshots);
         assert_eq!(filter_nodes(&needs, &cluster), vec![NodeId::new("n2")]);
-        cluster.set_node(node_state("n2", 2000, 4096, BTreeMap::new(), true));
+        let mut fenced = node_state("n2", 2000, 4096, BTreeMap::new(), true);
+        fenced.capabilities.writer_lease = true;
+        cluster.set_node(fenced);
         assert_eq!(
             unplaced_reason(&needs, &cluster),
             UnplacedReason::NoVolumeSnapshots

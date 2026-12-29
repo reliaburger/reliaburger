@@ -4557,6 +4557,24 @@ impl BunClient {
         })
     }
 
+    /// Fail a standby-protected app over onto its standby now, on the
+    /// operator's word that its home is off (`POST /v1/volumes/failover`,
+    /// #2114).
+    pub async fn volume_failover(
+        &self,
+        command: &crate::standby::failover::FailoverCommand,
+    ) -> Result<crate::moves::MoveRecord, RelishError> {
+        let body = serde_json::to_string(command).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        let value = self.post_json("/v1/volumes/failover", body).await?;
+        serde_json::from_value(value).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("unexpected answer to a failover: {error}"),
+        })
+    }
+
     /// Restore an app's volumes from archives (`POST /v1/moves/restore`,
     /// #2115).
     pub async fn restore_request(
@@ -4572,6 +4590,52 @@ impl BunClient {
             status: 0,
             body: format!("unexpected answer to a restore: {error}"),
         })
+    }
+
+    /// Start a recovery rehearsal (`POST /v1/rehearsals`, #632): the
+    /// council creates the scratch copy's test lease and records the
+    /// rehearsal running.
+    pub async fn rehearsal_start(
+        &self,
+        start: &crate::rehearsal::RehearsalStart,
+    ) -> Result<crate::rehearsal::RehearsalStarted, RelishError> {
+        let body = serde_json::to_string(start).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        let value = self.post_json("/v1/rehearsals", body).await?;
+        serde_json::from_value(value).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("unexpected answer to a rehearsal: {error}"),
+        })
+    }
+
+    /// Record how a rehearsal ended (`POST /v1/rehearsals/{id}/finish`).
+    pub async fn rehearsal_finish(
+        &self,
+        id: &str,
+        finish: &crate::rehearsal::RehearsalFinish,
+    ) -> Result<crate::rehearsal::RehearsalRecord, RelishError> {
+        let body = serde_json::to_string(finish).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        })?;
+        let value = self
+            .post_json(
+                &format!("/v1/rehearsals/{}/finish", path_segment(id)?),
+                body,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|error| RelishError::ApiError {
+            status: 0,
+            body: format!("unexpected answer to a rehearsal's end: {error}"),
+        })
+    }
+
+    /// Every rehearsal the council keeps that this token may read
+    /// (`GET /v1/rehearsals`), newest first.
+    pub async fn rehearsals(&self) -> Result<crate::rehearsal::RehearsalListing, RelishError> {
+        self.get_typed_json("/v1/rehearsals").await
     }
 
     /// Every move the cluster keeps (`GET /v1/moves`).

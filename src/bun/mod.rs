@@ -25,6 +25,7 @@ mod egress_owners;
 pub mod events;
 pub mod exec_wire;
 pub mod execution_budget;
+pub mod failover;
 mod fence_file;
 pub mod gpu;
 mod grant_fence;
