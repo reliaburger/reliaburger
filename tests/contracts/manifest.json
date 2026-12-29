@@ -6276,6 +6276,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_capability_knobs_work_only_where_the_container_owns_the_check",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check",
@@ -7454,6 +7465,17 @@
           "id": "legacy-ci-reliaburger-owned_rootless-rootless_managed_volume_mount_is_nosuid_and_nodev",
           "binary": "reliaburger::owned_rootless",
           "test": "rootless_managed_volume_mount_is_nosuid_and_nodev",
+          "requires": [
+            "rootless-linux"
+          ],
+          "sources": [
+            "tests/owned_rootless.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-owned_rootless-rootless_host_path_volume_mount_is_nosuid_and_nodev",
+          "binary": "reliaburger::owned_rootless",
+          "test": "rootless_host_path_volume_mount_is_nosuid_and_nodev",
           "requires": [
             "rootless-linux"
           ],

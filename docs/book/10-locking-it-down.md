@@ -1779,7 +1779,7 @@ Loop-mounted volumes also gained `nosuid,nodev`. Together with `noNewPrivileges`
 
 That covered only loop volumes, and a review of standby copies found the rest (#3274). A bind mount copies the flags of the mount it's taken from, so a loop volume reaches the container `nosuid,nodev`. But most volumes aren't loop images: an unsized volume is a plain directory, and a sized one on Btrfs is a subvolume, and the container's bind mount of either was plain `bind,rw`. `noNewPrivileges` still kept a set-uid binary from raising anyone, but nothing kept a device node from being opened. A volume's contents can come from anywhere: the app wrote them, a restore unpacked them from an archive, a move or a standby copy carried them from another node. The test that proved it plants a world-writable character device 1:3 (`/dev/null`'s numbers, which runc's device cgroup allows) in a managed volume from the host, and the container wrote to it.
 
-So every managed volume is now mounted `bind,rw,nosuid,nodev` in the container, under runc and rootless runc. The options are one constant, `MANAGED_VOLUME_MOUNT_OPTIONS`, so the rootless test can mount with exactly what the spec builder uses:
+So every managed volume is now mounted `bind,rw,nosuid,nodev` in the container, under runc and rootless runc. The options are one constant, `MANAGED_VOLUME_MOUNT_OPTIONS` (now `VOLUME_MOUNT_OPTIONS`), so the rootless test can mount with exactly what the spec builder uses:
 
 ```rust
 pub const MANAGED_VOLUME_MOUNT_OPTIONS: [&str; 4] = ["bind", "rw", "nosuid", "nodev"];
@@ -1788,6 +1788,37 @@ pub const MANAGED_VOLUME_MOUNT_OPTIONS: [&str; 4] = ["bind", "rw", "nosuid", "no
 `[&str; 4]` is an array type: four string slices, a length the compiler knows. `.to_vec()` turns it into the `Vec` the mount wants. There's no opt-out. An app that needs a device asks for it with the `devices` runtime knob, which the node has to allow, and a set-uid helper belongs in the image, where the image's signature covers it. A host-path volume keeps `bind,rw`: it's the operator's directory, allowlisted on the node, and what's in it is the operator's choice. The process runtime needs nothing, because it refuses volumes on `exec` and `script` apps.
 
 The runc test checks both halves with one container. It copies Debian's `id` (BusyBox's drops a set-uid euid itself, and would prove nothing) into the volume as set-uid container root, and asks it for the effective uid; then it tries to write to the planted device, with `/dev/null` as the control. Before the change `id` already answered the app's own uid, thanks to `noNewPrivileges`, and the write to the device succeeded; after it, the write fails with "permission denied". The rootless test reads `/proc/self/mounts` inside the container. A user namespace may add mount flags but never clear them, so rootless runc can apply both.
+
+Host paths followed (#3336). "The operator's choice" was weaker than it sounded: an allowlisted prefix such as `/srv/import` often covers more than anyone looked at, and whatever writes there from the node, another app, a backup restore, a sync job, decides what the container can open. So a host-path volume is now mounted `nosuid,nodev` too, and one whose directory really holds devices says so:
+
+```toml
+[app.capture]
+image = "capture:1"
+
+[[app.capture.volumes]]
+path = "/dev/capture"
+source = "/srv/capture-devices"
+devices = true
+```
+
+On the Rust side that's one more field on `VolumeSpec`, and one function that picks the options:
+
+```rust
+#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+pub devices: bool,
+
+pub fn volume_mount_options(volume: &VolumeSpec) -> &'static [&'static str] {
+    if volume.devices && volume.source.is_some() {
+        &DEVICE_VOLUME_MOUNT_OPTIONS
+    } else {
+        &VOLUME_MOUNT_OPTIONS
+    }
+}
+```
+
+`#[serde(default)]` lets a config leave the field out, and `skip_serializing_if` leaves it out again when it's `false`. That attribute takes the path of a function from `&bool` to `bool`; `std::ops::Not::not` is the function behind the `!` operator, so it reads "skip when not set". The return type `&'static [&'static str]` is a slice borrowed for the whole program: both arrays are constants, so a reference to either lives forever, and the caller copies out only the strings it needs. The constant lost its `MANAGED_` prefix, since it now covers every volume.
+
+Validation refuses `devices` on a managed volume: that's the one whose contents an app, an archive or a moved copy chose. The function still checks `source` as well, so a spec that skipped validation (an old test fixture, say) gets the flags rather than losing them. The runc test runs the same container twice over a host directory in `/var/tmp` (not `/tmp`, which may be a `nodev` tmpfs, and a container's mount namespace can't clear a flag it inherited): without `devices` the planted device refuses the write, with it the write succeeds. The set-uid `id` answers the app's own uid both times, because `noNewPrivileges` is still on: `devices = true` brings back device nodes, not privilege.
 
 Why delete only the spec and not the whole bundle directory? Because the bundle also holds the instance's private overlay upper, and we promised in chapter 5 that a restart of `default__web-0` on the same image keeps its files. Removing the spec keeps that promise and still takes the secret off the disk. It also sidesteps a nasty failure mode: a `remove_dir_all` through a rootfs that is still mounted would happily delete files inside the container's view.
 

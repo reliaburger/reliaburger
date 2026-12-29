@@ -438,6 +438,7 @@ mod tests {
             path: "/data".into(),
             source: Some(source),
             size: None,
+            devices: false,
         }];
         app
     }

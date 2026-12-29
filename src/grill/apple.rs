@@ -858,6 +858,36 @@ mod tests {
         }
     }
 
+    /// #3336: Apple Container can't mount `nosuid,nodev`, so it refuses a
+    /// host-path volume rather than mount it without them, and takes one
+    /// that says `devices = true`.
+    #[test]
+    fn a_host_path_volume_is_refused_unless_it_holds_devices() {
+        let args = |devices: bool| {
+            let app: crate::config::app::AppSpec = toml::from_str(&format!(
+                "image = \"example:v1\"\n[[volumes]]\npath = \"/data\"\n\
+                 source = \"/srv/data\"\ndevices = {devices}\n"
+            ))
+            .unwrap();
+            let spec = crate::grill::oci::generate_oci_spec(
+                "web", "default", &app, "web-0", None, "/unused", None, None,
+            );
+            AppleContainerGrill::create_command_args(&InstanceId("apple-volume".into()), &spec)
+        };
+        let refusal = args(false).unwrap_err();
+        assert!(
+            refusal.to_string().contains("ro/rw options only"),
+            "{refusal}"
+        );
+        let accepted = args(true).unwrap();
+        assert!(
+            accepted
+                .iter()
+                .any(|arg| arg == "type=bind,source=/srv/data,target=/data"),
+            "{accepted:?}"
+        );
+    }
+
     #[test]
     fn create_preserves_mounts_identity_ports_and_process_settings() {
         let spec: OciSpec = serde_json::from_value(serde_json::json!({

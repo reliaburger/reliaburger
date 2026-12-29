@@ -594,10 +594,11 @@ one). A bigger `cpu` or `memory` request doesn't move it, even when its node is
 now short of room. A host-path volume is never chowned: make it readable (or writable) by
 the container's mapped user yourself.
 
-A managed volume is mounted `nosuid,nodev`: a set-uid binary in it gains
-nothing, and a device node in it can't be opened (see `security`). Keep
-set-uid helpers in the image, and ask for a device with the `devices`
-runtime knob.
+Every volume, managed or host path, is mounted `nosuid,nodev`: a set-uid
+binary in it gains nothing, and a device node in it can't be opened (see
+`security`). Keep set-uid helpers in the image, and ask for a device with the
+`devices` runtime knob. A host-path volume whose directory really holds
+device nodes can say so (see "Host paths" below).
 
 Two managed volumes of one app can't nest: an app that asks for both `/data`
 and `/data/sub` is refused at deploy time.
@@ -758,6 +759,29 @@ container. Two gates stand in the way:
   directories whose contents you're happy for the app to see.
 - **A token with a `[permission]` block needs `host-exec`** as well as
   `deploy` for an app with any `source` (see `security`).
+
+A host-path volume is mounted `nosuid,nodev`, like a managed one: a set-uid
+binary or a device node in the directory gives the app nothing, whoever put
+it there. For a directory that really holds device nodes, say so on the
+volume:
+
+```toml
+[app.capture]
+image = "capture:1"
+
+[[app.capture.volumes]]
+path = "/dev/capture"
+source = "/srv/capture-devices"
+devices = true    # mount without nosuid,nodev
+```
+
+`devices = true` lifts both flags, so a set-uid binary in the directory keeps
+its bit too (it still runs as the app's own user: containers run with
+`noNewPrivileges`). The device cgroup still decides which devices the
+container may open: one outside runc's default set (`/dev/null`, `/dev/zero`
+and the like) needs the `devices` runtime knob naming it as well (see
+`security`). Only a host path may say `devices`: `relish apply` refuses it on
+a managed volume.
 
 `relish lint` and `relish apply --dry-run` accept a `source`, since they can't
 see any node's allowlist; `relish apply` prints a line for each one, reminding

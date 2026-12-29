@@ -516,6 +516,12 @@ pub struct VolumeSpec {
     pub source: Option<PathBuf>,
     /// Size limit, e.g. "10Gi". Optional — enforced in Phase 5.
     pub size: Option<String>,
+    /// A host-path volume whose directory really holds device nodes or
+    /// set-uid binaries: mount it without `nosuid,nodev`. Every other
+    /// volume is mounted `nosuid,nodev` in the container (#3274, #3336).
+    /// Only a host-path volume may set it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub devices: bool,
 }
 
 // ---------------------------------------------------------------------------

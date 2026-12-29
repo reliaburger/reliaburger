@@ -954,8 +954,12 @@ with no configuration:
   carried, so a set-uid binary in it runs as the user who starts it, and a
   device node in it can't be opened, even one the device cgroup allows.
   There's no opt-out: an app that needs a device asks for it with the
-  `devices` runtime knob below. A host-path volume is mounted as it is: it's
-  your directory.
+  `devices` runtime knob below.
+- **Host-path volumes mounted `nosuid,nodev` too.** An allowlisted prefix
+  often covers more than you looked at, and whatever writes to it from the
+  node decides what the container could open. A host-path volume whose
+  directory really holds device nodes says `devices = true`, which mounts it
+  without both flags; a managed volume can't.
 - **Docker's default capability set**, which acts only on what the
   container's own namespaces own. The next section has the details.
 - **Docker's default seccomp filter.** About 370 system calls are allowed

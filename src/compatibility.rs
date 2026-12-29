@@ -764,6 +764,12 @@ pub struct Compatibility {
 /// standby's `ReceivedVolume`, both denying unknown fields, gain the owner
 /// on disk (state). All under this release's bump.
 ///
+/// Host-path volumes that hold devices (#3336): `VolumeSpec` gains
+/// `devices`, defaulted and left out when false, in every applied config
+/// the council stores (state) and every node's share of an app (protocol).
+/// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
+/// it; under this release's bumps.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

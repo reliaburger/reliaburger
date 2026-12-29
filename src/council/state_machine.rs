@@ -11887,6 +11887,7 @@ mod tests {
             path: "/data".into(),
             source: None,
             size: None,
+            devices: false,
         });
         inner.state.apps.insert(app.clone(), spec);
         inner.state.scheduling.insert(

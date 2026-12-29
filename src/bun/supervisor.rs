@@ -1470,6 +1470,7 @@ mod tests {
             path: "/steal".into(),
             source: Some(node.storage.volumes.join("team-b/db")),
             size: None,
+            devices: false,
         }];
         let error = sup
             .deploy_app("thief", "team-a", &thief, Instant::now())
@@ -1514,6 +1515,7 @@ mod tests {
                 path: "/steal".into(),
                 source: Some(source),
                 size: None,
+                devices: false,
             }];
             spec
         };
@@ -1586,6 +1588,7 @@ mod tests {
             path: "/data".into(),
             source: None,
             size: None,
+            devices: false,
         }];
         WorkloadSupervisor::new(MockGrill::new(), PortAllocator::new(30000, 31000))
             .approve_host_paths("db", &managed)
