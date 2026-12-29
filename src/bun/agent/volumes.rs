@@ -184,8 +184,29 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .cluster
             .as_ref()
             .map(|cluster| cluster.local_node_id.0.clone());
+        // A rehearsal's scratch copy is filled from its archives once its
+        // test storage exists, before it first starts (#632). The council
+        // only lets a test lease's app carry `restore_from`.
+        let seeding = spec
+            .restore_from
+            .clone()
+            .filter(|_| crate::testkit::lease::valid_test_namespace(&namespace))
+            .map(|restore_from| {
+                let node = self
+                    .cluster
+                    .as_ref()
+                    .map(|cluster| cluster.local_node_id.0.clone())
+                    .unwrap_or_default();
+                (
+                    restore_from,
+                    crate::moves::restore::archive_seal(&node),
+                    self.volumes_dir.clone(),
+                    namespace.clone(),
+                    app.clone(),
+                )
+            });
         let provisioning = async move {
-            tokio::task::spawn_blocking(move || {
+            let provisioned = tokio::task::spawn_blocking(move || {
                 crate::grill::volume::validate_managed_volume_layout(&spec.volumes).map_err(
                     |reason| crate::grill::volume::VolumeError::CreateFailed {
                         path: app.clone(),
@@ -213,7 +234,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             })
             .await
             .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+            provisioned?;
+            if let Some((restore_from, seal, volumes_dir, namespace, app)) = seeding {
+                crate::rehearsal::seed::fill_volumes(
+                    volumes_dir,
+                    seal,
+                    &namespace,
+                    &app,
+                    &restore_from,
+                )
+                .await
+                .map_err(|failure| failure.to_string())?;
+            }
+            Ok(())
         };
         self.finish_off_loop_work(key, None, provisioning)
             .await?

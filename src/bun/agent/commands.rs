@@ -703,6 +703,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             // Only a council leader runs the autoscaler.
                             cpu_autoscale: None,
                             standby: None,
+                            last_rehearsal: None,
                         },
                     )
                     .collect::<Vec<_>>();

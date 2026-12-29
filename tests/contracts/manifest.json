@@ -11029,6 +11029,48 @@
       ]
     },
     {
+      "id": "issue-632-rehearsal",
+      "issue": 632,
+      "promise": "A recovery rehearsal restores an app's archives from an object store into a scratch copy in a test lease's own namespace, starts it while the app keeps running, checks it, and removes it through the lease's cleanup: the report gives the recovery point, the timings and the outcome, never passes with its cleanup unconfirmed, and the production volume, its snapshots and its instance are left unchanged; an archive the cluster can't open fails by the reader's code and is cleaned up all the same.",
+      "supported_paths": [
+        "Two-node ProcessGrill clusters wired as bun --cluster runs, rehearsing from a file:// store with the app's own egress",
+        "Linux root nodes whose test storage is a Btrfs subvolume with a quota, a loop-ext4 image or a plain directory"
+      ],
+      "refused_paths": [
+        "The council refuses restore_from on any app outside a test lease, and on a leased app unless a running rehearsal under that lease names those archives; the API refuses a rehearsal of an app with no managed volume, a host path or a daemon set, and a record that passes with its cleanup unconfirmed."
+      ],
+      "boundaries": [
+        "The wired harness has no eBPF, so the cluster test runs the copy with the app's own egress; the denied allowlist is unit-tested on the copy's spec.",
+        "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot.",
+        "Evidence is crash-consistent; application-consistent hooks and council-state rehearsals are out of scope."
+      ],
+      "cases": [
+        {
+          "id": "issue-632-a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it",
+          "binary": "reliaburger::placement",
+          "test": "a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-632-btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes",
+          "binary": "reliaburger",
+          "test": "rehearsal::seed::tests::btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/rehearsal/seed.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2114-standby-copy",
       "issue": 2114,
       "promise": "A standby receives a consistent Btrfs cut of an app's managed volume from its home: a full send first, then increments against the cut both hold, each checked by SHA-256 and counted only once its receipt is durable, over the nodes' real APIs with the leader recording each cut. A stream cut short or altered leaves the previous cut intact and usable, and pruning never takes the pinned parent.",

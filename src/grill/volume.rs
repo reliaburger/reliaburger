@@ -251,6 +251,27 @@ impl VolumeManager {
         owned::prepare(self, namespace, app, spec)
     }
 
+    /// A rehearsal copy's provisioned test volumes not yet filled from
+    /// their archives, as `(mount path, host path)` (#632).
+    pub fn unseeded_test_volumes(
+        &self,
+        namespace: &str,
+        app: &str,
+    ) -> Result<Vec<(PathBuf, PathBuf)>, VolumeError> {
+        owned::unseeded(self, namespace, app)
+    }
+
+    /// Record that a rehearsal copy's test volume at `mount` holds its
+    /// archive, synced, so it's never filled again (#632).
+    pub fn mark_test_volume_seeded(
+        &self,
+        namespace: &str,
+        app: &str,
+        mount: &std::path::Path,
+    ) -> Result<(), VolumeError> {
+        owned::mark_seeded(self, namespace, app, mount)
+    }
+
     /// Delete only journal-owned test storage after every workload has stopped.
     /// Ordinary application namespaces refuse before any filesystem mutation.
     pub fn retire_test_storage(&self, namespace: &str, app: &str) -> Result<(), VolumeError> {
