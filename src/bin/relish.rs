@@ -1621,6 +1621,58 @@ enum CouncilCommand {
         /// recovering a live cluster splits the brain.
         #[arg(long)]
         force: bool,
+        /// A recovery identity from `relish council recovery-identity`, for
+        /// a new machine with no node identity. Recovery checks this
+        /// cluster's root signed it and that it hasn't expired (by this
+        /// machine's clock), issues the machine a node certificate from the
+        /// restored Node CA, revokes the recovery identity in the recovered
+        /// council so it won't take it again, and records the use in this
+        /// node's audit log. A council restored from an older backup could
+        /// still take it until it expires.
+        #[arg(long, requires = "master_key")]
+        recovery_identity: Option<std::path::PathBuf>,
+        /// Where to write the node identity `--recovery-identity` issues:
+        /// the node's `[security] identity_dir`. Defaults to `identity/`
+        /// under `--data-dir`. It must not hold an identity already.
+        #[arg(long, requires = "recovery_identity")]
+        identity_dir: Option<std::path::PathBuf>,
+    },
+    /// Sign a recovery identity offline, from the root CA backup.
+    ///
+    /// For a cluster that lost every machine: a new machine has no node
+    /// identity, and no member is left to issue one. Run this on your own
+    /// machine, where the root backup lives; it never contacts a cluster.
+    /// It writes a short-lived certificate, signed by the root, that names
+    /// one node and carries no private key, so nothing can use it for TLS.
+    /// Copy it to the first new machine and pass it to `relish council
+    /// recover --recovery-identity`, the only command that accepts it.
+    ///
+    /// It's the operator's signed consent to a recovery, not a lock:
+    /// whoever holds a council backup and the master key can issue node
+    /// certificates without it.
+    RecoveryIdentity {
+        /// The sealed root backup `relish init` or `relish ca backup` wrote.
+        #[arg(long)]
+        root_backup: PathBuf,
+        /// The node the new machine becomes: an old node's name, or a new one.
+        #[arg(long)]
+        node_id: String,
+        /// Where to write the recovery identity (owner-only; must not exist).
+        #[arg(long)]
+        out: PathBuf,
+        /// How long it stays usable, by the recovering machine's clock: an
+        /// integer followed by m, h or d (1m to 7d). An hour by default,
+        /// because a council restored from a backup older than its use would
+        /// still take it until then.
+        #[arg(long, default_value = "1h", value_parser = parse_recovery_identity_ttl)]
+        ttl: u64,
+        /// Read the backup's passphrase from the first line of this file
+        /// instead of asking.
+        #[arg(long, conflicts_with = "identity")]
+        passphrase_file: Option<PathBuf>,
+        /// Your age identity file, for a backup sealed with `--recipient`.
+        #[arg(long)]
+        identity: Option<PathBuf>,
     },
     /// List the sealed council backups at an object-store URL.
     ///
@@ -2173,6 +2225,25 @@ enum JoinTokenAction {
         /// The node id whose unused tokens to revoke.
         node_id: String,
     },
+}
+
+fn parse_recovery_identity_ttl(value: &str) -> Result<u64, String> {
+    let (digits, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'm') => (&value[..value.len() - 1], 60_u64),
+        Some(b'h') => (&value[..value.len() - 1], 3_600_u64),
+        Some(b'd') => (&value[..value.len() - 1], 86_400_u64),
+        _ => return Err("TTL must end in m, h or d (for example 24h)".to_string()),
+    };
+    let seconds = digits
+        .parse::<u64>()
+        .map_err(|_| "TTL must start with a whole number".to_string())?
+        .checked_mul(multiplier)
+        .ok_or_else(|| "TTL is too large".to_string())?;
+    use reliaburger::sesame::recovery_identity::{MAX_LIFETIME, MIN_LIFETIME};
+    if !(MIN_LIFETIME.as_secs()..=MAX_LIFETIME.as_secs()).contains(&seconds) {
+        return Err("TTL must be between 1m and 7d".to_string());
+    }
+    Ok(seconds)
 }
 
 fn parse_join_token_ttl(value: &str) -> Result<u64, String> {
@@ -2851,19 +2922,52 @@ enum SnapshotAction {
         name: Option<String>,
     },
     /// List an app's snapshots, newest first.
+    ///
+    /// With `--from`, list the archives an object store holds for the app
+    /// instead: from every node, newest first, read from their manifests.
+    /// Needs no master key and no running cluster.
     List {
         /// App name.
         app: String,
         /// Namespace (default: "default").
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
+        /// An object store the snapshot schedule uploads to (`file://`,
+        /// `s3://`, `gs://`), as `[storage.snapshots] upload_url` names it.
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Restore a snapshot over its live volume (stop the app first).
+    ///
+    /// With `--from`, restore the app's volumes from archives in an object
+    /// store instead, onto any node: a cold move whose source is the
+    /// archive. The app must be stopped, or its home dead; it starts on the
+    /// node once the archives are in. `relish move status` follows it.
     Restore {
         /// App name.
         app: String,
-        /// Snapshot name.
-        name: String,
+        /// Snapshot name (without `--from`).
+        #[arg(required_unless_present = "from")]
+        name: Option<String>,
+        /// An object store the snapshot schedule uploads to (`file://`,
+        /// `s3://`, `gs://`).
+        #[arg(long, conflicts_with = "name")]
+        from: Option<String>,
+        /// The manifest (or archive) key of the archive to restore, as
+        /// `relish snapshot list --from` shows it; once per volume. Omitted
+        /// = the newest readable archive of each volume.
+        #[arg(long, requires = "from")]
+        archive: Vec<String>,
+        /// The node to restore onto. Omitted = the leader picks a node the
+        /// app fits on.
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        /// State that the app's home NODE is powered off. Needed when gossip
+        /// can't see the home: a node cut off from the cluster may still run
+        /// the app, and the restore goes on without its fence only on your
+        /// word.
+        #[arg(long = reliaburger::moves::restore::NODE_IS_OFF, value_name = "NODE", requires = "from")]
+        node_is_off: Option<String>,
         /// Namespace (default: "default").
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
@@ -2871,6 +2975,54 @@ enum SnapshotAction {
         /// required when several volumes share the snapshot name.
         #[arg(long)]
         volume: Option<String>,
+    },
+    /// Rehearse a recovery: restore the app's archives into an isolated
+    /// scratch copy, start it, check it, and remove it.
+    ///
+    /// The copy runs in a test lease's own namespace with no ingress, its
+    /// egress denied and none of the app's secrets; the app itself, its
+    /// volume and its service are never touched. The report says the
+    /// archives' recovery point, how long the restore, the start and the
+    /// check took, and whether the copy was confirmed gone. Exits non-zero
+    /// when the rehearsal fails; run it from a cron job to rehearse on a
+    /// schedule.
+    Rehearse {
+        /// App name.
+        app: String,
+        /// The object store the snapshot schedule uploads to (`file://`,
+        /// `s3://`, `gs://`).
+        #[arg(long)]
+        from: String,
+        /// The manifest (or archive) key of the archive to rehearse, as
+        /// `relish snapshot list --from` shows it; once per volume.
+        /// Omitted = the newest readable archive of each volume.
+        #[arg(long)]
+        archive: Vec<String>,
+        /// A command to run inside the copy once it's up, e.g.
+        /// `--validate pg_isready`; exit status 0 passes. Omitted = the
+        /// copy passes once it runs and passes its own health check.
+        #[arg(long, num_args = 1.., allow_hyphen_values = true)]
+        validate: Option<Vec<String>>,
+        /// Run the copy with the app's own egress instead of denying it:
+        /// for a node that can't enforce an egress allowlist, or an app
+        /// that must reach something to start.
+        #[arg(long)]
+        allow_egress: bool,
+        /// How long to wait for the copy to run, in seconds.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+    },
+    /// List the recovery rehearsals the cluster keeps, newest first: the
+    /// last five of each app.
+    Rehearsals {
+        /// Only this app's.
+        app: Option<String>,
+        /// Namespace (default: "default").
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
     },
     /// Delete a snapshot.
     Delete {
@@ -3384,6 +3536,8 @@ async fn main() -> ExitCode {
                 master_key,
                 api_port,
                 force,
+                recovery_identity,
+                identity_dir,
             }) => {
                 commands::council_recover(
                     data_dir,
@@ -3392,9 +3546,40 @@ async fn main() -> ExitCode {
                     master_key.as_deref(),
                     *api_port,
                     *force,
+                    recovery_identity
+                        .as_deref()
+                        .map(|path| commands::RecoveryIdentityUse {
+                            file: path,
+                            identity_dir: identity_dir.as_deref(),
+                        }),
                     cli.output,
                 )
                 .await
+            }
+            Some(CouncilCommand::RecoveryIdentity {
+                root_backup,
+                node_id,
+                out,
+                ttl,
+                passphrase_file,
+                identity,
+            }) => {
+                use reliaburger::relish::ca_cmd::{BackupKey, PassphraseSource};
+                let key = BackupKey {
+                    passphrase: match passphrase_file {
+                        Some(path) => PassphraseSource::File(path.clone()),
+                        None => PassphraseSource::Prompt,
+                    },
+                    identity: identity.clone(),
+                };
+                reliaburger::relish::ca_cmd::council_recovery_identity(
+                    root_backup,
+                    &key,
+                    node_id,
+                    std::time::Duration::from_secs(*ttl),
+                    out,
+                    cli.output,
+                )
             }
         },
         Command::Join(options) => {
@@ -3508,17 +3693,79 @@ async fn main() -> ExitCode {
                 )
                 .await
             }
-            SnapshotAction::List { app, namespace } => {
-                commands::snapshot_list(app, namespace, cli.output).await
+            SnapshotAction::List {
+                app,
+                namespace,
+                from: Some(from),
+            } => commands::snapshot_list_from(app, namespace, from, cli.output).await,
+            SnapshotAction::List {
+                app,
+                namespace,
+                from: None,
+            } => commands::snapshot_list(app, namespace, cli.output).await,
+            SnapshotAction::Restore {
+                app,
+                name: _,
+                from: Some(from),
+                archive,
+                to,
+                node_is_off,
+                namespace,
+                volume: _,
+            } => {
+                commands::snapshot_restore_from(
+                    app,
+                    namespace,
+                    from,
+                    archive,
+                    to.as_deref(),
+                    node_is_off.as_deref(),
+                    cli.output,
+                )
+                .await
             }
             SnapshotAction::Restore {
                 app,
                 name,
+                from: None,
                 namespace,
                 volume,
+                ..
             } => {
+                let name = name.as_deref().unwrap_or_default();
                 commands::snapshot_restore(app, namespace, name, volume.as_deref(), cli.output)
                     .await
+            }
+            SnapshotAction::Rehearse {
+                app,
+                from,
+                archive,
+                validate,
+                allow_egress,
+                timeout,
+                namespace,
+            } => {
+                reliaburger::relish::rehearse::snapshot_rehearse(
+                    &reliaburger::relish::rehearse::RehearseOptions {
+                        app: app.clone(),
+                        namespace: namespace.clone(),
+                        from: from.clone(),
+                        archives: archive.clone(),
+                        validate: validate.clone(),
+                        allow_egress: *allow_egress,
+                        timeout: std::time::Duration::from_secs(*timeout),
+                    },
+                    cli.output,
+                )
+                .await
+            }
+            SnapshotAction::Rehearsals { app, namespace } => {
+                reliaburger::relish::rehearse::snapshot_rehearsals(
+                    app.as_deref(),
+                    namespace,
+                    cli.output,
+                )
+                .await
             }
             SnapshotAction::Delete {
                 app,
@@ -7088,6 +7335,91 @@ mod tests {
     }
 
     #[test]
+    fn parse_council_recovery_identity_command() {
+        let cli = parse(&[
+            "relish",
+            "council",
+            "recovery-identity",
+            "--root-backup",
+            "root.age",
+            "--node-id",
+            "node-01",
+            "--out",
+            "recovery.pem",
+            "--ttl",
+            "2d",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Council {
+                action: Some(CouncilCommand::RecoveryIdentity { ttl: 172_800, .. })
+            }
+        ));
+        for ttl in ["30s", "8d", "0m"] {
+            assert!(
+                parse(&[
+                    "relish",
+                    "council",
+                    "recovery-identity",
+                    "--root-backup",
+                    "root.age",
+                    "--node-id",
+                    "node-01",
+                    "--out",
+                    "recovery.pem",
+                    "--ttl",
+                    ttl,
+                ])
+                .is_err(),
+                "{ttl}"
+            );
+        }
+    }
+
+    #[test]
+    fn council_recover_with_a_recovery_identity_needs_the_master_key() {
+        let without = parse(&[
+            "relish",
+            "council",
+            "recover",
+            "--data-dir",
+            "/var/lib/reliaburger/data",
+            "--from",
+            "file:///backups",
+            "--recovery-identity",
+            "recovery.pem",
+        ]);
+        assert!(without.is_err());
+        let with = parse(&[
+            "relish",
+            "council",
+            "recover",
+            "--data-dir",
+            "/var/lib/reliaburger/data",
+            "--from",
+            "file:///backups",
+            "--master-key",
+            "/etc/reliaburger/master.key",
+            "--recovery-identity",
+            "recovery.pem",
+            "--identity-dir",
+            "/etc/reliaburger/identity",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with.command,
+            Command::Council {
+                action: Some(CouncilCommand::Recover {
+                    recovery_identity: Some(_),
+                    identity_dir: Some(_),
+                    ..
+                })
+            }
+        ));
+    }
+
+    #[test]
     fn parse_council_recover_command() {
         let cli = parse(&[
             "relish",
@@ -7141,6 +7473,34 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_snapshot_list_from_an_object_store() {
+        let cli = parse(&[
+            "relish",
+            "snapshot",
+            "list",
+            "db",
+            "-n",
+            "prod",
+            "--from",
+            "s3://b/volumes",
+        ])
+        .unwrap();
+        let Command::Snapshot {
+            action:
+                SnapshotAction::List {
+                    app,
+                    namespace,
+                    from,
+                },
+        } = cli.command
+        else {
+            panic!("expected snapshot list");
+        };
+        assert_eq!((app.as_str(), namespace.as_str()), ("db", "prod"));
+        assert_eq!(from.as_deref(), Some("s3://b/volumes"));
     }
 
     #[test]
@@ -8965,15 +9325,69 @@ mod tests {
                         name,
                         namespace,
                         volume,
+                        from,
+                        ..
                     },
             } => {
                 assert_eq!(app, "db");
-                assert_eq!(name, "1752000000");
+                assert_eq!(name.as_deref(), Some("1752000000"));
                 assert_eq!(namespace, "default");
                 assert_eq!(volume, None);
+                assert_eq!(from, None);
             }
             _ => panic!("expected a snapshot restore command"),
         }
+
+        // #2115: from an object store, onto a node, with no snapshot name.
+        let cli = parse(&[
+            "relish",
+            "snapshot",
+            "restore",
+            "db",
+            "--from",
+            "s3://backups/rb",
+            "--archive",
+            "default/db/a/data/manifests/1-x.json",
+            "--to",
+            "node-2",
+            "--node-is-off",
+            "node-1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Snapshot {
+                action:
+                    SnapshotAction::Restore {
+                        name,
+                        from,
+                        archive,
+                        to,
+                        node_is_off,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, None);
+                assert_eq!(from.as_deref(), Some("s3://backups/rb"));
+                assert_eq!(archive, vec!["default/db/a/data/manifests/1-x.json"]);
+                assert_eq!(to.as_deref(), Some("node-2"));
+                assert_eq!(node_is_off.as_deref(), Some("node-1"));
+            }
+            _ => panic!("expected a restore from an object store"),
+        }
+        assert!(parse(&["relish", "snapshot", "restore", "db"]).is_err());
+        assert!(parse(&["relish", "snapshot", "restore", "db", "--to", "n2"]).is_err());
+        assert!(
+            parse(&[
+                "relish",
+                "snapshot",
+                "restore",
+                "db",
+                "1752",
+                "--from",
+                "file:///b"
+            ])
+            .is_err()
+        );
 
         let cli = parse(&[
             "relish",

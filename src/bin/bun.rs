@@ -110,6 +110,10 @@ enum Command {
         /// The ownership epoch the writer lease is for (#2114).
         #[arg(long, requires = "writer_lease_ns")]
         writer_lease_epoch: Option<u64>,
+        /// The recovery epoch of the council that granted the writer lease
+        /// (#3294). The owner takes no extension from an older council.
+        #[arg(long, default_value_t = 0)]
+        writer_lease_recovery_epoch: u64,
         /// The cgroup to empty if this owner dies while the leased
         /// workload runs (#3269): a runc container's. Defaults to the
         /// workload's own cgroup.
@@ -969,6 +973,7 @@ fn main() -> anyhow::Result<()> {
             detach,
             writer_lease_ns,
             writer_lease_epoch,
+            writer_lease_recovery_epoch,
             writer_lease_cgroup,
         }) => {
             let writer_lease =
@@ -979,6 +984,7 @@ fn main() -> anyhow::Result<()> {
                             lease: reliaburger::moves::writer_lease::WriterLease {
                                 epoch,
                                 expires_ns,
+                                recovery_epoch: *writer_lease_recovery_epoch,
                             },
                             cgroup: writer_lease_cgroup.clone(),
                         },
@@ -2203,12 +2209,29 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         );
     }
 
+    // Volume archives are sealed with the master key, for this cluster
+    // (#2115): the scheduled snapshots seal with it, and a restore that
+    // targets this node opens with it.
+    let seal = api_council
+        .as_ref()
+        .and_then(|council| council.wrapping_ikm().copied())
+        .zip(api_identity.as_ref().and_then(|identity| {
+            reliaburger::grill::archive::cluster_identity(&identity.snapshot().root_ca_der)
+        }))
+        .map(|(master_key, cluster)| {
+            std::sync::Arc::new(reliaburger::grill::archive::ArchiveSeal::new(
+                master_key, cluster,
+            ))
+        });
+    reliaburger::moves::restore::set_archive_seal(&node_name, seal.clone());
+
     // Scheduled volume snapshots ([storage.snapshots], Phase 12 E3).
     if config.storage.snapshots.interval_secs > 0 {
         tokio::spawn(reliaburger::bun::snapshot_worker::run_snapshot_loop(
             config.storage.volumes.clone(),
             config.storage.snapshots.clone(),
             node_name.clone(),
+            seal,
             shutdown.clone(),
         ));
     }
@@ -2403,7 +2426,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         // The refresher reads gossip's roster, not the live-only watch the
         // scheduler uses: telling a member that left from one that died is
         // what lets the known table forget the first and keep the second.
-        let mut refresher_rx = roster_rx;
+        let mut refresher_rx = roster_rx.clone();
         let refresher_crl = crl_refresh.clone();
         // Each node advertises its real API endpoint over gossip (the
         // directory, 12b.2). Prefer that authoritative `api_address`: a
@@ -2501,7 +2524,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 // Cold moves (#657): every node runs the leader's loop.
                 tokio::spawn(reliaburger::bun::moves::run_move_leader(
                     Arc::clone(council),
-                    membership_rx.clone(),
+                    roster_rx.clone(),
                     shutdown.clone(),
                 ));
                 // Standby copies (#2114): so does the standby's.
@@ -2527,18 +2550,34 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 api_port as i32 - config.cluster.raft_port as i32,
             ));
             // Writer leases (#2114): renew the leases on this node's
-            // standby-protected replicas, on a task of their own.
-            tokio::spawn(reliaburger::bun::writer_leases::run_writer_lease_renewals(
-                reliaburger::bun::addresses::HttpLeaderLink::new(
-                    cluster_http.clone().with_bearer(service_token.clone()),
-                    metrics_rx.clone(),
-                    directory_rx.clone(),
-                    api_port as i32 - config.cluster.raft_port as i32,
-                ),
-                node_name.clone(),
-                cmd_tx.clone(),
-                shutdown.clone(),
-            ));
+            // standby-protected replicas, on a task of their own. With no
+            // boot identity there's no per-boot record of the newest
+            // council (#3313), so no lease is asked for, and no protected
+            // app starts here.
+            match reliaburger::bun::writer_leases::RecoveryEpochRecord::for_this_boot(
+                &config.storage.data,
+            ) {
+                Ok(record) => {
+                    tokio::spawn(reliaburger::bun::writer_leases::run_writer_lease_renewals(
+                        reliaburger::bun::addresses::HttpLeaderLink::new(
+                            cluster_http.clone().with_bearer(service_token.clone()),
+                            metrics_rx.clone(),
+                            directory_rx.clone(),
+                            api_port as i32 - config.cluster.raft_port as i32,
+                        ),
+                        record,
+                        node_name.clone(),
+                        cmd_tx.clone(),
+                        shutdown.clone(),
+                    ));
+                }
+                Err(error) => {
+                    reliaburger::diag!(
+                        "writer lease: can't read this boot's identity ({error}); asking for \
+                         no writer lease, so no app with a standby starts on this node"
+                    );
+                }
+            }
             // The reconciler checks it before a source stops anything (#657).
             reliaburger::moves::serving::set_transfer_policy(
                 &node_name,

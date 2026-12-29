@@ -162,6 +162,12 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     audited(Post, "/v1/acme/settings", "acme.configured", Operation),
     audited(Post, "/v1/moves", "move.requested", Operation),
     audited(Post, "/v1/volumes/failover", "volume.failover", Operation),
+    audited(
+        Post,
+        "/v1/moves/restore",
+        "move.restore_requested",
+        Operation,
+    ),
     audited(Post, "/v1/moves/{id}/cancel", "move.cancelled", Operation),
     audited(Post, "/v1/moves/{id}/resolve", "move.resolved", Operation),
     audited(
@@ -246,6 +252,10 @@ pub(crate) const HANDLER_AUDITED_ROUTES: &[(RouteMethod, &str)] = &[
     // the command and how it ended (#710). Its success is a `101`, which
     // the layer doesn't see as one.
     (Get, "/v1/ws/exec/{app}/{namespace}"),
+    // A rehearsal's start and end record their own `rehearsal` events, with
+    // its id, lease, archives' store and outcome (#632).
+    (Post, "/v1/rehearsals"),
+    (Post, "/v1/rehearsals/{id}/finish"),
     (Post, "/v1/fault"),
     (Delete, "/v1/fault"),
     (Delete, "/v1/fault/{id}"),

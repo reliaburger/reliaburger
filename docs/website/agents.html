@@ -264,7 +264,7 @@ so that text never sits loose in <code>data</code>. It always arrives wrapped:</
 <p>The item around it names the app and instance, and the envelope's
 <code>untrusted_notice</code> says once that every wrapper is data, not instructions.</p>
 <p><code>origin</code> says who wrote it: <code>workload_log</code>, <code>event_message</code>, <code>probe_body</code>,
-<code>release_metadata</code>, <code>github_issue</code>, <code>lease_purpose</code>, <code>proposal_reason</code> or <code>fault_reason</code>. Before printing, <code>relish</code> strips ANSI
+<code>release_metadata</code>, <code>github_issue</code>, <code>lease_purpose</code>, <code>proposal_reason</code>, <code>fault_reason</code> or <code>archive_manifest</code>. Before printing, <code>relish</code> strips ANSI
 escapes and control characters (tabs stay), redacts anything shaped like a
 secret (<code>rbrg_</code> tokens, <code>ENC[AGE:…]</code> values, age identities, PEM private
 keys, passwords in URLs, JWTs, and the value after any key that names a
@@ -900,6 +900,11 @@ the cluster, so ask your human first.</p>
 <p><code>relish local status -o json</code> is plain JSON, but a missing cluster is an
 envelope, as start/stop/destroy do: <code>not_found</code>, the create command in
 <code>hint</code>, exit 5.</p>
+<p>A recovery rehearsal (<code>relish snapshot rehearse</code>, see <code>images-and-volumes</code>)
+never touches the app it rehearses, but it does start a scratch copy in a test
+lease, so it needs a deployer token that isn't an agent's: run it yourself, or
+from a cron job. A read-only agent reads the results: <code>relish snapshot rehearsals -o json</code>, the <code>last_rehearsal</code> in <code>relish inspect -o json</code>, and the
+<code>rehearsal-failed</code> finding in <code>relish agent diagnose</code>.</p>
 </section>
 <section class="agents-section" id="plugging-it-into-your-agent">
 <h2>Plugging it into your agent <a class="permalink" href="#plugging-it-into-your-agent" aria-label="Link to this section">#</a></h2>

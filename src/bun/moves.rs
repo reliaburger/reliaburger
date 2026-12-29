@@ -26,6 +26,7 @@ use crate::meat::NodeId;
 use crate::moves::node::MoveReport;
 use crate::moves::plan::{self, Course, HashingPace, ImportPace, NodeHealth};
 use crate::moves::{MoveId, MovePhase, MoveRecord};
+use crate::moves::{Transfer, TransferStage};
 use crate::mustard::membership::MembershipSnapshot;
 use crate::mustard::state::NodeState;
 
@@ -36,10 +37,12 @@ pub const ROUND_EVERY: Duration = Duration::from_secs(1);
 /// leader treats it as down. SWIM marks a node Suspect after a missed probe
 /// and Dead only after its suspicion timeout, so a node that's merely Suspect
 /// is never down here; on top of that, a Dead verdict must hold for this
-/// long in this leader's own view. That rides out a gossip blip, and a new
-/// leader whose view of the members hasn't settled yet, without cancelling
-/// or releasing every move at once. Thirty seconds is a few suspicion
-/// timeouts: long next to a blip, short next to the ten-minute deadlines.
+/// long in this node's own view of gossip, timed from when gossip first
+/// called the node dead (#3310). That rides out a gossip blip, and a node
+/// that has only just started and whose view of the members hasn't settled
+/// yet, without cancelling or releasing every move at once. Thirty seconds
+/// is a few suspicion timeouts: long next to a blip, short next to the
+/// ten-minute deadlines.
 pub const DOWN_AFTER: Duration = Duration::from_secs(30);
 
 /// The most reports the leader keeps. Every report names a move that holds
@@ -55,7 +58,7 @@ fn now_unix_ms() -> u64 {
 
 /// One move the leader plans for: the record, the app's spec fingerprint,
 /// and where its replica is placed.
-type Planned = (MoveRecord, Option<String>, Option<NodeId>);
+type Planned = (MoveRecord, Option<String>, Option<NodeId>, bool);
 
 /// When this leader first saw each move in its current phase, and each node
 /// down.
@@ -68,7 +71,17 @@ pub struct Watch {
     /// Each source's hashing as this leader has followed it, and whether
     /// the source has said it's done.
     hashes: HashMap<MoveId, HashWatch>,
+    /// When gossip first called each member dead or gone, in this node's
+    /// view ([`Watch::watch_members`]).
     down_since: HashMap<NodeId, Instant>,
+    /// When this node last saw each member alive or suspect.
+    last_seen_up: HashMap<NodeId, Instant>,
+    /// When this node first looked at a roster that listed anyone.
+    watching_since: Option<Instant>,
+    /// Whether gossip's roster feeds this watch ([`Watch::on_gossip`]).
+    /// The leader-only model and the tests that leave it out time a node
+    /// from the first move that names it.
+    on_gossip: bool,
     down_after: Duration,
 }
 
@@ -83,19 +96,46 @@ struct HashWatch {
     finished_at: Option<Instant>,
 }
 
-/// How far a node says it is: an import's bytes written (it counts no
-/// entries), or a hashing's bytes read and entries described.
+/// How far a node says it is: an import's bytes written and entries made,
+/// or a hashing's bytes read and entries described.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Count {
     bytes: u64,
     entries: u64,
 }
 
+/// What a node reports of one import or one hashing: its counts, and when
+/// the attempt they belong to started, by the node's clock (#3175).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reported {
+    /// Bytes written or read.
+    pub bytes: u64,
+    /// Entries made or described.
+    pub entries: u64,
+    /// When the attempt started, in milliseconds since the Unix epoch.
+    pub started_at_unix_ms: u64,
+}
+
+impl Reported {
+    fn count(self) -> Count {
+        Count {
+            bytes: self.bytes,
+            entries: self.entries,
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self.bytes == 0 && self.entries == 0
+    }
+}
+
 /// One import or one hashing as this leader has followed it: the furthest
 /// the node has reported, and the mark its pace is measured from (#3138).
 #[derive(Debug, Clone, Copy)]
 struct PaceWatch {
-    /// The furthest count the node has reported.
+    /// When the attempt this watch follows started, by the node's clock.
+    started_at_unix_ms: u64,
+    /// The furthest count the node has reported in it.
     seen: Count,
     /// When that count last grew.
     grew_at: Instant,
@@ -117,9 +157,12 @@ fn ms_since(then: Instant, now: Instant) -> u64 {
 }
 
 impl PaceWatch {
-    /// A watch that starts now, at `count`.
-    fn starting(count: Count, now: Instant) -> Self {
+    /// A watch of the attempt `reported` belongs to that starts now, at its
+    /// count.
+    fn starting(reported: Reported, now: Instant) -> Self {
+        let count = reported.count();
         Self {
+            started_at_unix_ms: reported.started_at_unix_ms,
             seen: count,
             grew_at: now,
             mark: count,
@@ -139,13 +182,21 @@ impl PaceWatch {
         ms_since(self.mark_at, self.grew_at)
     }
 
-    /// Take in a report of `count`: whether it's further than before. A
-    /// count that went back isn't (a node that started again counts from
-    /// zero, and the leader keeps the furthest). The mark moves up when the
-    /// stretch that ends here kept to the floor.
-    // TODO(#3175): a retry that counts from zero grows nothing here until
-    // it passes the earlier attempt's count.
-    fn grew(&mut self, count: Count, now: Instant) -> bool {
+    /// Take in a report: whether it's further than before. A report of
+    /// another attempt starts the watch again at its count, which is growth
+    /// if the attempt has done anything (#3175): a node that started again
+    /// counts from zero, and that's a new start, not a count that went
+    /// back. The leader holds one attempt per node ([`take_reports`]), the
+    /// latest to arrive, so "another" is enough: the starts are never
+    /// ordered, and a clock that went back can't make a new attempt look
+    /// old. Within one attempt, the mark moves up when the stretch that
+    /// ends here kept to the floor.
+    fn grew(&mut self, reported: Reported, now: Instant) -> bool {
+        if reported.started_at_unix_ms != self.started_at_unix_ms {
+            *self = Self::starting(reported, now);
+            return !reported.is_zero();
+        }
+        let count = reported.count();
         let further = count.bytes >= self.seen.bytes
             && count.entries >= self.seen.entries
             && count != self.seen;
@@ -179,18 +230,81 @@ impl Watch {
             imports: HashMap::new(),
             hashes: HashMap::new(),
             down_since: HashMap::new(),
+            last_seen_up: HashMap::new(),
+            watching_since: None,
+            on_gossip: false,
             down_after,
         }
     }
 
+    /// Note this round's view of gossip: its whole roster, Dead and Left
+    /// members included. Every node calls this every round, leader or not,
+    /// so a node's down clock starts when gossip first calls it dead, not
+    /// when a move first names it (#3310): the first restore from a home
+    /// that died minutes ago used to wait the whole [`DOWN_AFTER`] again.
+    ///
+    /// A node gossip no longer lists at all (it removes down members, after
+    /// its cleanup timeout or at once) counts from when this node last saw
+    /// it alive or suspect; one it never saw so counts from this node's
+    /// first look at a roster that listed anyone: a recovered council's
+    /// lost machines. An empty roster (gossip not started yet) changes
+    /// nothing.
+    pub fn watch_members(&mut self, roster: &[(NodeId, NodeState)], now: Instant) {
+        if roster.is_empty() {
+            return;
+        }
+        self.watching_since.get_or_insert(now);
+        for (node, state) in roster {
+            if state.is_down() {
+                self.down_since.entry(node.clone()).or_insert(now);
+            } else {
+                self.down_since.remove(node);
+                self.last_seen_up.insert(node.clone(), now);
+            }
+        }
+        let listed = |node: &NodeId| roster.iter().any(|(member, _)| member == node);
+        // A node gone from the roster is timed from its last sighting below,
+        // which comes no later than its death.
+        self.down_since.retain(|node, _| listed(node));
+        // Once a sighting is a whole delay old it can't hold a node up, and
+        // the first look (earlier still) says the same: forget it.
+        let down_after = self.down_after;
+        self.last_seen_up
+            .retain(|node, seen| listed(node) || now.saturating_duration_since(*seen) < down_after);
+    }
+
+    /// The move loop's watch, which [`Watch::watch_members`] feeds from
+    /// gossip's roster every round. Until it has seen a roster it calls no
+    /// node down: a Bun whose gossip stayed silent would otherwise call
+    /// every node down once a move had named it for [`DOWN_AFTER`].
+    pub fn on_gossip() -> Self {
+        Self {
+            on_gossip: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether `node` has been dead or gone (not in `not_dead`) for at
-    /// least [`DOWN_AFTER`] in this leader's view.
+    /// least [`DOWN_AFTER`] in this node's view of gossip.
     pub(crate) fn down(&mut self, node: &NodeId, not_dead: &[NodeId], now: Instant) -> bool {
         if not_dead.contains(node) {
             self.down_since.remove(node);
             return false;
         }
-        let since = *self.down_since.entry(node.clone()).or_insert(now);
+        let since = match (self.down_since.get(node), self.watching_since) {
+            (Some(since), _) => *since,
+            // Gone from the roster: since this node last saw it up, or since
+            // it started watching if it never did.
+            (None, Some(watching)) => self
+                .last_seen_up
+                .get(node)
+                .map_or(watching, |seen| (*seen).max(watching)),
+            // No roster seen yet: gossip hasn't said anything about it.
+            (None, None) if self.on_gossip => return false,
+            // A model of the leader alone, with no gossip: from the first
+            // time a move named it.
+            (None, None) => *self.down_since.entry(node.clone()).or_insert(now),
+        };
         now.saturating_duration_since(since) >= self.down_after
     }
 
@@ -201,24 +315,28 @@ impl Watch {
         now.saturating_duration_since(started)
     }
 
-    /// The import of `id` has reached `bytes`: if that's further than
-    /// before, its phase's clock starts again, so the stall deadline
-    /// measures a stall, not the size of the volume. Its pace is measured
-    /// too: from its first byte (or this leader's first sight of an import
-    /// already under way), and again from each stretch that kept to the
-    /// floor ([`ImportPace::course`]).
+    /// The import of `id` has reached `bytes` written and `entries` made:
+    /// if that's further than before, its phase's clock starts again, so
+    /// the stall deadline measures a stall, not the size of the volume. Its
+    /// pace is measured too: from its first byte or entry (or this leader's
+    /// first sight of an import already under way), and again from each
+    /// stretch that kept to the floor ([`ImportPace::course`]).
     ///
-    /// Zero bytes is no import yet: the target waits for the source's
-    /// manifests, and neither clock starts on that (#3138 review, F1).
-    pub fn progressed(&mut self, id: MoveId, phase: MovePhase, bytes: u64, now: Instant) {
-        if bytes == 0 {
+    /// Nothing written or made is no import yet: the target waits for the
+    /// source's manifests, and neither clock starts on that (#3138 review,
+    /// F1).
+    ///
+    /// An import that started again counts from zero under another start:
+    /// the watch follows the new attempt from its first byte or entry
+    /// (#3175).
+    pub fn progressed(&mut self, id: MoveId, phase: MovePhase, reported: Reported, now: Instant) {
+        if reported.is_zero() {
             return;
         }
-        let count = Count { bytes, entries: 0 };
         let grew = match self.imports.get_mut(&id) {
-            Some(import) => import.grew(count, now),
+            Some(import) => import.grew(reported, now),
             None => {
-                self.imports.insert(id, PaceWatch::starting(count, now));
+                self.imports.insert(id, PaceWatch::starting(reported, now));
                 true
             }
         };
@@ -227,12 +345,14 @@ impl Watch {
         }
     }
 
-    /// The pace of `id`'s import, once the target has reported a byte of
-    /// one.
+    /// The pace of `id`'s import, once the target has reported a byte or
+    /// an entry of one.
     pub fn pace(&self, id: MoveId) -> Option<ImportPace> {
         self.imports.get(&id).map(|import| ImportPace {
             bytes: import.seen.bytes,
+            entries: import.seen.entries,
             gained_bytes: import.gained().bytes,
+            gained_entries: import.gained().entries,
             over_ms: import.over_ms(),
         })
     }
@@ -245,39 +365,48 @@ impl Watch {
     /// kept to the floor and when it saw the hashing end, for the planner
     /// to commit to the record ([`crate::moves::MoveChange::Alive`]). Once
     /// the copy's first byte is in, the hashing is over, and a report of it
-    /// moves nothing.
+    /// moves no clock.
+    ///
+    /// A hashing that started again (a failed job, a Bun restart on the
+    /// source) counts from zero under another start: the watch follows it
+    /// as a new attempt (#3175). One that starts again after the copy has
+    /// begun means the copy will start over too (the source has nothing to
+    /// serve it from until the new manifests are built), so the watch drops
+    /// the copy and follows the hashing again.
     pub fn hashed(
         &mut self,
         id: MoveId,
         phase: MovePhase,
-        bytes: u64,
-        entries: u64,
+        reported: Reported,
         done: bool,
         now: Instant,
     ) {
-        if self.imports.contains_key(&id) {
-            return;
-        }
-        let count = Count { bytes, entries };
+        let fresh = |now| HashWatch {
+            pace: PaceWatch::starting(reported, now),
+            done,
+            finished_at: None,
+        };
         let grew = match self.hashes.get_mut(&id) {
+            Some(hashing) if reported.started_at_unix_ms != hashing.pace.started_at_unix_ms => {
+                *hashing = fresh(now);
+                if self.imports.remove(&id).is_some() {
+                    crate::diag!("moves: {id}'s source is hashing again; its copy will start over");
+                }
+                !reported.is_zero()
+            }
             Some(hashing) => {
                 if done && !hashing.done {
                     hashing.done = true;
                     hashing.finished_at = Some(now);
                 }
-                hashing.pace.grew(count, now)
+                hashing.pace.grew(reported, now)
             }
             None => {
-                let hashing = HashWatch {
-                    pace: PaceWatch::starting(count, now),
-                    done,
-                    finished_at: None,
-                };
-                self.hashes.insert(id, hashing);
-                bytes > 0 || entries > 0
+                self.hashes.insert(id, fresh(now));
+                !reported.is_zero()
             }
         };
-        if grew {
+        if grew && !self.imports.contains_key(&id) {
             self.since.insert((id, phase), now);
         }
     }
@@ -294,6 +423,34 @@ impl Watch {
             done: hashing.done,
             kept_pace_ms_ago: hashing.pace.kept_pace_at.map(|at| ms_since(at, now)),
             finished_ms_ago: hashing.finished_at.map(|at| ms_since(at, now)),
+        })
+    }
+
+    /// How far the volumes of `id` have got as this leader has followed
+    /// them (#3178): the copy once a byte or entry of it is in, the hashing
+    /// before that, with when the counts last grew, at `now`, which is
+    /// `now_unix_ms` by the wall clock. `None` before the leader has heard
+    /// of either.
+    pub fn transfer(&self, id: MoveId, now: Instant, now_unix_ms: u64) -> Option<Transfer> {
+        let hashing_started = self
+            .hashes
+            .get(&id)
+            .map(|hashing| hashing.pace.started_at_unix_ms);
+        let (stage, pace) = match (self.imports.get(&id), self.hashes.get(&id)) {
+            (Some(import), _) => (TransferStage::Copying, import),
+            (None, Some(hashing)) if hashing.done => (TransferStage::Hashed, &hashing.pace),
+            (None, Some(hashing)) => (TransferStage::Hashing, &hashing.pace),
+            (None, None) => return None,
+        };
+        // The planner numbers the attempt against the record's note.
+        Some(Transfer {
+            stage,
+            bytes: pace.seen.bytes,
+            entries: pace.seen.entries,
+            attempt: 1,
+            started_at_unix_ms: pace.started_at_unix_ms,
+            hashing_started_at_unix_ms: hashing_started,
+            grew_at_unix_ms: now_unix_ms.saturating_sub(ms_since(pace.grew_at, now)),
         })
     }
 
@@ -317,10 +474,21 @@ impl Watch {
             })
         };
         for report in reports {
-            if let MoveReport::Importing { id, bytes, .. } = report
+            if let MoveReport::Importing {
+                id,
+                bytes,
+                entries,
+                started_at_unix_ms,
+                ..
+            } = report
                 && let Some(record) = copying(id)
             {
-                self.progressed(*id, record.phase, *bytes, now);
+                let reported = Reported {
+                    bytes: *bytes,
+                    entries: *entries,
+                    started_at_unix_ms: *started_at_unix_ms,
+                };
+                self.progressed(*id, record.phase, reported, now);
             }
         }
         for report in reports {
@@ -329,58 +497,113 @@ impl Watch {
                 bytes,
                 entries,
                 done,
+                started_at_unix_ms,
                 ..
             } = report
                 && let Some(record) = copying(id)
             {
-                self.hashed(*id, record.phase, *bytes, *entries, *done, now);
+                let reported = Reported {
+                    bytes: *bytes,
+                    entries: *entries,
+                    started_at_unix_ms: *started_at_unix_ms,
+                };
+                self.hashed(*id, record.phase, reported, *done, now);
             }
         }
     }
 
-    /// Forget every clock: this node stopped leading.
+    /// Forget the moves' clocks: this node stopped leading. The members'
+    /// clocks stay: they are this node's view of gossip, which doesn't
+    /// change with the lead.
     pub fn clear(&mut self) {
         self.since.clear();
         self.imports.clear();
         self.hashes.clear();
-        self.down_since.clear();
     }
 
     fn retain(&mut self, live: &[Planned]) {
         self.imports
-            .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|(record, _, _, _)| record.id == *id));
         self.hashes
-            .retain(|id, _| live.iter().any(|(record, _, _)| record.id == *id));
+            .retain(|id, _| live.iter().any(|(record, _, _, _)| record.id == *id));
         self.since.retain(|(id, phase), _| {
             live.iter()
-                .any(|(record, _, _)| record.id == *id && record.phase == *phase)
+                .any(|(record, _, _, _)| record.id == *id && record.phase == *phase)
         });
     }
 }
 
 /// The leader's loop. Every node runs it; followers only wait.
+///
+/// `roster_rx` is gossip's whole roster, Dead and Left members included
+/// (`MembershipTable::roster`), not the live-only membership watch: the
+/// down clock needs to see a member go Dead to time it from then (#3310).
 pub async fn run_move_leader(
     council: Arc<CouncilNode>,
-    membership_rx: watch::Receiver<Vec<MembershipSnapshot>>,
+    roster_rx: watch::Receiver<Vec<MembershipSnapshot>>,
     shutdown: CancellationToken,
 ) {
     let mut interval = tokio::time::interval(ROUND_EVERY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut clocks = Watch::default();
+    let mut clocks = Watch::on_gossip();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = interval.tick() => {}
         }
-        // Copy what's needed out of the borrow in one statement. Suspect
-        // isn't dead: only Dead and Left (or gone from the table) count.
-        let not_dead: Vec<NodeId> = membership_rx
+        // Copy what's needed out of the borrow in one statement.
+        let roster: Vec<(NodeId, NodeState)> = roster_rx
             .borrow()
             .iter()
-            .filter(|member| matches!(member.state, NodeState::Alive | NodeState::Suspect))
-            .map(|member| member.node_id.clone())
+            .map(|member| (member.node_id.clone(), member.state))
             .collect();
+        // Suspect isn't dead: only Dead and Left (or gone from the roster)
+        // count.
+        let not_dead: Vec<NodeId> = roster
+            .iter()
+            .filter(|(_, state)| !state.is_down())
+            .map(|(node, _)| node.clone())
+            .collect();
+        clocks.watch_members(&roster, Instant::now());
         leader_round(&council, &not_dead, &mut clocks).await;
+    }
+}
+
+/// Add what a node just reported to the leader's `reports` (#3175). A
+/// node's `Importing` or `Hashing` from another attempt than the one the
+/// leader holds replaces it: the node posts its reports in order, so the
+/// latest to arrive is its current attempt, whatever the two starts say. A
+/// node whose clock went back across a restart starts its new attempt
+/// "earlier" than the old one, and ordering by the starts would keep the
+/// dead attempt for ever.
+pub fn take_reports(reports: &mut BTreeSet<MoveReport>, incoming: Vec<MoveReport>) {
+    // (kind, move, node) and the start of the attempt a report belongs to.
+    fn attempt(report: &MoveReport) -> Option<((bool, MoveId, &NodeId), u64)> {
+        match report {
+            MoveReport::Importing {
+                id,
+                node,
+                started_at_unix_ms,
+                ..
+            } => Some(((true, *id, node), *started_at_unix_ms)),
+            MoveReport::Hashing {
+                id,
+                node,
+                started_at_unix_ms,
+                ..
+            } => Some(((false, *id, node), *started_at_unix_ms)),
+            _ => None,
+        }
+    }
+    for report in incoming {
+        if let Some((key, started)) = attempt(&report) {
+            reports.retain(|held| {
+                attempt(held).is_none_or(|(held_key, held_started)| {
+                    held_key != key || held_started == started
+                })
+            });
+        }
+        reports.insert(report);
     }
 }
 
@@ -393,13 +616,18 @@ pub fn prune_reports(reports: &mut BTreeSet<MoveReport>, live: &[MoveRecord]) {
             .any(|record| record.id == report.id() && report_fits(report, record))
     });
     // Only the furthest progress of an import, and of a hashing, matters.
-    let mut furthest: HashMap<MoveId, u64> = HashMap::new();
+    // [`take_reports`] has already dropped an attempt a node started over,
+    // so these are counts of one attempt.
+    let mut furthest: HashMap<MoveId, (u64, u64)> = HashMap::new();
     let mut furthest_hashed: HashMap<MoveId, (bool, u64, u64)> = HashMap::new();
     for report in reports.iter() {
         match report {
-            MoveReport::Importing { id, bytes, .. } => {
-                let best = furthest.entry(*id).or_insert(*bytes);
-                *best = (*best).max(*bytes);
+            MoveReport::Importing {
+                id, bytes, entries, ..
+            } => {
+                let key = (*bytes, *entries);
+                let best = furthest.entry(*id).or_insert(key);
+                *best = (*best).max(key);
             }
             MoveReport::Hashing {
                 id,
@@ -416,7 +644,9 @@ pub fn prune_reports(reports: &mut BTreeSet<MoveReport>, live: &[MoveRecord]) {
         }
     }
     reports.retain(|report| match report {
-        MoveReport::Importing { id, bytes, .. } => furthest.get(id) == Some(bytes),
+        MoveReport::Importing {
+            id, bytes, entries, ..
+        } => furthest.get(id) == Some(&(*bytes, *entries)),
         MoveReport::Hashing {
             id,
             bytes,
@@ -446,6 +676,16 @@ pub fn report_fits(report: &MoveReport, record: &MoveRecord) -> bool {
         MoveReport::Refused { node, reason, .. } => {
             (*node == record.source || *node == record.target) && reason.len() <= MAX_REFUSAL_BYTES
         }
+        // Only a restore's target unpacks an archive.
+        MoveReport::RestoreFailed {
+            node, code, reason, ..
+        } => {
+            record.is_restore()
+                && *node == record.target
+                && crate::moves::restore::known_code(code)
+                && reason.len() <= MAX_REFUSAL_BYTES
+        }
+        MoveReport::Switched { node, .. } => record.is_restore() && *node == record.target,
         MoveReport::Prepared { node, .. }
         | MoveReport::Started { node, .. }
         | MoveReport::Imported { node, .. }
@@ -490,12 +730,13 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                                 .find(|placement| placement.ordinal == record.replica.ordinal)
                         })
                         .map(|placement| placement.node_id.clone());
-                    (record.clone(), fingerprint, placed_on)
+                    let stopped = desired.stopped_apps.contains(&record.replica.app);
+                    (record.clone(), fingerprint, placed_on, stopped)
                 })
                 .collect();
             let involved: BTreeSet<String> = live
                 .iter()
-                .flat_map(|(record, _, _)| [record.source.0.clone(), record.target.0.clone()])
+                .flat_map(|(record, _, _, _)| [record.source.0.clone(), record.target.0.clone()])
                 .collect();
             let cordoned: BTreeSet<String> = involved
                 .iter()
@@ -510,11 +751,14 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
             (live, cordoned, retired)
         })
         .await;
-    let records: Vec<MoveRecord> = live.iter().map(|(record, _, _)| record.clone()).collect();
+    let records: Vec<MoveRecord> = live
+        .iter()
+        .map(|(record, _, _, _)| record.clone())
+        .collect();
     clocks.retain(&live);
     let now = Instant::now();
     let mut health_of = std::collections::BTreeMap::new();
-    for (record, _, _) in &live {
+    for (record, _, _, _) in &live {
         for node in [&record.source, &record.target] {
             if health_of.contains_key(node) {
                 continue;
@@ -532,12 +776,13 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
         }
     }
     let health = |node: &NodeId| health_of.get(node).copied().unwrap_or(NodeHealth::Up);
+    let unix_now = now_unix_ms();
     let changes: Vec<_> = {
         let mut reports = council.move_reports().lock().await;
         prune_reports(&mut reports, &records);
         clocks.observe_reports(&records, &reports, now);
         live.iter()
-            .filter_map(|(record, fingerprint, placed_on)| {
+            .filter_map(|(record, fingerprint, placed_on, stopped)| {
                 let waited_ms = clocks
                     .waited(record, now)
                     .as_millis()
@@ -552,9 +797,11 @@ pub async fn leader_round(council: &CouncilNode, not_dead: &[NodeId], clocks: &m
                         source: health(&record.source),
                         target: health(&record.target),
                         waited_ms,
-                        now_unix_ms: now_unix_ms(),
+                        now_unix_ms: unix_now,
                         import: clocks.pace(record.id),
                         hashing: clocks.hashing(record.id, now),
+                        app_stopped: *stopped,
+                        transfer: clocks.transfer(record.id, now, unix_now),
                     },
                 )
             })
@@ -585,11 +832,20 @@ fn describe(change: &crate::moves::MoveChange) -> String {
             replica, target, ..
         } => format!("move {replica} to {target}"),
         MoveChange::Advance { id, to, .. } => format!("{id} is {to}"),
-        MoveChange::Progress { id, bytes, .. } => format!("{id} imported {bytes} bytes so far"),
+        MoveChange::Progress {
+            id, bytes, entries, ..
+        } => format!("{id} imported {bytes} bytes and {entries} entries so far"),
         MoveChange::Alive { id, .. } => {
             format!("{id} is alive: its source's hashing kept to the floor, or has ended")
         }
+        MoveChange::Counted { id, transfer, .. } => format!(
+            "{id}: {:?}, {} bytes and {} entries",
+            transfer.stage, transfer.bytes, transfer.entries
+        ),
         MoveChange::Cancel { id, reason, .. } => format!("{id} cancelled: {reason}"),
+        MoveChange::RestoreFailed {
+            id, code, reason, ..
+        } => format!("{id} cancelled, its archive failed ({code}): {reason}"),
         MoveChange::RecoveryRequired { id, reason, .. } => {
             format!("{id} needs recovery: {reason}")
         }
@@ -623,10 +879,13 @@ mod tests {
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
             failover: None,
+            restore: None,
         }
     }
 
@@ -695,6 +954,149 @@ mod tests {
         assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 2 - Duration::from_secs(1)));
     }
 
+    fn roster(members: &[(&str, NodeState)]) -> Vec<(NodeId, NodeState)> {
+        members
+            .iter()
+            .map(|(name, state)| (NodeId((*name).into()), *state))
+            .collect()
+    }
+
+    /// The node itself is always in gossip's roster.
+    fn with_self(members: &[(&str, NodeState)]) -> Vec<(NodeId, NodeState)> {
+        let mut all = roster(&[("self", NodeState::Alive)]);
+        all.extend(roster(members));
+        all
+    }
+
+    /// #3310: the down clock starts when gossip calls the node dead, not
+    /// when a move first names it. A restore from a home that died long
+    /// ago used to wait the whole delay.
+    #[test]
+    fn a_node_gossip_called_dead_before_any_move_named_it_is_down_on_time() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), start);
+        let died = start + Duration::from_secs(40);
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), died);
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), died + DOWN_AFTER / 2);
+        // A move names b only now: b has been dead for the whole delay.
+        assert!(!clocks.down(&b, &[], died + DOWN_AFTER - Duration::from_secs(1)));
+        assert!(clocks.down(&b, &[], died + DOWN_AFTER));
+    }
+
+    /// #3311 review: a single Dead verdict on a node this Bun saw alive a
+    /// moment ago is not a node dead for the whole delay, however long the
+    /// Bun has run, even once gossip drops it from the roster (it removes
+    /// down members, sometimes at once).
+    #[test]
+    fn a_node_seen_alive_and_then_gone_from_the_roster_is_timed_from_its_last_sighting() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        let alive = with_self(&[("b", NodeState::Alive)]);
+        clocks.watch_members(&alive, start);
+        let last_seen = start + Duration::from_secs(60);
+        clocks.watch_members(&alive, last_seen);
+        // Gone from the roster altogether, as a reaped member is.
+        let reaped = last_seen + Duration::from_secs(1);
+        clocks.watch_members(&with_self(&[]), reaped);
+        assert!(!clocks.down(&b, &[], reaped + Duration::from_secs(5)));
+        assert!(!clocks.down(&b, &[], last_seen + DOWN_AFTER - Duration::from_secs(1)));
+        assert!(clocks.down(&b, &[], last_seen + DOWN_AFTER));
+    }
+
+    /// A node this Bun never saw alive (a recovered council's lost machines)
+    /// has been gone for as long as this Bun has watched gossip.
+    #[test]
+    fn a_node_never_seen_alive_is_down_once_this_node_has_watched_for_the_delay() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let gone = NodeId("gone".into());
+        clocks.watch_members(&with_self(&[]), start);
+        assert!(
+            !clocks.down(&gone, &[], start + DOWN_AFTER / 2),
+            "only just watching"
+        );
+        assert!(clocks.down(&gone, &[], start + DOWN_AFTER));
+    }
+
+    /// #3311 re-check: the move loop's watch calls nobody down before it
+    /// has seen a roster, however long that takes and however often a move
+    /// names a node: otherwise a Bun whose gossip stayed silent for 30 s
+    /// would call every node down.
+    #[test]
+    fn a_watch_on_gossip_with_no_roster_yet_never_calls_a_node_down() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        assert!(!clocks.down(&b, &[], start));
+        clocks.watch_members(&[], start + DOWN_AFTER);
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 2));
+        assert!(!clocks.down(&b, &[], start + DOWN_AFTER * 10));
+        // Once it has a roster, the node counts from then.
+        let first = start + DOWN_AFTER * 10;
+        clocks.watch_members(&with_self(&[]), first);
+        assert!(!clocks.down(&b, &[], first + DOWN_AFTER / 2));
+        assert!(clocks.down(&b, &[], first + DOWN_AFTER));
+    }
+
+    /// Gossip's roster is empty until it starts: watching starts with the
+    /// first roster that lists anyone.
+    #[test]
+    fn watching_starts_at_the_first_roster_that_lists_anyone() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let gone = NodeId("gone".into());
+        clocks.watch_members(&[], start);
+        let first = start + Duration::from_secs(20);
+        clocks.watch_members(&with_self(&[]), first);
+        assert!(!clocks.down(&gone, &[], start + DOWN_AFTER));
+        assert!(clocks.down(&gone, &[], first + DOWN_AFTER));
+    }
+
+    /// A briefly empty roster forgets nobody.
+    #[test]
+    fn an_empty_roster_forgets_no_sighting() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), start);
+        let last_seen = start + Duration::from_secs(60);
+        clocks.watch_members(&with_self(&[("b", NodeState::Alive)]), last_seen);
+        clocks.watch_members(&[], last_seen + Duration::from_secs(1));
+        assert!(!clocks.down(&b, &[], last_seen + DOWN_AFTER - Duration::from_secs(1)));
+    }
+
+    /// The membership clocks are this node's view of gossip, not its
+    /// leadership: they survive a step down and come back with the lead.
+    #[test]
+    fn stepping_down_keeps_the_membership_clocks() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), start);
+        clocks.clear();
+        assert!(clocks.down(&b, &[], start + DOWN_AFTER));
+    }
+
+    /// A node that came back and died again is timed from its second death.
+    #[test]
+    fn a_node_that_comes_back_is_timed_again_from_its_next_death() {
+        let mut clocks = Watch::on_gossip();
+        let start = Instant::now();
+        let b = NodeId("b".into());
+        clocks.watch_members(&with_self(&[("b", NodeState::Dead)]), start);
+        clocks.watch_members(
+            &with_self(&[("b", NodeState::Suspect)]),
+            start + Duration::from_secs(10),
+        );
+        let again = start + Duration::from_secs(20);
+        clocks.watch_members(&with_self(&[("b", NodeState::Left)]), again);
+        assert!(!clocks.down(&b, &[], again + DOWN_AFTER - Duration::from_secs(1)));
+        assert!(clocks.down(&b, &[], again + DOWN_AFTER));
+    }
+
     #[test]
     fn an_import_that_progresses_keeps_its_deadline_away() {
         let mut clocks = Watch::default();
@@ -703,19 +1105,38 @@ mod tests {
         moving.phase = MovePhase::SourceFenced;
         clocks.waited(&moving, start);
         let later = start + Duration::from_secs(300);
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, later);
+        clocks.progressed(
+            MoveId(1),
+            MovePhase::SourceFenced,
+            counts(1 << 30, 0),
+            later,
+        );
         assert_eq!(
             clocks.waited(&moving, later),
             Duration::ZERO,
             "progress restarts it"
         );
         let stalled = later + Duration::from_secs(60);
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 30, stalled);
+        clocks.progressed(
+            MoveId(1),
+            MovePhase::SourceFenced,
+            counts(1 << 30, 0),
+            stalled,
+        );
         assert_eq!(
             clocks.waited(&moving, stalled),
             Duration::from_secs(60),
             "the same progress doesn't"
         );
+    }
+
+    /// Counts of an import or a hashing in its first attempt.
+    fn counts(bytes: u64, entries: u64) -> Reported {
+        Reported {
+            bytes,
+            entries,
+            started_at_unix_ms: 1,
+        }
     }
 
     fn importing_record() -> MoveRecord {
@@ -727,10 +1148,16 @@ mod tests {
     }
 
     fn importing(bytes: u64) -> BTreeSet<MoveReport> {
+        importing_counts(bytes, 0)
+    }
+
+    fn importing_counts(bytes: u64, entries: u64) -> BTreeSet<MoveReport> {
         BTreeSet::from([MoveReport::Importing {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes,
+            entries,
+            started_at_unix_ms: 1,
         }])
     }
 
@@ -758,8 +1185,25 @@ mod tests {
     ) -> Option<crate::moves::MoveChange> {
         clocks.observe_reports(std::slice::from_ref(moving), reports, now);
         let waited_ms = clocks.waited(moving, now).as_millis().try_into().unwrap();
+        // These tests are about the pace. The note for people has its own
+        // tests; here it's taken as already committed, as it is a round
+        // after the leader sees the transfer, so it never shows up as a
+        // change and `Progress` has the note it needs.
+        let seen = clocks
+            .transfer(moving.id, now, unix_ms)
+            .map(|seen| seen.numbered_after(moving.transfer.as_ref()));
+        let mut noted = moving.clone();
+        if let Some(seen) = seen {
+            if moving.transfer.is_some_and(|old| {
+                old.stage == crate::moves::TransferStage::Copying && old.restarted_by(&seen)
+            }) {
+                noted.imported_bytes = 0;
+                noted.imported_entries = 0;
+            }
+            noted.transfer = Some(seen);
+        }
         plan::next(
-            moving,
+            &noted,
             plan::Context {
                 reports,
                 spec_fingerprint: Some("v1"),
@@ -770,6 +1214,8 @@ mod tests {
                 now_unix_ms: unix_ms,
                 import: clocks.pace(moving.id),
                 hashing: clocks.hashing(moving.id, now),
+                app_stopped: false,
+                transfer: seen,
             },
         )
     }
@@ -784,11 +1230,14 @@ mod tests {
                 bytes,
                 entries,
                 done,
+                started_at_unix_ms: 1,
             },
             MoveReport::Importing {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: 0,
+                entries: 0,
+                started_at_unix_ms: 1,
             },
         ])
     }
@@ -828,6 +1277,8 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes,
+                entries: 0,
+                started_at_unix_ms: 1,
             });
             let now = start + MINUTE * minute as u32;
             match round_with(&mut clocks, &moving, &reports, now, 1 + minute * 60_000) {
@@ -852,15 +1303,22 @@ mod tests {
     fn the_floors_first_stretch_starts_at_the_first_byte_not_at_first_sight() {
         let mut clocks = Watch::default();
         let start = Instant::now();
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 0, start);
+        clocks.progressed(MoveId(1), MovePhase::SourceFenced, counts(0, 0), start);
         assert_eq!(clocks.pace(MoveId(1)), None, "nothing to measure yet");
         let first = start + MINUTE * 17;
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 1 << 20, first);
+        clocks.progressed(
+            MoveId(1),
+            MovePhase::SourceFenced,
+            counts(1 << 20, 0),
+            first,
+        );
         assert_eq!(
             clocks.pace(MoveId(1)),
             Some(ImportPace {
                 bytes: 1 << 20,
+                entries: 0,
                 gained_bytes: 0,
+                gained_entries: 0,
                 over_ms: 0
             })
         );
@@ -870,7 +1328,7 @@ mod tests {
         clocks.progressed(
             MoveId(1),
             MovePhase::SourceFenced,
-            (1 << 20) + 60 * 100 * 1024,
+            counts((1 << 20) + 60 * 100 * 1024, 0),
             later,
         );
         let pace = clocks.pace(MoveId(1)).unwrap();
@@ -899,6 +1357,8 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: (minute - 9) * 60 * 100 * 1024,
+                entries: 0,
+                started_at_unix_ms: 1,
             });
             let now = start + MINUTE * minute as u32;
             let change = round_with(&mut clocks, &moving, &reports, now, 2);
@@ -1032,8 +1492,7 @@ mod tests {
         clocks.hashed(
             MoveId(1),
             MovePhase::SourceFenced,
-            40 << 30,
-            900,
+            counts(40 << 30, 900),
             false,
             later,
         );
@@ -1109,6 +1568,8 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes: 4096,
+            entries: 0,
+            started_at_unix_ms: 1,
         });
         clocks.observe_reports(std::slice::from_ref(&moving), &both, much_later);
         assert_eq!(
@@ -1128,6 +1589,7 @@ mod tests {
             bytes,
             entries,
             done,
+            started_at_unix_ms: 1,
         };
         let mut reports = BTreeSet::from([
             report("a", 10, 1, false),
@@ -1216,6 +1678,8 @@ mod tests {
                 max_unavailable: 1,
                 others_unavailable: 0,
                 step_held: false,
+                replicas: Some(1),
+                stopped: false,
             };
             let mut moves = crate::moves::Moves::default();
             moves.records.insert(self.moving.id, self.moving.clone());
@@ -1301,6 +1765,8 @@ mod tests {
                 id: MoveId(1),
                 node: NodeId("b".into()),
                 bytes: (minute - 40) * 60 * 100 * 1024,
+                entries: 0,
+                started_at_unix_ms: 1,
             });
             followed.round(minute * 60, &reports);
             assert_eq!(followed.cancelled, None, "minute {minute}");
@@ -1472,21 +1938,21 @@ mod tests {
             (pace.kept_pace_ms_ago, pace.finished_ms_ago)
         };
         let phase = MovePhase::SourceFenced;
-        clocks.hashed(MoveId(1), phase, 1 << 30, 10, false, at(0));
+        clocks.hashed(MoveId(1), phase, counts(1 << 30, 10), false, at(0));
         assert_eq!(seen(&clocks, 0), (None, None));
-        clocks.hashed(MoveId(1), phase, 9 << 30, 90, false, at(9));
+        clocks.hashed(MoveId(1), phase, counts(9 << 30, 90), false, at(9));
         assert_eq!(seen(&clocks, 9), (None, None), "not a whole window yet");
-        clocks.hashed(MoveId(1), phase, 10 << 30, 100, false, at(10));
+        clocks.hashed(MoveId(1), phase, counts(10 << 30, 100), false, at(10));
         assert_eq!(seen(&clocks, 10), (Some(0), None));
         assert_eq!(seen(&clocks, 13), (Some(180_000), None));
-        clocks.hashed(MoveId(1), phase, 14 << 30, 140, true, at(14));
+        clocks.hashed(MoveId(1), phase, counts(14 << 30, 140), true, at(14));
         assert_eq!(seen(&clocks, 14), (Some(240_000), Some(0)));
         // A repeat of the report doesn't move the end.
-        clocks.hashed(MoveId(1), phase, 14 << 30, 140, true, at(15));
+        clocks.hashed(MoveId(1), phase, counts(14 << 30, 140), true, at(15));
         assert_eq!(seen(&clocks, 16), (Some(360_000), Some(120_000)));
 
         let mut late = Watch::default();
-        late.hashed(MoveId(1), phase, 14 << 30, 140, true, at(15));
+        late.hashed(MoveId(1), phase, counts(14 << 30, 140), true, at(15));
         assert_eq!(seen(&late, 16), (None, None), "it never saw it unfinished");
     }
 
@@ -1498,22 +1964,38 @@ mod tests {
         steps: u64,
         mut gain: impl FnMut(u64) -> u64,
     ) -> (MoveRecord, Option<(u64, String)>) {
+        drive_counts(step_secs, steps, |step| (gain(step), 0))
+    }
+
+    /// The same, gaining `gain(step)` bytes and entries in each step.
+    fn drive_counts(
+        step_secs: u64,
+        steps: u64,
+        mut gain: impl FnMut(u64) -> (u64, u64),
+    ) -> (MoveRecord, Option<(u64, String)>) {
         use crate::moves::MoveChange;
         let mut clocks = Watch::default();
         let start = Instant::now();
         let mut moving = importing_record();
-        let mut bytes = 0;
+        let (mut bytes, mut entries) = (0, 0);
         assert_eq!(round(&mut clocks, &moving, bytes, start, 1), None);
         for step in 1..=steps {
-            bytes += gain(step);
+            let (more_bytes, more_entries) = gain(step);
+            bytes += more_bytes;
+            entries += more_entries;
             let now = start + Duration::from_secs(step * step_secs);
             let unix_ms = 1 + step * step_secs * 1000;
-            match round(&mut clocks, &moving, bytes, now, unix_ms) {
+            let reports = importing_counts(bytes, entries);
+            match round_with(&mut clocks, &moving, &reports, now, unix_ms) {
                 None => {}
                 Some(MoveChange::Progress {
-                    bytes, at_unix_ms, ..
+                    bytes,
+                    entries,
+                    at_unix_ms,
+                    ..
                 }) => {
                     moving.imported_bytes = bytes;
+                    moving.imported_entries = entries;
                     moving.changed_at_unix_ms = at_unix_ms;
                 }
                 Some(MoveChange::Cancel { reason, .. }) => return (moving, Some((step, reason))),
@@ -1534,13 +2016,39 @@ mod tests {
         assert_eq!(step, 3, "ten minutes after the first bytes, at step 1");
         assert_eq!(
             reason,
-            "target b wrote only 14 B of default/web-0's volumes in 10 minutes (21 B so far), \
-             under the floor of 64 KiB a second"
+            "target b wrote only 14 B and 0 entries of default/web-0's volumes in 10 minutes \
+             (21 B and 0 entries so far), under the floor of 64 KiB or one entry a second"
         );
         assert_eq!(record.imported_bytes, 0);
         assert_eq!(
             record.changed_at_unix_ms, 1,
             "the record's clock never moved"
+        );
+    }
+
+    /// #3176: a maildir of empty files moves no bytes at all. On a disk
+    /// that syncs ten files a second it's a healthy copy: never cancelled,
+    /// and committed to the record, which keeps the entries.
+    #[test]
+    fn a_volume_of_empty_files_is_on_course_by_its_entries() {
+        let (record, cancelled) = drive_counts(30, 200, |_| (0, 300));
+        assert_eq!(cancelled, None);
+        assert!(record.imported_entries > 50_000, "{record:?}");
+        assert!(record.changed_at_unix_ms > 90 * 60_000, "{record:?}");
+    }
+
+    /// #3176: tiny files, a few bytes each, at a file every two seconds
+    /// stay under the floor by bytes and entries alike, and still end.
+    #[test]
+    fn tiny_files_under_the_floor_by_both_counts_still_end() {
+        let (_, cancelled) = drive_counts(30, 100, |_| (15 * 100, 15));
+        let (step, reason) = cancelled.expect("a trickle of files must be cancelled");
+        assert_eq!(step, 21, "a whole window after the first entries");
+        assert_eq!(
+            reason,
+            "target b wrote only 29.3 KiB and 300 entries of default/web-0's volumes in 10 \
+             minutes (30.8 KiB and 315 entries so far), under the floor of 64 KiB or one entry \
+             a second"
         );
     }
 
@@ -1605,12 +2113,19 @@ mod tests {
         let moving = importing_record();
         let window = Duration::from_millis(plan::IMPORT_WINDOW_MS);
         // The old leader saw 40 GiB arrive; this one starts at 40 GiB.
-        clocks.progressed(MoveId(1), MovePhase::SourceFenced, 40 << 30, start);
+        clocks.progressed(
+            MoveId(1),
+            MovePhase::SourceFenced,
+            counts(40 << 30, 0),
+            start,
+        );
         assert_eq!(
             clocks.pace(MoveId(1)),
             Some(ImportPace {
                 bytes: 40 << 30,
+                entries: 0,
                 gained_bytes: 0,
+                gained_entries: 0,
                 over_ms: 0
             }),
             "what came before its watch isn't its gain"
@@ -1700,9 +2215,251 @@ mod tests {
             let (record, cancelled) = drive(step_secs, gains.len() as u64, |step| gains[step as usize - 1]);
             let (step, reason) = cancelled.expect("a trickle must be cancelled");
             proptest::prop_assert_eq!(step, window_steps + 1);
-            proptest::prop_assert!(reason.contains("under the floor of 64 KiB a second"), "{}", reason);
+            proptest::prop_assert!(reason.contains("under the floor of 64 KiB or one entry a second"), "{}", reason);
             proptest::prop_assert_eq!(record.changed_at_unix_ms, 1);
         }
+    }
+
+    /// #3178: what the leader notes for people comes from its watch: the
+    /// hashing, its end, then the copy, each with when it last grew.
+    #[test]
+    fn the_watch_says_how_far_the_transfer_is_and_when_it_last_grew() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let phase = MovePhase::SourceFenced;
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let unix = |secs: u64| 1_000_000 + secs * 1000;
+        assert_eq!(clocks.transfer(MoveId(1), at(0), unix(0)), None);
+        clocks.hashed(MoveId(1), phase, counts(1 << 30, 10), false, at(0));
+        clocks.hashed(MoveId(1), phase, counts(1 << 30, 10), false, at(20));
+        let noted = |clocks: &Watch, secs| clocks.transfer(MoveId(1), at(secs), unix(secs));
+        assert_eq!(
+            noted(&clocks, 30),
+            Some(Transfer {
+                stage: TransferStage::Hashing,
+                bytes: 1 << 30,
+                entries: 10,
+                attempt: 1,
+                started_at_unix_ms: 1,
+                hashing_started_at_unix_ms: Some(1),
+                grew_at_unix_ms: unix(0),
+            }),
+            "it last grew at its first sight"
+        );
+        clocks.hashed(MoveId(1), phase, counts(2 << 30, 20), true, at(40));
+        assert_eq!(
+            noted(&clocks, 45).map(|transfer| (transfer.stage, transfer.grew_at_unix_ms)),
+            Some((TransferStage::Hashed, unix(40)))
+        );
+        clocks.progressed(MoveId(1), phase, counts(0, 3), at(50));
+        assert_eq!(
+            noted(&clocks, 50),
+            Some(Transfer {
+                stage: TransferStage::Copying,
+                bytes: 0,
+                entries: 3,
+                attempt: 1,
+                started_at_unix_ms: 1,
+                hashing_started_at_unix_ms: Some(1),
+                grew_at_unix_ms: unix(50),
+            })
+        );
+    }
+
+    /// What the target reports of its import in the attempt it started at
+    /// `started`.
+    fn importing_attempt(started: u64, bytes: u64) -> BTreeSet<MoveReport> {
+        BTreeSet::from([MoveReport::Importing {
+            id: MoveId(1),
+            node: NodeId("b".into()),
+            bytes,
+            entries: 0,
+            started_at_unix_ms: started,
+        }])
+    }
+
+    /// What the source reports of its hashing in the attempt it started at
+    /// `started`.
+    fn hashing_attempt(started: u64, bytes: u64, done: bool) -> MoveReport {
+        MoveReport::Hashing {
+            id: MoveId(1),
+            node: NodeId("a".into()),
+            bytes,
+            entries: 0,
+            done,
+            started_at_unix_ms: started,
+        }
+    }
+
+    /// #3175, the issue's case: an import fails at 5 GiB and starts again
+    /// from zero. The leader used to keep the furthest count and see no
+    /// growth until the retry passed 5 GiB, so a retry copying at full
+    /// speed was cancelled as stalled. Now the retry's later start makes
+    /// it a new attempt, followed from its own first byte.
+    #[test]
+    fn a_retried_import_counts_from_its_own_start() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let moving = importing_record();
+        for minute in 1..=5u64 {
+            let reports = importing_attempt(1_000, minute << 30);
+            let now = start + MINUTE * minute as u32;
+            let change = round_with(&mut clocks, &moving, &reports, now, 2);
+            assert!(
+                !matches!(change, Some(crate::moves::MoveChange::Cancel { .. })),
+                "{change:?}"
+            );
+        }
+        // It fails; the retry copies 100 MiB a minute, far above the floor,
+        // and needs 50 minutes to pass the first attempt's count.
+        for minute in 6..=30u64 {
+            let reports = importing_attempt(9_000, (minute - 5) * (100 << 20));
+            let now = start + MINUTE * minute as u32;
+            let change = round_with(&mut clocks, &moving, &reports, now, 2);
+            assert!(
+                !matches!(change, Some(crate::moves::MoveChange::Cancel { .. })),
+                "minute {minute}: {change:?}"
+            );
+        }
+        assert_eq!(clocks.pace(MoveId(1)).unwrap().bytes, 25 * (100 << 20));
+    }
+
+    /// Review of #3175: a target whose wall clock went back across a
+    /// restart (an NTP step, a boot before the clock was set) starts its
+    /// retry "before" the attempt that died. The retry is still the new
+    /// attempt: the leader holds the attempt that arrived last, and never
+    /// orders the starts. Ordering them cancelled this healthy copy as
+    /// stalled.
+    #[test]
+    fn a_retry_whose_clock_went_back_is_still_the_new_attempt() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let moving = importing_record();
+        let mut reports = BTreeSet::new();
+        for minute in 1..=5u64 {
+            take_reports(
+                &mut reports,
+                importing_attempt(9_000_000, minute << 30)
+                    .into_iter()
+                    .collect(),
+            );
+            let now = start + MINUTE * minute as u32;
+            round_with(&mut clocks, &moving, &reports, now, 2);
+        }
+        for minute in 6..=30u64 {
+            take_reports(
+                &mut reports,
+                importing_attempt(1_000, (minute - 5) * (100 << 20))
+                    .into_iter()
+                    .collect(),
+            );
+            prune_reports(&mut reports, std::slice::from_ref(&moving));
+            let now = start + MINUTE * minute as u32;
+            let change = round_with(&mut clocks, &moving, &reports, now, 2);
+            assert!(
+                !matches!(change, Some(crate::moves::MoveChange::Cancel { .. })),
+                "minute {minute}: {change:?}"
+            );
+        }
+        assert_eq!(reports, importing_attempt(1_000, 25 * (100 << 20)));
+        assert_eq!(clocks.pace(MoveId(1)).unwrap().bytes, 25 * (100 << 20));
+    }
+
+    /// #3175, the hashing's side: a source whose Bun restarted late in a
+    /// long hash hashes again from zero. That's a new attempt, not a stall.
+    #[test]
+    fn a_hashing_that_starts_again_counts_from_its_own_start() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let moving = importing_record();
+        let waiting = MoveReport::Importing {
+            id: MoveId(1),
+            node: NodeId("b".into()),
+            bytes: 0,
+            entries: 0,
+            started_at_unix_ms: 1,
+        };
+        for minute in 1..=30u64 {
+            let hashing = if minute <= 8 {
+                hashing_attempt(1_000, minute * (4 << 30), false)
+            } else {
+                hashing_attempt(9_000, (minute - 8) * (2 << 30), false)
+            };
+            let reports = BTreeSet::from([hashing, waiting.clone()]);
+            let now = start + MINUTE * minute as u32;
+            match round_with(&mut clocks, &moving, &reports, now, 2) {
+                None | Some(crate::moves::MoveChange::Alive { .. }) => {}
+                Some(other) => panic!("minute {minute}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            clocks.hashing(MoveId(1), start).unwrap().bytes,
+            22 * (2 << 30)
+        );
+    }
+
+    /// #3175: a source that hashes again after the copy has begun (its Bun
+    /// restarted, so it has no manifests to serve chunks from) means the
+    /// copy starts over. The leader follows the hashing again rather than
+    /// timing a copy that can't grow until the hash is done.
+    #[test]
+    fn a_source_that_hashes_again_mid_copy_is_followed_as_hashing_again() {
+        let mut clocks = Watch::default();
+        let start = Instant::now();
+        let moving = importing_record();
+        let copying = |minute: u64| {
+            let mut reports = importing_attempt(2_000, minute << 30);
+            reports.insert(hashing_attempt(1_000, 9 << 30, true));
+            reports
+        };
+        for minute in 1..=3u64 {
+            let now = start + MINUTE * minute as u32;
+            round_with(&mut clocks, &moving, &copying(minute), now, 2);
+        }
+        assert!(clocks.pace(MoveId(1)).is_some());
+        for minute in 4..=25u64 {
+            // The target's retry waits for the manifests; the source hashes.
+            let mut reports = importing_attempt(8_000, 0);
+            reports.insert(hashing_attempt(7_000, (minute - 3) * (1 << 30), false));
+            let now = start + MINUTE * minute as u32;
+            match round_with(&mut clocks, &moving, &reports, now, 2) {
+                None | Some(crate::moves::MoveChange::Alive { .. }) => {}
+                Some(other) => panic!("minute {minute}: {other:?}"),
+            }
+        }
+        assert_eq!(clocks.pace(MoveId(1)), None, "the copy starts over");
+        assert_eq!(
+            clocks.transfer(MoveId(1), start, 1).map(|seen| seen.stage),
+            Some(TransferStage::Hashing)
+        );
+    }
+
+    /// Only the latest attempt's report is kept, though it has counted
+    /// less than an earlier one.
+    #[test]
+    fn the_latest_attempts_report_is_kept_though_it_counted_less() {
+        let mut reports = BTreeSet::new();
+        take_reports(
+            &mut reports,
+            vec![
+                importing_attempt(5, 5 << 30).pop_first().unwrap(),
+                hashing_attempt(1, 9 << 30, true),
+            ],
+        );
+        // The same attempt goes on; then each node starts over, one of
+        // them with a clock that went back.
+        take_reports(&mut reports, vec![hashing_attempt(1, 9 << 30, true)]);
+        take_reports(
+            &mut reports,
+            vec![
+                importing_attempt(2, 1 << 20).pop_first().unwrap(),
+                hashing_attempt(3, 1 << 30, false),
+            ],
+        );
+        prune_reports(&mut reports, &[record(1)]);
+        let mut expected = importing_attempt(2, 1 << 20);
+        expected.insert(hashing_attempt(3, 1 << 30, false));
+        assert_eq!(reports, expected);
     }
 
     #[test]
@@ -1711,6 +2468,8 @@ mod tests {
             id: MoveId(1),
             node: NodeId("b".into()),
             bytes,
+            entries: 0,
+            started_at_unix_ms: 1,
         };
         let mut reports = BTreeSet::from([report(10), report(30), report(20)]);
         prune_reports(&mut reports, &[record(1)]);

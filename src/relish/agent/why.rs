@@ -1154,6 +1154,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: (placed < wanted).then_some(crate::meat::types::Unschedulable {
@@ -1168,6 +1169,7 @@ mod tests {
             stopped: false,
             cpu_autoscale: None,
             standby: None,
+            last_rehearsal: None,
         }
     }
 

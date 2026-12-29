@@ -549,6 +549,7 @@ pub(super) fn council_app_evidence(
                     },
                 ),
                 service_port: spec.port,
+                volume_held_on: crate::cluster::volume_hold::held_nodes(desired, app_id),
                 blocked: desired.quota_blocked.get(app_id).cloned(),
                 volume_home_away: live.and_then(|live| {
                     crate::cluster::orchestrate::volume_home_away(desired, app_id, spec, live)
@@ -601,6 +602,15 @@ pub(super) fn council_app_evidence(
                         );
                     standby
                 }),
+                last_rehearsal: desired
+                    .rehearsals
+                    .latest(
+                        app_id,
+                        &desired.test_leases,
+                        now_unix_secs.saturating_mul(1_000),
+                    )
+                    .as_ref()
+                    .map(crate::rehearsal::LastRehearsal::from),
             }
         })
         .collect::<Vec<_>>();

@@ -468,6 +468,49 @@ pub(crate) fn validate_app_spec(name: &str, app: &super::app::AppSpec) -> Result
     validate_app(name, app)
 }
 
+/// A rehearsal copy's `restore_from` (#632): one archive for each managed
+/// volume it declares, and nothing else.
+fn validate_restore_from(
+    app: &super::app::AppSpec,
+    restore_from: &super::app::RestoreFrom,
+) -> Result<(), String> {
+    crate::rehearsal::check_restore_from(restore_from)?;
+    if !valid_workload_label(&restore_from.app) || !valid_workload_label(&restore_from.namespace) {
+        return Err("names the app its archives were taken of".to_string());
+    }
+    let managed: Vec<String> = app
+        .volumes
+        .iter()
+        .filter(|volume| volume.source.is_none())
+        .map(|volume| volume.path.display().to_string())
+        .collect();
+    if restore_from.archives.len() != managed.len() {
+        return Err(format!(
+            "has {} archives for {} managed volumes; it needs one for each",
+            restore_from.archives.len(),
+            managed.len()
+        ));
+    }
+    for (index, archive) in restore_from.archives.iter().enumerate() {
+        if !managed.contains(&archive.volume) {
+            return Err(format!(
+                "names volume {}, which the app doesn't declare",
+                archive.volume
+            ));
+        }
+        if restore_from.archives[..index]
+            .iter()
+            .any(|earlier| earlier.volume == archive.volume)
+        {
+            return Err(format!("names volume {} twice", archive.volume));
+        }
+        if archive.manifest.is_empty() || archive.manifest.len() > 512 {
+            return Err("names each archive's manifest in at most 512 bytes".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
     // An app needs something to run: an image, or a host `exec` or
     // `script`. A `command` alone has neither a root filesystem nor a host
@@ -488,6 +531,7 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
         });
     }
     validate_app_replicas(name, app)?;
+    validate_app_resilience(name, app)?;
     // The writer lease fences only the main container (#2114).
     if crate::moves::writer_lease::standby_protected(app)
         && let Some(reason) = crate::moves::writer_lease::unfenced_containers(app)
@@ -512,6 +556,16 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
     {
         return Err(ConfigError::Validation {
             field: "owner".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        });
+    }
+
+    if let Some(restore_from) = &app.restore_from
+        && let Err(reason) = validate_restore_from(app, restore_from)
+    {
+        return Err(ConfigError::Validation {
+            field: "restore_from".to_string(),
             context: format!("app {name:?}"),
             reason,
         });
@@ -752,6 +806,39 @@ fn validate_app_replicas(name: &str, app: &super::app::AppSpec) -> Result<(), Co
         return Err(refuse("autoscale", "max", autoscale.max));
     }
     Ok(())
+}
+
+/// Refuse a `spread_across` goal that can't name a node label key (#631):
+/// empty, or written as `key=value`, which is a `required` selector.
+fn validate_app_resilience(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
+    let Some(label) = app
+        .placement
+        .as_ref()
+        .and_then(|placement| placement.spread_across.as_deref())
+    else {
+        return Ok(());
+    };
+    let reason = if label.is_empty() {
+        Some("must name a node label key, such as \"zone\"".to_string())
+    } else if label.contains('=') {
+        Some(format!(
+            "{label:?} must be a node label key alone, such as \"zone\", not key=value"
+        ))
+    } else if label.chars().any(char::is_whitespace) {
+        Some(format!(
+            "{label:?} must be a node label key, without spaces"
+        ))
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Err(ConfigError::Validation {
+            field: "spread_across".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Refuse stop hooks that parse but can't work (#1121). The signal and the
@@ -2169,6 +2256,28 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("image"), "{message}");
         assert!(message.contains("exec"), "{message}");
+    }
+
+    /// #631: `spread_across` names a label key. A `key=value` there is a
+    /// `required` selector written in the wrong place, and an empty one
+    /// names nothing; both are refused by name, and a key is accepted.
+    #[test]
+    fn a_spread_goal_must_name_a_label_key() {
+        let spread = |label: &str| {
+            let app: AppSpec = toml::from_str(&format!(
+                "image = \"a:1\"\n[placement]\nspread_across = {label:?}\n"
+            ))
+            .unwrap();
+            config_with_app("web", app).validate()
+        };
+        assert!(spread("zone").is_ok());
+        for refused in ["", "zone=a", "my zone"] {
+            let error = spread(refused).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Validation { field, .. } if field == "spread_across"),
+                "{refused:?}: {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -4222,5 +4331,27 @@ exec = "/usr/bin/python3""#,
         .unwrap();
         config.validate().unwrap();
         config.refuse_redaction_placeholders().unwrap();
+    }
+
+    /// #632: a rehearsal copy's `restore_from` names one archive for each
+    /// managed volume, and only those.
+    #[test]
+    fn restore_from_needs_one_archive_per_managed_volume() {
+        let base = "[app.db]\nimage = \"pg\"\n[[app.db.volumes]]\npath = \"/data\"\n\
+                    [app.db.restore_from]\nfrom = \"file:///store\"\nnamespace = \"default\"\n\
+                    app = \"db\"\n";
+        let archive = |volume: &str| {
+            format!("[[app.db.restore_from.archives]]\nvolume = \"{volume}\"\nmanifest = \"m\"\n")
+        };
+        let ok = Config::parse(&format!("{base}{}", archive("/data"))).unwrap();
+        ok.validate().unwrap();
+        for bad in [
+            format!("{base}archives = []\n"),
+            format!("{base}{}", archive("/logs")),
+            format!("{base}{}{}", archive("/data"), archive("/data")),
+        ] {
+            let error = Config::parse(&bad).unwrap().validate().unwrap_err();
+            assert!(error.to_string().contains("restore_from"), "{error}");
+        }
     }
 }

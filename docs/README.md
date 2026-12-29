@@ -77,6 +77,8 @@ availability starts at three. Lose a node and the scheduler moves its
 workloads to the survivors. Lose the whole
 council and `relish council recover` rebuilds it from a backup, fencing off the
 old voters if they return (writes after that backup are lost); `relish council status` shows every node's view.
+Lose every machine and `relish council recovery-identity` signs, offline from
+the root CA backup, the one-off identity that lets a new machine recover it.
 A bare-metal or `setup --ssh` cluster's saved context lists every node, so
 when node 1 is down `relish` falls over to another and says on stderr which
 one it used.
@@ -1689,13 +1691,31 @@ retain = 7                            # newest N kept per volume
 upload_url = "s3://backups/burger"    # optional; file:// and gs:// work too
 ```
 
-Snapshot archives upload as `.tar.gz` through `object_store`; credentials come
+Snapshot archives upload sealed (`.tar.gz.sealed`) through `object_store`; credentials come
 from each backend's standard environment variables. On non-Btrfs filesystems
 snapshots return a clear error (sized volumes fall back to loop-mounted ext4).
 A snapshot request may only name the app's own managed volumes and a custom
 name of 1–128 characters from `[A-Za-z0-9._-]` (no leading dot); anything else
 is a 400. A multi-volume snapshot shares one name, so `restore` and `delete` of
 that name take `--volume`. `retain` must be at least 1 when `interval_secs` is set.
+
+From 0.4.2 an archive comes back onto any node, Btrfs or not:
+`relish snapshot restore APP --from URL [--archive KEY] [--to NODE]` is a cold
+move whose source is the archive. Stop the app first; when gossip can't see
+its home, add `--node-is-off NODE` to state that the home is powered off. The
+target unpacks the archive into private staging with the volume's size, and
+activation switches it in and makes the target the app's home; a stopped app
+stays stopped until you apply it again. `relish move status` follows it, and
+a failed archive is reported by its code (`corrupted`, `wrong_key`,
+`no_space`, ...).
+
+`relish snapshot rehearse APP --from URL [--validate CMD...]` proves an archive
+restores without touching the app: it fills a scratch copy in a test lease's
+own namespace from the archives, starts it with no ingress, no secrets and its
+egress denied, runs the check inside it and removes it. The report gives the
+recovery point, how long each step took, the outcome by code and whether the
+copy was confirmed gone; `relish snapshot rehearsals`, `relish inspect` and
+`relish wtf` show the last ones. Rehearse on a schedule from a cron job.
 
 ### Apps
 
@@ -1743,7 +1763,7 @@ source = "/srv/import"              # host path: never chowned by Bun
 
 A managed volume is `chown`ed to the container process's host uid and gid (container uid `u` is host uid `2000000000 + u`) the first time it's mounted, and left alone after that, so an entrypoint that hands `/data` to a service user keeps it that way across restarts. If the image's `USER` (or `run_as_user`) changes, files the previous user owned move to the new one. A host-path directory stays as you made it: own it by the mapped uid (`sudo chown 2000000999:2000000999 /srv/import` for container uid 999) or make it world-writable, otherwise Bun logs a warning at start and the container can only read it. There is no `fs_group`; `relish import` drops Kubernetes `fsGroup` with a warning. A node mounts a host path only under a prefix in its `[storage] allowed_host_paths` (empty by default, so every host path is refused) and never its own storage or security directories; a token with a `[permission]` block also needs `host-exec` to deploy one.
 
-In a cluster the scheduler places every replica that fits, spreading an app's replicas over the nodes first and, since 0.3.6, preferring the emptiest node; `[app.NAME.placement] strategy = "pack"` prefers the fullest instead. An app it can place only in part shows `is unschedulable: placed N of M replicas` and why in `relish apps`, `relish inspect` and `relish wtf`. An `exec` or `script` app only goes to nodes whose `[process_workloads]` allowlist names its binary. A live node whose reports stop keeps its replicas for `[reporting_tree] stale_node_grace_secs` (five minutes), then they move.
+In a cluster the scheduler places every replica that fits, spreading an app's replicas over the nodes first and, since 0.3.6, preferring the emptiest node; `[app.NAME.placement] strategy = "pack"` prefers the fullest instead. An app it can place only in part shows `is unschedulable: placed N of M replicas` and why in `relish apps`, `relish inspect` and `relish wtf`. An `exec` or `script` app only goes to nodes whose `[process_workloads]` allowlist names its binary. A live node whose reports stop keeps its replicas for `[reporting_tree] stale_node_grace_secs` (five minutes), then they move. `relish inspect` says what losing each node an app runs on would do, worked out by the leader's own placement pass with that node gone, and `[app.NAME.placement]` takes two goals `relish wtf` checks: `survive_node_loss = true` and `spread_across = "zone"` ([if a node dies](manual/07_diagnostics.md#if-a-node-dies)).
 
 A managed volume stays on its node, and so does its app: restarting Bun, rebooting or losing the node from gossip never moves it to a node with an empty volume. While its node is away the app waits, `relish apps` and `relish inspect` name the node, and `relish wtf` reports it as critical. `relish decommission-node <node> --workloads-stopped --reason <why>` (or new `placement.required` labels) is the explicit way to move it, onto a new, empty volume.
 

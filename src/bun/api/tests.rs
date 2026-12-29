@@ -61,6 +61,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         scheduled_replicas: 1,
         placements: Default::default(),
         service_port: Some(8080),
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: None,
@@ -71,6 +72,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         stopped: false,
         cpu_autoscale: None,
         standby: None,
+        last_rehearsal: None,
     };
 
     let visible = filter_desired_apps_for_scope(
@@ -9980,6 +9982,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         scheduled_replicas: 0,
         placements: std::collections::BTreeMap::from([("node-3".to_string(), 1)]),
         service_port: None,
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: Some(crate::meat::types::Unschedulable {
@@ -9994,6 +9997,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         stopped: false,
         cpu_autoscale: None,
         standby: None,
+        last_rehearsal: None,
     };
     let unreachable =
         std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
@@ -10035,6 +10039,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             scheduled_replicas: 2,
             placements: Default::default(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -10045,6 +10050,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             stopped: false,
             cpu_autoscale: None,
             standby: None,
+            last_rehearsal: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
@@ -10056,6 +10062,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             scheduled_replicas: 0,
             placements: Default::default(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -10066,6 +10073,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             stopped: false,
             cpu_autoscale: None,
             standby: None,
+            last_rehearsal: None,
         },
     ];
     let rows = statuses_to_dashboard_apps(
@@ -15328,6 +15336,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                         scheduled_replicas: 0,
                         placements: Default::default(),
                         service_port: None,
+                        volume_held_on: Vec::new(),
                         blocked: None,
                         volume_home_away: None,
                         unschedulable: None,
@@ -15339,6 +15348,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                         stopped: true,
                         cpu_autoscale: None,
                         standby: None,
+                        last_rehearsal: None,
                     }]);
                 }
                 AgentCommand::VolumeRemove { response, .. } => {
@@ -15392,6 +15402,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         scheduled_replicas: 1,
                         placements: [("local".to_string(), 1)].into_iter().collect(),
                         service_port: None,
+                        volume_held_on: Vec::new(),
                         blocked: None,
                         volume_home_away: None,
                         unschedulable: None,
@@ -15403,6 +15414,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         stopped: false,
                         cpu_autoscale: None,
                         standby: None,
+                        last_rehearsal: None,
                     }]);
                 }
                 AgentCommand::VolumeRemove { response, .. } => {
@@ -15507,6 +15519,88 @@ async fn admin_cordons_drains_and_uncordons_a_node() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     shutdown.cancel();
     council.shutdown().await.unwrap();
+}
+
+/// #631: `GET /v1/resilience` needs a cluster: a standalone node says so,
+/// with 503, never an empty "nothing at risk". The leader with no scheduler
+/// wired (this harness) says that.
+#[tokio::test]
+async fn a_resilience_assessment_needs_a_cluster_and_its_scheduler() {
+    let (reader, plaintext) = named_user_token("rita", crate::sesame::types::ApiRole::ReadOnly);
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![reader.clone()],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let (status, body) = get_authenticated(app, "/v1/resilience", &plaintext).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8_lossy(&body).contains("standalone"));
+    shutdown.cancel();
+
+    let council = seeded_council("resilience-api").await;
+    let (app, shutdown) = setup_with_auth_leases_events_and_council(
+        vec![reader],
+        None,
+        crate::bun::readiness::ReadinessTracker::new(),
+        crate::bun::capabilities::StaticCapabilities::default(),
+        None,
+        None,
+        Some(council.clone()),
+    )
+    .await;
+    let (status, body) = get_authenticated(app, "/v1/resilience", &plaintext).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(String::from_utf8_lossy(&body).contains("no scheduler"));
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
+/// #631: the assessment names every app and node, so a namespace-scoped
+/// token is refused.
+#[tokio::test]
+async fn a_scoped_token_is_refused_the_resilience_assessment() {
+    let (app, shutdown, tok) = setup_scoped_to_namespace("team-a").await;
+    assert_eq!(
+        get_status(app, "/v1/resilience", Some(&tok)).await,
+        StatusCode::FORBIDDEN
+    );
+    shutdown.cancel();
+}
+
+/// #631: a follower forwards the read to the leader as the caller, and a
+/// node that a forward reached but doesn't lead refuses rather than loop.
+#[tokio::test]
+async fn a_follower_forwards_the_resilience_assessment_to_the_leader() {
+    let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (follower, seen, nodes) = follower_of_a_recording_leader(reader).await;
+    let (status, reply) =
+        send_bounded(follower.clone(), "GET", "/v1/resilience", &key, "", &[]).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    assert!(reply.contains("recorded by the leader"), "{reply}");
+    let seen = seen.lock().await.clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/v1/resilience");
+    assert_eq!(seen[0].1.as_deref(), Some(format!("Bearer {key}").as_str()));
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/resilience",
+        &key,
+        "",
+        &[(super::upgrade::UPGRADE_FORWARDED_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(reply.contains("named the leader but isn't"), "{reply}");
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
 }
 
 /// #3098, found by #656's exit test: a forced drain's first answer, the one

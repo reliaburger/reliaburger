@@ -40,12 +40,14 @@ Reading the cluster:
 | `nodes` | one record per node: its gossip state and address, `version`, `cpu_percent`, `memory_percent`, `disk_percent`, `allocated`, `cordoned`, `cordoned_by` (a list of `reason` (`operator`, `drain`, `upgrade`, `os_rollout` or `fault`) and `set_by`, empty when it isn't cordoned), `disk_pressure` and `unanswered`; an empty list on a standalone node |
 | `logs` | one object per line (JSON Lines): `at`, `node`, `instance`, `stream`, and the line in `text`, an `untrusted` object |
 | `events` | `events`, each with its `message` in an `untrusted` object, and `warnings` for the members that didn't answer |
-| `inspect` | `desired` (or `desired_error`), then each node's `answer`: its `instances`, or the `reason` it's missing |
+| `inspect` | `desired` (or `desired_error`; each app with its `last_rehearsal` when it has one), then each node's `answer`: its `instances`, or the `reason` it's missing |
 | `routes` | the list of routes |
 | `logs-search` | the rows, as one list |
 | `batch watch` | one summary per line (JSON Lines), once a second until the run ends |
 | `batch logs` | `run`, `index` and the task's kept `output`, an `untrusted` object |
 | `snapshot list`, `snapshot create` | the node's snapshot records |
+| `snapshot list --from` | one record per manifest, newest first: `manifest` (its key), `created_at`, `node`, `volume_path`, `snapshot`, `archive_bytes`, `cluster` and `written_by`, or `manifest` and an `error` with its `code` and `message` when it can't be read. Every string came from the bucket unauthenticated, so each is an `untrusted` object with origin `archive_manifest` |
+| `snapshot rehearsals` | one rehearsal record per line of the listing, newest first: `id`, `namespace`, `app`, `lease_id`, `scratch_namespace`, `node`, `requested_by`, `owner_id`, `lease_expires_at_unix_ms`, `copy_digest` (the SHA-256 of the copy's spec as the council wrote it), `started_at_unix_ms`, `finished_at_unix_ms`, `from`, `archives` (`volume`, `manifest`, `taken_at_unix_ms`), `validation` (`kind`: `command` with its `program` and the `sha256` of its whole command line, never its arguments, or `health`), `outcome` (`status`: `running`, `passed`, or `failed` with `code` and `reason`), `timings` (`restore_ms`, `start_ms`, `validate_ms`, `cleanup_ms`), `cleanup` (`status`: `pending`, `confirmed`, or `unconfirmed` with a `reason`) and `untested` |
 | `upgrade check` | `running`, `latest`, each node's `platform`, a `verdict` (`up_to_date`, `available`, `needs_fresh_cluster`, `no_artefact_for_node`, `no_artefacts`), the `reason` behind a verdict that blocks, and the `command` to run when one is available |
 | `upgrade plan` | the `stages` in order, with `estimated_secs` |
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
@@ -67,6 +69,8 @@ Changing it:
 | `fault list`, `fault clear` | `faults` and `warnings`; the node's `message` |
 | `fault scenario` | each step's `outcome` once the run ends; with `--dry-run`, the timeline |
 | `snapshot restore`, `snapshot delete` | the `change`, `app`, `namespace` and `snapshot` |
+| `snapshot restore --from` | the restore's move record, as `move status ID` prints it, with `mode: "restore"` and a `restore` object: `from`, each volume's `archives` (`volume`, `manifest`, `size_bytes`), `home_off` (the node `--node-is-off` named), `app_stopped`, and, once it has failed, the reader's `failure` code |
+| `snapshot rehearse` | the finished rehearsal record, as `snapshot rehearsals` prints each; relish exits non-zero when its `outcome` is `failed` |
 | `images delete` | the `repository` and `tag` |
 | `build` | each image built: its `name`, `build_id`, `context_digest` and `image` |
 | `sign` | the `image`, the `digest` it signed and the cluster's `message` |
@@ -343,7 +347,7 @@ is a field the node can't honour; nothing is silently dropped.
 | `[[sidecar]]` | `name` (a DNS label), `image` (default: the app's), `command`, `args`, `env` (on top of the app's; no encrypted values), `cpu`, `memory`, `pids` (default 4096), and its own `stop_signal`, `stop_grace`, `pre_stop` and `pre_stop_timeout`, as an app's. Runs beside each instance in its network namespace, after the init containers and before the app, and stops after it. Restarts on its own with a backoff up to a minute, and is adopted across a Bun restart. `relish apps NAME` lists it under its instance. Its requests add to the app's. Needs rootful runc; refused on `exec` and `script` apps. Held to the app's `egress` allowlist and namespace |
 | `[[config_file]]` | `path` and exactly one of `content` (a per-instance read-only copy) or `source` (a node file, allowlisted); not on `exec` or `script` apps |
 | `[[volumes]]` | `path`, and `source` (a node directory, allowlisted) or a managed volume with optional `size`; not on `exec` or `script` apps. A `size` needs root, and can't change once the volume exists |
-| `placement` | `required` and `preferred` node labels, `key=value`; `strategy`, `"spread"` (default: the emptiest node first) or `"pack"` (the fullest first) |
+| `placement` | `required` and `preferred` node labels, `key=value`; `strategy`, `"spread"` (default: the emptiest node first) or `"pack"` (the fullest first); the resilience goals `relish wtf` checks, `survive_node_loss = true` and `spread_across = "LABEL"` ([if a node dies](07_diagnostics.md#if-a-node-dies)) |
 | `deploy` | `strategy` (`rolling` or `blue-green`), `max_surge`, `max_unavailable`, `drain_timeout` (at most `"1h"`), `health_timeout` (default: a written `[health] startup_timeout`; 300 s for an app with a `port` and no `[health]`; else 60 s or the time the check needs to pass once if longer; long enough for `threshold_healthy` passes from `initial_delay`; at most `"24h"`), `auto_rollback` |
 | `stop_signal` | The signal a stop sends: `SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGUSR1`, `SIGUSR2` or `SIGWINCH`. Default: the image's `STOPSIGNAL`, else `SIGTERM` |
 | `stop_grace` | Time to exit after that signal before the kill, `"1s"` to `"1h"`. Default: the deploy's `drain_timeout`, or 10 s for a plain stop. When Bun shuts down, every stop on the node shares 20 s |
@@ -356,6 +360,7 @@ is a field the node can't honour; nothing is silently dropped.
 | `metrics` | `port` (default: the app's) and `path` (default `/metrics`) to scrape |
 | `standby` | A `[app.NAME.standby]` table with `max_loss`, `"1m"` to `"24h"`: a second node keeps a copy of the app's managed volumes no older than that (see `images-and-volumes`). Needs one replica, a managed volume, no host path, and nodes with Btrfs volumes; declaring or removing it restarts the app once, changing `max_loss` doesn't. `failover = "manual"` leaves failing over to an operator (see `operations`); the default, `"auto"`, lets the leader fail it over once its node has been dead two minutes |
 | `restarted_at` | When an approved `restart` proposal last asked for every instance to be replaced, in Unix milliseconds (see `security`). The cluster sets it; an apply without it keeps the stored stamp, so applying the same file again restarts nothing. Setting it by hand restarts the app; a policy `default` can't set it |
+| `restore_from` | Only a recovery rehearsal's scratch copy carries it: the store, the app the archives were taken of and one archive per managed volume, unpacked into the copy's fresh volumes before it first starts (see `images-and-volumes`). The council refuses it on any app outside a test lease, and on a leased app unless a running rehearsal under that lease names those archives; a policy `default` can't set it |
 | `provenance` | `template` and `use`: the template and `[use.*]` that made the app. Template expansion writes it, and `relish compile` keeps it in its output; changing it alone restarts nothing, and a policy `default` can't set it. A label, not a credential: anyone who can apply can set it, so a policy shouldn't exempt on it |
 
 ## Address fields
@@ -613,6 +618,12 @@ these keys inside it too.
 | `f` | logs | follow the newest lines, or stop |
 | PgUp/PgDn | logs, events | scroll |
 
+The events and logs views follow the cluster over WebSockets and ping the
+node every 15 seconds. If nothing comes back for 45 seconds, not even a pong,
+the view shows the stream as down with "silent for 45s", and opens a new one
+five seconds later: the node may have lost power without closing the
+connection.
+
 ## Every relish command
 
 <!-- relish-commands:start -->
@@ -661,6 +672,7 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
+  - `relish council recovery-identity --root-backup <ROOT_BACKUP> --node-id <NODE_ID> --out <OUT>`: Sign a recovery identity offline, from the root CA backup *(0.4.2, not in 0.4.1)*
   - `relish council backups --from <FROM>`: List the sealed council backups at an object-store URL
   - `relish council re-enrol --data-dir <DATA_DIR>`: Re-enrol a voter fenced out by `council recover`
 - `relish cordon <NODE>`: Keep new work off a node; what it already runs stays
@@ -875,7 +887,9 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first
-  - `relish snapshot restore <APP> <NAME>`: Restore a snapshot over its live volume (stop the app first)
+  - `relish snapshot restore <APP> [NAME]`: Restore a snapshot over its live volume (stop the app first)
+  - `relish snapshot rehearse --from <FROM> <APP>`: Rehearse a recovery: restore the app's archives into an isolated scratch copy, start it, check it, and remove it *(0.4.2, not in 0.4.1)*
+  - `relish snapshot rehearsals [APP]`: List the recovery rehearsals the cluster keeps, newest first: the last five of each app *(0.4.2, not in 0.4.1)*
   - `relish snapshot delete <APP> <NAME>`: Delete a snapshot
 
 ### Upgrades and GitOps

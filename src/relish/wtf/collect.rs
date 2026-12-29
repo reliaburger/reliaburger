@@ -311,6 +311,17 @@ pub async fn collect_with_latency(
         // The cordon record lives in the council; a standalone node has none.
         Evidence::available(collected_at, Vec::new())
     };
+    let resilience = if cluster_enabled {
+        // The entry node forwards this to the leader, whose scheduler
+        // works it out.
+        collect_resilience(
+            bounded("resilience assessment", client.resilience()).await,
+            collected_at,
+        )
+    } else {
+        // A standalone node has no other node to lose.
+        Evidence::available(collected_at, Default::default())
+    };
     let moves = if cluster_enabled {
         match bounded("moves", client.moves()).await {
             Ok(listing) => Evidence::available(collected_at, listing.moves),
@@ -354,6 +365,7 @@ pub async fn collect_with_latency(
             backups,
             job_waits,
             cordons,
+            resilience,
             moves,
         },
         applications: ApplicationEvidence {
@@ -1031,6 +1043,7 @@ fn collect_replicas(
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
                 volume_home_away: desired.volume_home_away.clone(),
+                volume_held_on: desired.volume_held_on.clone(),
                 unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
                 rollout_waiting_on: desired.rollout_waiting_on.clone(),
@@ -1046,6 +1059,7 @@ fn collect_replicas(
                     && desired.desired_replicas == 1
                     && !desired.managed_volumes.is_empty()
                     && desired.standby.is_none(),
+                last_rehearsal: desired.last_rehearsal.clone(),
             }
         })
         .collect();
@@ -1339,6 +1353,23 @@ fn append_diagnostic_source<T, U, F>(
 /// Each node's council backup loop, from its diagnostics (#2016). `endpoints`
 /// and `collected` are parallel: the endpoint says whether the node votes
 /// and leads.
+/// The leader's resilience assessment (#631). One it couldn't make (stale
+/// evidence about a member) is unavailable, with the leader's reason.
+fn collect_resilience(
+    assessment: Result<crate::cluster::resilience::Assessment, String>,
+    collected_at: u64,
+) -> Evidence<crate::cluster::resilience::Assessment> {
+    match assessment {
+        Ok(assessment) => match &assessment.unknown {
+            Some(reason) => Evidence::Unavailable {
+                reason: reason.clone(),
+            },
+            None => Evidence::available(collected_at, assessment),
+        },
+        Err(reason) => Evidence::Unavailable { reason },
+    }
+}
+
 /// The runs in the leader's run list (`GET /v1/batch/summaries`) that wait
 /// because every node that could run them is withheld (#2763).
 fn collect_job_waits(
@@ -1987,6 +2018,7 @@ mod tests {
                 scheduled_replicas: 0,
                 placements: Default::default(),
                 service_port: Some(8080),
+                volume_held_on: Vec::new(),
                 blocked: None,
                 volume_home_away: None,
                 unschedulable: None,
@@ -1997,6 +2029,7 @@ mod tests {
                 rollout_waiting_on: Vec::new(),
                 cpu_autoscale: None,
                 standby: None,
+                last_rehearsal: None,
             }]),
             Ok(Vec::new()),
             None,
@@ -2527,6 +2560,7 @@ mod tests {
             scheduled_replicas: 1,
             placements: [("node-1".to_string(), 1)].into_iter().collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -2534,6 +2568,7 @@ mod tests {
             managed_volumes: vec!["/data".into()],
             stopped: false,
             cpu_autoscale: None,
+            last_rehearsal: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             owner: None,
@@ -2666,6 +2701,7 @@ mod tests {
             scheduled_replicas: 1,
             placements: BTreeMap::from([("gym-1".to_string(), 1)]),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -2676,6 +2712,7 @@ mod tests {
             rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
             standby: None,
+            last_rehearsal: None,
         }]);
         let mut inputs = healthy_inputs();
         inputs.applications.restarts = collect_restarts(&collected, NOW);

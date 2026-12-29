@@ -267,6 +267,8 @@ impl Fixture {
             task_arrays_on_agent_budget: None,
             process_only: false,
             council_size_cap: None,
+            node_identity: None,
+            producer_release: false,
         }
     }
 }

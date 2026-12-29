@@ -85,6 +85,7 @@ impl TestScenario {
                 scheduled_replicas: 2,
                 placements: BTreeMap::new(),
                 service_port: None,
+                volume_held_on: Vec::new(),
                 blocked: None,
                 volume_home_away: None,
                 unschedulable: None,
@@ -96,6 +97,7 @@ impl TestScenario {
                 owner: None,
                 cpu_autoscale: None,
                 standby: None,
+                last_rehearsal: None,
             });
             for replica in 0..2 {
                 let degraded = matches!(self, Self::DegradedApp) && app_index == 0 && replica == 1;

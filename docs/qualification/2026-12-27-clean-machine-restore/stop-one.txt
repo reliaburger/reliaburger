@@ -1,0 +1,1 @@
+stop requested for cr-one; check `relish apps cr-one` for completion; `relish apply` starts it again

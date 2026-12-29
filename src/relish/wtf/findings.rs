@@ -701,6 +701,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "volume-held-after-recovery",
+        severities: CRITICAL,
+        meaning: "after a council recovery, a managed-volume app isn't started on a home that doesn't hold its volume; `relish stop`, then restore and apply, or apply to start it empty",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-home-away",
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
@@ -731,6 +737,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "rehearsal-failed",
+        severities: WARNING,
+        meaning: "an app's last recovery rehearsal failed, so its archives may not bring it back; the finding gives the code and whether the scratch copy is gone",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "rollout-waiting",
         severities: WARNING,
         meaning: "a node out of the cluster holds a step of an app's rollout, and with it part of the rollout's budget, so the rest of the rollout waits",
@@ -746,6 +758,12 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "jobs-waiting-on-nodes",
         severities: WARNING,
         meaning: "a job run waits because every node that could run it is withheld from new work: not ready, egress enforcement degraded, retired, or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault). It names each node with its cause, and every reason a cordoned one is held for and who set it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "resilience-goal-unmet",
+        severities: WARNING,
+        meaning: "an app declares a resilience goal under `[placement]` (`survive_node_loss`, or `spread_across` a node label) that the cluster can't meet today. Each detail is one loss it doesn't come through, from the leader's placement pass run without the lost nodes: it stops serving, no survivor can take a replacement, its volume is only there, or the council loses its majority",
         thresholds: &[],
     },
     FindingKind {

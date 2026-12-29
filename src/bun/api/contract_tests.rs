@@ -90,6 +90,7 @@ fn desired_apps() {
         scheduled_replicas: 1,
         placements: [("node-2".to_string(), 1)].into(),
         service_port: Some(5432),
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: None,
@@ -101,6 +102,7 @@ fn desired_apps() {
         owner: Some("db-failover".into()),
         cpu_autoscale: None,
         standby: None,
+        last_rehearsal: None,
     }];
     insta::assert_json_snapshot!(rows);
 }
@@ -209,6 +211,7 @@ fn event_kinds_and_severities() {
         EventKind::OrphanedWorkload,
         EventKind::Drain,
         EventKind::Move,
+        EventKind::Rehearsal,
     ];
     let severities = [
         EventSeverity::Info,
