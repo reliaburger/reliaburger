@@ -866,7 +866,9 @@ async fn generated_cgroup_path_matches_the_actual_container_before_its_first_ins
     let runtime = runtime(root.path());
     let mut specification = spec(
         root.path(),
-        "/bin/busybox cat /proc/self/cgroup > /work/cgroup; exec /bin/busybox sleep 60",
+        // Write beside and rename: `>` creates the file empty before `cat`
+        // fills it, and `wait_file` returns as soon as the name exists.
+        "/bin/busybox cat /proc/self/cgroup > /work/cgroup.part && /bin/busybox mv /work/cgroup.part /work/cgroup; exec /bin/busybox sleep 60",
     );
     specification.linux.cgroups_path =
         Some(reliaburger::grill::oci::hierarchy_cgroup_path(&host_path));

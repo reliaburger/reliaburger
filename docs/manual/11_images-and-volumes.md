@@ -1015,7 +1015,21 @@ relish snapshot restore db --from s3://backups/volumes --to node-2 --node-is-off
 still sees. The leader goes on once gossip has called the home dead for 30
 seconds, so a restore you start sooner than that after the home died waits
 out the rest in `requested`; after that, the target takes it within a couple
-of seconds. The record keeps the statement (`restore.home_off`), and the
+of seconds. An app with a standby runs under a writer lease, which a
+home that's only cut off keeps for up to a minute after its last renewal, and
+runs the app until it runs out. So its restore also waits in `state-ready`,
+unpacking meanwhile, until the leader has granted the home nothing for the
+lease and its 20-second margin (80 seconds from the home's last renewal, or
+from the leader's takeover if it has changed since), and refuses the home's
+renewals from then on. `relish move status` says how long is left ("waiting
+42s for node-1's writer lease to run out"), and the timeline records the
+wait. A home that keeps renewing isn't powered off: the restore never
+activates, and is cancelled after ten minutes saying so. If leaders keep
+changing (each counts from its own takeover) or a recovered council holds
+its grants for that long, the restore is cancelled with a reason that says
+so: run it again. The target of such
+an app's restore must be able to stop it if its workload owner dies, as the
+scheduler requires for any node it runs on. The record keeps the statement (`restore.home_off`), and the
 audit trail and the timeline name it. The restore then goes on without the
 home's fence and releases the dead home without a decommission; if the node
 comes back, it finds the app's home elsewhere and stops it. Either way, the

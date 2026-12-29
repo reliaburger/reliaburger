@@ -468,6 +468,7 @@ impl Simulation {
                     hashing: None,
                     app_stopped: false,
                     transfer: None,
+                    writer_lease: None,
                 },
             ) {
                 changes.push((change, index_of(&record.target)));
