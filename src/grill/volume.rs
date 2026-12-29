@@ -2294,7 +2294,8 @@ mod tests {
             recorded_volume(&made).unwrap(),
             Some((
                 super::super::btrfs::VolumeBackend::BtrfsSubvolume,
-                Some(64 << 20)
+                Some(64 << 20),
+                None
             ))
         );
     }
