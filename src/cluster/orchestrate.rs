@@ -4732,15 +4732,11 @@ fn spawn_placement_reconciler_with_io_timeout(
             // in at activation (or leave the replica out), label the old copy
             // as a source (#657, step 2).
             move_guard.carry_volumes(&links, &mut assignments).await;
-            // Pull the standby cuts that are due, report the whole ones and
-            // prune what the record no longer needs (#2114).
-            standby_worker
-                .pass(&links, &assignments.standbys, &leader_url, io_timeout)
-                .await;
             // The standby-protected replicas the council places here, for
             // the writer lease's renewals (#2114). Only a leader's answer
             // places them: a fresh Bun renews and starts nothing protected
-            // from its checkpoint alone.
+            // from its checkpoint alone. Placed before the standby pass, whose
+            // calls to the home and the leader can each wait out their timeout.
             crate::moves::writer_lease::book().place(
                 &writer_lease_placements(
                     &assignments,
@@ -4748,6 +4744,11 @@ fn spawn_placement_reconciler_with_io_timeout(
                 ),
                 crate::onion::lease::boot_clock_ns(),
             );
+            // Pull the standby cuts that are due, report the whole ones and
+            // prune what the record no longer needs (#2114).
+            standby_worker
+                .pass(&links, &assignments.standbys, &leader_url, io_timeout)
+                .await;
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
