@@ -1073,7 +1073,11 @@ managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes
 a subvolume with the same quota), and refuses a sized volume it can't
-enforce (a node without root), before anything stops. A moved
+enforce (a node without root), before anything stops. Every file keeps its
+owner, group and mode, and the target's first start keeps them too: it
+knows which container user the volume was last handed to, so it doesn't
+hand the whole tree over again as it does a new volume (a PostgreSQL data
+directory stays its service user's, with its root at 0700). A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
 (the app makes them again), and extended attributes, ACLs and modification
 times aren't carried yet. With node certificates the two ends check each

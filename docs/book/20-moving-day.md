@@ -3094,6 +3094,23 @@ it renames it to a tombstone labelled with the move and its epoch, and its
 `.volume.json` record goes with it, so no record is left claiming a volume
 that isn't there.
 
+The import puts every file back with its owner, but owners on disk weren't
+enough. The first time a container mounts a volume, Bun hands the volume to
+the container user: `plan_ownership` reads who the record says it was last
+handed to, and with nobody there it plans `HandOver`, a `chown` of the whole
+tree and mode 0755 on the root. A moved copy's record had nobody there, so
+the target's first start flattened every owner the copy had just kept.
+PostgreSQL's entrypoint gives its data directory to user 999 and sets the
+root to 0700; after a move both were gone, and PostgreSQL refuses a data
+directory with the wrong mode (#3329). Now the manifest carries `owner`,
+the container user the source's record names, under its digest. The
+receipt takes it, the switch writes it into the target's record, and the
+first start plans `Keep`. It has to come from the record, not from the
+volume's root: that root belongs to 999, while the record says the image
+user, and taking 999 would plan a `Rehome` from 999 that hands
+PostgreSQL's own files to the image user. A restore already
+worked this way, with the archive's manifest in place of the move's.
+
 There's a small Rust lesson in how the target fetches chunks. The import is
 blocking file I/O, so it runs on `spawn_blocking`, but each chunk comes over
 HTTP, which is async. The blocking thread calls back into the runtime with
