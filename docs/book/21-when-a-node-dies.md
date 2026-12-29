@@ -1605,6 +1605,25 @@ record keeps the named cut's age as what the failover lost, an upper bound:
 a newer cut only loses less. Then the app starts the
 ordinary way, under a lease the leader grants at the new epoch.
 
+The ordinary way has a step that could undo the copy. The first time a
+container mounts a volume, Bun hands the volume to the container user:
+`plan_ownership` asks the record who it was last handed to, and with
+nobody there it plans `HandOver`, a `chown` of every file to the container
+user and mode 0755 on the root. A Btrfs receive keeps every file's owner,
+but a switched-in copy's record named nobody, so the first start on the
+new home flattened what the receive had kept. PostgreSQL's entrypoint gives
+its data directory to user 999 and sets the root to 0700; after the
+failover both were gone, and PostgreSQL refuses a data directory with the
+wrong mode. So the home now writes the container user each volume's record
+names into the cut (`TakenVolumes::owners`, beside the identities), the
+standby keeps it in its receipt (`ReceivedVolume::owner`), and activation
+puts it in the move's receipt, which the switch writes into the new
+record. The first start plans `Keep`. It comes from the record, not from
+the volume's root: that root belongs to 999 while the record names the
+image user, and taking 999 would plan a `Rehome` from 999 that hands
+PostgreSQL's own files to the image user. A restore and a cold move carry
+the owner the same way, in their own receipts.
+
 ### When node-3 comes back
 
 Its Bun starts with an empty lease book, so it starts nothing protected
@@ -1740,6 +1759,10 @@ handed the old app's copy as its volume.
   runs it on real Btrfs: a seed and an increment, the failover's writable
   snapshot, a write on the new home, and the incremental send back to the
   old home against the base.
+  `btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start`
+  copies a volume whose files belong to a service user through the home's
+  API, fails it over, and checks the first start keeps every owner and the
+  root's 0700, and that a volume never handed over is still handed over.
 
 ## Restore: a move whose source is an archive
 

@@ -2940,6 +2940,12 @@
     "test": "standby::api_tests::btrfs_standby_copies_a_seed_and_an_increment_over_the_api"
   },
   {
+    "source": "src/standby/api_tests.rs",
+    "function": "btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start",
+    "binary": "reliaburger",
+    "test": "standby::api_tests::btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start"
+  },
+  {
     "source": "tests/placement.rs",
     "function": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
     "binary": "reliaburger::placement",

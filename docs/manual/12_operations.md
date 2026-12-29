@@ -1230,7 +1230,12 @@ ownership epoch, a move record in `failover` mode records it (`relish move
 status` lists it, and it ends `completed` once the app runs healthy there),
 and the old home becomes the new standby. The standby's node makes the copy
 the app's live volume before anything starts: a writable Btrfs snapshot of
-it, so the copy itself stays as it was.
+it, so the copy itself stays as it was. Every file keeps its owner, group
+and mode, and the app's first start there keeps them too: the copy says
+which container user the home had handed the volume to, so the new home
+doesn't hand the whole tree over again as it does a new volume (a
+PostgreSQL data directory stays its service user's, with its root at
+0700).
 
 What it costs is in the timeline:
 
