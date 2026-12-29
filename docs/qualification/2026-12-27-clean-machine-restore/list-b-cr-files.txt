@@ -1,0 +1,2 @@
+TAKEN (UTC)          NODE         VOLUME       SNAPSHOT                 SIZE  MANIFEST
+2026-12-27T15:57:28Z rb-2bab105530f4-2 /data        1798387048           16797148  volumes/default/cr-files/rb-2bab105530f4-2/data/manifests/1798387048012246290-1798387048-35155188935397b8.json

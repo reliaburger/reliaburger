@@ -1,0 +1,53 @@
+{
+  "summary": {
+    "epoch": 1,
+    "epochs": {
+      "1": [
+        "rb-2bab105530f4-1"
+      ]
+    },
+    "leaders": [
+      "rb-2bab105530f4-1"
+    ],
+    "fenced": [],
+    "voters": [
+      "rb-2bab105530f4-1"
+    ],
+    "voters_answering": [
+      "rb-2bab105530f4-1"
+    ],
+    "lagging": [],
+    "unanswered": [],
+    "fence_unpersisted": [],
+    "retired_identities": {
+      "count": 0,
+      "limit": 65536
+    }
+  },
+  "nodes": [
+    {
+      "node_id": "rb-2bab105530f4-1",
+      "error": null,
+      "role": "leader",
+      "recovery_epoch": 1,
+      "fenced_by": null,
+      "split_with": null,
+      "fence_persist_error": null,
+      "leader": "rb-2bab105530f4-1",
+      "term": 1,
+      "last_applied": 6,
+      "last_log_index": 6,
+      "members": [
+        {
+          "name": "rb-2bab105530f4-1",
+          "voter": true
+        }
+      ],
+      "council_size": null,
+      "retired_identities": {
+        "count": 0,
+        "limit": 65536
+      }
+    }
+  ]
+}
