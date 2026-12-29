@@ -411,6 +411,20 @@ pub enum RaftRequest {
     /// The state machine admits a request against desired state, and an
     /// activation places the replica on its target in the same entry.
     Move(Box<crate::moves::MoveChange>),
+    /// Record a recovery rehearsal's start or end (#632). Refused for an
+    /// app the council doesn't hold, a start without a live test lease for
+    /// its scratch namespace, a change to one that ended, and a pass whose
+    /// cleanup isn't confirmed.
+    Rehearsal(Box<crate::rehearsal::RehearsalRecord>),
+    /// Assign, record a cut of, lose or clear an app's standby copy
+    /// (#2114). The leader writes all but a clear, which follows the app's
+    /// spec; the state machine admits each against desired state.
+    Standby(Box<crate::standby::StandbyChange>),
+    /// Fail a standby-protected replica over onto its standby's newest cut
+    /// (#2114): its epoch, its placement, a move record already activated
+    /// and the standby record's hand-over, all in this one entry. The state
+    /// machine admits it against desired state.
+    Failover(Box<crate::standby::failover::FailoverChange>),
     /// Finish an OS rollout: archive it to history and clear the slot.
     OsRolloutClear { rollout_id: String },
     /// Cordon a node for `reason`, set by `set_by` at `set_at_unix_ms`
@@ -475,6 +489,10 @@ pub enum RaftRequest {
     CouncilSize {
         voters: crate::council::selection::CouncilSize,
     },
+    /// End these recovery holds (#3309): each node has run its app since
+    /// the recovery, so it holds the volume, or is no longer the app's
+    /// home. The leader proposes it; applying only removes pairs.
+    VolumeHoldsReleased { pairs: Vec<(AppId, NodeId)> },
     /// Replace the set of fixed-size apps the leader's scheduling pass placed
     /// only part of, each with how many and why (#702). Proposed only when
     /// the set changes, like `QuotaBlocked`.
@@ -783,6 +801,12 @@ pub enum RaftRequest {
     RolloutsAdvanced {
         advances: Vec<crate::meat::deploy_types::RolloutAdvance>,
     },
+    /// The leader has held every writer-lease grant for
+    /// [`crate::moves::writer_lease::RECOVERY_GRANT_HOLD`] since it took
+    /// over the council that recovery `recovery_epoch` started (#3285).
+    /// Clears [`DesiredState::recovered_council`] only if it's still that
+    /// recovery's: one written for an older recovery changes nothing.
+    RecoveryGrantHoldServed { recovery_epoch: u64 },
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -1002,6 +1026,13 @@ pub struct DesiredState {
     /// next apply of the app clears them.
     #[serde(default)]
     pub stopped_apps: std::collections::BTreeSet<AppId>,
+    /// The managed-volume apps a council recovery holds, each with a node
+    /// that held its data (#3309). That node starts the app only on volumes
+    /// it already has, so a home that came back by name on an empty disk
+    /// doesn't serve an empty volume. `relish stop` and deleting the app
+    /// lift the hold, and the leader ends it once the node runs the app or
+    /// the app leaves that node.
+    pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
     /// The nodes each app's replicas were last placed on, kept after a stop
     /// empties its placements. A managed volume lives on its node, so an app
     /// that starts again goes back to where its data is.
@@ -1153,6 +1184,15 @@ pub struct DesiredState {
     /// and each moved replica's ownership epoch. No serde default: a
     /// snapshot that lost it would forget which node may run a replica.
     pub moves: crate::moves::Moves,
+    /// Recovery rehearsals (#632): each app's last few, newest first. No
+    /// serde default: a snapshot that lost them would forget the evidence
+    /// that the app's archives restore.
+    pub rehearsals: crate::rehearsal::Rehearsals,
+    /// Standby copies (#2114): which node holds each standby-protected
+    /// app's copy, and the newest complete cut it holds. No serde default:
+    /// a snapshot that lost it would forget how old every copy is, and a
+    /// failover could start from a cut it can't vouch for.
+    pub standbys: crate::standby::Standbys,
     /// Durable ownership of the single cluster-wide node-chaos slot.
     pub node_fault_reservations: crate::smoker::reservation::NodeFaultReservations,
     /// How many voters the council grows to, when the cluster was created
@@ -1160,6 +1200,15 @@ pub struct DesiredState {
     /// `None` keeps the reconciler's default cap of seven.
     #[serde(default)]
     pub council_size: Option<crate::council::selection::CouncilSize>,
+    /// The recovery that started this council, while its leader still
+    /// holds writer-lease grants (#3285). Set by every recovery, from a
+    /// backup or a voter's own directory, `--force` or not: the lost
+    /// council's grants aren't in the restored state, so a lease it gave
+    /// the node it promoted may still run. A leader grants no writer lease
+    /// until it has led for one lease plus the margin, then clears this
+    /// with [`RaftRequest::RecoveryGrantHoldServed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_council: Option<crate::moves::writer_lease::RecoveredCouncil>,
     /// Log position of the last applied entry.
     pub last_applied_log: Option<openraft::LogId<u64>>,
     /// Last known membership configuration.
@@ -1270,10 +1319,20 @@ impl DesiredState {
     pub fn enter_recovery_epoch(&mut self, floor: u64) {
         self.recovery_epoch = self.recovery_epoch.max(floor).saturating_add(1);
         self.recovery_id = Some(RecoveryId::random());
+        self.recovered_council = Some(crate::moves::writer_lease::RecoveredCouncil {
+            recovery_epoch: self.recovery_epoch,
+            at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                }),
+        });
         self.last_applied_log = None;
         self.last_membership = StoredMembership::default();
         self.endpoint_withdrawals
             .enter_recovery_epoch(self.recovery_epoch);
+        // Nobody yet knows which homes still have their disks (#3309).
+        self.volume_holds = crate::cluster::volume_hold::recovery_holds(self);
     }
 }
 

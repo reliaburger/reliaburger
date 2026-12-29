@@ -1042,6 +1042,14 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             format!("relish metrics {app} --by-load{namespace_flag}"),
             "p50 and p99 per request-rate band: the rate at which latency takes off",
         ),
+        // #631: what losing each node does to it, and why.
+        // `inspect` has no namespace flag: it shows every namespace's app of
+        // that name.
+        "resilience-goal-unmet" => (
+            format!("relish inspect {app}"),
+            "what losing each node it runs on would do: whether it keeps serving, whether the \
+             survivors take its replacements, and why not",
+        ),
         "rollout-failed" | "rollout-waiting" | "rollout-waiting-for-drain" | "deploy-stuck" => (
             format!("relish agent timeline --app {app}{namespace_flag}"),
             "the deploys and events that led here",
@@ -1238,7 +1246,10 @@ fn rank(id: &str) -> Rank {
         | "cert-expiring"
         | "environment-overrides-context"
         | "gitops-local-config"
-        | "gitops-plaintext-secret" => Rank::Advisory,
+        | "gitops-plaintext-secret"
+        // A goal that doesn't hold is true however healthy the app is now
+        // (#631): it never outranks what's broken.
+        | "resilience-goal-unmet" => Rank::Advisory,
         _ => Rank::Other,
     }
 }
@@ -1492,6 +1503,7 @@ mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -1502,6 +1514,9 @@ mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 
@@ -1566,6 +1581,7 @@ mod tests {
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
                 move_fence: available(Vec::new()),
+                archiving_nodes: available(Vec::new()),
                 certificates: available(Vec::new()),
                 registry: available(Vec::new()),
                 tokens: available(Vec::new()),
@@ -1580,6 +1596,7 @@ mod tests {
                 backups: available(Vec::new()),
                 job_waits: available(Vec::new()),
                 cordons: available(Vec::new()),
+                resilience: available(Default::default()),
                 moves: available(Vec::new()),
             },
             applications: ApplicationEvidence {
@@ -2436,6 +2453,12 @@ mod tests {
             Some("relish nodes --unhealthy")
         );
         assert_eq!(step("registry-needs-mtls", "registry"), None);
+        // #631: an unmet goal is advice, and inspect shows each loss.
+        assert_eq!(
+            step("resilience-goal-unmet", "app.web/shop").as_deref(),
+            Some("relish inspect web")
+        );
+        assert_eq!(rank("resilience-goal-unmet"), Rank::Advisory);
         // #656: a drain's finding is answered by the drain's own status.
         // #659: and so are the findings about the cold moves it waits on.
         for id in [
@@ -2948,6 +2971,7 @@ mod tests {
             unanswered: vec!["gym-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -2958,6 +2982,9 @@ mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
+            last_rehearsal: None,
         }
     }
 

@@ -18,7 +18,7 @@ use super::process_owner::{self, OwnerPhase, OwnerRecord, ProcessLaunch, remove_
 use super::{InstanceId, OrphanOutcome, OrphanStop};
 use crate::durable::validate_directory;
 use crate::file_lock::{FileLock, FileLockError};
-use crate::moves::writer_lease::WriterLease;
+use crate::moves::writer_lease::{LeasedStart, WriterLease};
 
 /// How long Bun waits on an owner's exec socket for the answer.
 ///
@@ -655,7 +655,7 @@ impl ProcessControl {
     pub(crate) async fn start_leased(
         &self,
         id: &InstanceId,
-        writer_lease: Option<WriterLease>,
+        writer_lease: Option<LeasedStart>,
     ) -> io::Result<OwnerRecord> {
         // Cancellation can leave a blocking mutation queued behind another
         // operation. Bind its authority before queueing that mutation, so it
@@ -687,7 +687,7 @@ impl ProcessControl {
             }
             let writer_lease = match writer_lease {
                 Some(lease) => Some(lease),
-                None if record.launch.spec.writer_lease => Some(book_lease(&id)?),
+                None if record.launch.spec.writer_lease => Some(book_lease(&id)?.into()),
                 None => None,
             };
             let output = OpenOptions::new()
@@ -702,8 +702,8 @@ impl ProcessControl {
                 .arg(&directory)
                 .arg("--generation")
                 .arg(&record.nonce);
-            if let Some(lease) = writer_lease {
-                owner.args(process_owner::lease_arguments(lease));
+            if let Some(start) = &writer_lease {
+                owner.args(process_owner::lease_arguments(start));
             }
             let mut child = owner
                 .process_group(0)
@@ -783,6 +783,7 @@ impl ProcessControl {
                     "action": "lease",
                     "epoch": lease.epoch,
                     "expires_ns": lease.expires_ns,
+                    "recovery_epoch": lease.recovery_epoch,
                 }),
             )
         })
@@ -2569,25 +2570,52 @@ mod tests {
     }
 
     /// A workload that exits 7 on SIGTERM, so a test can tell a graceful
-    /// stop from a kill.
-    const GRACEFUL: &[&str] = &[
-        "sh",
-        "-c",
-        "trap 'exit 7' TERM; while :; do sleep 0.01; done",
-    ];
+    /// stop from a kill. Once its trap is set it creates the file named by
+    /// its first argument: a SIGTERM before then takes the default action
+    /// and kills the shell, which a slow, loaded host made a flake.
+    const GRACEFUL: &str = "trap 'exit 7' TERM; : > \"$1\"; while :; do sleep 0.01; done";
+
+    /// [`orphaned_launch_of`] running [`GRACEFUL`], returned once its trap
+    /// is set. `scratch` holds the file that says so.
+    async fn graceful_orphaned_launch(
+        control: &ProcessControl,
+        id: &InstanceId,
+        cgroups_path: Option<&str>,
+        scratch: &Path,
+    ) -> std::process::Child {
+        let ready = scratch.join(format!("{}.trapped", id.0));
+        let ready_argument = ready.to_str().unwrap();
+        let mut workload = orphaned_launch_of(
+            control,
+            id,
+            cgroups_path,
+            &["sh", "-c", GRACEFUL, "sh", ready_argument],
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !tokio::fs::try_exists(&ready).await.unwrap_or(false) {
+            if tokio::time::Instant::now() >= deadline {
+                let _ = workload.kill();
+                let _ = workload.wait();
+                panic!("the workload never set its TERM trap");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        workload
+    }
 
     /// A graceful look gives an orphan its stop signal and time to use it,
     /// as an ordinary stop would; a database run as a host app shuts down
     /// cleanly rather than crashing (#3086).
     #[tokio::test]
     async fn an_orphan_gets_its_stop_signal_and_exits_cleanly() {
-        let (control, _root, mount) = stand_in_control();
+        let (control, root, mount) = stand_in_control();
         let id = InstanceId("default__graceful-0".into());
-        let workload = orphaned_launch_of(
+        let workload = graceful_orphaned_launch(
             &control,
             &id,
             Some("/reliaburger/default/graceful/0"),
-            GRACEFUL,
+            root.path(),
         )
         .await;
         let pid = workload.id();
@@ -2605,13 +2633,13 @@ mod tests {
     /// A forced kill of an orphan doesn't wait for a grace (#3086).
     #[tokio::test]
     async fn a_forced_kill_of_an_orphan_skips_its_stop_signal() {
-        let (control, _root, mount) = stand_in_control();
+        let (control, root, mount) = stand_in_control();
         let id = InstanceId("default__forced-0".into());
-        let workload = orphaned_launch_of(
+        let workload = graceful_orphaned_launch(
             &control,
             &id,
             Some("/reliaburger/default/forced/0"),
-            GRACEFUL,
+            root.path(),
         )
         .await;
         let pid = workload.id();
@@ -2664,13 +2692,13 @@ mod tests {
     /// review, R2-1); only `cgroup.kill`, which needs no list, may stop it.
     #[tokio::test]
     async fn a_cgroup_that_never_reports_frozen_gets_no_member_signal() {
-        let (control, _root, mount) = stand_in_control();
+        let (control, root, mount) = stand_in_control();
         let id = InstanceId("default__thawed-0".into());
-        let mut workload = orphaned_launch_of(
+        let mut workload = graceful_orphaned_launch(
             &control,
             &id,
             Some("/reliaburger/default/thawed/0"),
-            GRACEFUL,
+            root.path(),
         )
         .await;
         let pid = workload.id();

@@ -707,6 +707,20 @@ pub struct CrlEntry {
 // Cluster security state
 // ---------------------------------------------------------------------------
 
+/// Serials the council hands out stay below this. Recovery identities take
+/// theirs at random from `[ORDINARY_SERIAL_LIMIT, 2^63)` (#3308), and the CRL
+/// entry that records one's use is keyed by that serial alone, so an
+/// ordinary certificate must never be given one there. The counter starts
+/// near 1 and moves by one per certificate, so it would take 2^62
+/// certificates to get here; the check is for a corrupted or hand-edited
+/// state.
+pub const ORDINARY_SERIAL_LIMIT: u64 = 1 << 62;
+
+/// The counter reached [`ORDINARY_SERIAL_LIMIT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the council has handed out every certificate serial below 2^62")]
+pub struct SerialSpaceExhausted;
+
 /// The full security state stored in Raft.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SecurityState {
@@ -879,11 +893,15 @@ impl SecurityState {
         self.active_age_keypair(&AgeKeyScope::Namespace(namespace.to_string()))
     }
 
-    /// Allocate the next serial number.
-    pub fn next_serial(&mut self) -> SerialNumber {
+    /// Allocate the next serial number, refusing one at or above
+    /// [`ORDINARY_SERIAL_LIMIT`].
+    pub fn next_serial(&mut self) -> Result<SerialNumber, SerialSpaceExhausted> {
+        if self.next_serial >= ORDINARY_SERIAL_LIMIT {
+            return Err(SerialSpaceExhausted);
+        }
         let serial = SerialNumber(self.next_serial);
         self.next_serial += 1;
-        serial
+        Ok(serial)
     }
 }
 
@@ -1105,9 +1123,23 @@ mod tests {
     #[test]
     fn security_state_next_serial_increments() {
         let mut state = SecurityState::default();
-        assert_eq!(state.next_serial(), SerialNumber(0));
-        assert_eq!(state.next_serial(), SerialNumber(1));
-        assert_eq!(state.next_serial(), SerialNumber(2));
+        assert_eq!(state.next_serial(), Ok(SerialNumber(0)));
+        assert_eq!(state.next_serial(), Ok(SerialNumber(1)));
+        assert_eq!(state.next_serial(), Ok(SerialNumber(2)));
+    }
+
+    #[test]
+    fn next_serial_stops_below_the_recovery_serial_range() {
+        let mut state = SecurityState {
+            next_serial: ORDINARY_SERIAL_LIMIT - 1,
+            ..SecurityState::default()
+        };
+        assert_eq!(
+            state.next_serial(),
+            Ok(SerialNumber(ORDINARY_SERIAL_LIMIT - 1))
+        );
+        assert_eq!(state.next_serial(), Err(SerialSpaceExhausted));
+        assert_eq!(state.next_serial, ORDINARY_SERIAL_LIMIT);
     }
 
     #[test]

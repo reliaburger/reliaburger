@@ -14,6 +14,10 @@ use crate::grill::btrfs::VolumeBackend;
 struct OwnedVolume {
     backend: VolumeBackend,
     ready: bool,
+    /// A rehearsal's copy (#632): its archive has been unpacked into the
+    /// volume and synced, so a restart never fills it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seeded: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -308,6 +312,7 @@ pub(super) fn prepare(
             OwnedVolume {
                 backend,
                 ready: false,
+                seeded: false,
             },
         );
         persist(&root, &journal)?;
@@ -393,6 +398,61 @@ pub(super) fn prepare(
         }
     }
     Ok(())
+}
+
+/// The host paths of `namespace/app`'s owned volumes that are provisioned
+/// and not yet filled from an archive, by mount path (#632). Called off
+/// the runtime, after [`prepare`].
+pub(super) fn unseeded(
+    manager: &VolumeManager,
+    namespace: &str,
+    app: &str,
+) -> Result<Vec<(PathBuf, PathBuf)>, VolumeError> {
+    validate_names(namespace, app)?;
+    let root = manager.volumes_dir.canonicalize()?;
+    let Some(journal) = load(&root, namespace, app)? else {
+        return Err(refuse("test storage isn't provisioned"));
+    };
+    if journal.retiring {
+        return Err(refuse("test storage retirement is pending"));
+    }
+    let mut unseeded = Vec::new();
+    for (mount, owned) in &journal.volumes {
+        if !owned.ready || owned.seeded {
+            continue;
+        }
+        let path = root.join(namespace).join(app).join(relative_mount(mount)?);
+        checked_path(&root, &path)?;
+        unseeded.push((mount.clone(), path));
+    }
+    Ok(unseeded)
+}
+
+/// Record that `mount`'s archive is unpacked and synced (#632). Called off
+/// the runtime.
+pub(super) fn mark_seeded(
+    manager: &VolumeManager,
+    namespace: &str,
+    app: &str,
+    mount: &Path,
+) -> Result<(), VolumeError> {
+    validate_names(namespace, app)?;
+    let root = manager.volumes_dir.canonicalize()?;
+    let Some(mut journal) = load(&root, namespace, app)? else {
+        return Err(refuse("test storage isn't provisioned"));
+    };
+    let owned = journal
+        .volumes
+        .get_mut(mount)
+        .filter(|owned| owned.ready)
+        .ok_or_else(|| {
+            refuse(format!(
+                "{} isn't a provisioned test volume",
+                mount.display()
+            ))
+        })?;
+    owned.seeded = true;
+    persist(&root, &journal)
 }
 
 /// Commands run only in spawn_blocking; all writes retain their durable intent.

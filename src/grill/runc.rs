@@ -963,6 +963,14 @@ impl super::Grill for RuncGrill {
         !self.rootless
     }
 
+    /// Rootful runc's guardian kills a leased container's cgroup when its
+    /// owner dies (#3269). Rootless runc clears the cgroup path, so nothing
+    /// could kill the container, which would outlive its owner and run
+    /// past its lease (#3284).
+    fn enforces_writer_lease(&self) -> bool {
+        !self.rootless
+    }
+
     async fn adopt(
         &self,
         instance: &InstanceId,
@@ -1317,6 +1325,26 @@ mod tests {
             .await
             .unwrap();
         assert!(!leftover.exists());
+    }
+
+    /// #3284: rootless runc has no cgroup the guardian can kill when a
+    /// container's owner dies, so it can't run an app with a standby;
+    /// rootful runc can.
+    #[test]
+    fn only_rootful_runc_enforces_a_writer_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grill = |rootless| {
+            RuncGrill::new(
+                tmp.path().join(format!("bundles-{rootless}")),
+                pinned_image_store(tmp.path()),
+                rootless,
+                tmp.path().join(format!("state-{rootless}")),
+                test_owner(),
+            )
+            .unwrap()
+        };
+        assert!(grill(false).enforces_writer_lease());
+        assert!(!grill(true).enforces_writer_lease());
     }
 
     #[tokio::test]
@@ -2372,14 +2400,14 @@ mod tests {
     }
 
     /// Start `app` (replica 0 in `default`) as a container under a writer
-    /// lease that runs out 13 s from now, drop the grill as a dead Bun
-    /// would, and return when its owner was first seen to have stopped it,
-    /// the lease's expiry, and a grill to inspect what's left (#2114).
-    async fn leased_container_left_to_its_owner(
+    /// lease that runs out `seconds` from now, refused first without one
+    /// (#2114). Its command line carries `{app}-marker`.
+    async fn start_leased_container(
         tmp: &std::path::Path,
         app: &str,
         script: &str,
-    ) -> (u64, u64, RuncGrill, InstanceId, KillOnDrop) {
+        seconds: u64,
+    ) -> (RuncGrill, InstanceId, u64, KillOnDrop) {
         use crate::moves::writer_lease::{LEASE, book};
         let id = InstanceId(format!("default__{app}-0"));
         remove_test_network(&id);
@@ -2392,6 +2420,9 @@ mod tests {
             ),
         );
         spec.writer_lease = true;
+        // A cgroup of its own, as Bun gives every container: the one the
+        // owner's guardian empties if the owner dies (#3269).
+        spec.linux.cgroups_path = Some(format!("/reliaburger/test-lease/{}", id.0));
         let kill = KillOnDrop {
             grill: grill.clone(),
             id: id.clone(),
@@ -2406,10 +2437,246 @@ mod tests {
         book().place(&[(replica.clone(), 0)].into_iter().collect(), now);
         let refused = grill.start(&id).await.unwrap_err().to_string();
         assert!(refused.contains("standby-protected"), "{refused}");
-        let sent = (now + 13_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
+        let sent = (now + seconds * 1_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
         let expires = book().grant(&replica, 0, sent).unwrap().expires_ns;
         grill.start(&id).await.unwrap();
         assert_eq!(grill.state(&id).await.ok(), Some(ContainerState::Running));
+        (grill, id, expires, kill)
+    }
+
+    /// The PID of the process whose command line is `runc ... run ...`
+    /// for `id`, and its parent's: the launcher's workload owner.
+    fn runc_launcher_and_owner(id: &InstanceId) -> (i32, i32) {
+        let mut seen = Vec::new();
+        for entry in std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+        {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            // Each argument ends with a NUL, so the split ends with an
+            // empty one.
+            let args: Vec<String> = cmdline
+                .split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            if args.iter().any(|arg| arg.contains(&id.0)) {
+                seen.push(args.join(" "));
+            }
+            let is_launcher = args.iter().any(|arg| arg == "run")
+                && args.iter().any(|arg| arg == "--bundle")
+                && args.last() == Some(&id.0);
+            if !is_launcher {
+                continue;
+            }
+            let stat = std::fs::read_to_string(entry.path().join("stat")).unwrap();
+            let parent = stat
+                .rsplit_once(") ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            return (pid, parent);
+        }
+        panic!("no runc launcher for {id} among {seen:#?}");
+    }
+
+    /// The owner's guardian (#3269): its child with the owner's own command
+    /// line, since it's a fork that never execs.
+    fn guardian_of(owner: i32) -> Option<i32> {
+        let cmdline = |pid: i32| std::fs::read(format!("/proc/{pid}/cmdline")).ok();
+        let own = cmdline(owner)?;
+        std::fs::read_to_string(format!("/proc/{owner}/task/{owner}/children"))
+            .ok()?
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .find(|pid| cmdline(*pid).as_ref() == Some(&own))
+    }
+
+    /// Wait up to 10 s for every process carrying `marker` to be gone, and
+    /// require that before `expires`.
+    async fn all_gone_before(marker: &str, expires: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !processes_marked(marker).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("container processes left: {:?}", processes_marked(marker)));
+        assert!(
+            crate::onion::lease::boot_clock_ns() < expires,
+            "gone only after the lease ran out"
+        );
+    }
+
+    /// Review of #3277: the guardian is itself a process something can
+    /// kill. Its owner forks another at once, in the root cgroup, and the
+    /// container still dies with the owner after that.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_container_keeps_its_fence_when_its_guardian_dies() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, expires, _kill) = start_leased_container(
+            tmp.path(),
+            "guardian-death",
+            "trap '' TERM; while :; do sleep 0.1; done",
+            30,
+        )
+        .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (_, owner) = runc_launcher_and_owner(&id);
+        let first = guardian_of(owner).expect("a leased container's owner has a guardian");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(first),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(next) = guardian_of(owner).filter(|pid| *pid != first) {
+                    return next;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the owner never replaced its guardian");
+        let cgroup = std::fs::read_to_string(format!("/proc/{second}/cgroup")).unwrap();
+        assert_eq!(
+            cgroup.trim(),
+            "0::/",
+            "the new guardian left its owner's cgroup"
+        );
+        assert!(!processes_marked("guardian-death-marker").is_empty());
+        drop(grill);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(owner),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        all_gone_before("guardian-death-marker", expires).await;
+    }
+
+    /// Review of #3277: the owner sits in Bun's unit's cgroup, which can be
+    /// killed as a unit (`systemctl kill`, `memory.oom.group`). The guardian
+    /// lives in the root cgroup, so it outlives such a kill and fences the
+    /// container. The test moves the owner into a cgroup of its own, with
+    /// its guardian if the guardian shares the owner's cgroup, so killing
+    /// it is the unit's kill without killing the test.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_container_dies_when_its_owners_cgroup_is_killed() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, expires, _kill) = start_leased_container(
+            tmp.path(),
+            "owner-cgroup",
+            "trap '' TERM; while :; do sleep 0.1; done",
+            30,
+        )
+        .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (_, owner) = runc_launcher_and_owner(&id);
+        let cgroup_of =
+            |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let guardian = guardian_of(owner).expect("a leased container's owner has a guardian");
+        let shares_the_owners_cgroup = cgroup_of(guardian) == cgroup_of(owner);
+        let unit = std::path::PathBuf::from(format!(
+            "/sys/fs/cgroup/rbtest-owner-unit-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&unit).unwrap();
+        std::fs::write(unit.join("cgroup.procs"), owner.to_string()).unwrap();
+        if shares_the_owners_cgroup {
+            std::fs::write(unit.join("cgroup.procs"), guardian.to_string()).unwrap();
+        }
+        drop(grill);
+        std::fs::write(unit.join("cgroup.kill"), "1").unwrap();
+        all_gone_before("owner-cgroup-marker", expires).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::remove_dir(&unit).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the owner's cgroup never emptied"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// #3269: the owner of a leased container dies (the OOM killer, say)
+    /// while Bun is gone. Nothing is left to stop the container before its
+    /// lease runs out, so it must go with its owner: every one of its
+    /// processes gone before the lease is.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_container_under_a_writer_lease_dies_with_its_owner() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, expires, _kill) = start_leased_container(
+            tmp.path(),
+            "owner-death",
+            "trap '' TERM; while :; do sleep 0.1; done",
+            30,
+        )
+        .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        assert!(!processes_marked("owner-death-marker").is_empty());
+        let (_, owner) = runc_launcher_and_owner(&id);
+        // Bun goes away, then the owner dies without a word.
+        drop(grill);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(owner),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !processes_marked("owner-death-marker").is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let left: Vec<String> = processes_marked("owner-death-marker")
+                .into_iter()
+                .map(|pid| {
+                    let cgroup =
+                        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+                    format!("{pid} in {}", cgroup.trim())
+                })
+                .collect();
+            panic!(
+                "container processes outlived their owner: {left:?}; still naming it: {:?}",
+                processes_marked(&id.0)
+            )
+        });
+        assert!(
+            crate::onion::lease::boot_clock_ns() < expires,
+            "gone only after the lease ran out"
+        );
+    }
+
+    /// Start `app` (replica 0 in `default`) as a container under a writer
+    /// lease that runs out 13 s from now, drop the grill as a dead Bun
+    /// would, and return when its owner was first seen to have stopped it,
+    /// the lease's expiry, and a grill to inspect what's left (#2114).
+    async fn leased_container_left_to_its_owner(
+        tmp: &std::path::Path,
+        app: &str,
+        script: &str,
+    ) -> (u64, u64, RuncGrill, InstanceId, KillOnDrop) {
+        let (grill, id, expires, kill) = start_leased_container(tmp, app, script, 13).await;
         // Bun goes away: only the owner is left to stop it.
         let observer = grill.clone();
         drop(grill);
@@ -3720,6 +3987,130 @@ mod tests {
             opened.output
         );
         assert_eq!(control.output.trim(), "opened", "{}", control.output);
+    }
+
+    /// #3336: a host-path volume is mounted `nosuid,nodev` too, so a
+    /// setuid binary or a device node in the operator's directory gives the
+    /// app nothing. `holds_devices = true` keeps both flags off for a directory
+    /// that really holds devices: there the device opens. (A setuid binary
+    /// still runs as the app's user, because of `noNewPrivileges`.) A
+    /// host-path config file is always `nosuid,nodev`: a device node swapped
+    /// in for it can't be opened, whatever its volume says.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        for (ordinal, holds_devices) in [(0, false), (1, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            // /tmp may be a nodev tmpfs, whose flags a container's mount
+            // namespace can't clear; /var/tmp sits on the root filesystem.
+            let host = tempfile::tempdir_in("/var/tmp").unwrap();
+            std::fs::set_permissions(host.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let world_writable_null = |path: &std::path::Path| {
+                nix::sys::stat::mknod(
+                    path,
+                    nix::sys::stat::SFlag::S_IFCHR,
+                    nix::sys::stat::Mode::from_bits_truncate(0o666),
+                    nix::sys::stat::makedev(1, 3),
+                )
+                .unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            };
+            // A config file's source must exist before the container is
+            // built; the volume's contents are planted once it runs.
+            let config_files = tempfile::tempdir_in("/var/tmp").unwrap();
+            std::fs::set_permissions(config_files.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let config_source = config_files.path().join("burger.conf");
+            world_writable_null(&config_source);
+            let id = InstanceId(format!("default__hostpath-{ordinal}"));
+            remove_test_network(&id);
+            let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+            // Debian's `id` reports the effective uid; see the managed test.
+            let (grill, spec) = image_app(
+                tmp.path(),
+                &id,
+                &format!(
+                    "image = \"{REDIS_IMAGE}\"\nrun_as_user = 999\nrun_as_group = 999\n\
+                     command = [\"sleep\", \"361{ordinal}\"]\n[[volumes]]\npath = \"/data\"\n\
+                     source = {:?}\nholds_devices = {holds_devices}\n\
+                     [[config_file]]\npath = \"/etc/burger.conf\"\nsource = {:?}\n",
+                    host.path().to_str().unwrap(),
+                    config_source.to_str().unwrap()
+                ),
+            );
+            grill.create(&id, &spec).await.unwrap();
+            grill.start(&id).await.unwrap();
+            let target = container_process(format!("sleep\x00361{ordinal}\x00").as_bytes());
+
+            let planted = host.path().join("id");
+            std::fs::copy(format!("/proc/{target}/root/usr/bin/id"), &planted).unwrap();
+            let root = crate::grill::userns::HOST_ID_BASE;
+            std::os::unix::fs::chown(&planted, Some(root), Some(root)).unwrap();
+            std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o4755)).unwrap();
+            world_writable_null(&host.path().join("null"));
+
+            let run = |command: &[&str]| {
+                let argv: Vec<String> = command.iter().map(|part| part.to_string()).collect();
+                let grill = &grill;
+                let id = &id;
+                async move { grill.exec(id, &argv).await.unwrap() }
+            };
+            let euid = run(&["/data/id", "-u"]).await;
+            let opened = run(&["sh", "-c", "echo burger > /data/null && echo opened"]).await;
+            let mounted = run(&["grep", " /data ", "/proc/self/mounts"]).await;
+            let config = run(&["sh", "-c", "cat /etc/burger.conf && echo opened"]).await;
+            let config_mounted = run(&["grep", " /etc/burger.conf ", "/proc/self/mounts"]).await;
+            grill.kill(&id).await.unwrap();
+
+            assert_ne!(
+                config.exit_code, 0,
+                "the config file's device opened: {}; it's mounted {}",
+                config.output, config_mounted.output
+            );
+            assert!(
+                config.output.contains("denied"),
+                "refused by nodev, not something else: {}",
+                config.output
+            );
+
+            assert_eq!(euid.exit_code, 0, "{}", euid.output);
+            assert_eq!(euid.output.trim(), "999", "the setuid bit took effect");
+            let flags: Vec<&str> = mounted
+                .output
+                .split_whitespace()
+                .nth(3)
+                .unwrap_or_else(|| panic!("no /data mount: {}", mounted.output))
+                .split(',')
+                .collect();
+            if holds_devices {
+                assert_eq!(opened.output.trim(), "opened", "{}", opened.output);
+                assert!(
+                    !flags.contains(&"nodev") && !flags.contains(&"nosuid"),
+                    "{}",
+                    mounted.output
+                );
+            } else {
+                assert_ne!(
+                    opened.exit_code, 0,
+                    "the device opened: {}; /data is {}",
+                    opened.output, mounted.output
+                );
+                assert!(
+                    opened.output.contains("denied"),
+                    "refused by nodev, not something else: {}",
+                    opened.output
+                );
+                assert!(
+                    flags.contains(&"nodev") && flags.contains(&"nosuid"),
+                    "{}",
+                    mounted.output
+                );
+            }
+        }
     }
 
     /// The capabilities a container can't use whatever it holds: the kernel

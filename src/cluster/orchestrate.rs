@@ -209,6 +209,9 @@ pub struct NodeAssignment {
     /// placement, and follows a scale change only of the version it runs.
     #[serde(default)]
     pub held: bool,
+    /// A council recovery holds the app on this node (#3309): start it only
+    /// on managed volumes the node already has, never on new, empty ones.
+    pub existing_volumes_only: bool,
 }
 
 /// An ingress route distributed to every node, including nodes without replicas.
@@ -282,6 +285,11 @@ pub struct NodeAssignments {
     /// council it has.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub move_generation: String,
+    /// The standbys this node takes part in, as home or standby (#2114).
+    pub standbys: Vec<crate::standby::node::StandbyOrder>,
+    /// Which received copies must stay wherever they are, and the
+    /// standbys this node is the home of, lost ones included (#2114).
+    pub standby_standing: crate::standby::node::StandbyStanding,
 }
 
 /// How the leader's scheduling loop is configured.
@@ -366,6 +374,8 @@ pub fn spawn_leader_scheduler(
         // The rollout records this leader has seen committed, which it turns
         // into events (#3076). A new leader's first read is its baseline.
         let mut rollout_observer = super::rollout::RolloutObserver::default();
+        // The resilience assessment in flight, if any (#631).
+        let assessing = super::resilience::InFlight::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         'tick: loop {
             let capacity_request = tokio::select! {
@@ -733,6 +743,27 @@ pub fn spawn_leader_scheduler(
                         let _ = request.response.send(fit);
                         continue 'tick;
                     }
+                    Some(super::capacity::SchedulerRequest::Resilience(request)) => {
+                        // Copied out of the watch in one statement: never
+                        // hold its borrow (CLAUDE.md, #1273).
+                        let voters = council_voters(&council.metrics().borrow());
+                        let stale = stale_for_assessment(&members, &pass_members, &cache);
+                        // One what-if pass per node and failure domain is
+                        // CPU work, so it runs off the runtime and this tick
+                        // goes on to the next. A question asked while one
+                        // runs waits for that one.
+                        let inputs = super::resilience::Inputs {
+                            cache,
+                            desired,
+                            members: pass_members,
+                            dns_required,
+                            voters,
+                            stale,
+                            now_unix_ms: unix_now_ms(),
+                        };
+                        super::resilience::answer(&assessing, request.response, inputs).await;
+                        continue 'tick;
+                    }
                     Some(super::capacity::SchedulerRequest::Admit(request)) => Some(*request),
                     None => None,
                 };
@@ -887,6 +918,14 @@ pub fn spawn_leader_scheduler(
                     }
                     Err(e) => crate::diag!("scheduler: failed to record unschedulable apps: {e}"),
                 }
+            }
+            // A recovery's hold ends once its home runs the app, proving it
+            // has the volume, or the app has left that home (#3309).
+            if let Some(release) =
+                crate::cluster::volume_hold::hold_releases(&desired, &reports.reports)
+                && let Err(e) = council.write_within(SCHEDULER_WRITE_TIMEOUT, release).await
+            {
+                crate::diag!("scheduler: failed to release recovery volume holds: {e}");
             }
         }
     });
@@ -3296,6 +3335,48 @@ fn nodes_in_state(members: &[MembershipSnapshot], state: NodeState) -> HashSet<N
         .collect()
 }
 
+/// The council's voters by node name, from its Raft metrics. During a
+/// membership change openraft's config is joint (old and new voter sets
+/// at once); this takes the union, so an assessment then reads one
+/// majority over both rather than one per set, which is close enough for a
+/// forecast and only lasts while the change commits.
+fn council_voters(
+    metrics: &openraft::RaftMetrics<u64, crate::council::types::CouncilNodeInfo>,
+) -> BTreeSet<String> {
+    let membership = metrics.membership_config.membership();
+    membership
+        .voter_ids()
+        .filter_map(|id| membership.get_node(&id).map(|info| info.name.clone()))
+        .collect()
+}
+
+/// The members a resilience assessment (#631) has no fresh evidence from,
+/// each with why: not alive in gossip, alive with no fresh capacity report,
+/// or not yet heard from. Any one makes the assessment unknown.
+fn stale_for_assessment(
+    members: &[MembershipSnapshot],
+    pass: &PassMembers,
+    cache: &ClusterStateCache,
+) -> Vec<String> {
+    let mut stale: Vec<String> = members
+        .iter()
+        .filter_map(|member| {
+            let node = &member.node_id;
+            if member.state != NodeState::Alive {
+                Some(format!("{node} is {}", member.state))
+            } else if cache.get_node(node).is_none() || pass.lapsed.contains(node) {
+                Some(format!("{node} has no fresh report"))
+            } else if pass.unheard.contains(node) {
+                Some(format!("{node} hasn't said it's ready yet"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    stale.sort();
+    stale
+}
+
 /// Live nodes whose state report is fresh but whose readiness or capability
 /// report this leader hasn't received yet, or whose readiness says they are
 /// still starting (see [`still_starting`]). The three reports travel
@@ -4071,8 +4152,8 @@ fn build_endpoint_catalog(
 /// current commitments — real numbers since the reporting wiring).
 ///
 /// Nodes without a report yet are omitted: scheduling against unknown
-/// capacity is guessing.
-fn build_cluster_cache(
+/// capacity is guessing. The standby loop (#2114) builds the same view.
+pub(crate) fn build_cluster_cache(
     members: &[MembershipSnapshot],
     reports: &AggregatedState,
 ) -> ClusterStateCache {
@@ -4520,6 +4601,9 @@ fn spawn_placement_reconciler_with_io_timeout(
                 _ = tokio::time::sleep(RECONCILE_INTERVAL) => {}
             }
         };
+        // The node's standby copies (#2114): what it pulls as a standby, and
+        // prunes as either side.
+        let mut standby_worker = crate::standby::worker::StandbyWorker::default();
         // The node's move fence (#657), read before the first pass acts:
         // a replica the node gave up must never start again on a poll.
         let mut move_guard = loop {
@@ -4560,6 +4644,9 @@ fn spawn_placement_reconciler_with_io_timeout(
         // Placements already reported as waiting for their allocation, so
         // the wait is logged once rather than every poll.
         let mut awaiting: HashSet<(String, String)> = HashSet::new();
+        // Placements a council recovery holds until their volumes are here
+        // (#3309), logged once each for the same reason.
+        let mut awaiting_volumes: HashSet<(String, String)> = HashSet::new();
         // Protected placements already reported as waiting for their writer
         // lease (#2114), logged once per wait.
         let mut awaiting_lease: HashSet<(String, String)> = HashSet::new();
@@ -4649,10 +4736,12 @@ fn spawn_placement_reconciler_with_io_timeout(
             // in at activation (or leave the replica out), label the old copy
             // as a source (#657, step 2).
             move_guard.carry_volumes(&links, &mut assignments).await;
+
             // The standby-protected replicas the council places here, for
             // the writer lease's renewals (#2114). Only a leader's answer
             // places them: a fresh Bun renews and starts nothing protected
-            // from its checkpoint alone.
+            // from its checkpoint alone. Placed before the standby pass, whose
+            // calls to the home and the leader can each wait out their timeout.
             crate::moves::writer_lease::book().place(
                 &writer_lease_placements(
                     &assignments,
@@ -4660,6 +4749,17 @@ fn spawn_placement_reconciler_with_io_timeout(
                 ),
                 crate::onion::lease::boot_clock_ns(),
             );
+            // Pull the standby cuts that are due, report the whole ones and
+            // prune what the record no longer needs (#2114).
+            standby_worker
+                .pass(
+                    &links,
+                    &assignments.standbys,
+                    &assignments.standby_standing,
+                    &leader_url,
+                    io_timeout,
+                )
+                .await;
 
             // Placements already gone from this node retire before anything
             // deploys: that costs no availability, and a deploy may take
@@ -4728,6 +4828,40 @@ fn spawn_placement_reconciler_with_io_timeout(
                     continue;
                 }
                 awaiting.remove(&key);
+                // After a council recovery this node may be a new machine
+                // under an old name: start the app only on volumes it
+                // already has, never on new, empty ones (#3309).
+                if assignment.existing_volumes_only {
+                    let missing = match move_guard.volumes_dir(&links).await {
+                        Some(volumes_dir) => {
+                            let assignment = assignment.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::cluster::volume_hold::missing_volumes(
+                                    &volumes_dir,
+                                    &assignment,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|error| vec![error.to_string()])
+                        }
+                        None => vec!["this node's volumes directory".to_string()],
+                    };
+                    if !missing.is_empty() {
+                        if awaiting_volumes.insert(key.clone()) {
+                            crate::diag!(
+                                "orchestrator: {}/{} is placed here, but the council was \
+                                 recovered and this node doesn't hold its volume ({}); not \
+                                 starting it on an empty one. Restore it, or `relish stop` it \
+                                 and apply it again to start it empty",
+                                key.0,
+                                key.1,
+                                missing.join(", ")
+                            );
+                        }
+                        continue;
+                    }
+                }
+                awaiting_volumes.remove(&key);
                 // A standby-protected app starts only under a writer lease
                 // the leader granted since this Bun started (#2114). The
                 // renewal loop asks within a second of the placement.
@@ -4976,6 +5110,11 @@ fn node_share_spec(assignment: &NodeAssignment) -> AppSpec {
     spec.ordinals = Some(assignment.ordinals.clone());
     spec.owner = None;
     spec.provenance = None;
+    // A node starts a standby-protected replica under the writer lease
+    // (#2114), so its share says the app is protected; the window is the
+    // leader's, so changing it redeploys nothing.
+    spec.standby = crate::standby::StandbySpec::protection_marker(spec.standby.as_ref());
+    spec.clear_resilience_goals();
     spec
 }
 
@@ -5590,6 +5729,41 @@ async fn deploy_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2114: a node's share says the app is standby-protected (its replica
+    /// starts under the writer lease), so declaring or removing a standby
+    /// redeploys it once; changing the window redeploys nothing.
+    #[test]
+    fn a_nodes_share_says_the_app_is_protected_but_not_its_window() {
+        let spec: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        let mut plain = spec.clone();
+        plain.standby = None;
+        let share = |spec: &AppSpec| {
+            node_share_spec(&NodeAssignment {
+                name: "db".into(),
+                namespace: "default".into(),
+                ordinals: vec![0],
+                spec: spec.clone(),
+                held: false,
+                existing_volumes_only: false,
+            })
+        };
+        assert_ne!(share(&spec), share(&plain));
+        assert_eq!(
+            share(&spec).standby,
+            crate::standby::StandbySpec::protection_marker(spec.standby.as_ref())
+        );
+        let mut wider = spec.clone();
+        wider.standby = Some(crate::standby::StandbySpec {
+            max_loss: "2h".parse().unwrap(),
+            failover: crate::standby::spec::FailoverMode::Auto,
+        });
+        assert_eq!(share(&spec), share(&wider));
+        assert_eq!(share(&plain).standby, None);
+    }
     use crate::reporting::types::{ResourceUsage, StateReport};
     use std::collections::HashMap;
     use std::time::{Instant, SystemTime};
@@ -6051,6 +6225,8 @@ mod tests {
                     volumes: Vec::new(),
                     peer: None,
                     sized: false,
+                    failover_cut: None,
+                    restore: None,
                 }],
                 incoming: vec![],
             },
@@ -6250,11 +6426,28 @@ mod tests {
     fn assigned(name: &str, namespace: &str, toml: &str) -> NodeAssignment {
         NodeAssignment {
             held: false,
+            existing_volumes_only: false,
             name: name.into(),
             namespace: namespace.into(),
             ordinals: vec![0],
             spec: spec_from_toml(toml),
         }
+    }
+
+    /// #631: a node's share of an app leaves its resilience goals out, so
+    /// declaring a goal changes no node's fingerprint and redeploys nothing.
+    #[test]
+    fn a_nodes_share_leaves_the_resilience_goals_out() {
+        let plain = assigned("web", "default", "[app.web]\nimage = \"app:v1\"");
+        let goal = assigned(
+            "web",
+            "default",
+            "[app.web]\nimage = \"app:v1\"\n[app.web.placement]\nsurvive_node_loss = true\nspread_across = \"zone\"",
+        );
+        assert_eq!(
+            serde_json::to_string(&node_share_spec(&plain)).unwrap(),
+            serde_json::to_string(&node_share_spec(&goal)).unwrap()
+        );
     }
 
     /// #2114: a node renews writer leases for exactly the protected
@@ -6406,6 +6599,7 @@ mod tests {
         let leader = ScriptedLeader::serve(NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -6471,6 +6665,7 @@ mod tests {
     async fn a_later_app_waits_for_the_fresher_answer_when_an_earlier_deploy_runs_long() {
         let app = |name: &str, image: &str| NodeAssignment {
             held: false,
+            existing_volumes_only: false,
             name: name.into(),
             namespace: "default".into(),
             ordinals: vec![0],
@@ -6543,6 +6738,7 @@ mod tests {
         let assignment = |ordinals: Vec<u32>| NodeAssignments {
             apps: vec![NodeAssignment {
                 held,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals,
@@ -6800,6 +6996,7 @@ mod tests {
         let leader = ScriptedLeader::serve(NodeAssignments {
             apps: vec![NodeAssignment {
                 held: true,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0, 1],
@@ -7370,6 +7567,7 @@ mod tests {
         let spec = spec_from_toml("[app.web]\nimage = \"app:v1\"\ncommand = [\"sleep\", \"60\"]");
         let assignment = NodeAssignment {
             held: false,
+            existing_volumes_only: false,
             name: "web".into(),
             namespace: "default".into(),
             ordinals: vec![0],
@@ -7479,6 +7677,7 @@ mod tests {
             endpoint_generation: 7,
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -7591,6 +7790,7 @@ mod tests {
             endpoint_generation: 7,
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "web".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -7905,6 +8105,7 @@ mod tests {
         let assignments = NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "broken".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -8014,6 +8215,7 @@ command = ["false"]
         let assignments = NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "writer".into(),
                 namespace: "default".into(),
                 ordinals: vec![0],
@@ -8155,6 +8357,7 @@ image = "busybox:latest"
         let assignments = NodeAssignments {
             apps: vec![NodeAssignment {
                 held: false,
+                existing_volumes_only: false,
                 name: "interrupted".into(),
                 namespace: "rbtest-interrupted".into(),
                 ordinals: vec![0],
@@ -8991,6 +9194,38 @@ image = "web:v1"
         }
     }
 
+    /// #631: the assessment is unknown while any member's evidence is
+    /// missing or stale, and the reason names each one: a suspect node, an
+    /// alive one with no fresh report, and one not heard from yet.
+    #[test]
+    fn an_assessment_names_every_member_it_has_no_fresh_evidence_from() {
+        let mut suspect = member("n3", 9003);
+        suspect.state = NodeState::Suspect;
+        let members = vec![
+            member("n1", 9001),
+            member("n2", 9002),
+            suspect,
+            member("n4", 9004),
+        ];
+        let mut cache = ClusterStateCache::new();
+        for name in ["n1", "n4"] {
+            cache.set_node(sched_node(name, 1000, BTreeMap::new()));
+        }
+        let pass = PassMembers {
+            unheard: HashSet::from([NodeId::new("n4")]),
+            ..PassMembers::default()
+        };
+        assert_eq!(
+            stale_for_assessment(&members, &pass, &cache),
+            [
+                "n2 has no fresh report",
+                "n3 is suspect",
+                "n4 hasn't said it's ready yet"
+            ]
+        );
+        assert!(stale_for_assessment(&members[..1], &pass, &cache).is_empty());
+    }
+
     #[test]
     fn cache_includes_only_alive_nodes_with_reported_capacity() {
         let mut dead = member("dead", 2);
@@ -9084,6 +9319,8 @@ image = "web:v1"
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 shared_network: false,
+                volume_snapshots: false,
+                writer_lease: false,
             },
             egress_enforcement: Vec::new(),
             egress_degraded: false,
@@ -10470,11 +10707,15 @@ image = "web:v1"
                 changed_at_unix_ms: 1,
                 reason: None,
                 stopped_in: None,
+                failover: None,
                 carries_volumes: false,
                 volumes: Vec::new(),
                 imported_bytes: 0,
+                imported_entries: 0,
+                transfer: None,
                 sized_volumes: false,
                 cause: crate::moves::MoveCause::Operator,
+                restore: None,
             },
         );
         assert!(matches!(
@@ -10902,6 +11143,7 @@ image = "web:v1"
             path: "/data".into(),
             source: None,
             size: None,
+            holds_devices: false,
         });
         spec
     }
@@ -11040,6 +11282,7 @@ image = "web:v1"
             scheduled_replicas: 1,
             placements: BTreeMap::from([(kept.clone(), 1)]),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -11050,6 +11293,8 @@ image = "web:v1"
             stopped: false,
             owner: None,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         };
         for node in ["n1", "n2", "n3"] {
             let ownership = volume_ownership(
@@ -11377,9 +11622,13 @@ image = "web:v1"
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
                 imported_bytes: 0,
+                imported_entries: 0,
+                transfer: None,
                 sized_volumes: false,
                 reason: Some("target home is down".into()),
                 stopped_in: Some(crate::moves::MovePhase::ActivationAuthorised),
+                failover: None,
+                restore: None,
             },
         );
         desired.moves.epochs.insert(replica.clone(), 1);
@@ -12010,6 +12259,7 @@ image = "web:v1"
             path: "/data".into(),
             source: Some("/srv/data".into()),
             size: None,
+            holds_devices: false,
         });
         spec
     }
@@ -13534,9 +13784,13 @@ image = "web:v1"
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
                 imported_bytes: 0,
+                imported_entries: 0,
+                transfer: None,
                 sized_volumes: false,
                 reason: None,
                 stopped_in: None,
+                failover: None,
+                restore: None,
             },
         );
         let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));
@@ -15961,6 +16215,7 @@ mod revalidation_in_place {
             path: "/data".into(),
             source: None,
             size: None,
+            holds_devices: false,
         });
         spec
     }

@@ -104,6 +104,16 @@ class Cycle(unittest.TestCase):
         self.assertIn("left=waiting:2 ", drains)
         self.assertIn("a replica still waits for a node that can take it after 1 s (waiting:2: no_room)", drains)
 
+    def test_a_budget_spent_before_the_first_status_still_reads_one(self):
+        # The flake of 28 Dec 2026: with a 1 s budget, a second that began
+        # between the drain's start and the loop's first deadline check left
+        # the loop unrun, so the line said "work still moving" with nothing
+        # left. A budget of 0 spends it every time.
+        stdout, drains = self.cycle([status(waiting=["no_label_match", "no_room"])], stubs="drain_wait_budget=0;")
+        self.assertIn("feature:drain:drain --verdict fail", stdout)
+        self.assertIn("left=waiting:2 ", drains)
+        self.assertIn("a replica still waits for a node that can take it after 0 s (waiting:2: no_room)", drains)
+
     def test_no_fresh_report_keeps_it_waiting(self):
         stdout, drains = self.cycle([status(awaiting=True), status(phase="drained")])
         self.assertIn("left=nothing", drains)
@@ -122,7 +132,8 @@ class Cycle(unittest.TestCase):
         stdout, drains = self.cycle([status(moving=1)], stubs="drain_wait_budget=0;")
         self.assertIn("feature:drain:drain --verdict fail", stdout)
         self.assertIn("done=- uncordoned=", drains)
-        self.assertIn("work still moving after 0 s", drains)
+        self.assertIn("left=moving:1 ", drains)
+        self.assertIn("work still moving after 0 s (moving:1)", drains)
 
     def test_a_drain_that_wont_start_fails(self):
         stdout, drains = self.cycle([status()], DRAIN_START="refused")

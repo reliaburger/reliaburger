@@ -1084,6 +1084,16 @@ outage of every cross-node route that no switch was running in. So the row now s
 many failed requests fell during a switch and how many outside any, and each of the three
 has its own issue.
 
+The 0.4.1 rehearsal soaks found the next layer down (#3221). Three WebSocket closes had
+no roll or fault to explain them. Two were Close 1001s from the drain lane moving soak-ws
+off the node it drained: correct, but the checker only knew about rolls. It reads the
+drain lane's `drain-drains.txt` now, and a Close 1001 during a drain is the drain's. The
+third was a bare EOF in a drain of node 2, followed by a 502: node 2 retired its replica
+without asking the leader whether node 1 had dropped it, which a rolling retirement has
+asked since #1355. Chapter 3 tells that fix. The roll that "didn't drain" never started:
+its `relish apply --wait` failed in five seconds on an unrelated record read, so there
+was no drain to judge. That failure has its own issue (#3270).
+
 ### Who may connect, every five seconds
 
 The first feature to use those files is `network`: namespace isolation with `allow_from`,
@@ -3436,6 +3446,16 @@ the source tree and failing on a bare `reqwest::Client::builder()`, `Client::new
 `reqwest::get()` outside test code. Other tests check the parts a default could undo: a
 server offering `h2` gets `http/1.1`, ring is the installed provider, and a client handed
 the wrong cluster CA is still refused.
+
+Test code may still call `Client::new()`, and that read of the CA bundle cost us a flake
+there. The permission matrix test in `src/bun/api/permission_tests.rs` sends about 1,170
+requests, and it built a fresh client for each one. On a Mac that's 8 µs a client, because
+macOS asks its own trust store only when a certificate needs checking. On Linux each build
+parses the host's whole bundle: 8 ms a client in a debug build, so about 9 s of the test
+went on clients for plain `http://` requests. On CI's coverage run, eight tests at a time on
+a four-CPU runner, the test took 25 to 56 s, and on 29 December it ran out of nextest's
+60 s. The fixture now builds one client and every request shares it. In a Linux VM the
+test went from 8.5 s to 0.36 s; even on a Mac it takes a third of its old time.
 
 Proxies, the other default people worry about, didn't move. Both versions read
 `HTTP_PROXY` and friends from the environment, and neither reads macOS or Windows proxy

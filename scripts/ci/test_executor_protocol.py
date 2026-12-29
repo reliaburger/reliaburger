@@ -127,7 +127,9 @@ class ExecutorProtocol(unittest.TestCase):
         for sequence in range(1, 1025):
             code, output = self.execute(sequence, ['/bin/sh', '-c',
                 'printf finished; printf diagnostic >&2'])
-            self.assertEqual((code, output), (0, {1: b'finished', 2: b'diagnostic'}))
+            # The sequence says how many fast exits passed first (#3324).
+            self.assertEqual((code, output), (0, {1: b'finished', 2: b'diagnostic'}),
+                             f'command {sequence} of 1024')
 
     def test_a_command_gets_exactly_the_environment_bun_sent(self):
         code, output = self.execute(1, ['/usr/bin/env'], ['FIRST=1', 'SECOND=two words'])

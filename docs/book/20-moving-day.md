@@ -2293,6 +2293,29 @@ rollout did before drains. `resume` refuses a node whose drain hasn't
 stalled, so it can't be used to skip a drain pre-emptively, and the audit
 record names the node.
 
+The flag is for one drain. At first nothing cleared it, and a review found
+what that cost (#3197): skip a node's drain, have its update fail, retry it
+with a plain `relish os resume`, and the node went Failed, Pending, Draining
+with `skip_drain` still set, so it rebooted again with whatever ran on it.
+The operator had asked to skip one drain, not every later one. Now `enter`,
+the one function that moves a node between phases, clears the flag whenever
+the new phase isn't `Draining`:
+
+```rust
+fn enter(node: &mut OsNodeRecord, phase: OsNodePhase, now: u64) {
+    if phase != OsNodePhase::Draining {
+        node.skip_drain = false;
+    }
+    node.phase = phase;
+    node.since = now;
+    node.retrying_since = None;
+}
+```
+
+`resume` sets the flag and then enters `Draining`, which keeps it; the
+directive that follows enters `Updating`, which drops it. Putting the rule
+in `enter` means no path out of `Draining` can forget it.
+
 None of this covers a volume app yet. It's blocked, the rollout doesn't wait
 for it, and it goes down with its node for the reboot, as before. That
 changes with cold moves (#657). Nor does it cover a replica whose host port
@@ -2322,6 +2345,78 @@ never matched on the owner. They didn't look at it, and no compiler finds
 code that ignores a field. And when a decision is recorded somewhere, read
 the record. Working it out again from what it was based on gives you the
 decision someone would make now, not the one that was made.
+
+### What the rollout remembers
+
+The first run on real hardware, three Wyse 3040s on Christmas Eve, rolled a
+new OS across the lab without a hitch. Then we asked `relish timeline` what
+had happened, and it had almost nothing to say: the audit entries, and the
+leader's last three lines about a drain and a cordon (#3212). Where did the
+rest go?
+
+Into the reboots. A drain's lines are events, and an event lives in the
+events ring of the node that recorded it, in memory. The leader records
+every drain's lines, and the rollout reboots every node, the leader last.
+So the leader that wrote the story is the last node to lose it, just before
+anybody reads it. The new leader starts with an empty ring and says nothing
+about what it didn't see, as the drain observer promises. Correct, and
+useless.
+
+There were two ways out. One was to write the ring to disk before a planned
+reboot and read it back on the way up. That saves everything on that node,
+but only on a clean shutdown: a node that hangs on its way down, or loses
+power, still forgets. The other was to keep the rollout's own story where
+the rollout already lives, in its record in Raft, which no single reboot can
+touch. We took the second. The record already said where each node was; now
+it also says how it got there:
+
+```rust
+pub struct OsRolloutStep {
+    pub at: u64,
+    pub rollout_id: String,
+    pub node: Option<String>,
+    pub change: OsRolloutChange,
+    pub message: String,
+}
+```
+
+`OsRolloutChange` names the step: `started`, `draining`, `updating`,
+`rebooting`, `back`, `paused`, `resumed`, `completed` or `aborted`.
+`step()` compares the node's phase before and after its transition and
+appends what changed, with the leader's clock, which it already passed in
+for the timeouts. So a step goes into Raft in the same entry that makes the
+change, and there's no window in which the change is committed and its line
+isn't. A tick that changes nothing appends nothing, so a node that drains
+for twenty minutes doesn't write twenty minutes of "still draining" to the
+log.
+
+`rebooting` was the one step with no phase of its own. The leader learns a
+node is rebooting by polling it, and every poll during a reboot says the
+same thing: the node reports `rebooting`, or doesn't answer at all.
+Appending on every poll would add a step every five seconds. So before
+appending one, the leader looks back through the record for a `rebooting` step about the same
+node since it entered `updating`. The record is its own memory, and a new
+leader that takes over mid-reboot reads the same record, so it doesn't say
+it twice either.
+
+`relish timeline` reads the steps from `GET /v1/os/rollout`, which any node
+answers from its replica, as a fourth source beside the rings, the audit
+log and the deploy history. They're about nodes, not apps, so `--app`
+leaves them out. Raft isn't a log store, though. The record is part of
+`DesiredState`, which every snapshot carries, and the council keeps the
+last 20 rollouts. So each record keeps its newest 512 steps, about four a
+node, and the timeline says so when a window reaches past what a record
+still holds.
+
+The drain's finer lines (which replicas moved, which cordon mark came and
+went) are still events in the leader's ring, and the leader's own reboot
+still takes them. That's the price of the simpler fix. The rollout's
+spine, each node's drain, update, reboot and return, is what an operator
+reads first, and that now outlasts the machines it rebooted. The cluster
+test kills the leader the moment it tells itself to update, and reads the
+timeline from the survivor that finishes the job: every node's `draining`,
+`updating` and `back`, in order, with no drain line from the dead leader's
+ring left beside them.
 
 ## A promise with a version number
 
@@ -3071,6 +3166,23 @@ it renames it to a tombstone labelled with the move and its epoch, and its
 `.volume.json` record goes with it, so no record is left claiming a volume
 that isn't there.
 
+The import puts every file back with its owner, but owners on disk weren't
+enough. The first time a container mounts a volume, Bun hands the volume to
+the container user: `plan_ownership` reads who the record says it was last
+handed to, and with nobody there it plans `HandOver`, a `chown` of the whole
+tree and mode 0755 on the root. A moved copy's record had nobody there, so
+the target's first start flattened every owner the copy had just kept.
+PostgreSQL's entrypoint gives its data directory to user 999 and sets the
+root to 0700; after a move both were gone, and PostgreSQL refuses a data
+directory with the wrong mode (#3329). Now the manifest carries `owner`,
+the container user the source's record names, under its digest. The
+receipt takes it, the switch writes it into the target's record, and the
+first start plans `Keep`. It has to come from the record, not from the
+volume's root: that root belongs to 999, while the record says the image
+user, and taking 999 would plan a `Rehome` from 999 that hands
+PostgreSQL's own files to the image user. A restore already
+worked this way, with the archive's manifest in place of the move's.
+
 There's a small Rust lesson in how the target fetches chunks. The import is
 blocking file I/O, so it runs on `spawn_blocking`, but each chunk comes over
 HTTP, which is async. The blocking thread calls back into the runtime with
@@ -3245,7 +3357,8 @@ health deadlines too. Now only a move whose volumes are copying listens.
 What we left alone: the count is bytes, so a healthy volume of files under
 about a kibibyte each could fall below the floor on a disk that syncs
 slowly. Counting files as well as bytes would fix it, and would add a
-second number to argue about; we wrote the limit down instead.
+second number to argue about; we wrote the limit down instead. (Not for
+long: "Progress you can see" below adds the second number.)
 
 The review of the floor found that both clocks started in the wrong place.
 Before the target can write a byte, the source has to hash the whole volume:
@@ -3447,6 +3560,28 @@ changes for a test that moves in. `cargo test` runs all of a crate's unit
 tests in one process (nextest gives each test its own), and the gates and
 the hashing jobs live in statics keyed by node name, so each test names its
 own pair of nodes.
+
+That test proves the loop on the plaintext development path, and a real
+cluster doesn't take that path. There a target asks over mTLS with its node
+certificate, through another client, and the source checks the certificate
+on every ask. A redirect policy, a body-length check or a per-request
+authorisation that treated the `202` wrongly would show up only as a move
+stuck in `source-fenced` (#3181). So `make test-cluster` now runs a cold
+move on a three-node cluster with node certificates. The in-process cluster
+harness learned to serve each node's API over TLS and make its peer calls
+with its certificate, which it hadn't needed before.
+
+How do you make a hash outlast the two seconds the source holds an ask,
+without the gate, which a test in `tests/` can't see? With size, and no
+disk: a 12 GiB sparse file. A hole reads back as zeros as fast as memory
+allows, and SHA-256 is built optimised even in test builds, so the hash
+takes several seconds and the copy writes holes back on the other side.
+The test asks the source for the manifests the way the target does (its
+certificate, the service token) and gets `202 Accepted` with the counts;
+it watches `GET /v1/moves` until the record notes the source `hashing`;
+it posts a `Hashing` report as the target (dropped: it isn't the source)
+and one claiming to be the source with the target's certificate (403);
+and the move completes with the data on the target.
 
 ### Letting go of the old copy
 
@@ -3843,6 +3978,345 @@ an import that has really stopped is cancelled. (The hashing before the
 copy needed the same, as the second loose end above tells.) The fit check also
 reserves the replicas already moving to a target, so two moves can't both
 claim the same last gigabyte.
+
+### Progress you can see
+
+Three issues filed during the floor's review had the same shape: the leader
+measured a cold move's transfer well enough to judge it, and still read it
+wrong, or kept what it knew to itself.
+
+**Files are progress too (#3176).** Picture a maildir: half a million
+messages, most of them a few hundred bytes. The target fsyncs every file it
+makes, and an eMMC card or a busy disk manages a few dozen syncs a second.
+That's a perfectly healthy copy at maybe 10 KiB a second, and the floor
+called it a trickle. Worse, a run of empty files adds no bytes at all, so
+the old stall clock saw nothing grow and cancelled the move at minute ten.
+
+The hashing had already met this problem and solved it by counting entries,
+each worth a second of the floor. So the copy now counts them the same way.
+`Importing` carries `entries` beside `bytes`, `ImportPace` grows the same
+two fields the hashing's pace has, and both stages call one function:
+
+```rust
+pub const ENTRY_BYTES: u64 = IMPORT_FLOOR_BYTES_PER_SECOND;
+
+fn worth(gained_bytes: u64, gained_entries: u64) -> u64 {
+    gained_bytes.saturating_add(gained_entries.saturating_mul(ENTRY_BYTES))
+}
+```
+
+`HASHING_ENTRY_BYTES` lost its first word in the process: a constant named
+after one stage and used by both is a small lie waiting to be believed.
+`MoveChange::Progress` and the record carry the entries too, because a
+commit has to prove the copy kept to the floor since the record last
+changed, and a copy of empty files can only prove it with files.
+
+Where does the target get the count? The import already calls back after
+every durable step, so a cancelled move can stop it there (and the crash
+tests can stop it anywhere). We didn't add a second callback. `Step` learned
+to say whether it made an entry:
+
+```rust
+impl Step {
+    pub fn made_an_entry(self) -> bool {
+        match self {
+            Step::Dir | Step::FileSynced | Step::Link => true,
+            Step::DirsSynced | Step::ReceiptWritten | Step::ReceiptDurable => false,
+        }
+    }
+}
+```
+
+The `match` names every variant instead of ending in `_ => false`. That
+costs two lines, and buys something real: add a seventh step and this
+function stops compiling until someone decides whether it counts. With a
+wildcard it would quietly count as "no", and the copy would undercount
+without a test noticing.
+
+The counts live in a small struct of two `AtomicU64`s that the import's
+blocking thread adds to and the node's reports read. An atomic is the right
+size of tool here: one writer, readers that want a recent number rather than
+a consistent snapshot, so `Ordering::Relaxed` (no ordering promised with
+other memory, only that the number itself isn't torn) is enough.
+
+The tests drive the leader's watch with a maildir that copies ten empty
+files a second for a hundred minutes (never cancelled, committed to the
+record all the way), and with tiny files at one every two seconds, which
+stays under the floor by both counts and is still cancelled at its first
+whole window. A unit test on the import checks that every entry in a
+manifest is exactly one step that made an entry.
+
+**Saying what the leader knows (#3178).** The hashing fix gave the leader a
+good picture of a move: the source's bytes and entries, whether its
+manifests were built, when the counts last grew. It kept all of it in the
+watch, in its own memory. `relish move status` reads the council's record,
+and the record had one number about the transfer, `imported_bytes`, which
+moves only when the leader commits proof of pace. So for the hours a large
+volume hashed, the status said "waiting for activation" and showed nothing
+imported. You'd have been right to think it was stuck.
+
+There were two ways to fix it. The leader could answer `GET /v1/moves` from
+its watch, which costs no writes but needs the request forwarded to the
+leader, loses the story at every change of leader, and leaves `relish drain
+status` (computed from the council's state on whichever node you ask) as
+blind as before. Or the record could carry the numbers. We took the record,
+and the price is one Raft entry per moving replica every half minute.
+
+The note is its own struct and its own change:
+
+```rust
+pub enum TransferStage {
+    Hashing,
+    Hashed,
+    Copying,
+}
+
+pub struct Transfer {
+    pub stage: TransferStage,
+    pub bytes: u64,
+    pub entries: u64,
+    pub grew_at_unix_ms: u64,
+}
+```
+
+`TransferStage` derives `PartialOrd` and `Ord`, which for an enum orders the
+variants as they're written. That's the whole rule for "a note never goes
+back a stage": `next.stage > self.stage`. Rust doesn't let you compare two
+enums with `<` at all until you derive or write that trait, unlike C, where
+an enum is an integer whether you meant it to be or not.
+
+`MoveChange::Counted` carries a `Transfer`, and here's the part that took
+some thought: it doesn't move the record's clock. `Progress` and `Alive`
+move `changed_at`, and the cap on a move's time before activation reads it.
+They're only sent on proof that the transfer kept to the floor. A note is
+sent whenever the counts grew at all, so if it moved the clock, a trickle
+that grows a byte every five minutes would keep its move alive past the cap,
+which is the very hole the floor closed. Two changes that each touch one
+field keep the two meanings apart.
+
+The planner sends a note at once for a stage the record hasn't noted, and
+then only when the counts have grown and their growth is half a minute
+newer than the note. It checks last, after every cancel and every commit
+of proof, so a note never holds up a decision by a round. And the council
+takes one only if it follows the record's (`Transfer::followed_by`), so
+what people read only grows, whichever leader wrote it.
+
+`relish move status` prints it with how long ago the counts last grew,
+which is the number to watch: it's the stall clock, seen from outside.
+`Shown`, the type that prints one move, became `Shown(record, now)`, with
+`#[serde(skip)]` on the second field, so the JSON is still the record alone
+and the test can pass a fixed "now" instead of reading the clock.
+
+**Starting again isn't going back (#3175).** The leader keeps a high-water
+mark of each transfer and calls only a higher count growth. That's right
+for repeated reports, and wrong the moment a node starts over. An import
+that fails at 40 GiB (a chunk that failed its digest, a source that didn't
+answer for a minute) clears its staging and starts from zero. The leader
+saw zero, then 1 GiB, then 2 GiB, all below its mark of 40, and called
+none of it growth. Ten minutes later it cancelled a retry that was copying
+at full speed. A source whose Bun restarted three hours into a hash did the
+same to itself.
+
+The fix is to say which attempt a count belongs to. Every `Importing` and
+`Hashing` report now carries `started_at_unix_ms`, when its attempt began.
+Another start is a new attempt, and the watch follows it from its own
+count:
+
+```rust
+fn grew(&mut self, reported: Reported, now: Instant) -> bool {
+    if reported.started_at_unix_ms != self.started_at_unix_ms {
+        *self = Self::starting(reported, now);
+        return !reported.is_zero();
+    }
+    ...
+```
+
+`*self = ...` replaces the whole struct behind the `&mut self` reference in
+one assignment. In C you'd `memset` and refill the fields, or forget one;
+here the compiler insists every field of the new value is set.
+
+Why a timestamp and not a counter? A counter lives in the node's memory,
+so a Bun restart takes it back to 1, which is exactly the case we're
+fixing. The wall clock survives the restart, and `attempt_started_now`
+bumps a value that would repeat within a millisecond.
+
+Our first version also *ordered* the starts: a later one was the new
+attempt, an earlier one a straggler to ignore. Review asked the obvious
+question. What if the clock went back? A node that boots before NTP has
+set its clock, or a step correction across the restart, and the retry
+starts "before" the attempt that died. The leader threw the retry's
+reports away as late, kept the dead attempt's, and cancelled a healthy copy
+as stalled: the very bug we'd set out to fix, behind one more condition.
+
+So the starts are never ordered now, only compared for equality, and the
+order comes from somewhere that can't go back: arrival. A node posts its
+reports one batch at a time, so the latest `Importing` to reach the leader
+is the target's current attempt. `take_reports` replaces a node's report
+when the new one names another start, and from there on the leader holds
+one attempt per node, whatever the clocks say.
+
+Review found a second hole in the same place. A new leader's watch starts
+empty and learns from whichever report arrives first. If the source's
+"hash done" beat the target's "copying", the watch said the move was at
+the hashed stage, and the record's note said copying, so the planner
+numbered the same copy as a new attempt and cleared its imported bytes.
+Now a copy's note remembers the start of the hashing it was built on, and
+a hashing seen after a copy counts as a restart only if its start differs.
+The test is the reviewer's scenario: a leader change mid-copy, the hash
+heard first, and no note at all.
+
+One case needed more thought. If the source's Bun restarts *during* the
+copy, it has lost its manifests and can't serve another chunk, so the
+target's import fails, starts again, and waits while the source hashes from
+zero. The leader was watching a copy, and a copy can't grow for the hours
+that takes. So a new hashing attempt after the copy has begun drops the
+copy from the watch, and the leader follows the hashing again, by the
+hashing's rules.
+
+The record's note numbers the attempts, so `relish move status` says
+`(attempt 2, from zero)` instead of showing a count that seems to fall. A
+note of a new copy attempt clears `imported_bytes`, because the last
+attempt's bytes are no proof for this one, and `Progress` carries its
+attempt's start so the council refuses one for an attempt the note doesn't
+name.
+
+That leaves a node that fails the same way every time. Each attempt that
+keeps to the floor renews the record's clock, so a link that drops at the
+same gigabyte every time would hold the replica stopped for ever, honestly
+copying. We cap it: five attempts, and the sixth cancels the move with the
+last attempt in the reason. Five is room for a Bun restart on each node and
+a flaky link or two; past that, a human should look.
+
+The issue's own case is the test that matters: an import reaches 5 GiB,
+fails, and a retry copies 100 MiB a minute. Under the old watch it's
+cancelled at minute sixteen, ten minutes after the old attempt last grew
+and still 3.9 GiB short of its mark. Under the new one it runs to the end.
+
+### A refusal that remembers
+
+The second round of review narrowed the volume layer's refusal to "while
+the node's latest poll lists a move that owes the switch", so a leftover
+staging couldn't block a deploy forever. That was right for staging. It
+left a hole on the other side, which the review of the failover (#3320)
+found. Past activation, a target with no copy on its disk (the staging was
+lost, the standby's cut pruned, or the node came back empty) was kept from
+starting the app by one thing only: `carry_volumes` taking the replica out
+of every pass. Nothing below it refused. `create_managed_volume` saw no
+staging, no record and no owed switch, and made an empty volume, which is
+exactly what a move exists to prevent. All it took was a poll that didn't
+list the order: an operator resolved a stuck move, the record aged out of
+the council's window, or the node missed one poll.
+
+So the volume layer now remembers, on the node's own disk. The first pass
+that sees a move or a failover past activation, with the volume not live
+yet, writes `<volume>.move-owed.json` beside it, naming the move and the
+epoch (`owe_moved_copy`, a temporary file renamed into place and synced like
+the provisioning record). `switch_volume` deletes it once the copy is live,
+and a failover's activation goes through the same switch. In between,
+`create_managed_volume` refuses by name:
+
+```rust
+if let Some(handed_by) = owed {
+    return Err(VolumeError::MovedCopyMissing {
+        namespace: namespace.to_string(),
+        app: app_name.to_string(),
+        mount,
+        handed_by,
+    });
+}
+```
+
+`owed` is an `Option<String>`: the move's name (`m4`), or a sentence saying
+the record can't be read. That second case is deliberate. A torn record
+counts as owed, for the same reason a torn provisioning record counts as a
+volume: reading damage as "nothing here" is how data gets formatted over.
+
+Why a file on the node, and not something the council says? There were
+two candidates. One was the orders the poll lists, which is the signal
+that went missing. The other was the replica's ownership epoch: a placement
+at an epoch newer than any volume the node holds for the app. The epoch
+survives a wiped disk, which the file doesn't. But the council keeps epochs
+for good, even after the app is deleted, and a released replica the
+scheduler places afresh keeps its epoch too. Both of those should start
+empty, and the epoch rule would have refused them. So the disk wins. It's
+there before the first poll after a restart, and it stays when an order
+goes. The one case it misses is a node that lost its disk *and* whose move
+is no longer listed, and by then it's an ordinary lost disk, not something
+the move did.
+
+What if the copy really is gone, and the operator would rather start empty
+than restore a snapshot? We didn't add a flag for that. Removing a volume
+already means "its data is gone": stop the app, `relish volumes delete` it
+on that node, start it again. `retire_managed_volume` now takes a record of
+an owed copy with no volume beside it as a volume to remove, and deletes
+the record, so the next deploy makes the volume empty. The refusal's
+message spells those three commands out. That route works only once the
+council stops listing the move for that node. While it does, the node
+leaves the replica out and writes the record again, as it did before this
+change. Closing that gap needs the council to say "the operator accepted
+the loss", and that's a bigger change than this one. So while the move is
+listed, the refusal doesn't offer the removal at all: it says to follow the
+move (`relish move status m4`) and resolve it first. The node's poll record
+of owed switches tells the volume layer which message is true.
+
+The tests follow the issue. With the order listed and no copy, the pass
+leaves the replica out; with the order gone, the pass keeps it, and
+`create_managed_volume` still refuses. That's
+`a_moved_replica_whose_copy_is_missing_never_starts_empty_after_its_order_goes`,
+run once for a cold move and once for a failover. At the agent,
+`an_app_owed_a_moved_copy_starts_nothing` deploys the app and checks that
+the runtime never saw a `create`. With the copy staged, it's switched in as
+before and nothing is left owed. On Linux, a sized volume gets no loop
+image and a Btrfs one no subvolume, and the empty start the operator
+accepts is the ordinary volume of each kind (`make test-linux`).
+
+A review of the change found the record had edges of its own, and one
+more gap.
+
+**Proof that was already on disk.** The record starts on the first pass
+that lists the move past activation. Could a node miss every such pass? For
+a cold move it has better evidence than the record: a staged copy with a
+complete receipt naming the same move. That's what a finished import
+leaves, so a move certainly brought it. So `create_managed_volume` now
+waits for the switch (`MovePending`) whenever such a staging sits beside a
+missing volume, listed or not. This takes back part of the second round's
+rule that leftovers never block a deploy. It now holds only for staging
+without a complete receipt (an import that stopped part-way), and a
+cancelled move's staging never gets that far: `clear_staging` removes it
+with its receipt when the node hears of the cancel. For a copy that will
+never be switched in, `relish volumes delete` is again the way out. It sets
+the staging aside as `<volume>.move-orphan-<id>`, deleting nothing.
+
+A failover has no such proof before activation, and there the record really
+does start "from the first pass that lists it". We checked whether that
+first pass can be missed and found nothing on the leader's side. A
+failover is one council entry that places the replica on the new home, at
+its new epoch, and records the move. `node_view` then lists the order to
+that node for as long as the replica is placed there, until the record is
+forgotten or the app deleted. So no answer carries the placement without
+the order. We didn't take the standby's received cuts as proof either. An
+app whose home was written off is started afresh on a new volume, maybe on
+its own standby, while the standby keeps the old copy aside. Refusing an
+empty volume wherever a whole cut is held would block that start.
+
+**A record from a move that's over.** A replica moved here and then moved
+on owes nothing for the first move. So the node writes no record for an
+incoming order whose replica it has an outgoing order for, past activation.
+And `tombstone_source`, which sets the source's copy aside, settles any
+record still beside it.
+
+**The right copy, not just a copy.** The record names the move and its
+epoch, and `switch_volume` now checks the receipt against it. A different
+move, or the same move at another epoch, is refused by name, and nothing is
+switched in. A cold move's receipt carries the move's epoch and a failover's
+the epoch it hands the replica on at, one more. That's untidy, and the
+check spells both out rather than hide it.
+
+**Seeing it.** `relish volumes` lists an owed volume as `owed a moved copy`,
+with the move, though nothing is on disk. `relish wtf` reports it as
+`volume-owed-copy`, critical, because the app can't start there. The agent
+fills its own node's name into the command the refusal offers, and a
+snapshot restore that makes the volume live settles the record.
 
 ### Moves in the timeline
 

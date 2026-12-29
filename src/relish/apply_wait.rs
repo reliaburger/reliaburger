@@ -1254,6 +1254,7 @@ mod tests {
             scheduled_replicas: replicas,
             placements: Default::default(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -1264,6 +1265,8 @@ mod tests {
             rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         };
         Evidence {
             desired,

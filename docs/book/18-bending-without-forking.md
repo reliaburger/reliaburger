@@ -4272,7 +4272,7 @@ when it sends something, and a reader that only reads never does, so the
 feed would wait forever and the stream would go deaf to that member without
 a word. The fix leans on something the stream already sent: axum's `Sse`
 writes a keep-alive comment when it has nothing else to say, every 15
-seconds by default. We now set that interval by name, `EVENT_KEEP_ALIVE`, and
+seconds by default. We now set that interval by name, `FOLLOW_KEEP_ALIVE` in `bun::events`, and
 each feed treats three missed ones as death:
 
 ```rust
@@ -4305,6 +4305,21 @@ the feed is back within seconds of the member.
 The manual now tells controller writers the same thing: expect a keep-alive
 every 15 seconds, and treat 45 seconds of silence as a dead connection. The
 soak's own controller used to wait 600.
+
+`relish tui` had the same hole one level up. Its events view reads
+`/v1/ws/events`, a WebSocket, and the server sends nothing on it while the
+cluster is quiet, so silence proved nothing. Its logs view, on
+`/v1/ws/logs`, had it too. WebSockets have their own
+keep-alive, though: a ping frame, which the other side must answer with a
+pong. axum answers pings for us as long as the session keeps reading, and it
+does. So the TUI pings every `FOLLOW_KEEP_ALIVE` and treats `FOLLOW_IDLE`
+without any frame, pongs included, as a dead socket. One `SocketFollow::read`
+does it for both views; each passes a closure that turns a text frame into
+what its view shows (`impl FnMut(&str) -> StreamItem`, a parameter that
+takes any closure of that shape, which the compiler specialises per caller,
+like a generic, rather than calling through a pointer). Both constants now live
+in `bun::events`, beside the events they're about, so the server and the TUI
+can't drift apart.
 
 **The owner is one field.** `AppSpec` gains `owner: Option<String>`, with
 `#[serde(default, skip_serializing_if = "Option::is_none")]` so an app without
@@ -4977,7 +4992,7 @@ to a log and exits.
 - `the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_grace`
   sets `stop_signal = SIGINT` and traps TERM, INT and QUIT. The log must
   read `INT` alone, the exit code must be 0 (it left by itself), and the
-  stop must finish well inside its 10 s grace.
+  stop must finish in under 30 s, well inside its 45 s grace.
 - `a_workload_that_ignores_its_signal_is_killed_once_the_grace_runs_out`
   ignores SIGTERM with a 1 s grace. The stop must take at least the grace,
   and not much more, which also proves the app's grace beat the caller's
@@ -4996,6 +5011,56 @@ Those drive the in-process runtime. Two more in the integration suite,
 the same story through the production path, where every workload sits under
 its own `bun` owner process. There it's the owner, not Bun, that picks the
 signal, so only these tests prove the owner reads the spec.
+
+The first of those tests timed out once, in a full `make ci` on a loaded
+Mac on 28 December 2026, and passed alone straight after. The stop's SIGINT
+reached a shell whose trap never ran, and the stop waited out the whole 60 s
+grace, as long as nextest's limit. The workload sits in a process group of
+its own, so when nextest killed the test, the shell lived on, looping. We
+found it still running an hour later.
+
+Chasing it turned up a real bug, though not, in the end, this one. A command
+a non-interactive shell starts with `&` begins with SIGINT and SIGQUIT
+ignored, and `nohup` does the same to SIGHUP. An ignored signal stays
+ignored across `fork` and `exec`, and POSIX says a non-interactive shell
+can't trap a signal that was ignored when it started. So when we started the
+test's loop in the background of a script, every run failed the same way:
+`trap ... INT` did nothing and the SIGINT went nowhere. The leftover shell
+from the original failure, though, had its SIGINT *caught*, not ignored (on
+macOS, `sysctl` with `KERN_PROC_PID` reads a process's dispositions), so its
+trap had been installed, and a SIGINT sent to it by hand the next day ended
+it at once. The stop had sent its own SIGINT to that same pid. Under six parallel loops beside the whole library
+suite, 3 of 6,000 runs hung the same way, and a pure-shell copy of the stop
+never did. Why is still open
+([#3328](https://github.com/reliaburger/reliaburger/issues/3328)), so the
+test now asks the question itself: if the workload is still running 30 s
+into the stop, it sends a second SIGINT straight to the shell and says in
+its failure message whether that one reached the trap. Its grace is now
+45 s, so a recurrence fails the test's own assertion, with the workload
+killed, instead of a nextest timeout that leaves the shell behind.
+
+That's not only a test's problem. A Bun started as `bun ... &` from a script,
+or under `nohup`, hands the same ignored signals to every process workload,
+and an app whose `stop_signal` is one of them never sees its stop. So each
+runtime now gives the workload a clean slate before it runs it:
+`grill::stop::restore_default_stop_signals` sets every signal a stop can
+send back to its default action. The in-process runtime calls it in a
+`pre_exec` closure, and the owner's exec gate calls it just before it
+`exec`s the workload. `pre_exec` is `unsafe`, because the closure runs in
+the forked child, where another thread may have held a lock at the moment of
+the fork. Only async-signal-safe calls are allowed there, and `signal(2)` is
+one. A process that sets a signal to ignored itself, as `trap '' TERM` does,
+keeps it: the reset happens before the workload runs, not after.
+
+`a_stop_signal_bun_was_started_ignoring_still_reaches_the_workload` ignores
+all seven stop signals in the test process, then stops three workloads with
+SIGINT, SIGQUIT and SIGHUP and wants each logged.
+`an_owned_workload_gets_a_stop_signal_bun_was_started_ignoring` does the
+same through an owner and its gate with SIGQUIT. Changing a signal's
+disposition affects the whole process, which is safe here because nextest
+runs each test in a process of its own, and a guard puts the old
+disposition back when the test ends. Before the fix, both failed with an
+empty log.
 
 The wiring tests use the mock runtime and read its call log: an operator
 stop calls `exec` before `stop`, an app with no `pre_stop` never calls

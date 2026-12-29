@@ -155,6 +155,7 @@ pub(super) async fn move_request_handler(
         ),
         at_unix_ms: now_unix_ms(),
         council_id: format!("{:032x}", rand::random::<u128>()),
+        restore: None,
     };
     match council
         .write(crate::council::RaftRequest::Move(Box::new(change)))
@@ -178,6 +179,560 @@ pub(super) async fn move_request_handler(
         Err(error) => refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("could not record the move: {error}"),
+        ),
+    }
+}
+
+/// `POST /v1/volumes/failover` — fail a standby-protected app over onto its
+/// standby now, on the operator's word that its home is off (admin only,
+/// #2114). It skips gossip's two minutes, never the writer lease's wait
+/// (counted from the home's last grant or this leader's takeover); it's
+/// refused while gossip sees the home alive or suspect, unless the standby
+/// is alive and says it can fence the app, and needs `yes`.
+pub(super) async fn volumes_failover_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<super::KnownMembers>>,
+    timings: Option<axum::Extension<crate::moves::writer_lease::FailoverTimings>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    use crate::mustard::state::NodeState;
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let command: crate::standby::failover::FailoverCommand = match serde_json::from_str(&body) {
+        Ok(command) => command,
+        Err(error) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("invalid failover: {error}"),
+            );
+        }
+    };
+    if !command.yes {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "a failover by hand doesn't wait for gossip's two minutes: confirm with --yes that \
+             the home is powered off, not paused or cut off",
+        );
+    }
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "failover needs a cluster; this node is standalone",
+        );
+    };
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        "/v1/volumes/failover",
+        &headers,
+        &body,
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let app = crate::meat::types::AppId::new(&command.app, &command.namespace);
+    let to = command.to.clone().map(crate::meat::NodeId);
+    let planned = council
+        .read_desired(|desired| crate::standby::failover::manual(desired, &app, to.as_ref()))
+        .await;
+    let mut change = match planned {
+        Ok(change) => change,
+        Err(refusal) => return refuse(StatusCode::CONFLICT, refusal.to_string()),
+    };
+    // The operator's word skips gossip's wait, never the lease's: the home
+    // must be gone in gossip's own roster, and the standby there.
+    let Some(known) = known else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node has no gossip roster to check the home against; ask again in a few \
+             seconds",
+        );
+    };
+    match known.state_of(&change.from).await {
+        Some(NodeState::Dead | NodeState::Left) => {}
+        Some(other) => {
+            let word = match other {
+                NodeState::Alive => "alive",
+                _ => "suspect",
+            };
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "gossip sees {} {word}: a failover now could leave the app running on two \
+                     nodes. Power it off and wait for gossip to call it dead, or move the app \
+                     with `relish move`",
+                    change.from
+                ),
+            );
+        }
+        // Gossip forgets a dead member a minute after declaring it dead, so
+        // a leader started since has never heard of it: it's gone, as far as
+        // gossip can say, and the lease's wait below, counted from this
+        // leader's takeover, is what keeps a home it can't see from writing
+        // beside the standby (re-check of #3292).
+        None => {
+            let retired = council
+                .read_desired(|desired| {
+                    desired
+                        .security_state
+                        .crl
+                        .retired_nodes
+                        .contains_key(&change.from.0)
+                })
+                .await;
+            if retired {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{} is retired, so its volume was released with it; there's nothing \
+                         to fail over from",
+                        change.from
+                    ),
+                );
+            }
+        }
+    }
+    if known.state_of(&change.to).await != Some(NodeState::Alive) {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "the standby {} isn't alive in gossip, so nothing could start the app there",
+                change.to
+            ),
+        );
+    }
+    // Never onto a node that says it can't stop the app if its owner dies
+    // (#3284).
+    let fences = state.aggregated_rx.as_ref().and_then(|rx| {
+        rx.borrow()
+            .capabilities
+            .get(&change.to)
+            .map(|report| report.capabilities.writer_lease)
+    });
+    if fences != Some(true) {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{} hasn't said it can stop the app if its workload owner dies (rootless runc \
+                 and host processes outside a cgroup can't), so the app can't run there under \
+                 its writer lease",
+                change.to
+            ),
+        );
+    }
+    change.requested_by = auth
+        .as_deref()
+        .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
+    change.at_unix_ms = now_unix_ms();
+    let replica = change.replica();
+    let timings = timings.map(|timings| timings.0).unwrap_or_default();
+    let bound = timings.lease.saturating_add(timings.margin);
+    match crate::bun::failover::commit(council, change, bound).await {
+        Ok(crate::moves::writer_lease::FailoverOutcome::Applied) => {
+            let record = council
+                .read_desired(|desired| desired.moves.latest_for(&replica).cloned())
+                .await;
+            match record {
+                Some(record) => Json(record).into_response(),
+                None => refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the failover was committed but has no record; see `relish move status`",
+                ),
+            }
+        }
+        Ok(_) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the failover was proposed but its outcome isn't known yet: it may still commit, \
+             even after a leader change. `relish move status` lists it once it has; don't ask \
+             again until it says",
+        ),
+        Err(reason) => refuse(StatusCode::CONFLICT, reason),
+    }
+}
+
+/// What the council says about an app a restore names (#2115), read from
+/// desired state alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestoreSubject {
+    /// The replica the restore hands its volumes to.
+    replica: Replica,
+    /// Where its volumes live now: its placement, or with none the node it
+    /// last ran on; `None` for an app that never ran on this cluster.
+    home: Option<crate::meat::NodeId>,
+    /// Whether it's placed somewhere (and not stopped).
+    placed: bool,
+    /// Whether it's stopped.
+    stopped: bool,
+    /// The archives, each with the size the spec gives its volume now.
+    archives: Vec<crate::moves::RestoreArchive>,
+    /// Whether the app has a standby, so its target must be able to
+    /// enforce its writer lease (#2114).
+    standby: bool,
+}
+
+/// Read what a restore needs of its app. The council admits the request;
+/// this only finds the replica and its home, and refuses an app it can't
+/// read.
+fn restore_subject(
+    desired: &crate::council::types::DesiredState,
+    command: &crate::moves::RestoreCommand,
+) -> Result<RestoreSubject, String> {
+    let app = crate::meat::types::AppId::new(&command.app, &command.namespace);
+    let spec = desired
+        .apps
+        .get(&app)
+        .ok_or_else(|| format!("app {app} doesn't exist; apply it first, stopped if you like"))?;
+    let placement = desired
+        .scheduling
+        .get(&app)
+        .and_then(|placements| placements.first())
+        .cloned();
+    let stopped = desired.stopped_apps.contains(&app);
+    let home = placement
+        .as_ref()
+        .map(|placement| placement.node_id.clone())
+        .or_else(|| {
+            crate::cluster::orchestrate::volume_homes(desired, &app, spec)
+                .into_iter()
+                .next()
+        });
+    let size_of = |volume: &str| {
+        spec.volumes
+            .iter()
+            .find(|declared| {
+                declared.source.is_none() && declared.path == std::path::Path::new(volume)
+            })
+            .and_then(|declared| declared.size.as_deref())
+            .and_then(|size| crate::grill::volume::parse_volume_size(size).ok())
+    };
+    let archives = command
+        .archives
+        .iter()
+        .map(|choice| crate::moves::RestoreArchive {
+            volume: choice.volume.clone(),
+            manifest: choice.manifest.clone(),
+            size_bytes: size_of(&choice.volume),
+        })
+        .collect();
+    let placed = placement.is_some();
+    Ok(RestoreSubject {
+        replica: Replica {
+            app,
+            ordinal: placement.map_or(0, |placement| placement.ordinal),
+        },
+        home,
+        placed: !stopped && placed,
+        stopped,
+        archives,
+        standby: spec.standby.is_some(),
+    })
+}
+
+/// Why a restore can't go ahead on what gossip says of the app's home and
+/// the operator's statement about it, if it can't (#3265 review). Gossip
+/// can't tell a dead home from a cut-off one that still runs the app and
+/// takes writes, so going on without the home's fence needs the operator's
+/// word that the home is powered off (`--node-is-off`), naming the home; a
+/// home gossip still sees isn't off, and a running app on a live home must
+/// be stopped first.
+fn restore_statement_problem(
+    app: &crate::meat::types::AppId,
+    home: Option<&crate::meat::NodeId>,
+    home_seen: bool,
+    placed: bool,
+    node_is_off: Option<&str>,
+) -> Option<String> {
+    let flag = crate::moves::restore::node_is_off_flag();
+    if let Some(named) = node_is_off {
+        let Some(home) = home else {
+            return Some(format!(
+                "{flag} names {named}, but app {app} has no home in this cluster"
+            ));
+        };
+        if home.0 != named {
+            return Some(format!(
+                "{flag} names {named}, but app {app}'s home is {home}"
+            ));
+        }
+        if home_seen {
+            return Some(format!(
+                "{named} is a live member of the cluster, so it isn't powered off"
+            ));
+        }
+        return None;
+    }
+    let home = home?;
+    if !home_seen {
+        return Some(format!(
+            "app {app}'s home {home} can't be seen by gossip, but a node cut off from the \
+             cluster may still run the app and take writes; if {home} is powered off, say so \
+             with {flag} {home}"
+        ));
+    }
+    placed.then(|| {
+        format!(
+            "app {app} runs on {home}, which is alive; stop it first (`relish stop {} -n {}`), \
+             so nothing writes to the volume the restore replaces",
+            app.name, app.namespace
+        )
+    })
+}
+
+/// The nodes a restore could go to when the operator names none, best
+/// first: live members, not cordoned or retired, with the fewest
+/// placements, then by name.
+fn restore_candidates(
+    desired: &crate::council::types::DesiredState,
+    members: &[crate::meat::NodeId],
+) -> Vec<crate::meat::NodeId> {
+    let placements_on = |node: &crate::meat::NodeId| {
+        desired
+            .scheduling
+            .values()
+            .flatten()
+            .filter(|placement| &placement.node_id == node)
+            .count()
+    };
+    let mut candidates: Vec<_> = members
+        .iter()
+        .filter(|node| {
+            !desired.cordons.is_cordoned(&node.0)
+                && !desired
+                    .security_state
+                    .crl
+                    .retired_nodes
+                    .contains_key(&node.0)
+        })
+        .cloned()
+        .collect();
+    candidates.sort_by(|a, b| placements_on(a).cmp(&placements_on(b)).then(a.cmp(b)));
+    candidates.dedup();
+    candidates
+}
+
+/// `POST /v1/moves/restore` — restore an app's volumes from archives in an
+/// object store onto a node, as a cold move whose source is the archive
+/// (admin only, #2115). Refused while the app runs on a live node: stop it
+/// first.
+pub(super) async fn restore_request_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    capacity: Option<axum::Extension<crate::cluster::capacity::CapacityAdmission>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Err(response) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return response;
+    }
+    let command: crate::moves::RestoreCommand = match serde_json::from_str(&body) {
+        Ok(command) => command,
+        Err(error) => {
+            return refuse(StatusCode::BAD_REQUEST, format!("invalid restore: {error}"));
+        }
+    };
+    // Checked before anything is stored, or forwarded: the council's
+    // moves are readable by any token.
+    let source = crate::moves::RestoreSource {
+        from: command.from.clone(),
+        archives: command
+            .archives
+            .iter()
+            .map(|choice| crate::moves::RestoreArchive {
+                volume: choice.volume.clone(),
+                manifest: choice.manifest.clone(),
+                size_bytes: None,
+            })
+            .collect(),
+        failure: None,
+        home_off: command.node_is_off.clone(),
+        app_stopped: false,
+        writer_lease_until_unix_ms: None,
+    };
+    if let Err(reason) = crate::moves::restore::check_source(&source) {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!("invalid restore: {reason}"),
+        );
+    }
+    let Some(council) = &state.council else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "restores need a cluster; this node is standalone",
+        );
+    };
+    if let Some(forwarded) = super::upgrade::forward_upgrade_to_leader(
+        &state,
+        council,
+        directory.as_deref(),
+        "/v1/moves/restore",
+        &headers,
+        &body,
+    )
+    .await
+    {
+        return forwarded;
+    }
+    let subject = match council
+        .read_desired(|desired| restore_subject(desired, &command))
+        .await
+    {
+        Ok(subject) => subject,
+        Err(reason) => return refuse(StatusCode::CONFLICT, reason),
+    };
+    let home_seen = match &subject.home {
+        Some(home) => is_member(&state, home).await,
+        None => true,
+    };
+    if let Some(problem) = restore_statement_problem(
+        &subject.replica.app,
+        subject.home.as_ref(),
+        home_seen,
+        subject.placed,
+        command.node_is_off.as_deref(),
+    ) {
+        return refuse(StatusCode::CONFLICT, problem);
+    }
+    // Only the scheduler's fit check knows whether a target can enforce
+    // a standby app's writer lease (`NoWriterLease`), so without it such a
+    // restore is refused, never let through unchecked (#2114).
+    if capacity.is_none() && subject.standby {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "app {} has a standby, so its restore's target{} must be able to enforce its \
+                 writer lease, and this node can't ask the scheduler which nodes can; ask again \
+                 in a few seconds",
+                subject.replica.app,
+                command
+                    .to
+                    .as_deref()
+                    .map_or_else(String::new, |to| format!(" {to}"))
+            ),
+        );
+    }
+    let fits = async |target: &crate::meat::NodeId| match &capacity {
+        Some(capacity) => capacity.move_fit(&subject.replica.app, target).await,
+        None => Ok(()),
+    };
+    let target = match &command.to {
+        Some(to) => {
+            let target = crate::meat::NodeId(to.clone());
+            if !is_member(&state, &target).await {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    format!("node {target} isn't a live member of this cluster"),
+                );
+            }
+            if let Err(error) = fits(&target).await {
+                return refuse(StatusCode::CONFLICT, error.to_string());
+            }
+            target
+        }
+        None => {
+            let members: Vec<crate::meat::NodeId> = match &state.membership {
+                Some(membership) => membership
+                    .read()
+                    .await
+                    .iter()
+                    .map(|member| member.node_id.clone())
+                    .collect(),
+                None => Vec::new(),
+            };
+            let candidates = council
+                .read_desired(|desired| restore_candidates(desired, &members))
+                .await;
+            let mut chosen = None;
+            let mut unfit = Vec::new();
+            for candidate in candidates {
+                match fits(&candidate).await {
+                    Ok(()) => {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    Err(error) => unfit.push(error.to_string()),
+                }
+            }
+            match chosen {
+                Some(target) => target,
+                None => {
+                    return refuse(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "no node can take app {}: {}; name one with --to",
+                            subject.replica.app,
+                            if unfit.is_empty() {
+                                "no live member is uncordoned".to_string()
+                            } else {
+                                unfit.join("; ")
+                            }
+                        ),
+                    );
+                }
+            }
+        }
+    };
+    let requested_by = auth
+        .as_deref()
+        .map_or_else(|| "operator".to_string(), |auth| auth.token_name.clone());
+    let change = MoveChange::Request {
+        replica: subject.replica.clone(),
+        // An app that never ran here has no home: the restore's source is
+        // its target, as for a restore in place.
+        source: subject.home.clone().unwrap_or_else(|| target.clone()),
+        target,
+        mode: crate::moves::MoveMode::Restore,
+        requested_by,
+        cause: MoveCause::Operator,
+        // Unread for a restore: its admission takes no node transport,
+        // since nothing is pulled from a node.
+        transport: crate::moves::VolumeTransport::NodeCertificates,
+        at_unix_ms: now_unix_ms(),
+        council_id: format!("{:032x}", rand::random::<u128>()),
+        restore: Some(Box::new(crate::moves::RestoreSource {
+            from: command.from.clone(),
+            archives: subject.archives,
+            failure: None,
+            home_off: command.node_is_off.clone(),
+            app_stopped: subject.stopped,
+            writer_lease_until_unix_ms: None,
+        })),
+    };
+    if let Some(off) = &command.node_is_off {
+        crate::bun::audit::annotate(crate::bun::audit::AuditNote {
+            app: Some(command.app.clone()),
+            namespace: Some(command.namespace.clone()),
+            details: std::collections::BTreeMap::from([("node_is_off".to_string(), off.clone())]),
+        });
+    }
+    match council
+        .write(crate::council::RaftRequest::Move(Box::new(change)))
+        .await
+    {
+        Ok(crate::council::CouncilResponse::Refused { reason }) => {
+            refuse(StatusCode::CONFLICT, reason)
+        }
+        Ok(_) => {
+            let record = council
+                .read_desired(|desired| desired.moves.live_for(&subject.replica).cloned())
+                .await;
+            match record {
+                Some(record) => Json(record).into_response(),
+                None => refuse(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the restore was committed but isn't in flight any more; see `relish move status`",
+                ),
+            }
+        }
+        Err(error) => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("could not record the restore: {error}"),
         ),
     }
 }
@@ -387,7 +942,7 @@ pub(super) async fn move_report_handler(
         .collect();
     let kept = useful.len();
     let mut reports = council.move_reports().lock().await;
-    reports.extend(useful);
+    crate::bun::moves::take_reports(&mut reports, useful);
     crate::bun::moves::prune_reports(&mut reports, &records);
     Json(serde_json::json!({
         "status": "accepted",
@@ -567,10 +1122,12 @@ async fn manifests_or_progress(
         Ok(Ok(manifests)) => Json(manifests.as_ref()).into_response(),
         Ok(Err(reason)) => refuse(StatusCode::CONFLICT, reason),
         Err(_) => {
-            let (bytes, entries, _) = job.progress().counts();
+            let counts = job.progress().counts();
             (
                 StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "hashing": { "bytes": bytes, "entries": entries } })),
+                Json(serde_json::json!({
+                    "hashing": { "bytes": counts.bytes, "entries": counts.entries }
+                })),
             )
                 .into_response()
         }
@@ -599,7 +1156,7 @@ fn build_manifests(
             // the target makes its copy with (#657 step 3); a loop
             // volume must be mounted, or the walk would read the empty
             // mountpoint beneath it.
-            let Some((backend, size_bytes)) =
+            let Some((backend, size_bytes, owner)) =
                 // One passing I/O error mustn't fail the source's answer
                 // (#657 step 3 review re-check), as `vet` reads it.
                 crate::cluster::move_guard::once_more_on_error(|| {
@@ -625,6 +1182,7 @@ fn build_manifests(
             .map(|manifest| {
                 manifest.shaped(
                     size_bytes,
+                    owner,
                     backend == crate::grill::btrfs::VolumeBackend::LoopMount,
                 )
             })
@@ -691,8 +1249,9 @@ pub(super) async fn move_volume_chunk_handler(
 /// every ten seconds. Answered only after a leadership proof that started
 /// after the renewal arrived, so a leader cut off in a minority keeps no
 /// home alive; and only for the replicas the council places on that node,
-/// at their epochs. Not a Raft write: the grant is recorded in the
-/// leader's memory, for its failover decision.
+/// at their epochs, and never to a node that has had an answer from a
+/// council a newer recovery started (#3294). Not a Raft write: the grant
+/// is recorded in the leader's memory, for its failover decision.
 pub(super) async fn writer_lease_renew_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     peer: Option<axum::Extension<crate::sesame::renewal::TlsPeerCertificate>>,
@@ -730,13 +1289,25 @@ pub(super) async fn writer_lease_renew_handler(
         );
     }
     let node = crate::meat::NodeId(request.node_id.clone());
+    // A recovered council holds every grant for a lease and its margin
+    // (#3285). Read before the lock: a live council only clears it.
+    // Its recovery epoch too (#3294): a running council's never changes.
+    let (recovered, recovery_epoch) = council
+        .read_desired(|desired| (desired.recovered_council, desired.recovery_epoch))
+        .await;
+    let epochs = crate::moves::writer_lease::RecoveryEpochs {
+        leader: recovery_epoch,
+        node_seen: request.recovery_epoch,
+    };
     // The placement is read under the contacts lock, after the proof, so
     // a failover can't commit between the read and the grant (#2114).
-    let answer = crate::moves::writer_lease::renew_locked(
+    let renewed = crate::moves::writer_lease::renew_locked(
         council.writer_contacts(),
         council.current_term(),
         &node,
         &request.replicas,
+        recovered.as_ref(),
+        epochs,
         || {
             council.read_desired(|desired| {
                 request
@@ -750,7 +1321,21 @@ pub(super) async fn writer_lease_renew_handler(
         },
     )
     .await;
-    Json(answer).into_response()
+    if let Some(recovery_epoch) = renewed.hold_served {
+        // Served: record it, so the next leader doesn't hold again. Off
+        // the answer's path, and once per term; a failed write is asked
+        // for again, and one that's lost only means the next leader holds
+        // once more.
+        let council = std::sync::Arc::clone(council);
+        tokio::spawn(async move {
+            let request = crate::council::RaftRequest::RecoveryGrantHoldServed { recovery_epoch };
+            if let Err(error) = council.write(request).await {
+                crate::diag!("writer lease: recording the served recovery hold failed: {error}");
+                council.writer_contacts().lock().await.hold_write_failed();
+            }
+        });
+    }
+    Json(renewed.answer).into_response()
 }
 
 /// The most replicas one renewal may name: a node runs one replica of each
@@ -902,5 +1487,230 @@ mod tests {
             council.desired_state().await.moves.records.is_empty(),
             "nothing reached the council"
         );
+    }
+
+    /// #2115: `POST /v1/moves/restore` refuses while the app runs on a
+    /// live home, and once it's stopped records a restore whose archives
+    /// carry the size the spec gives each volume now. With no target named
+    /// and no live member to choose, it says so.
+    #[tokio::test]
+    async fn a_restore_is_refused_while_the_app_runs_and_recorded_once_it_is_stopped() {
+        let council = leader_council().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let router = super::super::router(
+            tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+        );
+        let (status, body) = post(
+            &router,
+            "/v1/apply",
+            "[app.db]\nimage = 'db:v1'\n[[app.db.volumes]]\npath = '/data'\nsize = '1Gi'\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let db = AppId::new("db", "default");
+        let expected_log_id = council.desired_state().await.last_applied_log;
+        council
+            .write(RaftRequest::SchedulingDecisions {
+                expected_log_id,
+                decisions: vec![SchedulingDecision {
+                    app_id: db.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new("node-a"),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }],
+            })
+            .await
+            .unwrap();
+        let command = r#"{"app":"db","namespace":"default","from":"file:///backups",
+            "archives":[{"volume":"/data","manifest":"default/db/node-a/data/manifests/1-x.json"}],
+            "to":"node-b"}"#;
+        let (status, body) = post(&router, "/v1/moves/restore", command).await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains("which is alive; stop it first"), "{body}");
+
+        council
+            .write(RaftRequest::AppStop { app_id: db.clone() })
+            .await
+            .unwrap();
+        let (status, body) = post(&router, "/v1/moves/restore", command).await;
+        assert_eq!(status, 200, "{body}");
+        let record: crate::moves::MoveRecord = serde_json::from_str(&body).unwrap();
+        assert_eq!(record.mode, crate::moves::MoveMode::Restore);
+        assert_eq!(record.source, NodeId::new("node-a"), "the old home");
+        assert_eq!(record.target, NodeId::new("node-b"));
+        let restore = record.restore.unwrap();
+        assert_eq!(restore.archives[0].size_bytes, Some(1 << 30));
+
+        let (status, body) = post(
+            &router,
+            "/v1/moves/restore",
+            r#"{"app":"db","namespace":"default","from":"file:///b","archives":[]}"#,
+        )
+        .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("1 to 32 archives"), "{body}");
+        for from in [
+            "s3://AKIA:secret@backups/rb",
+            "s3://backups/rb?X-Amz-Signature=deadbeef",
+            "http://backups/rb",
+        ] {
+            let command = format!(
+                r#"{{"app":"db","namespace":"default","from":"{from}",
+                "archives":[{{"volume":"/data","manifest":"m.json"}}]}}"#
+            );
+            let (status, body) = post(&router, "/v1/moves/restore", &command).await;
+            assert_eq!(status, 400, "{from}: {body}");
+        }
+        let records = council.desired_state().await.moves.records.len();
+        assert_eq!(records, 1, "nothing invalid reached the council");
+    }
+
+    /// A restore of an app with a standby needs a target that can enforce
+    /// its writer lease, which only the scheduler's fit check knows. A
+    /// handler with no capacity admission can't ask, so it refuses by name
+    /// rather than skip the check.
+    #[tokio::test]
+    async fn a_standby_apps_restore_is_refused_without_the_fit_check() {
+        let council = leader_council().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let router = super::super::router(
+            tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            None,
+        );
+        let db = AppId::new("db", "default");
+        let spec: Box<crate::config::app::AppSpec> = Box::new(
+            toml::from_str(
+                "image = 'db:v1'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+            )
+            .unwrap(),
+        );
+        council
+            .write(RaftRequest::AppSpec {
+                app_id: db.clone(),
+                spec,
+            })
+            .await
+            .unwrap();
+        council
+            .write(RaftRequest::AppStop { app_id: db.clone() })
+            .await
+            .unwrap();
+        let command = r#"{"app":"db","namespace":"default","from":"file:///backups",
+            "archives":[{"volume":"/data","manifest":"default/db/node-a/data/manifests/1-x.json"}],
+            "to":"node-b"}"#;
+        let (status, body) = post(&router, "/v1/moves/restore", command).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("app default/db has a standby"), "{body}");
+        assert!(body.contains("node-b"), "{body}");
+        assert!(council.desired_state().await.moves.records.is_empty());
+    }
+
+    /// #3265 review: whenever gossip can't see the app's home, a restore
+    /// needs `--node-is-off` naming that home; one naming another node, or
+    /// a home gossip still sees, is refused; a running app on a live home
+    /// must be stopped first.
+    #[test]
+    fn a_restore_needs_the_operators_word_whenever_gossip_cant_see_the_home() {
+        let app = AppId::new("db", "default");
+        let home = NodeId::new("node-a");
+        let problem = |seen, placed, off: Option<&str>| {
+            super::restore_statement_problem(&app, Some(&home), seen, placed, off)
+        };
+        for placed in [true, false] {
+            let refused = problem(false, placed, None).unwrap();
+            assert!(refused.contains("--node-is-off node-a"), "{refused}");
+            assert_eq!(problem(false, placed, Some("node-a")), None);
+            let wrong = problem(false, placed, Some("node-c")).unwrap();
+            assert!(wrong.contains("names node-c, but"), "{wrong}");
+            let alive = problem(true, placed, Some("node-a")).unwrap();
+            assert!(alive.contains("isn't powered off"), "{alive}");
+        }
+        let running = problem(true, true, None).unwrap();
+        assert!(running.contains("stop it first"), "{running}");
+        assert_eq!(
+            problem(true, false, None),
+            None,
+            "a stopped app on a live home"
+        );
+        assert_eq!(
+            super::restore_statement_problem(&app, None, true, false, None),
+            None,
+            "an app that never ran here"
+        );
+    }
+
+    /// #3329: the source's manifest carries the container user its record
+    /// says the volume was last handed to, so the target's first start
+    /// keeps the files' owners. Taken from the record, never from the root
+    /// directory's owner: an image whose entrypoint gives the root to a
+    /// service user (Postgres's 999) would otherwise plan a `Rehome`.
+    #[test]
+    fn a_sources_manifest_carries_the_recorded_container_user() {
+        use crate::grill::volume::{VolumeManager, VolumeOwner, hand_to_container_user};
+        use crate::moves::node::MoveOrder;
+        use crate::moves::{MoveId, MovePhase, Replica};
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path());
+        let live = manager
+            .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+            .unwrap();
+        std::fs::write(live.join("rows"), b"1").unwrap();
+        let order = MoveOrder {
+            id: MoveId(4),
+            replica: Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            epoch: 2,
+            phase: MovePhase::Prepared,
+            volumes: vec!["/data".into()],
+            peer: Some(NodeId::new("node-b")),
+            sized: false,
+            restore: None,
+            failover_cut: None,
+        };
+        let progress = crate::moves::serving::HashProgress::default();
+        let unowned = super::build_manifests(dir.path(), &order, &progress).unwrap();
+        assert_eq!(unowned[0].owner, None, "never handed over");
+
+        // Without root the only user to hand to is ourselves.
+        let metadata = std::fs::metadata(&live).unwrap();
+        let me = VolumeOwner {
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+        };
+        hand_to_container_user(dir.path(), &live, me).unwrap();
+        let owned = super::build_manifests(dir.path(), &order, &progress).unwrap();
+        assert_eq!(owned[0].owner, Some(me));
+        owned[0].validate(order.id, order.epoch).unwrap();
     }
 }
