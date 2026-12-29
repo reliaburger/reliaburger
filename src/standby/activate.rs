@@ -10,10 +10,14 @@
 //!
 //! 1. snapshot the cut to the move's staging name beside the live volume
 //!    (a snapshot is atomic: it's there whole or not at all);
-//! 2. write the move's receipt, durably, naming the move and its epoch;
+//! 2. write the move's receipt, durably, naming the move and its epoch and
+//!    the container user the home had handed the volume to;
 //! 3. switch: an earlier copy at the live path moves aside, labelled with
 //!    the move, and the staging takes the live name;
-//! 4. record the volume as provisioned, so the next deploy takes it.
+//! 4. record the volume as provisioned, so the next deploy takes it, as
+//!    handed to that container user: the receive kept every file's owner,
+//!    and the first start keeps them rather than handing the whole tree
+//!    over as it does a new volume.
 //!
 //! A replica whose cut can't be made live is left out of the pass's
 //! assignment by the caller: it must never start on an empty volume.
@@ -111,7 +115,14 @@ pub fn activate(
                 ));
             }
             stage(&source, &paths.staged, *size_bytes, volumes_dir)?;
-            write_receipt(&paths, id, epoch, &name, *size_bytes)?;
+            let owner = receipt.as_ref().and_then(|receipt| {
+                receipt
+                    .volumes
+                    .iter()
+                    .find(|held| &held.volume == volume)
+                    .and_then(|held| held.owner)
+            });
+            write_receipt(&paths, id, epoch, &name, *size_bytes, owner)?;
         }
         if !crate::cluster::move_guard::switch_volume(live, id)? {
             return Err(format!("{volume}'s copy from cut {name} isn't in place"));
@@ -192,15 +203,14 @@ fn write_receipt(
     epoch: u64,
     cut: &str,
     size_bytes: Option<u64>,
+    owner: Option<crate::grill::volume::VolumeOwner>,
 ) -> Result<(), String> {
     let receipt = Receipt {
         move_id: id,
         epoch,
         manifest_digest: receipt_source(cut),
         size_bytes,
-        // A cold move's receipt names no owner either: the standby's copy
-        // is a Btrfs receive of the home's, so its files keep their owners.
-        owner: None,
+        owner,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
     let parent = paths.receipt.parent().unwrap_or(Path::new("."));
@@ -272,6 +282,17 @@ mod tests {
 
     /// A whole cut `name` here, as the standby received it.
     fn held(root: &Path, name: &str, identity: &str, contents: &[u8]) {
+        held_owned(root, name, identity, contents, None);
+    }
+
+    /// [`held`], of a volume the home had last handed to `owner`.
+    fn held_owned(
+        root: &Path,
+        name: &str,
+        identity: &str,
+        contents: &[u8],
+        owner: Option<crate::grill::volume::VolumeOwner>,
+    ) {
         let cuts = HeldCuts::new(root);
         let cut = cuts.path("default", "db", "/data", name).unwrap();
         std::fs::create_dir_all(&cut).unwrap();
@@ -294,6 +315,7 @@ mod tests {
                     bytes: 1,
                     parent: None,
                     identity: identity.to_string(),
+                    owner,
                 }],
             },
         )
@@ -358,6 +380,31 @@ mod tests {
         // Again, as the next pass runs it: nothing changes.
         assert_eq!(run(root.path()).unwrap(), CUT);
         assert_eq!(std::fs::read(live.join("table")).unwrap(), b"new writes");
+    }
+
+    /// #2114: the live volume's record names the container user the home
+    /// had handed it to, so its first start here keeps the files' owners
+    /// (a Btrfs receive kept them) instead of handing the whole tree over.
+    /// A volume the home never handed over is recorded with nobody, and its
+    /// first start hands it over.
+    #[test]
+    fn the_live_volume_records_the_container_user_the_home_handed_it_to() {
+        let owner = crate::grill::volume::VolumeOwner {
+            uid: 2_000_000_999,
+            gid: 2_000_000_999,
+        };
+        for recorded in [Some(owner), None] {
+            let root = tempfile::tempdir().unwrap();
+            held_owned(root.path(), CUT, "vol-a", b"rows", recorded);
+            run(root.path()).unwrap();
+            let live = live(root.path());
+            let manager = crate::grill::volume::VolumeManager::new(root.path());
+            assert_eq!(manager.owner_of(&live).unwrap(), recorded);
+            let receipt = read_receipt(&MovePaths::of(&live, MoveId(9)).receipt)
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.owner, recorded);
+        }
     }
 
     /// The cut the council recorded was pruned here, a newer one of the
@@ -443,7 +490,7 @@ mod tests {
             .path("default", "db", "/data", CUT)
             .unwrap();
         stage(&cut, &paths.staged, None, root.path()).unwrap();
-        write_receipt(&paths, MoveId(9), 3, CUT, None).unwrap();
+        write_receipt(&paths, MoveId(9), 3, CUT, None, None).unwrap();
         std::fs::remove_dir_all(&cut).unwrap();
         assert_eq!(run(root.path()).unwrap(), CUT);
         assert_eq!(
@@ -506,6 +553,7 @@ mod tests {
                     bytes: checked.bytes,
                     parent: parent.map(str::to_string),
                     identity: identity.to_string(),
+                    owner: None,
                 }],
             }
         };

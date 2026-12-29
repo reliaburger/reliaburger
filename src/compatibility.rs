@@ -763,6 +763,11 @@ pub struct Compatibility {
 /// its digest covers, in a cold move's `GET /v1/moves/{id}/volumes`
 /// (protocol). Under this release's bump.
 ///
+/// A failed-over volume's owner (#2114): `CutTaken` gains `volume_owners`
+/// in `POST /v1/standby/cut` (protocol), and the home's `TakenCut` and the
+/// standby's `ReceivedVolume`, both denying unknown fields, gain the owner
+/// on disk (state). All under this release's bump.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

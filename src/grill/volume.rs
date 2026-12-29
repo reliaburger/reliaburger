@@ -441,6 +441,20 @@ impl VolumeManager {
             })
     }
 
+    /// The container user the volume was last handed to, from its
+    /// provisioning record; `None` when it was never handed over. A standby's
+    /// cut carries it, so a failover's first start keeps the files' owners
+    /// (#2114). A volume with no record is an error, as for
+    /// [`Self::identity_of`].
+    pub fn owner_of(&self, host_path: &Path) -> Result<Option<VolumeOwner>, VolumeError> {
+        read_sidecar(host_path)?
+            .map(|sidecar| sidecar.owner)
+            .ok_or_else(|| VolumeError::UnreadableRecord {
+                path: Self::sidecar_path(host_path).display().to_string(),
+                reason: "the volume has no provisioning record".to_string(),
+            })
+    }
+
     /// The recorded backend of a provisioned volume, if any.
     ///
     /// An unreadable record reads as `None` here: callers only use it to
@@ -1042,8 +1056,9 @@ pub(crate) fn record_moved_volume(
 }
 
 /// [`record_moved_volume`], with the container user the copy was last
-/// handed to when its origin knows it (a restored archive, #2115), so the
-/// first start keeps its files' owners rather than handing the tree over.
+/// handed to when its origin knows it (a restored archive, #2115; a
+/// standby's cut, #2114), so the first start keeps its files' owners
+/// rather than handing the tree over.
 pub(crate) fn record_moved_volume_owned(
     host_path: &Path,
     size_bytes: Option<u64>,
