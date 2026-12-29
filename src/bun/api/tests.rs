@@ -71,6 +71,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         managed_volumes: Vec::new(),
         stopped: false,
         cpu_autoscale: None,
+        standby: None,
         last_rehearsal: None,
     };
 
@@ -9995,6 +9996,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         managed_volumes: Vec::new(),
         stopped: false,
         cpu_autoscale: None,
+        standby: None,
         last_rehearsal: None,
     };
     let unreachable =
@@ -10047,6 +10049,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
             last_rehearsal: None,
         },
         crate::bun::diagnostics::DesiredAppEvidence {
@@ -10069,6 +10072,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
             last_rehearsal: None,
         },
     ];
@@ -15343,6 +15347,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                         owner: None,
                         stopped: true,
                         cpu_autoscale: None,
+                        standby: None,
                         last_rehearsal: None,
                     }]);
                 }
@@ -15408,6 +15413,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         owner: None,
                         stopped: false,
                         cpu_autoscale: None,
+                        standby: None,
                         last_rehearsal: None,
                     }]);
                 }

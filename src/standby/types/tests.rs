@@ -40,6 +40,7 @@ fn a_cut(sequence: u64, taken_at: u64, epoch: u64) -> StandbyCut {
         recorded_at_unix_ms: 0,
         epoch,
         bytes: 10,
+        volume_ids: BTreeMap::from([("/data".to_string(), "v1".to_string())]),
     }
 }
 
@@ -59,6 +60,142 @@ fn seeded() -> Standbys {
         .apply(&assign("a", "b", 0, 100), &on("a", 0))
         .unwrap();
     standbys
+}
+
+/// Review of #3288: a replica on another node at no later epoch runs on a
+/// new volume, so a node holding a whole copy keeps it, whatever the
+/// record's phase; a move's new epoch, the same home, or no whole copy
+/// anywhere isn't that.
+#[test]
+fn a_replica_elsewhere_at_the_same_epoch_runs_on_a_new_volume() {
+    let mut standbys = seeded();
+    let seeding = standbys.get(&db()).unwrap().clone();
+    assert!(!seeding.new_volume_elsewhere(&node("c"), 0));
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
+    let current = standbys.get(&db()).unwrap().clone();
+    assert!(current.new_volume_elsewhere(&node("c"), 0));
+    assert!(current.new_volume_elsewhere(&node("b"), 0));
+    assert!(!current.new_volume_elsewhere(&node("c"), 1));
+    assert!(!current.new_volume_elsewhere(&node("a"), 0));
+    // Re-seeding on c, or lost: b's whole cut still counts.
+    standbys
+        .apply(&assign("a", "c", 0, 20), &on("a", 0))
+        .unwrap();
+    assert!(
+        standbys
+            .get(&db())
+            .unwrap()
+            .new_volume_elsewhere(&node("d"), 0)
+    );
+    standbys
+        .apply(&lose("nothing ready", 30), &on("a", 0))
+        .unwrap();
+    assert!(
+        standbys
+            .get(&db())
+            .unwrap()
+            .new_volume_elsewhere(&node("d"), 0)
+    );
+}
+
+/// Review of #3288: the newest whole cut and its node outlive a new
+/// assignment and a loss, so a failover can still find it, and the record
+/// is settled only once the current generation's standby holds one.
+#[test]
+fn the_last_whole_cut_outlives_a_reseed_and_a_loss() {
+    let mut standbys = seeded();
+    assert!(!standbys.get(&db()).unwrap().settled());
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
+    let record = standbys.get(&db()).unwrap();
+    assert!(record.settled());
+    assert_eq!(
+        record.usable_cut().map(|(node, _)| node.clone()),
+        Some(node("b"))
+    );
+
+    standbys
+        .apply(&assign("a", "c", 0, 20), &on("a", 0))
+        .unwrap();
+    let reseeding = standbys.get(&db()).unwrap();
+    assert!(!reseeding.settled());
+    assert_eq!(reseeding.last_cut, None);
+    let whole = reseeding.last_whole_cut.clone().unwrap();
+    assert_eq!((whole.node, whole.generation), (node("b"), 1));
+    assert_eq!(
+        reseeding.usable_cut().map(|(node, _)| node.clone()),
+        Some(node("b"))
+    );
+
+    standbys
+        .apply(&lose("nothing ready", 30), &on("a", 0))
+        .unwrap();
+    let lost = standbys.get(&db()).unwrap();
+    assert!(!lost.settled());
+    assert_eq!(
+        lost.last_whole_cut.as_ref().map(|whole| whole.node.clone()),
+        Some(node("b"))
+    );
+
+    standbys
+        .apply(&assign("a", "c", 0, 40), &on("a", 0))
+        .unwrap();
+    standbys.apply(&cut(4, "c", 1, 50), &on("a", 0)).unwrap();
+    let replaced = standbys.get(&db()).unwrap();
+    assert!(replaced.settled());
+    assert_eq!(
+        replaced
+            .last_whole_cut
+            .as_ref()
+            .map(|whole| whole.node.clone()),
+        Some(node("c"))
+    );
+}
+
+/// Review of #3288, C: a cut of a volume recreated in place (another
+/// identity at the same epoch) never replaces the whole cut of the old
+/// one; at a move's new epoch it does.
+#[test]
+fn a_cut_of_a_volume_recreated_in_place_is_refused() {
+    let mut standbys = seeded();
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
+    let mut wiped = a_cut(2, 20, 0);
+    wiped.volume_ids.insert("/data".into(), "v2".into());
+    let report = |cut: StandbyCut, generation| StandbyChange::Cut {
+        app: db(),
+        generation,
+        node: node("b"),
+        cut,
+        at_unix_ms: 25,
+    };
+    assert!(matches!(
+        standbys.apply(&report(wiped.clone(), 1), &on("a", 0)),
+        Err(StandbyRefusal::OtherVolume { volume, .. }) if volume == "/data"
+    ));
+    assert_eq!(
+        standbys
+            .get(&db())
+            .unwrap()
+            .last_cut
+            .as_ref()
+            .unwrap()
+            .sequence,
+        1
+    );
+
+    // A move to c carries the volume at epoch 1: its identity there is new.
+    standbys
+        .apply(&assign("c", "b", 1, 30), &on("c", 1))
+        .unwrap();
+    let mut moved = a_cut(1, 40, 1);
+    moved.volume_ids.insert("/data".into(), "v3".into());
+    standbys.apply(&report(moved, 2), &on("c", 1)).unwrap();
+    assert!(standbys.get(&db()).unwrap().settled());
+}
+
+#[test]
+fn the_seed_deadline_adds_an_hour_to_the_window() {
+    assert_eq!(seed_deadline_ms(300_000), 300_000 + 3_600_000);
+    assert_eq!(seed_deadline_ms(u64::MAX), u64::MAX);
 }
 
 #[test]

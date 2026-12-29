@@ -654,6 +654,41 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "standby-stale",
+        severities: WARNING,
+        meaning: "an app's standby copy is older than the max_loss it states: a failover now would lose more than it accepted",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "standby-lost",
+        severities: WARNING,
+        meaning: "an app has [standby], but no node holds its copy",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "standby-seeding-slow",
+        severities: WARNING,
+        meaning: "an app's standby has been seeding its first copy for longer than its max_loss and an hour more",
+        thresholds: &[Threshold {
+            constant: "SEED_ALLOWANCE_SECS",
+            value: crate::standby::types::SEED_ALLOWANCE_SECS,
+            unit: Unit::Seconds,
+            meaning: "added to the app's max_loss: how long a first copy may take",
+        }],
+    },
+    FindingKind {
+        id: "standby-new-volume",
+        severities: WARNING,
+        meaning: "an app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-unprotected",
+        severities: WARNING,
+        meaning: "an app with one replica and a managed volume has no standby, and its node uploads no archives: the volume dies with the node",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-held-after-recovery",
         severities: CRITICAL,
         meaning: "after a council recovery, a managed-volume app isn't started on a home that doesn't hold its volume; `relish stop`, then restore and apply, or apply to start it empty",

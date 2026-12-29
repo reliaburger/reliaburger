@@ -1221,6 +1221,215 @@ parent (the home's `404` says so in a header, or `btrfs receive` says it
 can't find it), never on any error: a full send of a large volume is too
 expensive a way to retry a dropped connection.
 
+The `syncfs` has a cost worth saying out loud. It flushes the standby's whole
+volumes filesystem, not just the cut, so every volume copied also writes out
+whatever the other apps on that node have waiting, once per volume per copy.
+A file-at-a-time `fsync` over every file in the received tree would flush
+less, but it would walk the tree, and a database volume can hold a lot of
+files. We'll measure what it costs on the Wyse lab before deciding it needs
+changing.
+
+Two of the review's points came back in a second read. Matching `btrfs
+receive`'s error text for "cannot find parent subvolume" is matching English
+a later btrfs-progs could reword, and if it did, a standby that had lost its
+own parent would retry the increment for ever instead of asking for a full
+copy. So the worker now checks, before it asks for an increment, that every
+volume of the parent cut is on its disk; a missing one means it asks for a
+full copy straight away. The text match stays as the second line of defence,
+with `btrfs receive` run under `LC_ALL=C`, and a Btrfs test that sends an
+increment to a standby without its parent pins the match to whatever the
+installed btrfs-progs says.
+
+## Seeing the copy
+
+A copy nobody can see the age of is a copy nobody trusts. Four places show
+it, and they all start from the same piece of evidence the leader builds for
+each app with a standby, `StandbyEvidence` in `src/standby/evidence.rs`:
+which node holds the copy, its state (`Seeding`, `Current`, `Stale` or
+`Lost`), the window, the copy's age, and whether the app would fit on the
+standby today. One `describe` method turns it into the line every view
+prints, so `relish inspect`, `relish apps` and `relish wtf` can't drift
+apart in what they call a stale copy:
+
+```text
+  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
+```
+
+The alert is the fourth place, and it's the one that has to work when
+things are going wrong. Which node should raise it? Not the standby: when
+the standby is the node that's cut off, it can't tell anyone. The app's home
+keeps hearing the leader, so the home writes the standby's state into its
+own metrics. `src/standby/gauge.rs` keeps what the leader last said in a
+`LazyLock<Mutex<BTreeMap<...>>>`, the same pattern Chapter 1 used for the
+workload groups: the worker stores it once a pass, and Mayo's collector
+reads it on its tick. The lock is a `std::sync::Mutex` because neither side
+holds it across an `.await`: it guards a swap and a clone. The
+`reliaburger_standby_` prefix is reserved, so an app's own metrics can't
+take the names and fake or hide the alerts.
+
+The first version of this had two flaws, both found in review, and both
+the kind that make an alert lie when it matters. It computed the copy's age
+when the leader's answer arrived, and stored the number. A home that lost
+touch with the leader then went on reporting the age it last heard, frozen,
+while the real copy grew older. Now the worker stores when the cut was
+taken and the window, and the collector computes the age as it reads it.
+The second flaw: there was only one series, the age of a recorded copy. A
+standby being re-seeded on a new node, or lost altogether, has no recorded
+copy, so the series vanished, and a firing `standby_stale` alert resolved
+itself just as things got worse. Now each phase writes its own series:
+`reliaburger_standby_copy_age_ratio` with a copy (`standby_stale` past 1),
+`reliaburger_standby_seeding_ratio` while a first copy is on its way, over
+the window plus an hour (`standby_seeding_slow` past 1), and
+`reliaburger_standby_lost` at 1 while no node can hold one
+(`standby_lost`). The hour is `SEED_ALLOWANCE_SECS`: a first copy sends the
+whole volume, and holding it to the window alone would flag every large
+one. `relish wtf` uses the same deadline for `standby-seeding-slow`, so the
+two never disagree about what's slow.
+
+`relish wtf` gains a finding that isn't about standbys at all, but about
+apps without one. The whitepaper has promised since 0.1.0 that a volume app
+isn't lost with its node, and until now nothing said when that promise
+didn't hold. `volume-unprotected` names every app that runs one replica with
+a managed volume, has no `[standby]`, and lives on a node whose snapshot
+schedule uploads no archives. It's judged only from evidence: each node now
+says in its diagnostics whether it uploads archives, and a node that didn't
+answer isn't taken to be one that doesn't.
+
+### Deleting a copy
+
+Last, the copies a node no longer needs, and the hardest call in this part:
+when may a node delete data? Our first answer was "when no order has named
+the app for ten minutes", and review showed what that costs. A standby
+drops out of its orders at exactly the wrong moments: when the leader
+replaces it with a new node, which may seed for hours; when the leader
+writes `Lose` because no node is ready; or when gossip loses it one way. In
+each case, if the home died next, the copy just deleted was the only one.
+Absence from the orders is not evidence that a copy is unneeded.
+
+So the leader now says so in words. Every placement poll carries a
+`StandbyStanding` beside the orders: `unsettled`, every app with `[standby]`
+whose standby doesn't yet hold a recorded whole cut of its current
+generation, and `homes`, which the gauges read. A node deletes the copies
+it received of an app only when that app is in none of its orders *and* not
+unsettled: the app is gone, its `[standby]` is gone, or another node holds a
+complete copy of the current generation. The decision is one pure function,
+
+```rust
+pub fn keeps(
+    side: Side,
+    node: &str,
+    (namespace, app): &(String, String),
+    orders: &[StandbyOrder],
+    standing: &StandbyStanding,
+) -> bool {
+```
+
+The parameter `(namespace, app): &(String, String)` destructures the
+borrowed tuple in the signature itself, the way a `let` would, so the body
+names its two halves directly. `Side` is an enum with two variants, `Home`
+for the snapshots a home took to send and `Held` for the copies a standby
+received, because the two follow different rules: a home's own snapshots
+are only a means of sending, and may go ten minutes after it stops being
+the home. `orphans_due` then applies the ten-minute wait to whatever `keeps`
+doesn't want, with the time passed in, so its tests walk the clock forward
+without sleeping. It uses `Instant`, the monotonic clock, for the same
+reason the copy schedule does: a wall clock that jumps shouldn't decide
+when data is deleted.
+
+Review also asked a question we hadn't: when a standby-protected app's
+home dies, can the scheduler start the app somewhere else with an empty
+volume, so that the standby re-seeds from nothing and prunes the last good
+copy? Not by itself: a replica with a managed volume stays placed on its
+node, dead or not (`keeps_volume_home` in the scheduler), and waits for it.
+But an operator can write the node off, by decommissioning it or changing
+the app's labels, and then the scheduler does start it afresh. The leader
+can tell, because a move that carries a volume always hands the replica a
+new ownership epoch: a replica on another node at no later epoch is on a
+new volume.
+
+The first guard we wrote for this took a second review to get right, and
+its holes are worth listing, because each one deleted the only copy. It
+was checked after the rule for a replica that lands on its own standby, so
+a fresh start *on* the standby node slipped past it. It applied only while
+the record was `Current`, so a fresh start while a new standby was still
+seeding, or while none could be found, slipped past it too: the record
+had already forgotten the old copy, since a new assignment cleared
+`last_cut`. And it said nothing about a volume made again on the *same*
+node, a replaced disk, which the full-send fallback would happily copy.
+
+The fix starts with what the record remembers. `StandbyRecord` gains
+
+```rust
+pub last_whole_cut: Option<WholeCut>,
+```
+
+the newest whole cut recorded for any generation, with the node that holds
+it and the generation it was received for. A new assignment and a loss
+carry it over; only a newer whole cut replaces it. `last_cut` stays what it
+was, the current generation's newest cut, the parent of its next
+increment. Two methods read the new field: `settled()`, true once the
+current generation's standby holds a whole cut, which is what the
+placement poll's `unsettled` list is now made of; and `usable_cut()`, the
+copy a failover could start from, which no longer goes blank while a new
+standby seeds. The guard, `new_volume_elsewhere`, is now "the replica is on
+another node at no later epoch, and some node holds a whole cut", and
+`place::next` checks it before anything else, since every other rule
+assumes the replica's volume is the one the record copies.
+
+The same-node case needs something the epoch can't give: a way to tell one
+volume from another at the same path. Each managed volume now gets a random
+128-bit identity when it's created, kept in the provisioning record beside
+it (`VolumeManager::identity_of`). `relish snapshot restore` swaps the
+subvolume but keeps the record, so a restore in place keeps the identity;
+a wiped volumes directory, a new disk or a reinstalled node makes a new
+one. The home sends each volume's identity with the cut, the standby writes
+it into its receipt, and the council refuses to record a cut whose
+identities differ from the last whole cut's at the same epoch, with
+`StandbyRefusal::OtherVolume`. A move's new epoch skips the check, since
+the move carried the data.
+
+### What the tests check
+
+- `a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok` and
+  `an_unprotected_volume_app_is_a_warning_unless_its_node_archives` drive
+  `relish wtf`'s diagnosis from fixed evidence.
+- `a_standby_app_says_where_its_copy_is_and_how_old` pins `relish inspect`'s
+  line, and `a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not`
+  the note under `relish apps`.
+- `standby_stale_fires_past_the_window_and_clears_after_a_new_copy` runs
+  the alert rule against a ratio that crosses 1 and comes back.
+- `the_leader_refuses_a_standby_by_what_the_nodes_report` applies a standby
+  app through a real leader's API, once with no Btrfs node and once with one.
+- `copies_stay_until_another_node_holds_a_recorded_whole_cut` checks what
+  the leader lists as unsettled through assignment, a cut, a replacement, a
+  loss and a dropped `[standby]`; `a_received_copy_waits_for_the_leader_s_release`
+  keeps a replaced or lost standby's copy for as long as that lasts and
+  deletes it once released;
+  `a_home_s_cuts_go_after_the_grace_once_it_is_no_longer_the_home` and
+  `after_a_role_change_each_side_is_judged_on_its_own` cover the rest, and
+  `forgetting_an_app_takes_every_cut_and_receipt_and_leaves_the_others` the
+  deleting itself.
+- `a_replica_started_afresh_elsewhere_never_reseeds_over_the_last_copy`,
+  `a_replica_started_afresh_on_its_standby_keeps_the_copy` and
+  `a_replica_started_afresh_while_reseeding_or_lost_keeps_the_copy` write a
+  home off in each of the ways review found, and check the record, and so
+  the copy, stays; `the_last_whole_cut_outlives_a_reseed_and_a_loss` and
+  `a_cut_of_a_volume_recreated_in_place_is_refused` pin the record's side,
+  and `a_volume_made_again_at_the_same_path_has_another_identity` the
+  volume's.
+- `seeding_and_lost_standbys_have_their_own_series`,
+  `the_age_grows_between_polls` and
+  `a_slow_seed_and_a_lost_standby_fire_their_own_rules` cover the alerts'
+  two fixes; `a_first_copy_is_fine_until_an_hour_past_its_window` the
+  matching `wtf` finding.
+- Two new Btrfs tests: `btrfs_receive_s_missing_parent_error_is_recognised`
+  pins the error text, and
+  `btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume`
+  restores a volume in place on the home with `relish snapshot restore`'s
+  code, which doesn't move the ownership epoch and so doesn't re-seed the
+  standby, and checks the next increment brings the standby the restored
+  volume.
+
 ## Restore: a move whose source is an archive
 
 Picture the standby gone too. The home node is a smoking Wyse, the node that

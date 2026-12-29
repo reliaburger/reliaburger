@@ -29,13 +29,14 @@ const TARGET_LABELS: [&str; 4] = ["app", "namespace", "instance", "node"];
 /// Name prefixes the node uses for metrics it writes itself: the
 /// collector's `node_*`, the ingress counters, the log store, the agent
 /// loop, the rollup worker and the leader's withdrawal ledger.
-const RESERVED_PREFIXES: [&str; 6] = [
+const RESERVED_PREFIXES: [&str; 7] = [
     "node_",
     "ingress_",
     "ketchup_",
     "bun_",
     "mayo_",
     "discovery_withdrawal_",
+    "reliaburger_standby_",
 ];
 
 /// Names the node writes that share a prefix apps commonly use as well
@@ -628,6 +629,8 @@ instance{instance=\"self-reported\"} 1
                 super::super::collector::CPU_THROTTLED_PERIODS_METRIC,
                 super::super::collector::CPU_THROTTLED_SECONDS_METRIC,
                 super::super::series::CPU_THROTTLED_PERCENT,
+                crate::standby::gauge::AGE_METRIC,
+                crate::standby::gauge::RATIO_METRIC,
             ]
             .map(str::to_string),
         );

@@ -1168,6 +1168,7 @@ mod tests {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
             last_rehearsal: None,
         }
     }

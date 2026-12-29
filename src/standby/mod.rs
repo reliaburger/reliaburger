@@ -22,9 +22,12 @@
 //!   them.
 //! - [`frame`] and [`send`]: the framed `btrfs send` stream between nodes.
 //! - [`worker`]: a node's side, once per placement pass.
+//! - [`evidence`]: what `relish inspect` and `relish wtf` show of it.
 
 pub mod copy;
+pub mod evidence;
 pub mod frame;
+pub mod gauge;
 pub mod node;
 pub mod place;
 pub mod send;

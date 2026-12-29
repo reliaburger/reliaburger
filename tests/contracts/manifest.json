@@ -11110,6 +11110,28 @@
             "src/standby/worker.rs",
             "src/bun/api/standby.rs"
           ]
+        },
+        {
+          "id": "issue-2114-btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_receive_s_missing_parent_error_is_recognised",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_receive_s_missing_parent_error_is_recognised",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
         }
       ]
     },

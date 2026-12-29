@@ -1514,6 +1514,8 @@ mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
             last_rehearsal: None,
         }
     }
@@ -1579,6 +1581,7 @@ mod tests {
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
                 move_fence: available(Vec::new()),
+                archiving_nodes: available(Vec::new()),
                 certificates: available(Vec::new()),
                 registry: available(Vec::new()),
                 tokens: available(Vec::new()),
@@ -2979,6 +2982,8 @@ mod tests {
             never_ready: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
+            standby: None,
+            unprotected_volume: false,
             last_rehearsal: None,
         }
     }

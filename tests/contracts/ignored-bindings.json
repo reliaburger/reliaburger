@@ -2916,6 +2916,18 @@
     "test": "standby::copy::tests::btrfs_standby_cuts_match_the_home_under_a_steady_write_load"
   },
   {
+    "source": "src/standby/copy.rs",
+    "function": "btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume",
+    "binary": "reliaburger",
+    "test": "standby::copy::tests::btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume"
+  },
+  {
+    "source": "src/standby/copy.rs",
+    "function": "btrfs_receive_s_missing_parent_error_is_recognised",
+    "binary": "reliaburger",
+    "test": "standby::copy::tests::btrfs_receive_s_missing_parent_error_is_recognised"
+  },
+  {
     "source": "src/standby/api_tests.rs",
     "function": "btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
     "binary": "reliaburger",

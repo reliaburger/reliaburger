@@ -1254,7 +1254,10 @@ confined to it, checks its SHA-256, flushes it to disk, and only then writes
 a receipt: from that moment the copy counts, and the leader records it. A
 copy cut short, by a dropped connection or a power cut on either node,
 leaves the previous one as it was; the next try, after 30 seconds, gets the
-same snapshot again if it's recent, rather than a new one.
+same snapshot again if it's recent, rather than a new one. The flush is of
+the standby's whole volumes filesystem (`syncfs`), so each volume copied also
+writes out whatever other apps on that node have waiting, once per volume
+per copy.
 
 The volumes of an app are snapshotted one after the other, not at one
 instant. For an app with one managed volume that doesn't matter: the copy is
@@ -1282,3 +1285,91 @@ the app's node, proven the same way; a cluster without node certificates
 needs `[security] allow_insecure_volume_transfer = true` on every node, as a
 move does. Each volume sent is recorded in the audit log as
 `standby.volume_sent`.
+
+#### Watching a standby
+
+`relish inspect APP` shows where the copy is and how old:
+
+```text
+  Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
+```
+
+The line says `seeding its first copy for ...` before the first copy
+lands, `older than its window` once the copy is older than `max_loss`, `no
+standby: ...` with the reason when no node can hold one, and `the app
+wouldn't fit there today` when the standby node lacks the room to run the
+app if it took over. A first copy sends the whole volume, so it may take
+`max_loss` and an hour more before it counts as slow. `relish apps` and
+`relish status` add the same line as a note under their tables for every
+app whose copy is past its window, which has no standby, or whose first copy
+is slow, and `relish wtf` reports them as `standby-stale`, `standby-lost`
+and `standby-seeding-slow` warnings.
+
+The app's node writes into its own metrics, every collection tick and for
+each app it's the home of, labelled `app="namespace/name"`:
+`reliaburger_standby_copy_age_seconds` and
+`reliaburger_standby_copy_age_ratio` (the age over `max_loss`) once a copy is
+recorded; `reliaburger_standby_seeding_ratio` while a first copy is on its
+way (how long, over `max_loss` plus an hour); `reliaburger_standby_lost`,
+1 while no node can hold one; and `reliaburger_standby_new_volume`, 1 while
+the app runs on a new volume and its standby keeps the old one (below). It computes the ages as it writes them, so
+they keep growing while it can't reach the leader. It's the app's node, not
+the standby, because the alerts matter most when the standby is the node
+that's cut off. Four built-in alerts read them, each once its value has
+held for a minute: `standby_stale` (the age ratio above 1),
+`standby_seeding_slow` (the seeding ratio above 1), `standby_lost` and
+`standby_new_volume` (see `observability`).
+
+`relish wtf` also warns, as `volume-unprotected`, about every app that runs
+one replica with a managed volume, has no `[standby]`, and whose node's
+snapshot schedule uploads no archives (`[storage.snapshots] interval_secs`
+with an `upload_url`): if that node dies, the volume goes with it.
+
+A node that held an app's standby keeps the copies it received after the
+leader hands the standby to another node, or loses it, for as long as no
+node holds a recorded complete copy: while the new node seeds, those copies
+may be the only ones there are. It deletes them 10 minutes after the leader
+releases them: another node now holds a complete copy, or the app or its
+`[standby]` is gone. The app's node deletes the snapshots it took for its
+standby 10 minutes after it stops being the app's node.
+
+If the app's node is written off (decommissioned, or the app's labels
+changed so it no longer matches) and the scheduler starts the app afresh on
+another node, the standby node included, the new volume starts empty. The
+standby doesn't copy from it: that would replace the last copy of the old
+volume with copies of an empty one. The leader keeps the newest complete
+copy, and the node holding it, whether that node is still the standby, a
+new standby is still seeding, or none can hold one. `relish inspect` says
+so, `relish wtf` reports `standby-new-volume` (and says when the node
+holding the copy is down too), and the app's new node writes
+`reliaburger_standby_new_volume`, which raises the `standby_new_volume`
+alert. The new volume has no standby until you drop `[standby]` from the
+app, which releases the old copy, and apply it again.
+
+The same goes for a volume made again in place, on the app's own node: a
+replaced disk, a wiped volumes directory, or a node reinstalled under the
+same name. Each volume gets a random identity when it's created, kept in
+its record beside it (`relish snapshot restore` keeps it), and every copy
+carries the identities of the volumes it was cut from. The leader refuses
+to record a copy of a volume with another identity at the same ownership
+epoch, so the last copy of the old volume stays the recorded one; the
+standby node's log says why (`relish logs` on it, lines starting
+`standby:`), and the copy then grows stale in `relish wtf`. Drop
+`[standby]` and apply it again to start copying the new volume. A move
+carries the volume and hands the replica a new epoch, so it isn't refused.
+
+Before you drop `[standby]` from such an app, decide whether you need the
+old data. Reliaburger has no command to restore from a standby copy until
+failover lands (0.4.2's next part). With root on the node holding it, the
+copy is a read-only Btrfs subvolume under
+`<volumes>/.standby/<namespace>/<app>/`, one directory per volume and cut,
+beside each whole cut's `<cut>.receipt.json`; the receipt with the highest
+sequence names the newest. Copy its files out (`cp -a`), or `btrfs
+subvolume snapshot` it to a writable copy, first: dropping `[standby]`
+deletes it 10 minutes later.
+
+One known gap: if the council is restored from a backup taken before the
+app had `[standby]`, the restored record doesn't know about the copy, and
+the node holding it deletes it 10 minutes later, like any copy the leader
+doesn't list. Take the copy out first, as above.
+

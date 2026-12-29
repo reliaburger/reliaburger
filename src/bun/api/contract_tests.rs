@@ -101,6 +101,7 @@ fn desired_apps() {
         rollout_waiting_on: Vec::new(),
         owner: Some("db-failover".into()),
         cpu_autoscale: None,
+        standby: None,
         last_rehearsal: None,
     }];
     insta::assert_json_snapshot!(rows);

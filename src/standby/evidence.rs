@@ -1,0 +1,460 @@
+//! What the CLI shows about an app's standby (#2114): the node holding it,
+//! where it stands, and how old its copy is against the window the app
+//! stated.
+
+use serde::{Deserialize, Serialize};
+
+use super::types::{StandbyState, Standbys};
+use crate::config::app::AppSpec;
+use crate::meat::types::AppId;
+
+/// An app's standby, as the leader reads it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandbyEvidence {
+    /// The node holding the copy, if one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Where it stands now.
+    pub state: StandbyState,
+    /// The app's `max_loss`, in seconds.
+    pub max_loss_secs: u64,
+    /// How old the newest complete copy is, in seconds: the data a failover
+    /// now would lose. `None` before the first copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_age_secs: Option<u64>,
+    /// Why it's lost, or why its node was last replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Whether the app would fit on its standby node today. The standby
+    /// reserves nothing, so `false` means a failover there may wait.
+    pub fits: bool,
+    /// How long the standby has been seeding its first copy, in seconds,
+    /// while it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeding_for_secs: Option<u64>,
+    /// Set when the app was started afresh on another node with a new
+    /// volume, and the standby keeps the last copy of the old one
+    /// ([`super::StandbyRecord::new_volume_elsewhere`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_volume: Option<NewVolume>,
+}
+
+/// An app started afresh elsewhere, whose standby keeps the old volume's
+/// last copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewVolume {
+    /// The node the copied volume was on.
+    pub old_home: String,
+    /// The node the app runs on now, with a new volume.
+    pub now_on: String,
+}
+
+impl StandbyEvidence {
+    /// Whether `relish apps` and `status` should note it: a copy past its
+    /// window, no standby, a first copy that's slow, or a copy kept of a
+    /// volume the app no longer runs on.
+    pub fn needs_attention(&self) -> bool {
+        matches!(self.state, StandbyState::Stale | StandbyState::Lost)
+            || self.seeding_slow()
+            || self.new_volume.is_some()
+    }
+
+    /// Whether a first copy has been on its way longer than its window
+    /// plus [`super::types::SEED_ALLOWANCE_SECS`].
+    pub fn seeding_slow(&self) -> bool {
+        self.state == StandbyState::Seeding
+            && self.seeding_for_secs.is_some_and(|secs| {
+                secs.saturating_mul(1000)
+                    > super::types::seed_deadline_ms(self.max_loss_secs.saturating_mul(1000))
+            })
+    }
+}
+
+impl StandbyEvidence {
+    /// One line for `relish inspect` and `relish apps`: `standby on b,
+    /// copy 2m 10s old (max_loss 5m)`.
+    pub fn describe(&self) -> String {
+        let window = super::spec::MaxLoss::new(std::time::Duration::from_secs(self.max_loss_secs))
+            .map_or_else(
+                |_| format!("{}s", self.max_loss_secs),
+                |loss| loss.to_string(),
+            );
+        let age = self
+            .copy_age_secs
+            .map(|secs| format!("copy {} old", short_duration(secs)));
+        if let Some(moved) = &self.new_volume {
+            return format!(
+                "standby on {} keeps the last copy of the volume the app had on {}, {}; the app \
+                 now runs on {} with a new volume that has no standby (max_loss {window})",
+                self.node.as_deref().unwrap_or("?"),
+                moved.old_home,
+                age.unwrap_or_else(|| "no copy".to_string()),
+                moved.now_on,
+            );
+        }
+        let line = match (self.state, &self.node, age) {
+            (StandbyState::Lost, _, _) => format!(
+                "no standby: {} (max_loss {window})",
+                self.reason.as_deref().unwrap_or("no node can hold it")
+            ),
+            (StandbyState::Seeding, Some(node), _) => match self.seeding_for_secs {
+                Some(secs) if secs > 0 => format!(
+                    "standby on {node}, seeding its first copy for {} (max_loss {window})",
+                    short_duration(secs)
+                ),
+                _ => format!("standby on {node}, seeding its first copy (max_loss {window})"),
+            },
+            (StandbyState::Seeding, None, _) => {
+                format!("standby not placed yet (max_loss {window})")
+            }
+            (state, node, age) => format!(
+                "standby on {}, {}{} (max_loss {window})",
+                node.as_deref().unwrap_or("?"),
+                age.unwrap_or_else(|| "no copy yet".to_string()),
+                if state == StandbyState::Stale {
+                    ", older than its window"
+                } else {
+                    ""
+                },
+            ),
+        };
+        if self.node.is_some() && !self.fits {
+            format!("{line}; the app wouldn't fit there today")
+        } else {
+            line
+        }
+    }
+}
+
+/// `90` as `1m 30s`, `7200` as `2h`, `45` as `45s`.
+pub fn short_duration(secs: u64) -> String {
+    let (hours, minutes, seconds) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format!("{seconds}s"));
+    }
+    parts.join(" ")
+}
+
+/// The standby evidence of `app`, whose spec is `spec` and whose replica
+/// is now on `placed` (node and ownership epoch), if it's placed; `None`
+/// when it has no `[standby]`.
+///
+/// `now_unix_ms` is the leader's wall clock as it answers. Every time in a
+/// record is on the leader's clock too: when it assigned the standby, and
+/// when the home took each cut, clamped to the leader's clock when it
+/// recorded it. So the ages here never compare two nodes' clocks.
+pub fn evidence(
+    standbys: &Standbys,
+    app: &AppId,
+    spec: &AppSpec,
+    placed: Option<(&crate::meat::NodeId, u64)>,
+    now_unix_ms: u64,
+) -> Option<StandbyEvidence> {
+    let max_loss = spec.standby?.max_loss;
+    let max_loss_secs = max_loss.duration().as_secs();
+    let Some(record) = standbys.get(app) else {
+        return Some(StandbyEvidence {
+            node: None,
+            state: StandbyState::Seeding,
+            max_loss_secs,
+            copy_age_secs: None,
+            reason: None,
+            fits: true,
+            seeding_for_secs: None,
+            new_volume: None,
+        });
+    };
+    let state = record.state(now_unix_ms, max_loss.as_millis());
+    let new_volume = placed
+        .filter(|(node, epoch)| record.new_volume_elsewhere(node, *epoch))
+        .map(|(node, _)| NewVolume {
+            old_home: record.home.0.clone(),
+            now_on: node.0.clone(),
+        });
+    if new_volume.is_some()
+        && let Some((holder, cut)) = record.usable_cut()
+    {
+        // The copy that matters is the old volume's last whole one,
+        // wherever the record's current generation stands.
+        return Some(StandbyEvidence {
+            node: Some(holder.0.clone()),
+            state: if now_unix_ms.saturating_sub(cut.taken_at_unix_ms) <= max_loss.as_millis() {
+                StandbyState::Current
+            } else {
+                StandbyState::Stale
+            },
+            max_loss_secs,
+            copy_age_secs: Some(now_unix_ms.saturating_sub(cut.taken_at_unix_ms) / 1000),
+            reason: record.reason.clone(),
+            fits: record.fits,
+            seeding_for_secs: None,
+            new_volume,
+        });
+    }
+    Some(StandbyEvidence {
+        node: record.node.as_ref().map(|node| node.0.clone()),
+        state,
+        max_loss_secs,
+        copy_age_secs: record.cut_age_ms(now_unix_ms).map(|age| age / 1000),
+        reason: record.reason.clone(),
+        fits: record.fits,
+        seeding_for_secs: (state == StandbyState::Seeding)
+            .then(|| now_unix_ms.saturating_sub(record.assigned_at_unix_ms) / 1000),
+        new_volume,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meat::NodeId;
+    use crate::standby::types::{StandbyAdmission, StandbyChange, StandbyCut};
+
+    fn db() -> AppId {
+        AppId::new("db", "default")
+    }
+
+    fn spec() -> AppSpec {
+        toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap()
+    }
+
+    fn on_a() -> StandbyAdmission {
+        StandbyAdmission {
+            has_standby: true,
+            placed_on: Some(NodeId::new("a")),
+            epoch: 0,
+        }
+    }
+
+    fn assigned() -> Standbys {
+        let mut standbys = Standbys::default();
+        standbys
+            .apply(
+                &StandbyChange::Assign {
+                    app: db(),
+                    home: NodeId::new("a"),
+                    ordinal: 0,
+                    epoch: 0,
+                    node: NodeId::new("b"),
+                    fits: true,
+                    base: None,
+                    reason: None,
+                    at_unix_ms: 1,
+                },
+                &on_a(),
+            )
+            .unwrap();
+        standbys
+    }
+
+    #[test]
+    fn an_app_without_a_standby_has_no_evidence() {
+        let mut plain = spec();
+        plain.standby = None;
+        assert_eq!(evidence(&assigned(), &db(), &plain, None, 0), None);
+    }
+
+    #[test]
+    fn evidence_follows_the_record_from_unplaced_to_stale() {
+        let unplaced = evidence(&Standbys::default(), &db(), &spec(), None, 0).unwrap();
+        assert_eq!(unplaced.state, StandbyState::Seeding);
+        assert_eq!(unplaced.describe(), "standby not placed yet (max_loss 5m)");
+
+        let mut standbys = assigned();
+        let seeding = evidence(&standbys, &db(), &spec(), None, 0).unwrap();
+        assert_eq!(
+            seeding.describe(),
+            "standby on b, seeding its first copy (max_loss 5m)"
+        );
+
+        standbys
+            .apply(
+                &StandbyChange::Cut {
+                    app: db(),
+                    generation: 1,
+                    node: NodeId::new("b"),
+                    cut: StandbyCut {
+                        name: "g1-1".into(),
+                        sequence: 1,
+                        recorded_at_unix_ms: 0,
+                        taken_at_unix_ms: 1_000,
+                        epoch: 0,
+                        bytes: 5,
+                        volume_ids: Default::default(),
+                    },
+                    at_unix_ms: 2_000,
+                },
+                &on_a(),
+            )
+            .unwrap();
+        let current = evidence(&standbys, &db(), &spec(), None, 131_000).unwrap();
+        assert_eq!(current.state, StandbyState::Current);
+        assert_eq!(current.copy_age_secs, Some(130));
+        assert_eq!(
+            current.describe(),
+            "standby on b, copy 2m 10s old (max_loss 5m)"
+        );
+        let stale = evidence(&standbys, &db(), &spec(), None, 401_000).unwrap();
+        assert_eq!(stale.state, StandbyState::Stale);
+        assert_eq!(
+            stale.describe(),
+            "standby on b, copy 6m 40s old, older than its window (max_loss 5m)"
+        );
+    }
+
+    /// Review of #3288: a first copy says how long it has been on its way,
+    /// on the leader's clock, and counts as slow an hour past its window.
+    #[test]
+    fn a_seeding_standby_says_for_how_long_and_when_it_is_slow() {
+        let standbys = assigned();
+        let early = evidence(&standbys, &db(), &spec(), None, 1 + 190_000).unwrap();
+        assert_eq!(early.seeding_for_secs, Some(190));
+        assert_eq!(
+            early.describe(),
+            "standby on b, seeding its first copy for 3m 10s (max_loss 5m)"
+        );
+        assert!(!early.seeding_slow());
+        let deadline = 1 + 300_000 + crate::standby::types::SEED_ALLOWANCE_SECS * 1000;
+        assert!(
+            !evidence(&standbys, &db(), &spec(), None, deadline)
+                .unwrap()
+                .seeding_slow()
+        );
+        assert!(
+            evidence(&standbys, &db(), &spec(), None, deadline + 1_000)
+                .unwrap()
+                .seeding_slow()
+        );
+    }
+
+    /// Review of #3288, check 5: a replica started afresh on another node
+    /// says its standby keeps the old volume's last copy.
+    #[test]
+    fn a_replica_started_afresh_elsewhere_says_the_standby_keeps_the_old_copy() {
+        let mut standbys = assigned();
+        standbys
+            .apply(
+                &StandbyChange::Cut {
+                    app: db(),
+                    generation: 1,
+                    node: NodeId::new("b"),
+                    cut: StandbyCut {
+                        name: "g1-1".into(),
+                        sequence: 1,
+                        recorded_at_unix_ms: 0,
+                        taken_at_unix_ms: 1_000,
+                        epoch: 0,
+                        bytes: 5,
+                        volume_ids: Default::default(),
+                    },
+                    at_unix_ms: 2_000,
+                },
+                &on_a(),
+            )
+            .unwrap();
+        let c = NodeId::new("c");
+        let moved = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000).unwrap();
+        assert_eq!(
+            moved.new_volume,
+            Some(NewVolume {
+                old_home: "a".into(),
+                now_on: "c".into()
+            })
+        );
+        assert_eq!(
+            moved.describe(),
+            "standby on b keeps the last copy of the volume the app had on a, copy 1m old; the \
+             app now runs on c with a new volume that has no standby (max_loss 5m)"
+        );
+        let a = NodeId::new("a");
+        assert_eq!(
+            evidence(&standbys, &db(), &spec(), Some((&a, 0)), 61_000)
+                .unwrap()
+                .new_volume,
+            None
+        );
+
+        // Review of #3288, B: a new standby d seeding when the app started
+        // afresh still names b's copy, the one that holds the data.
+        standbys
+            .apply(
+                &StandbyChange::Assign {
+                    app: db(),
+                    home: NodeId::new("a"),
+                    ordinal: 0,
+                    epoch: 0,
+                    node: NodeId::new("d"),
+                    fits: true,
+                    base: None,
+                    reason: None,
+                    at_unix_ms: 3_000,
+                },
+                &on_a(),
+            )
+            .unwrap();
+        let reseeding = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000).unwrap();
+        assert_eq!(reseeding.node.as_deref(), Some("b"));
+        assert_eq!(reseeding.copy_age_secs, Some(60));
+    }
+
+    #[test]
+    fn a_standby_that_wouldnt_fit_says_so() {
+        let mut standbys = assigned();
+        standbys.records.get_mut(&db()).unwrap().fits = false;
+        let evidence = evidence(&standbys, &db(), &spec(), None, 0).unwrap();
+        assert!(!evidence.fits);
+        assert!(
+            evidence
+                .describe()
+                .ends_with("; the app wouldn't fit there today"),
+            "{}",
+            evidence.describe()
+        );
+    }
+
+    #[test]
+    fn a_lost_standby_says_why() {
+        let mut standbys = Standbys::default();
+        standbys
+            .apply(
+                &StandbyChange::Lose {
+                    app: db(),
+                    home: NodeId::new("a"),
+                    ordinal: 0,
+                    epoch: 0,
+                    reason: "no other node is ready".into(),
+                    at_unix_ms: 1,
+                },
+                &on_a(),
+            )
+            .unwrap();
+        let lost = evidence(&standbys, &db(), &spec(), None, 2).unwrap();
+        assert_eq!(
+            lost.describe(),
+            "no standby: no other node is ready (max_loss 5m)"
+        );
+    }
+
+    #[test]
+    fn short_durations_drop_empty_units() {
+        for (secs, shown) in [
+            (0, "0s"),
+            (45, "45s"),
+            (90, "1m 30s"),
+            (7200, "2h"),
+            (3661, "1h 1m 1s"),
+        ] {
+            assert_eq!(short_duration(secs), shown);
+        }
+    }
+}
