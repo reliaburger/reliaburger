@@ -3160,6 +3160,7 @@ mod tests {
             ["/data", "/data.restore-staged"],
             ["/data", "/data.restore-old"],
             ["/data", "/data.restore.json"],
+            ["/data", "/data.move-owed.json"],
             ["/data", "/data"],
             ["/", "/data"],
         ] {

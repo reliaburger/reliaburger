@@ -503,7 +503,21 @@ aren't carried yet either.
    the staging takes the live name. Every step is a rename, and the switch
    runs again after a crash at any point. A replica whose copy can't be
    switched in is left out of the assignment: it never starts on an empty
-   volume.
+   volume. Nor does it once no poll lists the move any more (#3320): the
+   first pass past activation that finds the volume not live writes
+   `<volume>.move-owed.json` beside it (the move and its epoch), the switch
+   deletes it, and until then the volume layer refuses to make that volume
+   (`VolumeError::MovedCopyMissing`). A failover's activation writes and
+   clears the same record. An operator accepts an empty start by stopping
+   the app and removing the volume on that node with `relish volumes
+   delete`, which deletes the record. No record is written for a replica
+   the node has an outgoing order for past activation, and the source's
+   tombstone settles one. The switch refuses a receipt whose move or epoch
+   isn't the record's. A staged copy with a complete receipt waits for its
+   switch whether or not a poll lists the move (it's set aside only by
+   `relish volumes delete`); staging without one is still set aside.
+   `relish volumes` lists an owed volume (`owed a moved copy`) and `relish
+   wtf` reports it (`volume-owed-copy`).
 4. **The source's tombstone.** Once the move has activated (or ended, which
    the leader keeps telling the source about for a while), the source renames
    its copy, record and all, to `<volume>.move-tombstone-<id>-e<epoch>`.

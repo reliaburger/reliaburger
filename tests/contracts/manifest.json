@@ -10846,6 +10846,28 @@
           ]
         },
         {
+          "id": "issue-3320-a_loop_volume_owed_a_moved_copy_is_never_formatted_empty",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_loop_volume_owed_a_moved_copy_is_never_formatted_empty",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-3320-btrfs_a_volume_owed_a_moved_copy_gets_no_subvolume",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::btrfs_a_volume_owed_a_moved_copy_gets_no_subvolume",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
           "id": "issue-657-a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
           "binary": "reliaburger",
           "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
@@ -11133,6 +11155,22 @@
           ],
           "sources": [
             "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start",
+          "binary": "reliaburger",
+          "test": "standby::api_tests::btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/api_tests.rs",
+            "src/standby/copy.rs",
+            "src/standby/worker.rs",
+            "src/standby/activate.rs",
+            "src/bun/api/standby.rs",
+            "src/grill/volume.rs"
           ]
         },
         {

@@ -998,6 +998,110 @@ async fn btrfs_standby_copies_a_seed_and_an_increment_over_the_api() {
     }
 }
 
+/// #2114 on real Btrfs, through the home's real API: a volume whose files
+/// an entrypoint gave to a service user (the root too, at mode 0700, as
+/// PostgreSQL's does) is copied to the standby, failed over onto it, and
+/// keeps every owner and its root's mode through its first start there.
+/// The cut carries the container user the home had handed the volume to;
+/// a volume the home never handed over is still handed over on its first
+/// start.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+async fn btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start() {
+    use crate::grill::volume::{OwnershipPlan, VolumeManager, VolumeOwner, hand_to_container_user};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mapped = |container: u32| {
+        let host = crate::grill::userns::host_id(container).unwrap();
+        VolumeOwner {
+            uid: host,
+            gid: host,
+        }
+    };
+    let owner_of = |path: &std::path::Path| {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        (
+            VolumeOwner {
+                uid: metadata.uid(),
+                gid: metadata.gid(),
+            },
+            metadata.mode() & 0o7777,
+        )
+    };
+    for (round, handed_over) in [(1u64, true), (2, false)] {
+        let home_fs = crate::standby::copy::tests::BtrfsMount::new();
+        let standby_fs = crate::standby::copy::tests::BtrfsMount::new();
+        let live = VolumeManager::new(&home_fs.mount)
+            .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+            .unwrap();
+        std::fs::create_dir(live.join("base")).unwrap();
+        std::fs::write(live.join("base/rows"), b"1").unwrap();
+        std::fs::write(live.join("config"), b"2").unwrap();
+        let service = mapped(999);
+        if handed_over {
+            assert_eq!(
+                hand_to_container_user(&home_fs.mount, &live, mapped(0)).unwrap(),
+                OwnershipPlan::HandOver
+            );
+            // What PostgreSQL's entrypoint does: the data directory and its
+            // files go to its service user, the root to mode 0700. One
+            // file stays the image user's.
+            for path in [live.clone(), live.join("base"), live.join("base/rows")] {
+                std::os::unix::fs::lchown(&path, Some(service.uid), Some(service.gid)).unwrap();
+            }
+            std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (home_name, standby_name) = (format!("own-home-{round}"), format!("own-sb-{round}"));
+        let council = council_with_standby(&home_name, &standby_name).await;
+        let home = node_api(&council, &home_name, home_fs.mount.clone()).await;
+        record_orders(&council, &home_name).await;
+        let order = record_orders(&council, &standby_name).await.remove(0);
+        let receipt = crate::standby::worker::copy_cut(
+            reqwest::Client::new(),
+            None,
+            format!("http://{home}"),
+            standby_fs.mount.clone(),
+            order.clone(),
+        )
+        .await
+        .unwrap();
+        let expected = handed_over.then_some(mapped(0));
+        assert_eq!(receipt.volumes[0].owner, expected, "round {round}");
+
+        let cut = crate::standby::worker::cut_of(&receipt);
+        crate::standby::activate::activate(
+            &standby_fs.mount,
+            "default",
+            "db",
+            &[("/data".to_string(), None)],
+            &cut,
+            &home_name,
+            crate::moves::MoveId(7),
+            1,
+        )
+        .unwrap();
+        let new_live = crate::grill::volume::managed_host_path(
+            &standby_fs.mount,
+            "default",
+            "db",
+            std::path::Path::new("/data"),
+        )
+        .unwrap();
+        let plan = hand_to_container_user(&standby_fs.mount, &new_live, mapped(0)).unwrap();
+        if handed_over {
+            assert_eq!(plan, OwnershipPlan::Keep);
+            assert_eq!(owner_of(&new_live), (service, 0o700));
+            assert_eq!(owner_of(&new_live.join("base/rows")).0, service);
+            assert_eq!(owner_of(&new_live.join("config")).0, mapped(0));
+        } else {
+            assert_eq!(plan, OwnershipPlan::HandOver);
+            assert_eq!(owner_of(&new_live.join("config")).0, mapped(0));
+            assert_eq!(owner_of(&new_live), (mapped(0), 0o755));
+        }
+    }
+}
+
 /// A leader's API with `capabilities` as the nodes' capability reports
 /// (node name, whether its volumes take cuts).
 async fn leader_api_with_capabilities(
