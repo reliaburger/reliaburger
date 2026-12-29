@@ -553,7 +553,6 @@ fn a_replica_a_move_holds_is_held_by_the_move() {
             failover: None,
             sized_volumes: false,
             cause: crate::moves::MoveCause::Operator,
-            failover: None,
         },
     );
     let outcome = on_node(app(&cluster.assess(), "web"), "n1").clone();
