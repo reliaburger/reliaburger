@@ -3055,7 +3055,7 @@ mod tests {
                 &staging,
                 &volume,
                 ROOMY,
-                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                crate::grill::archive::RestoreCounts::default(),
             )
             .await
             .unwrap();
