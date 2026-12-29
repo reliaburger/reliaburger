@@ -188,3 +188,70 @@ Started 2026-12-29T19:52:11Z, finished 2026-12-29T20:33:23Z. Verdict: **PASS** (
 - **zombie-partitioned**: The zombie home: cut off from both peers with its Bun and its container running. Its workload owner stops the app by its writer lease, before the leader's wait for the lease and its margin ends, so there's never a second writer; healed, it rejoins as the standby.
 - **zombie-hung-bun**: The zombie home with a hung Bun (SIGSTOP) as well as cut off: the workload owner outlives Bun and stops the app by the lease on its own.
 - **late-grant**: Spike F1's m3: the home's Bun freezes with a renewal in flight and resumes only after the failover is committed, so the grant lands the instant it's back in touch, before it hears of the new placement. The lease runs from when the renewal was sent, so the late grant has already run out: nothing restarts on the old home.
+
+## After the review: Linux again, 21:41 to 22:23 UTC
+
+An independent review of the PR found that a source still acted on every
+move away that had ended
+([#3345](https://github.com/reliaburger/reliaburger/issues/3345): a replica
+that came back to a node could have its live copy set aside as the old
+move's tombstone, which affects cold moves since 0.4.1), and asked for
+stronger checks. The fix and the checks are in `93000a824`:
+
+- every scenario now reads the copies of the volume on both labelled nodes,
+  not just the old home, and fails if any two writers' runs overlap in time
+  across them; by the last scenario each node held six copies, and none
+  overlapped;
+- `home-returns-committing` fails, rather than passing, if it can't read
+  the old home's new boot id;
+- the fstab entry replaces an older one rather than keeping it.
+
+The whole profile ran again on the Linux host with binaries built from
+`93000a824`: **PASS, 12 of 12**, with the same numbers as before (served
+again after 133 s for a plain loss, 213 s with the standby's Bun killed,
+250 s with the leader's, 52 s when the home came back in time). The Mac
+wasn't run again.
+
+
+Started 2026-12-29T21:41:48Z, finished 2026-12-29T22:23:00Z. Verdict: **PASS** (0 failed).
+
+- Platform: Linux 7.0.0-34-generic on aarch64, quickstart VMs under Lima (QEMU)
+- relish: `the Linux `relish`` (relish 0.4.2)
+- Node binaries: Linux `bun` and `relish`, `--profile hollow --features ebpf`
+- Setup arguments: `none`
+- Scenarios: power-off standby-crash-waiting standby-crash-activating leader-crash-waiting leader-crash-committing new-home-crash-serving old-home-crash-rejoining home-returns-waiting home-returns-committing zombie-partitioned zombie-hung-bun late-grant
+- Evidence: kept on the Studio, not in the repository (`scenarios.jsonl` holds what each scenario saw)
+
+| Check | Result | Detail |
+|---|---|---|
+| cluster | PASS | rb-8b4911481736-1, rb-8b4911481736-2, rb-8b4911481736-3 at 192.168.104.1, 192.168.104.3, 192.168.104.4, in 73 s |
+| Btrfs volumes | PASS | rb-8b4911481736-1 and rb-8b4911481736-3 keep volumes on Btrfs at /var/lib/reliaburger-btrfs/volumes, labelled failover-recovery=yes |
+| app | PASS | failover-ledger serves on rb-8b4911481736-1 with a current standby on rb-8b4911481736-3 |
+| power-off | PASS | power-off on rb-8b4911481736-1; served again after 133 s, old home the standby again after 0 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| standby-crash-waiting | PASS | bun-kill on rb-8b4911481736-1; served again after 213 s, old home the standby again after 0 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| standby-crash-activating | PASS | bun-kill on rb-8b4911481736-3 (phase activation-authorised); served again after 157 s, old home the standby again after 0 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| leader-crash-waiting | PASS | bun-kill on rb-8b4911481736-1; served again after 250 s, old home the standby again after 1 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| leader-crash-committing | PASS | bun-kill on rb-8b4911481736-2 (phase activation-authorised); served again after 157 s, old home the standby again after 0 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| new-home-crash-serving | PASS | bun-kill on rb-8b4911481736-1 (phase completed); served again after 132 s, old home the standby again after 0 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| old-home-crash-rejoining | PASS | bun-kill on rb-8b4911481736-1 (phase seeding); served again after 133 s, old home the standby again after 71 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| home-returns-waiting | PASS | power-on on rb-8b4911481736-3; served again after 52 s, old home the standby again after - s. every check held |
+| home-returns-committing | PASS | power-on on rb-8b4911481736-3 (phase activation-authorised); served again after 134 s, old home the standby again after 0 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| zombie-partitioned | PASS | partition on rb-8b4911481736-1; served again after 133 s, old home the standby again after 10 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| zombie-hung-bun | PASS | partition on rb-8b4911481736-3; served again after 133 s, old home the standby again after 10 s. the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| late-grant | PASS | freeze on rb-8b4911481736-1; served again after 133 s, old home the standby again after 31 s. a request to the leader was in flight when Bun froze (`ss` can't tell a renewal from another call); its answer waited in the socket until Bun thawed; the failover record calls its cut older than max_loss (it counts the minutes the home lay dead); the ledger judges the loss |
+| the cluster at the end | INFO | leader rb-8b4911481736-2; failover-ledger writing on rb-8b4911481736-3; standby {"node": "rb-8b4911481736-1", "state": "current", "max_loss_secs": 120, "copy_age_secs": 14, "reason": "default/failover-ledger failed over from rb-8b4911481736-1 to rb-8b4911481736-3; rb-8b4911481736-1 becomes its standby once it's back", "fits": true} |
+
+#### What each scenario proves
+
+- **power-off**: The baseline: the home loses power, the leader fails the app over to its standby once gossip has called the home dead for failover_after and the lease and its margin have passed, the app serves from the standby within its window, and the old home comes back as the standby.
+- **standby-crash-waiting**: The standby's Bun crashes while the leader is still waiting out the home's silence. Its copy and its record survive the restart, and the failover still happens, once.
+- **standby-crash-activating**: The standby's Bun crashes the moment the failover is committed, while it makes the cut the live volume and starts the app. The restarted Bun finishes the activation from its receipt, never on an empty volume, and the app starts once.
+- **leader-crash-waiting**: A leader change mid-failover: the leader's Bun crashes just before it would decide. The next leader trusts no silence it didn't see: it counts failover_after again from its own takeover (spike F1's m4), then fails over once.
+- **leader-crash-committing**: The leader's Bun crashes the moment its failover entry is committed, before it learns the outcome. The next leader reads the entry, writes no second one, and the app serves from the standby.
+- **new-home-crash-serving**: The new home's Bun crashes once the app serves there, before the old home is back. The app keeps its one home and its epoch, and the old home still rejoins as the standby.
+- **old-home-crash-rejoining**: The old home's Bun crashes while it's being made the standby again (its copy kept aside, an incremental send under way). It never starts the app, and becomes a current standby.
+- **home-returns-waiting**: The home comes back before failover_after: nothing fails over, the home takes a fresh lease and runs the app again, and the standby stays the standby.
+- **home-returns-committing**: The home comes back the moment the failover is committed, mid-failover. Its placement checkpoint still names it, but it never starts the app without a lease granted since this boot, and the leader refuses it one: it rejoins as the standby.
+- **zombie-partitioned**: The zombie home: cut off from both peers with its Bun and its container running. Its workload owner stops the app by its writer lease, before the leader's wait for the lease and its margin ends, so there's never a second writer; healed, it rejoins as the standby.
+- **zombie-hung-bun**: The zombie home with a hung Bun (SIGSTOP) as well as cut off: the workload owner outlives Bun and stops the app by the lease on its own.
+- **late-grant**: Spike F1's m3: the home's Bun freezes with a renewal in flight and resumes only after the failover is committed, so the grant lands the instant it's back in touch, before it hears of the new placement. The lease runs from when the renewal was sent, so the late grant has already run out: nothing restarts on the old home.

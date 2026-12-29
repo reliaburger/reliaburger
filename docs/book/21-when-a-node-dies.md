@@ -3082,3 +3082,11 @@ crash it, so `old-home-crash-rejoining` now starts the VM with `limactl
 start` and watches the guest for the copy it sets aside, which is the first
 sign that it has heard of the failover. And a scenario that misses its
 phase fails rather than passes, which is how we noticed.
+
+The review that found #3345 also tightened the profile's own claims. "Never
+two writers" had rested on the serving copy's ledger and on what the old home
+set aside after the decision. Now every scenario reads every copy of the
+volume on both nodes that can run the app, joins each writer's run across
+the copies it appears in, and fails if any two runs overlap in time. By the
+last scenario each node holds six copies, the history of every failover so
+far, and on the Linux run after the fix none overlapped: 12 of 12 again.
