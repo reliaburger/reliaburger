@@ -119,6 +119,27 @@ impl StopSignal {
     }
 }
 
+/// Give every signal a stop can send its default action in this process,
+/// so a program it then `exec`s starts with none of them ignored.
+///
+/// An ignored signal stays ignored across `exec`, and a non-interactive
+/// shell can't even trap a signal it was started ignoring. A Bun started in
+/// the background of a script inherits SIGINT and SIGQUIT ignored, and one
+/// under `nohup` SIGHUP, so without this a workload asked to stop with one
+/// of them never saw it and was killed once its grace ran out.
+///
+/// It only calls `signal(2)`, which is async-signal-safe, so a `pre_exec`
+/// closure may call it in a forked child.
+pub fn restore_default_stop_signals() -> std::io::Result<()> {
+    use nix::sys::signal::{SigHandler, signal};
+    for stop in StopSignal::ALL {
+        // SAFETY: SIG_DFL installs no handler, so no code of ours can run
+        // when the signal arrives.
+        unsafe { signal(stop.to_nix(), SigHandler::SigDfl) }.map_err(std::io::Error::from)?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for StopSignal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
