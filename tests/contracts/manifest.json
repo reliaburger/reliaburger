@@ -10963,7 +10963,8 @@
       ],
       "boundaries": [
         "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot; group 1's Btrfs round trips cover the export of a real one.",
-        "Each archive reader failure is unit-tested by its code; the cluster tests cover one restore with nothing going wrong, one requested five seconds after the home died, which waits out the leader's 30 s down delay, and one from a home the restarted nodes never saw alive, which a fresh target takes within seconds (#3310)."
+        "Each archive reader failure is unit-tested by its code; the cluster tests cover one restore with nothing going wrong, one requested five seconds after the home died, which waits out the leader's 30 s down delay, and one from a home the restarted nodes never saw alive, which a fresh target takes within seconds (#3310).",
+        "A standby-protected app's restore on --node-is-off is driven through the real leader's move loop and renewal path on an in-process council, its nodes played by the test, since a macOS test cluster can't place such an app (its standby needs Btrfs): it activates only once the home has gone the lease and its margin (80 s) without a renewal, and a home that keeps renewing gets it cancelled as not powered off (#2114)."
       ],
       "cases": [
         {
@@ -11002,6 +11003,32 @@
             "tests/placement.rs",
             "tests/support/cluster.rs",
             "src/bun/moves.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease",
+          "binary": "reliaburger::placement",
+          "test": "a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "src/bun/moves.rs",
+            "src/moves/writer_lease.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "src/bun/moves.rs",
+            "src/moves/writer_lease.rs"
           ]
         },
         {

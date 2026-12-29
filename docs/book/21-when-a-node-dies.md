@@ -2113,6 +2113,16 @@ keeps the old copy aside. An archive sealed under another key, or by another
 cluster, or whose manifest is gone, fails with `wrong_key`, `other_cluster`
 or `manifest_missing`, and leaves nothing that could be switched in.
 
+Two more run under `make test-cluster`, because they take real minutes. A
+macOS test cluster can't place a standby-protected app (its standby needs
+Btrfs), so they put the app's spec and placement into one in-process council
+directly and play the nodes, while the leader's move loop and its renewal
+path are the real ones. In the first, the home renews once and the restore,
+unpacked at once, sits in `state-ready` and activates 80 seconds after that
+renewal, not sooner. In the second, the home renews every ten seconds, as
+Bun does; the restore never activates, and ten minutes later it's cancelled
+as "isn't powered off", with the home still granted its lease.
+
 `make test-cluster` runs the whole thing on two in-process nodes: the restore
 is refused while the app runs, then the app is stopped, the restore unpacks
 the archive onto the other node and completes with the app still stopped,

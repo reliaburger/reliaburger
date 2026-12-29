@@ -152,6 +152,14 @@ filter = 'binary(placement) & test(=a_cold_move_over_node_certificates_waits_out
 test-group = "process-heavy"
 slow-timeout = { period = "120s", terminate-after = 4 }
 
+# The writer-lease restore tests (#2114) wait in real time on an in-process
+# council: one for the lease and its margin (80 s), one for the leader's
+# ten-minute deadline before a move activates, with the home renewing all
+# along. Their work is waiting, not CPU. The limit only has to catch a hang.
+[[profile.default.overrides]]
+filter = 'binary(placement) & test(/^(a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease|a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off)$/)'
+slow-timeout = { period = "120s", terminate-after = 6 }
+
 # Each mayo_memory test writes four hours of collection, 240 fsync'd
 # Parquet files, before it measures a heap peak. The verdict is memory, not
 # time; the write scales with the CPU and disk the host has left. Alone on a

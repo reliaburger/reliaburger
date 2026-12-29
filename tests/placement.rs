@@ -2395,6 +2395,319 @@ async fn a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seco
     tear_down_restore_setup(setup, n4).await;
 }
 
+/// A council of one node, leading, for the writer-lease restore tests.
+async fn lease_test_leader() -> Arc<reliaburger::council::node::CouncilNode> {
+    use reliaburger::council::log_store::MemLogStore;
+    use reliaburger::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use reliaburger::council::state_machine::CouncilStateMachine;
+    use reliaburger::council::types::{CouncilConfig, CouncilNodeInfo};
+
+    let router = InMemoryRaftRouter::new();
+    let network = InMemoryRaftNetworkFactory::new(1, router.clone());
+    let node = reliaburger::council::node::CouncilNode::new(
+        1,
+        CouncilConfig::default(),
+        network,
+        MemLogStore::new(),
+        CouncilStateMachine::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    router.register(1, &node).await;
+    node.initialize(std::collections::BTreeMap::from([(
+        1u64,
+        CouncilNodeInfo::new("127.0.0.1:9001".parse().unwrap(), "leader".to_string()),
+    )]))
+    .await
+    .unwrap();
+    cluster_support::wait_until_leading(&node).await;
+    Arc::new(node)
+}
+
+/// What a writer-lease restore test drives: the leader, `db`'s replica,
+/// and the restore's id.
+struct LeasedRestore {
+    council: Arc<reliaburger::council::node::CouncilNode>,
+    replica: reliaburger::moves::Replica,
+    id: reliaburger::moves::MoveId,
+}
+
+/// `db`, with a standby, runs on `home`; the operator restores it onto
+/// `target`, stating `home` is powered off.
+///
+/// A standby-protected app can't be placed on a macOS test cluster: its
+/// standby needs Btrfs volumes, and its nodes a workload owner that
+/// enforces the lease. So the app's spec and placement go into the
+/// council directly, past apply's checks, and the test plays the nodes:
+/// the home's renewals go through the leader's own renewal path
+/// (`renew_locked`, as `POST /v1/moves/writer-leases/renew` calls it), and
+/// the target's reports into the leader's reports. The leader's move loop
+/// (`leader_round`) and the council are the real ones.
+async fn leased_restore(home: &str, target: &str) -> LeasedRestore {
+    use reliaburger::council::types::{CouncilResponse, RaftRequest};
+    use reliaburger::meat::types::{AppId, NodeId, Placement, Resources, SchedulingDecision};
+
+    let council = lease_test_leader().await;
+    let db = AppId::new("db", "default");
+    let spec: Box<reliaburger::config::app::AppSpec> = Box::new(
+        toml::from_str(
+            "image = 'db:v1'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap(),
+    );
+    assert!(reliaburger::moves::writer_lease::standby_protected(&spec));
+    council
+        .write(RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec,
+        })
+        .await
+        .unwrap();
+    let expected_log_id = council.desired_state().await.last_applied_log;
+    let placed = council
+        .write(RaftRequest::SchedulingDecisions {
+            expected_log_id,
+            decisions: vec![SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![Placement {
+                    node_id: NodeId::new(home),
+                    resources: Resources::new(100, 0, 0),
+                    ordinal: 0,
+                }],
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(placed, CouncilResponse::Refused { .. }),
+        "{placed:?}"
+    );
+    let replica = reliaburger::moves::Replica {
+        app: db,
+        ordinal: 0,
+    };
+    let requested = council
+        .write(RaftRequest::Move(Box::new(
+            reliaburger::moves::MoveChange::Request {
+                replica: replica.clone(),
+                source: NodeId::new(home),
+                target: NodeId::new(target),
+                mode: reliaburger::moves::MoveMode::Restore,
+                requested_by: "alice".into(),
+                cause: reliaburger::moves::MoveCause::Operator,
+                transport: reliaburger::moves::VolumeTransport::NodeCertificates,
+                // Now: the leader caps a move's age by the record's clock.
+                at_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
+                council_id: "lease-test".into(),
+                restore: Some(Box::new(reliaburger::moves::RestoreSource {
+                    from: "file:///backups".into(),
+                    archives: vec![reliaburger::moves::RestoreArchive {
+                        volume: "/data".into(),
+                        manifest: "default/db/a/data/manifests/1-x.json".into(),
+                        size_bytes: None,
+                    }],
+                    failure: None,
+                    home_off: Some(home.into()),
+                    app_stopped: false,
+                    writer_lease_until_unix_ms: None,
+                })),
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(
+        !matches!(requested, CouncilResponse::Refused { .. }),
+        "{requested:?}"
+    );
+    let id = council
+        .desired_state()
+        .await
+        .moves
+        .live_for(&replica)
+        .expect("the restore is in flight")
+        .id;
+    // The target got ready and unpacked the archive at once.
+    let mut reports = council.move_reports().lock().await;
+    reports.insert(reliaburger::moves::node::MoveReport::Prepared {
+        id,
+        node: NodeId::new(target),
+    });
+    reports.insert(reliaburger::moves::node::MoveReport::Imported {
+        id,
+        epoch: 0,
+        node: NodeId::new(target),
+    });
+    drop(reports);
+    LeasedRestore {
+        council,
+        replica,
+        id,
+    }
+}
+
+impl LeasedRestore {
+    /// The home renews its writer lease through the leader's renewal
+    /// path; whether it was granted.
+    async fn renew(&self, home: &str) -> bool {
+        let council = &self.council;
+        let recovery_epoch = council.desired_state().await.recovery_epoch;
+        let replica = self.replica.clone();
+        let renewed = reliaburger::moves::writer_lease::renew_locked(
+            council.writer_contacts(),
+            council.current_term(),
+            &reliaburger::meat::types::NodeId::new(home),
+            &[reliaburger::moves::node::ReplicaGrant {
+                replica: replica.clone(),
+                epoch: council.desired_state().await.moves.epoch(&replica),
+            }],
+            None,
+            reliaburger::moves::writer_lease::RecoveryEpochs {
+                leader: recovery_epoch,
+                node_seen: recovery_epoch,
+            },
+            || async {
+                vec![
+                    council
+                        .read_desired(|desired| {
+                            reliaburger::moves::writer_lease::placement_view(desired, &replica)
+                        })
+                        .await,
+                ]
+            },
+        )
+        .await;
+        if renewed.answer.granted.is_empty() {
+            eprintln!("{home}'s renewal refused: {:?}", renewed.answer.refused);
+        }
+        !renewed.answer.granted.is_empty()
+    }
+
+    /// The restore's record now.
+    async fn record(&self) -> reliaburger::moves::MoveRecord {
+        self.council.desired_state().await.moves.records[&self.id].clone()
+    }
+}
+
+/// #2114 (review of #3331): a restore of a standby-protected app on the
+/// operator's word that its home is off doesn't activate while the home
+/// may still hold its writer lease. A home that's only cut off runs the
+/// app until its lease runs out, so the leader waits the lease and its
+/// margin (80 s) from the home's last renewal before it hands the replica
+/// to the target, and notes the wait on the record meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow writer-lease restore acceptance; run with make test-cluster"]
+async fn a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease() {
+    use reliaburger::moves::MovePhase;
+    let restore = leased_restore("a", "b").await;
+    assert!(restore.renew("a").await, "the home's last renewal");
+    let renewed = tokio::time::Instant::now();
+    let bound = reliaburger::moves::writer_lease::SILENCE_BEFORE_FAILOVER;
+    let mut watch = reliaburger::bun::moves::Watch::with_down_after(Duration::ZERO);
+    let alive = [reliaburger::meat::types::NodeId::new("b")];
+    let mut ready_at = None;
+    let activated_at = loop {
+        reliaburger::bun::moves::leader_round(&restore.council, &alive, &mut watch).await;
+        let record = restore.record().await;
+        match record.phase {
+            MovePhase::StateReady => {
+                ready_at.get_or_insert(renewed.elapsed());
+            }
+            phase if phase.activated() => break renewed.elapsed(),
+            MovePhase::Requested | MovePhase::Prepared | MovePhase::SourceFenced => {}
+            other => panic!("the restore ended {other}: {record:?}"),
+        }
+        assert!(
+            renewed.elapsed() < bound + Duration::from_secs(30),
+            "never activated: {record:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let ready_at = ready_at.expect("the restore waited in state-ready");
+    eprintln!(
+        "state-ready at +{:.1} s, activated at +{:.1} s after the home's last renewal",
+        ready_at.as_secs_f64(),
+        activated_at.as_secs_f64()
+    );
+    assert!(
+        ready_at < Duration::from_secs(10),
+        "the unpacked restore reached state-ready late"
+    );
+    assert!(
+        activated_at >= bound,
+        "activated {activated_at:?} after the home's last renewal, inside its lease and margin"
+    );
+    assert!(
+        activated_at <= bound + Duration::from_secs(5),
+        "activated {activated_at:?} after the home's last renewal"
+    );
+    let record = restore.record().await;
+    assert!(
+        record
+            .restore
+            .as_ref()
+            .and_then(|source| source.writer_lease_until_unix_ms)
+            .is_some(),
+        "the wait was noted for `relish move status`: {record:?}"
+    );
+    assert_eq!(
+        restore.council.desired_state().await.scheduling[&restore.replica.app][0].node_id,
+        reliaburger::meat::types::NodeId::new("b"),
+        "activation handed the replica to the target"
+    );
+    assert!(
+        !restore.renew("a").await,
+        "the old home's renewal is refused once the replica is the target's"
+    );
+}
+
+/// #2114 (review of #3331): a home that keeps renewing its writer lease
+/// isn't powered off, whatever the operator said. The restore never
+/// activates, and the leader's ten-minute deadline cancels it saying so;
+/// the home keeps its lease and the app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow writer-lease restore acceptance; run with make test-cluster"]
+async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
+    use reliaburger::moves::MovePhase;
+    let restore = leased_restore("a", "b").await;
+    let mut watch = reliaburger::bun::moves::Watch::with_down_after(Duration::ZERO);
+    let alive = [reliaburger::meat::types::NodeId::new("b")];
+    let started = tokio::time::Instant::now();
+    let deadline = Duration::from_millis(reliaburger::moves::plan::PREPARE_DEADLINE_MS);
+    let mut last_renewal = None::<tokio::time::Instant>;
+    let record = loop {
+        // Every ten seconds, as Bun renews.
+        if last_renewal.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+            assert!(restore.renew("a").await, "a renewal was refused");
+            last_renewal = Some(tokio::time::Instant::now());
+        }
+        reliaburger::bun::moves::leader_round(&restore.council, &alive, &mut watch).await;
+        let record = restore.record().await;
+        assert!(
+            !record.phase.activated(),
+            "activated while the home renews: {record:?}"
+        );
+        if record.phase == MovePhase::Cancelled {
+            break record;
+        }
+        assert!(
+            started.elapsed() < deadline + Duration::from_secs(60),
+            "never cancelled: {record:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let reason = record.reason.unwrap_or_default();
+    assert!(reason.contains("isn't powered off"), "{reason}");
+    assert!(reason.contains("a's writer lease"), "{reason}");
+    assert!(
+        restore.renew("a").await,
+        "the home keeps its lease once the restore is cancelled"
+    );
+}
+
 /// How big the sparse file is whose hash must outlast the source's hold
 /// on an ask for its manifests (#3181). A hole reads back as zeros at
 /// memory speed and SHA-256 is built optimised even in tests, so only size
