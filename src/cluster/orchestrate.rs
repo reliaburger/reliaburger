@@ -6175,6 +6175,7 @@ mod tests {
                     peer: None,
                     sized: false,
                     failover_cut: None,
+                    restore: None,
                 }],
                 incoming: vec![],
             },
@@ -10648,8 +10649,11 @@ image = "web:v1"
                 carries_volumes: false,
                 volumes: Vec::new(),
                 imported_bytes: 0,
+                imported_entries: 0,
+                transfer: None,
                 sized_volumes: false,
                 cause: crate::moves::MoveCause::Operator,
+                restore: None,
             },
         );
         assert!(matches!(
@@ -11553,10 +11557,13 @@ image = "web:v1"
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
                 imported_bytes: 0,
+                imported_entries: 0,
+                transfer: None,
                 sized_volumes: false,
                 reason: Some("target home is down".into()),
                 stopped_in: Some(crate::moves::MovePhase::ActivationAuthorised),
                 failover: None,
+                restore: None,
             },
         );
         desired.moves.epochs.insert(replica.clone(), 1);
@@ -13711,10 +13718,13 @@ image = "web:v1"
                 requested_at_unix_ms: 1,
                 changed_at_unix_ms: 2,
                 imported_bytes: 0,
+                imported_entries: 0,
+                transfer: None,
                 sized_volumes: false,
                 reason: None,
                 stopped_in: None,
                 failover: None,
+                restore: None,
             },
         );
         let events = Arc::new(tokio::sync::RwLock::new(EventStore::new()));

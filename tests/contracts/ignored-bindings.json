@@ -246,6 +246,42 @@
     "test": "grill::snapshot::tests::btrfs_restore_keeps_the_volume_quota"
   },
   {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_ownership",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_modes",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_symlinks",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_hardlinks",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_keeps_sparse_files",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_archive_round_trip_drops_xattrs_and_says_so",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so"
+  },
+  {
     "source": "src/grill/snapshot.rs",
     "function": "btrfs_interrupted_snapshot_is_cleaned_up_on_restart",
     "binary": "reliaburger",
@@ -2809,6 +2845,18 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "a_drained_replica_stops_only_after_every_other_node_drops_it",
+    "binary": "reliaburger::placement",
+    "test": "a_drained_replica_stops_only_after_every_other_node_drops_it"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_cold_move_over_node_certificates_waits_out_a_long_hash",
+    "binary": "reliaburger::placement",
+    "test": "a_cold_move_over_node_certificates_waits_out_a_long_hash"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "a_seatless_source_carries_a_volume_to_another_node",
     "binary": "reliaburger::placement",
     "test": "a_seatless_source_carries_a_volume_to_another_node"
@@ -2884,5 +2932,17 @@
     "function": "btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
     "binary": "reliaburger",
     "test": "standby::api_tests::btrfs_standby_copies_a_seed_and_an_increment_over_the_api"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+    "binary": "reliaburger::placement",
+    "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two"
+  },
+  {
+    "source": "src/cluster/move_guard.rs",
+    "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+    "binary": "reliaburger",
+    "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes"
   }
 ]

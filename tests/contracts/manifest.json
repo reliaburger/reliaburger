@@ -4647,6 +4647,72 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_ownership",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_modes",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_symlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_hardlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_sparse_files",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
           "binary": "reliaburger",
           "test": "grill::snapshot::tests::btrfs_volumes_with_formerly_colliding_slugs_stay_separate",
@@ -10874,6 +10940,47 @@
       ]
     },
     {
+      "id": "issue-2115-restore",
+      "issue": 2115,
+      "promise": "A restore puts an app's volumes back from archives in an object store onto any node, as a cold move whose source is the archive: it is refused while the app runs on a live home, the target unpacks each archive into private staging with the target's size applied, activation switches it in and moves the home, the app starts there on the archive's data, and the old home keeps its copy as a tombstone.",
+      "supported_paths": [
+        "Two-node ProcessGrill clusters wired as bun --cluster runs, restoring from a file:// store",
+        "Linux root targets whose volumes are a Btrfs subvolume with a quota, a loop-ext4 image or a plain directory"
+      ],
+      "refused_paths": [
+        "The council refuses a restore of an app with no managed volume, more than one replica, a daemon set or a host path, archives that don't name each volume once, an app running on a node other than its home, a retired or cordoned target, a rollout in flight, and a replica already moving or needing recovery; the API refuses while the app runs on a live home."
+      ],
+      "boundaries": [
+        "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot; group 1's Btrfs round trips cover the export of a real one.",
+        "Each archive reader failure is unit-tested by its code; the cluster test covers one restore with nothing going wrong."
+      ],
+      "cases": [
+        {
+          "id": "issue-2115-a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-2115-btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "binary": "reliaburger",
+          "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/cluster/move_guard.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2114-standby-copy",
       "issue": 2114,
       "promise": "A standby receives a consistent Btrfs cut of an app's managed volume from its home: a full send first, then increments against the cut both hold, each checked by SHA-256 and counted only once its receipt is durable, over the nodes' real APIs with the leader recording each cut. A stream cut short or altered leaves the previous cut intact and usable, and pruning never takes the pinned parent.",
@@ -11035,6 +11142,63 @@
       ],
       "boundaries": [
         "Aborting an in-process agent stands in for a crash or SIGKILL of Bun; the owners, the cgroup and the workload process are real. The image runtime is a mock."
+      ]
+    },
+    {
+      "id": "issue-3221-a-drained-replica-stops-only-after-every-other-node-drops-it",
+      "issue": 3221,
+      "promise": "A replica a drain moves off a node keeps running until every other node has dropped it as a backend: the moment its process is gone, no other node's installed view still names it.",
+      "supported_paths": [
+        "In-process wired nodes with node certificates that release a leaving instance through the leader's producer release, with durable discovery ownership and an owned process runtime, as a runc node with eBPF enforcement does (#3275)"
+      ],
+      "cases": [
+        {
+          "id": "issue-3221-a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "binary": "reliaburger::placement",
+          "test": "a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "tests/support/host_containers.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A node without durable discovery ownership, as a node on the process runtime runs in production, frees a leaving instance once its own view has dropped it and doesn't wait for other nodes."
+      ],
+      "boundaries": [
+        "The workloads are host processes on the process runtime, not runc containers, and nothing is enforced in the kernel; the release, the leader's fence and the withdrawal receipts are the production code."
+      ]
+    },
+    {
+      "id": "issue-3181-a-cold-move-over-node-certificates-waits-out-a-long-hash",
+      "issue": 3181,
+      "promise": "On a cluster with node certificates, a cold move whose source takes longer to hash the volume than it holds an ask for the manifests completes: the source answers the target's certificate and service token with 202 Accepted and its counts while it hashes, the leader notes the source hashing in the move's record, a Hashing report from a node that isn't the source is dropped, one naming another node than the certificate is refused, and the data arrives on the target.",
+      "supported_paths": [
+        "In-process wired nodes whose APIs speak TLS with node certificates and make their peer calls over mTLS; gossip and Raft stay plaintext"
+      ],
+      "cases": [
+        {
+          "id": "issue-3181-a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A Hashing report from the move's target is dropped, and a report naming another node than its TLS certificate is refused."
+      ],
+      "boundaries": [
+        "A 12 GiB sparse file stands in for a volume whose hash is slow: its holes hash at memory speed, so the hash lasts seconds, not the hours a real large volume takes. The runtime runs the app as a host process."
       ]
     }
   ]

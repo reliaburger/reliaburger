@@ -264,6 +264,8 @@ impl Simulation {
             max_unavailable: 1,
             others_unavailable: 0,
             step_held: false,
+            replicas: Some(1),
+            stopped: false,
         }
     }
 
@@ -328,6 +330,7 @@ impl Simulation {
                 peer: None,
                 sized: false,
                 failover_cut: None,
+                restore: None,
             };
             if record.source == me {
                 moves.outgoing.push(order.clone());
@@ -463,6 +466,8 @@ impl Simulation {
                     now_unix_ms: now,
                     import: None,
                     hashing: None,
+                    app_stopped: false,
+                    transfer: None,
                 },
             ) {
                 changes.push((change, index_of(&record.target)));
@@ -711,6 +716,7 @@ impl Simulation {
                             transport: crate::moves::VolumeTransport::NodeCertificates,
                             at_unix_ms: self.now_ms,
                             council_id: "model".into(),
+                            restore: None,
                         },
                         target,
                     );
@@ -933,6 +939,7 @@ fn start_move(simulation: &mut Simulation, target: usize) {
                 transport: crate::moves::VolumeTransport::NodeCertificates,
                 at_unix_ms: at,
                 council_id: "model".into(),
+                restore: None,
             },
             target,
         )

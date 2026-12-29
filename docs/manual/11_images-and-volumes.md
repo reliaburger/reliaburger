@@ -779,7 +779,10 @@ relish apply db.toml     # start it again
 ```
 
 Restore overwrites the live volume, so stop the app first. On other
-filesystems, snapshot commands fail with an error saying so.
+filesystems, snapshot commands fail with an error that names the two ways
+out: put `[storage] volumes` on Btrfs, or have the app dump its own data to
+the object store from a cron job. Restoring an archive works on any
+filesystem ([Restoring onto any node](#restoring-onto-any-node)).
 
 A managed volume lives on the node that runs its app, and snapshot commands
 act there whichever node you send them to: the node that receives one asks the
@@ -854,10 +857,172 @@ The spool always leaves 5% of the volumes filesystem free, or 10 GiB on a
 filesystem larger than 200 GiB; an archive that would cut into that reserve
 fails and is retried on the next sweep. Objects land under
 `<prefix>/<namespace>/<app>/<node>/<volume>/`: the archive is
-`archives/sha256-<digest>.tar.gz`, and a JSON manifest in `manifests/` names
-the snapshot, its volume, node and creation time. Two nodes running the same
-app never overwrite each other's archives, and neither does reusing a
-snapshot name.
+`archives/sha256-<digest>.tar.gz.sealed`, and a JSON manifest in
+`manifests/` names the snapshot, its volume, node and creation time. Two
+nodes running the same app never overwrite each other's archives, and
+neither does reusing a snapshot name.
+
+### Sealed archives
+
+Every archive is sealed with keys derived from the cluster master key, the
+way council backups are, so a copy of the bucket alone doesn't give anyone
+your data. The seal also records the cluster that wrote it. A node with no
+`[security] master_key_path` still takes scheduled snapshots, but it uploads
+nothing, and logs `snapshot upload disabled` at start to say why.
+
+The same snapshot always seals to the same bytes, so an export retried after
+a power cut lands on the archive that's already there instead of adding
+another.
+
+An archive keeps file contents, owners and groups, modes (setuid, setgid and
+sticky bits included), modification times, symlinks (as links: the archive
+never reads what one points at), hardlinks (one file with several names, not
+several copies) and sparse files (holes stay holes). It leaves out extended
+attributes, and with them ACLs, as well as sockets, FIFOs and device nodes,
+which mean nothing without the process or the host that made them. Each
+manifest lists both under `keeps` and `drops`.
+
+The manifest also records what a restore needs before it opens the archive:
+`cluster` (the root CA fingerprint `relish` shows as the cluster id),
+`written_by` (the release), and under `volume` the `backend`, the
+`size_bytes` the volume was created with and the container user (`owner`) it
+was last handed to. Its `authentication` is an HMAC of the rest under a key
+derived from the master key, and the archive's sealed header names the
+snapshot it holds, so a restore refuses a manifest someone edited or pointed
+at another app's or another snapshot's archive (`manifest_mismatch`). It
+can't stop someone with write access to the bucket from deleting the newer
+manifests, though, so "the newest snapshot in the bucket" is only as
+trustworthy as the bucket's delete permissions.
+
+What the seal doesn't hide: manifests are plain JSON, so anyone who can read
+the bucket sees each archive's cluster id, node, namespace, app, volume
+path, snapshot name and time, sizes, the volume's backend, size and owner,
+and the release that wrote it. Object keys carry the namespace, app, node
+and volume too. Only file names and contents are sealed. Archives written by
+0.4.1 and earlier stay unsealed in the bucket until you delete them.
+
+To see what a destination holds for an app, ask it directly:
+
+```sh
+relish snapshot list db --from s3://backups/volumes
+```
+
+It lists the archives every node uploaded for the app, newest first, with
+the node, volume, snapshot and size, and the manifest key that names each
+one. It reads manifests only, so it needs no master key and no running
+cluster, the same as `relish council backups`, and so nothing it prints is
+authenticated: anyone with write access to the bucket can change what it
+shows. It strips terminal escapes from what it prints, and in `-o json`
+marks every string as `untrusted`. A manifest it can't read, or one filed
+under another app, node or volume than it names, is listed as `unreadable`,
+with the reason, rather than left out. It reads at most 10,000 manifests of
+up to 64 KiB each.
+
+Archives are the one format meant to cross releases before 1.0: the release
+after 0.4.2 will still restore 0.4.2's archives.
+
+### Restoring onto any node
+
+When a node dies with your database on it, or a volume goes bad, put the
+newest archive back on whichever node you like:
+
+```sh
+relish stop db
+relish snapshot restore db --from s3://backups/volumes --to node-2
+relish move status
+relish apply db.toml     # start it again, now on node-2
+```
+
+A restore is a cold move whose source is an archive rather than a node, so
+`relish move status` and the timeline show it the way they show a move, with
+`archive` where a move names its source. The target downloads each volume's
+archive, checks it against its manifest, and unpacks it into private staging
+beside the volume, made the way that node makes a volume: a Btrfs subvolume
+or a loop-mounted image gets the `size` the app's spec gives the volume now.
+Only once every volume is unpacked and synced does the council activate the
+restore, which switches the staged copy in by rename and makes the target the
+app's home at a new ownership epoch. A restore killed at any point leaves the
+old volume or the restored one at the live path, never a half-unpacked one.
+
+A restore leaves the app in the run state it had. A stopped app stays
+stopped, with its home on the target and the archive's data at the live path;
+`relish move status` says so when the restore completes, and `relish apply`
+of the app starts it there. An app that was running (only possible when its
+home is powered off, below) carries on running on the target.
+
+It works onto any backend: unpacking needs no snapshots, so a Btrfs archive
+restores onto a loop-ext4 or plain-directory node, and back.
+
+Without `--to`, the leader picks a live node the app fits on, preferring the
+one with the fewest placements. Without `--archive`, the restore takes the
+newest snapshot that has a readable archive for every volume the store holds
+for the app, so the volumes come back from one moment; if no snapshot covers
+them all, name archives with `--archive`, once per volume, using the manifest
+keys `relish snapshot list --from` prints.
+
+`relish` lists the store with the credentials in its own environment, and
+the target opens it with the credentials in the target's environment, as the
+snapshot schedule does. A `file://` store must be at the same path on both.
+The store URL takes no user, password, query or fragment (no presigned URLs):
+it's kept in the move's record, which any token can read.
+
+A restore is refused while the app runs on a node gossip can see: stop it
+first, so nothing writes to the copy being replaced. "Dead" to gossip only
+means gossip can't see the node. A node cut off from the rest of the cluster
+looks exactly the same, and it keeps running the app and taking writes from
+the clients on its side of the cut; nothing stops it, and when it rejoins,
+the writes it took after the cut are in its old copy, which the restore has
+made a tombstone, not in the restored volume. So whenever gossip can't see
+the app's home, running or stopped, the restore needs your word that the node
+is powered off:
+
+```sh
+relish snapshot restore db --from s3://backups/volumes --to node-2 --node-is-off node-1
+```
+
+`--node-is-off` must name the app's home, and is refused for a node gossip
+still sees. The record keeps the statement (`restore.home_off`), and the
+audit trail and the timeline name it. The restore then goes on without the
+home's fence and releases the dead home without a decommission; if the node
+comes back, it finds the app's home elsewhere and stops it. Either way, the
+old home's copy becomes a labelled tombstone
+(`<volume>.move-tombstone-<id>-e<epoch>`), which `relish volumes` lists and
+`relish volumes delete` removes, as a move's is. A copy already at the
+target's live path, as in a restore onto the app's own home, is kept aside as
+`<volume>.move-displaced-<id>`. Nothing removes it on its own: `relish
+volumes` lists it as an orphaned volume, and `relish volumes delete` removes
+it once you're sure you don't need it.
+
+Only an app with one replica can be restored: each replica keeps its own copy
+of its volumes, and a restore puts back one. The app needs an archive for
+every managed volume, and the target needs the master key
+(`[security] master_key_path`) to open them.
+
+Before it downloads anything, the target checks the archive's header and the
+manifest's authentication, then that the archive fits: its files in the
+volume's `size`, and the download plus the files in the volumes filesystem's
+free space, with a tenth to spare. The download is spooled beside the volume
+on that filesystem, outside the volume's quota, and removed once the archive
+is unpacked.
+
+A restore that fails is cancelled with the reader's `code` on the record
+(`relish move status -o json` shows it as `restore.failure`), leaving the
+app's volumes as they were: a manifest it can't read, including one from
+0.4.1 or earlier, whose archive isn't sealed (`manifest_unreadable`), or one
+that's gone (`manifest_missing`); a manifest that doesn't match its archive
+or its place in the store, or whose authentication doesn't hold under the
+master key, as when someone with write access to the bucket edited it
+(`manifest_mismatch`); an archive of another app or volume (`other_volume`);
+an archive another cluster wrote (`other_cluster`); a missing archive
+(`archive_missing`); one shorter than its manifest says (`truncated`); one
+whose bytes don't match its digest or whose seal doesn't hold (`corrupted`);
+one sealed under another master key (`wrong_key`); one bigger than the
+volume's `size` (`volume_too_small`); one the volumes filesystem has no room
+for, or that fills it (`no_space`); one that won't unpack (`unpack_failed`); a
+target with no master key (`no_master_key`); and a store URL the target won't
+open (`invalid_source`). For a damaged or tampered archive the reason suggests
+naming an older one with `--archive`. An object store that doesn't answer is
+tried again.
 
 A snapshot counts as exported only once its archive and manifest are stored
 and its receipt is written, so a power cut or a restart mid-upload just means

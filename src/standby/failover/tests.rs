@@ -775,6 +775,8 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
         now_unix_ms: 2_000_000,
         import: None,
         hashing: None,
+        app_stopped: false,
+        transfer: None,
     };
     assert_eq!(crate::moves::plan::next(&record, context(60_000)), None);
     let held =
@@ -830,7 +832,11 @@ fn the_loss_is_judged_up_to_the_homes_last_contact_not_the_activation() {
         .failover
         .clone()
         .unwrap();
-    assert_eq!(facts.loss_bound_ms, 60_000);
+    // Up to the home's last word, plus what it may still have written
+    // under its last lease before its owner killed the app.
+    let tail = (crate::moves::writer_lease::LEASE - crate::moves::writer_lease::KILL_BUDGET)
+        .as_millis() as u64;
+    assert_eq!(facts.loss_bound_ms, 60_000 + tail);
     assert_eq!(facts.cut_age_ms, 300_000);
     assert!(!facts.over_window());
     // Without a last contact (a leader that never heard the home), the

@@ -2851,19 +2851,52 @@ enum SnapshotAction {
         name: Option<String>,
     },
     /// List an app's snapshots, newest first.
+    ///
+    /// With `--from`, list the archives an object store holds for the app
+    /// instead: from every node, newest first, read from their manifests.
+    /// Needs no master key and no running cluster.
     List {
         /// App name.
         app: String,
         /// Namespace (default: "default").
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
+        /// An object store the snapshot schedule uploads to (`file://`,
+        /// `s3://`, `gs://`), as `[storage.snapshots] upload_url` names it.
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Restore a snapshot over its live volume (stop the app first).
+    ///
+    /// With `--from`, restore the app's volumes from archives in an object
+    /// store instead, onto any node: a cold move whose source is the
+    /// archive. The app must be stopped, or its home dead; it starts on the
+    /// node once the archives are in. `relish move status` follows it.
     Restore {
         /// App name.
         app: String,
-        /// Snapshot name.
-        name: String,
+        /// Snapshot name (without `--from`).
+        #[arg(required_unless_present = "from")]
+        name: Option<String>,
+        /// An object store the snapshot schedule uploads to (`file://`,
+        /// `s3://`, `gs://`).
+        #[arg(long, conflicts_with = "name")]
+        from: Option<String>,
+        /// The manifest (or archive) key of the archive to restore, as
+        /// `relish snapshot list --from` shows it; once per volume. Omitted
+        /// = the newest readable archive of each volume.
+        #[arg(long, requires = "from")]
+        archive: Vec<String>,
+        /// The node to restore onto. Omitted = the leader picks a node the
+        /// app fits on.
+        #[arg(long, requires = "from")]
+        to: Option<String>,
+        /// State that the app's home NODE is powered off. Needed when gossip
+        /// can't see the home: a node cut off from the cluster may still run
+        /// the app, and the restore goes on without its fence only on your
+        /// word.
+        #[arg(long = reliaburger::moves::restore::NODE_IS_OFF, value_name = "NODE", requires = "from")]
+        node_is_off: Option<String>,
         /// Namespace (default: "default").
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
@@ -3508,15 +3541,46 @@ async fn main() -> ExitCode {
                 )
                 .await
             }
-            SnapshotAction::List { app, namespace } => {
-                commands::snapshot_list(app, namespace, cli.output).await
+            SnapshotAction::List {
+                app,
+                namespace,
+                from: Some(from),
+            } => commands::snapshot_list_from(app, namespace, from, cli.output).await,
+            SnapshotAction::List {
+                app,
+                namespace,
+                from: None,
+            } => commands::snapshot_list(app, namespace, cli.output).await,
+            SnapshotAction::Restore {
+                app,
+                name: _,
+                from: Some(from),
+                archive,
+                to,
+                node_is_off,
+                namespace,
+                volume: _,
+            } => {
+                commands::snapshot_restore_from(
+                    app,
+                    namespace,
+                    from,
+                    archive,
+                    to.as_deref(),
+                    node_is_off.as_deref(),
+                    cli.output,
+                )
+                .await
             }
             SnapshotAction::Restore {
                 app,
                 name,
+                from: None,
                 namespace,
                 volume,
+                ..
             } => {
+                let name = name.as_deref().unwrap_or_default();
                 commands::snapshot_restore(app, namespace, name, volume.as_deref(), cli.output)
                     .await
             }
@@ -7144,6 +7208,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_snapshot_list_from_an_object_store() {
+        let cli = parse(&[
+            "relish",
+            "snapshot",
+            "list",
+            "db",
+            "-n",
+            "prod",
+            "--from",
+            "s3://b/volumes",
+        ])
+        .unwrap();
+        let Command::Snapshot {
+            action:
+                SnapshotAction::List {
+                    app,
+                    namespace,
+                    from,
+                },
+        } = cli.command
+        else {
+            panic!("expected snapshot list");
+        };
+        assert_eq!((app.as_str(), namespace.as_str()), ("db", "prod"));
+        assert_eq!(from.as_deref(), Some("s3://b/volumes"));
+    }
+
+    #[test]
     fn parse_council_backups_command() {
         let cli = parse(&["relish", "council", "backups", "--from", "gs://b/council"]).unwrap();
         assert!(matches!(
@@ -8965,15 +9057,69 @@ mod tests {
                         name,
                         namespace,
                         volume,
+                        from,
+                        ..
                     },
             } => {
                 assert_eq!(app, "db");
-                assert_eq!(name, "1752000000");
+                assert_eq!(name.as_deref(), Some("1752000000"));
                 assert_eq!(namespace, "default");
                 assert_eq!(volume, None);
+                assert_eq!(from, None);
             }
             _ => panic!("expected a snapshot restore command"),
         }
+
+        // #2115: from an object store, onto a node, with no snapshot name.
+        let cli = parse(&[
+            "relish",
+            "snapshot",
+            "restore",
+            "db",
+            "--from",
+            "s3://backups/rb",
+            "--archive",
+            "default/db/a/data/manifests/1-x.json",
+            "--to",
+            "node-2",
+            "--node-is-off",
+            "node-1",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Snapshot {
+                action:
+                    SnapshotAction::Restore {
+                        name,
+                        from,
+                        archive,
+                        to,
+                        node_is_off,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, None);
+                assert_eq!(from.as_deref(), Some("s3://backups/rb"));
+                assert_eq!(archive, vec!["default/db/a/data/manifests/1-x.json"]);
+                assert_eq!(to.as_deref(), Some("node-2"));
+                assert_eq!(node_is_off.as_deref(), Some("node-1"));
+            }
+            _ => panic!("expected a restore from an object store"),
+        }
+        assert!(parse(&["relish", "snapshot", "restore", "db"]).is_err());
+        assert!(parse(&["relish", "snapshot", "restore", "db", "--to", "n2"]).is_err());
+        assert!(
+            parse(&[
+                "relish",
+                "snapshot",
+                "restore",
+                "db",
+                "1752",
+                "--from",
+                "file:///b"
+            ])
+            .is_err()
+        );
 
         let cli = parse(&[
             "relish",

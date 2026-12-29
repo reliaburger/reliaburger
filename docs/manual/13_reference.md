@@ -46,6 +46,7 @@ Reading the cluster:
 | `batch watch` | one summary per line (JSON Lines), once a second until the run ends |
 | `batch logs` | `run`, `index` and the task's kept `output`, an `untrusted` object |
 | `snapshot list`, `snapshot create` | the node's snapshot records |
+| `snapshot list --from` | one record per manifest, newest first: `manifest` (its key), `created_at`, `node`, `volume_path`, `snapshot`, `archive_bytes`, `cluster` and `written_by`, or `manifest` and an `error` with its `code` and `message` when it can't be read. Every string came from the bucket unauthenticated, so each is an `untrusted` object with origin `archive_manifest` |
 | `upgrade check` | `running`, `latest`, each node's `platform`, a `verdict` (`up_to_date`, `available`, `needs_fresh_cluster`, `no_artefact_for_node`, `no_artefacts`), the `reason` behind a verdict that blocks, and the `command` to run when one is available |
 | `upgrade plan` | the `stages` in order, with `estimated_secs` |
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
@@ -67,6 +68,7 @@ Changing it:
 | `fault list`, `fault clear` | `faults` and `warnings`; the node's `message` |
 | `fault scenario` | each step's `outcome` once the run ends; with `--dry-run`, the timeline |
 | `snapshot restore`, `snapshot delete` | the `change`, `app`, `namespace` and `snapshot` |
+| `snapshot restore --from` | the restore's move record, as `move status ID` prints it, with `mode: "restore"` and a `restore` object: `from`, each volume's `archives` (`volume`, `manifest`, `size_bytes`), `home_off` (the node `--node-is-off` named), `app_stopped`, and, once it has failed, the reader's `failure` code |
 | `images delete` | the `repository` and `tag` |
 | `build` | each image built: its `name`, `build_id`, `context_digest` and `image` |
 | `sign` | the `image`, the `digest` it signed and the cluster's `message` |
@@ -881,7 +883,7 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first
-  - `relish snapshot restore <APP> <NAME>`: Restore a snapshot over its live volume (stop the app first)
+  - `relish snapshot restore <APP> [NAME]`: Restore a snapshot over its live volume (stop the app first)
   - `relish snapshot delete <APP> <NAME>`: Delete a snapshot
 
 ### Upgrades and GitOps

@@ -290,8 +290,13 @@ fn load(directory: &Path, first_node: &str, keys: &Path) -> Result<Bootstrap, Re
         .private_key_wrapped
         .as_ref()
         .ok_or_else(|| failed("bootstrap node CA key is missing"))?;
-    crate::sesame::crypto::unwrap_key(&master, wrapped)
-        .map_err(|_| failed("bootstrap master key cannot unwrap the node CA"))?;
+    crate::sesame::crypto::unwrap_key(
+        &master,
+        wrapped,
+        &crate::sesame::ca::intermediate_wrap_info(crate::sesame::types::CaRole::Node)
+            .map_err(|_| failed("node CA wrap info"))?,
+    )
+    .map_err(|_| failed("bootstrap master key cannot unwrap the node CA"))?;
     let token = private_read(&directory.join("admin.token"), 4096)?;
     let token =
         std::str::from_utf8(&token).map_err(|_| failed("invalid administrator token encoding"))?;

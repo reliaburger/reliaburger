@@ -525,7 +525,11 @@ no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1
 
 `relish cordon` keeps new work off the node. What it already runs stays where
 it is. `relish nodes` names the cordon and who set it, by the name of their
-token (the audit log has the token's id).
+token (the audit log has the token's id). A cordoned node's downtime counts
+as planned: if it dies, the leader doesn't fail its standby-protected apps
+over by itself ([failing over](#failing-over-onto-a-standby)), so a cordon
+left in place for weeks turns automatic failover off for its apps until you
+`relish uncordon` it.
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
@@ -953,12 +957,42 @@ volume's size. Each has to keep making progress:
   hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
   (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
   second; the copy to node-3 hadn't started`. Look at the source's disk.
-- **Copying.** From its first byte, the target must write at least 64 KiB a
-  second, averaged over ten minutes or more. Under that, the reason is
-  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
-  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
-  between the two nodes and at the target's disk. The ten minutes the copy
-  is measured over never include the hashing.
+- **Copying.** From its first byte or file, the target must write at least
+  64 KiB or make one entry a second, averaged over ten minutes or more. Each
+  file, directory or link counts, so a volume of many empty or tiny files (a
+  maildir, say) keeps going on its files. Under that, the reason is `target
+  node-3 wrote only 4.0 KiB and 2 entries of default/db-0's volumes in 11
+  minutes (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one
+  entry a second`. Look at the network between the two nodes and at the
+  target's disk. The ten minutes the copy is measured over never include the
+  hashing.
+
+While the volumes are carried, `relish move status m4` says which stage the
+move is in and how far it has got, and `relish drain status` says the same
+on the move's line:
+
+```text
+m4 default/db-0: node-1 -> node-3, in progress; the source still owns it
+  phase:        source-fenced
+  epoch:        3
+  requested by: alice
+  transfer:     the source is hashing the volumes: 5.0 GiB and 340 entries read; last grew 20s ago
+  unresolved:   waiting for node-3 to copy the volumes from node-1
+```
+
+When the copy or the hashing fails and starts again (a network error, a
+node's Bun restarting), it starts from zero, and the line says so:
+`the target is copying the volumes (attempt 2, from zero): 1.0 GiB and 12
+entries written`. A move gets five attempts; the sixth cancels it with
+`the transfer of default/db-0's volumes started again 5 times, more than
+the 5 attempts a move allows; now ...`. Look at both nodes' logs for why each
+attempt failed.
+
+The counts are the leader's, written to the move's record every half minute
+while they grow, so they can be that far behind. "Last grew" is the one to
+watch: a figure that keeps climbing is a move at work, and one that hasn't
+grown for minutes is the stall the leader ends at ten. `-o json` has the
+same in the record's `transfer`.
 
 A stall at any other point of the transfer (the target never asked for the
 volume, or stopped writing altogether) reads `it stayed source-fenced within
@@ -1111,10 +1145,8 @@ What you'll notice:
   it: a small guardian process, one per protected app, kills the app's
   cgroup. The guardian lives in the root cgroup, so stopping Bun's unit hard
   doesn't take it too, and if the guardian dies, its owner starts another.
-  It needs cgroup v2 on Linux 5.14 or later and rootful runc: Bun refuses to
-  start an app with a standby, saying why, on a node without `cgroup.kill`
-  or on a rootless node, whose containers get no cgroup of their own
-  ([#3284](https://github.com/reliaburger/reliaburger/issues/3284)).
+  It needs cgroup v2 on Linux 5.14 or later: Bun refuses to start an app
+  with a standby, saying why, on a node without `cgroup.kill`.
 - Declaring a standby on a running app restarts each of its replicas once,
   so that the replica runs under a lease from its start.
 - The lease fences the app's own container only, so `relish apply` refuses
@@ -1194,16 +1226,18 @@ What it costs is in the timeline:
 ```text
 $ relish timeline --app db
 ... move m7 failed db-0 over from node-3 to node-2, decided by the leader: it
-    starts from cut g4-31, taken 4m10s before; the writes node-3 took in the
-    1m50s between that cut and its last word to the leader are on its copy,
-    kept aside, and not on node-2; the app's max_loss is 5m
+    starts from cut g4-31, taken 4m10s before; the writes node-3 took in up to
+    2m45s after that cut (to its last word to the leader, and under its last
+    lease after) are on its copy, kept aside, and not on node-2; the app's
+    max_loss is 5m
 ```
 
-What the failover lost is the writes between the cut and the home's last
-contact with the leader, both on the leader's clock: the two minutes spent
-waiting for gossip to call the home dead aren't in it, since nothing was
-written then. That event is a warning, and critical when the loss was more
-than `max_loss`. Its details carry the same numbers (`lost_ms`,
+What the failover lost is at most the writes between the cut and the home's
+last contact with the leader, both on the leader's clock, plus the 55
+seconds a home cut off then could still write under its last lease before
+its owner killed the app. The two minutes spent waiting for gossip to call
+the home dead aren't in it beyond that. That event is a warning, and
+critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
 `cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
 them under `failover` (`loss_bound_ms`).
 
@@ -1234,10 +1268,12 @@ Follow it with `relish move status`.
 commits only once the leader hasn't renewed the home's lease for 80 seconds
 (counted from its own takeover if it never has), and until then it's refused
 with the seconds left (`Wait 23s more and ask again`). The leader also
-refuses unless its gossip roster calls the home dead or left (a home only
-suspect, or one a leader that just started hasn't heard of, is refused), the
-standby is alive and doesn't say it can't stop the app if its owner dies,
-and the council isn't in a recovery hold. So a node that's only paused or cut
+refuses while its gossip roster calls the home alive or suspect, unless the
+standby is alive and says it can stop the app if its owner dies, and during
+a council's recovery hold. A home the roster no longer knows (gossip forgets
+a dead member after about a minute, so a leader started since never heard
+of it) is taken as gone: the lease's wait from the leader's takeover still
+holds. So a node that's only paused or cut
 off can't be failed over onto while its lease may still run; a VM paused
 longer than that and then thawed is the one case the lease doesn't cover
 ([the writer lease](#the-writer-lease)). `--to NODE` names the standby, to
@@ -1694,12 +1730,29 @@ The whole council is gone, and one worker survives with backups turned on
 
    **Before `recover --force`, stop the old voters**, or cut them off from
    the workers. The hold assumes the lost council is really gone. An old
-   majority that's only partitioned still has a quorum on its side and goes
-   on renewing the lease of any node it promoted, for as long as the
-   partition lasts. Once the hold is over, the recovered council grants the
-   old home too, and both write. Making each node refuse a council older
-   than one it has already heard from is
-   [#3294](https://github.com/reliaburger/reliaburger/issues/3294).
+   majority that's only partitioned still has a quorum on its side, and
+   still answers renewals.
+
+   What protects you when you can't: every recovery starts a new recovery
+   epoch, and every renewal and every answer names one
+   ([#3294](https://github.com/reliaburger/reliaburger/issues/3294)). A node
+   that has had an answer from the recovered council ignores every answer
+   from the old one, grant or refusal, and the old leader refuses it too,
+   saying `this council was replaced by a recovery`. The workload owner remembers the newest council it has had a
+   lease from, so it refuses the old council's extension even after Bun
+   restarts. The old council's lease isn't cut short: nobody extends it,
+   so the app stops within a minute, and starts again under the recovered
+   council's lease once the hold is over.
+
+   What it can't cover is a node that never hears from the recovered
+   council: one cut off with the old majority, such as the node it
+   promoted, goes on running under the old council's leases for as long as
+   the partition lasts, while the recovered council grants the old home.
+   That's two writers. A Bun that restarts on a node that reaches both
+   forgets which council is newer until the recovered one answers, so it
+   can start an app that isn't running under the old council's lease. So
+   stop the old voters, or cut them off from every worker, before you
+   recover with `--force`.
 
 4. Before an old voter comes back, stop it and wipe its replaced council
    state, so it rejoins as a fresh member (next section). It never heard of

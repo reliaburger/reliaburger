@@ -48,6 +48,19 @@ impl HostContainers {
             containers: false,
         }
     }
+
+    /// Plain `ProcessGrill` whose launches a `bun` owner process runs and
+    /// records under `log_dir`, as Bun's own process runtime does: its
+    /// launch inventory is complete, which durable discovery ownership
+    /// needs (#3275). Plain, because the producer release checks that the
+    /// launch is the spec the agent asked for, and the container double
+    /// rewrites that spec.
+    pub fn process_only_with_owner(log_dir: PathBuf) -> Self {
+        Self {
+            runtime: ProcessGrill::with_owner(log_dir, env!("CARGO_BIN_EXE_bun").into()),
+            containers: false,
+        }
+    }
 }
 
 /// `spec` as the host workload `ProcessGrill` runs: the container's command,

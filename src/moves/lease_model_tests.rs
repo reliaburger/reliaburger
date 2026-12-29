@@ -204,6 +204,7 @@ impl WriterLease {
             .map(|held| product::WriterLease {
                 epoch: held.epoch,
                 expires_ns: held.expires_us * 1_000,
+                recovery_epoch: 0,
             });
         let lease = product::WriterLease::grant(
             held,
@@ -224,6 +225,7 @@ impl WriterLease {
         let lease = product::WriterLease {
             epoch: self.epoch,
             expires_ns: self.expires_us * 1_000,
+            recovery_epoch: 0,
         };
         self.boot == boot
             && lease.allows(epoch, now_us * 1_000, Duration::from_micros(stop_budget_us))

@@ -10308,6 +10308,9 @@ pub(super) mod tests {
             requested_at_unix_ms: 1_000,
             changed_at_unix_ms: 1_000,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
+            restore: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
@@ -11294,6 +11297,7 @@ pub(super) mod tests {
             waiting: at
                 .is_none()
                 .then(|| crate::cluster::drain::COLD_MOVE_FINDING_A_NODE.to_string()),
+            transfer: None,
         }
     }
 

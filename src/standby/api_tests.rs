@@ -72,6 +72,38 @@ async fn node_api_with(
     volumes_dir: std::path::PathBuf,
     layers: impl FnOnce(axum::Router) -> axum::Router,
 ) -> std::net::SocketAddr {
+    node_api_full(council, node_name, volumes_dir, &[], layers).await
+}
+
+/// [`node_api_with`], its leader holding capability reports that say each
+/// of `fencing` can stop an app if its workload owner dies (#3284).
+async fn node_api_full(
+    council: &Arc<CouncilNode>,
+    node_name: &str,
+    volumes_dir: std::path::PathBuf,
+    fencing: &[&str],
+    layers: impl FnOnce(axum::Router) -> axum::Router,
+) -> std::net::SocketAddr {
+    let mut reports = crate::reporting::aggregator::AggregatedState::default();
+    for node in fencing {
+        reports.capabilities.insert(
+            NodeId::new(*node),
+            crate::reporting::types::NodeCapabilityReport {
+                node_id: NodeId::new(*node),
+                capabilities: crate::meat::cluster_state::NodeCapabilities {
+                    writer_lease: true,
+                    ..Default::default()
+                },
+                egress_enforcement: Vec::new(),
+                egress_degraded: false,
+                egress_affected_workloads: Vec::new(),
+            },
+        );
+    }
+    let (reports_tx, reports_rx) = tokio::sync::watch::channel(reports);
+    // Kept alive for the router's life: a dropped sender ends nothing a
+    // test reads, but there's no reason to drop it early.
+    std::mem::forget(reports_tx);
     let (tx, mut rx) = mpsc::channel::<crate::bun::agent::AgentCommand>(32);
     tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
@@ -97,7 +129,7 @@ async fn node_api_with(
         0,
         None,
         None,
-        None,
+        Some(reports_rx),
         "default".to_string(),
         Some(node_name.to_string()),
         crate::bun::build_runner::BuildSettings::with_timeout(900),
@@ -381,10 +413,11 @@ async fn a_failover_by_hand_needs_the_operators_word_and_a_whole_cut() {
         ("fo-standby-1", NodeState::Alive),
     ])
     .await;
-    let leader = node_api_with(
+    let leader = node_api_full(
         &council,
         "fo-leader-1",
         dir.path().to_path_buf(),
+        &["fo-standby-1"],
         |router| {
             router
                 .layer(axum::Extension(roster))
@@ -766,10 +799,24 @@ async fn a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead() {
         ("fo-standby-2", NodeState::Alive),
     ])
     .await;
-    let leader = node_api_with(
+    // A standby that hasn't said it can fence: refused (re-check of #3292).
+    let unfenced = node_api_with(&council, "fo-leader-2", dir.path().to_path_buf(), {
+        let roster = roster.clone();
+        move |router| {
+            router
+                .layer(axum::Extension(roster))
+                .layer(axum::Extension(timings))
+        }
+    })
+    .await;
+    let (status, body) = ask(unfenced).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("hasn't said it can stop"), "{body}");
+    let leader = node_api_full(
         &council,
         "fo-leader-2",
         dir.path().to_path_buf(),
+        &["fo-standby-2"],
         |router| {
             router
                 .layer(axum::Extension(roster))
@@ -784,6 +831,76 @@ async fn a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead() {
         },
         std::time::Instant::now(),
     );
+    let (status, body) = ask(leader).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("s more"), "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+    let (status, body) = ask(leader).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Re-check of #3292, M1: gossip forgets a dead member after a minute, so a
+/// leader started later has never heard of the home. By hand, that's no
+/// refusal: the leader counts the lease from its own takeover, and admits
+/// the failover once that has passed. A home the roster has alive is still
+/// refused.
+#[tokio::test]
+async fn a_failover_by_hand_of_a_home_gossip_forgot_waits_out_the_lease() {
+    use crate::mustard::state::NodeState;
+    let council = council_with_standby("fo-home-3", "fo-standby-3").await;
+    record_cut(&council, "fo-standby-3", 2, now_ms()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ask = |leader: std::net::SocketAddr| {
+        post_json(
+            format!("http://{leader}/v1/volumes/failover"),
+            serde_json::json!({"app": "db", "namespace": "default", "yes": true}),
+        )
+    };
+    let timings = crate::moves::writer_lease::FailoverTimings {
+        failover_after: std::time::Duration::from_secs(600),
+        lease: std::time::Duration::from_secs(2),
+        margin: std::time::Duration::from_secs(1),
+    };
+    let alive = roster(&[
+        ("fo-home-3", NodeState::Alive),
+        ("fo-standby-3", NodeState::Alive),
+    ])
+    .await;
+    let leader = node_api_full(
+        &council,
+        "fo-leader-3",
+        dir.path().to_path_buf(),
+        &["fo-standby-3"],
+        |router| {
+            router
+                .layer(axum::Extension(alive))
+                .layer(axum::Extension(timings))
+        },
+    )
+    .await;
+    let (status, body) = ask(leader).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("alive"), "{body}");
+
+    let forgot = roster(&[("fo-standby-3", NodeState::Alive)]).await;
+    let leader = node_api_full(
+        &council,
+        "fo-leader-3",
+        dir.path().to_path_buf(),
+        &["fo-standby-3"],
+        |router| {
+            router
+                .layer(axum::Extension(forgot))
+                .layer(axum::Extension(timings))
+        },
+    )
+    .await;
+    // This leader takes over now, and has heard nothing from the home.
+    council
+        .writer_contacts()
+        .lock()
+        .await
+        .observe_term(council.current_term(), std::time::Instant::now());
     let (status, body) = ask(leader).await;
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("s more"), "{body}");

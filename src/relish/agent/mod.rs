@@ -741,15 +741,17 @@ mod tests {
         // `spec` met the train's `exec` and the fault findings (#2843).
         // `relish.agent/v2` (#2829) took it from 198,769 bytes to 186,635,
         // back under 192 KiB. `fault list` (#2846) took it to 198,710
-        // bytes, so the bounded call is 200 KiB.
+        // bytes, so the bounded call is 200 KiB. The `archive_manifest`
+        // origin (#2115), repeated in every command's schema, took it to
+        // 204,737, so it's 208 KiB.
         let rendered = run(
-            &parse("agent schema --max-bytes 204800").unwrap(),
+            &parse("agent schema --max-bytes 212992").unwrap(),
             "relish agent schema",
         )
         .await;
         assert_eq!(rendered.exit, ExitStatus::Answered);
         let value = json_of(&rendered);
-        assert_eq!(value["truncated"], false, "the whole schema fits 200 KiB");
+        assert_eq!(value["truncated"], false, "the whole schema fits 208 KiB");
         let names: Vec<&str> = value["data"]["commands"]
             .as_array()
             .unwrap()

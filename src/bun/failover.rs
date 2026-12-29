@@ -96,9 +96,9 @@ impl HomeWatch {
 
 /// Write `change`, a failover the caller has decided on, keeping the
 /// writer lease's order. `bound` is the silence the replica must have had
-/// from this leader: the lease and its margin for the leader's own
-/// decision, zero for an operator's word that the home is off. Returns the
-/// outcome, or why it didn't start.
+/// from this leader: the lease and its margin, for the leader's own
+/// decision and for an operator's alike (an operator's word skips only
+/// gossip's wait). Returns the outcome, or why it didn't start.
 pub async fn commit(
     council: &CouncilNode,
     mut change: FailoverChange,

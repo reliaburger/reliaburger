@@ -1255,6 +1255,32 @@ A child token is cancelled when its parent is, so the deadline still ends a WebS
 
 The test that pinned it was a small change to an existing one. `durable_consumer_waits_for_http_and_websocket_release_then_recovers_receipt_retry` used to assert that withdrawing a remote backend cancelled nothing; now it asserts that the WebSocket's token is cancelled and the HTTP request's isn't, and it failed until the fix went in. `withdrawing_a_local_backend_leaves_its_websockets_to_the_local_drain` checks the other side. `closing_a_draining_backends_websockets_sends_close_1001_at_once` drives a real WebSocket through the proxy: a 30-second drain, then `close_websockets`, and the client must read exactly the 1001 frame within two seconds.
 
+That argument leans on one sentence: "node 2 waits for node 1's receipt". It was true of a rolling deploy, and only of a rolling deploy. The 0.4.1 rehearsal soaks found the other ways an instance leaves a node ([#3221](https://github.com/reliaburger/reliaburger/issues/3221)). The soak's drain lane drains one node a cycle, and a drain moves the WebSocket app's replica too. Drain node 2 while the probe's WebSocket runs through node 1 to node 2's replica, and the probe saw a bare EOF 23 seconds into the drain, then a 502 from its first reconnect: node 1 was still routing to a replica that was gone.
+
+The drain doesn't stop anything itself. The leader takes the replica out of node 2's assignments, and node 2's reconcile loop retires what it no longer owns. That retirement went through the same code as `relish stop`: take the instance out of this node's own view, drain this node's own connections, stop it. Nobody asked the leader first. So node 1 learnt the backend was gone only from node 2's next report, after the process had already exited.
+
+The fix reuses the question the rolling retirement asks. The exit wait for a stop now joins two waits before it signals the instance, as `retire_old_instance` does: the local drain, and `await_remote_withdrawal`, which asks the leader every half second, for at most five, whether every node has dropped the backend.
+
+```rust
+async move {
+    let remote = async {
+        if let Some(ops) = ops {
+            ops.await_remote_withdrawal(id).await;
+        }
+    };
+    tokio::join!(remote, drain_instance(drains, id, grace));
+    stop_runtime_instance(grill, id, instance_stop, confirmation_timeout).await
+}
+```
+
+The exit wait runs on a spawned task, away from the agent loop, so it can't call the loop's `&mut self` method that asks the leader. It sends a `DeployOp` instead, through the same channel a deploy worker uses, and the loop answers it between its other turns. `ops` is an `Option`: an operator's stop or a retirement asks, but the egress fence's stop doesn't. That one stops an app that has lost its network enforcement, and five seconds is too long to leave it running for a courtesy to other nodes. Neither does a node with no leader to ask, which would only answer "nothing to wait for" anyway.
+
+The test that pinned it is a copy of the rolling one, with `request_app_stop` in place of a deploy: a scripted leader answers "pending" once, then "confirmed", and notes at each request whether the instance had been told to stop yet. Before the fix the first request came after the stop. A second test lets the leader answer "pending" for ever and checks the stop still goes ahead once the five seconds are up, and a third that the egress fence's stop doesn't ask at all.
+
+A cluster test should have pinned it too: drain a node of three, and the moment the drained replica's process is gone, check that no other node still names it as a backend. It went red on the old code, `wd1 stopped default__web-0 while wd2 still routed to it`, and stayed red with the fix. The in-process cluster harness wired its nodes the way `bun` wires a node on the process runtime, with no durable discovery ownership and no client for the leader's `/v1/discovery/retire`, so `releases_through_leader()` was false and the wait never ran ([#3275](https://github.com/reliaburger/reliaburger/issues/3275)). Nothing in the cluster suites had ever gone through the producer release. A wired node now takes `producer_release: true` to be wired as a runc node with eBPF is: a node certificate, the service token, a process runtime with a `bun` owner process (whose launch inventory is complete, which ownership recovery reads), and `recover_consumer_ownership` before the agent's first turn. With it the test fails on the old code and passes on the fix. It stays off by default: it changes how a node retires every instance, and the other cluster tests are written against the plain wiring.
+
+The soak's checker had its own share of the story. Two of the three "unexplained" drops were Close 1001s, both from drains of the node that ran the replica, 18 and 25 seconds into the drain. The checker knew about rolls and fault windows, not drains. Now it reads the drain lane's record too, and a Close 1001 during a drain counts as the drain's. A bare EOF during one still fails.
+
 ### Rate limiting
 
 Each client gets a token bucket. Tokens refill at a configured rate (requests per second). When the bucket is empty, the request gets a 429 Too Many Requests response with a `Retry-After` header telling the client exactly when to retry.

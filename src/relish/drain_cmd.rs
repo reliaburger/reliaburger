@@ -1069,6 +1069,7 @@ mod tests {
             requested_by: Some("alice".into()),
             cause: Some(crate::moves::MoveCause::Operator),
             waiting: None,
+            transfer: None,
         }];
         let left = unfinished_reason(&status);
         assert!(left.contains("1 replica moving cold"), "{left}");
@@ -1091,6 +1092,7 @@ mod tests {
                 requested_by: move_id.map(|_| "alice".to_string()),
                 cause,
                 waiting: waiting.map(str::to_string),
+                transfer: None,
             }
         };
         status.moving_cold = vec![
@@ -1108,6 +1110,43 @@ mod tests {
         );
         assert!(
             text.contains("no move yet: app default/db already has 1"),
+            "{text}"
+        );
+    }
+
+    /// #3178: a cold move whose volumes are being carried says how far
+    /// they are, on its line.
+    #[test]
+    fn a_cold_move_says_how_far_its_volumes_are() {
+        let mut status = draining();
+        status.moving_cold = vec![crate::cluster::drain::ColdMoveWorkload {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            move_id: Some(crate::moves::MoveId(4)),
+            phase: Some(crate::moves::MovePhase::SourceFenced),
+            target: Some("node-3".into()),
+            since_unix_ms: Some(1),
+            requested_by: Some("drain node-1".into()),
+            cause: Some(crate::moves::MoveCause::Drain {
+                node: "node-1".into(),
+            }),
+            waiting: None,
+            transfer: Some(crate::moves::Transfer {
+                stage: crate::moves::TransferStage::Hashing,
+                bytes: 5 << 30,
+                entries: 340,
+                attempt: 1,
+                started_at_unix_ms: 1,
+                hashing_started_at_unix_ms: None,
+                grew_at_unix_ms: 1,
+            }),
+        }];
+        let text = render_status(&status);
+        assert!(
+            text.contains(
+                "move m4 to node-3 is source-fenced; the source is hashing the volumes: 5.0 GiB \
+                 and 340 entries read"
+            ),
             "{text}"
         );
     }

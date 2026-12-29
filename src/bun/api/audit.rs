@@ -162,6 +162,12 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     audited(Post, "/v1/acme/settings", "acme.configured", Operation),
     audited(Post, "/v1/moves", "move.requested", Operation),
     audited(Post, "/v1/volumes/failover", "volume.failover", Operation),
+    audited(
+        Post,
+        "/v1/moves/restore",
+        "move.restore_requested",
+        Operation,
+    ),
     audited(Post, "/v1/moves/{id}/cancel", "move.cancelled", Operation),
     audited(Post, "/v1/moves/{id}/resolve", "move.resolved", Operation),
     audited(

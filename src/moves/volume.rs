@@ -667,6 +667,11 @@ pub struct Receipt {
     /// The volume's size limit, which its record takes at the switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// The container user the copy was last handed to, when its origin
+    /// says (a restored archive's manifest does, #2115): its record takes
+    /// it at the switch, so the first start keeps the files' owners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::grill::volume::VolumeOwner>,
 }
 
 /// Where an import can be told to fail, for the crash tests: after each
@@ -685,6 +690,18 @@ pub enum Step {
     ReceiptWritten,
     /// After the receipt was renamed into place and its directory synced.
     ReceiptDurable,
+}
+
+impl Step {
+    /// Whether the step made one of the volume's entries: a file, a
+    /// directory or a link. A target counts these as its import's progress
+    /// (#3176).
+    pub fn made_an_entry(self) -> bool {
+        match self {
+            Step::Dir | Step::FileSynced | Step::Link => true,
+            Step::DirsSynced | Step::ReceiptWritten | Step::ReceiptDurable => false,
+        }
+    }
 }
 
 /// Import `manifest` into `paths.staged`, fetching each file's bytes with
@@ -781,6 +798,7 @@ pub fn import(
         epoch,
         manifest_digest: manifest.digest.clone(),
         size_bytes: manifest.size_bytes,
+        owner: None,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| TransferError::Io {
         context: "encode the receipt".into(),
@@ -914,6 +932,30 @@ fn sync_dir(dir: &Path) -> Result<(), TransferError> {
     File::open(dir)
         .and_then(|file| file.sync_all())
         .map_err(io_error(format!("sync {}", dir.display())))
+}
+
+/// Write `receipt` for the staged copy at `paths`, durably: a temporary
+/// file, synced, renamed into place, and its directory synced. A restore
+/// writes it once its archive is unpacked and synced (#2115). Blocking.
+pub fn write_receipt(paths: &MovePaths, receipt: &Receipt) -> Result<(), TransferError> {
+    let parent = paths.receipt.parent().unwrap_or(Path::new("."));
+    let bytes = serde_json::to_vec(receipt).map_err(|error| TransferError::Io {
+        context: "encode the receipt".into(),
+        error: io::Error::other(error),
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(io_error(format!("receipt in {}", parent.display())))?;
+    temporary
+        .write_all(&bytes)
+        .and_then(|()| temporary.as_file().sync_all())
+        .map_err(io_error("write the receipt"))?;
+    temporary
+        .persist(&paths.receipt)
+        .map_err(|error| TransferError::Io {
+            context: format!("rename the receipt to {}", paths.receipt.display()),
+            error: error.error,
+        })?;
+    sync_dir(parent)
 }
 
 /// The receipt at `path`, if there is one. One that can't be read counts
@@ -1406,6 +1448,32 @@ mod tests {
         .unwrap();
         assert_eq!(receipt.size_bytes, Some(1 << 30));
         assert_eq!(read_receipt(&paths.receipt).unwrap(), Some(receipt));
+    }
+
+    /// #3176: the target counts the entries it has made from the steps an
+    /// import passes, so a volume of empty files shows progress: each
+    /// file, directory and link once, and nothing else.
+    #[test]
+    fn every_entry_an_import_makes_is_one_step_that_made_an_entry() {
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        let manifest = build_manifest(source.path(), ID, 3, "/data").unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let paths = MovePaths::of(&target.path().join("data"), ID);
+        let mut made = 0;
+        import(
+            &manifest,
+            ID,
+            3,
+            &paths,
+            local_fetch(source.path()),
+            |step| {
+                made += u64::from(step.made_an_entry());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(made, manifest.entries.len() as u64);
     }
 
     /// #657 step 2 review round 2, R2S-3: a cancelled move stops its

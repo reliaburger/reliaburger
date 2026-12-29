@@ -72,8 +72,9 @@ pub struct FailoverChange {
     pub home_dead_for_ms: Option<u64>,
     /// When the leader last heard from the home (its last lease renewal, or
     /// the leader's takeover if it never renewed), on the leader's clock:
-    /// the writes a failover loses are those between the cut and this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// the writes a failover loses are those between the cut and this, and
+    /// what the home wrote under its last lease after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub home_heard_unix_ms: Option<u64>,
     /// When, on the leader's clock.
     pub at_unix_ms: u64,
@@ -394,8 +395,12 @@ pub fn apply(
         automatic: change.automatic,
         max_loss_ms,
         cut_age_ms: change.at_unix_ms.saturating_sub(cut.taken_at_unix_ms),
+        // Up to the home's last word, plus what it may have written under
+        // its last lease before its owner killed the app: a cut-off home
+        // goes on writing until then (re-check of #3292).
         loss_bound_ms: change
             .home_heard_unix_ms
+            .map(|heard| heard.saturating_add(lease_tail_ms()))
             .unwrap_or(change.at_unix_ms)
             .min(change.at_unix_ms)
             .saturating_sub(cut.taken_at_unix_ms),
@@ -432,9 +437,27 @@ pub fn apply(
 /// leader learns of a cut only once the standby has received it and
 /// reported it on its next placement pass (seconds to half a minute), and
 /// it hears from the home only every renewal (10 s), so a copy that was
-/// within the window at the home's last write can read up to about that
+/// within the window at the home's last renewal can read up to about that
 /// much older here. A minute covers both with room to spare; anything older
-/// is the operator's call.
+/// is the operator's call. What the failover loses can be more than the
+/// copy's age at that renewal: a home cut off then goes on writing under
+/// its last lease, up to [`lease_tail_ms`] more, and
+/// [`crate::moves::types::FailoverFacts::loss_bound_ms`] counts it. So an
+/// automatic failover's loss is bounded by `max_loss` + this slack + the
+/// lease's tail, and `relish timeline` says when it was past `max_loss`.
+/// How long after its last renewal a home cut off from the leader may go
+/// on writing: its lease runs from when it sent the renewal, and its owner
+/// kills the app [`crate::moves::writer_lease::KILL_BUDGET`] before the
+/// lease ends.
+pub fn lease_tail_ms() -> u64 {
+    u64::try_from(
+        crate::moves::writer_lease::LEASE
+            .saturating_sub(crate::moves::writer_lease::KILL_BUDGET)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 pub const FRESHNESS_SLACK: Duration = Duration::from_secs(60);
 
 /// Why the leader leaves an app's failover to an operator, when it does
@@ -721,7 +744,8 @@ pub struct FailoverCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     /// The operator's word that the home is off, and not paused: a failover
-    /// by hand doesn't wait out the writer lease (#2114).
+    /// by hand skips gossip's two minutes, never the writer lease's wait
+    /// (#2114).
     #[serde(default)]
     pub yes: bool,
 }

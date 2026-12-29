@@ -198,6 +198,9 @@ fn write_receipt(
         epoch,
         manifest_digest: receipt_source(cut),
         size_bytes,
+        // A cold move's receipt names no owner either: the standby's copy
+        // is a Btrfs receive of the home's, so its files keep their owners.
+        owner: None,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
     let parent = paths.receipt.parent().unwrap_or(Path::new("."));
