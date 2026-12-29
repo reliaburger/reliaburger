@@ -1620,6 +1620,7 @@ mod tests {
             peer: Some(NodeId::new("node-b")),
             sized: false,
             restore: None,
+            failover_cut: None,
         };
         let progress = crate::moves::serving::HashProgress::default();
         let unowned = super::build_manifests(dir.path(), &order, &progress).unwrap();
