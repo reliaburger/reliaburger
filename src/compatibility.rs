@@ -750,6 +750,10 @@ pub struct Compatibility {
 /// `waits_for_volume` gains `no_failover` and `by_hand` (both required), and `DataOutcome` gains `standby_copy`, in `GET /v1/resilience`
 /// (a follower forwards the leader's answer) and `relish inspect -o json`.
 /// An older reader can't decode the new variants; the bump above covers it.
+/// A restore's wait for its home's writer lease (#2114): `RestoreSource`
+/// gains `writer_lease_until_unix_ms` (defaulted, left out when absent) and
+/// `MoveChange` gains `WriterLeaseWait` (state), in council state and `GET
+/// /v1/moves`. A 0.4.1 node can't apply the entry; under the same bump.
 ///
 /// Recovery rehearsals (#632): `DesiredState::rehearsals` and
 /// `RaftRequest::Rehearsal` (state); `AppSpec::restore_from`, which a

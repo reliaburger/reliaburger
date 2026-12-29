@@ -1912,6 +1912,61 @@ The leader's plan (`moves::plan::next`) changes in three places:
    home alive. Once they've watched gossip for 30 seconds, a fresh node
    takes the restore in under two seconds: one pass of the target's
    reconcile loop (every two seconds) and one leader round (every second).
+   An app with a standby is the exception, and it cuts the other way. Its
+   home runs it under a writer lease, so a cut-off home *does* stop it, but
+   only once the lease runs out, up to a minute after the last renewal.
+   Gossip calls a node dead in seconds and the leader calls it down 30
+   seconds later, so with a small archive the target used to activate and
+   start the app 30 to 40 seconds after the home's last renewal: two
+   writers, on the operator's honest word. The statement can't be safer
+   than that word, but it doesn't have to be less safe than the lease. So a
+   restore that skips its home's fence, for an app under a writer lease,
+   now waits in `state-ready` until the leader has granted the replica
+   nothing for the lease and its margin (80 seconds), counted from its last
+   grant or from the leader's own takeover, exactly as a failover counts.
+   The target unpacks the archive meanwhile, so a big archive hides the wait
+   entirely.
+
+   The check and the refusals are one step. `WriterContacts::try_begin_restore`
+   calls the same `try_begin_failover` a failover does, under the lock the
+   renewal handler holds: if the silence is long enough, every renewal of
+   that replica is refused as failing over from that moment, so the home
+   can't slip a renewal in between the check and the activation. The
+   refusals end only when applied state says how the activation ended
+   (`settle_restore`), and the fence lives in the writer contacts on the
+   council node, so it outlives the lead: a leader whose write timed out
+   keeps refusing until it has read the answer.
+
+   That memory needed one more step, which the review found. Say a leader
+   begins the activation, loses its lead before the write's outcome, and
+   another leader cancels the restore. The app runs on its home again.
+   When the first node leads again, the home's next renewal can arrive
+   before the move loop's first round, find the old fence and be told the
+   replica is failing over, which revokes a healthy home's lease. So the
+   renewal settles its own replica's fence from the state it reads after
+   the leadership proof (`PlacementView::latest_move`), before it answers.
+   A node's applied state only moves forward, so that read can't drop a
+   fence for an activation that might still commit. Failover's own pending
+   writes keep their stricter rule.
+
+   The plan stays pure: it gets a `LeaseCount` in its context, holds while
+   there's time left, and notes the end on the record once
+   (`MoveChange::WriterLeaseWait`) so `relish move status` can say
+   "waiting 42s for node-1's writer lease to run out". A home that keeps
+   renewing isn't off, whatever anyone said, and the ten-minute deadline
+   cancels the restore saying exactly that. The wait can also outlast the
+   deadline with no renewal at all, when leaders keep changing (each counts
+   from its own takeover) or a recovered council's hold runs; then the
+   reason says so, and to try again.
+
+   Two smaller things came out of the same review. The target must report
+   the `writer_lease` capability, which the restore's fit check already
+   asks the scheduler (`NoWriterLease`); a handler with no scheduler to ask
+   refuses an app with a standby by name rather than skip the check. And a
+   restore onto the app's own
+   standby makes the old home the new standby seeded in full, not from the
+   last common cut: the volume is the archive's now, and descends from no
+   cut either node holds.
 3. **A failed archive cancels with its code.** The target reports
    `RestoreFailed { code, reason }`, and the leader cancels the restore with
    `MoveChange::RestoreFailed`, which records the reader's code on the
@@ -2062,7 +2117,16 @@ restore waits for its live home to fence; a dead home's goes on only with the
 statement that it's off, naming it, where a cold move is cancelled; a restore
 requested five seconds after the home died holds instead of being cancelled;
 a stopped app's restore completes once the target says it switched; a failed
-archive cancels it with the reader's code and a hint. The council's tests
+archive cancels it with the reader's code and a hint. For an app under a
+writer lease, a restore on the operator's word holds in `state-ready` until
+the lease has run out, notes the wait once, activates at zero, needs no wait
+when the home fenced, and is cancelled, saying the home isn't off, when the
+home keeps renewing, or says to retry when no renewal came. The writer
+lease's tests drive the fence on `WriterContacts`: the wait from the last
+grant and from a new leader's takeover, a recovered council's hold, the
+renewal refused from the check on, the refusals settled only by how the
+move ended, and a re-elected leader's first renewal settling a stale fence
+instead of revoking the home. The council's tests
 check that the admission refuses a running app without the statement, a
 statement naming another node, a source URL with credentials or a query, and
 a restore missing a volume, and that activation moves a stopped app's home
@@ -2075,6 +2139,16 @@ filled again, the live volume is untouched until the switch, and the switch
 keeps the old copy aside. An archive sealed under another key, or by another
 cluster, or whose manifest is gone, fails with `wrong_key`, `other_cluster`
 or `manifest_missing`, and leaves nothing that could be switched in.
+
+Two more run under `make test-cluster`, because they take real minutes. A
+macOS test cluster can't place a standby-protected app (its standby needs
+Btrfs), so they put the app's spec and placement into one in-process council
+directly and play the nodes, while the leader's move loop and its renewal
+path are the real ones. In the first, the home renews once and the restore,
+unpacked at once, sits in `state-ready` and activates 80 seconds after that
+renewal, not sooner. In the second, the home renews every ten seconds, as
+Bun does; the restore never activates, and ten minutes later it's cancelled
+as "isn't powered off", with the home still granted its lease.
 
 `make test-cluster` runs the whole thing on two in-process nodes: the restore
 is refused while the app runs, then the app is stopped, the restore unpacks

@@ -161,12 +161,14 @@ fn without_time(change: &StandbyChange) -> StandbyChange {
 
 /// One app a round plans for: its spec (if it still exists), where its
 /// replica is placed with its ordinal and ownership epoch (if it's
-/// placed), and its standby record (if it has one).
+/// placed), its standby record (if it has one), and whether a restore
+/// gave the replica its ownership there (#2115).
 type Planned = (
     AppId,
     Option<AppSpec>,
     Option<(NodeId, u32, u64)>,
     Option<StandbyRecord>,
+    bool,
 );
 
 /// What a round reads from desired state.
@@ -240,7 +242,23 @@ pub async fn leader_round(
                             (placement.node_id.clone(), placement.ordinal, epoch)
                         });
                     let record = desired.standbys.get(&app).cloned();
-                    (app, spec, home, record)
+                    // The replica's ownership here came from a restore
+                    // (#2115): its volume is the archive's.
+                    let restored = home.as_ref().is_some_and(|(node, ordinal, epoch)| {
+                        desired
+                            .moves
+                            .latest_for(&crate::moves::Replica {
+                                app: app.clone(),
+                                ordinal: *ordinal,
+                            })
+                            .is_some_and(|latest| {
+                                latest.is_restore()
+                                    && latest.phase.past_activation()
+                                    && &latest.target == node
+                                    && latest.target_epoch() == *epoch
+                            })
+                    });
+                    (app, spec, home, record, restored)
                 })
                 .collect();
             let mut held = BTreeMap::new();
@@ -280,7 +298,7 @@ pub async fn leader_round(
     let involved: BTreeSet<NodeId> = desired
         .apps
         .iter()
-        .filter_map(|(_, _, _, record)| record.as_ref()?.node.clone())
+        .filter_map(|(_, _, _, record, _)| record.as_ref()?.node.clone())
         .collect();
     let mut view = ClusterView {
         candidates: BTreeMap::new(),
@@ -290,7 +308,7 @@ pub async fn leader_round(
     };
     let now = now_unix_ms();
     let mut changes = Vec::new();
-    for (app, spec, home, record) in &desired.apps {
+    for (app, spec, home, record, restored) in &desired.apps {
         let requests = spec
             .as_ref()
             .map(crate::meat::admission::app_requests)
@@ -311,6 +329,7 @@ pub async fn leader_round(
                     .as_ref()
                     .map(|(node, ordinal, epoch)| (node, *ordinal, *epoch)),
                 record: record.as_ref(),
+                restored: *restored,
             },
             &view,
             now,

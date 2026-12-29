@@ -1913,6 +1913,7 @@ mod tests {
                 failure: None,
                 home_off: None,
                 app_stopped: false,
+                writer_lease_until_unix_ms: None,
             }),
         }
     }
