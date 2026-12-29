@@ -1379,7 +1379,7 @@ scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
   --only zombie-partitioned,zombie-hung-bun
 ```
 
-All twelve take about an hour and a quarter, and the record says what each
+All twelve take about 40 minutes, and the record says what each
 one proves and what it saw. These are real faults, a `kill -9`, a power
 cut, an nftables partition, a `SIGSTOP`, which is why it's a script with a
 shell on each VM and not part of `relish test --chaos`: the chaos suite

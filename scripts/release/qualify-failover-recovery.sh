@@ -63,7 +63,7 @@
 #   --only NAMES                run only these scenarios, in the catalogue's order
 #   --keep                      keep the cluster at the end
 #
-# About 75 minutes for all twelve. Exits 0 when every scenario passed, 1 when
+# About 40 minutes for all twelve. Exits 0 when every scenario passed, 1 when
 # one failed and 2 on a usage error.
 set -euo pipefail
 
@@ -764,14 +764,33 @@ scenario_old_home_crash_rejoining() {
     home_index=$(index_of "$s_home")
     lose_home
     wait_serving_elsewhere 360 || { s_error="$app wasn't serving elsewhere 360 s after the power-off"; finish_failover; return; }
-    # Back on, and its Bun killed the moment it answers: the standby record
-    # names it, seeding, until its first copy lands.
+    # Back on, and its Bun killed the moment it has set its old copy aside
+    # (it heard of the failover), before the standby's first copy lands: the
+    # standby record names it, seeding, until then. `relish local start`
+    # waits for the API, and by then a Linux host's VM has often finished
+    # the copy too, so the VM starts with `limactl start` and the guest is
+    # watched for the copy kept aside.
     old_home_back_and_crash() {
-        power_on "$home_index" || return 1
+        local booting deadline move_id
+        move_id=$(json_field "$s_move" id)
+        "$limactl" start "${vm[home_index]}" >>"$evidence/power.log" 2>&1 &
+        booting=$!
+        deadline=$(($(now) + 300))
+        until gsh "$home_index" "ls -d $volumes/default/$app/*.move-tombstone-m$move_id-* >/dev/null 2>&1" 2>/dev/null; do
+            if [[ $(now) -ge $deadline ]]; then
+                wait "$booting" || true
+                down[home_index]=0
+                return 1
+            fi
+            sleep 0.5
+        done
         s_phase=$(python3 -c 'import json, sys; s = json.loads(sys.argv[1]) or {}; print(json.dumps(s.get("state") if s.get("node") == sys.argv[2] else None))' \
             "$(standby_json)" "$s_home")
         fault bun-kill "$s_home"
         bun_kill "$home_index"
+        wait "$booting" || true
+        down[home_index]=0
+        wait_until 120 healthy "$home_index"
     }
     finish_failover old_home_back_and_crash
 }

@@ -279,6 +279,9 @@ class LateGrant(unittest.TestCase):
         self.assertEqual(profile.problems(entry), [])
         self.assertTrue(any("no renewal" in note for note in profile.notes(entry)), profile.notes(entry))
 
+    def test_a_request_caught_in_flight_is_noted(self):
+        self.assertTrue(any("in flight" in note for note in profile.notes(self.late())), profile.notes(self.late()))
+
     def test_a_home_resumed_before_the_failover_missed_its_phase(self):
         entry = self.late(fault={"kind": "freeze", "node": "n1", "at": CUT_AT, "in_flight": True,
                                  "resumed_at": DECIDED - 10})

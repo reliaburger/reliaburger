@@ -249,6 +249,9 @@ def notes(record):
     """What a reader of the record should know that isn't a failure."""
     found = []
     fault = record.get("fault") or {}
+    if record.get("scenario") == "late-grant" and fault.get("in_flight") is True:
+        found.append("a request to the leader was in flight when Bun froze (`ss` can't tell a renewal from "
+                     "another call); its answer waited in the socket until Bun thawed")
     if record.get("scenario") == "late-grant" and fault.get("in_flight") is False:
         found.append("no renewal was in flight when Bun froze: the scenario still checks that nothing restarts "
                      "on the old home, but no late grant reached it")

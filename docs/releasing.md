@@ -2482,7 +2482,7 @@ the real `curl … | sh` install against it on every host we advertise.
      writers, a loss within `max_loss` and within the failover record's
      window, the app on exactly one node, one failover per loss, and the
      old home the standby again. A fault that missed its phase fails the
-     scenario. About 75 minutes. A failure keeps the "Standby copies of a
+     scenario. About 40 minutes. A failure keeps the "Standby copies of a
      volume" row where it is.
 
    **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
