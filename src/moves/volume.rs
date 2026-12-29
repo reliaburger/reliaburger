@@ -111,8 +111,16 @@ pub struct VolumeManifest {
     /// a Btrfs quota); `None` for an unsized volume (#657 step 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
-    /// The SHA-256 of the move, the epoch, the volume, its size and every
-    /// entry.
+    /// The container user the source's record says the volume was last
+    /// handed to; `None` for one never handed over (#3329). The target's
+    /// record takes it at the switch, so the first start keeps the files'
+    /// owners instead of handing the whole tree to the container user. It
+    /// comes from the record, not the root's owner: an entrypoint may give
+    /// the root to a service user (Postgres's 999).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::grill::volume::VolumeOwner>,
+    /// The SHA-256 of the move, the epoch, the volume, its size, its owner
+    /// and every entry.
     pub digest: String,
 }
 
@@ -229,23 +237,30 @@ impl VolumeManifest {
             self.root,
             &self.entries,
             self.size_bytes,
+            self.owner,
         );
         // Plain data: serialising can't fail.
         hasher.update(serde_json::to_vec(&unsigned).unwrap_or_default());
         hex::encode(hasher.finalize())
     }
 
-    /// The manifest for a volume of `size_bytes` whose root is a
-    /// filesystem's own root (a loop-ext4 volume), which leaves out that
-    /// filesystem's `lost+found`: the target's filesystem has its own. Signs
-    /// it again. Source side.
-    pub fn shaped(mut self, size_bytes: Option<u64>, filesystem_root: bool) -> Self {
+    /// The manifest for a volume of `size_bytes`, last handed to `owner`,
+    /// whose root may be a filesystem's own root (a loop-ext4 volume),
+    /// which leaves out that filesystem's `lost+found`: the target's
+    /// filesystem has its own. Signs it again. Source side.
+    pub fn shaped(
+        mut self,
+        size_bytes: Option<u64>,
+        owner: Option<crate::grill::volume::VolumeOwner>,
+        filesystem_root: bool,
+    ) -> Self {
         if filesystem_root {
             self.entries.retain(|entry| {
                 entry.path != "lost+found" && !entry.path.starts_with("lost+found/")
             });
         }
         self.size_bytes = size_bytes;
+        self.owner = owner;
         self.digest = self.compute_digest();
         self
     }
@@ -404,6 +419,7 @@ pub fn build_manifest_watched(
         root: root_meta,
         entries,
         size_bytes: None,
+        owner: None,
         digest: String::new(),
     };
     manifest.digest = manifest.compute_digest();
@@ -798,7 +814,7 @@ pub fn import(
         epoch,
         manifest_digest: manifest.digest.clone(),
         size_bytes: manifest.size_bytes,
-        owner: None,
+        owner: manifest.owner,
     };
     let bytes = serde_json::to_vec(&receipt).map_err(|error| TransferError::Io {
         context: "encode the receipt".into(),
@@ -1212,6 +1228,7 @@ mod tests {
                 },
                 entries: entries.clone(),
                 size_bytes: None,
+                owner: None,
                 digest: String::new(),
             });
             let paths = MovePaths::of(&target.path().join("data"), ID);
@@ -1424,7 +1441,7 @@ mod tests {
         fs::write(source.path().join("lost+found/#12"), b"x").unwrap();
         let manifest = build_manifest(source.path(), ID, 3, "/data")
             .unwrap()
-            .shaped(Some(1 << 30), true);
+            .shaped(Some(1 << 30), None, true);
         assert!(
             manifest
                 .entries
@@ -1448,6 +1465,56 @@ mod tests {
         .unwrap();
         assert_eq!(receipt.size_bytes, Some(1 << 30));
         assert_eq!(read_receipt(&paths.receipt).unwrap(), Some(receipt));
+    }
+
+    /// The container user the source's record names travels with the
+    /// manifest, under its digest, into the target's receipt: the switch
+    /// records it, so the first start keeps the files' owners instead of
+    /// handing the whole tree to the container user (#3329).
+    #[test]
+    fn the_sources_recorded_owner_travels_under_the_digest_into_the_receipt() {
+        let source = tempfile::tempdir().unwrap();
+        sample(source.path());
+        let owner = crate::grill::volume::VolumeOwner {
+            uid: 100_999,
+            gid: 100_000,
+        };
+        let manifest = build_manifest(source.path(), ID, 3, "/data")
+            .unwrap()
+            .shaped(None, Some(owner), false);
+        assert_eq!(manifest.owner, Some(owner));
+        manifest.validate(ID, 3).unwrap();
+        let mut altered = manifest.clone();
+        altered.owner = None;
+        assert!(
+            altered.validate(ID, 3).is_err(),
+            "the owner is under the digest"
+        );
+
+        let target = tempfile::tempdir().unwrap();
+        let paths = MovePaths::of(&target.path().join("data"), ID);
+        let receipt = import(&manifest, ID, 3, &paths, local_fetch(source.path()), |_| {
+            false
+        })
+        .unwrap();
+        assert_eq!(receipt.owner, Some(owner));
+        assert_eq!(read_receipt(&paths.receipt).unwrap(), Some(receipt));
+
+        // A volume never handed to a container user moves with none.
+        let unowned = build_manifest(source.path(), MoveId(8), 3, "/data")
+            .unwrap()
+            .shaped(None, None, false);
+        let paths = MovePaths::of(&target.path().join("other"), MoveId(8));
+        let receipt = import(
+            &unowned,
+            MoveId(8),
+            3,
+            &paths,
+            local_fetch(source.path()),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(receipt.owner, None);
     }
 
     /// #3176: the target counts the entries it has made from the steps an

@@ -1132,7 +1132,7 @@ fn build_manifests(
             // the target makes its copy with (#657 step 3); a loop
             // volume must be mounted, or the walk would read the empty
             // mountpoint beneath it.
-            let Some((backend, size_bytes)) =
+            let Some((backend, size_bytes, owner)) =
                 // One passing I/O error mustn't fail the source's answer
                 // (#657 step 3 review re-check), as `vet` reads it.
                 crate::cluster::move_guard::once_more_on_error(|| {
@@ -1158,6 +1158,7 @@ fn build_manifests(
             .map(|manifest| {
                 manifest.shaped(
                     size_bytes,
+                    owner,
                     backend == crate::grill::btrfs::VolumeBackend::LoopMount,
                 )
             })
@@ -1587,5 +1588,52 @@ mod tests {
             None,
             "an app that never ran here"
         );
+    }
+
+    /// #3329: the source's manifest carries the container user its record
+    /// says the volume was last handed to, so the target's first start
+    /// keeps the files' owners. Taken from the record, never from the root
+    /// directory's owner: an image whose entrypoint gives the root to a
+    /// service user (Postgres's 999) would otherwise plan a `Rehome`.
+    #[test]
+    fn a_sources_manifest_carries_the_recorded_container_user() {
+        use crate::grill::volume::{VolumeManager, VolumeOwner, hand_to_container_user};
+        use crate::moves::node::MoveOrder;
+        use crate::moves::{MoveId, MovePhase, Replica};
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path());
+        let live = manager
+            .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+            .unwrap();
+        std::fs::write(live.join("rows"), b"1").unwrap();
+        let order = MoveOrder {
+            id: MoveId(4),
+            replica: Replica {
+                app: AppId::new("db", "default"),
+                ordinal: 0,
+            },
+            epoch: 2,
+            phase: MovePhase::Prepared,
+            volumes: vec!["/data".into()],
+            peer: Some(NodeId::new("node-b")),
+            sized: false,
+            restore: None,
+        };
+        let progress = crate::moves::serving::HashProgress::default();
+        let unowned = super::build_manifests(dir.path(), &order, &progress).unwrap();
+        assert_eq!(unowned[0].owner, None, "never handed over");
+
+        // Without root the only user to hand to is ourselves.
+        let metadata = std::fs::metadata(&live).unwrap();
+        let me = VolumeOwner {
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+        };
+        hand_to_container_user(dir.path(), &live, me).unwrap();
+        let owned = super::build_manifests(dir.path(), &order, &progress).unwrap();
+        assert_eq!(owned[0].owner, Some(me));
+        owned[0].validate(order.id, order.epoch).unwrap();
     }
 }
