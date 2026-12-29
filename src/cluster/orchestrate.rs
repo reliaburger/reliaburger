@@ -759,6 +759,7 @@ pub fn spawn_leader_scheduler(
                             dns_required,
                             voters,
                             stale,
+                            now_unix_ms: unix_now_ms(),
                         };
                         super::resilience::answer(&assessing, request.response, inputs).await;
                         continue 'tick;

@@ -741,6 +741,10 @@ pub struct Compatibility {
 /// `MoveMode` gains `restore`, `MoveChange` gains `RestoreFailed` (state);
 /// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
 /// (protocol). All under this release's bump.
+/// The assessment knows standbys (#3305): `Replacement` gains `fails_over`,
+/// `waits_for_volume` gains `no_failover` and `by_hand` (both required), and `DataOutcome` gains `standby_copy`, in `GET /v1/resilience`
+/// (a follower forwards the leader's answer) and `relish inspect -o json`.
+/// An older reader can't decode the new variants; the bump above covers it.
 ///
 /// Recovery rehearsals (#632): `DesiredState::rehearsals` and
 /// `RaftRequest::Rehearsal` (state); `AppSpec::restore_from`, which a
