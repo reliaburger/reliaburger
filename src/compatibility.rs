@@ -701,6 +701,11 @@ pub struct Compatibility {
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
 /// node uncordoned, as before; the bump above keeps old nodes out anyway.
+/// An OS rollout's steps (#3212): `OsRollout` gains a required `steps`
+/// (`OsRolloutStep`), in `DesiredState::os_rollout`, its history, the
+/// `OsRolloutStart` and `OsRolloutUpdate` entries and `GET /v1/os/rollout`.
+/// A 0.4.1 node can't read a record without it; the bump above keeps one
+/// out.
 /// An app's replicas a drain can't replace (#3238): `DesiredAppEvidence`
 /// gains `drain_waiting`, defaulted and left out when empty, in `GET
 /// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
@@ -773,6 +778,12 @@ pub struct Compatibility {
 /// in `POST /v1/standby/cut` (protocol), and the home's `TakenCut` and the
 /// standby's `ReceivedVolume`, both denying unknown fields, gain the owner
 /// on disk (state). All under this release's bump.
+///
+/// Host-path volumes that hold devices (#3336): `VolumeSpec` gains
+/// `holds_devices`, defaulted and left out when false, in every applied config
+/// the council stores (state) and every node's share of an app (protocol).
+/// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
+/// it; under this release's bumps.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

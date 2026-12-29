@@ -4155,6 +4155,12 @@ impl BunClient {
         self.get_json("/v1/os/rollout").await
     }
 
+    /// The OS rollout in progress and the finished ones, with their steps
+    /// (#3212).
+    pub async fn os_rollouts(&self) -> Result<crate::os::rollout::OsRollouts, RelishError> {
+        self.get_typed_json("/v1/os/rollout").await
+    }
+
     /// Start rolling `version` across the cluster.
     pub async fn os_rollout_start(
         &self,
