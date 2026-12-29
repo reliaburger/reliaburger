@@ -814,6 +814,9 @@ pub struct BunAgent<G: Grill> {
     /// Hard per-node concurrency bound for workload connectivity traces.
     trace_slots: std::sync::Arc<tokio::sync::Semaphore>,
     volumes_dir: PathBuf,
+    /// Whether `volumes_dir` takes consistent cuts (#2114), read once when
+    /// it's set: the capability report says so on every tick.
+    volume_snapshots: bool,
     /// Where the cgroup v2 hierarchy is mounted: `/sys/fs/cgroup`, except in
     /// tests that stand a directory in for it.
     cgroup_mount: PathBuf,
@@ -1264,6 +1267,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             loop_stalls: Arc::default(),
             trace_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRACES)),
             volumes_dir: crate::config::node::StorageSection::default().volumes,
+            volume_snapshots: false,
             cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
             volume_maintenance: Default::default(),
             #[cfg(test)]
@@ -1439,6 +1443,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             loop_stalls: Arc::default(),
             trace_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TRACES)),
             volumes_dir: crate::config::node::StorageSection::default().volumes,
+            volume_snapshots: false,
             cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
             volume_maintenance: Default::default(),
             #[cfg(test)]
@@ -1777,6 +1782,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Set the base directory for managed volumes (`[storage] volumes`).
     /// The constructors default it; the binary overrides from config.
     pub fn set_volumes_dir(&mut self, dir: std::path::PathBuf) {
+        self.volume_snapshots = crate::grill::btrfs::takes_consistent_cuts(&dir);
         self.volumes_dir = dir;
     }
 

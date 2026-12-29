@@ -1,0 +1,4 @@
+[app.cr-late]
+image = "public.ecr.aws/docker/library/busybox:1.37"
+memory = "16Mi"
+command = ["sleep", "2147483647"]

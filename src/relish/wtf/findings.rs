@@ -654,6 +654,59 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "standby-stale",
+        severities: WARNING,
+        meaning: "an app's standby copy is older than the max_loss it states: a failover now would lose more than it accepted",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "standby-lost",
+        severities: WARNING,
+        meaning: "an app has [standby], but no node holds its copy",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "standby-seeding-slow",
+        severities: WARNING,
+        meaning: "an app's standby has been seeding its first copy for longer than its max_loss and an hour more",
+        thresholds: &[Threshold {
+            constant: "SEED_ALLOWANCE_SECS",
+            value: crate::standby::types::SEED_ALLOWANCE_SECS,
+            unit: Unit::Seconds,
+            meaning: "added to the app's max_loss: how long a first copy may take",
+        }],
+    },
+    FindingKind {
+        id: "standby-new-volume",
+        severities: WARNING,
+        meaning: "an app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "failover-needs-recovery",
+        severities: WARNING,
+        meaning: "an app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "failover-withheld",
+        severities: WARNING,
+        meaning: "an app isn't running, and the leader won't fail it over by itself (failover = \"manual\", an old or unsettled copy, a cordoned node or a standby node that can't fence it)",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-unprotected",
+        severities: WARNING,
+        meaning: "an app with one replica and a managed volume has no standby, and its node uploads no archives: the volume dies with the node",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-held-after-recovery",
+        severities: CRITICAL,
+        meaning: "after a council recovery, a managed-volume app isn't started on a home that doesn't hold its volume; `relish stop`, then restore and apply, or apply to start it empty",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "volume-home-away",
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
@@ -681,6 +734,12 @@ pub const FINDINGS: &[FindingKind] = &[
         id: "rollout-failed",
         severities: WARNING,
         meaning: "an app's current spec failed to roll out on a node; the leader holds its other nodes on the previous spec",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "rehearsal-failed",
+        severities: WARNING,
+        meaning: "an app's last recovery rehearsal failed, so its archives may not bring it back; the finding gives the code and whether the scratch copy is gone",
         thresholds: &[],
     },
     FindingKind {

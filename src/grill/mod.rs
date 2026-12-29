@@ -5,6 +5,7 @@
 /// port allocation, cgroup configuration, and OCI spec generation.
 #[cfg(target_os = "macos")]
 pub mod apple;
+pub mod archive;
 pub mod btrfs;
 mod bundle;
 pub mod capture;
@@ -764,6 +765,19 @@ pub trait Grill: Send + Sync {
     fn shares_network_namespaces(&self) -> bool {
         false
     }
+    /// Whether this runtime can run an app with a standby (#3284): its
+    /// workload owner enforces the app's writer lease (#2114), and the app
+    /// dies with its owner, so an owner the OOM killer took can't leave it
+    /// writing past its lease. Rootful runc's guardian kills the
+    /// container's cgroup (#3269), and an owned host process on rootful
+    /// cgroup v2 Linux runs in a cgroup the guardian empties the same way.
+    /// The default declines: rootless runc has no cgroup to kill, Apple
+    /// Container has no workload owner, and a host process outside a
+    /// cgroup of its own has only the parent-death signal, which misses its
+    /// children.
+    fn enforces_writer_lease(&self) -> bool {
+        false
+    }
     /// Per-workload enforcement: whether this workload's process will run in
     /// the cgroup its spec names, so the agent can bind policy to it first.
     fn honours_cgroup_path_for(&self, spec: &OciSpec) -> bool {
@@ -1366,6 +1380,17 @@ impl Grill for AnyGrill {
             AnyGrill::Runc(g) => g.shares_network_namespaces(),
             #[cfg(target_os = "linux")]
             AnyGrill::Mixed(g) => g.shares_network_namespaces(),
+            #[cfg(target_os = "macos")]
+            AnyGrill::Apple(_) => false,
+        }
+    }
+    fn enforces_writer_lease(&self) -> bool {
+        match self {
+            AnyGrill::Process(g) => g.enforces_writer_lease(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Runc(g) => g.enforces_writer_lease(),
+            #[cfg(target_os = "linux")]
+            AnyGrill::Mixed(g) => g.enforces_writer_lease(),
             #[cfg(target_os = "macos")]
             AnyGrill::Apple(_) => false,
         }

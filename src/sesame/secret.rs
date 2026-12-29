@@ -45,10 +45,7 @@ pub fn generate_age_keypair(
     let public_key = identity.to_public().to_string();
     let private_key_str = identity.to_string();
 
-    let wrap_info = match &scope {
-        AgeKeyScope::ClusterWide => "reliaburger-age-cluster-wrap-v1".to_string(),
-        AgeKeyScope::Namespace(ns) => format!("reliaburger-age-ns-{ns}-wrap-v1"),
-    };
+    let wrap_info = age_wrap_info(&scope);
 
     let wrapped = crypto::wrap_key(
         wrapping_ikm,
@@ -68,12 +65,24 @@ pub fn generate_age_keypair(
     ))
 }
 
+/// The HKDF info an age private key of `scope` is wrapped for.
+fn age_wrap_info(scope: &AgeKeyScope) -> String {
+    match scope {
+        AgeKeyScope::ClusterWide => "reliaburger-age-cluster-wrap-v1".to_string(),
+        AgeKeyScope::Namespace(ns) => format!("reliaburger-age-ns-{ns}-wrap-v1"),
+    }
+}
+
 /// Unwrap an age private key from Raft storage.
 pub fn unwrap_age_identity(
     keypair: &AgeKeypair,
     wrapping_ikm: &[u8],
 ) -> Result<age::x25519::Identity, SecretError> {
-    let private_key_bytes = crypto::unwrap_key(wrapping_ikm, &keypair.private_key_wrapped)?;
+    let private_key_bytes = crypto::unwrap_key(
+        wrapping_ikm,
+        &keypair.private_key_wrapped,
+        &age_wrap_info(&keypair.scope),
+    )?;
     let private_key_str = String::from_utf8(private_key_bytes)
         .map_err(|e| SecretError::DecryptFailed(format!("invalid UTF-8 in age key: {e}")))?;
     let identity: age::x25519::Identity = private_key_str

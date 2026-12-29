@@ -492,6 +492,36 @@ mod tests {
         assert!(claim.id.is_some());
     }
 
+    /// #3285: a council recovered with `--force` (here over a fenced
+    /// directory, from a state that had been through no recovery) records
+    /// the recovery in the state its next start loads, so its leader holds
+    /// every writer-lease grant until the lost council's have run out. The
+    /// in-process path records it too.
+    #[tokio::test]
+    async fn a_forced_recovery_records_itself_so_its_leader_holds_writer_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::compatibility::ensure_state_compatible(dir.path()).unwrap();
+        write_fence(&dir.path().join("raft"), true).await;
+        std::fs::remove_file(dir.path().join("raft").join("log.redb")).unwrap();
+        let restored = DesiredState::default();
+        assert_eq!(restored.recovered_council, None);
+        let claim = recover_data_dir(dir.path(), restored.clone(), true).unwrap();
+
+        let snapshot_path = dir.path().join("raft").join("snapshot.redb");
+        let db = std::sync::Arc::new(redb::Database::create(&snapshot_path).unwrap());
+        let loaded = CouncilStateMachine::with_store(db)
+            .unwrap()
+            .desired_state()
+            .await;
+        let recovered = loaded.recovered_council.expect("the recovery is recorded");
+        assert_eq!(recovered.recovery_epoch, claim.epoch);
+
+        let in_process = CouncilStateMachine::from_recovered_state(restored)
+            .desired_state()
+            .await;
+        assert!(in_process.recovered_council.is_some());
+    }
+
     #[tokio::test]
     async fn recovering_a_fenced_dir_refuses_without_force() {
         let dir = tempfile::tempdir().unwrap();

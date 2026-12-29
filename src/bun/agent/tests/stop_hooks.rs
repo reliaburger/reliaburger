@@ -102,8 +102,11 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     let policy = StopPolicy {
         signal: Some(StopSignal::Int),
         // Far past the bound below, so a busy host can't blur a stop that
-        // waited out its grace with one that didn't (#2955).
-        grace: Some(Duration::from_secs(60)),
+        // waited out its grace with one that didn't (#2955), and short of
+        // nextest's 60 s limit, so a signal that never arrives fails the
+        // assertions below and the kill reaps the workload. At 60 s the test
+        // timed out instead, and the workload outlived it.
+        grace: Some(Duration::from_secs(45)),
         pre_stop: None,
     };
     started(
@@ -114,16 +117,26 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
     )
     .await;
 
+    let pid = grill
+        .pid(&id)
+        .await
+        .unwrap()
+        .expect("a running workload has a pid");
     let begun = Instant::now();
     let stop = InstanceStop::for_policy(Some(&policy), Duration::from_secs(30));
-    stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
-        .await
-        .unwrap();
+    let (stopped, second_signal) = tokio::join!(
+        stop_runtime_instance(&grill, &id, &stop, CONFIRMATION),
+        second_signal_after(&grill, &id, pid, &log, Duration::from_secs(30)),
+    );
+    stopped.unwrap();
 
     assert!(
         begun.elapsed() < Duration::from_secs(30),
-        "a workload that exits on its signal mustn't wait out the grace: {:?}",
-        begun.elapsed()
+        "a workload that exits on its signal mustn't wait out the grace: took {:?}, \
+         logged {:?}, exit code {:?}; {second_signal}",
+        begun.elapsed(),
+        lines(&log),
+        grill.exit_code(&id).await.unwrap(),
     );
     assert_eq!(lines(&log), ["INT"], "SIGINT, not SIGTERM, must arrive");
     assert_eq!(grill.state(&id).await.unwrap(), ContainerState::Stopped);
@@ -132,6 +145,117 @@ async fn the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_
         Some(0),
         "it exited by itself, not by the kill"
     );
+}
+
+/// What a second SIGINT, sent straight to the workload once `after` has
+/// passed with it still running, did. It says whether a stop that hung lost
+/// its signal (the second one ends it) or reached a shell that can't act on
+/// it (#3328). Nothing is sent once the workload has stopped.
+async fn second_signal_after(
+    grill: &ProcessGrill,
+    id: &InstanceId,
+    pid: u32,
+    log: &Path,
+    after: Duration,
+) -> String {
+    let deadline = Instant::now() + after;
+    while Instant::now() < deadline {
+        if grill.state(id).await.unwrap() == ContainerState::Stopped {
+            return "no second SIGINT was needed".into();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let shell = nix::unistd::Pid::from_raw(pid as i32);
+    // The stop may reap it in between; then there's nothing to signal.
+    if nix::sys::signal::kill(shell, nix::sys::signal::Signal::SIGINT).is_err() {
+        return "the workload exited as the second SIGINT was sent".into();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !lines(log).is_empty() {
+            return format!(
+                "a second SIGINT sent {after:?} in reached its trap, which logged {:?}",
+                lines(log)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    format!("a second SIGINT sent {after:?} in didn't reach its trap within 5 s either")
+}
+
+/// Sets the listed signals to be ignored by this test process, and puts back
+/// what they were when dropped. Nextest runs every test in a process of its
+/// own, so no other test's children see the change.
+struct Ignoring(Vec<(nix::sys::signal::Signal, nix::sys::signal::SigHandler)>);
+
+impl Ignoring {
+    fn signals(signals: &[StopSignal]) -> Self {
+        use nix::sys::signal::{SigHandler, signal};
+        Self(
+            signals
+                .iter()
+                .map(|stop| {
+                    let number = stop.to_nix();
+                    // SAFETY: SIG_IGN installs no handler, so no code runs
+                    // when the signal arrives; the previous disposition is
+                    // kept and put back on drop.
+                    let previous = unsafe { signal(number, SigHandler::SigIgn) }.unwrap();
+                    (number, previous)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for Ignoring {
+    fn drop(&mut self) {
+        for (number, previous) in &self.0 {
+            // SAFETY: puts back the disposition `signals` found, which this
+            // process had before the test changed it.
+            unsafe { nix::sys::signal::signal(*number, *previous) }.unwrap();
+        }
+    }
+}
+
+/// A Bun started in the background of a script (`bun … &`, or a `make ci`
+/// run the same way) inherits SIGINT and SIGQUIT ignored, and `nohup`
+/// ignores SIGHUP. Ignored signals stay ignored across `exec`, and a
+/// non-interactive shell can't trap a signal it was started ignoring, so
+/// the workload never saw its stop signal and every stop waited out the
+/// grace. That's how
+/// `the_configured_signal_arrives_and_a_trapping_workload_exits_within_its_grace`
+/// timed out in a backgrounded `make ci` (28 Dec 2026).
+#[tokio::test]
+async fn a_stop_signal_bun_was_started_ignoring_still_reaches_the_workload() {
+    let _ignoring = Ignoring::signals(&StopSignal::ALL);
+    for signal in [StopSignal::Int, StopSignal::Quit, StopSignal::Hup] {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
+        let grill = ProcessGrill::new();
+        let id = InstanceId("default__inherited-0".into());
+        let policy = StopPolicy {
+            signal: Some(signal),
+            grace: Some(Duration::from_secs(20)),
+            pre_stop: None,
+        };
+        let name = &signal.name()["SIG".len()..];
+        let script = format!(
+            "trap \"echo {name} >> {log}; exit 0\" {name}; touch {ready}; \
+             while :; do sleep 0.05; done",
+            log = log.display(),
+            ready = ready.display()
+        );
+        started(&grill, &id, &workload(&script, policy.clone()), &ready).await;
+
+        let stop = InstanceStop::for_policy(Some(&policy), Duration::from_secs(30));
+        stop_runtime_instance(&grill, &id, &stop, CONFIRMATION)
+            .await
+            .unwrap();
+
+        // Ignored, it would have been killed once the grace ran out, having
+        // logged nothing.
+        assert_eq!(lines(&log), [name], "{signal} never reached the workload");
+    }
 }
 
 /// #3162: a replica the runtime never created (a reservation a failed

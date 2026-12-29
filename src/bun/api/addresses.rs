@@ -48,13 +48,13 @@ pub(super) async fn authorise_node(
                 Ok(identity) if identity == node_id => Ok(()),
                 _ => Err(refuse(
                     StatusCode::FORBIDDEN,
-                    "a node's request does not match its TLS node certificate",
+                    "the node this request names does not match its TLS identity",
                 )),
             }
         }
         None if state.cluster_http.scheme() == "https" => Err(refuse(
             StatusCode::FORBIDDEN,
-            "node-to-leader requests require a TLS node certificate",
+            "a node-to-node request needs a TLS node certificate",
         )),
         None => Ok(()),
     }

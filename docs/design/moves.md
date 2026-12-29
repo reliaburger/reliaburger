@@ -148,7 +148,10 @@ to `StateReady` only on the target's `Imported` report.
 
 Every backend moves (step 3). The data always travels as the verified file
 tree; what changes is how each end holds it. The source's manifest carries
-the volume's recorded size, under the digest, and for a loop-ext4 volume
+the volume's recorded size and the container user its record says it was
+last handed to (`owner`, #3329), both under the digest; the target's record
+takes the owner at the switch, so the first start keeps the files' owners
+rather than handing the tree over. For a loop-ext4 volume it
 leaves out the filesystem's own `lost+found`. The source mounts a loop
 volume's image before it walks it (after a reboot nothing has, and the walk
 would read the empty mountpoint), and unmounts it before it renames it to
@@ -183,17 +186,18 @@ outlast any fixed deadline, as the second can.
 Each stage has two limits, and neither is the volume's size. The first is a
 stall. The source reports `Hashing` with the bytes it has read and the
 entries (files, directories and links) it has described; the target reports
-`Importing` with the bytes it has written. Any growth of either starts the
-leader's clock for the phase again, so only `PREPARE_DEADLINE_MS` with no
-growth at all cancels the move. `Importing` with zero bytes is no growth and
-starts no clock: it only says the target is waiting for the manifests (#3138
+`Importing` with the bytes it has written and the entries it has made
+(#3176). Any growth of any of them starts the leader's clock for the phase
+again, so only `PREPARE_DEADLINE_MS` with no growth at all cancels the move.
+`Importing` with zero bytes and zero entries is no growth and starts no
+clock: it only says the target is waiting for the manifests (#3138
 review, F1; before it, the clock ran through the whole hashing, and no
 volume that took more than ten minutes to hash could move).
 
 The second is a floor on the pace (#3138). Growth alone isn't progress: a
 few bytes every few minutes would restart the stall clock for ever, with the
 replica stopped behind its fence. So the leader also measures. It marks the
-count at the import's first byte (or, for a leader that takes over, at its
+count at the import's first byte or entry (or, for a leader that takes over, at its
 first sight of an import under way), and at each growth it looks at the
 stretch from the mark to that growth (`ImportPace`, judged by
 `ImportPace::course`):
@@ -213,14 +217,20 @@ megabyte after 17 minutes of hashing would read as a megabyte in 17 minutes,
 and a slow link that works would be cancelled for the minutes it couldn't
 start in.
 
+Each entry counts for a second's worth of bytes (`ENTRY_BYTES`), so the
+floor is 64 KiB or one entry a second, or any mix. The copy syncs every file
+it makes, so copying a volume of many empty or tiny files (a maildir, a
+`node_modules` tree) is all creates and syncs and hardly any bytes; bytes
+alone would call a healthy disk slow, and a long run of empty files would
+grow nothing at all (#3176). The target counts an entry once it is made and,
+for a file, synced: the import's `Step`s that made one
+(`Step::made_an_entry`).
+
 The hashing is held to the same floor (`HashingPace`), from the leader's
 first sight of a `Hashing` report. A hash that trickles is the same hole as a
 copy that does, and a source that can't read its volume at the floor can't
-feed a copy at the floor either. One thing differs: each entry counts for a
-second's worth of bytes (`HASHING_ENTRY_BYTES`), so the floor is 64 KiB or
-one entry a second, or any mix. Hashing a volume of many tiny files is all
-opens and seeks and hardly any bytes, and bytes alone would call a healthy
-disk slow. The hashing stops mattering at the copy's first byte, or when the
+feed a copy at the floor either. Hashing a volume of many tiny files is all
+opens and seeks, so its entries count the same way. The hashing stops mattering at the copy's first byte, or when the
 source says its manifests are built (`done`): from then on a `Hashing` report
 moves no clock, so a source that kept reporting growth couldn't hold a
 stalled copy's deadline off.
@@ -340,17 +350,46 @@ replay for a target that asks twice. And the leader would still need a new
 report to tell hashing from copying. With the source reporting, the manifest
 and its checks are byte for byte what they were.
 
-Known limits. The import's count is bytes fetched, so a healthy volume whose
-files average under about a kibibyte could fall below the floor on a disk
-that syncs slowly, and a long run of empty files grows nothing at all (the
-stall clock's limit, older than the floor)
-([#3176](https://github.com/reliaburger/reliaburger/issues/3176)); the
-hashing counts entries too, and doesn't share it. An import that fails and
-starts again counts from zero, while the leader remembers the furthest
-count, so nothing grows until the new attempt passes the old one
-([#3175](https://github.com/reliaburger/reliaburger/issues/3175)). The
-hashing has the same limit: a hashing that failed, or a source whose Bun
-restarted, hashes again from zero. And the record's commit rule still
+An import that fails starts again from zero (the target clears its
+staging), and so does a hashing that failed or whose source's Bun
+restarted. Each report therefore carries `started_at_unix_ms`, when its
+attempt started by the reporting node's clock (#3175;
+`serving::attempt_started_now`, which never hands out the same value twice
+in one process). The starts are only ever compared for equality, never
+ordered: a node whose wall clock went back across a restart (an NTP step, a
+boot before the clock was set) starts its new attempt "earlier" than the
+dead one. Instead the leader takes the order the reports arrive in. When a
+node's `Importing` or `Hashing` names another start than the one the leader
+holds from that node, it replaces it (`take_reports`, in `POST
+/v1/moves/report`); a node posts its reports in order, so the latest to
+arrive is its current attempt. The watch follows an attempt with another
+start from its own count: a new mark, and growth if it has done anything,
+not a count that went back. Before,
+the leader kept the furthest count of any attempt, so a retry late in a
+large volume grew nothing until it passed the old count, and the stall
+deadline cancelled it while it copied at full speed. A hashing that starts
+again after the copy has begun means the copy starts over too (the source
+has no manifests to serve chunks from until it has hashed again), so the
+watch drops the copy and follows the hashing again.
+
+The record's note (below) numbers the attempts: `Transfer::attempt`, from
+1, goes up when the note's stage starts again (`Transfer::restarted_by`),
+and the council takes only the next number. A note of a new copy attempt
+clears `imported_bytes` and `imported_entries`, which belong to the last
+attempt, and `Progress` carries its attempt's start, so the council refuses
+one for an attempt the note doesn't name; the leader sends none before the
+record notes the copy. A copy's note also names the hashing it was built on
+(`hashing_started_at_unix_ms`, inherited from the hashing's note when the
+leader didn't see it), and a hashing seen after a copy is a new attempt
+only when its start differs. Without that a new leader, whose watch is
+empty, could hear the source's finished hash before the target's report,
+and number the same copy as a new attempt. Each attempt that keeps to the
+floor renews the record's clock, so a node that fails the same way every
+time would otherwise hold the replica stopped for ever: past
+`MAX_TRANSFER_ATTEMPTS` (five) the leader cancels the move, naming the
+attempt it's on.
+
+Known limits. The record's commit rule still
 measures from the record's last change, which is now the end of the
 hashing (or the last stretch a leader measured, when no leader saw it end),
 not the first byte. A target that writes its first byte `d` minutes after
@@ -358,7 +397,27 @@ that starts `d` minutes of the floor behind, and a copy at `r` times the
 floor is first committed `d × r / (r − 1)` minutes after it. Past thirty,
 the cap cancels the move: with the ten minutes a stall allows before the
 first byte, that is a copy under about one and a half times the floor.
-Until that first commit, `relish move status` shows no imported bytes.
+(`relish move status` doesn't wait for that commit to show the copy: the
+note below has it.)
+
+What people read is a separate note (#3178). The leader's decisions read
+its own watch, and the record's `imported_bytes` moves only on proof of
+pace, so neither said anything while a source hashed: `relish move status`
+read "waiting for activation" for hours. Now the leader writes
+`MoveChange::Counted` with a `Transfer`: the stage (`hashing`, `hashed`,
+`copying`), the bytes and entries, and when its watch last saw them grow.
+It writes one at once for a stage the record hasn't noted, then whenever
+the counts have grown and their growth is `TRANSFER_NOTE_MS` (half a
+minute) newer than the note, and after every decision, so a note never
+holds one up. The council takes a note only while the move is
+`source-fenced` at its epoch, and only one that follows the record's
+(`Transfer::followed_by`: a later stage, or the same stage further on), so
+what people read never goes back. A note doesn't move `changed_at`: only
+`Progress` and `Alive`, which carry proof of pace, may, or a note would
+keep a stalled move alive past the cap. The record over a leader's answer
+from its watch: it costs a Raft entry per moving replica every half minute,
+and in return every node can answer `GET /v1/moves` and the drain status,
+and a new leader doesn't start the story again.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only

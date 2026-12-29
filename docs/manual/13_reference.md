@@ -40,12 +40,14 @@ Reading the cluster:
 | `nodes` | one record per node: its gossip state and address, `version`, `cpu_percent`, `memory_percent`, `disk_percent`, `allocated`, `cordoned`, `cordoned_by` (a list of `reason` (`operator`, `drain`, `upgrade`, `os_rollout` or `fault`) and `set_by`, empty when it isn't cordoned), `disk_pressure` and `unanswered`; an empty list on a standalone node |
 | `logs` | one object per line (JSON Lines): `at`, `node`, `instance`, `stream`, and the line in `text`, an `untrusted` object |
 | `events` | `events`, each with its `message` in an `untrusted` object, and `warnings` for the members that didn't answer |
-| `inspect` | `desired` (or `desired_error`), then each node's `answer`: its `instances`, or the `reason` it's missing |
+| `inspect` | `desired` (or `desired_error`; each app with its `last_rehearsal` when it has one), then each node's `answer`: its `instances`, or the `reason` it's missing |
 | `routes` | the list of routes |
 | `logs-search` | the rows, as one list |
 | `batch watch` | one summary per line (JSON Lines), once a second until the run ends |
 | `batch logs` | `run`, `index` and the task's kept `output`, an `untrusted` object |
 | `snapshot list`, `snapshot create` | the node's snapshot records |
+| `snapshot list --from` | one record per manifest, newest first: `manifest` (its key), `created_at`, `node`, `volume_path`, `snapshot`, `archive_bytes`, `cluster` and `written_by`, or `manifest` and an `error` with its `code` and `message` when it can't be read. Every string came from the bucket unauthenticated, so each is an `untrusted` object with origin `archive_manifest` |
+| `snapshot rehearsals` | one rehearsal record per line of the listing, newest first: `id`, `namespace`, `app`, `lease_id`, `scratch_namespace`, `node`, `requested_by`, `owner_id`, `lease_expires_at_unix_ms`, `copy_digest` (the SHA-256 of the copy's spec as the council wrote it), `started_at_unix_ms`, `finished_at_unix_ms`, `from`, `archives` (`volume`, `manifest`, `taken_at_unix_ms`), `validation` (`kind`: `command` with its `program` and the `sha256` of its whole command line, never its arguments, or `health`), `outcome` (`status`: `running`, `passed`, or `failed` with `code` and `reason`), `timings` (`restore_ms`, `start_ms`, `validate_ms`, `cleanup_ms`), `cleanup` (`status`: `pending`, `confirmed`, or `unconfirmed` with a `reason`) and `untested` |
 | `upgrade check` | `running`, `latest`, each node's `platform`, a `verdict` (`up_to_date`, `available`, `needs_fresh_cluster`, `no_artefact_for_node`, `no_artefacts`), the `reason` behind a verdict that blocks, and the `command` to run when one is available |
 | `upgrade plan` | the `stages` in order, with `estimated_secs` |
 | `upgrade status` | `scope` (`cluster` or `node`) and the run record as the node keeps it, under `state` |
@@ -67,6 +69,8 @@ Changing it:
 | `fault list`, `fault clear` | `faults` and `warnings`; the node's `message` |
 | `fault scenario` | each step's `outcome` once the run ends; with `--dry-run`, the timeline |
 | `snapshot restore`, `snapshot delete` | the `change`, `app`, `namespace` and `snapshot` |
+| `snapshot restore --from` | the restore's move record, as `move status ID` prints it, with `mode: "restore"` and a `restore` object: `from`, each volume's `archives` (`volume`, `manifest`, `size_bytes`), `home_off` (the node `--node-is-off` named), `app_stopped`, and, once it has failed, the reader's `failure` code |
+| `snapshot rehearse` | the finished rehearsal record, as `snapshot rehearsals` prints each; relish exits non-zero when its `outcome` is `failed` |
 | `images delete` | the `repository` and `tag` |
 | `build` | each image built: its `name`, `build_id`, `context_digest` and `image` |
 | `sign` | the `image`, the `digest` it signed and the cluster's `message` |
@@ -354,7 +358,9 @@ is a field the node can't honour; nothing is silently dropped.
 | `firewall` | `allow_from`: apps (or `namespace/app`) allowed to connect |
 | `egress` | `allow`: outside destinations the app may reach. `allow_franchise` is refused |
 | `metrics` | `port` (default: the app's) and `path` (default `/metrics`) to scrape |
+| `standby` | A `[app.NAME.standby]` table with `max_loss`, `"1m"` to `"24h"`: a second node keeps a copy of the app's managed volumes no older than that (see `images-and-volumes`). Needs one replica, a managed volume, no host path, and nodes with Btrfs volumes; declaring or removing it restarts the app once, changing `max_loss` doesn't. `failover = "manual"` leaves failing over to an operator (see `operations`); the default, `"auto"`, lets the leader fail it over once its node has been dead two minutes |
 | `restarted_at` | When an approved `restart` proposal last asked for every instance to be replaced, in Unix milliseconds (see `security`). The cluster sets it; an apply without it keeps the stored stamp, so applying the same file again restarts nothing. Setting it by hand restarts the app; a policy `default` can't set it |
+| `restore_from` | Only a recovery rehearsal's scratch copy carries it: the store, the app the archives were taken of and one archive per managed volume, unpacked into the copy's fresh volumes before it first starts (see `images-and-volumes`). The council refuses it on any app outside a test lease, and on a leased app unless a running rehearsal under that lease names those archives; a policy `default` can't set it |
 | `provenance` | `template` and `use`: the template and `[use.*]` that made the app. Template expansion writes it, and `relish compile` keeps it in its output; changing it alone restarts nothing, and a policy `default` can't set it. A label, not a credential: anyone who can apply can set it, so a policy shouldn't exempt on it |
 
 ## Address fields
@@ -666,6 +672,7 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
+  - `relish council recovery-identity --root-backup <ROOT_BACKUP> --node-id <NODE_ID> --out <OUT>`: Sign a recovery identity offline, from the root CA backup *(0.4.2, not in 0.4.1)*
   - `relish council backups --from <FROM>`: List the sealed council backups at an object-store URL
   - `relish council re-enrol --data-dir <DATA_DIR>`: Re-enrol a voter fenced out by `council recover`
 - `relish cordon <NODE>`: Keep new work off a node; what it already runs stays
@@ -876,10 +883,13 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish build <PATH>`: Build an OCI image and push to Pickle
 - `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does
   - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one
+  - `relish volumes failover <APP>`: Start a standby-protected app on its standby's newest cut now, without waiting for the leader's two minutes. Only for a home you know is powered off: this doesn't wait for its writer lease to run out, so a home that's only paused or cut off would write beside it *(0.4.2, not in 0.4.1)*
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first
-  - `relish snapshot restore <APP> <NAME>`: Restore a snapshot over its live volume (stop the app first)
+  - `relish snapshot restore <APP> [NAME]`: Restore a snapshot over its live volume (stop the app first)
+  - `relish snapshot rehearse --from <FROM> <APP>`: Rehearse a recovery: restore the app's archives into an isolated scratch copy, start it, check it, and remove it *(0.4.2, not in 0.4.1)*
+  - `relish snapshot rehearsals [APP]`: List the recovery rehearsals the cluster keeps, newest first: the last five of each app *(0.4.2, not in 0.4.1)*
   - `relish snapshot delete <APP> <NAME>`: Delete a snapshot
 
 ### Upgrades and GitOps

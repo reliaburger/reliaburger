@@ -122,13 +122,17 @@ feature_drain_cycle() {
         detail="relish drain didn't start: $(tail -1 "$directory/start.log")"
     fi
     deadline=$(( started + drain_wait_budget ))
-    while [ "$verdict" = ok ] && [ "$(date +%s)" -lt "$deadline" ]; do
+    # The deadline is checked after each status, not before the first: a
+    # drain whose budget ran out before one reading would report nothing
+    # left and the wrong reason.
+    while [ "$verdict" = ok ]; do
         drain_ready_counts | drain_fold_low "$low"
         read -r status_word left stuck <<< "$(rel --output json drain status "${vm[node]}" 2> /dev/null | drain_state)"
         if [ "$status_word" = done ]; then
             done_after=$(( $(date +%s) - started ))
             break
         fi
+        [ "$(date +%s)" -lt "$deadline" ] || break
         sleep 2
     done
     if [ "$verdict" = ok ] && [ "$done_after" = - ]; then

@@ -468,6 +468,49 @@ pub(crate) fn validate_app_spec(name: &str, app: &super::app::AppSpec) -> Result
     validate_app(name, app)
 }
 
+/// A rehearsal copy's `restore_from` (#632): one archive for each managed
+/// volume it declares, and nothing else.
+fn validate_restore_from(
+    app: &super::app::AppSpec,
+    restore_from: &super::app::RestoreFrom,
+) -> Result<(), String> {
+    crate::rehearsal::check_restore_from(restore_from)?;
+    if !valid_workload_label(&restore_from.app) || !valid_workload_label(&restore_from.namespace) {
+        return Err("names the app its archives were taken of".to_string());
+    }
+    let managed: Vec<String> = app
+        .volumes
+        .iter()
+        .filter(|volume| volume.source.is_none())
+        .map(|volume| volume.path.display().to_string())
+        .collect();
+    if restore_from.archives.len() != managed.len() {
+        return Err(format!(
+            "has {} archives for {} managed volumes; it needs one for each",
+            restore_from.archives.len(),
+            managed.len()
+        ));
+    }
+    for (index, archive) in restore_from.archives.iter().enumerate() {
+        if !managed.contains(&archive.volume) {
+            return Err(format!(
+                "names volume {}, which the app doesn't declare",
+                archive.volume
+            ));
+        }
+        if restore_from.archives[..index]
+            .iter()
+            .any(|earlier| earlier.volume == archive.volume)
+        {
+            return Err(format!("names volume {} twice", archive.volume));
+        }
+        if archive.manifest.is_empty() || archive.manifest.len() > 512 {
+            return Err("names each archive's manifest in at most 512 bytes".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError> {
     // An app needs something to run: an image, or a host `exec` or
     // `script`. A `command` alone has neither a root filesystem nor a host
@@ -513,6 +556,16 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
     {
         return Err(ConfigError::Validation {
             field: "owner".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        });
+    }
+
+    if let Some(restore_from) = &app.restore_from
+        && let Err(reason) = validate_restore_from(app, restore_from)
+    {
+        return Err(ConfigError::Validation {
+            field: "restore_from".to_string(),
             context: format!("app {name:?}"),
             reason,
         });
@@ -688,6 +741,15 @@ fn validate_app(name: &str, app: &super::app::AppSpec) -> Result<(), ConfigError
 
     validate_deploy_against_health(name, app)?;
     validate_app_stop(name, app)?;
+    // A standby needs one replica with a managed volume and no host path
+    // (#2114). Whether its nodes are on Btrfs is the leader's to say.
+    if let Some(reason) = crate::standby::spec::refusal(app) {
+        return Err(ConfigError::Validation {
+            field: "standby".to_string(),
+            context: format!("app {name:?}"),
+            reason,
+        });
+    }
     validate_app_inits(name, app)?;
     validate_app_sidecars(name, app)?;
 
@@ -1806,6 +1868,30 @@ mod tests {
             "{}",
             warnings[0]
         );
+    }
+
+    /// #2114: a standby the spec alone shows can't work is refused when
+    /// the config is validated, naming the field and the fix.
+    #[test]
+    fn a_standby_on_an_app_with_three_replicas_is_refused() {
+        let app: AppSpec = toml::from_str(
+            "image = 'postgres:17'\nreplicas = 3\n[[volumes]]\npath = '/data'\n\
+             [standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        let error = config_with_app("db", app)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("standby") && error.contains("replicas = 1"),
+            "{error}"
+        );
+        let ok: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        config_with_app("db", ok).validate().unwrap();
     }
 
     #[test]
@@ -4245,5 +4331,27 @@ exec = "/usr/bin/python3""#,
         .unwrap();
         config.validate().unwrap();
         config.refuse_redaction_placeholders().unwrap();
+    }
+
+    /// #632: a rehearsal copy's `restore_from` names one archive for each
+    /// managed volume, and only those.
+    #[test]
+    fn restore_from_needs_one_archive_per_managed_volume() {
+        let base = "[app.db]\nimage = \"pg\"\n[[app.db.volumes]]\npath = \"/data\"\n\
+                    [app.db.restore_from]\nfrom = \"file:///store\"\nnamespace = \"default\"\n\
+                    app = \"db\"\n";
+        let archive = |volume: &str| {
+            format!("[[app.db.restore_from.archives]]\nvolume = \"{volume}\"\nmanifest = \"m\"\n")
+        };
+        let ok = Config::parse(&format!("{base}{}", archive("/data"))).unwrap();
+        ok.validate().unwrap();
+        for bad in [
+            format!("{base}archives = []\n"),
+            format!("{base}{}", archive("/logs")),
+            format!("{base}{}{}", archive("/data"), archive("/data")),
+        ] {
+            let error = Config::parse(&bad).unwrap().validate().unwrap_err();
+            assert!(error.to_string().contains("restore_from"), "{error}");
+        }
     }
 }

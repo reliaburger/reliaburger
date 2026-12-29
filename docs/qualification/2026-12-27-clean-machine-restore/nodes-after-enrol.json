@@ -1,0 +1,92 @@
+[
+  {
+    "node_id": "rb-2bab105530f4-1",
+    "address": "192.168.104.5:9443",
+    "api_address": "192.168.104.5:9117",
+    "state": "alive",
+    "incarnation": 1,
+    "is_council": true,
+    "is_leader": true,
+    "labels": {
+      "clean-restore": "c"
+    },
+    "version": "v0.4.2",
+    "cpu_percent": 20.038536071777344,
+    "memory_percent": 28.39523478630031,
+    "disk_percent": 35.6545829498435,
+    "allocated": {
+      "node": "rb-2bab105530f4-1",
+      "cpu_allocated_millicores": 0,
+      "cpu_total_millicores": 1500,
+      "memory_allocated_mb": 16,
+      "memory_total_mb": 1438,
+      "gpu_allocated": 0,
+      "gpu_total": 0,
+      "cordoned": false,
+      "cordoned_by": []
+    },
+    "cordoned": false,
+    "cordoned_by": [],
+    "disk_pressure": false
+  },
+  {
+    "node_id": "rb-crd2b90b-2",
+    "address": "192.168.104.7:9443",
+    "api_address": "192.168.104.7:9117",
+    "state": "alive",
+    "incarnation": 1,
+    "is_council": false,
+    "is_leader": false,
+    "labels": {
+      "clean-restore": "a"
+    },
+    "version": "v0.4.2",
+    "cpu_percent": 15.630182266235352,
+    "memory_percent": 28.57311641915381,
+    "disk_percent": 35.559501002882904,
+    "allocated": {
+      "node": "rb-crd2b90b-2",
+      "cpu_allocated_millicores": 0,
+      "cpu_total_millicores": 1500,
+      "memory_allocated_mb": 0,
+      "memory_total_mb": 1438,
+      "gpu_allocated": 0,
+      "gpu_total": 0,
+      "cordoned": false,
+      "cordoned_by": []
+    },
+    "cordoned": false,
+    "cordoned_by": [],
+    "disk_pressure": false
+  },
+  {
+    "node_id": "rb-crd2b90b-3",
+    "address": "192.168.104.6:9443",
+    "api_address": "192.168.104.6:9117",
+    "state": "alive",
+    "incarnation": 1,
+    "is_council": false,
+    "is_leader": false,
+    "labels": {
+      "clean-restore": "b"
+    },
+    "version": "v0.4.2",
+    "cpu_percent": 14.67590618133545,
+    "memory_percent": 29.064879878406547,
+    "disk_percent": 35.53311631412075,
+    "allocated": {
+      "node": "rb-crd2b90b-3",
+      "cpu_allocated_millicores": 0,
+      "cpu_total_millicores": 1500,
+      "memory_allocated_mb": 0,
+      "memory_total_mb": 1438,
+      "gpu_allocated": 0,
+      "gpu_total": 0,
+      "cordoned": false,
+      "cordoned_by": []
+    },
+    "cordoned": false,
+    "cordoned_by": [],
+    "disk_pressure": false
+  }
+]

@@ -46,10 +46,16 @@ pub struct WorkloadRequirements {
     /// The app has sidecars, which join its network namespace: only a
     /// runtime that can share one may run it (#1120).
     pub requires_shared_network: bool,
+    /// The app has a standby, so it runs under a writer lease: only a node
+    /// that stops it when its workload owner dies may run it (#3284).
+    pub requires_writer_lease: bool,
     /// The port a host app listens on, on the node itself (see
     /// [`host_port`]): a node where any host app already holds it can't
     /// take this replica (#2611). `None` for an image app.
     pub host_port: Option<u16>,
+    /// The app has a standby (#2114): its home must take consistent cuts
+    /// of its volumes, which only a node with Btrfs volumes does.
+    pub requires_volume_snapshots: bool,
 }
 
 impl WorkloadRequirements {
@@ -86,7 +92,9 @@ impl WorkloadRequirements {
                 .collect(),
             runtime_knobs: spec.runtime.clone().unwrap_or_default(),
             requires_shared_network: !spec.sidecar.is_empty(),
+            requires_writer_lease: crate::moves::writer_lease::standby_protected(spec),
             host_port: host_port(spec),
+            requires_volume_snapshots: spec.standby.is_some(),
         }
     }
 }
@@ -172,15 +180,17 @@ pub fn host_health_binary(spec: &AppSpec) -> Option<&Path> {
 }
 
 /// Whether `node` can run a workload with these requirements, room,
-/// labels and cordon aside (a cordoned node keeps what it runs): it's ready, runs containers when the workload is one, and
-/// can enforce egress, resolve internal DNS, run the host binary, call the
-/// secret providers, share a network namespace and apply the runtime knobs
-/// when the workload needs
-/// them.
+/// labels and cordon aside (a cordoned node keeps what it runs): it's
+/// ready, runs containers when the workload is one, and can enforce egress,
+/// resolve internal DNS, run the host binary, call the secret providers,
+/// share a network namespace, apply the runtime knobs and snapshot its
+/// volumes when the workload needs them.
 pub fn node_can_run(node: &SchedulerNodeState, requirements: &WorkloadRequirements) -> bool {
     node.ready
         && runs_its_kind(node, requirements)
         && (!requirements.requires_shared_network || node.capabilities.shared_network)
+        && (!requirements.requires_volume_snapshots || node.capabilities.volume_snapshots)
+        && enforces_its_lease(node, requirements)
         && (!requirements.requires_egress || node.capabilities.egress.can_enforce_allowlist())
         && (!requirements.requires_dns || node.capabilities.dns.can_resolve_internal())
         && requirements
@@ -194,6 +204,12 @@ pub fn node_can_run(node: &SchedulerNodeState, requirements: &WorkloadRequiremen
             .capabilities
             .runtime_knobs
             .admits(&requirements.runtime_knobs)
+}
+
+/// Whether `node` can enforce the workload's writer lease, if it has one
+/// (#3284).
+fn enforces_its_lease(node: &SchedulerNodeState, requirements: &WorkloadRequirements) -> bool {
+    !requirements.requires_writer_lease || node.capabilities.writer_lease
 }
 
 /// Whether `node` runs this kind of workload at all: a container needs a
@@ -281,12 +297,22 @@ pub fn unplaced_reason(
     {
         return UnplacedReason::NoContainerRuntime;
     }
+    if !labelled
+        .iter()
+        .any(|node| runs_its_kind(node, requirements) && enforces_its_lease(node, requirements))
+    {
+        return UnplacedReason::NoWriterLease;
+    }
     let capable: Vec<&SchedulerNodeState> = labelled
         .into_iter()
         .filter(|node| node_can_run(node, requirements))
         .collect();
     if capable.is_empty() {
-        return UnplacedReason::NoCapableNode;
+        return if snapshots_alone_refuse(&labelled_kind(requirements, cluster)) {
+            UnplacedReason::NoVolumeSnapshots
+        } else {
+            UnplacedReason::NoCapableNode
+        };
     }
     if !capable
         .iter()
@@ -295,6 +321,36 @@ pub fn unplaced_reason(
         return UnplacedReason::HostPortTaken;
     }
     UnplacedReason::NoRoom
+}
+
+/// The ready, labelled nodes that run the workload's kind, each with the
+/// requirements, for [`snapshots_alone_refuse`].
+fn labelled_kind<'a>(
+    requirements: &'a WorkloadRequirements,
+    cluster: &'a ClusterStateCache,
+) -> Vec<(&'a SchedulerNodeState, &'a WorkloadRequirements)> {
+    cluster
+        .nodes()
+        .filter(|node| node.ready && !node.cordoned)
+        .filter(|node| node.matches_labels(&requirements.labels))
+        .filter(|node| runs_its_kind(node, requirements))
+        .map(|node| (node, requirements))
+        .collect()
+}
+
+/// Whether the only capability these nodes lack is Btrfs volumes for a
+/// standby: one of them could run the workload without that requirement.
+fn snapshots_alone_refuse(nodes: &[(&SchedulerNodeState, &WorkloadRequirements)]) -> bool {
+    nodes.iter().any(|(node, requirements)| {
+        requirements.requires_volume_snapshots
+            && node_can_run(
+                node,
+                &WorkloadRequirements {
+                    requires_volume_snapshots: false,
+                    ..(*requirements).clone()
+                },
+            )
+    })
 }
 
 /// Why one named node can't take one more replica of a workload: the
@@ -319,12 +375,23 @@ pub enum NodeRefusal {
     /// The workload runs an image, and it has no container runtime.
     #[error("it has no container runtime to run the app's image")]
     NoContainerRuntime,
+    /// The app has a standby, and this node can't stop it if its workload
+    /// owner dies (#3284).
+    #[error(
+        "the app has a standby, and its runtime can't stop the app if its workload owner dies \
+         (rootless runc has no cgroup to kill); move it to a node on rootful runc"
+    )]
+    NoWriterLease,
     /// It can't enforce or run something the workload needs.
     #[error(
         "it can't enforce the app's egress or DNS needs, run its host binary, call its secret \
          providers or allow its runtime knobs"
     )]
     NotCapable,
+    /// The app has a standby (#2114), and its volumes directory isn't on
+    /// Btrfs.
+    #[error("the app has [standby], and its volumes directory isn't on Btrfs")]
+    NoVolumeSnapshots,
     /// A host app there already holds the workload's host port.
     #[error("port {0} is already held there by a host app")]
     HostPortTaken(u16),
@@ -361,8 +428,15 @@ pub fn node_refusal(
     if !runs_its_kind(node, requirements) {
         return Some(NodeRefusal::NoContainerRuntime);
     }
+    if !enforces_its_lease(node, requirements) {
+        return Some(NodeRefusal::NoWriterLease);
+    }
     if !node_can_run(node, requirements) {
-        return Some(NodeRefusal::NotCapable);
+        return Some(if snapshots_alone_refuse(&[(node, requirements)]) {
+            NodeRefusal::NoVolumeSnapshots
+        } else {
+            NodeRefusal::NotCapable
+        });
     }
     if let Some(port) = requirements
         .host_port
@@ -458,7 +532,9 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                requires_writer_lease: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -497,7 +573,9 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                requires_writer_lease: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -523,7 +601,9 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                requires_writer_lease: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -556,7 +636,9 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                requires_writer_lease: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -597,7 +679,9 @@ mod tests {
                 secret_providers: Default::default(),
                 runtime_knobs: Default::default(),
                 requires_shared_network: false,
+                requires_writer_lease: false,
                 host_port: None,
+                requires_volume_snapshots: false,
             },
             &cluster,
         );
@@ -886,6 +970,43 @@ mod tests {
         );
     }
 
+    /// #2114: an app with a standby is placed only where its volumes can be
+    /// snapshotted, sent and received: a node with Btrfs volumes.
+    #[test]
+    fn a_standby_app_goes_only_where_volumes_take_consistent_cuts() {
+        let mut cluster = two_ready_nodes();
+        let mut btrfs = node_state("n2", 2000, 4096, BTreeMap::new(), true);
+        btrfs.capabilities.volume_snapshots = true;
+        // It can fence the app's writer (#3284): only Btrfs is in question.
+        btrfs.capabilities.writer_lease = true;
+        cluster.set_node(btrfs);
+        let spec: AppSpec = toml::from_str(
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n",
+        )
+        .unwrap();
+        let needs = WorkloadRequirements::for_app(&spec, false);
+        assert!(needs.requires_volume_snapshots);
+        assert_eq!(filter_nodes(&needs, &cluster), vec![NodeId::new("n2")]);
+        let mut fenced = node_state("n2", 2000, 4096, BTreeMap::new(), true);
+        fenced.capabilities.writer_lease = true;
+        cluster.set_node(fenced);
+        assert_eq!(
+            unplaced_reason(&needs, &cluster),
+            UnplacedReason::NoVolumeSnapshots
+        );
+        assert!(
+            UnplacedReason::NoVolumeSnapshots
+                .to_string()
+                .contains("Btrfs")
+        );
+        assert!(!UnplacedReason::NoCapableNode.to_string().contains("Btrfs"));
+        let node = cluster.get_node(&NodeId::new("n2")).unwrap();
+        assert_eq!(
+            node_refusal(&needs, &cluster, node),
+            Some(NodeRefusal::NoVolumeSnapshots)
+        );
+    }
+
     #[test]
     fn the_reason_names_the_first_constraint_no_node_meets() {
         let mut cluster = ClusterStateCache::new();
@@ -950,6 +1071,75 @@ mod tests {
         assert_eq!(
             unplaced_reason(&requirements, &without),
             UnplacedReason::NoCapableNode
+        );
+    }
+
+    /// #3284: an app with a standby lands only on a node that enforces its
+    /// writer lease when the workload owner dies; with none, the scheduler
+    /// and a move's target check both say why, by name.
+    #[test]
+    fn an_app_with_a_standby_goes_only_where_its_writer_lease_is_enforced() {
+        let mut cluster = ClusterStateCache::new();
+        let mut rootful = node_state("rootful", 1000, 4096, BTreeMap::new(), true);
+        rootful.capabilities.writer_lease = true;
+        cluster.set_node(rootful);
+        let rootless = node_state("rootless", 4000, 8192, BTreeMap::new(), true);
+        cluster.set_node(rootless.clone());
+
+        let requirements = WorkloadRequirements {
+            requires_writer_lease: true,
+            ..WorkloadRequirements::default()
+        };
+        assert_eq!(
+            filter_nodes(&requirements, &cluster),
+            vec![NodeId::new("rootful")]
+        );
+        assert_eq!(
+            node_refusal(&requirements, &cluster, &rootless),
+            Some(NodeRefusal::NoWriterLease)
+        );
+        assert!(
+            NodeRefusal::NoWriterLease
+                .to_string()
+                .contains("rootless runc"),
+        );
+
+        let mut without = ClusterStateCache::new();
+        without.set_node(rootless);
+        assert_eq!(
+            unplaced_reason(&requirements, &without),
+            UnplacedReason::NoWriterLease
+        );
+        assert!(
+            UnplacedReason::NoWriterLease
+                .to_string()
+                .contains("standby")
+        );
+
+        // An app with no standby asks nothing of the node.
+        assert_eq!(
+            filter_nodes(&WorkloadRequirements::default(), &without),
+            vec![NodeId::new("rootless")]
+        );
+    }
+
+    /// #3284 review: a rootful node that's merely not ready doesn't turn
+    /// "no node can fence it" into a vaguer reason: with only rootless
+    /// nodes ready, the reason is still the writer lease.
+    #[test]
+    fn a_not_ready_rootful_node_leaves_the_reason_with_the_writer_lease() {
+        let mut cluster = ClusterStateCache::new();
+        let mut rootful = node_state("rootful", 4000, 8192, BTreeMap::new(), false);
+        rootful.capabilities.writer_lease = true;
+        cluster.set_node(rootful);
+        cluster.set_node(node_state("rootless", 4000, 8192, BTreeMap::new(), true));
+        let requirements = WorkloadRequirements {
+            requires_writer_lease: true,
+            ..WorkloadRequirements::default()
+        };
+        assert_eq!(
+            unplaced_reason(&requirements, &cluster),
+            UnplacedReason::NoWriterLease
         );
     }
 
