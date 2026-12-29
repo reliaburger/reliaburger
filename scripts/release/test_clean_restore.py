@@ -271,6 +271,15 @@ class ScriptTests(unittest.TestCase):
             self.assertIn("never overwritten", run.stderr)
             self.assertEqual(record.read_text(), "kept\n")
 
+    def test_the_first_new_machine_gets_a_recovery_identity_not_a_kept_one(self):
+        # #3308: the drill keeps no node identity. The operator mints one from
+        # the root CA backup, and only recovery accepts it.
+        text = SCRIPT.read_text()
+        self.assertIn("council recovery-identity --root-backup", text)
+        self.assertIn("--recovery-identity /etc/reliaburger/recovery-identity.pem", text)
+        self.assertIn('rm -rf "$kept/security/identity"', text)
+        self.assertNotIn("node.crt node.key", text)
+
     def test_help_prints_the_header(self):
         run = subprocess.run(["bash", SCRIPT, "--help"], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0)

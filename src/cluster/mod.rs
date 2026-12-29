@@ -32,6 +32,7 @@ pub mod resilience;
 pub mod retirement;
 pub mod rollout;
 pub mod runtime;
+pub mod volume_hold;
 pub mod workload_identity;
 
 pub use http::ClusterHttp;

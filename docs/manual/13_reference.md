@@ -672,6 +672,7 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
+  - `relish council recovery-identity --root-backup <ROOT_BACKUP> --node-id <NODE_ID> --out <OUT>`: Sign a recovery identity offline, from the root CA backup *(0.4.2, not in 0.4.1)*
   - `relish council backups --from <FROM>`: List the sealed council backups at an object-store URL
   - `relish council re-enrol --data-dir <DATA_DIR>`: Re-enrol a voter fenced out by `council recover`
 - `relish cordon <NODE>`: Keep new work off a node; what it already runs stays

@@ -1715,6 +1715,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         scheduled_replicas: u32::try_from(homes.len()).unwrap(),
         placements: homes.iter().map(|home| (home.to_string(), 1)).collect(),
         service_port: None,
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: None,

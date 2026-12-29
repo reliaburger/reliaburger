@@ -137,7 +137,7 @@ pub async fn fill_volumes(
                 &path,
                 &expect,
                 room,
-                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                crate::grill::archive::RestoreCounts::default(),
             )
             .await
             .map_err(|error| SeedFailure::archive(&error))?;

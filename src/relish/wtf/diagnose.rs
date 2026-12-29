@@ -1331,6 +1331,11 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             });
             continue;
         }
+        // #3309: a recovered council's hold, which only the operator lifts.
+        if !app.volume_held_on.is_empty() {
+            report.critical.push(volume_held_finding(app));
+            continue;
+        }
         // Not a lost replica the scheduler will replace: it holds the app
         // back on purpose, because anywhere else the volume would be empty.
         if let Some(home) = &app.volume_home_away {
@@ -1781,6 +1786,48 @@ fn rollout_waiting_finding(
             "bring {node} back (start bun, or the machine) and the rollout carries on; if \
              {node} is gone for good, `relish decommission-node {node} --workloads-stopped \
              --reason <why>` retires it, its replicas move and the step ends"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// #3309: after a council recovery, the app's held homes start it only on
+/// the volume they had. A home that came back on an empty disk leaves it
+/// unstarted until the operator restores it, or stops and applies it to
+/// start it on an empty volume.
+fn volume_held_finding(app: &ReplicaObservation) -> WtfFinding {
+    let nodes = app.volume_held_on.join(", ");
+    let target = app.volume_held_on.first().map_or("NODE", String::as_str);
+    let namespace = |flag: &str| {
+        if app.namespace == "default" {
+            String::new()
+        } else {
+            format!(" {flag} {}", app.namespace)
+        }
+    };
+    WtfFinding {
+        id: "volume-held-after-recovery".to_string(),
+        title: format!(
+            "app {}/{} isn't started: after the council recovery, {nodes} starts it only on \
+             the volume it had there",
+            app.app, app.namespace
+        ),
+        details: vec![format!(
+            "a node that came back under an old name on an empty disk would otherwise start \
+             it on a new, empty volume, and what it wrote there would be lost when you \
+             restored; {nodes} logs which volume it lacks"
+        )],
+        suggestion: format!(
+            "stop it (`relish stop {app}{stop_ns}`), then bring its data back with `relish \
+             snapshot restore {app}{restore_ns} --from URL --to {target}` and `relish apply` \
+             its file; or, if an empty volume is what you want, `relish apply` its file \
+             straight after the stop",
+            app = app.app,
+            stop_ns = namespace("--namespace"),
+            restore_ns = namespace("-n"),
         ),
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
@@ -4861,6 +4908,7 @@ pub(super) mod tests {
                     unanswered: Vec::new(),
                     blocked: None,
                     volume_home_away: None,
+                    volume_held_on: Vec::new(),
                     unschedulable: None,
                     rollout_failed: None,
                     rollout_waiting_on: Vec::new(),
@@ -5119,6 +5167,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7741,6 +7790,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7865,6 +7915,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7924,6 +7975,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -7975,6 +8027,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8023,6 +8076,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8084,6 +8138,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8123,6 +8178,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8160,6 +8216,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8214,6 +8271,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: desired_replicas,
@@ -8334,6 +8392,7 @@ pub(super) mod tests {
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             last_rehearsal: None,
+            volume_held_on: Vec::new(),
         }]);
 
         let report = diagnose(&inputs);
@@ -8370,6 +8429,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 1,
                 wanted: 3,
@@ -8443,6 +8503,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8591,6 +8652,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8829,6 +8891,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: Some(reason.to_string()),
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -8880,6 +8943,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: Some(crate::meat::deploy_types::RolloutFailure {
                 fingerprint: "abc".to_string(),
@@ -8938,6 +9002,7 @@ pub(super) mod tests {
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             last_rehearsal: Some(last),
+            volume_held_on: Vec::new(),
         };
         let last = |outcome, cleanup| crate::rehearsal::LastRehearsal {
             id: "5f0c2a9d".to_string(),
@@ -9008,6 +9073,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
@@ -9059,6 +9125,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: vec![crate::cluster::rollout::RolloutWait {
@@ -9092,6 +9159,79 @@ pub(super) mod tests {
         assert!(finding.suggestion.contains("relish drain status node-2"));
     }
 
+    /// #3309: after a council recovery, a volume app whose home came back
+    /// on an empty disk isn't started there. That's an outage only the
+    /// operator ends, so it's critical, and it names both ways out.
+    #[test]
+    fn a_volume_app_held_after_a_recovery_is_critical_and_names_both_ways_out() {
+        let mut inputs = healthy_inputs();
+        let mut held = ReplicaObservation {
+            app: "db".to_string(),
+            namespace: "prod".to_string(),
+            desired_replicas: 1,
+            placed: BTreeMap::from([("node-01".to_string(), 1)]),
+            running: BTreeMap::new(),
+            unanswered: Vec::new(),
+            blocked: None,
+            volume_home_away: None,
+            volume_held_on: vec!["node-01".to_string()],
+            last_rehearsal: None,
+            unschedulable: None,
+            rollout_failed: None,
+            rollout_waiting_on: Vec::new(),
+            refused_sidecars: Vec::new(),
+            down_sidecars: Vec::new(),
+            crashing_sidecars: Vec::new(),
+            health: Vec::new(),
+            never_ready: Vec::new(),
+            launch_failures: Vec::new(),
+            cpu_autoscale: None,
+        };
+        inputs.applications.replicas = available(vec![held.clone()]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "volume-held-after-recovery")
+            .expect("a held volume app is critical");
+        assert_eq!(
+            finding.title,
+            "app db/prod isn't started: after the council recovery, node-01 starts it only \
+             on the volume it had there"
+        );
+        for way_out in [
+            "relish snapshot restore db -n prod --from URL --to node-01",
+            "relish stop db --namespace prod",
+            "relish apply",
+        ] {
+            assert!(
+                finding.suggestion.contains(way_out),
+                "{way_out}: {}",
+                finding.suggestion
+            );
+        }
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "under-replicated"),
+            "the hold replaces the generic finding"
+        );
+
+        // Running on the volume it kept, it has nothing to report.
+        held.running = BTreeMap::from([("node-01".to_string(), 1)]);
+        inputs.applications.replicas = available(vec![held]);
+        let report = diagnose(&inputs);
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "volume-held-after-recovery")
+        );
+    }
+
     /// #423: a volume app waiting for its home node is an outage, so it is
     /// critical, and it names the node and both ways out.
     #[test]
@@ -9106,6 +9246,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: Some("node-2".to_string()),
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -9158,6 +9299,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -9187,6 +9329,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -9903,6 +10046,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),

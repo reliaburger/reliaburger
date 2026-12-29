@@ -26,12 +26,15 @@
 #      backup can't hold yet) and pulls the power on all three VMs and
 #      deletes them, disks and all;
 #   5. creates three new VMs from the same Lima template and installs on them
-#      only what the operator kept: the release's binaries, the master key,
-#      the node configuration with the new addresses, and the bootstrap
-#      directory's identity for the first node, which keeps node 1's name;
-#   6. lists the council backups, `relish council recover --from` on the new
-#      node 1, starts it, and enrols the other two with join tokens under new
-#      names;
+#      only what the operator kept: the release's binaries, the master key
+#      and the node configuration with the new addresses. No node identity
+#      is kept: on this Mac, `relish council recovery-identity` signs one for
+#      node 1's name with the root CA backup (#3308), and only that file goes
+#      to the first new machine;
+#   6. lists the council backups, `relish council recover --from
+#      --recovery-identity` on the new node 1, starts it, checks its audit log
+#      records the recovery identity, and enrols the other two with join
+#      tokens under new names;
 #   7. lists each app's archives (`relish snapshot list --from`), times a
 #      plain download of the newest one from the target, and restores each
 #      app onto the new node holding its label (`relish snapshot restore
@@ -602,10 +605,13 @@ r apply "$evidence/late.toml" >"$evidence/apply-late.txt" 2>&1 || die "late writ
 late=$(now)
 row "late writes" PASS "a table, a key, a file and an app, $((late - written)) s after the known data"
 
-# What the operator keeps: the bootstrap directory (master key, node 1's
-# identity, the administrator token), and the release's files, which on a
-# real loss they'd download again.
+# What the operator keeps: the bootstrap directory (the master key, the root
+# CA backup, the administrator token), the age identity that opens the root
+# backup, and the release's files, which on a real loss they'd download
+# again. Not node 1's identity: a recovery identity replaces it (#3308).
 cp -R "$home/clusters/laptop/security" "$kept/security"
+rm -rf "$kept/security/identity"
+cp -R "$home/root-backup-keys" "$kept/root-backup-keys"
 "$limactl" copy "${vm[1]}:/usr/local/bin/bun" "$kept/bin/bun" >/dev/null
 "$limactl" copy "${vm[1]}:/usr/local/bin/relish" "$kept/bin/relish" >/dev/null
 gsh 1 'cat /etc/systemd/system/reliaburger.service' >"$kept/config/reliaburger.service"
@@ -615,7 +621,6 @@ for index in 1 2 3; do
 done
 old_node=("${node[@]}")
 old_address=("${address[@]}")
-fingerprint=sha256:$(openssl x509 -in "$kept/security/identity/root-ca.crt" -outform der | shasum -a 256 | cut -d' ' -f1)
 
 # Pull the power, then delete the machines, disks and all.
 say "destroying ${vm[1]} ${vm[2]} ${vm[3]}"
@@ -686,6 +691,20 @@ done
 timing "new machines: create and boot three VMs" $(($(now) - began))
 row "new machines" PASS "${vm[1]} (node ${node[1]}), ${vm[2]}, ${vm[3]} at ${address[1]}, ${address[2]}, ${address[3]}"
 
+# The first new machine has no node identity, and no member is left to issue
+# one. The operator signs a recovery identity for node 1's name here, offline,
+# with the root CA backup: the backup never goes to a machine.
+began=$(now)
+root_keys=("$kept"/root-backup-keys/root-*.age-identity)
+[[ -f ${root_keys[0]} ]] || die "recovery identity" "no age identity for the root backup in $kept/root-backup-keys"
+"$relish" council recovery-identity --root-backup "$kept/security/root-ca-backup.age" \
+    --identity "${root_keys[0]}" --node-id "${node[1]}" --ttl 1h \
+    --out "$private/recovery-identity.pem" -o json >"$evidence/recovery-identity.json" 2>"$evidence/recovery-identity.err" ||
+    die "recovery identity" "$(tail -3 "$evidence/recovery-identity.err" | tr '\n' ' ')"
+fingerprint=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["root_fingerprint"])' "$evidence/recovery-identity.json")
+timing "relish council recovery-identity (offline, on the operator's machine)" $(($(now) - began))
+row "recovery identity" PASS "${node[1]}, signed by root $fingerprint, valid for an hour"
+
 began=$(now)
 peers="${address[1]},${address[2]},${address[3]}"
 install_node() { # INDEX
@@ -702,17 +721,16 @@ install_node() { # INDEX
         gput "$index" "$private/node-b$index.toml" /etc/reliaburger/node.toml 0600 &&
         gsh "$index" "mkdir -p $btrfs_volumes" || return 1
     [[ $index -eq 1 ]] || return 0
-    gput 1 "$kept/security/security-bootstrap.json" /etc/reliaburger/security-bootstrap.json 0600 || return 1
-    local file
-    for file in node.crt node.key node-ca.crt root-ca.crt meta.json node.bundle.json bundle.committed; do
-        gput 1 "$kept/security/identity/$file" "/etc/reliaburger/identity/$file" 0600 || return 1
-    done
+    # node.toml names the bootstrap file, which seeds only a brand-new
+    # cluster: a recovered one ignores it.
+    gput 1 "$kept/security/security-bootstrap.json" /etc/reliaburger/security-bootstrap.json 0600 &&
+        gput 1 "$private/recovery-identity.pem" /etc/reliaburger/recovery-identity.pem 0600
 }
 for index in 1 2 3; do
     install_node "$index" || die "install" "couldn't install ${vm[index]}"
 done
 timing "install the release, the master key and the configuration" $(($(now) - began))
-row "install" PASS "node 1 keeps ${node[1]}'s name and identity from the bootstrap directory; nodes 2 and 3 are new"
+row "install" PASS "node 1 takes ${node[1]}'s name with a recovery identity; nodes 2 and 3 are new"
 
 # --- 6. the council --------------------------------------------------------------
 aws_env='export AWS_ENDPOINT=http://host.lima.internal:'"$s3_port"' AWS_ALLOW_HTTP=true AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID='"$s3_key"' AWS_SECRET_ACCESS_KEY='"$s3_secret"
@@ -721,10 +739,13 @@ gsh 1 "$aws_env; relish council backups --from $council_url" >"$evidence/council
     die "council backups" "$(tail -3 "$evidence/council-backups.txt" | tr '\n' ' ')"
 timing "list the council backups (on the new node 1)" $(($(now) - began))
 began=$(now)
-if ! gsh 1 "$aws_env; relish council recover --data-dir /var/lib/reliaburger/data --from $council_url --master-key /etc/reliaburger/master.key" \
+if ! gsh 1 "$aws_env; relish council recover --data-dir /var/lib/reliaburger/data --from $council_url \
+    --master-key /etc/reliaburger/master.key --recovery-identity /etc/reliaburger/recovery-identity.pem \
+    --identity-dir /etc/reliaburger/identity; status=\$?; rm -f /etc/reliaburger/recovery-identity.pem; exit \$status" \
     >"$evidence/council-recover.txt" 2>&1; then
     die "council recover" "$(tail -3 "$evidence/council-recover.txt" | tr '\n' ' ')"
 fi
+rm -f "$private/recovery-identity.pem"
 timing "relish council recover --from (download, unseal, write)" $(($(now) - began))
 began=$(now)
 gsh 1 'systemctl daemon-reload && systemctl enable --now reliaburger.service' >/dev/null 2>&1 ||
@@ -733,6 +754,12 @@ leader_up() { r council status -o json >"$evidence/council-b1.json" 2>&1 && pyth
 wait_until 300 leader_up || die "start node 1" "no one-voter council on a new epoch: $(python3 "$here/operations.py" council "$evidence/council-b1.json" --voters 1 --epoch-at-least 1 2>&1 | tr '\n' ' ')"
 timing "start the recovered node 1 until it leads" $(($(now) - began))
 row "council recover" PASS "${node[1]} leads the recovered council: $(python3 "$here/operations.py" council "$evidence/council-b1.json" --voters 1 --epoch-at-least 1)"
+r audit -o json >"$evidence/audit-b1.json" 2>&1 || true
+if grep -q '"council.recovery-identity-used"' "$evidence/audit-b1.json"; then
+    row "recovery identity audited" PASS "${node[1]}'s audit log records the recovery identity it was started with"
+else
+    row "recovery identity audited" FAIL "no council.recovery-identity-used record in ${node[1]}'s audit log"
+fi
 
 began=$(now)
 # Each join token goes to its machine as an owner-only file, and is deleted
