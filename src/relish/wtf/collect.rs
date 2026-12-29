@@ -565,7 +565,10 @@ fn collect_orphan_volumes(
             Ok(volumes) => builder.values.extend(
                 crate::relish::volumes_cmd::classify(vec![volumes.clone()], desired)
                     .into_iter()
-                    .filter(crate::relish::volumes_cmd::VolumeRow::is_unclaimed)
+                    .filter(|row| {
+                        row.is_unclaimed()
+                            || row.state == crate::relish::volumes_cmd::VolumeState::Owed
+                    })
                     .map(|row| OrphanVolumeObservation {
                         node_id: row.node,
                         removing: row.state == crate::relish::volumes_cmd::VolumeState::Removing,
@@ -574,6 +577,7 @@ fn collect_orphan_volumes(
                         path: row.volume.path,
                         disk_bytes: row.volume.disk_bytes,
                         reason: row.reason,
+                        owed_copy: row.volume.owed_copy,
                     }),
             ),
             Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
@@ -2520,6 +2524,7 @@ mod tests {
             size_limit_bytes: None,
             disk_bytes: 4096,
             retiring: false,
+            owed_copy: None,
         };
         let node = |name: &str, volumes| NodeCollection {
             node_id: name.to_string(),
@@ -2591,6 +2596,7 @@ mod tests {
                 disk_bytes: 4096,
                 reason: "prod/gone was deleted".into(),
                 removing: false,
+                owed_copy: None,
             }]
         );
         assert!(matches!(

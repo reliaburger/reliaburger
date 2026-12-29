@@ -10846,6 +10846,28 @@
           ]
         },
         {
+          "id": "issue-3320-a_loop_volume_owed_a_moved_copy_is_never_formatted_empty",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_loop_volume_owed_a_moved_copy_is_never_formatted_empty",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-3320-btrfs_a_volume_owed_a_moved_copy_gets_no_subvolume",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::btrfs_a_volume_owed_a_moved_copy_gets_no_subvolume",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
           "id": "issue-657-a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
           "binary": "reliaburger",
           "test": "grill::volume::tests::a_switch_moves_aside_an_old_copy_still_mounted_at_the_live_path",
