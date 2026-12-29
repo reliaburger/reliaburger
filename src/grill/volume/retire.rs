@@ -573,7 +573,7 @@ mod tests {
         std::os::unix::fs::symlink(&host, &link).unwrap();
         std::fs::write(
             fixture.root.join("prod/web/import.volume.json"),
-            br#"{"schema":1,"backend":"plain"}"#,
+            br#"{"schema":1,"backend":"plain","identity":"planted"}"#,
         )
         .unwrap();
         let error = fixture
@@ -657,7 +657,7 @@ mod tests {
         std::fs::write(inner.join("keep"), b"inside").unwrap();
         std::fs::write(
             fixture.root.join("prod/web/data/inner.volume.json"),
-            br#"{"schema":1,"backend":"plain"}"#,
+            br#"{"schema":1,"backend":"plain","identity":"planted"}"#,
         )
         .unwrap();
 
@@ -805,7 +805,7 @@ mod tests {
         std::fs::create_dir_all(test.join("data")).unwrap();
         std::fs::write(
             test.join("data.volume.json"),
-            br#"{"schema":1,"backend":"plain"}"#,
+            br#"{"schema":1,"backend":"plain","identity":"planted"}"#,
         )
         .unwrap();
 

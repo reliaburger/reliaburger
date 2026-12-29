@@ -173,7 +173,7 @@ pub fn due_copies<'a>(
 ) -> Vec<&'a StandbyOrder> {
     orders
         .iter()
-        .filter(|order| order.node.0 == node)
+        .filter(|order| order.node.0 == node && !order.held_back)
         .filter(|order| !running(&order.app) && !waiting(&order.app))
         .filter(|order| order.due(since_last_received(&order.app)))
         .collect()
@@ -358,6 +358,7 @@ impl StandbyWorker {
             orders.iter().any(|order| {
                 &order.app == app
                     && order.node.0 == links.node_name
+                    && !order.held_back
                     && order.generation == *generation
                     && order
                         .last_cut
@@ -477,7 +478,14 @@ pub(crate) fn prune_now(
         let result = if order.home.0 == node {
             home.prune(namespace, app, &order.volumes, recorded)
         } else if order.node.0 == node && !copying.contains(&order.app) {
-            held.prune(namespace, app, &order.volumes, recorded, order.generation)
+            held.prune(
+                namespace,
+                app,
+                &order.volumes,
+                recorded,
+                order.generation,
+                order.keep_cut.as_deref(),
+            )
         } else {
             continue;
         };
@@ -870,7 +878,21 @@ mod tests {
                 bytes: 1,
                 volume_ids: Default::default(),
             }),
+            keep_cut: None,
+            held_back: false,
         }
+    }
+
+    /// Follow-up to #3288: a held-back order copies nothing, however due.
+    #[test]
+    fn a_held_back_order_copies_nothing() {
+        let mut held = order("b", "a", None);
+        held.held_back = true;
+        let none = |_: &AppId| false;
+        let never = |_: &AppId| None;
+        assert!(due_copies("b", std::slice::from_ref(&held), &none, &none, &never).is_empty());
+        held.held_back = false;
+        assert_eq!(due_copies("b", &[held], &none, &none, &never).len(), 1);
     }
 
     #[test]

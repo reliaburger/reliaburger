@@ -1343,7 +1343,9 @@ new standby is still seeding, or none can hold one. `relish inspect` says
 so, `relish wtf` reports `standby-new-volume` (and says when the node
 holding the copy is down too), and the app's new node writes
 `reliaburger_standby_new_volume`, which raises the `standby_new_volume`
-alert. The new volume has no standby until you drop `[standby]` from the
+alert after five minutes (a move's placement can reach a node a moment
+before the epoch it hands the replica). The standby stops copying from the
+written-off node. The new volume has no standby until you drop `[standby]` from the
 app, which releases the old copy, and apply it again.
 
 The same goes for a volume made again in place, on the app's own node: a
@@ -1352,11 +1354,14 @@ same name. Each volume gets a random identity when it's created, kept in
 its record beside it (`relish snapshot restore` keeps it), and every copy
 carries the identities of the volumes it was cut from. The leader refuses
 to record a copy of a volume with another identity at the same ownership
-epoch, so the last copy of the old volume stays the recorded one; the
-standby node's log says why (`relish logs` on it, lines starting
-`standby:`), and the copy then grows stale in `relish wtf`. Drop
-`[standby]` and apply it again to start copying the new volume. A move
-carries the volume and hands the replica a new epoch, so it isn't refused.
+epoch, so the last copy of the old volume stays the recorded one, and notes
+it: `relish inspect` and `relish wtf` (`standby-new-volume`) say `new volume
+in place at <node>`, `reliaburger_standby_new_volume` carries
+`in_place_at="<node>"`, and the standby stops copying. Drop `[standby]` and
+apply it again to start copying the new volume. A move carries the volume
+and hands the replica a new epoch, so it isn't refused. The leader also
+refuses a copy that leaves out a volume the last complete one has, unless
+the app no longer declares it.
 
 Before you drop `[standby]` from such an app, decide whether you need the
 old data. Reliaburger has no command to restore from a standby copy until

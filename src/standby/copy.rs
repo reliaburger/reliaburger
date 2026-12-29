@@ -221,13 +221,18 @@ pub const UNRECORDED_KEPT: usize = 2;
 /// one the leader recorded stays, with the newest [`UNRECORDED_KEPT`]
 /// after it. Until the current generation has a recorded cut, the newest
 /// cut of any earlier generation stays too: it's this node's only copy
-/// while a re-seed runs.
-pub fn standby_prune(whole: &[String], recorded: Option<&str>, generation: u64) -> Vec<String> {
+/// while a re-seed runs. `pinned`, the app's newest whole cut of any
+/// generation when this node holds it ([`super::node::StandbyOrder::keep_cut`]),
+/// always stays: it's the copy a failover would use.
+pub fn standby_prune(
+    whole: &[String],
+    recorded: Option<&str>,
+    generation: u64,
+    pinned: Option<&str>,
+) -> Vec<String> {
     let sorted = sorted_cuts(whole.iter().cloned());
     let mut keep: BTreeSet<String> = BTreeSet::new();
-    if let Some(recorded) = recorded {
-        keep.insert(recorded.to_string());
-    }
+    keep.extend(recorded.into_iter().chain(pinned).map(str::to_string));
     let pinned = recorded.and_then(parse_cut_name);
     sorted
         .iter()
@@ -862,10 +867,11 @@ impl HeldCuts {
         volumes: &[String],
         recorded: Option<&str>,
         generation: u64,
+        pinned: Option<&str>,
     ) -> Result<Vec<PathBuf>, CopyError> {
         let whole = self.whole(namespace, app)?;
         let names: Vec<String> = whole.iter().map(|receipt| receipt.name.clone()).collect();
-        let drop: BTreeSet<String> = standby_prune(&names, recorded, generation)
+        let drop: BTreeSet<String> = standby_prune(&names, recorded, generation, pinned)
             .into_iter()
             .collect();
         let kept: BTreeSet<&String> = names.iter().filter(|name| !drop.contains(*name)).collect();
@@ -987,16 +993,36 @@ pub(crate) mod tests {
     fn the_standby_keeps_the_recorded_cut_and_an_old_one_while_reseeding() {
         let whole = names(&["g1-1", "g1-2", "g2-3", "g2-4", "g2-5"]);
         assert_eq!(
-            standby_prune(&whole, Some("g2-4"), 2),
+            standby_prune(&whole, Some("g2-4"), 2, None),
             names(&["g1-1", "g1-2", "g2-3"])
         );
         // Generation 2 has nothing recorded yet: keep its newest two and
         // generation 1's newest, the last good copy.
-        assert_eq!(standby_prune(&whole, None, 2), names(&["g1-1", "g2-3"]));
+        assert_eq!(
+            standby_prune(&whole, None, 2, None),
+            names(&["g1-1", "g2-3"])
+        );
         // A new generation with nothing received keeps the old copy.
         assert_eq!(
-            standby_prune(&names(&["g1-1", "g1-2"]), None, 3),
+            standby_prune(&names(&["g1-1", "g1-2"]), None, 3, None),
             names(&["g1-1"])
+        );
+    }
+
+    /// Follow-up to #3288: the same node re-assigned twice before the
+    /// newer generations record anything holds g1-5, the app's last whole
+    /// cut, and unrecorded g2 cuts. Without the pin, "the newest older
+    /// cut" would be a g2 one and g1-5 would go; with it, g1-5 stays.
+    #[test]
+    fn the_last_whole_cut_stays_whatever_generation_it_is_of() {
+        let whole = names(&["g1-4", "g1-5", "g2-1", "g2-2", "g3-1"]);
+        assert_eq!(
+            standby_prune(&whole, None, 3, None),
+            names(&["g1-4", "g1-5", "g2-1"])
+        );
+        assert_eq!(
+            standby_prune(&whole, None, 3, Some("g1-5")),
+            names(&["g1-4", "g2-1"])
         );
     }
 
@@ -1473,7 +1499,7 @@ pub(crate) mod tests {
         held.receive("default", "db", "/data", "g1-3000", &next[..])
             .unwrap();
         assert_eq!(held.whole("default", "db").unwrap().len(), 2);
-        held.prune("default", "db", &volumes, Some("g1-2000"), 1)
+        held.prune("default", "db", &volumes, Some("g1-2000"), 1, None)
             .unwrap();
         assert!(
             !held
@@ -1581,7 +1607,7 @@ pub(crate) mod tests {
             let sent = home.path("default", "db", "/data", &name).unwrap();
             let got = held.path("default", "db", "/data", &name).unwrap();
             assert_eq!(digest_of(&sent), digest_of(&got), "round {round}");
-            held.prune("default", "db", &volumes, Some(&name), 1)
+            held.prune("default", "db", &volumes, Some(&name), 1, None)
                 .unwrap();
             home.prune("default", "db", &volumes, Some(&name)).unwrap();
             parent = Some(name);

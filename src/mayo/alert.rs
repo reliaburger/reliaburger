@@ -515,14 +515,24 @@ pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
             0.0,
             "No node can hold an app's standby copy, for 1 minute",
         ),
-        standby_rule(
-            "standby_new_volume",
-            crate::standby::gauge::NEW_VOLUME_METRIC,
-            0.0,
-            "An app runs on a new volume while its standby keeps the old one's last copy",
-        ),
+        AlertRule {
+            // Five minutes, not one: a move's placement can reach the
+            // node before the epoch its activation hands the replica, and
+            // for that moment the app looks started afresh.
+            for_duration: NEW_VOLUME_FOR,
+            ..standby_rule(
+                "standby_new_volume",
+                crate::standby::gauge::NEW_VOLUME_METRIC,
+                0.0,
+                "An app runs on a new volume while its standby keeps the old one's last copy, \
+                 for 5 minutes",
+            )
+        },
     ]
 }
+
+/// How long `standby_new_volume` waits before it fires.
+pub const NEW_VOLUME_FOR: Duration = Duration::from_secs(300);
 
 /// One of the standby rules: a warning once `metric_name` has stayed above
 /// `threshold` for a minute.
@@ -956,7 +966,7 @@ mod tests {
                 (
                     "standby_new_volume".into(),
                     0.0,
-                    "An app runs on a new volume while its standby keeps the old one's last copy"
+                    "An app runs on a new volume while its standby keeps the old one's last copy, for 5 minutes"
                         .into()
                 ),
             ]
@@ -998,7 +1008,7 @@ mod tests {
                 ),
                 (
                     0.0,
-                    "An app runs on a new volume while its standby keeps the old one's last copy"
+                    "An app runs on a new volume while its standby keeps the old one's last copy, for 5 minutes"
                         .into()
                 ),
             ]
@@ -1071,6 +1081,25 @@ mod tests {
         assert_eq!(firing[0].rule_name, "standby_stale");
         evaluator.evaluate(&ratio(0.1));
         assert!(evaluator.firing_alerts().is_empty());
+    }
+
+    /// Follow-up to #3288: `standby_new_volume` waits five minutes, so a
+    /// move's placement reaching a node before its new epoch can't fire it.
+    #[test]
+    fn the_new_volume_rule_waits_five_minutes() {
+        let rule = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .find(|rule| rule.name == "standby_new_volume")
+            .unwrap();
+        assert_eq!(rule.for_duration, Duration::from_secs(300));
+        assert!(
+            builtin_rules(&AlertThresholds::default())
+                .iter()
+                .filter(
+                    |rule| rule.name.starts_with("standby_") && rule.name != "standby_new_volume"
+                )
+                .all(|rule| rule.for_duration == Duration::from_secs(60))
+        );
     }
 
     /// Review of #3288: a first copy slow past its deadline, and a lost

@@ -680,9 +680,12 @@ pub struct Compatibility {
 /// required, in council state and its Raft entries (state); `volume_ids` in
 /// the cut a home answers and in `POST /v1/standby/report` (protocol), and
 /// each `ReceivedVolume::identity` in a standby's receipts and the
-/// `*.taken.json` marks (node state). A managed volume's record gains
-/// `identity`, defaulted: a record written before it is given one the
-/// first time a cut asks.
+/// `*.taken.json` marks (node state). A managed volume's record gains a
+/// required `identity` (node state): a node with volumes from before it
+/// can't read their records, which a fresh node never has.
+/// `StandbyRecord::new_volume_in_place` (state) and
+/// `StandbyOrder::{keep_cut, held_back}` in the placement poll (protocol),
+/// all required.
 /// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a

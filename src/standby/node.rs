@@ -41,6 +41,14 @@ pub struct StandbyOrder {
     /// The newest cut the leader has recorded for this generation: the next
     /// incremental send's parent, which neither side may prune.
     pub last_cut: Option<StandbyCut>,
+    /// The name of the app's newest whole cut of any generation, when this
+    /// order's standby holds it: the copy a failover would use, which the
+    /// standby's prune keeps whatever generation it's of.
+    pub keep_cut: Option<String>,
+    /// The app runs on a new volume, elsewhere or in place, and the copy is
+    /// kept for the old one: copy nothing until the operator applies
+    /// `[standby]` again ([`super::StandbyRecord::held_back`]).
+    pub held_back: bool,
 }
 
 impl StandbyOrder {
@@ -81,6 +89,14 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
                 app: record.app.clone(),
                 ordinal,
             });
+            let held_back = placed(state, &record.app)
+                .is_some_and(|(home, epoch)| record.held_back(&home, epoch))
+                || record.new_volume_in_place.is_some();
+            let keep_cut = record
+                .last_whole_cut
+                .as_ref()
+                .filter(|whole| whole.node == standby)
+                .map(|whole| whole.cut.name.clone());
             Some(StandbyOrder {
                 app: record.app.clone(),
                 home: record.home.clone(),
@@ -97,6 +113,8 @@ pub fn node_view(state: &crate::council::types::DesiredState, node: &NodeId) -> 
                     .map(|volume| volume.path.display().to_string())
                     .collect(),
                 last_cut: record.last_cut.clone(),
+                keep_cut,
+                held_back,
             })
         })
         .collect()
@@ -140,6 +158,9 @@ pub struct HomeStandby {
     /// of the old one ([`super::StandbyRecord::new_volume_elsewhere`]).
     /// This node writes the gauges then: the old home is gone.
     pub new_volume: bool,
+    /// The node whose volume was made again in place, when that's why the
+    /// copy is held back ([`super::StandbyRecord::new_volume_in_place`]).
+    pub in_place_at: Option<NodeId>,
 }
 
 /// Where `app`'s first replica is placed now, and at what ownership
@@ -189,7 +210,11 @@ pub fn standing(state: &crate::council::types::DesiredState, node: &NodeId) -> S
                 max_loss_ms: standby.max_loss.as_millis(),
                 assigned_at_unix_ms: record.assigned_at_unix_ms,
                 taken_at_unix_ms: record.last_cut.as_ref().map(|cut| cut.taken_at_unix_ms),
-                new_volume: new_volume.is_some(),
+                new_volume: new_volume.is_some() || record.new_volume_in_place.is_some(),
+                in_place_at: record
+                    .new_volume_in_place
+                    .as_ref()
+                    .map(|held| held.node.clone()),
             })
         })
         .collect();
@@ -265,6 +290,7 @@ mod tests {
                     has_standby: true,
                     placed_on: Some(NodeId::new("a")),
                     epoch: 0,
+                    volumes: vec!["/data".to_string()],
                 },
             )
             .unwrap();
@@ -324,6 +350,7 @@ mod tests {
             has_standby: true,
             placed_on: Some(a.clone()),
             epoch: 0,
+            volumes: vec!["/data".to_string()],
         };
         assert_eq!(standing(&state, &NodeId::new("c")).unsettled, vec![db()]);
         state
@@ -408,6 +435,49 @@ mod tests {
         state.apps.get_mut(&db()).unwrap().standby = None;
         assert!(standing(&state, &a).unsettled.is_empty());
         assert!(standing(&state, &a).homes.is_empty());
+    }
+
+    /// Follow-up to #3288: the standby's order names the app's last whole
+    /// cut while it holds it, and says when the copy is held back, in
+    /// place or elsewhere.
+    #[test]
+    fn the_order_names_the_kept_cut_and_whether_copying_is_held_back() {
+        let mut state = state_with_standby();
+        let on_a = StandbyAdmission {
+            has_standby: true,
+            placed_on: Some(NodeId::new("a")),
+            epoch: 0,
+            volumes: vec!["/data".to_string()],
+        };
+        let cut = |sequence: u64, id: &str| StandbyCut {
+            name: format!("g1-{sequence}"),
+            sequence,
+            recorded_at_unix_ms: 0,
+            taken_at_unix_ms: 7,
+            epoch: 0,
+            bytes: 1,
+            volume_ids: std::collections::BTreeMap::from([("/data".to_string(), id.to_string())]),
+        };
+        let report = |sequence, id| StandbyChange::Cut {
+            app: db(),
+            generation: 1,
+            node: NodeId::new("b"),
+            cut: cut(sequence, id),
+            at_unix_ms: 9,
+        };
+        state.standbys.apply(&report(1, "v1"), &on_a).unwrap();
+        let order = node_view(&state, &NodeId::new("b")).remove(0);
+        assert_eq!(order.keep_cut.as_deref(), Some("g1-1"));
+        assert!(!order.held_back);
+
+        // a's volume made again in place.
+        assert!(matches!(
+            state.standbys.apply(&report(2, "v2"), &on_a),
+            Ok(crate::standby::StandbyApplied::HeldBack(_))
+        ));
+        let order = node_view(&state, &NodeId::new("b")).remove(0);
+        assert!(order.held_back);
+        assert_eq!(order.keep_cut.as_deref(), Some("g1-1"));
     }
 
     #[test]
