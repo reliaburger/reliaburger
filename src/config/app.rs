@@ -175,6 +175,12 @@ pub struct AppSpec {
     /// restart the app again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarted_at: Option<u64>,
+    /// Fill this app's managed volumes from archives before it first
+    /// starts (#632). Only a recovery rehearsal's scratch copy carries it,
+    /// in a test lease's `rbtest-*` namespace: the council refuses it on
+    /// any other app, so it can never write over a live volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_from: Option<RestoreFrom>,
     /// `[app.x.standby]` (#2114): a second node keeps a recent copy of the
     /// app's managed volumes, no older than the window it states. The
     /// leader picks the node and the home node sends the copies. A node's
@@ -183,6 +189,32 @@ pub struct AppSpec {
     /// removing it rolls each replica once, changing its window doesn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby: Option<crate::standby::StandbySpec>,
+}
+
+/// Where a rehearsal's scratch copy takes its volumes from (#632): the
+/// object store, the app the archives were taken of, and one archive per
+/// managed volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreFrom {
+    /// The store's URL (`file://`, `s3://` or `gs://`).
+    pub from: String,
+    /// The namespace of the app the archives were taken of.
+    pub namespace: String,
+    /// That app's name.
+    pub app: String,
+    /// One archive per managed volume.
+    pub archives: Vec<RestoreFromArchive>,
+}
+
+/// One volume's archive in a [`RestoreFrom`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreFromArchive {
+    /// The volume's mount path, as the app declares it.
+    pub volume: String,
+    /// The archive's manifest key in the store.
+    pub manifest: String,
 }
 
 impl AppSpec {

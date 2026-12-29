@@ -550,6 +550,7 @@ mod tests {
             owner: None,
             stopped: false,
             cpu_autoscale: None,
+            last_rehearsal: None,
         }
     }
 

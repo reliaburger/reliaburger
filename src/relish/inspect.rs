@@ -330,6 +330,33 @@ impl serde::Serialize for Inspection {
     }
 }
 
+/// One line for an app's last recovery rehearsal (#632): how it went,
+/// when, the recovery point it restored and whether its copy is gone.
+pub fn describe_rehearsal(last: &crate::rehearsal::LastRehearsal) -> String {
+    let when = |ms: u64| {
+        crate::relish::commands::rfc3339(ms / 1000).unwrap_or_else(|| "an unknown time".into())
+    };
+    let outcome = match &last.outcome {
+        crate::rehearsal::Outcome::Running => "running".to_string(),
+        crate::rehearsal::Outcome::Passed => "passed".to_string(),
+        crate::rehearsal::Outcome::Failed { code, .. } => format!("failed ({code})"),
+    };
+    let point = last
+        .recovery_point_unix_ms
+        .map(|ms| format!(", recovery point {}", when(ms)))
+        .unwrap_or_default();
+    let cleanup = match &last.cleanup {
+        crate::rehearsal::Cleanup::Confirmed => "scratch copy removed",
+        crate::rehearsal::Cleanup::Pending => "scratch copy not yet removed",
+        crate::rehearsal::Cleanup::Unconfirmed { .. } => "scratch copy not confirmed removed",
+    };
+    format!(
+        "{outcome}, started {}{point}; {cleanup} (rehearsal {})",
+        when(last.started_at_unix_ms),
+        last.id
+    )
+}
+
 /// Render an inspection for people: a replica summary per namespace, a line
 /// for every node that didn't answer, then every instance with its node.
 pub fn render(inspection: &Inspection) -> String {
@@ -433,6 +460,9 @@ pub fn render(inspection: &Inspection) -> String {
                 }
                 for replicas in &unseen {
                     let _ = writeln!(out, "  Unknown:   {}", replicas.describe());
+                }
+                if let Some(last) = &app.last_rehearsal {
+                    let _ = writeln!(out, "  Rehearsed: {}", describe_rehearsal(last));
                 }
                 // #702: some replicas found no node; say how many and why.
                 // The scheduler records an app pinned to a lost node as
@@ -652,6 +682,7 @@ mod tests {
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             cpu_autoscale: None,
+            last_rehearsal: None,
         }
     }
 
@@ -1250,5 +1281,26 @@ mod tests {
         .unwrap();
         assert_eq!(json["desired"], serde_json::Value::Null);
         assert_eq!(json["desired_error"], "council unreachable");
+    }
+
+    /// #632: an app's last rehearsal is one line under its replicas.
+    #[test]
+    fn an_apps_last_rehearsal_is_one_line() {
+        let line = super::describe_rehearsal(&crate::rehearsal::LastRehearsal {
+            id: "5f0c2a9d".into(),
+            started_at_unix_ms: 1_766_829_731_000,
+            finished_at_unix_ms: None,
+            recovery_point_unix_ms: Some(1_766_804_400_000),
+            outcome: crate::rehearsal::Outcome::Failed {
+                code: "wrong_key".into(),
+                reason: "sealed under another key".into(),
+            },
+            cleanup: crate::rehearsal::Cleanup::Confirmed,
+        });
+        assert_eq!(
+            line,
+            "failed (wrong_key), started 2025-12-27T10:02:11Z, recovery point \
+             2025-12-27T03:00:00Z; scratch copy removed (rehearsal 5f0c2a9d)"
+        );
     }
 }

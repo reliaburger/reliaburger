@@ -101,6 +101,7 @@ fn desired_apps() {
         rollout_waiting_on: Vec::new(),
         owner: Some("db-failover".into()),
         cpu_autoscale: None,
+        last_rehearsal: None,
     }];
     insta::assert_json_snapshot!(rows);
 }
@@ -209,6 +210,7 @@ fn event_kinds_and_severities() {
         EventKind::OrphanedWorkload,
         EventKind::Drain,
         EventKind::Move,
+        EventKind::Rehearsal,
     ];
     let severities = [
         EventSeverity::Info,

@@ -1725,6 +1725,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         managed_volumes: Vec::new(),
         stopped: false,
         cpu_autoscale: None,
+        last_rehearsal: None,
     }
 }
 

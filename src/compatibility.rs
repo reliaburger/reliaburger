@@ -708,6 +708,14 @@ pub struct Compatibility {
 /// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
 /// (protocol). All under this release's bump.
 ///
+/// Recovery rehearsals (#632): `DesiredState::rehearsals` and
+/// `RaftRequest::Rehearsal` (state); `AppSpec::restore_from`, which a
+/// scratch copy's assignment carries to its node, the `rehearsal` event
+/// kind in `/v1/events`, `DesiredAppEvidence::last_rehearsal` and the
+/// `/v1/rehearsals` routes (protocol); and a test volume's `seeded` flag in
+/// the node's test-storage journal (node state). All under this release's
+/// bump.
+///
 /// Holding a volume app after a council recovery (#3309):
 /// `DesiredState::volume_holds` (state), which entering a recovery epoch
 /// fills and `AppStop` and `AppDelete` empty for their app;
