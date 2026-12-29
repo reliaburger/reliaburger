@@ -3110,10 +3110,15 @@ next pass found no tombstone, took the copy at the live path for the old
 one and renamed it aside. That copy was the live one, freshly switched in by
 the move back. The app kept writing into the renamed directory, which the
 node would age and delete. This had been possible for cold moves since
-0.4.1. Now the source, like the target, hears only of the replica's latest
-move that wasn't cancelled, and the node's guard also skips a move away when
-a later move in the same answer has brought the replica back, in case a
-leader's state lags. The test runs the outgoing pass on a node that a cold
+0.4.1. Now the council stops telling a source about a move away once a
+later move has brought the replica back to it, and the node's guard also
+skips such a move itself, in case a leader's state lags. Our first fix went
+further, and only told a source about the replica's latest move; the
+re-review caught that it was too much. A replica that fails over from a to
+b and then moves on to c still owes a its failover: when a comes back, it
+must fence the replica and set its diverged copy aside, and it can only do
+that if it hears of the move. "Superseded" means "came back here", not
+"moved again". The test runs the outgoing pass on a node that a cold
 move, and then a failover, brought the replica back to, and checks the live
 copy is still there with its writes.
 

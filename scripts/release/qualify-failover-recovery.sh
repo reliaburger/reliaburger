@@ -491,7 +491,7 @@ image=/var/lib/reliaburger-btrfs.img
 # After the root is writable, or a reboot brings the loop device up
 # read-only; an older entry for the mount is replaced (node-loss.sh does the
 # same for the soak).
-fstab=/etc/fstab; entry="\$image $mount_point btrfs loop,x-systemd.after=systemd-remount-fs.service,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0"; kept=\$(grep -v " $mount_point btrfs " "\$fstab" || true); printf '%s\n%s\n' "\$kept" "\$entry" > "\$fstab" # fstab-entry
+fstab=/etc/fstab; entry="\$image $mount_point btrfs loop,x-systemd.after=systemd-remount-fs.service,x-systemd.before=reliaburger.service,x-systemd.required-by=reliaburger.service 0 0"; kept=\$(grep -v " $mount_point btrfs " "\$fstab" || true); printf '%s\n%s\n' "\$kept" "\$entry" > "\$fstab.new" && mv "\$fstab.new" "\$fstab" # fstab-entry
 systemctl daemon-reload
 if [ "\$(stat -f -c %T $mount_point 2>/dev/null)" != btrfs ]; then
     [ -f "\$image" ] || { truncate -s 4G "\$image"; mkfs.btrfs -q "\$image"; }
