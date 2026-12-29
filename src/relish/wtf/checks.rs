@@ -411,6 +411,7 @@ pub const CHECKS: &[CheckKind] = &[
             "sidecar-crash-loop",
             "sidecar-down",
             "quota-blocked",
+            "volume-held-after-recovery",
             "volume-home-away",
             "replicas-unknown",
             "unschedulable",

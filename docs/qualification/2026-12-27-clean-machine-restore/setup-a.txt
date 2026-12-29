@@ -1,0 +1,54 @@
+... check host
+development guest image selected explicitly; this run does not qualify a release image
+... install Lima 2.2.1
+... use local guest image
+[ ok ] check host                       0.0s
+development binaries selected explicitly; this run does not qualify a published release
+... use development binaries
+[ ok ] use development binaries         0.0s
+[ ok ] use local guest image            0.4s
+[ ok ] install Lima 2.2.1               3.6s  36.6 MiB / 36.6 MiB  10.1 MiB/s
+... boot VM 1
+... boot VM 2
+... boot VM 3
+[ ok ] boot VM 2                       38.1s
+[ ok ] boot VM 1                       38.8s
+... install files on node 1
+[ ok ] boot VM 3                       39.5s
+... start node 1
+[ ok ] install files on node 1          4.0s
+... install files on node 2
+[ ok ] start node 1                     1.0s
+... install files on node 3
+... enrol node 3
+[ ok ] install files on node 2          3.3s
+[ ok ] install files on node 3          3.3s
+... enrol node 2
+... start node 2
+[ ok ] enrol node 2                     0.7s
+... start node 3
+[ ok ] enrol node 3                     0.7s
+... form council quorum
+[ ok ] start node 2                     6.1s
+[ ok ] start node 3                     6.1s
+... run hello through ingress
+[ ok ] form council quorum              2.0s
+  app hello: committed to the cluster
+[ ok ] run hello through ingress       10.1s
+where the time went (71.1s in total):
+  host checks          0.0s
+  downloads            3.6s  36.6 MiB at 10.1 MiB/s
+  VM boot             40.0s
+  node setup          15.2s
+  cluster checks      12.1s
+
+timings saved to /private/tmp/rbcr.mrYO3s/home/clusters/laptop/timings.json
+cluster laptop ready in 71.1s
+  app: http://localhost:12537
+  next: /Users/miko/github/rb-wt/target-g7/debug/relish manual tour (the five-minute tour of this cluster)
+  next: /Users/miko/github/rb-wt/target-g7/debug/relish status (every app and node)
+  next: /Users/miko/github/rb-wt/target-g7/debug/relish logs hello (the demo app's logs)
+  next: /Users/miko/github/rb-wt/target-g7/debug/relish local status --name laptop (each VM and its API)
+  remove it: /Users/miko/github/rb-wt/target-g7/debug/relish local destroy --name laptop --yes
+  root CA: only in /private/tmp/rbcr.mrYO3s/home/clusters/laptop/security/root-ca-backup.age, which /private/tmp/rbcr.mrYO3s/home/root-backup-keys/root-347a050d2ef4b97d.age-identity opens; move both offline, apart from each other
+  (on a laptop cluster the root is offline only in name: this machine is both the operator and the nodes)

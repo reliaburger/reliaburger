@@ -1444,6 +1444,11 @@ impl StateMachineInner {
                 }
                 self.apply_app_spec(app_id, spec);
             }
+            RaftRequest::VolumeHoldsReleased { pairs } => {
+                for pair in pairs {
+                    self.state.volume_holds.remove(pair);
+                }
+            }
             RaftRequest::AppStop { app_id } => {
                 if self
                     .state
@@ -1461,6 +1466,10 @@ impl StateMachineInner {
                     });
                 }
                 self.state.stopped_apps.insert(app_id.clone());
+                // A stop is the operator taking charge of the app, so it
+                // lifts a recovery's hold: the next apply starts it on
+                // whatever volume its node has, restored or empty (#3309).
+                self.state.volume_holds.retain(|(held, _)| held != app_id);
             }
             RaftRequest::AppDelete { app_id } => {
                 // A live lease's apps leave only through its cleanup, which
@@ -1920,6 +1929,14 @@ impl StateMachineInner {
                         .to_string(),
                     });
                 }
+                // Checked before the token is spent, so a refusal keeps it.
+                if self.state.security_state.next_serial
+                    >= crate::sesame::types::ORDINARY_SERIAL_LIMIT
+                {
+                    return Some(CouncilResponse::Refused {
+                        reason: crate::sesame::types::SerialSpaceExhausted.to_string(),
+                    });
+                }
                 let Some(token) = self
                     .state
                     .security_state
@@ -1932,8 +1949,14 @@ impl StateMachineInner {
                     });
                 };
                 token.consumed = true;
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
+                let serial = match self.state.security_state.next_serial() {
+                    Ok(serial) => serial.0,
+                    Err(exhausted) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: exhausted.to_string(),
+                        });
+                    }
+                };
                 crate::sesame::ca_rotation::record_node_leaf(
                     &mut self.state.security_state,
                     &node_id,
@@ -2048,9 +2071,12 @@ impl StateMachineInner {
             }
             RaftRequest::AllocateSerial => {
                 // Return the pre-increment value as this entry's serial.
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
-                return Some(CouncilResponse::SerialAllocated { serial });
+                return Some(match self.state.security_state.next_serial() {
+                    Ok(serial) => CouncilResponse::SerialAllocated { serial: serial.0 },
+                    Err(exhausted) => CouncilResponse::Refused {
+                        reason: exhausted.to_string(),
+                    },
+                });
             }
             RaftRequest::RotateSecretKey {
                 scope,
@@ -3646,8 +3672,14 @@ impl StateMachineInner {
                         .to_string(),
                     });
                 }
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
+                let serial = match self.state.security_state.next_serial() {
+                    Ok(serial) => serial.0,
+                    Err(exhausted) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: exhausted.to_string(),
+                        });
+                    }
+                };
                 crate::sesame::ca_rotation::record_node_leaf(
                     &mut self.state.security_state,
                     node_id,
@@ -4342,6 +4374,7 @@ impl StateMachineInner {
         self.state.apps.remove(app_id);
         self.state.declared_apps.remove(app_id);
         self.state.stopped_apps.remove(app_id);
+        self.state.volume_holds.retain(|(held, _)| held != app_id);
         self.state.rollouts.remove(app_id);
         self.state.scheduling.remove(app_id);
         self.state.last_placed_nodes.remove(app_id);
@@ -9818,6 +9851,45 @@ mod tests {
         let tokens = &inner.state.security_state.join_tokens;
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].token_hash, [0xBB; 32]);
+    }
+
+    /// Recovery identities take their serials from `[2^62, 2^63)` (#3308),
+    /// so the council refuses to hand out a serial there: a CRL entry that
+    /// records a spent recovery identity can never revoke a real leaf.
+    #[test]
+    fn serial_allocation_stops_below_the_recovery_serial_range() {
+        let mut inner = StateMachineInner::default();
+        inner.state.security_state.next_serial = 1 << 62;
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::AllocateSerial),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::AllocateNodeSerial {
+                node_id: "node-01".into()
+            }),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        inner.apply_request(&RaftRequest::CreateJoinToken(
+            crate::sesame::types::JoinToken {
+                token_hash: [0xAB; 32],
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+                consumed: false,
+                attestation_mode: crate::sesame::types::AttestationMode::None,
+                node_id: "node-02".to_string(),
+            },
+        ));
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+                token_hash: [0xAB; 32],
+            }),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert!(
+            !inner.state.security_state.join_tokens[0].consumed,
+            "a refused join keeps its token"
+        );
+        assert_eq!(inner.state.security_state.next_serial, 1 << 62);
     }
 
     #[test]
@@ -17090,6 +17162,109 @@ mod tests {
         }
         assert_eq!(node_of(&inner, &app_id, 0), "b");
         assert!(!inner.state.stopped_apps.contains(&app_id));
+    }
+
+    /// #3309: `relish stop` is how the operator lifts a recovery's hold on
+    /// a volume app, so the apply after it starts the app, on a restored
+    /// volume or an empty one.
+    #[test]
+    fn a_stop_lifts_a_recovery_hold_and_the_next_apply_starts_the_app() {
+        use crate::cluster::volume_hold::{held_nodes, tests as hold};
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        let db = AppId::new("db", "default");
+        assert_eq!(held_nodes(&inner.state, &db), vec!["node-01"]);
+        // An apply on its own (GitOps re-applying, say) keeps the hold.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: db.clone(),
+                    spec: Box::new(hold::spec(hold::VOLUME_APP)),
+                })
+                .is_none()
+        );
+        assert_eq!(held_nodes(&inner.state, &db), vec!["node-01"]);
+
+        inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(hold::spec(hold::VOLUME_APP)),
+        });
+        assert!(inner.state.volume_holds.is_empty());
+        let mut desired = inner.state.clone();
+        hold::placed(&mut desired, &db, "node-01");
+        let assignment = hold::assignment_for(&desired, "db", "node-01");
+        assert!(!assignment.existing_volumes_only);
+        let volumes = tempfile::tempdir().unwrap();
+        assert!(
+            crate::cluster::volume_hold::missing_volumes(volumes.path(), &assignment).is_empty()
+        );
+    }
+
+    /// #3309 review: a home that kept its disk runs the app, the leader
+    /// releases its hold, and months later a spec with one more volume
+    /// deploys there as any spec would. Kept, the hold would refuse the new,
+    /// empty volume, and the new spec would never deploy.
+    #[test]
+    fn a_released_hold_lets_a_later_spec_with_a_new_volume_deploy() {
+        use crate::cluster::volume_hold::{hold_releases, missing_volumes, tests as hold};
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        let db = AppId::new("db", "default");
+        let volumes = tempfile::tempdir().unwrap();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume(
+                "default",
+                "db",
+                std::path::Path::new("/var/lib/postgresql/data"),
+                None,
+            )
+            .unwrap();
+        let two_volumes = format!("{}[[volumes]]\npath = \"/backups\"\n", hold::VOLUME_APP);
+
+        // Without the release, the second volume would never be made.
+        let mut stuck = inner.state.clone();
+        stuck.apps.insert(db.clone(), hold::spec(&two_volumes));
+        let assignment = hold::assignment_for(&stuck, "db", "node-01");
+        assert_eq!(
+            missing_volumes(volumes.path(), &assignment),
+            vec!["/backups"]
+        );
+
+        let reports = std::collections::HashMap::from([(
+            crate::meat::NodeId::new("node-01"),
+            hold::running("node-01", "db"),
+        )]);
+        let release = hold_releases(&inner.state, &reports).unwrap();
+        assert!(inner.apply_request(&release).is_none());
+        assert!(inner.state.volume_holds.is_empty());
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(hold::spec(&two_volumes)),
+        });
+        let assignment = hold::assignment_for(&inner.state, "db", "node-01");
+        assert!(!assignment.existing_volumes_only);
+        assert!(missing_volumes(volumes.path(), &assignment).is_empty());
+    }
+
+    #[test]
+    fn deleting_an_app_drops_its_recovery_hold() {
+        use crate::cluster::volume_hold::tests as hold;
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        inner.apply_request(&RaftRequest::AppDelete {
+            app_id: AppId::new("db", "default"),
+        });
+        assert!(inner.state.volume_holds.is_empty());
     }
 
     /// #3265 review: a restore source with credentials, a query or a
