@@ -868,7 +868,9 @@ impl RuncGrill {
     }
 
     /// Extend the writer lease (#2114) of the launcher that owns a running
-    /// container, or end it now when `lease` is `None`.
+    /// container, or end it now when `lease` is `None`. A container whose
+    /// launcher isn't running, before its start or after its exit, is
+    /// [`GrillError::NoLeaseHolder`] (#3352).
     pub(super) async fn owned_writer_lease(
         &self,
         instance: &InstanceId,
@@ -879,7 +881,10 @@ impl RuncGrill {
                 .role_writer_lease(RuntimeRole::Launcher, lease)
                 .await
         })
-        .await
+        .await?
+        .ok_or_else(|| GrillError::NoLeaseHolder {
+            instance: instance.clone(),
+        })
     }
 
     /// Signal a running container through an owned Runc command.

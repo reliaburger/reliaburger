@@ -10,6 +10,7 @@
 //! then, so a cut-off home's journal says why its app stopped (#3352).
 
 use super::*;
+use crate::grill::GrillError;
 use crate::moves::writer_lease::LeasePush;
 
 impl<G: Grill + Clone + 'static> BunAgent<G> {
@@ -31,17 +32,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         LeasePush::Extend { lease, .. } => {
                             grill.renew_writer_lease(&instance, lease).await.map(|_| ())
                         }
-                        LeasePush::Revoke { .. } => {
-                            crate::diag!(
-                                "writer lease: the leader no longer grants {instance}; its owner \
-                                 stops it now (#2114)"
-                            );
-                            grill.revoke_writer_lease(&instance).await
-                        }
+                        LeasePush::Revoke { .. } => grill.revoke_writer_lease(&instance).await,
                         LeasePush::Lapsed { .. } => Ok(()),
                     };
-                    if let Err(error) = result {
-                        crate::diag!("writer lease: {error}");
+                    if let Some(line) = push_outcome(&push, &instance, &result) {
+                        crate::diag!("{line}");
                     }
                 });
             }
@@ -59,7 +54,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .expires_ns
             .saturating_sub(crate::onion::lease::boot_clock_ns())
             .div_ceil(1_000_000_000);
-        for instance in instances_of(&self.supervisor.list_instances(), replica) {
+        let instances = self.supervisor.list_instances();
+        // One that has already exited has nothing left to stop.
+        let running = instances
+            .iter()
+            .copied()
+            .filter(|instance| {
+                !matches!(
+                    instance.state,
+                    crate::grill::state::ContainerState::Stopped
+                        | crate::grill::state::ContainerState::Failed
+                )
+            })
+            .collect::<Vec<_>>();
+        for instance in instances_of(&running, replica) {
             let message = format!(
                 "writer lease on {instance} runs out in {left_seconds} s and no leader has \
                  renewed it, so its owner stops it now; it starts again once a leader grants \
@@ -78,13 +86,35 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 }
 
-/// Every instance the supervisor holds of `replica` whose workload may
-/// still run: one the reconciler is already stopping still has an owner,
-/// and a failover's revoke must reach it (review of #3263, C), since a stop
-/// with its full grace could outlast the moment the standby starts
-/// writing. An instance leaves the supervisor only once its exit is
-/// confirmed. One `Stopped` or `Failed` has exited, so it holds no lease to
-/// push to: its launcher is retired or unbound (#3352).
+/// The line Bun logs for one push's `result` on `instance`, if any.
+///
+/// [`GrillError::NoLeaseHolder`] logs nothing (#3352): the push reached an
+/// instance whose start hasn't reached its owner yet, and takes its lease
+/// from the book when it does, or one whose workload has already exited,
+/// as a cut-off home's has by the time the link returns and the leader's
+/// revoke arrives. Before, each logged `the runtime role has no bound
+/// command`.
+fn push_outcome(
+    push: &LeasePush,
+    instance: &InstanceId,
+    result: &Result<(), GrillError>,
+) -> Option<String> {
+    match (push, result) {
+        (_, Err(GrillError::NoLeaseHolder { .. })) => None,
+        (_, Err(error)) => Some(format!("writer lease: {error}")),
+        (LeasePush::Revoke { .. }, Ok(())) => Some(format!(
+            "writer lease: the leader no longer grants {instance}; its owner stops it now (#2114)"
+        )),
+        (LeasePush::Extend { .. } | LeasePush::Lapsed { .. }, Ok(())) => None,
+    }
+}
+
+/// Every instance the supervisor still holds of `replica`, whatever its
+/// state: one the reconciler is already stopping still has an owner, and a
+/// failover's revoke must reach it (review of #3263, C), since a stop with
+/// its full grace could outlast the moment the standby starts writing. One
+/// still starting may already have an owner that needs its extension. An
+/// instance leaves the supervisor only once its exit is confirmed.
 pub(super) fn instances_of(
     instances: &[&crate::bun::supervisor::WorkloadInstance],
     replica: &crate::moves::Replica,
@@ -92,11 +122,7 @@ pub(super) fn instances_of(
     instances
         .iter()
         .filter(|instance| {
-            !matches!(
-                instance.state,
-                crate::grill::state::ContainerState::Stopped
-                    | crate::grill::state::ContainerState::Failed
-            ) && instance.app_name == replica.app.name
+            instance.app_name == replica.app.name
                 && instance.namespace == replica.app.namespace
                 && crate::grill::InstanceIdentity::parse(&instance.id.0)
                     .is_some_and(|identity| identity.ordinal == replica.ordinal)
@@ -107,11 +133,13 @@ pub(super) fn instances_of(
 
 #[cfg(test)]
 mod tests {
-    use super::instances_of;
+    use super::{instances_of, push_outcome};
     use crate::bun::supervisor::WorkloadSupervisor;
     use crate::grill::mock::MockGrill;
     use crate::grill::state::ContainerState;
+    use crate::grill::{GrillError, InstanceId};
     use crate::meat::types::AppId;
+    use crate::moves::writer_lease::LeasePush;
 
     /// Review of #3263, C: the reconciler has begun stopping the old
     /// home's replica when the leader's "failed over" arrives. The revoke
@@ -151,37 +179,38 @@ mod tests {
         assert!(instances_of(&listed, &other).is_empty());
     }
 
-    /// #3352: an instance whose workload has exited (`Stopped`, as a
-    /// cut-off home's is once its lease ran out) holds nothing a push could
-    /// reach: its launcher is retired or unbound, so a revoke only logged
-    /// "the runtime role has no bound command". It gets no push.
-    #[tokio::test]
-    async fn an_instance_whose_workload_exited_gets_no_push() {
-        let mut supervisor = WorkloadSupervisor::new(
-            MockGrill::new(),
-            crate::grill::port::PortAllocator::new(30000, 31000),
-        );
-        let spec: crate::config::app::AppSpec = toml::from_str("image = 'postgres:17'\n").unwrap();
-        supervisor
-            .deploy_app("db", "default", &spec, std::time::Instant::now())
-            .await
-            .unwrap();
-        let id = supervisor.list_instances()[0].id.clone();
+    /// #3352: a push that finds no command holding the lease, before the
+    /// instance's start reached its owner or after its workload exited,
+    /// logs nothing. Any other failure, and a revoke that landed, still do.
+    #[test]
+    fn a_push_to_no_lease_holder_logs_nothing() {
+        let instance = InstanceId("default__db-0".into());
         let replica = crate::moves::Replica {
             app: AppId::new("db", "default"),
             ordinal: 0,
         };
-        for (state, reached) in [
-            (ContainerState::Stopped, false),
-            (ContainerState::Failed, false),
-            (ContainerState::Pending, true),
-        ] {
-            supervisor.get_instance_mut(&id).unwrap().state = state;
-            assert_eq!(
-                instances_of(&supervisor.list_instances(), &replica).len(),
-                usize::from(reached),
-                "{state:?}"
-            );
-        }
+        let extend = LeasePush::Extend {
+            replica: replica.clone(),
+            lease: crate::moves::writer_lease::WriterLease {
+                epoch: 0,
+                expires_ns: 1,
+                recovery_epoch: 0,
+            },
+        };
+        let revoke = LeasePush::Revoke { replica };
+        let no_holder = Err(GrillError::NoLeaseHolder {
+            instance: instance.clone(),
+        });
+        assert_eq!(push_outcome(&extend, &instance, &no_holder), None);
+        assert_eq!(push_outcome(&revoke, &instance, &no_holder), None);
+        let other = Err(GrillError::WriterLease {
+            instance: instance.clone(),
+            reason: "the owner refused".into(),
+        });
+        let line = push_outcome(&extend, &instance, &other).unwrap();
+        assert!(line.contains("the owner refused"), "{line}");
+        assert_eq!(push_outcome(&extend, &instance, &Ok(())), None);
+        let line = push_outcome(&revoke, &instance, &Ok(())).unwrap();
+        assert!(line.contains("no longer grants default__db-0"), "{line}");
     }
 }

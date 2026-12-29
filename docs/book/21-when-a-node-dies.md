@@ -1736,11 +1736,26 @@ warns that the future is unused.
 The same journal had a stray line after each stop: `container … state
 unavailable: the runtime role has no bound command`. That was the leader's
 revoke, when the link came back, going to an instance whose workload had
-already exited. Its launcher was retired or never bound, so there was
-nothing to revoke. `instances_of`, which picks the instances a push goes
-to, now skips `Stopped` and `Failed` ones. It still includes one that's
-`Stopping`, since a failover's revoke must reach a workload in its grace
-period (review of #3263).
+already exited. The rehearsal saw the line once at a start too: an
+extension that reached a container between its create and its start, before
+its launcher was bound. Both are harmless. A start takes its lease from the
+book, and an exited workload has nothing left to fence.
+
+We could have stopped pushing to instances in those states, but the state
+Bun holds lags the owner's: an instance still `Starting` in the supervisor
+may already have an owner that needs its extension. So every instance still
+gets the push, and the runtime says what it found. `role_writer_lease` now
+returns `io::Result<Option<u64>>`: `None` when no launcher is bound, or when
+the push failed and the launcher's state turns out to be `Prepared`,
+`Cancelled` or `Retired`. Only a failed push pays for that state request,
+so a normal renewal still costs one request. The runc grill turns `None`
+into a new error variant, `GrillError::NoLeaseHolder`, and the agent's
+`push_outcome` logs nothing for it.
+
+Why a variant and not a check on the message? The message is for people,
+and the next person to reword it would silently bring the noise back. A
+variant is part of the type: `match` sees it, and if someone removes it,
+the agent's code stops compiling.
 
 The tests: `a_start_the_writer_lease_refuses_waits_and_is_no_restart`
 exits a leased instance with no lease in the book, drives the restart loop
@@ -1753,7 +1768,10 @@ checks the `stop` event. In the book,
 the once-per-lease rule, and in the renewal loop
 `a_lease_that_runs_out_cut_off_is_reported_once` and
 `the_next_renewal_comes_by_the_next_stop` pin the timing.
-`an_instance_whose_workload_exited_gets_no_push` checks the skip.
+`a_push_to_no_lease_holder_logs_nothing` checks the agent stays quiet, and
+`runc_lease_push_with_no_running_launcher_is_no_lease_holder`, under `make
+test-linux`, pushes to a real container before its start and after its
+lease stopped it.
 
 ### By hand
 
