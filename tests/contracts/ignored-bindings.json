@@ -2815,6 +2815,12 @@
   },
   {
     "source": "src/grill/volume.rs",
+    "function": "a_cold_moved_volume_keeps_its_files_owners_through_the_first_start",
+    "binary": "reliaburger",
+    "test": "grill::volume::tests::a_cold_moved_volume_keeps_its_files_owners_through_the_first_start"
+  },
+  {
+    "source": "src/grill/volume.rs",
     "function": "btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
     "binary": "reliaburger",
     "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota"
