@@ -426,6 +426,9 @@ pub async fn step<C: OsControl>(
     let alone = context.live_nodes <= 1;
     let node = &mut rollout.nodes[index];
     let before = node.phase.clone();
+    // Entering Updating clears `skip_drain` (#3197), so the step's message
+    // reads the flag as it was when the node left Draining.
+    let skipped_drain = node.skip_drain;
     let mut rebooting = None;
     let failure = match node.phase.clone() {
         OsNodePhase::Pending => {
@@ -503,7 +506,7 @@ pub async fn step<C: OsControl>(
         )),
         OsNodePhase::Updating => Some((
             OsRolloutChange::Updating,
-            updating_message(&node_id, &target, node.skip_drain, alone),
+            updating_message(&node_id, &target, skipped_drain, alone),
         )),
         OsNodePhase::Done => Some((
             OsRolloutChange::Back,
