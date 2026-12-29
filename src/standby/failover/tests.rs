@@ -777,6 +777,7 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
         hashing: None,
         app_stopped: false,
         transfer: None,
+        writer_lease: None,
     };
     assert_eq!(crate::moves::plan::next(&record, context(60_000)), None);
     let held =

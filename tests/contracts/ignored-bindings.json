@@ -2994,6 +2994,18 @@
     "test": "a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seconds"
   },
   {
+    "source": "tests/placement.rs",
+    "function": "a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease",
+    "binary": "reliaburger::placement",
+    "test": "a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off",
+    "binary": "reliaburger::placement",
+    "test": "a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off"
+  },
+  {
     "source": "src/cluster/move_guard.rs",
     "function": "btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
     "binary": "reliaburger",

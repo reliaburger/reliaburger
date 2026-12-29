@@ -83,6 +83,9 @@ struct Seen {
     /// recovery or was released got past activation too, and by then its
     /// phase no longer says whether this leader recorded that.
     said_activated: bool,
+    /// Whether its wait for its home's writer lease has been recorded
+    /// (#2114).
+    said_lease_wait: bool,
 }
 
 /// The leader's memory of the cluster's moves between two ticks.
@@ -114,6 +117,7 @@ impl MoveObserver {
                     let seen = Seen {
                         phase: record.phase,
                         said_activated: record.phase.past_activation(),
+                        said_lease_wait: lease_until(record).is_some(),
                     };
                     (record.id, seen)
                 })
@@ -138,6 +142,11 @@ impl MoveObserver {
                 said_activated = true;
                 events.push(activated_event(record));
             }
+            let mut said_lease_wait = before.is_some_and(|before| before.said_lease_wait);
+            if !said_lease_wait && let Some(until) = lease_until(record) {
+                said_lease_wait = true;
+                events.push(lease_wait_event(record, until));
+            }
             if before.is_none_or(|before| before.phase != record.phase) {
                 events.extend(ending_event(record));
             }
@@ -146,6 +155,7 @@ impl MoveObserver {
                 Seen {
                     phase: record.phase,
                     said_activated,
+                    said_lease_wait,
                 },
             );
         }
@@ -410,6 +420,29 @@ fn activated_event(record: &MoveRecord) -> MoveEvent {
     // How it ended is the ending's to say.
     event.details.remove("reason");
     event.details.remove("stopped_in");
+    event
+}
+
+/// When a restore's wait for its home's writer lease ends, if the leader
+/// has noted one (#2114).
+fn lease_until(record: &MoveRecord) -> Option<u64> {
+    record.restore.as_ref()?.writer_lease_until_unix_ms
+}
+
+/// A restore that skips its home's fence waits for the home's writer
+/// lease before it activates (#2114).
+fn lease_wait_event(record: &MoveRecord, until_unix_ms: u64) -> MoveEvent {
+    let message = format!(
+        "restore {} waits for {home}'s writer lease to run out before it activates: {home} was \
+         stated off, and a node that's only cut off runs {} until its lease does",
+        record.id,
+        replica_name(&record.replica),
+        home = record.source,
+    );
+    let mut event = life_event("lease_wait", record, EventSeverity::Info, message);
+    event
+        .details
+        .insert("lease_until_unix_ms".to_string(), until_unix_ms.to_string());
     event
 }
 
@@ -722,6 +755,7 @@ mod tests {
                 failure: (phase == MovePhase::Cancelled).then(|| "corrupted".to_string()),
                 home_off: None,
                 app_stopped: false,
+                writer_lease_until_unix_ms: None,
             }),
             reason: (phase == MovePhase::Cancelled)
                 .then(|| "n3 couldn't restore the archive (corrupted): digest".to_string()),
@@ -765,6 +799,7 @@ mod tests {
                 failure: None,
                 home_off: Some("n1".into()),
                 app_stopped: true,
+                writer_lease_until_unix_ms: None,
             }),
             ..record(4, phase)
         };
@@ -789,6 +824,54 @@ mod tests {
                 .contains("stays stopped until you apply it again"),
             "{}",
             completed.message
+        );
+    }
+
+    /// #2114: a restore that skips its home's fence says once, in the
+    /// timeline, that it waits for the home's writer lease before it
+    /// activates, and when the lease runs out by the leader's count.
+    #[test]
+    fn a_restore_waiting_for_the_homes_writer_lease_says_so_once() {
+        let restore = |until| MoveRecord {
+            mode: MoveMode::Restore,
+            cause: crate::moves::MoveCause::Operator,
+            requested_by: "alice".into(),
+            restore: Some(crate::moves::RestoreSource {
+                from: "s3://backups/volumes".into(),
+                archives: Vec::new(),
+                failure: None,
+                home_off: Some("n1".into()),
+                app_stopped: false,
+                writer_lease_until_unix_ms: until,
+            }),
+            ..record(4, MovePhase::StateReady)
+        };
+        let mut observer = leading();
+        assert_eq!(
+            changes(&observer.observe(&moves(&[restore(None)]))),
+            ["requested"]
+        );
+        let waiting = observer.observe(&moves(&[restore(Some(81_000))]));
+        assert_eq!(changes(&waiting), ["lease_wait"]);
+        assert!(
+            waiting[0].message.starts_with(
+                "restore m4 waits for n1's writer lease to run out before it activates"
+            ),
+            "{}",
+            waiting[0].message
+        );
+        assert_eq!(waiting[0].details["lease_until_unix_ms"], "81000");
+        assert!(
+            observer
+                .observe(&moves(&[restore(Some(95_000))]))
+                .is_empty(),
+            "a longer wait is the same wait"
+        );
+        let mut seeded = MoveObserver::default();
+        assert!(seeded.observe(&moves(&[restore(Some(81_000))])).is_empty());
+        assert!(
+            seeded.observe(&moves(&[restore(Some(81_000))])).is_empty(),
+            "a new leader doesn't say it again"
         );
     }
 
