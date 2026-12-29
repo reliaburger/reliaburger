@@ -2102,6 +2102,7 @@ mod tests {
 
     fn desired(app: &str, replicas: u32) -> crate::bun::diagnostics::DesiredAppEvidence {
         crate::bun::diagnostics::DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "default".to_string(),
@@ -2109,6 +2110,7 @@ mod tests {
             scheduled_replicas: replicas,
             placements: Default::default(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -2119,6 +2121,8 @@ mod tests {
             rollout_waiting_on: Vec::new(),
             owner: None,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         }
     }
 

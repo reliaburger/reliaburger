@@ -336,6 +336,16 @@ docs = ["docs/manual/12_operations.md#taking-a-node-out-of-service"]
 evidence = "Shipped in 0.4.1 (#2106, #656, #657). Unit and property tests of the fencing, three-node cluster tests, and the drain and cold-move exit tests in `make test-cluster` and `make test-linux`. `scripts/release/qualify-drain.sh` on a three-node quickstart cluster (qualification/2026-12-19-drain-exit-test.md). On three Wyse 3040s, on a train build on 24 December 2026, an OS rollout drained each node before its reboot with the replicated app never below its six replicas in any poll, and three cold moves of volume apps lost no acknowledged write (qualification/2026-12-24-wyse-3040-os-rollout-drain.md, 2026-12-24-wyse-3040-cold-moves.md; that run didn't measure \"never two copies\" directly). The release soak has a drain lane from 0.4.1 (scripts/release/soak_features/, drain), on probation: it drains a node of restartable apps, never volume apps. It failed in every soak of the 0.4.1 gate: 1 of 3 drains in the V02 fast tier, 1 of 3 in the jobs fast tier and 2 of 6 in the 8-hour jobs final, each one \"work still moving after 600 s\" with no app below its ready count, which is #3218; the slowest drain that finished took 37, 41 and 46 s (qualification/2026-12-25-v0.4.1-release-closure.md, 'Probation'). The candidate's own fast tiers matched: 3 drains, 1 failed, slowest 40 s, in the V02 fast tier, and 3 drains, 1 failed, slowest 49 s, in the jobs fast tier (qualification/2026-12-25-v0.4.1-sustained-v02-fast.md, 2026-12-25-v0.4.1-jobs-fast.md). Beta, not Ready: the lane failed on probation, #3218 is open, and the feature is new in this release."
 
 [[group.feature]]
+name = "What losing a node does to each app"
+status = "planned"
+milestone = "0.4.2"
+summary = "`relish inspect APP` says what losing each node the app runs on would do: whether it keeps serving, whether the survivors take its replacements, whether its volume was only there, and whether the council keeps its majority. The leader works it out with its own placement pass, the node taken out. `[app.NAME.placement]` takes two goals `relish wtf` checks: `survive_node_loss` and `spread_across` a node label."
+restrictions = "A forecast, not a drill: it counts placed replicas, not healthy ones, and doesn't check where the app's image can be pulled from. Volume apps always wait for their node until standby copies land (#2114). Any member without a fresh report makes the whole answer unknown. No dashboard view yet, and no link to a Smoker drill (#631)."
+issues = [631, 2114]
+docs = ["docs/manual/07_diagnostics.md#if-a-node-dies"]
+evidence = "Built on the 0.4.2 train (#631), not released yet. Unit tests of #631's scenarios, a property test against a placement pass rebuilt without the lost node, and a three-node test in `make test-cluster`. No release gate touches it yet."
+
+[[group.feature]]
 name = "Apps as virtual machines"
 status = "planned"
 milestone = "0.4.4"
@@ -718,10 +728,10 @@ name = "Snapshots and scheduled backups"
 status = "ready"
 since = "0.1.0"
 summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, uploaded off the node."
-restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots."
+restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. From 0.4.2 `relish snapshot restore --from` puts an archive back onto any node, Btrfs or not, for an app with one replica that's stopped or whose home is dead. From 0.4.2 `relish snapshot rehearse` restores an app's archives into an isolated scratch copy in a test lease, checks it and removes it, with crash-consistent evidence only (no snapshot hooks, no council-state rehearsals); its copy runs without the app's secrets and with its egress denied, which also keeps it from the cluster's other apps, unless `--allow-egress` on a node without eBPF; host-process apps can't be rehearsed, and no gate lane rehearses yet."
 issues = []
-docs = ["docs/manual/11_images-and-volumes.md#snapshots"]
-evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations). Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
+docs = ["docs/manual/11_images-and-volumes.md#snapshots", "docs/manual/11_images-and-volumes.md#sealed-archives", "docs/manual/11_images-and-volumes.md#restoring-onto-any-node", "docs/manual/11_images-and-volumes.md#rehearsing-a-recovery"]
+evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations), but its guests kept volumes on ext4, which refuses snapshots, so no soak before 0.4.2 made an archive. From 0.4.2 nodes 1 and 3 keep volumes on Btrfs (scripts/release/sustained/node-loss.sh), and the rehearsal lane (scripts/release/soak_features/rehearsal.py, on probation) restores the newest sealed archive of soak-vault from S3 into a leased namespace every fourth cycle and checks it passes, cleans up and starts from a recovery point at most two intervals and five minutes old; no gate has run it yet. Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]
 name = "Moving volumes between nodes"
@@ -732,6 +742,16 @@ restrictions = "A move is cold: the replica is stopped while its whole volume is
 issues = [661, 3142, 3149, 3175, 3176, 3178, 3181, 3214]
 docs = ["docs/manual/11_images-and-volumes.md#volumes", "docs/manual/12_operations.md#moving-a-replica-to-another-node", "docs/manual/08_five-minute-tour.md#move-a-database"]
 evidence = "Shipped in 0.4.1 (#657). A volume of any backend (plain directory, loop-ext4 or a Btrfs quota) travels with its replica, verified per file and crash-tested at every step; the target refuses what it can't enforce before anything stops; the source keeps a tombstone for a day, which `relish volumes delete` removes sooner (#2121); a copy slower than 64 KiB a second is cancelled before the target takes over (#3138). The exit test drains a node with `--move-volumes` under a writer and finds every acknowledged write on the target, on plain directories in `make test-cluster` and on loop-ext4 and Btrfs in `make test-linux`. On three Wyse 3040s, on a train build on 24 December 2026, a 100 MiB-quota Btrfs volume and an unsized one moved in 16 s and 17 s and a drain moved one in 14 s, every ledger intact, the quota checked on the first target (qualification/2026-12-24-wyse-3040-cold-moves.md). Small volumes only: nothing larger than a few hundred kilobytes has moved on hardware, and no gate lane moves a volume: the soak's drain lane leaves volume apps alone, and the cases of `relish test --profile move` run in 0.4.2 (#661). Beta."
+
+[[group.feature]]
+name = "Standby copies of a volume"
+status = "planned"
+milestone = "0.4.2"
+summary = "`[app.x.standby] max_loss = \"5m\"`: a second node keeps a copy of a one-replica app's managed volumes, no older than the window the app states, and the app fails over onto it when its node dies."
+restrictions = "In progress on the 0.4.2 train: the copy, its visibility and the failover (automatic after two minutes dead, or by an operator's command) are built; the exit test on powered-off hardware and the soak's failover lane are still to come. Btrfs volumes only, one replica, no host paths; asynchronous copies, so a failover loses the writes since the last copy, up to `max_loss`. A failover by hand skips the writer lease's wait, so it's only safe for a home that's powered off. The failure-domain preference waits for #631."
+issues = [2114, 631]
+docs = ["docs/manual/11_images-and-volumes.md#standby-copies", "docs/manual/12_operations.md#failing-over-onto-a-standby"]
+evidence = "Not shipped. On the 0.4.2 train the spec, the council record, the leader's placement, the copy and the failover entry are unit- and property-tested; spike F1's writer-lease model runs the product's failover pieces, including writes whose outcome the leader never learns and leaders lost mid-commit, and holds one writer throughout; the activation of a received cut runs on real Btrfs in `make test-linux`. No hardware has failed over yet."
 
 # --- Registry and images -----------------------------------------------------
 
@@ -968,7 +988,7 @@ evidence = "Gate: SIGKILL of the leader and of followers, six times each in the 
 name = "Recovering a lost council"
 status = "beta"
 since = "0.1.0"
-summary = "`relish council recover` rebuilds the council from a stopped voter's data or a sealed backup, and fences the old voters if they return."
+summary = "`relish council recover` rebuilds the council from a stopped voter's data or a sealed backup, and fences the old voters if they return. From 0.4.2 a recovery identity, signed offline with the root CA backup (`relish council recovery-identity`), lets it start the cluster on a new machine when every machine was lost."
 restrictions = "Writes after the last backup are lost. The gate loses quorum and turns every node off, but never runs `council recover`."
 issues = []
 docs = ["docs/manual/12_operations.md#backing-up-the-council"]

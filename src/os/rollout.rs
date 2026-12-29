@@ -184,7 +184,10 @@ pub struct OsNodeRecord {
     /// Unix seconds of the first transient directive failure in a row.
     pub retrying_since: Option<u64>,
     /// The operator chose to reboot it without waiting on its drain
-    /// (`relish os resume --skip-drain`), after the drain stalled.
+    /// (`relish os resume --skip-drain`), after the drain stalled. It
+    /// covers that drain only: it's cleared when the node leaves
+    /// `Draining`, so a node retried after a failed update drains again
+    /// (#3197).
     pub skip_drain: bool,
 }
 
@@ -641,6 +644,10 @@ fn left_on(
 }
 
 fn enter(node: &mut OsNodeRecord, phase: OsNodePhase, now: u64) {
+    // `--skip-drain` was for the drain the node is in, not its next (#3197).
+    if phase != OsNodePhase::Draining {
+        node.skip_drain = false;
+    }
     node.phase = phase;
     node.since = now;
     node.retrying_since = None;
@@ -1803,6 +1810,49 @@ mod tests {
         let stepped = step(resumed, &fleet, &draining(5010, busy)).await;
         assert_eq!(stepped.nodes[0].phase, OsNodePhase::Updating);
         assert_eq!(*fleet.directed.lock().unwrap(), ["10.0.0.3:9117"]);
+    }
+
+    /// #3197: `--skip-drain` skips the drain that stalled, and no later
+    /// one. The node's update then fails, a plain `relish os resume`
+    /// retries it, and its new drain is waited for like any other.
+    #[tokio::test]
+    async fn a_skipped_drain_is_skipped_once_and_a_retried_node_drains_again() {
+        let fleet = Fleet::default();
+        let mut rollout = step(three_nodes(), &fleet, &context(0)).await;
+        let mut busy = drained("w1");
+        busy.moving.push(workload("web", 2));
+        rollout = step(
+            rollout,
+            &fleet,
+            &draining(DRAIN_TIMEOUT.as_secs(), busy.clone()),
+        )
+        .await;
+        let resumed = resume(rollout, 5000, Some("w1")).unwrap();
+        let updating = step(resumed, &fleet, &draining(5010, busy.clone())).await;
+        assert_eq!(updating.nodes[0].phase, OsNodePhase::Updating);
+        assert!(
+            !updating.nodes[0].skip_drain,
+            "the skip ends with the drain it was for"
+        );
+
+        // The node never comes back on the new version.
+        let failed = step(updating, &fleet, &draining(5010 + 24 * 3600, busy.clone())).await;
+        assert!(
+            matches!(failed.nodes[0].phase, OsNodePhase::Failed { .. }),
+            "{:?}",
+            failed.nodes[0].phase
+        );
+        let later = 5020 + 24 * 3600;
+        let retried = resume(failed, later, None).unwrap();
+        let draining_again = step(retried, &fleet, &draining(later, busy.clone())).await;
+        assert_eq!(draining_again.nodes[0].phase, OsNodePhase::Draining);
+        assert_eq!(
+            draining_again.hold_on("w1"),
+            Some(RolloutHold::Draining { waits: true })
+        );
+        let waited = step(draining_again, &fleet, &draining(later + 10, busy)).await;
+        assert_eq!(waited.nodes[0].phase, OsNodePhase::Draining);
+        assert_eq!(fleet.directed.lock().unwrap().len(), 1, "directed once");
     }
 
     /// An abort ends the rollout's hold on every node, a stalled drain's

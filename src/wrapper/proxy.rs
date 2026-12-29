@@ -3,9 +3,10 @@ use std::net::SocketAddr;
 ///
 /// Accepts incoming HTTP requests, looks up the routing table by
 /// Host header and path, applies per-client rate limits, selects a
-/// backend, and forwards the request. Returns 404 for unknown hosts,
-/// 429 when rate-limited, 502 for no healthy backends, 503 if the
-/// connection limit is reached.
+/// backend, and forwards the request. Returns 404 for unknown hosts (503
+/// while a cluster node waits for its first routes), 429 when
+/// rate-limited, 502 for no healthy backends, 503 if the connection limit
+/// is reached.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +19,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use super::rate_limit::{RateLimitResult, ShardedRateLimiter};
-use super::routing::{BackendScope, RoutingTable};
+use super::routing::{BackendScope, RouteMiss, RoutingTable};
 use super::types::{WrapperConfig, WrapperError};
 use crate::sesame::connection::ConnectionTimeouts;
 
@@ -61,6 +62,10 @@ pub struct ProxyState {
     /// HTTP-01 challenges the plain listener answers (#1667).
     pub acme: Option<tokio::sync::watch::Receiver<Arc<super::acme::AcmeState>>>,
 }
+
+/// What `Retry-After` tells a client turned away while this node waits for
+/// the cluster's routes (#3213): a view lands within a placement poll.
+pub const ROUTES_PENDING_RETRY_AFTER_SECS: u64 = 1;
 
 /// The shortest gap between two empty-pool lines for one route.
 const EMPTY_POOL_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -168,6 +173,23 @@ fn sent_host(req: &Request<Body>) -> String {
         .map(str::to_string)
         .or_else(|| req.uri().authority().map(|authority| authority.to_string()))
         .unwrap_or_default()
+}
+
+/// The answer to a request the routing table has no route for: 404 when the
+/// table holds every route, and 503 with `Retry-After` while a cluster node
+/// still waits for its first view, when the app may exist (#3213).
+fn route_miss_response(miss: RouteMiss) -> Response {
+    match miss {
+        RouteMiss::NoRoute => StatusCode::NOT_FOUND.into_response(),
+        RouteMiss::AwaitingClusterView => Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(
+                axum::http::header::RETRY_AFTER,
+                ROUTES_PENDING_RETRY_AFTER_SECS,
+            )
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response()),
+    }
 }
 
 /// One KiB, the unit [`ProxyState::request_body_budget`] counts in.
@@ -1361,7 +1383,7 @@ async fn do_proxy(
         let table = state.routing_table.read().await;
         let route = match table.lookup(&host, &path) {
             Some(r) => r,
-            None => return StatusCode::NOT_FOUND.into_response(),
+            None => return route_miss_response(table.miss()),
         };
         let ws_capture = if is_ws {
             match capture_backends(state, route, 1, scope, true).await {
@@ -1502,7 +1524,7 @@ async fn do_proxy(
     } = {
         let table = state.routing_table.read().await;
         let Some(route) = table.lookup(&host, &path) else {
-            return StatusCode::NOT_FOUND.into_response();
+            return route_miss_response(table.miss());
         };
         match capture_backends(state, route, MAX_UPSTREAM_ATTEMPTS, scope, false).await {
             Some(capture) => capture,
@@ -2073,6 +2095,52 @@ pub(crate) fn build_upstream_uri(backend: &std::net::SocketAddr, request_uri: &U
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3213: a node that has just started, with none of the cluster's routes
+    /// yet, answers an unknown host 503 with `Retry-After`, never 404: the
+    /// app may well exist. Once its first view lands, a miss is a real 404.
+    #[tokio::test]
+    async fn an_unknown_host_answers_503_until_the_first_cluster_view_lands() {
+        let routing_table = Arc::new(RwLock::new(RoutingTable::awaiting_cluster_view()));
+        let shutdown = CancellationToken::new();
+        let bound = bind_proxy(
+            WrapperConfig {
+                http_port: 0,
+                https_port: 0,
+                ..WrapperConfig::default()
+            },
+            Arc::clone(&routing_table),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let http_port = bound.http_addr.port();
+        tokio::spawn(async move {
+            bound.serve().await.ok();
+        });
+        let get = || async {
+            reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{http_port}/"))
+                .header("host", "web.test")
+                .send()
+                .await
+                .unwrap()
+        };
+
+        let waiting = get().await;
+        assert_eq!(waiting.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            waiting
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some(ROUTES_PENDING_RETRY_AFTER_SECS.to_string().as_str())
+        );
+
+        routing_table.write().await.replace(RoutingTable::new());
+        assert_eq!(get().await.status(), reqwest::StatusCode::NOT_FOUND);
+        shutdown.cancel();
+    }
 
     /// #2109: a failover address may be IPv6, so the listeners answer on
     /// `[::]` as well as `0.0.0.0`, on the same ports.

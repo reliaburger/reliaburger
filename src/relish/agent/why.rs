@@ -1143,6 +1143,7 @@ mod tests {
     /// What the scheduler holds for `app` in `default`.
     fn held(app: &str, wanted: u32, placed: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: app.to_string(),
@@ -1154,6 +1155,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: (placed < wanted).then_some(crate::meat::types::Unschedulable {
@@ -1167,6 +1169,8 @@ mod tests {
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         }
     }
 

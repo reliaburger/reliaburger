@@ -1667,7 +1667,7 @@ impl Default for AlertsSection {
     }
 }
 
-/// The thresholds of the four built-in alert rules, each a percentage of
+/// The thresholds of the four pressure alert rules, each a percentage of
 /// the node's capacity (`[alerts.thresholds]`, #2757).
 ///
 /// The defaults suit a node with a few gigabytes to spare. A fleet of small

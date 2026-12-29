@@ -546,7 +546,12 @@ pub fn sign_join_csr(
     let trust = TrustSet::from_state(state).ok_or(JoinError::NoNodeCa)?;
 
     // Unwrap the Node CA private key.
-    let ca_private_key_der = crypto::unwrap_key(wrapping_ikm, &wrapped_key)?;
+    let ca_private_key_der = crypto::unwrap_key(
+        wrapping_ikm,
+        &wrapped_key,
+        &crate::sesame::ca::intermediate_wrap_info(CaRole::Node)
+            .map_err(|e| JoinError::CertIssueFailed(e.to_string()))?,
+    )?;
     let ca_key_der = rustls::pki_types::PrivateKeyDer::try_from(ca_private_key_der)
         .map_err(|e| JoinError::CertIssueFailed(format!("invalid CA key DER: {e}")))?;
     let ca_keypair =

@@ -239,6 +239,7 @@ async fn consumer_reconciler_retries_lost_receipts_after_tls_leader_change() {
                 }
                 assignments.apps = vec![reliaburger::cluster::orchestrate::NodeAssignment {
                     held: false,
+                    existing_volumes_only: false,
                     name: "pending".into(), namespace: "default".into(), ordinals: vec![0],
                     spec: reliaburger::config::Config::parse("[app.pending]\nscript = \"exec sleep 60\"").unwrap().app.remove("pending").unwrap(),
                 }];

@@ -606,12 +606,97 @@ pub struct Compatibility {
 /// `relish` or leader can't read a 0.4.1 Bun's answer, which has no
 /// `waiting` (a follower relays the leader's bytes unread); this bump keeps
 /// the two out of one cluster.
+/// The writer lease (#2114): a new node-to-leader request,
+/// `POST /v1/moves/writer-leases/renew` (`WriterRenewRequest` and
+/// `WriterRenewAnswer`), and a `writer_lease` flag in the `OciSpec` a
+/// workload owner's record and a runc intent keep on disk. A 0.4.1 leader
+/// has no such route; a 0.4.1 owner reads no such flag and would run a
+/// protected workload unfenced. Both sit under this release's bump.
+/// A recovered council holds writer-lease grants (#3285): council state
+/// gains `recovered_council` (left out when empty), the Raft log gains
+/// `RaftRequest::RecoveryGrantHoldServed`, and `WriterRefusal` gains
+/// `RecoveryHold` in the renewal's answer. A 0.4.1 node can't apply the
+/// new entry or read the new refusal; both sit under this release's bump.
+/// Renewals carry the council's recovery epoch (#3294): `WriterRenewRequest`
+/// and `WriterRenewAnswer` gain a required `recovery_epoch` (#3313 made
+/// the request's required too), and `WriterRefusal` gains `OlderCouncil`; the workload
+/// owner's `lease` request gains `recovery_epoch` (defaulted) and its
+/// command line `--writer-lease-recovery-epoch`. A 0.4.1 node can't read
+/// the new answer; this rides on the release's protocol bump (65 -> 66).
+/// An app with a standby only where its lease holds (#3284): the
+/// postcard-encoded `NodeCapabilityReport` gains `writer_lease` in
+/// `NodeCapabilities`, and the stored `UnplacedReason` gains
+/// `NoWriterLease`, in council state and in every answer that carries an
+/// `Unschedulable`. A 0.4.1 leader can't decode a 0.4.2 node's capability
+/// report, and a 0.4.1 `relish` can't read the new reason; both sit under
+/// this release's bump.
+/// Bun keeps the newest council recovery epoch it has heard in
+/// `writer-lease/recovery-epoch.json` under its data directory (#3313),
+/// scoped to the kernel boot; it isn't council state, and a file from
+/// another boot loads as 0.
 /// A drain started again keeps its cordon mark (#3206): no field changes,
 /// but the state machine stores another value. After `DrainStart` on a
 /// node the same setter is already draining, the node's drain mark keeps
 /// its first `set_at_unix_ms`, where 0.4.1 stored the new start. Two
 /// replicas applying one log would store different marks, so this makes
 /// the release's state bump (81 -> 82).
+/// Standby copies (#2114): `AppSpec::standby` (`[app.x.standby]` with
+/// `max_loss`), in every applied config the council stores (state); a
+/// node's share keeps only the protection marker below.
+/// `DesiredState::standbys` (no serde default): a cluster-wide
+/// `last_generation` and each app's `StandbyRecord` (home, ordinal and
+/// ownership epoch, node, generation, phase, last and base cut with their
+/// sequence, room), forgotten with the app or its `[standby]`; and
+/// `RaftRequest::Standby`, the leader's entries that assign, cut, lose and
+/// clear a standby (state). `UnplacedReason::NoVolumeSnapshots`, appended
+/// last, in the scheduler's stored reasons (state). An older node can't
+/// read the entry or the snapshot; the release's bumps already keep it out.
+/// A node's share of the app carries only that it's standby-protected (the
+/// window normalised, `StandbySpec::protection_marker`), and so does its
+/// rollout fingerprint: a protected replica starts under the writer lease
+/// (#3263), so declaring or removing `[standby]` rolls each replica once.
+/// The window and everything else about the copy reach the home and the
+/// standby as a per-node order in the placement poll, as their moves do
+/// (the copy loop adds it), so changing them restarts nothing.
+/// `NodeCapabilities::volume_snapshots`, in every capability report a node
+/// sends the leader (protocol): postcard has no field names, so a 0.4.1
+/// leader can't decode a 0.4.2 node's report, or the other way round.
+/// The standby copy (#2114): `NodeAssignments::standbys`, each node's
+/// `StandbyOrder`s in the placement poll, and three node-to-node endpoints,
+/// `POST /v1/standby/cut`, `GET /v1/standby/stream` (a framed `btrfs send`
+/// stream) and `POST /v1/standby/report` (protocol). On a node's disk,
+/// `<volumes>/.standby-cuts/` with each cut's `*.taken.json`, and
+/// `<volumes>/.standby/` with each received cut's `*.receipt.json` (schema
+/// 1), are new node state. The release's 66/82 bumps keep older nodes out
+/// of a cluster that has any of them.
+/// Seeing a standby (#2114): `NodeAssignments::standby_standing` in the
+/// placement poll (protocol) and `LocalDiagnosticSnapshot::archives_volumes`
+/// in `GET /v1/diagnostics`, both required; and `DesiredAppEvidence::standby`
+/// in the desired-apps answer, with its `seeding_for_secs` and
+/// `new_volume`, left out when unset. The release's bumps keep older nodes
+/// out; an older `relish` ignores the fields it doesn't know.
+/// Failover (#2114): `RaftRequest::Failover` (`FailoverChange`), the
+/// leader's entry that fails a replica over onto its standby; `MoveMode`
+/// gains `failover`, `MoveCause` gains `failover`, and `MoveRecord` keeps a
+/// failover's `FailoverFacts` (left out when unset); `Moves::failed_over`,
+/// defaulted and left out when empty; `StandbySpec::failover` (`"auto"`, the
+/// default and left out, or `"manual"`) in every stored spec (state). In
+/// the placement poll, `MoveOrder::failover_cut` and `StandbyOrder::base`,
+/// left out when unset (protocol); a new admin route,
+/// `POST /v1/volumes/failover`. On the new home's disk a failover's receipt
+/// beside the volume names `standby-cut:<cut>` where a move's names a
+/// manifest digest. All under this release's 66/82 bumps.
+/// The volume's identity (#2114, review of #3288):
+/// `StandbyRecord::last_whole_cut` and `StandbyCut::volume_ids`, both
+/// required, in council state and its Raft entries (state); `volume_ids` in
+/// the cut a home answers and in `POST /v1/standby/report` (protocol), and
+/// each `ReceivedVolume::identity` in a standby's receipts and the
+/// `*.taken.json` marks (node state). A managed volume's record gains a
+/// required `identity` (node state): a node with volumes from before it
+/// can't read their records, which a fresh node never has.
+/// `StandbyRecord::new_volume_in_place` (state) and
+/// `StandbyOrder::{keep_cut, held_back}` in the placement poll (protocol),
+/// all required.
 /// A cordoned node with no fresh report (#3215): `ClusterCapacity` gains
 /// `not_reporting_cordons`, defaulted and left out when empty, in `GET
 /// /v1/cluster/capacity`. An older `relish` ignores it and shows such a
@@ -621,6 +706,78 @@ pub struct Compatibility {
 /// `OsRolloutStart` and `OsRolloutUpdate` entries and `GET /v1/os/rollout`.
 /// A 0.4.1 node can't read a record without it; the bump above keeps one
 /// out.
+/// An app's replicas a drain can't replace (#3238): `DesiredAppEvidence`
+/// gains `drain_waiting`, defaulted and left out when empty, in `GET
+/// /v1/diagnostics/apps`. It denies unknown fields, so a 0.4.1 `relish` can't
+/// read a 0.4.2 answer for an app that has some; the bump above covers it.
+/// A copy a moved or failed-over volume's target owes (#3320): the node
+/// writes `<volume>.move-owed.json` beside the volume (schema 1, the move
+/// and the epoch) until the copy is switched in, and won't make that volume
+/// meanwhile (node state). `ManagedVolumeRecord::owed_copy`, left out when
+/// unset, in `GET /v1/volumes`. An older node doesn't know the file; the
+/// release's bumps keep it out.
+///
+/// Sealed volume archives (#2115): archive manifest schema 2 and the
+/// sealed archive envelope live in the object store, not in the wire or
+/// state formats, and carry their own versions (`MANIFEST_SCHEMA` and
+/// `SEAL_VERSION` in `grill::archive`), which a restore checks by name.
+/// Archives are how data crosses releases, so they need no bump here.
+/// Resilience goals (#631): `PlacementSpec` gains `survive_node_loss` and
+/// `spread_across`, in every applied config the council stores (state).
+/// A node gets the full spec and strips them from its share, so they
+/// never change what it runs.
+/// A 0.4.1 binary can't read state that holds one, so this rides on the
+/// release's state bump (81 -> 82), which #3206 made. `GET
+/// /v1/resilience` is new; an older leader answers it 404.
+/// A copy's entries (#3176): `MoveReport::Importing` gains a required
+/// `entries` (protocol), and `MoveChange::Progress` a required `entries`
+/// and `MoveRecord` `imported_entries` (state). All under this release's
+/// bump.
+/// A transfer note for people (#3178): `MoveChange::Counted` and
+/// `MoveRecord::transfer` (state), and `ColdMoveWorkload::transfer` in the
+/// relayed `GET /v1/nodes/{node}/drain` (protocol). Under the same bump.
+/// Transfer attempts (#3175): `MoveReport::Hashing` and `Importing` gain a
+/// required `started_at_unix_ms` (protocol); `MoveChange::Progress` gains
+/// `started_at_unix_ms` and `Transfer` gains `attempt`,
+/// `started_at_unix_ms` and `hashing_started_at_unix_ms` (state). Under the
+/// same bump.
+///
+/// Restores (#2115): `MoveRecord` and `MoveChange::Request` gain `restore`,
+/// `MoveMode` gains `restore`, `MoveChange` gains `RestoreFailed` (state);
+/// `MoveOrder` gains `restore` and `MoveReport` gains `RestoreFailed`
+/// (protocol). All under this release's bump.
+/// The assessment knows standbys (#3305): `Replacement` gains `fails_over`,
+/// `waits_for_volume` gains `no_failover` and `by_hand` (both required), and `DataOutcome` gains `standby_copy`, in `GET /v1/resilience`
+/// (a follower forwards the leader's answer) and `relish inspect -o json`.
+/// An older reader can't decode the new variants; the bump above covers it.
+///
+/// Recovery rehearsals (#632): `DesiredState::rehearsals` and
+/// `RaftRequest::Rehearsal` (state); `AppSpec::restore_from`, which a
+/// scratch copy's assignment carries to its node, the `rehearsal` event
+/// kind in `/v1/events`, `DesiredAppEvidence::last_rehearsal` and the
+/// `/v1/rehearsals` routes (protocol); and a test volume's `seeded` flag in
+/// the node's test-storage journal (node state). All under this release's
+/// bump.
+///
+/// Holding a volume app after a council recovery (#3309):
+/// `DesiredState::volume_holds` (state), which entering a recovery epoch
+/// fills and `AppStop` and `AppDelete` empty for their app;
+/// `NodeAssignment::existing_volumes_only` on `GET /v1/placements/{node}`
+/// (protocol), which a 0.4.1 node would ignore and start the app empty;
+/// `DesiredAppEvidence::volume_held_on` in `GET /v1/diagnostics/apps`,
+/// which denies unknown fields; and `RaftRequest::VolumeHoldsReleased`,
+/// which the leader writes once a held node runs the app or stops being its
+/// home. The two state fields are required, not defaulted. All under this
+/// release's bump.
+///
+/// A moved volume's owner (#3329): `VolumeManifest` gains `owner`, which
+/// its digest covers, in a cold move's `GET /v1/moves/{id}/volumes`
+/// (protocol). Under this release's bump.
+///
+/// A failed-over volume's owner (#2114): `CutTaken` gains `volume_owners`
+/// in `POST /v1/standby/cut` (protocol), and the home's `TakenCut` and the
+/// standby's `ReceivedVolume`, both denying unknown fields, gain the owner
+/// on disk (state). All under this release's bump.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

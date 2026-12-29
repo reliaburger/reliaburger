@@ -309,17 +309,33 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/addresses/{name}/delete", Admin, Cluster(ADMIN)),
     route(Post, "/v1/addresses/renew", System),
     route(Post, "/v1/addresses/release", System),
+    // The resilience assessment (#631): a read, but it names every app and
+    // node, so the handler refuses a namespace-scoped token.
+    route(Get, "/v1/resilience", AnyToken),
     // Cold moves (#657): anyone may see them; asking for or cancelling one
     // moves a workload between nodes, an operator's call. Reports are a
     // node's own, under its service identity.
     route(Get, "/v1/moves", AnyToken),
     gated(Post, "/v1/moves", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/moves/restore", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/cancel", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/moves/{id}/resolve", Admin, Cluster(ADMIN)),
     route(Post, "/v1/moves/report", System),
+    route(Post, "/v1/moves/writer-leases/renew", System),
     // A source serves its frozen volume copy to the move's target only.
     route(Get, "/v1/moves/{id}/volumes", System),
     route(Get, "/v1/moves/{id}/volumes/chunk", System),
+    // Recovery rehearsals (#632): anyone may read the ones their token's
+    // scope covers; starting or finishing one starts or ends a copy of an
+    // app, which is deploying it.
+    route(Get, "/v1/rehearsals", AnyToken),
+    gated(Post, "/v1/rehearsals", Deployer, Body(DEPLOY)),
+    gated(Post, "/v1/rehearsals/{id}/finish", Deployer, Body(DEPLOY)),
+    // Standby copies (#2114): a home takes and sends a cut only for its
+    // app's standby, and the standby reports it, under node identities.
+    route(Post, "/v1/standby/report", System),
+    route(Post, "/v1/standby/cut", System),
+    route(Get, "/v1/standby/stream", System),
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -378,6 +394,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // removing one of an app's volumes destroys its data the way a delete
     // or a restore does, so it needs what they need.
     route(Get, "/v1/volumes", AnyToken),
+    // A failover by hand (#2114) moves an app's home on the operator's
+    // word that the old one is off, as a move does.
+    gated(Post, "/v1/volumes/failover", Admin, Cluster(ADMIN)),
     gated(
         Delete,
         "/v1/volumes/{namespace}/{app}",
@@ -876,6 +895,8 @@ mod tests {
         include_str!("api/acme.rs"),
         include_str!("api/addresses.rs"),
         include_str!("api/moves.rs"),
+        include_str!("api/rehearsals.rs"),
+        include_str!("api/standby.rs"),
         include_str!("api/drain.rs"),
         include_str!("api/gitops.rs"),
         include_str!("api/identity.rs"),
@@ -891,6 +912,7 @@ mod tests {
         include_str!("api/policies.rs"),
         include_str!("api/port_forward.rs"),
         include_str!("api/registry.rs"),
+        include_str!("api/resilience.rs"),
         include_str!("api/secrets.rs"),
         include_str!("api/snapshots.rs"),
         include_str!("api/status.rs"),

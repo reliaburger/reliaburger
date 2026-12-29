@@ -186,8 +186,9 @@ impl StoredGitOpsConfig {
                     .into(),
             ));
         };
-        let plaintext = crate::sesame::crypto::unwrap_key(master_key, sealed)
-            .map_err(|e| LettuceError::Credentials(e.to_string()))?;
+        let plaintext =
+            crate::sesame::crypto::unwrap_key(master_key, sealed, CREDENTIALS_WRAP_INFO)
+                .map_err(|e| LettuceError::Credentials(e.to_string()))?;
         let credentials: GitOpsCredentials = serde_json::from_slice(&plaintext)
             .map_err(|e| LettuceError::Credentials(e.to_string()))?;
         let repo = match &credentials.repo_userinfo {

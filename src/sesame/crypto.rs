@@ -124,8 +124,25 @@ pub fn wrap_key(ikm: &[u8], plaintext_key: &[u8], info: &str) -> Result<WrappedK
     })
 }
 
-/// Unwrap (decrypt) a private key that was wrapped with `wrap_key`.
-pub fn unwrap_key(ikm: &[u8], wrapped: &WrappedKey) -> Result<Vec<u8>, CryptoError> {
+/// Unwrap (decrypt) a private key that was wrapped with `wrap_key` for
+/// `expected_info`.
+///
+/// The salt and info travel in the wrapped blob, so a blob is refused
+/// unless its info is the one the caller expects. Otherwise a blob forged
+/// with another purpose's salt and info would derive that purpose's key,
+/// such as a volume archive's (#3257 review), and decrypt to whatever its
+/// author chose.
+pub fn unwrap_key(
+    ikm: &[u8],
+    wrapped: &WrappedKey,
+    expected_info: &str,
+) -> Result<Vec<u8>, CryptoError> {
+    if wrapped.hkdf_info != expected_info {
+        return Err(CryptoError::UnwrapFailed(format!(
+            "the key was wrapped for {:?}, not {expected_info:?}",
+            wrapped.hkdf_info
+        )));
+    }
     let wrapping_key = hkdf_derive_key(ikm, &wrapped.hkdf_salt, &wrapped.hkdf_info)?;
     aes_256_gcm_decrypt(&wrapping_key, &wrapped.ciphertext, &wrapped.nonce)
 }
@@ -222,7 +239,7 @@ mod tests {
         // Ciphertext is longer than plaintext (due to GCM tag)
         assert!(wrapped.ciphertext.len() > secret_key.len());
 
-        let unwrapped = unwrap_key(ikm, &wrapped).unwrap();
+        let unwrapped = unwrap_key(ikm, &wrapped, info).unwrap();
         assert_eq!(unwrapped, secret_key);
     }
 
@@ -233,8 +250,26 @@ mod tests {
         let secret = b"sensitive-data";
 
         let wrapped = wrap_key(ikm, secret, "test").unwrap();
-        let result = unwrap_key(wrong_ikm, &wrapped);
+        let result = unwrap_key(wrong_ikm, &wrapped, "test");
         assert!(result.is_err());
+    }
+
+    /// The salt and info travel in the blob, so a blob claiming another
+    /// purpose's info must be refused before any key is derived from it.
+    #[test]
+    fn a_blob_wrapped_for_another_purpose_is_refused() {
+        let ikm = [3u8; 32];
+        let forged = wrap_key(
+            &ikm,
+            b"attacker key",
+            "reliaburger-volume-archive-key-check-v1",
+        )
+        .unwrap();
+        let error = unwrap_key(&ikm, &forged, "reliaburger-node-ca-wrap-v1").unwrap_err();
+        assert!(
+            matches!(&error, CryptoError::UnwrapFailed(why) if why.contains("wrapped for")),
+            "{error}"
+        );
     }
 
     #[test]

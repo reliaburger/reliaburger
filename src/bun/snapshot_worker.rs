@@ -6,9 +6,12 @@
 //! confirmed, then prune past the retention count. Per-app failures never
 //! abort the sweep.
 //!
-//! Each export streams the snapshot through tar and gzip into a spool file
-//! on the volumes filesystem, hashing as it goes, then uploads the spool in
-//! fixed-size parts. Memory stays at one part whatever the volume's size.
+//! Each export streams the snapshot through tar and gzip, seals it with a
+//! key derived from the cluster master key ([`crate::grill::archive`]),
+//! and writes it to a spool file on the volumes filesystem, hashing as it
+//! goes, then uploads the spool in fixed-size parts. Memory stays at one
+//! part whatever the volume's size. Without a master key and a cluster
+//! identity there's nothing to seal with, so nothing uploads.
 //! The archive's object key is its SHA-256 under the node's and volume's own
 //! prefix, so two nodes (or two snapshots reusing a name) can't overwrite
 //! each other. A per-destination receipt in the snapshot's metadata is the
@@ -25,6 +28,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::node::SnapshotsSection;
+use crate::grill::archive::ArchiveSeal;
+use crate::grill::archive::manifest::{
+    ArchiveFormat, ArchiveManifest, MANIFEST_SCHEMA, VolumeDescription,
+};
 use crate::grill::snapshot::{ExportReceipt, SnapshotManager, SnapshotMeta};
 use crate::grill::volume::VolumeManager;
 
@@ -39,9 +46,6 @@ const ABORT_TIMEOUT: Duration = Duration::from_secs(30);
 /// were taken from. A dot directory, so it's never mistaken for a namespace.
 const SPOOL_DIR: &str = ".snapshot-spool";
 
-/// Version of the manifest published beside each archive.
-const MANIFEST_SCHEMA: u32 = 1;
-
 /// Destination for snapshot archives, built from `upload_url`.
 /// `object_store` gives one interface over `file://`, `s3://`, and
 /// `gs://`; credentials come from each backend's standard environment
@@ -53,6 +57,8 @@ pub struct SnapshotUploader {
     destination: String,
     /// This node's name: archives from different nodes never share a key.
     node: String,
+    /// The master key and cluster identity every archive is sealed with.
+    seal: Arc<ArchiveSeal>,
     part_bytes: usize,
     /// Deadline for each stage (spooling, uploading) of one export.
     stage_timeout: Duration,
@@ -69,8 +75,14 @@ pub struct SnapshotUploader {
 }
 
 impl SnapshotUploader {
-    /// An uploader for `upload_url`, exporting as `node`.
-    pub fn from_url(upload_url: &str, node: &str, stage_timeout: Duration) -> Result<Self, String> {
+    /// An uploader for `upload_url`, exporting as `node`, sealing with
+    /// `seal`.
+    pub fn from_url(
+        upload_url: &str,
+        node: &str,
+        stage_timeout: Duration,
+        seal: Arc<ArchiveSeal>,
+    ) -> Result<Self, String> {
         let parsed = url::Url::parse(upload_url)
             .map_err(|e| format!("invalid upload_url {upload_url}: {e}"))?;
         let (store, prefix) = crate::object_storage::open(&parsed)
@@ -80,6 +92,7 @@ impl SnapshotUploader {
             prefix,
             destination: destination_identity(&parsed),
             node: node.to_string(),
+            seal,
             part_bytes: DEFAULT_PART_BYTES,
             stage_timeout,
             spool_space: host_disk_space,
@@ -106,7 +119,7 @@ impl SnapshotUploader {
     fn archive_key(&self, meta: &SnapshotMeta, sha256: &str) -> object_store::path::Path {
         self.volume_prefix(meta)
             .join("archives")
-            .join(format!("sha256-{sha256}.tar.gz"))
+            .join(crate::grill::archive::archive_file_name(sha256))
     }
 
     /// Key of the manifest that names an archive: unique per snapshot
@@ -359,23 +372,6 @@ struct UploadStats {
     largest_part: usize,
 }
 
-/// The manifest published beside each archive: what it holds and where it
-/// came from, so a destination can be browsed without the node.
-#[derive(serde::Serialize)]
-struct ArchiveManifest<'a> {
-    schema: u32,
-    node: &'a str,
-    namespace: &'a str,
-    app: &'a str,
-    volume_path: &'a str,
-    snapshot: &'a str,
-    created_at: SystemTime,
-    snapshot_bytes: u64,
-    archive: String,
-    sha256: &'a str,
-    archive_bytes: u64,
-}
-
 /// Export one snapshot: spool, upload the archive, publish its manifest,
 /// then record the receipt. Nothing is recorded unless all of that
 /// succeeded, so a failure, timeout or cancellation simply retries next
@@ -392,31 +388,52 @@ async fn export_snapshot(
     let read_space = uploader.spool_space;
     let deadline = std::time::Instant::now() + uploader.stage_timeout;
     let archive_cancel = cancel.clone();
+    let seal = Arc::clone(&uploader.seal);
+    let salt = crate::grill::archive::archive_salt(
+        seal.cluster(),
+        &uploader.node,
+        &meta.namespace,
+        &meta.app,
+        &meta.volume_path,
+        &meta.name,
+        meta.created_at,
+    );
+    let described = (
+        volumes_dir.to_path_buf(),
+        meta.namespace.clone(),
+        meta.app.clone(),
+        meta.volume_path.clone(),
+    );
     // Dropping the spool deletes it and closes the last handle on a file
     // that may be gigabytes, which waits on the filesystem journal: that
     // runs on the blocking pool, not on this worker (#2565).
     let archiving = tokio::task::spawn_blocking(move || {
-        spool_archive(
+        let (volumes_dir, namespace, app, volume_path) = described;
+        let volume = describe_snapshot_volume(&volumes_dir, &namespace, &app, &volume_path)?;
+        let spooled = spool_archive(
             &snapshot_dir,
             &spool_dir,
             read_space,
             deadline,
             &archive_cancel,
-        )
+            &seal,
+            salt,
+        )?;
+        Ok::<_, String>((spooled, volume))
     });
     // The archiver checks the token before each write, but a write (or a
     // close, or a free-space read) that a stalled disk is holding can't be
     // interrupted, so the sweep stops waiting for it instead (#3028). The
     // task finishes on its own thread, and the spool file it made deletes
     // itself when it's dropped there.
-    let spooled = tokio::select! {
+    let (spooled, volume) = tokio::select! {
         archived = archiving => archived
             .map_err(|e| format!("archive task: {e}"))?
-            .map(crate::off_runtime_drop::DropOffRuntime::new)?,
+            .map(|(spooled, volume)| (crate::off_runtime_drop::DropOffRuntime::new(spooled), volume))?,
         _ = cancel.cancelled() => return Err("cancelled".to_string()),
     };
 
-    let published = publish_spooled(volumes_dir, uploader, meta, &spooled, cancel).await;
+    let published = publish_spooled(volumes_dir, uploader, meta, volume, &spooled, cancel).await;
     // Waited for, not left to a detached drop: the next export reads the
     // spool's free space for its quota, and a caller sees an empty spool
     // once this returns (#2600). A cancelled sweep has no next export, so
@@ -435,6 +452,7 @@ async fn publish_spooled(
     volumes_dir: &Path,
     uploader: &SnapshotUploader,
     meta: &SnapshotMeta,
+    volume: VolumeDescription,
     spooled: &SpooledArchive,
     cancel: &CancellationToken,
 ) -> Result<UploadStats, String> {
@@ -442,19 +460,28 @@ async fn publish_spooled(
     let stats = upload_archive(uploader, &archive, spooled, cancel).await?;
 
     let manifest_key = uploader.manifest_key(meta, &spooled.sha256);
-    let manifest = ArchiveManifest {
+    let mut manifest = ArchiveManifest {
         schema: MANIFEST_SCHEMA,
-        node: &uploader.node,
-        namespace: &meta.namespace,
-        app: &meta.app,
-        volume_path: &meta.volume_path,
-        snapshot: &meta.name,
+        cluster: uploader.seal.cluster().to_string(),
+        written_by: env!("CARGO_PKG_VERSION").to_string(),
+        node: uploader.node.clone(),
+        namespace: meta.namespace.clone(),
+        app: meta.app.clone(),
+        volume_path: meta.volume_path.clone(),
+        snapshot: meta.name.clone(),
         created_at: meta.created_at,
         snapshot_bytes: meta.size_bytes,
+        volume,
+        format: ArchiveFormat::TarGzipSealedV1,
+        keeps: crate::grill::archive::tree::KEPT.to_vec(),
+        drops: crate::grill::archive::tree::DROPPED.to_vec(),
         archive: archive.to_string(),
-        sha256: &spooled.sha256,
+        sha256: spooled.sha256.clone(),
         archive_bytes: spooled.bytes,
+        authentication: String::new(),
     };
+    crate::grill::archive::authenticate_manifest(&mut manifest, &uploader.seal)
+        .map_err(|e| format!("manifest authentication: {e}"))?;
     let body = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("manifest: {e}"))?;
     let put = uploader.store.put(&manifest_key, PutPayload::from(body));
     tokio::select! {
@@ -489,21 +516,42 @@ async fn publish_spooled(
     Ok(stats)
 }
 
-/// Tar and gzip a snapshot directory into a fresh spool file, hashing the
-/// compressed bytes. Blocking. Fails once `deadline` passes, `cancel`
-/// fires, or the archive would outgrow the spool quota; the half-written
-/// file is removed either way.
+/// What the manifest says about a snapshot's volume: its record if the
+/// volume still has one, or, for an app deleted since, only that it was a
+/// Btrfs subvolume, which every snapshot is. Blocking.
+fn describe_snapshot_volume(
+    volumes_dir: &Path,
+    namespace: &str,
+    app: &str,
+    volume_path: &str,
+) -> Result<VolumeDescription, String> {
+    let described =
+        crate::grill::volume::describe_volume(volumes_dir, namespace, app, Path::new(volume_path))
+            .map_err(|e| format!("volume record: {e}"))?;
+    Ok(described.unwrap_or(VolumeDescription {
+        backend: crate::grill::btrfs::VolumeBackend::BtrfsSubvolume,
+        size_bytes: None,
+        owner: None,
+    }))
+}
+
+/// Tar, gzip and seal a snapshot directory into a fresh spool file,
+/// hashing the sealed bytes. Blocking. Fails once `deadline` passes,
+/// `cancel` fires, or the archive would outgrow the spool quota; the
+/// half-written file is removed either way.
 fn spool_archive(
     snapshot_dir: &Path,
     spool_dir: &Path,
     read_space: fn(&Path) -> Result<DiskSpace, String>,
     deadline: std::time::Instant,
     cancel: &CancellationToken,
+    seal: &ArchiveSeal,
+    salt: [u8; 32],
 ) -> Result<SpooledArchive, String> {
     std::fs::create_dir_all(spool_dir).map_err(|e| format!("spool: {e}"))?;
     let limit = spool_quota(read_space(spool_dir)?);
     let file = tempfile::Builder::new()
-        .suffix(".tar.gz")
+        .suffix(".tar.gz.sealed")
         .tempfile_in(spool_dir)
         .map_err(|e| format!("spool: {e}"))?;
     let writer = SpoolWriter {
@@ -514,21 +562,16 @@ fn spool_archive(
         deadline,
         cancel,
     };
-    let encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::default());
-    let mut builder = tar::Builder::new(encoder);
-    // The workload writes this volume and Bun runs as root: following a
-    // link it planted would archive whatever host file the link names.
-    builder.follow_symlinks(false);
-    builder
-        .append_dir_all(".", snapshot_dir)
-        .map_err(|e| format!("tar: {e}"))?;
-    let encoder = builder.into_inner().map_err(|e| format!("tar: {e}"))?;
+    // The workload writes this volume and Bun runs as root: the archive
+    // walk never follows a link it planted (#2917).
     let SpoolWriter {
         mut inner,
         hasher,
         written,
         ..
-    } = encoder.finish().map_err(|e| format!("gzip: {e}"))?;
+    } = crate::grill::archive::write_archive(writer, snapshot_dir, seal, salt)
+        .map_err(|e| format!("archive: {e}"))?
+        .0;
     std::io::Write::flush(&mut inner).map_err(|e| format!("spool: {e}"))?;
     drop(inner);
     Ok(SpooledArchive {
@@ -778,18 +821,23 @@ async fn send_parts(
 
 /// The long-lived loop. Spawned by the binary when
 /// `[storage.snapshots] interval_secs > 0`; `node` names this node in
-/// every archive key.
+/// every archive key. `seal` is `None` on a node with no master key or no
+/// cluster identity: it still snapshots, but uploads nothing, since an
+/// archive it can't seal would leave the volume readable by anyone who
+/// can read the bucket.
 pub async fn run_snapshot_loop(
     volumes_dir: PathBuf,
     config: SnapshotsSection,
     node: String,
+    seal: Option<Arc<ArchiveSeal>>,
     shutdown: CancellationToken,
 ) {
-    let uploader = match &config.upload_url {
-        Some(url) => match SnapshotUploader::from_url(
+    let uploader = match (&config.upload_url, seal) {
+        (Some(url), Some(seal)) => match SnapshotUploader::from_url(
             url,
             &node,
             Duration::from_secs(config.upload_timeout_secs.max(1)),
+            seal,
         ) {
             Ok(uploader) => Some(uploader),
             Err(e) => {
@@ -797,7 +845,14 @@ pub async fn run_snapshot_loop(
                 None
             }
         },
-        None => None,
+        (Some(_), None) => {
+            crate::diag!(
+                "bun: snapshot upload disabled: archives are sealed with the cluster master \
+                 key, and this node has no [security] master_key_path or no cluster identity"
+            );
+            None
+        }
+        (None, _) => None,
     };
 
     let mut ticker =
@@ -966,6 +1021,7 @@ mod tests {
             &format!("file://{}", dest.display()),
             node,
             Duration::from_secs(60),
+            test_seal(),
         )
         .unwrap();
         uploader.spool_space = roomy_disk;
@@ -983,6 +1039,7 @@ mod tests {
             prefix: object_store::path::Path::default(),
             destination: destination.to_string(),
             node: node.to_string(),
+            seal: test_seal(),
             part_bytes: DEFAULT_PART_BYTES,
             stage_timeout: Duration::from_secs(60),
             spool_space: roomy_disk,
@@ -1051,9 +1108,34 @@ mod tests {
         out
     }
 
-    /// The `state` file inside a `.tar.gz` archive.
+    /// The master key and cluster every test archive is sealed with.
+    const TEST_CLUSTER: &str = "sha256:test-cluster";
+
+    pub(crate) fn test_seal() -> Arc<ArchiveSeal> {
+        Arc::new(ArchiveSeal::new([7; 32], TEST_CLUSTER.to_string()))
+    }
+
+    /// A sealed archive's tar stream.
+    fn unsealed_tar(archive: &[u8]) -> Vec<u8> {
+        let seal = test_seal();
+        let opener = crate::grill::archive::seal::OpenReader::new(
+            archive,
+            &[7; 32],
+            Some(seal.cluster()),
+            None,
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(opener)
+            .read_to_end(&mut raw)
+            .unwrap();
+        raw
+    }
+
+    /// The `state` file inside a sealed archive.
     fn state_in(archive: &[u8]) -> Vec<u8> {
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        let raw = unsealed_tar(archive);
+        let mut tar = tar::Archive::new(raw.as_slice());
         for entry in tar.entries().unwrap() {
             let mut entry = entry.unwrap();
             if entry.path().unwrap().ends_with("state") {
@@ -1068,7 +1150,7 @@ mod tests {
     fn archives(objects: &[(String, Vec<u8>)]) -> Vec<&(String, Vec<u8>)> {
         objects
             .iter()
-            .filter(|(key, _)| key.ends_with(".tar.gz"))
+            .filter(|(key, _)| key.ends_with(".tar.gz.sealed"))
             .collect()
     }
 
@@ -1728,10 +1810,10 @@ mod tests {
             .unwrap();
     }
 
-    /// The SHA-256 an archive key names: `.../sha256-<hex>.tar.gz`.
+    /// The SHA-256 an archive key names: `.../sha256-<hex>.tar.gz.sealed`.
     fn named_sha256(key: &str) -> &str {
         key.rsplit_once("sha256-")
-            .and_then(|(_, rest)| rest.strip_suffix(".tar.gz"))
+            .and_then(|(_, rest)| rest.strip_suffix(".tar.gz.sealed"))
             .unwrap()
     }
 
@@ -1851,11 +1933,13 @@ mod tests {
         let snapshot = meta("db", "/data", "1000", 1000);
         let content = incompressible(12 * 1024 * 1024);
         fake_snapshot(volumes_dir.path(), &snapshot, &content);
-        let mut healthy = SnapshotUploader::from_url(&run, "n", Duration::from_secs(120)).unwrap();
+        let mut healthy =
+            SnapshotUploader::from_url(&run, "n", Duration::from_secs(120), test_seal()).unwrap();
         healthy.spool_space = roomy_disk;
         // S3 takes parts of at least 5 MiB, all but the last.
         healthy.part_bytes = 5 * 1024 * 1024;
-        let mut cut = SnapshotUploader::from_url(&run, "n", Duration::from_secs(3)).unwrap();
+        let mut cut =
+            SnapshotUploader::from_url(&run, "n", Duration::from_secs(3), test_seal()).unwrap();
         cut.spool_space = roomy_disk;
         cut.part_bytes = healthy.part_bytes;
         cut.store = Arc::new(object_store::throttle::ThrottledStore::new(
@@ -2012,6 +2096,7 @@ mod tests {
             &format!("file://{}", dest.path().display()),
             "n",
             Duration::from_secs(60),
+            test_seal(),
         )
         .unwrap();
         let read = (uploader.spool_space)(dest.path()).unwrap();
@@ -2056,13 +2141,9 @@ mod tests {
     /// One archive entry: path, type, link target and content.
     type ArchiveEntry = (PathBuf, tar::EntryType, Option<PathBuf>, Vec<u8>);
 
-    /// Every entry of a `.tar.gz` spool file, plus the whole decompressed
-    /// tar stream.
+    /// Every entry of a sealed spool file, plus the whole tar stream.
     fn archive_entries(path: &Path) -> (Vec<ArchiveEntry>, Vec<u8>) {
-        let mut raw = Vec::new();
-        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
-            .read_to_end(&mut raw)
-            .unwrap();
+        let raw = unsealed_tar(&std::fs::read(path).unwrap());
         let mut tar = tar::Archive::new(raw.as_slice());
         let mut entries = Vec::new();
         for entry in tar.entries().unwrap() {
@@ -2103,6 +2184,8 @@ mod tests {
             roomy_disk,
             std::time::Instant::now() + std::time::Duration::from_secs(60),
             &CancellationToken::new(),
+            &test_seal(),
+            [3; 32],
         )
         .unwrap();
         let (entries, raw) = archive_entries(spooled.file.path());
@@ -2168,5 +2251,1198 @@ mod tests {
             !raw.windows(marker.len()).any(|window| window == marker),
             "the host file behind the link reached the destination"
         );
+    }
+
+    // -- read back (#2115) -------------------------------------------------
+
+    use crate::grill::archive::{ArchiveError, ArchiveStore};
+
+    /// Export one snapshot holding `content` as `node` into `store`, and
+    /// return the manifest key its receipt names.
+    async fn export_one(
+        store: &Arc<dyn ObjectStore>,
+        node: &str,
+        secs: u64,
+        content: &[u8],
+    ) -> String {
+        export_app(store, "db", node, secs, content).await
+    }
+
+    async fn export_app(
+        store: &Arc<dyn ObjectStore>,
+        app: &str,
+        node: &str,
+        secs: u64,
+        content: &[u8],
+    ) -> String {
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let snapshot = meta(app, "/data", &secs.to_string(), secs);
+        fake_snapshot(volumes_dir.path(), &snapshot, content);
+        let uploader = store_uploader(store.clone(), "memory:///shared", node);
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+        let listed = SnapshotManager::new(volumes_dir.path())
+            .list("default", app)
+            .unwrap();
+        listed[0].exports[0].manifest.clone()
+    }
+
+    async fn get_json(store: &Arc<dyn ObjectStore>, key: &str) -> serde_json::Value {
+        let key = object_store::path::Path::from(key);
+        serde_json::from_slice(&store.get(&key).await.unwrap().bytes().await.unwrap()).unwrap()
+    }
+
+    async fn put_json(store: &Arc<dyn ObjectStore>, key: &str, json: &serde_json::Value) {
+        let key = object_store::path::Path::from(key);
+        store
+            .put(&key, PutPayload::from(serde_json::to_vec(json).unwrap()))
+            .await
+            .unwrap();
+    }
+
+    async fn get_bytes(store: &Arc<dyn ObjectStore>, key: &str) -> Vec<u8> {
+        let key = object_store::path::Path::from(key);
+        store
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Put `bytes` beside `manifest_key`'s archive under their own digest's
+    /// name, and point the manifest at them, as someone with write access
+    /// to the bucket (and no key) can.
+    async fn point_manifest_at(store: &Arc<dyn ObjectStore>, manifest_key: &str, bytes: Vec<u8>) {
+        let mut json = get_json(store, manifest_key).await;
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let directory = manifest_key.rsplit_once("/manifests/").unwrap().0;
+        let archive = format!(
+            "{directory}/archives/{}",
+            crate::grill::archive::archive_file_name(&sha256)
+        );
+        json["archive"] = archive.clone().into();
+        json["sha256"] = sha256.into();
+        json["archive_bytes"] = bytes.len().into();
+        store
+            .put(
+                &object_store::path::Path::from(archive.as_str()),
+                PutPayload::from(bytes),
+            )
+            .await
+            .unwrap();
+        put_json(store, manifest_key, &json).await;
+    }
+
+    fn read_back(store: &Arc<dyn ObjectStore>) -> ArchiveStore {
+        ArchiveStore::new(store.clone(), object_store::path::Path::default())
+    }
+
+    async fn restore_code(
+        store: &Arc<dyn ObjectStore>,
+        manifest: &str,
+        seal: &Arc<ArchiveSeal>,
+    ) -> (&'static str, String) {
+        let out = tempfile::tempdir().unwrap();
+        let destination = out.path().join("restored");
+        let error = read_back(store)
+            .restore_into(manifest, seal, &destination)
+            .await
+            .expect_err("the restore must fail");
+        assert!(
+            !destination.exists(),
+            "a failed restore left {destination:?}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(out.path()).unwrap().collect();
+        assert!(leftovers.is_empty(), "a failed restore left {leftovers:?}");
+        (error.code(), error.to_string())
+    }
+
+    async fn stored_archive_key(store: &Arc<dyn ObjectStore>) -> object_store::path::Path {
+        let all = objects(store.as_ref()).await;
+        object_store::path::Path::from(archives(&all)[0].0.as_str())
+    }
+
+    #[tokio::test]
+    async fn an_exported_archive_restores_to_the_snapshot_files() {
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let snapshot = meta("db", "/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, b"snapshot-content");
+        let dir = SnapshotManager::new(volumes_dir.path()).snapshot_path(&snapshot);
+        std::fs::create_dir(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/more"), b"more").unwrap();
+        let uploader = file_uploader(dest.path(), "node-a");
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+        let receipt = SnapshotManager::new(volumes_dir.path())
+            .list("default", "db")
+            .unwrap()[0]
+            .exports[0]
+            .clone();
+
+        let store = ArchiveStore::from_url(&format!("file://{}", dest.path().display())).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let manifest = store
+            .restore_into(
+                &receipt.manifest,
+                &test_seal(),
+                &out.path().join("restored"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest.snapshot, "1000");
+        assert_eq!(manifest.sha256, receipt.sha256);
+        let restored = out.path().join("restored");
+        assert_eq!(
+            std::fs::read(restored.join("state")).unwrap(),
+            b"snapshot-content"
+        );
+        assert_eq!(
+            std::fs::read(restored.join("nested/more")).unwrap(),
+            b"more"
+        );
+        // The download was checked and then removed.
+        let left: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("restored")]);
+    }
+
+    #[tokio::test]
+    async fn the_manifest_names_the_cluster_the_volume_and_what_the_archive_keeps() {
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let volumes = VolumeManager::new(volumes_dir.path());
+        volumes
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let snapshot = meta("db", "/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, b"x");
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let uploader = store_uploader(store.clone(), "memory:///shared", "node-a");
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        let manifest = listed[0].manifest.as_ref().unwrap();
+        assert_eq!(manifest.schema, 2);
+        assert_eq!(manifest.cluster, TEST_CLUSTER);
+        assert_eq!(manifest.written_by, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            manifest.volume.backend,
+            volumes
+                .backend_of(&volumes_dir.path().join("default/db/data"))
+                .unwrap()
+        );
+        assert_eq!(manifest.volume.size_bytes, None);
+        assert!(
+            manifest
+                .drops
+                .contains(&crate::grill::archive::tree::FileProperty::ExtendedAttributes)
+        );
+        assert!(
+            manifest
+                .keeps
+                .contains(&crate::grill::archive::tree::FileProperty::Hardlinks)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupted_archive_fails_restore_as_corrupted() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(200_000)).await;
+        let key = stored_archive_key(&store).await;
+        let mut bytes = store
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        store.put(&key, PutPayload::from(bytes)).await.unwrap();
+
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "corrupted", "{message}");
+        assert!(message.contains("hash to"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_archive_fails_restore_as_truncated() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(200_000)).await;
+        let key = stored_archive_key(&store).await;
+        let bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
+        store
+            .put(&key, PutPayload::from(bytes.slice(..bytes.len() / 3)))
+            .await
+            .unwrap();
+
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "truncated", "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_archive_sealed_under_another_key_fails_restore_as_wrong_key() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"secret rows").await;
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
+        let (code, message) = restore_code(&store, &manifest, &other_key).await;
+        assert_eq!(code, "wrong_key", "{message}");
+        assert!(message.contains("another master key"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_archive_from_another_cluster_fails_restore_as_other_cluster() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let elsewhere = Arc::new(ArchiveSeal::new(
+            [7; 32],
+            "sha256:another-cluster".to_string(),
+        ));
+        let (code, message) = restore_code(&store, &manifest, &elsewhere).await;
+        assert_eq!(code, "other_cluster", "{message}");
+        assert!(message.contains("sha256:test-cluster"), "{message}");
+    }
+
+    /// A manifest only names its cluster; the archive's own header says it
+    /// too, under the seal, so editing the manifest doesn't get another
+    /// cluster's archive restored.
+    #[tokio::test]
+    async fn a_manifest_edited_to_name_this_cluster_still_fails_as_other_cluster() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest_key = export_one(&store, "node-a", 1000, b"rows").await;
+        let key = object_store::path::Path::from(manifest_key.as_str());
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&store.get(&key).await.unwrap().bytes().await.unwrap()).unwrap();
+        json["cluster"] = "sha256:another-cluster".into();
+        store
+            .put(&key, PutPayload::from(serde_json::to_vec(&json).unwrap()))
+            .await
+            .unwrap();
+        let elsewhere = Arc::new(ArchiveSeal::new(
+            [7; 32],
+            "sha256:another-cluster".to_string(),
+        ));
+        let (code, message) = restore_code(&store, &manifest_key, &elsewhere).await;
+        assert_eq!(code, "other_cluster", "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_this_release_cannot_read_fails_restore_by_name() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let key = object_store::path::Path::from(
+            "default/db/node-a/data/manifests/1000000000000-1000-0000000000000000.json",
+        );
+        let schema_1 = serde_json::json!({
+            "schema": 1, "node": "node-a", "namespace": "default", "app": "db",
+            "volume_path": "/data", "snapshot": "1000",
+            "created_at": {"secs_since_epoch": 1000, "nanos_since_epoch": 0},
+            "snapshot_bytes": 0, "archive": "default/db/node-a/data/archives/sha256-00.tar.gz",
+            "sha256": "00", "archive_bytes": 1
+        });
+        store
+            .put(&key, PutPayload::from(schema_1.to_string()))
+            .await
+            .unwrap();
+
+        let (code, message) = restore_code(&store, key.as_ref(), &test_seal()).await;
+        assert_eq!(code, "manifest_unreadable", "{message}");
+        assert!(message.contains(key.as_ref()), "{message}");
+        assert!(message.contains("written before 0.4.2"), "{message}");
+    }
+
+    /// #3257 review: someone with write access to the bucket points one
+    /// app's manifest at another app's archive. The victim's data must not
+    /// unpack as the attacker's volume.
+    #[tokio::test]
+    async fn one_app_manifest_pointed_at_another_app_archive_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let victim = export_app(&store, "db", "node-a", 1000, b"victim rows").await;
+        let attacker = export_app(&store, "web", "node-a", 1000, b"web").await;
+        let victim_json = get_json(&store, &victim).await;
+        let bytes = get_bytes(&store, victim_json["archive"].as_str().unwrap()).await;
+        point_manifest_at(&store, &attacker, bytes).await;
+
+        let (code, message) = restore_code(&store, &attacker, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+        assert!(message.contains("another snapshot"), "{message}");
+    }
+
+    /// An older snapshot's archive served under a newer manifest would roll
+    /// the volume back while everything said "newest".
+    #[tokio::test]
+    async fn an_older_snapshot_archive_under_a_newer_manifest_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let old = export_one(&store, "node-a", 1000, b"old rows").await;
+        let new = export_one(&store, "node-a", 2000, b"new rows").await;
+        let old_json = get_json(&store, &old).await;
+        let bytes = get_bytes(&store, old_json["archive"].as_str().unwrap()).await;
+        point_manifest_at(&store, &new, bytes).await;
+
+        let (code, message) = restore_code(&store, &new, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+    }
+
+    /// The fields the salt doesn't cover (the volume's owner, size and
+    /// backend among them) are covered by the manifest's authentication.
+    #[tokio::test]
+    async fn a_manifest_with_an_edited_field_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let mut json = get_json(&store, &manifest).await;
+        json["volume"]["owner"] = serde_json::json!({"uid": 0, "gid": 0});
+        put_json(&store, &manifest, &json).await;
+
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+        assert!(message.contains("authentication"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_filed_under_another_app_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let moved = manifest.replace("/db/", "/web/");
+        put_json(&store, &moved, &get_json(&store, &manifest).await).await;
+
+        let (code, message) = restore_code(&store, &moved, &test_seal()).await;
+        assert_eq!(code, "manifest_mismatch", "{message}");
+        let listed = read_back(&store).list("default", "web").await.unwrap();
+        assert_eq!(
+            listed[0].manifest.as_ref().unwrap_err().code(),
+            "manifest_mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_manifest_is_unreadable() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let mut json = get_json(&store, &manifest).await;
+        json["padding"] = "x".repeat(70 * 1024).into();
+        put_json(&store, &manifest, &json).await;
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "manifest_unreadable", "{message}");
+    }
+
+    /// The chunk tags are the last line: even with the manifest's digest,
+    /// size, name and authentication all made to match a tampered archive
+    /// (which takes the master key), the restore fails as corrupted and
+    /// leaves nothing behind.
+    #[tokio::test]
+    async fn a_tampered_chunk_with_everything_else_fixed_up_fails_as_corrupted() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(300_000)).await;
+        let json = get_json(&store, &manifest).await;
+        let mut bytes = get_bytes(&store, json["archive"].as_str().unwrap()).await;
+        let in_a_chunk = bytes.len() - 1000;
+        bytes[in_a_chunk] ^= 0x10;
+        point_manifest_at(&store, &manifest, bytes).await;
+        let mut fixed: crate::grill::archive::ArchiveManifest =
+            serde_json::from_value(get_json(&store, &manifest).await).unwrap();
+        crate::grill::archive::authenticate_manifest(&mut fixed, &test_seal()).unwrap();
+        put_json(&store, &manifest, &serde_json::to_value(&fixed).unwrap()).await;
+
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "corrupted", "{message}");
+        assert!(message.contains("fails authentication"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_archive_fails_restore_as_missing() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        store
+            .delete(&stored_archive_key(&store).await)
+            .await
+            .unwrap();
+        let (code, message) = restore_code(&store, &manifest, &test_seal()).await;
+        assert_eq!(code, "archive_missing", "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_restore_never_unpacks_over_an_existing_directory() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join("keep"), b"mine").unwrap();
+        let error = read_back(&store)
+            .restore_into(&manifest, &test_seal(), out.path())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ArchiveError::DestinationExists { .. }),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(out.path().join("keep")).unwrap(), b"mine");
+    }
+
+    /// Room enough for any test archive.
+    const ROOMY: crate::grill::archive::Room = crate::grill::archive::Room {
+        free_bytes: u64::MAX,
+        volume_size: None,
+        unpacks_here: true,
+    };
+
+    fn db_data() -> crate::grill::archive::ArchiveVolume {
+        crate::grill::archive::ArchiveVolume {
+            namespace: "default".into(),
+            app: "db".into(),
+            volume_path: "/data".into(),
+        }
+    }
+
+    /// #2115: a restore unpacks into a move's private staging, which the
+    /// target made (a subvolume or a mounted image, so it can't be created
+    /// by the reader), and counts its progress as it goes.
+    #[tokio::test]
+    async fn a_restore_into_staging_unpacks_into_the_empty_directory_and_counts_its_bytes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("data.move-staged-m1");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let entries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                ROOMY,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: entries.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(staging.join("state")).unwrap(),
+            incompressible(100_000)
+        );
+        let counted = progress.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            counted >= 2 * read.archive_bytes,
+            "downloaded then read: {counted} of {}",
+            read.archive_bytes
+        );
+        // The archive holds one file, `state`: a restore's note counts it.
+        assert_eq!(entries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let left: Vec<_> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("data.move-staged-m1")]);
+    }
+
+    /// #2115 (the #3257 re-check): a manifest whose `archive_bytes` was
+    /// changed is refused by its tag before a byte of the archive is
+    /// downloaded: only the header's few bytes are read, and the progress
+    /// that counts the download stays at zero.
+    #[tokio::test]
+    async fn a_tampered_archive_size_is_refused_before_the_archive_downloads() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let key = object_store::path::Path::from(manifest.as_str());
+        let bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["archive_bytes"] = serde_json::json!(1u64 << 40);
+        store
+            .put(&key, PutPayload::from(serde_json::to_vec(&json).unwrap()))
+            .await
+            .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                ROOMY,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "manifest_mismatch", "{error}");
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool"
+        );
+
+        // A wrong key is still told apart from a tampered manifest.
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &other_key,
+                &staging,
+                &db_data(),
+                ROOMY,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "wrong_key", "{error}");
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// #3265 review: an archive that can't fit is refused by the
+    /// authenticated manifest's sizes before a byte downloads, for good:
+    /// bigger than the volume's size, or than the volumes filesystem's free
+    /// space for the spool and the files.
+    #[tokio::test]
+    async fn an_archive_that_cant_fit_is_refused_before_it_downloads() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, &incompressible(100_000)).await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cramped = crate::grill::archive::Room {
+            free_bytes: 50_000,
+            ..ROOMY
+        };
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                cramped,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "no_space", "{error}");
+        assert!(!crate::moves::restore::worth_retrying(&error));
+        let small = crate::grill::archive::Room {
+            volume_size: Some(1_000),
+            ..ROOMY
+        };
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        let snapshot_bytes = listed[0].manifest.as_ref().unwrap().snapshot_bytes;
+        if snapshot_bytes > 1_000 {
+            let error = read_back(&store)
+                .restore_into_staging(
+                    &manifest,
+                    &test_seal(),
+                    &staging,
+                    &db_data(),
+                    small,
+                    crate::grill::archive::RestoreCounts {
+                        bytes: progress.clone(),
+                        entries: Arc::default(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "volume_too_small", "{error}");
+        }
+        assert_eq!(progress.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool"
+        );
+    }
+
+    /// The room check on its own: the files must fit the volume's size, and
+    /// the spool plus the files (or the spool alone, for a loop image
+    /// allocated beforehand) the free space with a tenth spare.
+    #[test]
+    fn the_room_check_counts_the_spool_and_the_files_where_they_land() {
+        let mut manifest = crate::grill::archive::manifest::tests::sample();
+        manifest.archive_bytes = 100;
+        manifest.snapshot_bytes = 1_000;
+        let room = |free, size, unpacks_here| crate::grill::archive::Room {
+            free_bytes: free,
+            volume_size: size,
+            unpacks_here,
+        };
+        assert!(room(1_210, None, true).check(&manifest).is_ok());
+        assert_eq!(
+            room(1_209, None, true).check(&manifest).unwrap_err().code(),
+            "no_space"
+        );
+        assert!(room(110, Some(1_000), false).check(&manifest).is_ok());
+        assert_eq!(
+            room(u64::MAX, Some(999), true)
+                .check(&manifest)
+                .unwrap_err()
+                .code(),
+            "volume_too_small"
+        );
+    }
+
+    /// #2115: an archive of another app or volume never lands in a volume,
+    /// and a failed restore leaves the staging there, empty, for its owner
+    /// to discard; one that isn't empty is never unpacked over.
+    #[tokio::test]
+    async fn a_restore_into_staging_refuses_another_volume_and_a_full_staging() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let manifest = export_one(&store, "node-a", 1000, b"rows").await;
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("staged");
+        std::fs::create_dir(&staging).unwrap();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let other = crate::grill::archive::ArchiveVolume {
+            volume_path: "/logs".into(),
+            ..db_data()
+        };
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &other,
+                ROOMY,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "other_volume", "{error}");
+
+        std::fs::write(staging.join("keep"), b"mine").unwrap();
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &test_seal(),
+                &staging,
+                &db_data(),
+                ROOMY,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress.clone(),
+                    entries: Arc::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "destination_exists", "{error}");
+        assert_eq!(std::fs::read(staging.join("keep")).unwrap(), b"mine");
+
+        std::fs::remove_file(staging.join("keep")).unwrap();
+        let other_key = Arc::new(ArchiveSeal::new([9; 32], TEST_CLUSTER.to_string()));
+        let error = read_back(&store)
+            .restore_into_staging(
+                &manifest,
+                &other_key,
+                &staging,
+                &db_data(),
+                ROOMY,
+                crate::grill::archive::RestoreCounts {
+                    bytes: progress,
+                    entries: Arc::default(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "wrong_key", "{error}");
+        assert!(staging.is_dir(), "the staging stays");
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0, "emptied");
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            1,
+            "no spool left"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_finds_every_node_archives_newest_first_without_a_key() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        export_one(&store, "node-a", 1000, b"a-old").await;
+        export_one(&store, "node-b", 3000, b"b-new").await;
+        export_one(&store, "node-a", 2000, b"a-middle").await;
+        // Another app's archive is never listed.
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let other = meta("web", "/data", "4000", 4000);
+        fake_snapshot(volumes_dir.path(), &other, b"web");
+        let uploader = store_uploader(store.clone(), "memory:///shared", "node-c");
+        tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        // A manifest nothing can read is listed with its reason.
+        store
+            .put(
+                &object_store::path::Path::from(
+                    "default/db/node-c/data/manifests/2500000000000-x-0000000000000000.json",
+                ),
+                PutPayload::from("not json"),
+            )
+            .await
+            .unwrap();
+
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        let summary: Vec<(String, String)> = listed
+            .iter()
+            .map(|listed| match &listed.manifest {
+                Ok(manifest) => (manifest.node.clone(), manifest.snapshot.clone()),
+                Err(e) => ("?".to_string(), e.code().to_string()),
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("node-b".to_string(), "3000".to_string()),
+                ("?".to_string(), "manifest_unreadable".to_string()),
+                ("node-a".to_string(), "2000".to_string()),
+                ("node-a".to_string(), "1000".to_string()),
+            ]
+        );
+    }
+
+    /// #2115 (the clean-machine drill): a volume whose mount path has
+    /// several segments, as PostgreSQL's `/var/lib/postgresql/data` has, is
+    /// stored under one escaped key segment. Its manifests list as readable
+    /// and it restores, whether the key comes from the listing or from the
+    /// export's receipt.
+    #[tokio::test]
+    async fn a_nested_volume_path_lists_and_restores() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let snapshot = meta("db", "/var/lib/postgresql/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, b"rows");
+        let uploader = store_uploader(store.clone(), "memory:///shared", "node-a");
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+        let receipt = SnapshotManager::new(volumes_dir.path())
+            .list("default", "db")
+            .unwrap()[0]
+            .exports[0]
+            .manifest
+            .clone();
+
+        let listed = read_back(&store).list("default", "db").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        let manifest = listed[0].manifest.as_ref().expect("a readable manifest");
+        assert_eq!(manifest.volume_path, "/var/lib/postgresql/data");
+        assert_eq!(listed[0].manifest_key, receipt);
+
+        let volume = crate::grill::archive::ArchiveVolume {
+            namespace: "default".into(),
+            app: "db".into(),
+            volume_path: "/var/lib/postgresql/data".into(),
+        };
+        let out = tempfile::tempdir().unwrap();
+        let staging = out.path().join("data.move-staged-m1");
+        std::fs::create_dir(&staging).unwrap();
+        read_back(&store)
+            .restore_into_staging(
+                &listed[0].manifest_key,
+                &test_seal(),
+                &staging,
+                &volume,
+                ROOMY,
+                crate::grill::archive::RestoreCounts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(staging.join("state")).unwrap(), b"rows");
+    }
+
+    /// The same snapshot always seals to the same bytes, so a retried
+    /// export after a lost receipt lands on the archive already there.
+    #[tokio::test]
+    async fn a_reexported_snapshot_seals_to_the_same_archive() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let snapshot = meta("db", "/data", "1000", 1000);
+        fake_snapshot(volumes_dir.path(), &snapshot, &incompressible(100_000));
+        let uploader = store_uploader(store.clone(), "memory:///shared", "node-a");
+        tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        let first = objects(store.as_ref()).await;
+        forget_receipts(volumes_dir.path(), &snapshot);
+        let report = tick(volumes_dir.path(), 7, Some(&uploader)).await;
+        assert_eq!(report.uploaded, 1, "{:?}", report.errors);
+        assert_eq!(objects(store.as_ref()).await, first);
+    }
+
+    // -- round trips on Btrfs (#2115; Linux, root, RELIABURGER_BTRFS_TESTS=1) --
+    //
+    // Each test fills a real Btrfs volume with one kind of file property,
+    // lets the sweep snapshot and export it, restores the archive, and
+    // compares. One test per property, as #657's S13 list asks of moves.
+
+    /// A loop-mounted Btrfs filesystem for one test, unmounted on drop.
+    #[cfg(target_os = "linux")]
+    struct ScratchBtrfs {
+        mount: PathBuf,
+        _scratch: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ScratchBtrfs {
+        fn new() -> Self {
+            assert!(
+                std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+                "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+            );
+            let run = |program: &str, args: &[&str]| {
+                let status = std::process::Command::new(program)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{program} {args:?} failed");
+            };
+            let scratch = tempfile::tempdir().unwrap();
+            let image = scratch.path().join("btrfs.img");
+            let mount = scratch.path().join("mnt");
+            std::fs::create_dir_all(&mount).unwrap();
+            run("truncate", &["-s", "1G", image.to_str().unwrap()]);
+            run("mkfs.btrfs", &["-q", image.to_str().unwrap()]);
+            run(
+                "mount",
+                &[
+                    "-o",
+                    "loop",
+                    image.to_str().unwrap(),
+                    mount.to_str().unwrap(),
+                ],
+            );
+            Self {
+                mount,
+                _scratch: scratch,
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ScratchBtrfs {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("umount")
+                .arg(&self.mount)
+                .status();
+        }
+    }
+
+    /// A Btrfs volume filled by `fill`, snapshotted and exported by the
+    /// sweep, then restored: the live volume, the restored copy and the
+    /// manifest.
+    #[cfg(target_os = "linux")]
+    struct RoundTrip {
+        live: PathBuf,
+        restored: PathBuf,
+        manifest: crate::grill::archive::ArchiveManifest,
+        _fs: ScratchBtrfs,
+        _destination: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn btrfs_round_trip(fill: impl FnOnce(&Path) + Send + 'static) -> RoundTrip {
+        let fs = ScratchBtrfs::new();
+        let volumes_dir = fs.mount.join("volumes");
+        std::fs::create_dir(&volumes_dir).unwrap();
+        let live = VolumeManager::new(&volumes_dir)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert_eq!(
+            VolumeManager::new(&volumes_dir).backend_of(&live),
+            Some(crate::grill::btrfs::VolumeBackend::BtrfsSubvolume)
+        );
+        let filled = live.clone();
+        tokio::task::spawn_blocking(move || fill(&filled))
+            .await
+            .unwrap();
+
+        let destination = tempfile::tempdir().unwrap();
+        let mut uploader = SnapshotUploader::from_url(
+            &format!("file://{}", destination.path().display()),
+            "node-a",
+            Duration::from_secs(120),
+            test_seal(),
+        )
+        .unwrap();
+        uploader.spool_space = roomy_disk;
+        let report = snapshot_tick(
+            &volumes_dir,
+            7,
+            Some(&uploader),
+            SystemTime::now(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            (report.created, report.uploaded),
+            (1, 1),
+            "{:?}",
+            report.errors
+        );
+        let receipt = SnapshotManager::new(&volumes_dir)
+            .list("default", "db")
+            .unwrap()[0]
+            .exports[0]
+            .clone();
+
+        let restored = fs.mount.join("restored");
+        let manifest = ArchiveStore::from_url(&format!("file://{}", destination.path().display()))
+            .unwrap()
+            .restore_into(&receipt.manifest, &test_seal(), &restored)
+            .await
+            .unwrap();
+        RoundTrip {
+            live,
+            restored,
+            manifest,
+            _fs: fs,
+            _destination: destination,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owner_of(path: &Path) -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        (metadata.uid(), metadata.gid())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_archive_round_trip_keeps_ownership() {
+        let trip = btrfs_round_trip(|live| {
+            let volumes_dir = live.ancestors().nth(3).unwrap().to_path_buf();
+            std::fs::create_dir(live.join("pgdata")).unwrap();
+            std::fs::write(live.join("pgdata/table"), b"rows").unwrap();
+            std::fs::write(live.join("other"), b"o").unwrap();
+            std::os::unix::fs::symlink("pgdata/table", live.join("link")).unwrap();
+            // The hand-over a container start does: the tree to 999:999.
+            crate::grill::volume::hand_to_container_user(
+                &volumes_dir,
+                live,
+                crate::grill::volume::VolumeOwner { uid: 999, gid: 999 },
+            )
+            .unwrap();
+            std::os::unix::fs::lchown(live.join("other"), Some(1234), Some(2345)).unwrap();
+            std::os::unix::fs::lchown(live.join("link"), Some(4567), Some(4567)).unwrap();
+        })
+        .await;
+        for (path, owner) in [
+            ("", (999, 999)),
+            ("pgdata", (999, 999)),
+            ("pgdata/table", (999, 999)),
+            ("other", (1234, 2345)),
+            ("link", (4567, 4567)),
+        ] {
+            assert_eq!(owner_of(&trip.live.join(path)), owner, "live {path}");
+            assert_eq!(
+                owner_of(&trip.restored.join(path)),
+                owner,
+                "restored {path}"
+            );
+        }
+        assert_eq!(
+            trip.manifest.volume.owner,
+            Some(crate::grill::volume::VolumeOwner { uid: 999, gid: 999 })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_archive_round_trip_keeps_modes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let modes = [
+            ("setuid", 0o4755),
+            ("private", 0o600),
+            ("script", 0o750),
+            ("shared", 0o1777),
+            ("locked", 0o500),
+        ];
+        let trip = btrfs_round_trip(move |live| {
+            for (name, mode) in modes {
+                if name == "shared" || name == "locked" {
+                    std::fs::create_dir(live.join(name)).unwrap();
+                } else {
+                    std::fs::write(live.join(name), name).unwrap();
+                }
+                std::fs::set_permissions(live.join(name), PermissionsExt::from_mode(mode)).unwrap();
+            }
+            std::fs::set_permissions(live, PermissionsExt::from_mode(0o750)).unwrap();
+        })
+        .await;
+        for (name, mode) in modes {
+            let restored = std::fs::metadata(trip.restored.join(name)).unwrap().mode() & 0o7777;
+            assert_eq!(restored, mode, "{name}");
+        }
+        assert_eq!(
+            std::fs::metadata(&trip.restored).unwrap().mode() & 0o7777,
+            0o750
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_archive_round_trip_keeps_symlinks() {
+        let trip = btrfs_round_trip(|live| {
+            std::fs::create_dir(live.join("dir")).unwrap();
+            std::fs::write(live.join("dir/file"), b"f").unwrap();
+            std::os::unix::fs::symlink("dir/file", live.join("relative")).unwrap();
+            std::os::unix::fs::symlink("/etc/shadow", live.join("absolute")).unwrap();
+            std::os::unix::fs::symlink("missing", live.join("dangling")).unwrap();
+            std::os::unix::fs::symlink("dir", live.join("to-dir")).unwrap();
+        })
+        .await;
+        for (name, target) in [
+            ("relative", "dir/file"),
+            ("absolute", "/etc/shadow"),
+            ("dangling", "missing"),
+            ("to-dir", "dir"),
+        ] {
+            let path = trip.restored.join(name);
+            assert!(
+                std::fs::symlink_metadata(&path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read_link(&path).unwrap(),
+                Path::new(target),
+                "{name}"
+            );
+        }
+        // The host file a link names never reached the archive or the copy.
+        assert!(!trip.restored.join("dir/shadow").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_archive_round_trip_keeps_hardlinks() {
+        use std::os::unix::fs::MetadataExt;
+        let trip = btrfs_round_trip(|live| {
+            std::fs::create_dir(live.join("wal")).unwrap();
+            std::fs::write(live.join("wal/segment"), b"segment").unwrap();
+            std::fs::hard_link(live.join("wal/segment"), live.join("archived")).unwrap();
+        })
+        .await;
+        let first = std::fs::metadata(trip.restored.join("wal/segment")).unwrap();
+        let second = std::fs::metadata(trip.restored.join("archived")).unwrap();
+        assert_eq!(first.ino(), second.ino());
+        assert_eq!(first.nlink(), 2);
+        assert_eq!(
+            std::fs::read(trip.restored.join("archived")).unwrap(),
+            b"segment"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_archive_round_trip_keeps_sparse_files() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        const LENGTH: u64 = 512 * 1024 * 1024;
+        let trip = btrfs_round_trip(|live| {
+            let file = std::fs::File::create(live.join("sparse")).unwrap();
+            file.set_len(LENGTH).unwrap();
+            file.write_at(b"start", 0).unwrap();
+            file.write_at(b"end", LENGTH - 3).unwrap();
+            file.sync_all().unwrap();
+        })
+        .await;
+        let live = std::fs::metadata(trip.live.join("sparse")).unwrap();
+        let restored = std::fs::metadata(trip.restored.join("sparse")).unwrap();
+        assert_eq!(restored.len(), LENGTH);
+        assert!(
+            live.blocks() * 512 < 1024 * 1024,
+            "the fixture isn't sparse"
+        );
+        assert!(
+            restored.blocks() * 512 < 1024 * 1024,
+            "the restore filled the holes: {} bytes on disk",
+            restored.blocks() * 512
+        );
+        assert!(trip.manifest.archive_bytes < 1024 * 1024);
+        let file = std::fs::File::open(trip.restored.join("sparse")).unwrap();
+        let mut end = [0u8; 3];
+        file.read_exact_at(&mut end, LENGTH - 3).unwrap();
+        assert_eq!(&end, b"end");
+    }
+
+    /// The archive writer can't write extended attributes (ACLs are
+    /// stored as some), so it drops them, and the manifest says so.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_archive_round_trip_drops_xattrs_and_says_so() {
+        use crate::grill::archive::tree::FileProperty;
+        fn xattr(path: &Path, set: Option<&[u8]>) -> Option<Vec<u8>> {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let name = c"user.reliaburger-test";
+            match set {
+                Some(value) => {
+                    // SAFETY: both strings are NUL-terminated and live for
+                    // the call; `value` is a valid slice of its length.
+                    let result = unsafe {
+                        libc::lsetxattr(
+                            path.as_ptr(),
+                            name.as_ptr(),
+                            value.as_ptr().cast(),
+                            value.len(),
+                            0,
+                        )
+                    };
+                    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+                    None
+                }
+                None => {
+                    let mut buffer = [0u8; 64];
+                    // SAFETY: as above; `buffer` is writable for its length.
+                    let read = unsafe {
+                        libc::lgetxattr(
+                            path.as_ptr(),
+                            name.as_ptr(),
+                            buffer.as_mut_ptr().cast(),
+                            buffer.len(),
+                        )
+                    };
+                    usize::try_from(read)
+                        .ok()
+                        .map(|read| buffer[..read].to_vec())
+                }
+            }
+        }
+        let trip = btrfs_round_trip(|live| {
+            std::fs::write(live.join("tagged"), b"t").unwrap();
+            xattr(&live.join("tagged"), Some(b"value"));
+        })
+        .await;
+        assert_eq!(
+            xattr(&trip.live.join("tagged"), None).as_deref(),
+            Some(&b"value"[..])
+        );
+        assert_eq!(xattr(&trip.restored.join("tagged"), None), None);
+        assert_eq!(std::fs::read(trip.restored.join("tagged")).unwrap(), b"t");
+        assert!(
+            trip.manifest
+                .drops
+                .contains(&FileProperty::ExtendedAttributes)
+        );
+        assert!(trip.manifest.drops.contains(&FileProperty::Acls));
     }
 }

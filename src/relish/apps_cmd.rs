@@ -363,13 +363,41 @@ pub(crate) fn reason(
         return Some(format!("waits for {home}, which holds its volume"));
     }
     if let Some(short) = &app.unschedulable {
-        return Some(format!("unschedulable: {short}"));
+        let running = instances
+            .iter()
+            .filter(|row| row.instance.is_ready())
+            .count();
+        return Some(
+            replacements_waiting(app, u32::try_from(running).unwrap_or(u32::MAX))
+                .unwrap_or_else(|| format!("unschedulable: {short}")),
+        );
     }
     instances.iter().find_map(|row| {
         row.instance
             .reason
             .as_ref()
             .map(|why| format!("{} failed on {}: {why}", row.instance.id, row.node))
+    })
+}
+
+/// `waits on a drain: its replacements can't be placed (0 of 2): no ready
+/// node has its required labels (pin=yes)`, when the app's whole shortfall
+/// is replicas on draining nodes that no other node can take, and at least
+/// that many of its replicas run (#3238). They keep running where they are,
+/// so the app isn't down, and "unschedulable" would say it is. `None`
+/// otherwise: the shortfall is the app's own.
+fn replacements_waiting(app: &DesiredAppEvidence, running: u32) -> Option<String> {
+    let short = app.unschedulable.as_ref()?;
+    let first = app.drain_waiting.first()?;
+    let waiting = u32::try_from(app.drain_waiting.len()).unwrap_or(u32::MAX);
+    let missing = short.wanted.saturating_sub(short.placed);
+    (waiting >= missing && running >= waiting).then(|| {
+        format!(
+            "waits on a drain: its replacements can't be placed ({} of {}): {}",
+            short.placed,
+            short.wanted,
+            first.why()
+        )
     })
 }
 
@@ -460,7 +488,7 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
             age_cell(row.age_seconds)
         );
     }
-    let notes: Vec<String> = rows
+    let mut notes: Vec<String> = rows
         .iter()
         .filter_map(|row| {
             row.reason
@@ -468,6 +496,22 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
                 .map(|why| format!("{} (namespace {}) {why}", row.app, row.namespace))
         })
         .collect();
+    // #2114: a standby copy past its window, or no standby at all.
+    notes.extend(rows.iter().filter_map(|row| {
+        let standby = desired
+            .iter()
+            .find(|app| app.app == row.app && app.namespace == row.namespace)?
+            .standby
+            .as_ref()?;
+        standby.needs_attention().then(|| {
+            format!(
+                "{} (namespace {}) {}",
+                row.app,
+                row.namespace,
+                standby.describe()
+            )
+        })
+    }));
     if !notes.is_empty() {
         out.push('\n');
         for note in notes {
@@ -574,7 +618,14 @@ pub fn render_instances(
         .iter()
         .filter_map(|row| row.instance.reason.as_ref().map(|reason| (row, reason)))
         .collect();
-    if !blocked.is_empty()
+    // #2114: a standby copy older than its window, or none at all.
+    let standbys: Vec<_> = desired
+        .iter()
+        .filter_map(|app| app.standby.as_ref().map(|standby| (app, standby)))
+        .filter(|(_, standby)| standby.needs_attention())
+        .collect();
+    if !standbys.is_empty()
+        || !blocked.is_empty()
         || !waiting.is_empty()
         || !failed.is_empty()
         || !short.is_empty()
@@ -615,12 +666,21 @@ pub fn render_instances(
         );
     }
     // #702: the scheduler placed what fits and says why the rest has no node.
+    // #3238: unless what it's short of is replacements for replicas a drain
+    // would move, which still run.
     for (app, short) in short {
-        let _ = writeln!(
-            output,
-            "{} (namespace {}) is unschedulable: {short}",
-            app.app, app.namespace
-        );
+        match replacements_waiting(app, ready_replicas(app, cluster)) {
+            Some(why) => {
+                let _ = writeln!(output, "{} (namespace {}) {why}", app.app, app.namespace);
+            }
+            None => {
+                let _ = writeln!(
+                    output,
+                    "{} (namespace {}) is unschedulable: {short}",
+                    app.app, app.namespace
+                );
+            }
+        }
     }
     // #2867: what it's short of sits on an unreachable node and may still
     // run there; that the scheduler can't move it is detail.
@@ -631,6 +691,15 @@ pub fn render_instances(
             app.app, app.namespace
         );
     }
+    for (app, standby) in standbys {
+        let _ = writeln!(
+            output,
+            "{} (namespace {}) {}",
+            app.app,
+            app.namespace,
+            standby.describe()
+        );
+    }
     output
 }
 
@@ -638,6 +707,13 @@ pub fn render_instances(
 /// they're all it's short of, as [`describe_unknown`] words it.
 fn unknown_on_unreachable(app: &DesiredAppEvidence, cluster: &Instances) -> Option<String> {
     let unseen = unseen_replicas(&app.placements, &cluster.unreachable);
+    let running = ready_replicas(app, cluster);
+    unseen_cover_shortfall(app.desired_replicas, running, &unseen)
+        .then(|| describe_unknown(&unseen, app.unschedulable.as_ref()))
+}
+
+/// How many of `app`'s instances the nodes that answered list as ready.
+fn ready_replicas(app: &DesiredAppEvidence, cluster: &Instances) -> u32 {
     let running = cluster
         .rows
         .iter()
@@ -647,9 +723,7 @@ fn unknown_on_unreachable(app: &DesiredAppEvidence, cluster: &Instances) -> Opti
                 && row.instance.is_ready()
         })
         .count();
-    let running = u32::try_from(running).unwrap_or(u32::MAX);
-    unseen_cover_shortfall(app.desired_replicas, running, &unseen)
-        .then(|| describe_unknown(&unseen, app.unschedulable.as_ref()))
+    u32::try_from(running).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -716,15 +790,19 @@ mod tests {
             scheduled_replicas: 0,
             placements: Default::default(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
+            drain_waiting: Vec::new(),
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         }
     }
 
@@ -1164,6 +1242,48 @@ mod tests {
         );
     }
 
+    /// #2114: a standby copy past its window, or no standby at all, is a
+    /// note under both tables; a current one isn't.
+    #[test]
+    fn a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not() {
+        let with = |state, age| DesiredAppEvidence {
+            standby: Some(crate::standby::evidence::StandbyEvidence {
+                node: Some("node-2".to_string()),
+                state,
+                max_loss_secs: 300,
+                copy_age_secs: age,
+                reason: None,
+                fits: true,
+                seeding_for_secs: None,
+                new_volume: None,
+                withheld: None,
+                failover_stuck: None,
+            }),
+            ..evidence("db", 1)
+        };
+        let stale = with(crate::standby::StandbyState::Stale, Some(400));
+        let output = render_instances(&[], std::slice::from_ref(&stale), &Instances::default());
+        assert!(
+            output.contains(
+                "db (namespace prod) standby on node-2, copy 6m 40s old, older than its window \
+                 (max_loss 5m)"
+            ),
+            "{output}"
+        );
+        let rows = rollup(std::slice::from_ref(&stale), &Instances::default());
+        assert!(render_apps(&rows, &[stale]).contains("older than its window"));
+        let current = with(crate::standby::StandbyState::Current, Some(10));
+        let output = render_instances(&[], &[current], &Instances::default());
+        assert_eq!(output, "no instances\n"); // Review of #3288: a slow first copy is a note too.
+        let mut slow = with(crate::standby::StandbyState::Seeding, None);
+        slow.standby.as_mut().unwrap().seeding_for_secs = Some(300 + 3601);
+        let output = render_instances(&[], &[slow], &Instances::default());
+        assert!(
+            output.contains("seeding its first copy for 1h 5m 1s"),
+            "{output}"
+        );
+    }
+
     /// #702: an app placed only in part says how many replicas found a
     /// node and why the rest didn't.
     #[test]
@@ -1182,6 +1302,106 @@ mod tests {
             "no instances\n\n\
              web (namespace prod) is unschedulable: placed 2 of 3 replicas: \
              no node that can run it has room\n"
+        );
+    }
+
+    /// `app` with all its replicas on draining node-3, none of whose
+    /// replacements any other node can take (#3238).
+    fn pinned_on_a_draining_node(app: &str, replicas: u32) -> DesiredAppEvidence {
+        DesiredAppEvidence {
+            placements: std::collections::BTreeMap::from([("node-3".to_string(), replicas)]),
+            unschedulable: Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: replicas,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            }),
+            drain_waiting: (0..replicas)
+                .map(|ordinal| crate::cluster::drain::WaitingWorkload {
+                    app: crate::meat::types::AppId::new(app, "prod"),
+                    ordinal,
+                    reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                    required: vec!["pin=yes".to_string()],
+                })
+                .collect(),
+            ..evidence(app, replicas)
+        }
+    }
+
+    /// #3238: an app whose replicas all run on a draining node, and whose
+    /// replacements no other node can take, says it's the replacements that
+    /// can't be placed. It isn't down, so it doesn't read as unschedulable.
+    #[test]
+    fn an_app_running_on_a_draining_node_says_its_replacements_cannot_be_placed() {
+        let desired = vec![pinned_on_a_draining_node("pin-web", 2)];
+        let instances = Instances {
+            rows: vec![
+                instance("node-3", "pin-web", 0, "ready"),
+                instance("node-3", "pin-web", 1, "ready"),
+            ],
+            ..Instances::default()
+        };
+        let wanted = "waits on a drain: its replacements can't be placed (0 of 2): no ready \
+                      node has its required labels (pin=yes)";
+        let rows = rollup(&desired, &instances);
+        assert_eq!(rows[0].state, AppState::Running);
+        assert_eq!(rows[0].reason.as_deref(), Some(wanted));
+        let listed = render_apps(&rows, &desired);
+        assert!(
+            listed.ends_with(&format!("\npin-web (namespace prod) {wanted}\n")),
+            "{listed}"
+        );
+        let output = render_instances(&instances.rows, &desired, &instances);
+        assert!(
+            output.ends_with(&format!("\npin-web (namespace prod) {wanted}\n")),
+            "{output}"
+        );
+        assert!(!output.contains("unschedulable"), "{output}");
+    }
+
+    /// #3238: with no replica running, the same app is unschedulable, as
+    /// before: nothing serves it while it waits.
+    #[test]
+    fn an_app_with_no_running_replica_on_a_draining_node_is_still_unschedulable() {
+        let desired = vec![pinned_on_a_draining_node("pin-web", 2)];
+        let instances = Instances::default();
+        let rows = rollup(&desired, &instances);
+        assert_eq!(
+            rows[0].reason.as_deref(),
+            Some("unschedulable: placed 0 of 2 replicas: no ready node has its required labels")
+        );
+        let output = render_instances(&[], &desired, &instances);
+        assert!(
+            output.contains("pin-web (namespace prod) is unschedulable: placed 0 of 2 replicas"),
+            "{output}"
+        );
+    }
+
+    /// #3238: an app short of more than the drain's waiting replicas is
+    /// short on its own account too, so it stays unschedulable.
+    #[test]
+    fn an_app_short_of_more_than_its_draining_replicas_is_still_unschedulable() {
+        let mut short = pinned_on_a_draining_node("pin-web", 2);
+        short.desired_replicas = 3;
+        short.unschedulable = Some(crate::meat::types::Unschedulable {
+            placed: 0,
+            wanted: 3,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+        });
+        let instances = Instances {
+            rows: vec![
+                instance("node-3", "pin-web", 0, "ready"),
+                instance("node-3", "pin-web", 1, "ready"),
+            ],
+            ..Instances::default()
+        };
+        let rows = rollup(std::slice::from_ref(&short), &instances);
+        assert!(
+            rows[0]
+                .reason
+                .as_deref()
+                .is_some_and(|why| why.starts_with("unschedulable: placed 0 of 3")),
+            "{:?}",
+            rows[0].reason
         );
     }
 
