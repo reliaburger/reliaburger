@@ -84,7 +84,11 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   `full-ci` label adds everything except portable macOS: privileged
   Linux (on Ubuntu 24.04 and 26.04), cluster, acceptance,
   upgrades and benchmarks. Portable macOS runs on the PR only when it
-  touches macOS-specific code or carries a `macos` label. It builds no
+  carries a `macos` label, macOS-specific code or not, as in the merge
+  queue: GitHub's hosted macOS runners went unavailable for days in December
+  2026 ("not acquired by Runner of type hosted even after multiple
+  attempts"), and the job held every train PR's required check. The release
+  gate records a macOS run instead ([code freeze](#code-freeze), step 4). It builds no
   appliance image: that's the push's job (below).
 - **The merge queue** runs every job but portable macOS, the heavy suites
   included, on the batch merged onto the train, before any of it lands. The
@@ -154,7 +158,7 @@ each half:
   ``` macOS runs on
 the push to `main` and on `main`'s nightly, on the newest train every night,
 on the release gate PR and on the candidate build, but not on ordinary pull
-requests or in the merge queue: the organisation's plan runs at most five
+requests, on pull requests into a train or in the merge queue: the organisation's plan runs at most five
 macOS jobs at once, each full run takes one
 ([portable macOS in one job](testing.md#portable-macos-in-one-job)), and in
 the queue it set every group's length.
@@ -172,6 +176,9 @@ How the release still gets macOS:
   A train's nightly build therefore runs it too.
 - **The nightly on the newest train** shows a macOS break within a day, long
   before code freeze. A red one gets an issue the same day, like a flake.
+- **The gate records a macOS run** on the candidate's train at freeze
+  ([code freeze](#code-freeze), step 4), so a release never rests on hosted
+  macOS runners being there.
 
 The qualification scripts install staged builds on the hosts in the matrix
 and never read a merge-queue run, so nothing there relied on the queue's
@@ -2144,6 +2151,19 @@ The release checklist around a freeze:
    candidate.
 3. **At freeze, run `freeze-check`** on the candidate, as below. When it
    passes, the gate shrinks to the staged installs.
+4. **Record a macOS run of the candidate's train.** Pull requests into a
+   train and the merge queue skip portable macOS, so the gate record names
+   one of these, newest first:
+   - `macos-nightly.yml`'s latest green run on the train, on the train's tip
+     or on a commit with the same tree:
+     `gh run list --workflow macos-nightly.yml --branch release-X-Y-Z --status success --limit 1`;
+   - or, when hosted macOS runners aren't there, a local `make ci` on the
+     Studio's macOS at that commit, its log saved as
+     `docs/qualification/DATE-vX.Y.Z-macos-make-ci.log`.
+
+   The qualification record links the run or the log. The gate PR labelled
+   `release-gate`, and the push to `main`, still run portable macOS when
+   runners are there; this step means the release doesn't wait for them.
 
 At freeze the candidate is built on `main` from the gate PR's merge. If the
 latest nightly that's green for the release's gate ran the candidate's code,
@@ -2466,6 +2486,44 @@ the real `curl … | sh` install against it on every host we advertise.
      are gone. The record times each step (list, download, restore, start,
      first good read) and gives each volume's recovery point. About 20
      minutes. A failure keeps the restore rows at Beta.
+
+   A sixth lane breaks a failover on purpose (#2114, the 0.4.2 plan's
+   `failover-recovery` profile), and runs once per platform: on the Mac,
+   and on a Linux host with `/dev/kvm` (the quickstart there runs its VMs
+   under QEMU). Each run writes its own record, naming its platform. It
+   needs no quiet host: three quickstart nodes, about 2 GiB each.
+
+   ```sh
+   # On the Mac, and again on the Linux host:
+   scripts/release/qualify-failover-recovery.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.2-failover-recovery-PLATFORM.md
+   ```
+
+   - **Failover recovery** (`qualify-failover-recovery.sh`): a three-node
+     quickstart cluster of the candidate with nodes 1 and 3 on Btrfs
+     volumes, and `failover-ledger`, a standby-protected app that writes a
+     ledger line a second (`node_loss.py`'s ledger). Twelve scenarios, each
+     from wherever the last one left the app
+     ([`failover_recovery.py`](../scripts/release/failover_recovery.py)
+     says what each proves): the home powered off; the standby's Bun
+     killed while the leader waits and the moment the failover commits;
+     the leader's Bun killed just before it decides (the next leader must
+     count `failover_after` again from its takeover) and the moment it
+     commits; the new home's Bun killed once it serves; the old home's
+     Bun killed while it rejoins; the home back before `failover_after`
+     (nothing fails over) and back the moment the failover commits (it
+     never runs the app again); the zombie home, cut off by nftables with
+     its Bun running and with its Bun hung (`SIGSTOP`), which must stop
+     writing by its writer lease; and spike F1's m3, a home whose Bun
+     freezes with a renewal in flight (its renewals held back 1.5 s by
+     netem) and thaws only once the failover is committed. Each scenario
+     reads every copy of the volume on both labelled nodes and judges, from
+     the ledger: no two writers' runs overlapping, nothing in a copy set
+     aside after the decision, a loss within `max_loss` and within the failover record's
+     window, the app on exactly one node, one failover per loss, and the
+     old home the standby again. A fault that missed its phase fails the
+     scenario. About 40 minutes. A failure keeps the "Standby copies of a
+     volume" row where it is.
 
    **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
    needs a quiet host, because `relish agent patch build` is a full Rust

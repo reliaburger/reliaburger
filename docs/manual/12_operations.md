@@ -1354,6 +1354,40 @@ records the copy it owes and refuses to make the volume until the copy is
 live, or until you stop the app and remove the volume there ([moving a
 replica](#moving-a-replica-to-another-node)).
 
+**Breaking a failover on purpose.** Every release is checked by the
+`failover-recovery` profile, and you can run it yourself from a source
+checkout, on a Mac or on a Linux machine with `/dev/kvm`. It builds a
+throwaway three-node quickstart cluster of its own (it never touches
+yours), puts two nodes' volumes on Btrfs, runs a standby-protected app that
+writes a numbered line a second to its volume, and breaks its failover in
+twelve ways: the home losing power; Bun killed on the standby while the
+leader waits, and again the moment the failover commits; the leader's Bun
+killed just before it decides, and again just after; the new home's Bun
+killed once the app serves there; the old home's Bun killed while it
+becomes the standby again; the home back before two minutes, and back the
+moment the failover commits; the home cut off from both peers with its Bun
+running, and again with its Bun hung; and a home whose Bun freezes with a
+lease renewal in flight and wakes up after the failover. After each, it
+reads the app's own ledger in every copy on the two nodes that can run it
+and checks that no two writers' runs overlapped, that nothing reached a
+copy set aside after the failover was decided, that the loss was within
+`max_loss`, that the app ended up on exactly one node, and that the old home
+became the standby again.
+
+```sh
+scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \
+  --development-binaries /path/to/linux-binaries   # or nothing, for the release relish installs
+scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
+  --only zombie-partitioned,zombie-hung-bun
+```
+
+All twelve take about 40 minutes, and the record says what each
+one proves and what it saw. These are real faults, a `kill -9`, a power
+cut, an nftables partition, a `SIGSTOP`, which is why it's a script with a
+shell on each VM and not part of `relish test --chaos`: the chaos suite
+works through Bun's API, under the cluster's own test policy, and its
+node-kill fault leaves Bun running.
+
 ## Sizing a node's disk
 
 A node's disk holds four growing things besides images and volumes: logs,
