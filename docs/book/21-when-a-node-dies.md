@@ -2983,3 +2983,234 @@ file, mounted from `/etc/fstab` before Bun starts at every boot
 (`x-systemd.required-by=reliaburger.service`, so Bun can't start on the bare
 directory underneath and find every volume empty), and node 2 keeps ext4 so
 the soak's original writer still covers loop volumes.
+
+## Breaking the failover on purpose
+
+The soak's failover lane cuts the power and waits. That's the easy case: the
+home is gone, cleanly, and everything else keeps running. The failures that
+break failover systems are the ones in between. A process dies halfway
+through the one step that mattered. A leader changes while it's counting. A
+node that everyone has written off is still alive, and still writing. The
+0.4.2 plan asked for a profile that does those on purpose, in the shape of
+0.4.1's planned `move-recovery`: Bun killed at each phase, a leader change,
+the zombie home, and the home coming back mid-failover. Spike F1 added one
+more, its mutant m3: a grant delayed past the whole silence, landing on a
+home the instant it's back in touch.
+
+### Why a script, not `relish test --chaos`
+
+The obvious home for it was `relish test --chaos --profile
+failover-recovery`, next to the chaos scenarios from
+[chapter 8](08-breaking-things-on-purpose.md). We didn't put it there,
+because that suite can't do any of the faults it needs. It works through
+Bun's own API, under the cluster's test policy, and that's the point of it:
+a cluster can say which faults it accepts. But Bun can't `kill -9` itself
+at a moment chosen from outside, it can't power off its own VM, and
+Smoker's `node-kill` doesn't kill anything. It closes the node's gossip and
+Raft transports and leaves Bun running, so the home's writer-lease renewals,
+which go over HTTPS to the leader, keep arriving. A home that renews its
+lease is never failed over. That's the right answer for a node that's
+still talking to the leader, and the wrong fault for this profile.
+
+So `scripts/release/qualify-failover-recovery.sh` is a release lane, like
+the clean-machine restore before it. It builds its own three-node
+quickstart cluster, gives nodes 1 and 3 Btrfs volumes, and runs
+`failover-ledger`, the soak's ledger writer under another name, with a
+standby. It has a shell on every VM, so every fault is the real thing:
+
+| Fault | How |
+|---|---|
+| Bun crashes | `kill -9` of `reliaburger.service`'s main process. `KillMode=process` keeps the containers, and systemd restarts Bun, as after a real crash |
+| Power cut | `limactl stop --force` |
+| Partition | an nftables table on the home that drops everything to and from its two peers, leaving the Mac's own connections alone |
+| Hung Bun | `SIGSTOP` |
+| Late answer | `tc` netem holding the home's traffic to the leader's API back 1.5 s |
+
+`failover_recovery.py` lists the twelve scenarios and says what each one
+proves, and it judges what the script records. The scenarios run back to
+back on one cluster, each from wherever the last one left the app, so the
+home and the standby swap sides as it goes.
+
+### Twelve ways to break one failover
+
+The phases are few, because the failover is one Raft entry. Before it, the
+leader waits: two minutes of gossip calling the home dead, 80 seconds of
+silence. Then the entry commits, the standby makes its cut the live volume
+and starts the app, and the record runs through `active` to `completed`.
+Then the old home comes back and becomes the standby. A crash can land in
+each, on each node that has a part in it:
+
+- **`standby-crash-waiting` and `standby-crash-activating`.** The standby's
+  Bun dies while the leader waits, and again the moment the record
+  appears, mid-activation. The activation is built to finish after a crash
+  from its receipt, and a new home never starts on an empty volume; this is
+  where that gets tested with a real process and real Btrfs.
+- **`leader-crash-waiting`.** A leader change mid-failover: the leader's
+  Bun dies 100 seconds into the wait, 20 seconds before it would have
+  decided. Spike F1's m4 says a new leader must not trust a silence it
+  didn't see, so the check is a number: the failover must come at least
+  `failover_after` after the crash. A leader that carried the old count
+  over would decide within seconds.
+- **`leader-crash-committing`.** The leader dies the moment its entry is in
+  the log, before it learns the outcome. The next leader reads the entry and
+  writes no second one: the scenario counts the app's failover records.
+- **`new-home-crash-serving` and `old-home-crash-rejoining`.** After the
+  decision, the crash moves to the nodes doing the work: the new home once
+  it serves, and the old home while it's being made the standby again.
+- **`home-returns-waiting` and `home-returns-committing`.** The home comes
+  back 30 seconds into the wait, when nothing should fail over, and again
+  the instant the failover commits, when its placement checkpoint still
+  names it and it must not start the app.
+- **`zombie-partitioned` and `zombie-hung-bun`.** The home is cut off with
+  its container running, once with its Bun alive and once with its Bun hung
+  as well. Here the ledger earns its keep: the old home's own copy, read
+  from its disk while it's still cut off and again from the copy it keeps
+  aside, must hold no write later than 60 seconds after the cut. The lease
+  ran from a renewal sent before the cut, so that's its longest life.
+- **`late-grant`.** Spike F1's m3. The home's renewals are held back
+  1.5 seconds, Bun is frozen, and `ss` is asked whether Bun's connection to
+  the leader has sent data more recently than it received any: if so, a
+  request was in flight when it froze, and its answer is now sitting in
+  the socket. Bun stays frozen through the whole failover and wakes the
+  moment the record appears, before it can have heard of the new placement.
+  The answer it reads first was sent more than two minutes ago. Because the
+  lease runs from the send, that grant has already expired, and nothing
+  restarts. `ss` can't tell a renewal from any other request, and tokio may
+  poll the request's two-second timeout before the answer, so the record
+  says whether a request was caught in flight, and the deterministic half
+  of the check is a unit test on the product's own book and owner,
+  `a_grant_that_lands_after_the_whole_silence_starts_nothing`.
+
+Every scenario that fails over is then judged the way the soak's lane
+judges one, by the same function: served again within its bound, the loss
+by the ledger within `max_loss` and within what the record names, every line
+written before the cut present on the new home, no write in a copy kept
+aside after the decision, and the old home the standby again. On top of
+that, exactly one node writes at the end (read from the ledgers' newest
+lines, not from the reports, because a partitioned node's last report still
+says `running`), exactly one failover per loss, and the fault landed where
+its scenario says. A crash meant for the activation that found the record
+already `completed` missed its phase, and fails rather than passing a test
+it never ran.
+
+### What it found
+
+Its first power-off found a bug in the harness, not the product, and it
+was in the soak's lane too. The old home came back from the power cut and
+its Bun wouldn't start: `cannot retire artifacts for
+default__failover-ledger-0: Read-only file system`. The Btrfs loop file
+had been mounted read-only. systemd had started the mount from
+`/etc/fstab` before it remounted the root filesystem read-write, and
+`mount -o loop` on a file it can't open for writing quietly makes a
+read-only loop device. The kernel logged nothing wrong, because nothing
+was. One more option, `x-systemd.after=systemd-remount-fs.service`, fixed
+both lanes, and a test keeps it there.
+
+Its second scenario explained a number. With the home off and the
+standby's Bun killed as well, only one of three council voters is left, so
+the leader can't prove it leads and steps down. The next leader counts
+`failover_after` from its own takeover, exactly as spike F1 asks, and the
+app served again after 210 seconds instead of 135. That's the price of a
+three-node cluster losing two Buns at once, and it's within the bound.
+
+The third scenario found a product bug, on both platforms
+([#3341](https://github.com/reliaburger/reliaburger/issues/3341)). The
+scenarios run back to back, so by then the app had failed over from node 1
+to node 3, back to node 1, and now to node 3 again. Node 3 never started it.
+Its log said why, in two lines that took a while to connect:
+
+```text
+moves: default/failover-ledger-0 can't start here yet: the standby's cut it failed over to isn't live (/data's copy from cut g1-1 isn't in place)
+orchestrator: deploy of failover-ledger/default failed: volume /data already exists with size none, so it can't take size 128Mi
+```
+
+`g1-1` was the first failover's cut. The council tells a target about a
+move past activation for as long as the replica is placed on it, so the
+copy is always switched in before the replica starts. That's right for
+one move. With the replica back on node 3, node 3 heard of both failovers.
+The first one's staged copy was long gone, its switch failed, and the guard
+did what it's built to do and left the replica out of that pass. Then the
+third failover, later in the same loop, looked for the app's spec in that
+pass to size its volume, found nothing, and made the copy live with no size.
+Every deploy after that refused it. Nothing was lost and nothing wrote
+twice: the app simply stayed down until the failover was held for recovery.
+
+The fix is two conditions. A target hears only of a replica's latest move
+that wasn't cancelled, because a later one has taken the replica on since
+(a cancelled one never did, so it doesn't count). And a failover's
+activation waits for a pass that carries the app's spec, rather than record
+a volume it can't size. A unit test pins each, and neither needed a crash:
+the crash only happened to land on the third failover. That's why the
+profile chains its scenarios on one cluster rather than building a fresh
+one for each. A clean cluster for every scenario would have tested twelve
+first failovers.
+
+The review of that fix found the same mistake on the other end, and it was
+worse ([#3345](https://github.com/reliaburger/reliaburger/issues/3345)). A
+source also hears of a move after it ends, so it can label its old copy as
+the move's tombstone. It heard of every such move, for good. When a replica
+left a node and came back, and the first move's tombstone was gone (a cold
+move's expires after a day, and an operator can delete a failover's), the
+next pass found no tombstone, took the copy at the live path for the old
+one and renamed it aside. That copy was the live one, freshly switched in by
+the move back. The app kept writing into the renamed directory, which the
+node would age and delete. This had been possible for cold moves since
+0.4.1. Now the council stops telling a source about a move away once a
+later move has brought the replica back to it, and the node's guard also
+skips such a move itself, in case a leader's state lags. Our first fix went
+further, and only told a source about the replica's latest move; the
+re-review caught that it was too much. A replica that fails over from a to
+b and then moves on to c still owes a its failover: when a comes back, it
+must fence the replica and set its diverged copy aside, and it can only do
+that if it hears of the move. "Superseded" means "came back here", not
+"moved again". The test runs the outgoing pass on a node that a cold
+move, and then a failover, brought the replica back to, and checks the live
+copy is still there with its writes.
+
+### Twelve out of twelve, twice
+
+With the fix, the whole profile passed on both platforms on 29 December
+2026, against development binaries from the train: on the Mac, where the
+quickstart's VMs run under Apple's Virtualization framework, and on Linux,
+where they run under QEMU with KVM (inside a Lima VM, with nested
+virtualisation). Each run took about 40 minutes. The numbers agree to
+within a few seconds:
+
+| Scenario | Served again (Mac / Linux) | What else it showed |
+|---|---|---|
+| `power-off` | 134 s / 133 s | 6 s of writes lost by the ledger; the record's bound says 59 s |
+| `standby-crash-waiting` | 211 s / 213 s | the lost quorum restarts the count |
+| `standby-crash-activating` | 157 s / 160 s | the crash landed in `activation-authorised` both times |
+| `leader-crash-waiting` | 252 s / 251 s | decided 147 s after the old leader died: no inherited silence |
+| `leader-crash-committing` | 160 s / 158 s | one failover record, not two |
+| `new-home-crash-serving` | 134 s / 133 s | the app kept running through its Bun's restart |
+| `old-home-crash-rejoining` | 131 s / 129 s | killed while `seeding`; current again afterwards |
+| `home-returns-waiting` | 39 s / 51 s | nothing failed over |
+| `home-returns-committing` | 129 s / 133 s | the old home's new boot never wrote a line |
+| `zombie-partitioned` | 134 s / 133 s | the zombie's last write 47 s / 49 s after the cut |
+| `zombie-hung-bun` | 131 s / 132 s | 43 s / 40 s, with Bun frozen throughout |
+| `late-grant` | 134 s / 136 s | 49 s / 45 s; a request was caught in flight both times |
+
+The zombie's numbers are the ones the writer lease exists for. Its last
+renewal was sent at most 10 seconds before the cut, so its lease ran out
+at most 60 seconds after it, and its owner stopped the app 10 seconds
+before that: between 40 and 50 seconds after the cut, every time, with
+Bun alive, hung or frozen. The leader decided at 127 to 129 seconds. Over a
+minute separates the last write of the old home from the first of the new
+one, and the ledger shows it.
+
+Two scenarios needed a second try at their timing, not at the product. On
+Linux, `relish local start` had waited for the old home's API for so long
+that the old home was already the standby again when the scenario went to
+crash it, so `old-home-crash-rejoining` now starts the VM with `limactl
+start` and watches the guest for the copy it sets aside, which is the first
+sign that it has heard of the failover. And a scenario that misses its
+phase fails rather than passes, which is how we noticed.
+
+The review that found #3345 also tightened the profile's own claims. "Never
+two writers" had rested on the serving copy's ledger and on what the old home
+set aside after the decision. Now every scenario reads every copy of the
+volume on both nodes that can run the app, joins each writer's run across
+the copies it appears in, and fails if any two runs overlap in time. By the
+last scenario each node holds six copies, the history of every failover so
+far, and on the Linux run after the fix none overlapped: 12 of 12 again.

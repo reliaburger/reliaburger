@@ -6840,15 +6840,6 @@ async fn a_joining_node_answers_503_not_404_until_its_routes_arrive() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut arrived = false;
     while tokio::time::Instant::now() < deadline {
-        // Read the table before asking, so an answer given while the route
-        // was there is never mistaken for one given before it arrived.
-        let had_route = n3
-            ._wired
-            .routing_table
-            .read()
-            .await
-            .lookup("joined.local", "/")
-            .is_some();
         let Ok(response) = client
             .get(format!("http://127.0.0.1:{http_port}/"))
             .header("host", "joined.local")
@@ -6862,6 +6853,17 @@ async fn a_joining_node_answers_503_not_404_until_its_routes_arrive() {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        // Read the table after the answer: if the route still isn't there,
+        // the answer was certainly given before it arrived. Read before
+        // asking, a route landing mid-request was counted as "before" and
+        // its 502 failed the test (29 Dec 2026).
+        let had_route = n3
+            ._wired
+            .routing_table
+            .read()
+            .await
+            .lookup("joined.local", "/")
+            .is_some();
         answers.push((response.status().as_u16(), retry_after));
         if had_route {
             arrived = true;

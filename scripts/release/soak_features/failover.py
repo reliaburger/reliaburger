@@ -90,15 +90,18 @@ def tombstone_problems(tombstones, decided):
     return problems
 
 
-def slot_problems(record):
-    """Everything wrong with one failover the lane made, as sentences."""
+def slot_problems(record, app="soak-standby", serve_bound=SERVE_BOUND, lost="lost power"):
+    """Everything wrong with one failover the lane made, as sentences. The
+    failover-recovery profile (failover_recovery.py) judges its own
+    failovers with this too, for its own app, and with a longer bound where
+    its fault restarts the leader's wait."""
     problems = []
     move = record.get("move")
     serving = record.get("serving_after")
     if serving is None:
-        problems.append(f"soak-standby wasn't serving again {SERVE_BOUND} s after {record.get('from')} lost power")
-    elif serving > SERVE_BOUND:
-        problems.append(f"soak-standby served again after {serving} s, over the {SERVE_BOUND} s bound")
+        problems.append(f"{app} wasn't serving again {serve_bound} s after {record.get('from')} {lost}")
+    elif serving > serve_bound:
+        problems.append(f"{app} served again after {serving} s, over the {serve_bound} s bound")
     if not isinstance(move, dict):
         problems.append("no failover record names the app")
         return problems
