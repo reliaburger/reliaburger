@@ -406,13 +406,6 @@ the helper's log. The exec's answer now reads the last line of that log
 and says `exec command never started: ...`, so the next refusal of this
 kind names itself.
 
-The same rehearsal showed one more line, once, at start: `the runtime role
-has no bound command`. A lease extension reached an instance between its
-create and its start, before its owner existed. The start takes its lease
-from the book, which had applied the extension before the push went out,
-so nothing was lost. Now an extension skips instances that haven't started
-yet, while a revoke still goes to every instance.
-
 ### Bun: a book, and a gate
 
 Bun keeps its leases in a `LeaseBook`: for each standby-protected replica
