@@ -399,7 +399,7 @@ promises more, each with its issue.
 - [x] **0.2.4: extension points.** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.2.4)
   on 30 October 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/19),
-  [research](plans/2026-10-19-research-extension-points.md),
+  [research](plans/archive/2026-10-19-research-extension-points.md),
   [plan](plans/archive/2026-10-23-plan-0.2.4.md)). One missing
   feature shouldn't rule Reliaburger out, and the answer isn't CRDs or
   webhooks. Policies stored in the council (CEL deny, warn and audit,
@@ -680,7 +680,7 @@ promises more, each with its issue.
 - [x] **0.4.0: "The front door".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.0)
   on 18 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/13)). ACME certificates for the ingress ([#1667](https://github.com/reliaburger/reliaburger/issues/1667),
-  [plan](plans/2026-11-06-plan-f08-acme.md)), an ingress address that fails
+  [plan](plans/archive/2026-11-06-plan-f08-acme.md)), an ingress address that fails
   over between nodes on bare metal ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)), and TCP and exec health checks
   with startup, readiness and restart told apart ([#634](https://github.com/reliaburger/reliaburger/issues/634)). Exit
   test: on three bare-metal nodes with no load balancer, a public hostname
@@ -706,7 +706,7 @@ promises more, each with its issue.
 - [x] **0.4.1: "Planned maintenance".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1)
   on 25 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/7),
-  [plan](plans/2026-12-06-plan-0.4.1.md),
+  [plan](plans/archive/2026-12-06-plan-0.4.1.md),
   [review](plans/2026-11-19-review-0.4.x.md),
   [move plan](plans/2026-10-09-plan-container-migration.md)). Take a node down
   without taking its apps down: one cordon record ([#2106](https://github.com/reliaburger/reliaburger/issues/2106)), `relish cordon`,

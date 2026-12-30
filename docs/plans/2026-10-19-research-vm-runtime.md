@@ -416,7 +416,7 @@ The milestones and issues created from this plan on 19 October 2026. #367 (F10, 
 
 ## Sources
 
-Reliaburger (read on `origin/main` at `ef971e6a`): `docs/roadmap.md`, `docs/plans/2026-10-09-plan-container-migration.md`, `docs/plans/2026-09-28-research-container-migration.md`, `docs/plans/2026-10-19-research-extension-points.md`, `docs/design/agent-bun.md`, `docs/design/discovery-onion.md`, `docs/design/scheduler-meat.md`, `docs/design/security-sesame.md`, `docs/design/chaos-smoker.md`, `docs/manual/05_chaos.md`, `docs/manual/11_images-and-volumes.md`, `docs/book/STYLE.md`, `src/grill/mod.rs`, `src/grill/mixed.rs`, `src/grill/apple.rs`, `src/grill/records.rs`, `src/grill/process_owner.rs`, `src/grill/runc/owned.rs`, `src/bin/bun.rs`, `src/config/app.rs`, `src/config/job.rs`, `src/config/node.rs`, `src/meat/filter.rs`, `src/meat/cluster_state.rs`, `Makefile`, `examples/phase-1/container-volumes.toml`.
+Reliaburger (read on `origin/main` at `ef971e6a`): `docs/roadmap.md`, `docs/plans/2026-10-09-plan-container-migration.md`, `docs/plans/2026-09-28-research-container-migration.md`, `docs/plans/archive/2026-10-19-research-extension-points.md`, `docs/design/agent-bun.md`, `docs/design/discovery-onion.md`, `docs/design/scheduler-meat.md`, `docs/design/security-sesame.md`, `docs/design/chaos-smoker.md`, `docs/manual/05_chaos.md`, `docs/manual/11_images-and-volumes.md`, `docs/book/STYLE.md`, `src/grill/mod.rs`, `src/grill/mixed.rs`, `src/grill/apple.rs`, `src/grill/records.rs`, `src/grill/process_owner.rs`, `src/grill/runc/owned.rs`, `src/bin/bun.rs`, `src/config/app.rs`, `src/config/job.rs`, `src/config/node.rs`, `src/meat/filter.rs`, `src/meat/cluster_state.rs`, `Makefile`, `examples/phase-1/container-volumes.toml`.
 
 External:
 
