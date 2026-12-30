@@ -659,7 +659,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 self.converged_rollouts = rollouts;
             }
             AgentCommand::PushWriterLeases { pushes } => {
-                self.push_writer_leases(pushes);
+                self.push_writer_leases(pushes).await;
             }
             AgentCommand::DesiredApps { response } => {
                 let mut apps = self
