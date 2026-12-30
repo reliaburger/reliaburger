@@ -2538,7 +2538,7 @@ mod tests {
             tmp.path(),
             &id,
             &format!(
-                "image = \"{}\"\ncommand = [\"/bin/sh\", \"-c\", \"sleep 600\", \"{app}-marker\"]",
+                "image = \"{}\"\ncommand = [\"/bin/sh\", \"-c\", \"while :; do sleep 0.1; done\", \"{app}-marker\"]",
                 crate::testkit::PINNED_TEST_WORKLOAD_IMAGE
             ),
         );
@@ -2573,6 +2573,7 @@ mod tests {
         let sent = (now + 13_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
         let expires = book().grant(&replica, 0, sent).unwrap().expires_ns;
         grill.start(&id).await.unwrap();
+        assert!(!processes_marked(&format!("{app}-marker")).is_empty());
         all_gone_before(&format!("{app}-marker"), expires).await;
         // Its launcher retires once the owner has reaped the workload.
         let retired = tokio::time::timeout(std::time::Duration::from_secs(10), async {
