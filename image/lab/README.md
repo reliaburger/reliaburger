@@ -247,7 +247,7 @@ A step that couldn't run stops the lane and leaves no marker. A check that ran a
 
 ### The 0.4.2 exit test
 
-0.4.2's exit test (#2114) cuts the power to the node running a PostgreSQL with a standby, and checks that it serves again from the standby within its window, that it lost no more than its `max_loss`, that the old node comes back as the standby, and that a second writer never ran. [`hardware/exit-test-0.4.2.md`](hardware/exit-test-0.4.2.md) is its run sheet, with [`hardware/workloads/exit-test.toml`](hardware/workloads/exit-test.toml). It also pulls a running home's cable, restores from an archive onto another node and rehearses the archive. It's a draft that has never been run, and it runs by hand after `claim`: its steps move into `run-lab.sh` once they've passed once.
+0.4.2's exit test (#2114) cuts the power to the node running a PostgreSQL with a standby, and checks that it serves again from the standby within its window, that it lost no more than its `max_loss`, that it has a standby with a current copy again while the old node comes back without starting it, and that a second writer never ran. [`hardware/exit-test-0.4.2.md`](hardware/exit-test-0.4.2.md) is its run sheet, with [`hardware/workloads/exit-test.toml`](hardware/workloads/exit-test.toml). It also pulls a running home's cable, restores from an archive onto another node and rehearses the archive. It was rehearsed once on the QEMU lab (29 December 2026) and hasn't been run on the Wyses, and it runs by hand after `claim`: its steps move into `run-lab.sh` once they've passed once.
 
 ### Bun upgrades on the lab
 

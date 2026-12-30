@@ -301,7 +301,11 @@ fi
 case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)
         q="$(brew --prefix)/share/qemu"
-        cp "$q/edk2-arm-vars.fd" "$work/vars.fd"
+        # Homebrew's QEMU 11 ships the variables template as
+        # edk2-aarch64-vars.fd, older ones as edk2-arm-vars.fd.
+        vars="$q/edk2-aarch64-vars.fd"
+        [ -f "$vars" ] || vars="$q/edk2-arm-vars.fd"
+        cp "$vars" "$work/vars.fd"
         chmod u+w "$work/vars.fd"
         machine=(qemu-system-aarch64 -machine virt -accel hvf -cpu host
             -drive "if=pflash,format=raw,readonly=on,file=$q/edk2-aarch64-code.fd")

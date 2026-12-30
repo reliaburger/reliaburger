@@ -1,5 +1,5 @@
-# The 0.4.2 exit test's workloads (draft of 28 December 2026, never applied;
-# see ../exit-test-0.4.2.md).
+# The 0.4.2 exit test's workloads (28 December 2026; applied once, on the QEMU
+# lab's rehearsal of 29 December; see ../exit-test-0.4.2.md).
 #
 # ex-db: the plan's "unreplicated PostgreSQL" with a standby. The laptop
 # writes one numbered row a second through `relish exec` and records each
