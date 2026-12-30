@@ -145,6 +145,14 @@ impl Execution {
         launch.spec.process.args = command.clone();
         launch.spec.process.env.clear();
         launch.spec.port_mapping = None;
+        // An exec lives and dies with its workload (#3347). Its command runs
+        // inside the workload, so whatever fences the workload fences it:
+        // under a writer lease (#2114) this owner stops the workload before
+        // the lease runs out and then cancels every exec, and a container's
+        // guardian empties the container's cgroup, which `runc exec` puts
+        // the command in. The helper holds no lease of its own, so a record
+        // that said it ran under one would only make its owner refuse it.
+        launch.spec.writer_lease = false;
         // An exec runs inside its workload, as `docker exec` does, so it
         // gets the workload's complete recorded environment: Bun's
         // allowlisted variables plus the workload's own. The gate clears
@@ -338,7 +346,7 @@ impl Execution {
             // left to say. No code means a signal killed the command.
             let mut response = match record.phase {
                 OwnerPhase::Retired { exit_code } => serde_json::json!({"exit_code": exit_code}),
-                _ => serde_json::json!({"error": "exec command was interrupted"}),
+                _ => serde_json::json!({"error": unfinished(&self.directory, &record)}),
             };
             with_start_failure(&mut response, start_failure)?;
             return self.queue_reply(with_missed_exit(response, &self.directory));
@@ -347,7 +355,7 @@ impl Execution {
             OwnerPhase::Retired {
                 exit_code: Some(exit_code),
             } => self.read_output().map(|output| (output, exit_code)),
-            _ => Err(io::Error::other("exec command was interrupted")),
+            _ => Err(io::Error::other(unfinished(&self.directory, &record))),
         } {
             Ok((output, exit_code)) => {
                 serde_json::json!({"output": output, "exit_code": exit_code})
@@ -410,6 +418,42 @@ impl Drop for Execution {
 
 /// Add `start_failure` to an answer that carries an exit code, when the
 /// command never started. An error answer stays as it is.
+/// Why an exec ended without an exit code. A helper whose owner refused it
+/// before starting the command (#3347) is `Cancelled` with no gate report,
+/// and the owner's last words in its log say why: the caller hears that,
+/// not just that its command was interrupted.
+fn unfinished(directory: &Path, record: &OwnerRecord) -> String {
+    const INTERRUPTED: &str = "exec command was interrupted";
+    if !matches!(record.phase, OwnerPhase::Cancelled) || record.gate.is_some() {
+        return INTERRUPTED.to_string();
+    }
+    match owner_last_words(directory) {
+        Some(reason) => format!("exec command never started: {reason}"),
+        None => INTERRUPTED.to_string(),
+    }
+}
+
+/// The last line of a helper's `owner.log`, without the `Error: ` its
+/// `main` puts before a failure, read from at most its last 4 KiB.
+fn owner_last_words(directory: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL: u64 = 4096;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(directory.join("owner.log"))
+        .ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    let line = line.trim();
+    Some(line.strip_prefix("Error: ").unwrap_or(line).to_string())
+}
+
 fn with_start_failure(
     response: &mut serde_json::Value,
     start_failure: Option<crate::grill::StartFailure>,
@@ -742,6 +786,35 @@ mod tests {
         assert_eq!(marked[RUNC_MISSED_EXIT], true);
         assert_eq!(marked["exit_code"], 0);
         assert_eq!(marked["output"], "PONG\n");
+    }
+
+    /// #3347: a helper its owner refused before starting the command
+    /// answers with the owner's reason, not just "interrupted".
+    #[test]
+    fn a_refused_exec_says_why_it_never_started() {
+        let directory = tempfile::tempdir().unwrap();
+        let cancelled = helper_record(&["echo", "hi"], OwnerPhase::Cancelled);
+        assert_eq!(
+            unfinished(directory.path(), &cancelled),
+            "exec command was interrupted"
+        );
+        std::fs::write(
+            directory.path().join("owner.log"),
+            "Error: this workload runs under a writer lease, and none was granted\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unfinished(directory.path(), &cancelled),
+            "exec command never started: this workload runs under a writer lease, and none \
+             was granted"
+        );
+        // A command that ran and died by a signal was interrupted, whatever
+        // the log says.
+        let killed = helper_record(&["sleep", "30"], OwnerPhase::Retired { exit_code: None });
+        assert_eq!(
+            unfinished(directory.path(), &killed),
+            "exec command was interrupted"
+        );
     }
 
     /// A helper directory under `parent` holding `record`, as `launch`
