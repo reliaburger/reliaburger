@@ -1,13 +1,15 @@
 # The 0.4.2 exit test on real machines (run sheet)
 
-**Written 28 December 2026 and rehearsed once on the QEMU lab on 29
-December** (three aarch64 nodes, the train with #3331, image 2026.53.1053).
-**It has not been run on the Wyses.** The rehearsal passed every limit
-below and corrected this sheet; what it found in the product is listed under
-[What the QEMU rehearsal found](#what-the-qemu-rehearsal-found), and two of
-those change how the steps are typed until their fixes are on the build.
-Check each command against `relish manual` on the build under test, and
-correct this sheet again from the first run on real machines.
+**Written 28 December 2026 and rehearsed twice on the QEMU lab** (three
+aarch64 nodes): on 29 December on the train with #3331 (image
+2026.53.1053), and on 30 December on the frozen train at b19c6b325 (image
+2026.53.1081), as the steps are written here. **It has not been run on the
+Wyses.** Both rehearsals passed every limit below. The first corrected this
+sheet and found five bugs; the second ran with their fixes and needed none
+of the first's workarounds. Both are under [What the QEMU rehearsals
+found](#what-the-qemu-rehearsals-found). Check each command against `relish
+manual` on the build under test, and correct this sheet again from the
+first run on real machines.
 
 It runs after `run-lab.sh`'s `claim` step, from the lab folder, beside the
 [hardware lane](../README.md#9-the-hardware-lane). Once it has passed by
@@ -52,9 +54,11 @@ the QEMU lab first: the same steps, with the differences marked.
   it: standby copies (#3259, #3268, #3288, #3298), the writer lease (#3263,
   #3277, #3291, #3293), failover (#3292), restore (#3265, #3311),
   rehearsals (#3278), file owners kept across a move and a failover (#3332,
-  #3333), no empty volume in place of a moved one (#3322) and the restore
-  that waits out the lease (#3331). Write down which of these the build
-  has: a step that depends on one that's missing is marked.
+  #3333), no empty volume in place of a moved one (#3322), the restore
+  that waits out the lease (#3331) and the first rehearsal's fixes (#3354,
+  #3357, #3358). The frozen train at b19c6b325 has them all. On an older
+  build, `relish exec` into these apps fails (#3347) and steps 6 and 7 need
+  `--archive` (#3350).
 - **relish** from the same commit, with the admin token the claim leaves.
   Steps 2 and 5 take a node away: if `relish` talks to that node, point it
   at another one first (`RELIABURGER_ENDPOINT=https://<address>:9117`), or
@@ -112,13 +116,6 @@ Stop here unless all of these hold:
 Whether every node can hold a writer lease (#3284: rootful runc) shows in
 no command's output. Step 1 is the check: an app that is refused, or never
 gets a standby, is the finding. Record it and stop.
-
-**Until #3347's fix is on the build, `relish exec` into an app with a
-standby fails** (`exec command was interrupted`), and every `relish exec
-ex-db` and `relish exec ex-ledger` below fails with it. The rehearsal ran
-the same commands on the app's node instead, as root:
-`runc --root /var/lib/reliaburger/data/instances/runc/state exec
-default__ex-db-0 psql …`. A record made that way says so.
 
 ## 1. Deploy and let the standbys settle (10 min)
 
@@ -228,8 +225,7 @@ the standby again only in a cluster with no third node that can take it.
 - `relish volumes` lists HOME's old copy kept aside
   (`<volume>.move-tombstone-<id>-e<epoch>`). A failover's old copy may hold
   the rows the failover lost, so nothing removes it but `relish volumes
-  delete` (the note under `relish volumes` says the node removes it after a
-  day; for a failover it doesn't, #3353).
+  delete`, and the note under `relish volumes` says so.
 
 ## 4. No second writer, from the data (5 min)
 
@@ -261,7 +257,9 @@ Step 5 is the case where it could.
 
 This is the case the writer lease exists for: the home is alive, its app is
 writing, and the cluster can't reach it. Use `ex-ledger`'s current home
-(**LHOME**); `ex-db` stays where it is.
+(**LHOME**). If `ex-db` runs there too (it does when step 2 failed it over
+onto `ex-ledger`'s home), it fails over with it, and the writer log shows a
+second run of `fail` lines: read its time to serve as in step 2.
 
 ```sh
 echo "$(now) CABLE OUT LHOME=<name>" | tee $E/50-cable-out.txt
@@ -293,16 +291,18 @@ S <address of LHOME> 'find /var/lib/reliaburger -path "*ex-ledger*" -name ledger
   `50-cable-out.txt`; the rehearsal saw 40);
 - its last line is timed **before** the first line the new home wrote. This
   is the test: an overlap is a second writer, and fails the release;
-- LHOME stopped the app with no cluster to tell it to. Its journal has no
-  line for that at the time (#3352): the evidence is the ledger's last
-  line, and the node's `restart … has no writer lease to start under`
-  events in `relish timeline --app ex-ledger` from a few seconds later;
+- LHOME stopped the app with no cluster to tell it to, and its journal
+  says so at that moment: `writer lease on default__ex-ledger-0 runs out in
+  10 s and no leader has renewed it, so its owner stops it now`. `relish
+  timeline --app ex-ledger` has the same line as a `stop` event, and one
+  more `stop` with the decision `restart.awaits_writer_lease`;
 - with the cable back, LHOME doesn't start the app (`moves: fenced … it
   stops here`). It becomes the standby only if no third node took that
   over meanwhile;
-- `relish wtf` then calls both apps a `crashloop` and suggests a rollback,
-  counting the starts LHOME was refused while cut off (#3351). The apps are
-  healthy on their new home; don't roll back.
+- `relish wtf` shows no `crashloop` for either app. It may warn
+  `standby_stale` for a few minutes while the new standby takes its first
+  copy (about ten minutes in the second rehearsal); it must clear by
+  itself.
 
 ## 6. Restore from an archive onto another node (10 min)
 
@@ -312,14 +312,9 @@ the same `AWS_*` settings as the nodes. The snapshot has to reach the bucket
 before the restore: the node uploads on its next sweep, so wait up to
 `interval_secs` for the list to show the `exit-042` row. Read the row count
 when the snapshot is taken, not after that wait: the writer is still
-running, and the archive holds what was there at the snapshot.
-
-**Until #3350's fix is on the build, name the archive.** After a failover
-the schedule also archives each kept-aside copy as if it were a volume of
-the app, and a restore or a rehearsal without `--archive` then refuses (`no
-snapshot in the store has a readable archive for every volume`). `<KEY>` is
-the MANIFEST column of the `exit-042` row (`relish snapshot list … -o json`
-gives it whole).
+running. With no `--archive`, the restore takes the newest archive in the
+store, which is `exit-042` or a scheduled one taken after it. To restore
+`exit-042` itself, add `--archive <KEY>`, the MANIFEST column of its row.
 
 ```sh
 ./relish snapshot create ex-db --volume /var/lib/postgresql/data --name exit-042 2>&1 | tee $E/60-snapshot.txt
@@ -328,7 +323,7 @@ until ./relish snapshot list ex-db --from <URL> | grep -q exit-042; do sleep 10;
 ./relish snapshot list ex-db --from <URL> 2>&1 | tee -a $E/60-snapshot.txt
 kill $(cat $E/.writer.pid)                                                      # the writer, by its PID
 ./relish stop ex-db 2>&1 | tee $E/62-restore.txt
-./relish snapshot restore ex-db --from <URL> --to <THIRD> --archive <KEY> 2>&1 | tee -a $E/62-restore.txt
+./relish snapshot restore ex-db --from <URL> --to <THIRD> 2>&1 | tee -a $E/62-restore.txt
 until ./relish move status | grep -q 'archive -> .*completed'; do sleep 5; done
 ./relish apply -f $E/ex.toml --wait 2>&1 | tee -a $E/62-restore.txt
 ./relish exec ex-db -- psql -U postgres -tAc 'select count(*), max(n) from t' | tee $E/63-rows-after.txt
@@ -337,17 +332,17 @@ until ./relish move status | grep -q 'archive -> .*completed'; do sleep 5; done
 
 **Read off:** the restore completes with the app still stopped (`relish move
 status` says to apply it again), and the apply starts it on THIRD; the row
-count is the archive's (`61-rows-before.txt`, give or take the row being
-written at the snapshot: rows written after it are not in the archive); the
-old home's volume is
-kept aside, not deleted; the standby seeds a whole new copy of the restored
+count is the restored archive's: at least `61-rows-before.txt`, and no more
+than the writer's last `ack` (the restore's output names the archive it
+took; rows written after that archive are not in it); the old home's volume
+is kept aside, not deleted; the standby seeds a whole new copy of the restored
 volume and `inspect` says so. The app was stopped and its home alive, so
 this restore waits for no lease.
 
 ## 7. Rehearse the archive (5 min)
 
 ```sh
-./relish snapshot rehearse ex-db --from <URL> --archive <KEY> --validate sh -c 'for i in $(seq 1 30); do pg_isready -U postgres && exit 0; sleep 1; done; exit 1' 2>&1 | tee $E/70-rehearse.txt
+./relish snapshot rehearse ex-db --from <URL> --validate sh -c 'for i in $(seq 1 30); do pg_isready -U postgres && exit 0; sleep 1; done; exit 1' 2>&1 | tee $E/70-rehearse.txt
 { ./relish volumes; ./relish apps; ./relish wtf; ./relish snapshot rehearsals ex-db; } 2>&1 | tee $E/71-after-rehearse.txt
 ```
 
@@ -362,7 +357,7 @@ PostgreSQL has finished its crash recovery: a bare `pg_isready` fails with
 
 ```sh
 ./relish delete ex-db; ./relish delete ex-ledger
-# then every volume `relish volumes` still lists: each app's last volume and one kept-aside copy per move (five in the rehearsal)
+# then every volume `relish volumes` still lists: each app's last volume and one kept-aside copy per move (five and six in the rehearsals)
 ./relish volumes delete ex-db <VOLUME> -n default --node <NODE> --yes     # --yes: it asks, and refuses without a terminal
 { ./relish volumes; ./relish nodes; ./relish wtf; } 2>&1 | tee $E/80-clean.txt
 ```
@@ -380,32 +375,44 @@ the measured value, plus:
 - anything `relish wtf` said that wasn't expected;
 - what wasn't run, and why.
 
-## What the QEMU rehearsal found
+## What the QEMU rehearsals found
 
-Run on 29 December 2026 on the QEMU lab: three aarch64 nodes, image
-2026.53.1053 (the train with #3331), HOME the leader in both cuts. The
-database's rows were written and read with `runc exec` on the node, because
-of the first finding.
+Both ran on the QEMU lab with three aarch64 nodes, and in both HOME was the
+leader at each cut. The first, on 29 December 2026 on image 2026.53.1053
+(the train with #3331), wrote and read the database's rows with `runc exec`
+on the node and named the archive, because of its first two findings. The
+second, on 30 December on image 2026.53.1081 (the frozen train at
+b19c6b325), ran the steps as written here.
 
-| What | Measured | Limit |
-|---|---|---|
-| Serving again after the power cut | 148 s | 300 s |
-| Rows lost (`ex-db`; the copy was 1m 12s old at the cut) | 59 | 300 |
-| Cut-off home's last write after the cable came out | 40 s | 60 s |
-| Between the cut-off home's last write and the new home's first | 98 s, no overlap | no overlap |
-| Lines lost (`ex-ledger`) | 94 | 120 |
-| Restore of the stopped app onto another node | about 20 s, the archive's rows | none stated |
-| Rehearsal | passed, nothing left behind | passes |
+| What | 29 December | 30 December | Limit |
+|---|---|---|---|
+| Serving again after the power cut | 148 s | 140 s | 300 s |
+| Rows lost (`ex-db`) | 59 (copy 1m 12s old at the cut) | 38 (copy 45s old) | 300 |
+| Cut-off home's last write after the cable came out | 40 s | 45 s | 60 s |
+| Between the cut-off home's last write and the new home's first | 98 s, no overlap | 86 s, no overlap | no overlap |
+| Lines lost (`ex-ledger`) | 94 | 98 | 120 |
+| Restore of the stopped app onto another node | about 20 s, the archive's rows | under 30 s, the newest archive's rows | none stated |
+| Rehearsal | passed, nothing left behind | passed, nothing left behind | passes |
 
-What it found in the product:
+In the second, the cut-off node ran `ex-db` as well as `ex-ledger`: the
+database served again 132 s after the link went down.
 
-- `relish exec` into an app with a standby fails (#3347).
-- After a failover, a restore or a rehearsal needs `--archive` (#3350).
-- `relish wtf` calls the failed-over apps a crash loop (#3351).
-- The cut-off home's journal has no line for its lease stopping the app
+What the first found in the product, all fixed on the build the second ran:
+
+- `relish exec` into an app with a standby failed (#3347).
+- After a failover, a restore or a rehearsal needed `--archive` (#3350).
+- `relish wtf` called the failed-over apps a crash loop (#3351).
+- The cut-off home's journal had no line for its lease stopping the app
   (#3352).
-- `relish volumes` says a failover's kept-aside copy goes after a day
+- `relish volumes` said a failover's kept-aside copy goes after a day
   (#3353).
+
+The second confirmed each fix and found no new bug. Two things it saw that
+a reader of the record should expect: `relish wtf` warned `standby_stale`
+for both apps for about ten minutes after the second failover, then cleared;
+and seconds after the power cut the new leader's journal said `ex-db`
+`won't fail over by itself: lab-2 hasn't said it can stop the app`, two
+minutes before it failed the app over as it should.
 
 ## What this doesn't cover
 
