@@ -105,6 +105,7 @@ impl MoveGuard {
     /// diagnostics `relish wtf` reads.
     pub fn reporting_as(mut self, node: &str) -> Self {
         self.node = Some(node.to_string());
+        crate::moves::tombstones::record_held(node, &self.tombstones);
         self
     }
 
@@ -721,14 +722,16 @@ impl MoveGuard {
     async fn note_tombstones(&mut self, order: &MoveOrder) {
         let mut changed = false;
         for volume in &order.volumes {
-            changed |= self
-                .tombstones
-                .note(crate::moves::tombstones::Tombstone::set_aside(
-                    order.replica.clone(),
-                    order.id,
-                    order.epoch,
-                    volume.clone(),
-                ));
+            let mut tombstone = crate::moves::tombstones::Tombstone::set_aside(
+                order.replica.clone(),
+                order.id,
+                order.epoch,
+                volume.clone(),
+            );
+            // `relish volumes` says when a tombstone goes, which depends on
+            // what set it aside (#3353).
+            tombstone.failover = order.failover_cut.is_some();
+            changed |= self.tombstones.note(tombstone);
         }
         // A failover's old copy may hold the writes the failover lost: it's
         // kept until an operator removes it (#2114, decided question 8).
@@ -775,6 +778,9 @@ impl MoveGuard {
     }
 
     async fn save_tombstones(&self) {
+        if let Some(node) = &self.node {
+            crate::moves::tombstones::record_held(node, &self.tombstones);
+        }
         let Some(path) = self.tombstones_path.clone() else {
             return;
         };
@@ -2573,6 +2579,53 @@ mod tests {
             assert_eq!(guard.tombstones.is_empty(), removed, "{}", tombstone.id);
             assert_eq!(asked.load(Ordering::Relaxed), u64::from(removed));
         }
+    }
+
+    /// #3353: the ledger notes which tombstones a failover set aside, and
+    /// the node's volume listing hears of it: a failover's is kept until an
+    /// operator removes it, a cold move's goes a day after the move.
+    #[tokio::test]
+    async fn a_failovers_tombstone_is_noted_as_the_failovers() {
+        let node = "failover-tombstone-node";
+        let mut guard = MoveGuard::default().reporting_as(node);
+        let moved = order(4, MovePhase::Completed);
+        let mut failed_over = order(5, MovePhase::Completed);
+        failed_over.failover_cut = Some(crate::standby::StandbyCut {
+            name: "g1-2".into(),
+            sequence: 2,
+            taken_at_unix_ms: 1_000,
+            recorded_at_unix_ms: 1_000,
+            epoch: 2,
+            bytes: 1,
+            volume_ids: [("/data".to_string(), "vol-a".to_string())].into(),
+        });
+        guard.note_tombstones(&moved).await;
+        guard.note_tombstones(&failed_over).await;
+        let origins: Vec<_> = guard
+            .tombstones
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry.completed,
+                    crate::moves::tombstones::origin_of(
+                        node,
+                        "default",
+                        "web",
+                        &entry.mount_path(),
+                    ),
+                )
+            })
+            .collect();
+        use crate::moves::tombstones::TombstoneOrigin;
+        assert_eq!(
+            origins,
+            [
+                (MoveId(4), true, Some(TombstoneOrigin::Move)),
+                (MoveId(5), false, Some(TombstoneOrigin::Failover)),
+            ]
+        );
     }
 
     /// The day starts when the leader lists the move as completed, and is

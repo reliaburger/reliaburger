@@ -253,6 +253,12 @@
   },
   {
     "source": "src/grill/snapshot.rs",
+    "function": "btrfs_snapshot_of_an_app_leaves_its_tombstones_out",
+    "binary": "reliaburger",
+    "test": "grill::snapshot::tests::btrfs_snapshot_of_an_app_leaves_its_tombstones_out"
+  },
+  {
+    "source": "src/grill/snapshot.rs",
     "function": "btrfs_restore_recovers_from_a_crash_at_every_step",
     "binary": "reliaburger",
     "test": "grill::snapshot::tests::btrfs_restore_recovers_from_a_crash_at_every_step"
@@ -274,6 +280,12 @@
     "function": "btrfs_archive_round_trip_keeps_modes",
     "binary": "reliaburger",
     "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_sweep_uploads_the_volume_and_not_its_tombstone"
   },
   {
     "source": "src/bun/snapshot_worker.rs",

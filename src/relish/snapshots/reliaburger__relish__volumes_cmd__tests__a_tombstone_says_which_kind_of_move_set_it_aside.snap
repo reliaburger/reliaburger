@@ -1,0 +1,14 @@
+---
+source: src/relish/volumes_cmd.rs
+expression: "render_volumes(&VolumeListing { volumes: rows, unanswered: Vec::new(), })"
+---
+NODE    NAMESPACE  APP  VOLUME                      DISK     STATE
+node-1  prod       db   /data                       3.0 GiB  in use
+node-1  prod       db   /data.move-tombstone-m4-e1  3.0 GiB  tombstone
+node-1  prod       db   /data.move-tombstone-m5-e2  3.0 GiB  tombstone
+node-1  prod       db   /data.move-tombstone-m6-e3  3.0 GiB  tombstone
+
+prod/db /data.move-tombstone-m4-e1 on node-1: the old copy of /data that failover m4 set aside on this node; it's kept until you remove it with `relish volumes delete`, since it may hold the writes the failover lost (`relish move status m4`)
+prod/db /data.move-tombstone-m5-e2 on node-1: the old copy of /data that move m5 set aside on this node; the node removes it a day after the move completed, and keeps it until you remove it if the move didn't complete, since it may be the only good copy (`relish move status m5`)
+prod/db /data.move-tombstone-m6-e3 on node-1: the old copy of /data that move m6 set aside on this node; after a cold move the node removes it a day after the move completed, and it keeps it until you remove it if the move didn't complete or was a failover, since it may be the only good copy or hold the writes a failover lost (`relish move status m6`)
+remove one with `relish volumes delete APP VOLUME -n NAMESPACE --node NODE`; the data is gone for good

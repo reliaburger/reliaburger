@@ -1643,14 +1643,26 @@ async fn export_archive(
     seal: &std::sync::Arc<reliaburger::grill::archive::ArchiveSeal>,
     files: &[(&str, &[u8])],
 ) -> String {
+    export_archive_of(store, node, seal, "/data", 1000, files).await
+}
+
+/// [`export_archive`] for any volume path, taken at `secs`.
+async fn export_archive_of(
+    store: &std::path::Path,
+    node: &str,
+    seal: &std::sync::Arc<reliaburger::grill::archive::ArchiveSeal>,
+    volume_path: &str,
+    secs: u64,
+    files: &[(&str, &[u8])],
+) -> String {
     let source = tempfile::tempdir().unwrap();
     let meta = reliaburger::grill::snapshot::SnapshotMeta {
         schema: reliaburger::grill::snapshot::SNAPSHOT_META_SCHEMA,
         namespace: "default".into(),
         app: "db".into(),
-        volume_path: "/data".into(),
-        name: "1000".into(),
-        created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+        volume_path: volume_path.into(),
+        name: secs.to_string(),
+        created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
         size_bytes: 0,
         exports: Vec::new(),
     };
@@ -1688,7 +1700,10 @@ async fn export_archive(
 /// move's staging, activation switches it in and makes the target the
 /// app's home, the app stays stopped until it's applied again and then
 /// starts there on the archive's data, and the old home keeps its copy as
-/// a tombstone.
+/// a tombstone. #3350: the store also holds a newer archive of a tombstone
+/// (as an older build's schedule uploaded after a failover), and the
+/// restore, with no `--archive`, picks the archive of the volume the app
+/// declares, through `relish`'s own path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
@@ -1733,18 +1748,25 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     )
     .await;
     let target = if home == "r1" { "r2" } else { "r1" };
-    let command = reliaburger::moves::RestoreCommand {
-        app: "db".into(),
-        namespace: "default".into(),
-        from: format!("file://{}", store.path().display()),
-        archives: vec![reliaburger::moves::RestoreChoice {
-            volume: "/data".into(),
-            manifest,
-        }],
-        to: Some(target.into()),
+    export_archive_of(
+        store.path(),
+        target,
+        &seal,
+        "/data.move-tombstone-m1-e0",
+        2000,
+        &[("rows", b"the tombstone\n")],
+    )
+    .await;
+    let from = format!("file://{}", store.path().display());
+    let request = reliaburger::relish::commands::RestoreFromStore {
+        app: "db",
+        namespace: "default",
+        from: &from,
+        archives: &[],
+        to: Some(target),
         node_is_off: None,
     };
-    let refused = n1.client.restore_request(&command).await;
+    let refused = reliaburger::relish::commands::restore_from_store(&n1.client, &request).await;
     assert!(
         refused
             .as_ref()
@@ -1765,12 +1787,17 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(stopped, "db never stopped");
-    let record = n1
-        .client
-        .restore_request(&command)
+    let record = reliaburger::relish::commands::restore_from_store(&n1.client, &request)
         .await
         .expect("restore accepted");
     assert!(record.is_restore(), "{record:?}");
+    let restored: Vec<_> = record
+        .restore
+        .iter()
+        .flat_map(|source| &source.archives)
+        .map(|archive| (archive.volume.as_str(), archive.manifest.as_str()))
+        .collect();
+    assert_eq!(restored, [("/data", manifest.as_str())]);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         let live = nodes_with_live(&nodes, "db").await;

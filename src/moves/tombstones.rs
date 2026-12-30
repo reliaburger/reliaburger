@@ -17,8 +17,10 @@
 //! JSON file in the node's state directory, written whole through a synced
 //! temporary file and a rename, like the move fence.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +59,12 @@ pub struct Tombstone {
     /// (T2).
     #[serde(default)]
     pub retained_ms: u64,
+    /// A failover set it aside, rather than a cold move or a restore. A
+    /// failover's old copy may hold the writes the failover lost, so its
+    /// day never starts: it's kept until an operator removes it (#2114,
+    /// #3353).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failover: bool,
 }
 
 impl Tombstone {
@@ -70,6 +78,16 @@ impl Tombstone {
             volume,
             completed: false,
             retained_ms: 0,
+            failover: false,
+        }
+    }
+
+    /// Which kind of move set it aside.
+    pub fn origin(&self) -> TombstoneOrigin {
+        if self.failover {
+            TombstoneOrigin::Failover
+        } else {
+            TombstoneOrigin::Move
         }
     }
 
@@ -86,6 +104,57 @@ impl Tombstone {
             && self.epoch == other.epoch
             && self.volume == other.volume
     }
+}
+
+/// What set a tombstone aside, which decides when it goes (#3353).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TombstoneOrigin {
+    /// A cold move or a restore: the node removes it a day after the move
+    /// completed, and keeps it if the move didn't complete.
+    Move,
+    /// A failover: kept until an operator removes it, since it may hold the
+    /// writes the failover lost.
+    Failover,
+}
+
+/// Every node's tombstones, as its move guard last recorded them, so the
+/// node's `GET /v1/volumes` can say what set each one aside. Keyed by node
+/// name: a test process runs several nodes.
+static HELD: LazyLock<Mutex<BTreeMap<String, Vec<Tombstone>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn held() -> MutexGuard<'static, BTreeMap<String, Vec<Tombstone>>> {
+    // Short synchronous critical sections only, never held across an
+    // await: a std mutex is the simplest lock for a plain map.
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Record `node`'s tombstones, replacing what it recorded before.
+pub fn record_held(node: &str, ledger: &TombstoneLedger) {
+    let mut held = held();
+    if ledger.is_empty() {
+        held.remove(node);
+    } else {
+        held.insert(node.to_string(), ledger.entries.clone());
+    }
+}
+
+/// What set aside the tombstone at `mount_path` of `namespace/app` on
+/// `node`, if its ledger holds it; `None` for any other volume, or before
+/// the node has read its ledger.
+pub fn origin_of(
+    node: &str,
+    namespace: &str,
+    app: &str,
+    mount_path: &str,
+) -> Option<TombstoneOrigin> {
+    held().get(node)?.iter().find_map(|entry| {
+        (entry.replica.app.namespace == namespace
+            && entry.replica.app.name == app
+            && entry.mount_path() == mount_path)
+            .then(|| entry.origin())
+    })
 }
 
 /// What a tombstone's mount path says: the volume it was, and the move
@@ -253,6 +322,47 @@ mod tests {
             2,
             "/data".into(),
         )
+    }
+
+    /// #3353: the node says what set each tombstone aside, from its
+    /// ledger, so `relish volumes` can say when it goes. A ledger written
+    /// before the field reads as a move's.
+    #[test]
+    fn the_ledger_says_which_tombstones_a_failover_set_aside() {
+        let mut ledger = TombstoneLedger::default();
+        ledger.note(tombstone(4));
+        let mut failover = tombstone(5);
+        failover.failover = true;
+        ledger.note(failover);
+        record_held("tombstone-origin-node", &ledger);
+        let origin = |path: &str| origin_of("tombstone-origin-node", "default", "db", path);
+        assert_eq!(
+            origin("/data.move-tombstone-m4-e2"),
+            Some(TombstoneOrigin::Move)
+        );
+        assert_eq!(
+            origin("/data.move-tombstone-m5-e2"),
+            Some(TombstoneOrigin::Failover)
+        );
+        assert_eq!(origin("/data"), None);
+        assert_eq!(
+            origin_of(
+                "another-node",
+                "default",
+                "db",
+                "/data.move-tombstone-m5-e2"
+            ),
+            None
+        );
+        record_held("tombstone-origin-node", &TombstoneLedger::default());
+        assert_eq!(origin("/data.move-tombstone-m5-e2"), None);
+
+        let old: Tombstone = serde_json::from_str(
+            r#"{"replica":{"app":{"name":"db","namespace":"default"},"ordinal":0},
+                "id":4,"epoch":2,"volume":"/data"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.origin(), TombstoneOrigin::Move);
     }
 
     #[test]
