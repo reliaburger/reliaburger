@@ -607,11 +607,11 @@ In progress. A volume app survives losing its node: a standby copy of the volume
 
 [Milestone](https://github.com/reliaburger/reliaburger/milestone/22)
 
-**0.4.3: Plug into what you have**
+**0.4.3: Verdicts in a second**
 
-Planned. Connect to the tools a team already runs: OpenTelemetry export, Alertmanager-compatible webhooks, a Prometheus endpoint and remote-write, your own alert rules, and OIDC login for people.
+Planned. A deploy says whether it worked as soon as the cluster knows, and names a failing health check while it's failing. After it: changes the cluster checks and can undo, then a private copy of a namespace to try one in.
 
-[Milestone](https://github.com/reliaburger/reliaburger/milestone/18)
+[Milestone](https://github.com/reliaburger/reliaburger/milestone/41)
 
 THE EVIDENCE
 

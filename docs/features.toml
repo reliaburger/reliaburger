@@ -43,14 +43,15 @@ review = "docs/qualification/2026-12-25-features-review.md"
 "0.4.0" = 13
 "0.4.1" = 7
 "0.4.2" = 22
-"0.4.3" = 18
-"0.4.4" = 20
-"0.4.5" = 21
-"0.5.0" = 14
-"0.6.0" = 23
-"0.7.0" = 24
-"0.7.1" = 25
-"0.8.0" = 26
+"0.4.3" = 41
+"0.4.4" = 42
+"0.4.5" = 43
+"0.4.6" = 20
+"0.4.7" = 18
+"1.1.0" = 23
+"1.2.0" = 24
+"1.2.1" = 25
+"1.3.0" = 26
 "Later" = 9
 
 # --- Getting a cluster -------------------------------------------------------
@@ -330,7 +331,7 @@ name = "Cordon, drain and moving workloads"
 status = "beta"
 since = "0.4.1"
 summary = "`relish cordon`, `drain` and `uncordon` take a node out for maintenance: a drain starts each restartable replica's replacement elsewhere before it stops the old one, and with `--move-volumes` moves apps with a managed volume cold. `relish move` moves one replica to a node you name."
-restrictions = "A drain moves a volume app only with `--move-volumes`, and cold: the replica is stopped for the length of its copy, with nothing copied ahead (#3149). A replica no other node can take (it needs labels only its node has, the others have no room, or they're cordoned) keeps running and holds the drain until its timeout, and `relish drain status` lists it as moving; `relish uncordon`, a placement change or `relish drain --force` ends it. An OS rollout drains each node before its reboot but doesn't move volumes: it reboots them in place (#661). A drain by policy, without the flag, is not built (#659). Daemon copies and host-path apps stay on the node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658)."
+restrictions = "A drain moves a volume app only with `--move-volumes`, and cold: the replica is stopped for the length of its copy, with nothing copied ahead (#3149). A replica no other node can take (it needs labels only its node has, the others have no room, or they're cordoned) keeps running and holds the drain until its timeout, and `relish drain status` lists it as moving; `relish uncordon`, a placement change or `relish drain --force` ends it. An OS rollout drains each node before its reboot but doesn't move volumes: it reboots them in place (#661). A drain by policy, without the flag, is not built (#659). Daemon copies and host-path apps stay on the node. Keeping memory across a move is planned for VM apps only, after 1.0.0; container checkpoints by CRIU are in Later (#658)."
 issues = [658, 659, 661, 3149]
 docs = ["docs/manual/12_operations.md#taking-a-node-out-of-service"]
 evidence = "Shipped in 0.4.1 (#2106, #656, #657). Unit and property tests of the fencing, three-node cluster tests, and the drain and cold-move exit tests in `make test-cluster` and `make test-linux`. `scripts/release/qualify-drain.sh` on a three-node quickstart cluster (qualification/2026-12-19-drain-exit-test.md). On three Wyse 3040s, on a train build on 24 December 2026, an OS rollout drained each node before its reboot with the replicated app never below its six replicas in any poll, and three cold moves of volume apps lost no acknowledged write (qualification/2026-12-24-wyse-3040-os-rollout-drain.md, 2026-12-24-wyse-3040-cold-moves.md; that run didn't measure \"never two copies\" directly). The release soak has a drain lane from 0.4.1 (scripts/release/soak_features/, drain), on probation: it drains a node of restartable apps, never volume apps. It failed in every soak of the 0.4.1 gate: 1 of 3 drains in the V02 fast tier, 1 of 3 in the jobs fast tier and 2 of 6 in the 8-hour jobs final, each one \"work still moving after 600 s\" with no app below its ready count, which is #3218; the slowest drain that finished took 37, 41 and 46 s (qualification/2026-12-25-v0.4.1-release-closure.md, 'Probation'). The candidate's own fast tiers matched: 3 drains, 1 failed, slowest 40 s, in the V02 fast tier, and 3 drains, 1 failed, slowest 49 s, in the jobs fast tier (qualification/2026-12-25-v0.4.1-sustained-v02-fast.md, 2026-12-25-v0.4.1-jobs-fast.md). Beta, not Ready: the lane failed on probation, #3218 is open, and the feature is new in this release."
@@ -348,12 +349,12 @@ evidence = "Built on the 0.4.2 train (#631), not released yet. Unit tests of #63
 [[group.feature]]
 name = "Apps as virtual machines"
 status = "planned"
-milestone = "0.4.4"
+milestone = "0.4.6"
 summary = "`runtime = \"vm\"` runs an app as a Linux VM on Cloud Hypervisor, from the same OCI image."
 restrictions = "Needs KVM on the host."
 issues = [1156, 1158]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.4.4 and 0.4.5; milestone 0.4.4."
+evidence = "Roadmap 0.4.6; milestone 0.4.6."
 
 # --- Batch jobs --------------------------------------------------------------
 
@@ -425,42 +426,42 @@ evidence = "#641 in Later; manual 14 says resident inference workers are a separ
 [[group.feature]]
 name = "GPUs"
 status = "planned"
-milestone = "0.6.0"
+milestone = "1.1.0"
 summary = "Per-device GPU placement for apps and jobs, CDI injection, GPU health and `relish gpus`."
 restrictions = "Today a GPU request above zero is refused."
 issues = [359, 1204, 1205]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.6.0; milestone 0.6.0."
+evidence = "Roadmap 1.1.0; milestone 1.1.0."
 
 [[group.feature]]
 name = "Serving LLMs"
 status = "planned"
-milestone = "0.7.0"
+milestone = "1.2.0"
 summary = "From a model name to an OpenAI-compatible endpoint, with weights in Pickle and inference-aware routing."
 restrictions = ""
 issues = [1221, 1216]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.7.0; milestone 0.7.0."
+evidence = "Roadmap 1.2.0; milestone 1.2.0."
 
 [[group.feature]]
 name = "Multi-node groups"
 status = "planned"
-milestone = "0.8.0"
+milestone = "1.3.0"
 summary = "Multi-node work placed all-or-nothing, with ranks, roles, hot spares and checkpoint-aware restarts."
 restrictions = ""
 issues = [1223]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.8.0; milestone 0.8.0."
+evidence = "Roadmap 1.3.0; milestone 1.3.0."
 
 [[group.feature]]
 name = "Job dependencies, queues and fair share"
 status = "planned"
 milestone = "Later"
-summary = "Jobs that wait for jobs (0.9.0 on the roadmap), and weighted fair-share queues with preemption (0.10.0)."
-restrictions = "Neither has a milestone yet: the maintainer revisits both after 0.8.0 ships. Arbitrary task dependency graphs aren't supported today."
+summary = "Jobs that wait for jobs (Pipelines on the roadmap), and weighted fair-share queues with preemption (Fair share)."
+restrictions = "Neither has a milestone yet: the maintainer revisits both after 1.3.0 ships. Arbitrary task dependency graphs aren't supported today."
 issues = [1238]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.9.0 and 0.10.0 ('no milestone yet'); #1238 in Later."
+evidence = "Roadmap 'Pipelines' and 'Fair share' (no milestone yet); #1238 in Later."
 
 # --- Networking and service discovery ----------------------------------------
 
