@@ -2914,7 +2914,8 @@ enum SnapshotAction {
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
         /// Snapshot one volume (container mount path, e.g. /data);
-        /// omitted = every provisioned volume.
+        /// omitted = every volume of the app (never a copy a move kept
+        /// aside, such as a tombstone).
         #[arg(long)]
         volume: Option<String>,
         /// Custom snapshot name (default: unix-seconds timestamp).

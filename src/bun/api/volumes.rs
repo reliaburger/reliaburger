@@ -38,18 +38,25 @@ pub(super) async fn volumes_handler(
         Ok(volumes) => volumes,
         Err(response) => return response,
     };
+    let node = local_node_name(&state);
     let volumes = volumes
         .into_iter()
         .filter(|volume| {
             crate::sesame::auth::authorize_scoped(auth.as_deref(), &volume.app, &volume.namespace)
                 .is_ok()
         })
+        .map(|mut volume| {
+            // What set a tombstone aside decides when it goes (#3353).
+            volume.tombstone = crate::moves::tombstones::origin_of(
+                &node,
+                &volume.namespace,
+                &volume.app,
+                &volume.path,
+            );
+            volume
+        })
         .collect();
-    Json(NodeVolumes {
-        node: local_node_name(&state),
-        volumes,
-    })
-    .into_response()
+    Json(NodeVolumes { node, volumes }).into_response()
 }
 
 /// Which volume to remove, and on which node, as the query names them.
