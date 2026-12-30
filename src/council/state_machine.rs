@@ -629,7 +629,12 @@ impl StateMachineInner {
         {
             let replica = record.replica.clone();
             let source = record.source.clone();
-            if self.placed_on(&replica).as_ref() != Some(&source) {
+            // A restore activates for a stopped app too, which nothing
+            // places (#2115); never over a placement on another node.
+            let placed = self.placed_on(&replica);
+            let restore_may =
+                record.is_restore() && placed.as_ref().is_none_or(|node| node == &source);
+            if !restore_may && placed.as_ref() != Some(&source) {
                 return Some(CouncilResponse::Refused {
                     reason: format!(
                         "{replica} is no longer placed on {source}, so move {id} can't activate"
@@ -681,6 +686,74 @@ impl StateMachineInner {
             }
         }
         if let crate::moves::Applied::Activated { replica, target } = applied {
+            let mut placements = self
+                .state
+                .scheduling
+                .get(&replica.app)
+                .cloned()
+                .unwrap_or_default();
+            for placement in &mut placements {
+                if placement.ordinal == replica.ordinal {
+                    placement.node_id = target.clone();
+                }
+            }
+            // A restore leaves the app in the run state it had (#3265
+            // review): a stopped app stays stopped, and its home becomes the
+            // target, where the operator starts it again; a running one
+            // runs on the target, at the epoch activation handed it.
+            let restoring = self
+                .state
+                .moves
+                .latest_for(&replica)
+                .is_some_and(crate::moves::MoveRecord::is_restore);
+            if restoring && self.state.stopped_apps.contains(&replica.app) {
+                // A placement a stop hasn't cleared yet goes too: the
+                // stopped app runs nowhere until the operator starts it.
+                placements.retain(|placement| placement.ordinal != replica.ordinal);
+                self.write_scheduling_decision(&crate::meat::SchedulingDecision {
+                    app_id: replica.app.clone(),
+                    placements,
+                });
+                self.state
+                    .last_placed_nodes
+                    .insert(replica.app.clone(), vec![target.clone()]);
+                return None;
+            }
+            if restoring
+                && !placements
+                    .iter()
+                    .any(|placement| placement.ordinal == replica.ordinal)
+                && let Some(spec) = self.state.apps.get(&replica.app)
+            {
+                placements.push(crate::meat::types::Placement {
+                    node_id: target.clone(),
+                    resources: crate::meat::admission::app_requests(spec),
+                    ordinal: replica.ordinal,
+                });
+            }
+            self.write_scheduling_decision(&crate::meat::SchedulingDecision {
+                app_id: replica.app.clone(),
+                placements,
+            });
+        }
+        None
+    }
+
+    /// Apply a failover (#2114): the move and standby records, then the
+    /// replica's placement on its new home, in this one entry.
+    fn apply_failover(
+        &mut self,
+        change: &crate::standby::failover::FailoverChange,
+    ) -> Option<CouncilResponse> {
+        let applied = match crate::standby::failover::apply(&mut self.state, change) {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                return Some(CouncilResponse::Refused {
+                    reason: refusal.to_string(),
+                });
+            }
+        };
+        if let crate::standby::failover::FailoverApplied::Activated { replica, target } = applied {
             let mut placements = self
                 .state
                 .scheduling
@@ -1393,6 +1466,18 @@ impl StateMachineInner {
                         reason: "test lease namespace requires a leased app write".to_string(),
                     });
                 }
+                // Only a rehearsal's scratch copy, in a test lease's
+                // namespace, fills its volumes from archives (#632): on any
+                // other app it would write over a volume someone uses.
+                if spec.restore_from.is_some() {
+                    return Some(CouncilResponse::Refused {
+                        reason: format!(
+                            "app {app_id} has restore_from, which only a rehearsal's scratch \
+                             copy in a test lease may have; restore an app with `relish \
+                             snapshot restore --from`"
+                        ),
+                    });
+                }
                 if let Err(error) =
                     crate::testkit::lease::authorise_image_references(spec.image_references(), None)
                 {
@@ -1404,6 +1489,11 @@ impl StateMachineInner {
                     return Some(CouncilResponse::Refused { reason });
                 }
                 self.apply_app_spec(app_id, spec);
+            }
+            RaftRequest::VolumeHoldsReleased { pairs } => {
+                for pair in pairs {
+                    self.state.volume_holds.remove(pair);
+                }
             }
             RaftRequest::AppStop { app_id } => {
                 if self
@@ -1422,6 +1512,10 @@ impl StateMachineInner {
                     });
                 }
                 self.state.stopped_apps.insert(app_id.clone());
+                // A stop is the operator taking charge of the app, so it
+                // lifts a recovery's hold: the next apply starts it on
+                // whatever volume its node has, restored or empty (#3309).
+                self.state.volume_holds.retain(|(held, _)| held != app_id);
             }
             RaftRequest::AppDelete { app_id } => {
                 // A live lease's apps leave only through its cleanup, which
@@ -1881,6 +1975,14 @@ impl StateMachineInner {
                         .to_string(),
                     });
                 }
+                // Checked before the token is spent, so a refusal keeps it.
+                if self.state.security_state.next_serial
+                    >= crate::sesame::types::ORDINARY_SERIAL_LIMIT
+                {
+                    return Some(CouncilResponse::Refused {
+                        reason: crate::sesame::types::SerialSpaceExhausted.to_string(),
+                    });
+                }
                 let Some(token) = self
                     .state
                     .security_state
@@ -1893,8 +1995,14 @@ impl StateMachineInner {
                     });
                 };
                 token.consumed = true;
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
+                let serial = match self.state.security_state.next_serial() {
+                    Ok(serial) => serial.0,
+                    Err(exhausted) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: exhausted.to_string(),
+                        });
+                    }
+                };
                 crate::sesame::ca_rotation::record_node_leaf(
                     &mut self.state.security_state,
                     &node_id,
@@ -2009,9 +2117,12 @@ impl StateMachineInner {
             }
             RaftRequest::AllocateSerial => {
                 // Return the pre-increment value as this entry's serial.
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
-                return Some(CouncilResponse::SerialAllocated { serial });
+                return Some(match self.state.security_state.next_serial() {
+                    Ok(serial) => CouncilResponse::SerialAllocated { serial: serial.0 },
+                    Err(exhausted) => CouncilResponse::Refused {
+                        reason: exhausted.to_string(),
+                    },
+                });
             }
             RaftRequest::RotateSecretKey {
                 scope,
@@ -2356,6 +2467,15 @@ impl StateMachineInner {
             }
             RaftRequest::CouncilSize { voters } => {
                 self.state.council_size = Some(*voters);
+            }
+            RaftRequest::RecoveryGrantHoldServed { recovery_epoch } => {
+                if self
+                    .state
+                    .recovered_council
+                    .is_some_and(|recovered| recovered.recovery_epoch == *recovery_epoch)
+                {
+                    self.state.recovered_council = None;
+                }
             }
             RaftRequest::OsRolloutClear { rollout_id } => {
                 if let Some(active) = self.state.os_rollout.take() {
@@ -3207,6 +3327,12 @@ impl StateMachineInner {
                         reason: "app namespace does not match its lease".to_string(),
                     });
                 }
+                // A copy filled from archives is exactly the one the
+                // council built for a running rehearsal under this lease
+                // (#632).
+                if let Some(reason) = self.state.rehearsals.copy_refusal(lease_id, app_id, spec) {
+                    return Some(CouncilResponse::Refused { reason });
+                }
                 if let Err(error) = crate::testkit::lease::authorise_image_references(
                     spec.image_references(),
                     Some((lease, *observed_at_unix_ms)),
@@ -3598,8 +3724,14 @@ impl StateMachineInner {
                         .to_string(),
                     });
                 }
-                let serial = self.state.security_state.next_serial;
-                self.state.security_state.next_serial += 1;
+                let serial = match self.state.security_state.next_serial() {
+                    Ok(serial) => serial.0,
+                    Err(exhausted) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: exhausted.to_string(),
+                        });
+                    }
+                };
                 crate::sesame::ca_rotation::record_node_leaf(
                     &mut self.state.security_state,
                     node_id,
@@ -3858,6 +3990,29 @@ impl StateMachineInner {
             }
             RaftRequest::Move(change) => {
                 if let Some(refusal) = self.apply_move(change) {
+                    return Some(refusal);
+                }
+            }
+            RaftRequest::Rehearsal(record) => {
+                if let Err(reason) = self.apply_rehearsal(record) {
+                    return Some(CouncilResponse::Refused { reason });
+                }
+            }
+            RaftRequest::Standby(change) => {
+                let admission = crate::standby::StandbyAdmission::of(&self.state, change);
+                match self.state.standbys.apply(change, &admission) {
+                    // A cut of a volume made again in place: the record
+                    // keeps the note, and the standby hears the refusal.
+                    Err(refusal) | Ok(crate::standby::StandbyApplied::HeldBack(refusal)) => {
+                        return Some(CouncilResponse::Refused {
+                            reason: refusal.to_string(),
+                        });
+                    }
+                    Ok(_) => {}
+                }
+            }
+            RaftRequest::Failover(change) => {
+                if let Some(refusal) = self.apply_failover(change) {
                     return Some(refusal);
                 }
             }
@@ -4262,6 +4417,59 @@ impl StateMachineInner {
         )
     }
 
+    /// `Rehearsal`: record a recovery rehearsal's start or end (#632). It
+    /// starts under a live test lease whose namespace it names, for an app
+    /// the council holds; the record's own rules ([`crate::rehearsal`])
+    /// decide the rest.
+    fn apply_rehearsal(
+        &mut self,
+        record: &crate::rehearsal::RehearsalRecord,
+    ) -> Result<(), String> {
+        let app = record.app_id();
+        let known = self.state.rehearsals.get(&app, &record.id).is_some();
+        if !known {
+            if !self.state.apps.contains_key(&app) {
+                return Err(format!("app {app} doesn't exist"));
+            }
+            let leased = self
+                .state
+                .test_leases
+                .get(&record.lease_id)
+                .is_some_and(|lease| {
+                    lease.namespace == record.scratch_namespace
+                        && lease.state == crate::testkit::lease::TestLeaseState::Active
+                });
+            if !leased {
+                return Err(format!(
+                    "rehearsal {} names no live test lease for {}",
+                    record.id, record.scratch_namespace
+                ));
+            }
+            // One at a time per app: a second copy would double the load on
+            // the same archives for nothing. One whose lease is gone was
+            // abandoned and doesn't count.
+            let leases = &self.state.test_leases;
+            if let Some(other) = self
+                .state
+                .rehearsals
+                .by_app
+                .get(&app.to_string())
+                .into_iter()
+                .flatten()
+                .find(|other| {
+                    other.outcome == crate::rehearsal::Outcome::Running
+                        && leases.contains_key(&other.lease_id)
+                })
+            {
+                return Err(format!(
+                    "app {app} is already being rehearsed (rehearsal {}); wait for it to end",
+                    other.id
+                ));
+            }
+        }
+        self.state.rehearsals.record(record.clone())
+    }
+
     /// Whether a live test lease owns `namespace`.
     fn namespace_is_leased(&self, namespace: &str) -> bool {
         self.state
@@ -4286,12 +4494,26 @@ impl StateMachineInner {
         self.state.apps.remove(app_id);
         self.state.declared_apps.remove(app_id);
         self.state.stopped_apps.remove(app_id);
+        self.state.rehearsals.forget(app_id);
+        self.state.volume_holds.retain(|(held, _)| held != app_id);
         self.state.rollouts.remove(app_id);
         self.state.scheduling.remove(app_id);
         self.state.last_placed_nodes.remove(app_id);
         self.state.quota_blocked.remove(app_id);
         self.state.unschedulable.remove(app_id);
         self.state.gitops_owned.apps.remove(app_id);
+        // Its standby goes with it (#2114); the generation counter doesn't,
+        // so a re-created app's standby never takes a cut reported for this
+        // one.
+        self.state.standbys.forget(app_id);
+        // Its moves go too, a failover's included (re-check of #3292): their
+        // orders would otherwise outlive the app, and a node that a new app
+        // of the same name lands on would make the old app's copy its
+        // volume. The replicas' epochs stay, so they're never used again.
+        self.state
+            .moves
+            .records
+            .retain(|_, record| &record.replica.app != app_id);
         // A deleted app leaves no baseline for an override to sit
         // above; drop it so a re-created app of the same name starts
         // from its own spec, not a ghost override (DEP8).
@@ -4327,6 +4549,11 @@ impl StateMachineInner {
             }
             _ => spec,
         };
+        // A spec without `[standby]` has none (#2114): forget the record in
+        // the same entry, so no report for it lands in the meantime.
+        if spec.standby.is_none() {
+            self.state.standbys.forget(app_id);
+        }
         // A redeploy that changes the replica baseline invalidates any
         // autoscale override: the operator has re-declared the desired count.
         let baseline_changed = self
@@ -9755,6 +9982,45 @@ mod tests {
         assert_eq!(tokens[0].token_hash, [0xBB; 32]);
     }
 
+    /// Recovery identities take their serials from `[2^62, 2^63)` (#3308),
+    /// so the council refuses to hand out a serial there: a CRL entry that
+    /// records a spent recovery identity can never revoke a real leaf.
+    #[test]
+    fn serial_allocation_stops_below_the_recovery_serial_range() {
+        let mut inner = StateMachineInner::default();
+        inner.state.security_state.next_serial = 1 << 62;
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::AllocateSerial),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::AllocateNodeSerial {
+                node_id: "node-01".into()
+            }),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        inner.apply_request(&RaftRequest::CreateJoinToken(
+            crate::sesame::types::JoinToken {
+                token_hash: [0xAB; 32],
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+                consumed: false,
+                attestation_mode: crate::sesame::types::AttestationMode::None,
+                node_id: "node-02".to_string(),
+            },
+        ));
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+                token_hash: [0xAB; 32],
+            }),
+            Some(CouncilResponse::Refused { .. })
+        ));
+        assert!(
+            !inner.state.security_state.join_tokens[0].consumed,
+            "a refused join keeps its token"
+        );
+        assert_eq!(inner.state.security_state.next_serial, 1 << 62);
+    }
+
     #[test]
     fn consume_join_token_for_issue_is_atomic_and_single_use() {
         // PKI5: one atomic entry consumes the token and allocates a serial.
@@ -11621,6 +11887,7 @@ mod tests {
             path: "/data".into(),
             source: None,
             size: None,
+            holds_devices: false,
         });
         inner.state.apps.insert(app.clone(), spec);
         inner.state.scheduling.insert(
@@ -13665,6 +13932,159 @@ mod tests {
                 Some((owned, 20))
             )
             .is_err()
+        );
+    }
+
+    fn rehearsal_record(lease: &str) -> crate::rehearsal::RehearsalRecord {
+        crate::rehearsal::RehearsalRecord {
+            id: "0a0b0c0d".into(),
+            namespace: "default".into(),
+            app: "db".into(),
+            lease_id: lease.into(),
+            scratch_namespace: format!("rbtest-{lease}"),
+            node: None,
+            requested_by: "ci".into(),
+            owner_id: "token:ci".into(),
+            lease_expires_at_unix_ms: 100,
+            copy_digest: crate::rehearsal::copy_digest(&copy_spec()),
+            started_at_unix_ms: 20,
+            finished_at_unix_ms: None,
+            from: "file:///store".into(),
+            archives: vec![crate::rehearsal::RehearsedArchive {
+                volume: "/data".into(),
+                manifest: "default/db/n1/data/manifests/1.json".into(),
+                taken_at_unix_ms: 5,
+            }],
+            validation: crate::rehearsal::Validation::Health,
+            outcome: crate::rehearsal::Outcome::Running,
+            timings: Default::default(),
+            cleanup: crate::rehearsal::Cleanup::Pending,
+            untested: Vec::new(),
+        }
+    }
+
+    fn copy_spec() -> AppSpec {
+        let mut spec: AppSpec =
+            toml::from_str("image = \"pg\"\n[[volumes]]\npath = \"/data\"\n").unwrap();
+        spec.restore_from = Some(crate::config::app::RestoreFrom {
+            from: "file:///store".into(),
+            namespace: "default".into(),
+            app: "db".into(),
+            archives: vec![crate::config::app::RestoreFromArchive {
+                volume: "/data".into(),
+                manifest: "default/db/n1/data/manifests/1.json".into(),
+            }],
+        });
+        spec
+    }
+
+    /// #632: `restore_from` never reaches an ordinary app, so no write can
+    /// fill a live volume from an archive through it.
+    #[test]
+    fn an_ordinary_app_may_not_carry_restore_from() {
+        let mut inner = StateMachineInner::default();
+        let result = inner.apply_request(&RaftRequest::AppSpec {
+            app_id: AppId::new("db", "default"),
+            spec: Box::new(copy_spec()),
+        });
+        assert!(
+            matches!(&result, Some(CouncilResponse::Refused { reason }) if reason.contains("restore_from")),
+            "{result:?}"
+        );
+    }
+
+    /// #632: a test lease's app carries `restore_from` only for a running
+    /// rehearsal under that lease, and a rehearsal starts only under a live
+    /// lease for an app the council holds.
+    #[test]
+    fn a_rehearsal_admits_its_scratch_copy_and_nothing_else() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&RaftRequest::TestLeaseCreate(test_lease("run1", 100)));
+        let copy = || RaftRequest::TestLeaseAppSpec {
+            lease_id: "run1".into(),
+            observed_at_unix_ms: 20,
+            app_id: AppId::new("db", "rbtest-run1"),
+            spec: Box::new(copy_spec()),
+        };
+        assert!(
+            matches!(
+                inner.apply_request(&copy()),
+                Some(CouncilResponse::Refused { .. })
+            ),
+            "a copy without a rehearsal"
+        );
+        let unknown_app =
+            inner.apply_request(&RaftRequest::Rehearsal(Box::new(rehearsal_record("run1"))));
+        assert!(
+            matches!(&unknown_app, Some(CouncilResponse::Refused { reason }) if reason.contains("doesn't exist")),
+            "{unknown_app:?}"
+        );
+        let mut production: AppSpec =
+            toml::from_str("image = \"pg\"\n[[volumes]]\npath = \"/data\"\n").unwrap();
+        production.replicas = crate::config::types::Replicas::Fixed(1);
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: AppId::new("db", "default"),
+                    spec: Box::new(production),
+                })
+                .is_none()
+        );
+        let no_lease =
+            inner.apply_request(&RaftRequest::Rehearsal(Box::new(rehearsal_record("run2"))));
+        assert!(
+            matches!(&no_lease, Some(CouncilResponse::Refused { reason }) if reason.contains("no live test lease")),
+            "{no_lease:?}"
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Rehearsal(Box::new(rehearsal_record("run1"))))
+                .is_none()
+        );
+        assert!(
+            inner.apply_request(&copy()).is_none(),
+            "the rehearsal's copy"
+        );
+        let mut altered = copy_spec();
+        altered.command = vec!["sh".into()];
+        let refused = inner.apply_request(&RaftRequest::TestLeaseAppSpec {
+            lease_id: "run1".into(),
+            observed_at_unix_ms: 20,
+            app_id: AppId::new("db", "rbtest-run1"),
+            spec: Box::new(altered),
+        });
+        assert!(
+            matches!(&refused, Some(CouncilResponse::Refused { reason }) if reason.contains("scratch copy")),
+            "an altered copy: {refused:?}"
+        );
+        inner.apply_request(&RaftRequest::TestLeaseCreate(test_lease("run3", 100)));
+        let mut second = rehearsal_record("run3");
+        second.id = "0e0e0e0e".into();
+        let twice = inner.apply_request(&RaftRequest::Rehearsal(Box::new(second)));
+        assert!(
+            matches!(&twice, Some(CouncilResponse::Refused { reason }) if reason.contains("already being rehearsed")),
+            "a second running rehearsal of one app: {twice:?}"
+        );
+        let mut ended = rehearsal_record("run1");
+        ended.outcome = crate::rehearsal::Outcome::Passed;
+        ended.finished_at_unix_ms = Some(30);
+        let unconfirmed = inner.apply_request(&RaftRequest::Rehearsal(Box::new(ended.clone())));
+        assert!(
+            matches!(unconfirmed, Some(CouncilResponse::Refused { .. })),
+            "a pass with its cleanup pending"
+        );
+        ended.cleanup = crate::rehearsal::Cleanup::Confirmed;
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Rehearsal(Box::new(ended)))
+                .is_none()
+        );
+        assert!(
+            matches!(
+                inner.apply_request(&copy()),
+                Some(CouncilResponse::Refused { .. })
+            ),
+            "a finished rehearsal admits no copy"
         );
     }
 
@@ -16440,6 +16860,28 @@ mod tests {
     /// A fixed state serialises to the same snapshot bytes, whatever the
     /// in-memory layout of `DesiredState` (#2435): sharing its collections
     /// behind `Arc` must not change the snapshot format.
+    /// #3285: every recovery records itself, so its leader holds writer
+    /// grants; the leader's note that it served the hold clears only that
+    /// recovery's record, and an ordinary state carries none.
+    #[test]
+    fn a_recovery_is_held_until_its_leader_says_the_hold_is_served() {
+        assert_eq!(DesiredState::default().recovered_council, None);
+        let mut state = DesiredState::default();
+        state.enter_recovery_epoch(4);
+        let recovered = state.recovered_council.expect("a recovery is recorded");
+        assert_eq!(recovered.recovery_epoch, 5);
+        assert!(recovered.at_unix_ms > 0);
+
+        let mut inner = StateMachineInner {
+            state,
+            ..StateMachineInner::default()
+        };
+        inner.apply_request(&RaftRequest::RecoveryGrantHoldServed { recovery_epoch: 4 });
+        assert_eq!(inner.state.recovered_council, Some(recovered));
+        inner.apply_request(&RaftRequest::RecoveryGrantHoldServed { recovery_epoch: 5 });
+        assert_eq!(inner.state.recovered_council, None);
+    }
+
     #[test]
     fn a_fixed_state_serialises_to_the_same_snapshot_bytes() {
         let mut inner = StateMachineInner::default();
@@ -16621,6 +17063,7 @@ mod tests {
             transport: crate::moves::VolumeTransport::NodeCertificates,
             at_unix_ms: 1,
             council_id: "c1".into(),
+            restore: None,
         }))
     }
 
@@ -16646,6 +17089,200 @@ mod tests {
             .find(|placement| placement.ordinal == ordinal)
             .map(|placement| placement.node_id.0.clone())
             .unwrap()
+    }
+
+    /// The standby-protected `db`, its replica on `home`.
+    fn standby_db(inner: &mut StateMachineInner, home: &str, standby: bool) -> AppId {
+        let db = AppId::new("db", "default");
+        let text = if standby {
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n[standby]\nmax_loss = '5m'\n"
+        } else {
+            "image = 'postgres:17'\n[[volumes]]\npath = '/data'\n"
+        };
+        let spec: AppSpec = toml::from_str(text).unwrap();
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: db.clone(),
+                    spec: Box::new(spec),
+                })
+                .is_none()
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                    app_id: db.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new(home),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }))
+                .is_none()
+        );
+        db
+    }
+
+    fn standby_assign(app: &AppId, home: &str, node: &str) -> RaftRequest {
+        RaftRequest::Standby(Box::new(crate::standby::StandbyChange::Assign {
+            app: app.clone(),
+            home: NodeId::new(home),
+            ordinal: 0,
+            epoch: 0,
+            node: NodeId::new(node),
+            fits: true,
+            base: None,
+            reason: None,
+            at_unix_ms: 1,
+        }))
+    }
+
+    fn standby_cut(app: &AppId, generation: u64, node: &str, sequence: u64) -> RaftRequest {
+        RaftRequest::Standby(Box::new(crate::standby::StandbyChange::Cut {
+            app: app.clone(),
+            generation,
+            node: NodeId::new(node),
+            cut: crate::standby::StandbyCut {
+                name: format!("g{generation}-{sequence}"),
+                sequence,
+                taken_at_unix_ms: 10,
+                recorded_at_unix_ms: 0,
+                epoch: 0,
+                bytes: 1,
+                volume_ids: Default::default(),
+            },
+            at_unix_ms: 20,
+        }))
+    }
+
+    /// Re-check of #3292, item 3: a failover's order outlives it, and its
+    /// new home makes the cut live on every pass it hears of it. Deleting
+    /// the app forgets its moves, failover included, so a new app of the
+    /// same name on that node is never given the old app's copy; the
+    /// replica's epochs stay, so they're never used again.
+    #[test]
+    fn deleting_an_app_forgets_its_failover_and_keeps_its_epochs() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        let failover = crate::standby::failover::FailoverChange {
+            app: db.clone(),
+            ordinal: 0,
+            from: NodeId::new("a"),
+            epoch: 0,
+            to: NodeId::new("b"),
+            generation: 1,
+            cut: "g1-1".into(),
+            automatic: false,
+            requested_by: "alice".into(),
+            home_dead_for_ms: None,
+            home_heard_unix_ms: Some(15),
+            at_unix_ms: 30,
+        };
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Failover(Box::new(failover)))
+                .is_none()
+        );
+        let (_, orders) = crate::moves::node_view(&inner.state, &NodeId::new("b"));
+        assert_eq!(orders.incoming.len(), 1);
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppDelete { app_id: db.clone() })
+                .is_none()
+        );
+        let replica = crate::moves::Replica {
+            app: db.clone(),
+            ordinal: 0,
+        };
+        assert!(inner.state.moves.latest_for(&replica).is_none());
+        assert_eq!(inner.state.moves.epoch(&replica), 1);
+        // Re-created on the failover's target: no order to make it live.
+        let again = standby_db(&mut inner, "b", true);
+        assert_eq!(again, db);
+        let (_, orders) = crate::moves::node_view(&inner.state, &NodeId::new("b"));
+        assert!(orders.incoming.is_empty(), "{orders:?}");
+        assert!(orders.outgoing.is_empty(), "{orders:?}");
+    }
+
+    /// #2114: the council admits a standby only for an app whose spec has
+    /// one, placed where the change says, and every replica that applies
+    /// the same log stores the same record.
+    #[test]
+    fn a_standby_is_assigned_only_to_an_app_that_declares_one() {
+        let log = |inner: &mut StateMachineInner| {
+            let plain = placed_web(inner, web_spec("web:v1"), &["a"]);
+            assert!(
+                refusal(inner.apply_request(&standby_assign(&plain, "a", "b")))
+                    .contains("has no [standby]")
+            );
+            let db = standby_db(inner, "a", true);
+            assert!(refusal(inner.apply_request(&standby_assign(&db, "c", "b"))).contains("not c"));
+            assert!(
+                inner
+                    .apply_request(&standby_assign(&db, "a", "b"))
+                    .is_none()
+            );
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            db
+        };
+        let mut first = StateMachineInner::default();
+        let mut second = StateMachineInner::default();
+        let db = log(&mut first);
+        log(&mut second);
+        let record = first.state.standbys.get(&db).unwrap();
+        assert_eq!(record.node, Some(NodeId::new("b")));
+        assert_eq!(record.generation, 1);
+        assert_eq!(first.state.standbys, second.state.standbys);
+        let json = serde_json::to_string(&first.state).unwrap();
+        let back: crate::council::types::DesiredState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.standbys, first.state.standbys);
+    }
+
+    /// Review of #3259: deleting the app, or applying it without
+    /// `[standby]`, forgets the record in the same entry, and a re-created
+    /// standby's generation is new, so a late cut from before lands nowhere.
+    #[test]
+    fn a_deleted_or_dropped_standby_is_forgotten_and_a_late_cut_lands_nowhere() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        standby_db(&mut inner, "a", false);
+        assert!(inner.state.standbys.get(&db).is_none());
+        standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        assert_eq!(inner.state.standbys.get(&db).unwrap().generation, 2);
+        assert!(
+            refusal(inner.apply_request(&standby_cut(&db, 1, "b", 1))).contains("generation 2")
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppDelete { app_id: db.clone() })
+                .is_none()
+        );
+        assert!(inner.state.standbys.get(&db).is_none());
+        standby_db(&mut inner, "a", true);
+        assert!(
+            inner
+                .apply_request(&standby_assign(&db, "a", "b"))
+                .is_none()
+        );
+        assert_eq!(inner.state.standbys.get(&db).unwrap().generation, 3);
+        assert!(inner.apply_request(&standby_cut(&db, 2, "b", 1)).is_some());
+        assert!(inner.state.standbys.get(&db).unwrap().last_cut.is_none());
     }
 
     #[test]
@@ -16682,6 +17319,497 @@ mod tests {
             ordinal: 1,
         };
         assert_eq!(inner.state.moves.epoch(&replica), 1);
+    }
+
+    fn restore_request(
+        app_id: &AppId,
+        source: &str,
+        target: &str,
+        volumes: &[&str],
+    ) -> RaftRequest {
+        restore_request_off(app_id, source, target, volumes, None)
+    }
+
+    /// A restore request; `home_off` is the operator's statement that a
+    /// node is powered off. Its transport is unauthenticated on purpose: a
+    /// restore pulls nothing from a node, so its admission reads none.
+    fn restore_request_off(
+        app_id: &AppId,
+        source: &str,
+        target: &str,
+        volumes: &[&str],
+        home_off: Option<&str>,
+    ) -> RaftRequest {
+        RaftRequest::Move(Box::new(crate::moves::MoveChange::Request {
+            replica: crate::moves::Replica {
+                app: app_id.clone(),
+                ordinal: 0,
+            },
+            source: NodeId::new(source),
+            target: NodeId::new(target),
+            mode: crate::moves::MoveMode::Restore,
+            requested_by: "alice".into(),
+            cause: crate::moves::MoveCause::Operator,
+            transport: crate::moves::VolumeTransport::Unauthenticated,
+            at_unix_ms: 1,
+            council_id: "c1".into(),
+            restore: Some(Box::new(crate::moves::RestoreSource {
+                from: "file:///backups".into(),
+                archives: volumes
+                    .iter()
+                    .map(|volume| crate::moves::RestoreArchive {
+                        volume: (*volume).into(),
+                        manifest: format!("default/db{volume}/manifests/1-x.json"),
+                        size_bytes: None,
+                    })
+                    .collect(),
+                failure: None,
+                home_off: home_off.map(str::to_string),
+                app_stopped: false,
+                writer_lease_until_unix_ms: None,
+            })),
+        }))
+    }
+
+    fn volume_db(inner: &mut StateMachineInner, node: &str) -> AppId {
+        let app_id = AppId::new("db", "default");
+        let spec: Box<AppSpec> =
+            Box::new(toml::from_str("image = \"db:v1\"\n[[volumes]]\npath = \"/data\"\n").unwrap());
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: app_id.clone(),
+                    spec,
+                })
+                .is_none()
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                    app_id: app_id.clone(),
+                    placements: vec![Placement {
+                        node_id: NodeId::new(node),
+                        resources: Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }))
+                .is_none()
+        );
+        app_id
+    }
+
+    /// #2115: a restore of a stopped app is admitted with no placement,
+    /// and activation moves the app's home to the target at a new epoch
+    /// while the app stays stopped (#3265 review): the operator starts it
+    /// there. The record says it was stopped.
+    #[test]
+    fn a_restore_of_a_stopped_app_moves_its_home_and_leaves_it_stopped() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = volume_db(&mut inner, "a");
+        let running = refusal(inner.apply_request(&restore_request(&app_id, "b", "c", &["/data"])));
+        assert!(running.contains("runs on a; stop it first"), "{running}");
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppStop {
+                    app_id: app_id.clone()
+                })
+                .is_none()
+        );
+        let wrong = refusal(inner.apply_request(&restore_request(&app_id, "a", "b", &["/logs"])));
+        assert!(
+            wrong.contains("one archive for each of its volumes"),
+            "{wrong}"
+        );
+        assert!(
+            inner
+                .apply_request(&restore_request(&app_id, "a", "b", &["/data"]))
+                .is_none()
+        );
+        let record = &inner.state.moves.records[&crate::moves::MoveId(1)];
+        assert!(record.is_restore() && record.carries_volumes, "{record:?}");
+        assert!(record.restore.as_ref().is_some_and(|r| r.app_stopped));
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        assert!(
+            inner
+                .apply_request(&move_advance(1, 0, ActivationAuthorised))
+                .is_none()
+        );
+        assert!(inner.state.stopped_apps.contains(&app_id), "still stopped");
+        assert!(
+            inner
+                .state
+                .scheduling
+                .get(&app_id)
+                .is_none_or(|placements| placements.is_empty()),
+            "nothing placed"
+        );
+        assert_eq!(
+            inner.state.last_placed_nodes[&app_id],
+            vec![NodeId::new("b")],
+            "the home is the target"
+        );
+        let replica = crate::moves::Replica {
+            app: app_id.clone(),
+            ordinal: 0,
+        };
+        assert_eq!(inner.state.moves.epoch(&replica), 1);
+    }
+
+    /// #3265 review: a running app's restore never waits for its home's
+    /// fence, so the council admits it only with the operator's statement
+    /// that the home is powered off, naming the home; activation then
+    /// places the app on the target, still running.
+    #[test]
+    fn a_running_apps_restore_needs_the_statement_that_its_home_is_off() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let app_id = volume_db(&mut inner, "a");
+        let without = refusal(inner.apply_request(&restore_request(&app_id, "a", "b", &["/data"])));
+        assert!(without.contains("--node-is-off a"), "{without}");
+        let wrong = refusal(inner.apply_request(&restore_request_off(
+            &app_id,
+            "a",
+            "b",
+            &["/data"],
+            Some("c"),
+        )));
+        assert!(
+            wrong.contains("--node-is-off names c, but the app's home is a"),
+            "{wrong}"
+        );
+        assert!(
+            inner
+                .apply_request(&restore_request_off(
+                    &app_id,
+                    "a",
+                    "b",
+                    &["/data"],
+                    Some("a")
+                ))
+                .is_none()
+        );
+        let record = &inner.state.moves.records[&crate::moves::MoveId(1)];
+        assert_eq!(
+            record.restore.as_ref().and_then(|r| r.home_off.as_deref()),
+            Some("a")
+        );
+        for phase in [Prepared, SourceFenced, StateReady, ActivationAuthorised] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        assert_eq!(node_of(&inner, &app_id, 0), "b");
+        assert!(!inner.state.stopped_apps.contains(&app_id));
+    }
+
+    /// #3309: `relish stop` is how the operator lifts a recovery's hold on
+    /// a volume app, so the apply after it starts the app, on a restored
+    /// volume or an empty one.
+    #[test]
+    fn a_stop_lifts_a_recovery_hold_and_the_next_apply_starts_the_app() {
+        use crate::cluster::volume_hold::{held_nodes, tests as hold};
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        let db = AppId::new("db", "default");
+        assert_eq!(held_nodes(&inner.state, &db), vec!["node-01"]);
+        // An apply on its own (GitOps re-applying, say) keeps the hold.
+        assert!(
+            inner
+                .apply_request(&RaftRequest::AppSpec {
+                    app_id: db.clone(),
+                    spec: Box::new(hold::spec(hold::VOLUME_APP)),
+                })
+                .is_none()
+        );
+        assert_eq!(held_nodes(&inner.state, &db), vec!["node-01"]);
+
+        inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(hold::spec(hold::VOLUME_APP)),
+        });
+        assert!(inner.state.volume_holds.is_empty());
+        let mut desired = inner.state.clone();
+        hold::placed(&mut desired, &db, "node-01");
+        let assignment = hold::assignment_for(&desired, "db", "node-01");
+        assert!(!assignment.existing_volumes_only);
+        let volumes = tempfile::tempdir().unwrap();
+        assert!(
+            crate::cluster::volume_hold::missing_volumes(volumes.path(), &assignment).is_empty()
+        );
+    }
+
+    /// #3309 review: a home that kept its disk runs the app, the leader
+    /// releases its hold, and months later a spec with one more volume
+    /// deploys there as any spec would. Kept, the hold would refuse the new,
+    /// empty volume, and the new spec would never deploy.
+    #[test]
+    fn a_released_hold_lets_a_later_spec_with_a_new_volume_deploy() {
+        use crate::cluster::volume_hold::{hold_releases, missing_volumes, tests as hold};
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        let db = AppId::new("db", "default");
+        let volumes = tempfile::tempdir().unwrap();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume(
+                "default",
+                "db",
+                std::path::Path::new("/var/lib/postgresql/data"),
+                None,
+            )
+            .unwrap();
+        let two_volumes = format!("{}[[volumes]]\npath = \"/backups\"\n", hold::VOLUME_APP);
+
+        // Without the release, the second volume would never be made.
+        let mut stuck = inner.state.clone();
+        stuck.apps.insert(db.clone(), hold::spec(&two_volumes));
+        let assignment = hold::assignment_for(&stuck, "db", "node-01");
+        assert_eq!(
+            missing_volumes(volumes.path(), &assignment),
+            vec!["/backups"]
+        );
+
+        let reports = std::collections::HashMap::from([(
+            crate::meat::NodeId::new("node-01"),
+            hold::running("node-01", "db"),
+        )]);
+        let release = hold_releases(&inner.state, &reports).unwrap();
+        assert!(inner.apply_request(&release).is_none());
+        assert!(inner.state.volume_holds.is_empty());
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(hold::spec(&two_volumes)),
+        });
+        let assignment = hold::assignment_for(&inner.state, "db", "node-01");
+        assert!(!assignment.existing_volumes_only);
+        assert!(missing_volumes(volumes.path(), &assignment).is_empty());
+    }
+
+    #[test]
+    fn deleting_an_app_drops_its_recovery_hold() {
+        use crate::cluster::volume_hold::tests as hold;
+        let mut inner = StateMachineInner {
+            state: hold::backed_up_council(),
+            ..Default::default()
+        };
+        inner.state.enter_recovery_epoch(0);
+        inner.apply_request(&RaftRequest::AppDelete {
+            app_id: AppId::new("db", "default"),
+        });
+        assert!(inner.state.volume_holds.is_empty());
+    }
+
+    /// #3265 review: a restore source with credentials, a query or a
+    /// scheme other than file, s3 and gs never reaches the council's state,
+    /// which any token may read.
+    #[test]
+    fn a_restore_source_with_credentials_or_a_query_is_refused() {
+        let mut inner = StateMachineInner::default();
+        let app_id = volume_db(&mut inner, "a");
+        inner.apply_request(&RaftRequest::AppStop {
+            app_id: app_id.clone(),
+        });
+        for from in [
+            "s3://key:secret@bucket/prefix",
+            "s3://bucket/prefix?X-Amz-Signature=abc",
+            "https://bucket.example/prefix",
+            "file:///b#frag",
+        ] {
+            let mut request = restore_request(&app_id, "a", "b", &["/data"]);
+            if let RaftRequest::Move(change) = &mut request
+                && let crate::moves::MoveChange::Request {
+                    restore: Some(restore),
+                    ..
+                } = change.as_mut()
+            {
+                restore.from = from.to_string();
+            }
+            refusal(inner.apply_request(&request));
+        }
+        assert!(inner.state.moves.records.is_empty());
+    }
+
+    /// #2115 (the plan's crash rule): a restore that ends at any phase
+    /// before activation, however it ends, leaves the app's home where it
+    /// was and the app stopped; from activation on, the home is the target
+    /// and only the target. There is never a second home.
+    #[test]
+    fn a_restore_leaves_exactly_one_home_whichever_phase_it_ends_in() {
+        use crate::moves::MovePhase::*;
+        let phases = [Requested, Prepared, SourceFenced, StateReady];
+        for stop_after in 0..=phases.len() {
+            let mut inner = StateMachineInner::default();
+            let app_id = volume_db(&mut inner, "a");
+            inner.apply_request(&RaftRequest::AppStop {
+                app_id: app_id.clone(),
+            });
+            assert!(
+                inner
+                    .apply_request(&restore_request(&app_id, "a", "b", &["/data"]))
+                    .is_none()
+            );
+            for phase in &phases[1..stop_after.max(1)] {
+                assert!(inner.apply_request(&move_advance(1, 0, *phase)).is_none());
+            }
+            if stop_after < phases.len() {
+                assert!(
+                    inner
+                        .apply_request(&RaftRequest::Move(Box::new(
+                            crate::moves::MoveChange::Cancel {
+                                id: crate::moves::MoveId(1),
+                                reason: "the target's Bun died".into(),
+                                at_unix_ms: 3,
+                            }
+                        )))
+                        .is_none(),
+                    "cancelled after {stop_after} phases"
+                );
+                assert_eq!(
+                    inner.state.last_placed_nodes[&app_id],
+                    vec![NodeId::new("a")],
+                    "the old home stays the only one"
+                );
+                assert!(inner.state.stopped_apps.contains(&app_id));
+            } else {
+                assert!(
+                    inner
+                        .apply_request(&move_advance(1, 0, ActivationAuthorised))
+                        .is_none()
+                );
+                let cancel = refusal(inner.apply_request(&RaftRequest::Move(Box::new(
+                    crate::moves::MoveChange::Cancel {
+                        id: crate::moves::MoveId(1),
+                        reason: "too late".into(),
+                        at_unix_ms: 3,
+                    },
+                ))));
+                assert!(cancel.contains("past activation"), "{cancel}");
+                assert_eq!(
+                    inner.state.last_placed_nodes[&app_id],
+                    vec![NodeId::new("b")]
+                );
+            }
+        }
+    }
+
+    /// #2115: a target that can't unpack the archive cancels the restore,
+    /// and the record keeps the reader's code; the app stays stopped.
+    #[test]
+    fn a_failed_restore_keeps_the_readers_code_and_the_app_stopped() {
+        let mut inner = StateMachineInner::default();
+        let app_id = volume_db(&mut inner, "a");
+        inner.apply_request(&RaftRequest::AppStop {
+            app_id: app_id.clone(),
+        });
+        assert!(
+            inner
+                .apply_request(&restore_request(&app_id, "a", "a", &["/data"]))
+                .is_none(),
+            "a restore in place is a restore too"
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Move(Box::new(
+                    crate::moves::MoveChange::RestoreFailed {
+                        id: crate::moves::MoveId(1),
+                        code: "wrong_key".into(),
+                        reason: "sealed under another key".into(),
+                        at_unix_ms: 3,
+                    }
+                )))
+                .is_none()
+        );
+        let record = &inner.state.moves.records[&crate::moves::MoveId(1)];
+        assert_eq!(record.phase, crate::moves::MovePhase::Cancelled);
+        assert_eq!(
+            record.restore.as_ref().and_then(|r| r.failure.as_deref()),
+            Some("wrong_key")
+        );
+        assert!(inner.state.stopped_apps.contains(&app_id));
+        assert!(
+            move_steps(&inner, &app_id).is_empty(),
+            "the cancelled restore gives its step back"
+        );
+    }
+
+    /// #2114: the leader notes on a restore's record when its home's
+    /// writer lease runs out, for `relish move status`, before activation
+    /// only, without moving the record's clock.
+    #[test]
+    fn a_restore_notes_its_wait_for_the_homes_writer_lease_before_activation() {
+        let mut inner = StateMachineInner::default();
+        let app_id = volume_db(&mut inner, "a");
+        inner.apply_request(&RaftRequest::AppStop {
+            app_id: app_id.clone(),
+        });
+        assert!(
+            inner
+                .apply_request(&restore_request(&app_id, "a", "b", &["/data"]))
+                .is_none()
+        );
+        let id = crate::moves::MoveId(1);
+        let note = |until_unix_ms| {
+            RaftRequest::Move(Box::new(crate::moves::MoveChange::WriterLeaseWait {
+                id,
+                epoch: 0,
+                until_unix_ms,
+            }))
+        };
+        let changed_at = inner.state.moves.records[&id].changed_at_unix_ms;
+        assert!(inner.apply_request(&note(81_000)).is_none());
+        let record = &inner.state.moves.records[&id];
+        assert_eq!(
+            record
+                .restore
+                .as_ref()
+                .and_then(|restore| restore.writer_lease_until_unix_ms),
+            Some(81_000)
+        );
+        assert_eq!(
+            record.changed_at_unix_ms, changed_at,
+            "a note moves no clock"
+        );
+        let stale_epoch = RaftRequest::Move(Box::new(crate::moves::MoveChange::WriterLeaseWait {
+            id,
+            epoch: 7,
+            until_unix_ms: 99_000,
+        }));
+        assert!(inner.apply_request(&stale_epoch).is_none());
+        for to in [
+            crate::moves::MovePhase::Prepared,
+            crate::moves::MovePhase::SourceFenced,
+            crate::moves::MovePhase::StateReady,
+            crate::moves::MovePhase::ActivationAuthorised,
+        ] {
+            inner.apply_request(&RaftRequest::Move(Box::new(
+                crate::moves::MoveChange::Advance {
+                    id,
+                    epoch: 0,
+                    to,
+                    at_unix_ms: 5,
+                },
+            )));
+        }
+        assert_eq!(
+            inner.state.moves.records[&id].phase,
+            crate::moves::MovePhase::ActivationAuthorised
+        );
+        assert!(inner.apply_request(&note(120_000)).is_none());
+        assert_eq!(
+            inner.state.moves.records[&id]
+                .restore
+                .as_ref()
+                .and_then(|restore| restore.writer_lease_until_unix_ms),
+            Some(81_000),
+            "after activation there's nothing left to wait for"
+        );
     }
 
     fn move_steps(inner: &StateMachineInner, app_id: &AppId) -> Vec<(u32, u64)> {

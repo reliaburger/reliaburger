@@ -19,6 +19,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     secret_providers: self.secret_providers.names(),
                     runtime_knobs: self.supervisor.runtime_knob_capability(),
                     shared_network: self.supervisor.shares_network(),
+                    volume_snapshots: self.volume_snapshots,
+                    writer_lease: self.supervisor.enforces_writer_lease(),
                 })
                 .await;
         }
@@ -44,6 +46,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     secret_providers: self.secret_providers.names(),
                     runtime_knobs: self.supervisor.runtime_knob_capability(),
                     shared_network: self.supervisor.shares_network(),
+                    volume_snapshots: self.volume_snapshots,
+                    writer_lease: self.supervisor.enforces_writer_lease(),
                     ..Default::default()
                 },
                 Default::default(),
@@ -64,6 +68,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             secret_providers: self.secret_providers.names(),
             runtime_knobs: self.supervisor.runtime_knob_capability(),
             shared_network: self.supervisor.shares_network(),
+            volume_snapshots: self.volume_snapshots,
+            writer_lease: self.supervisor.enforces_writer_lease(),
         };
         let enforced_cgroups =
             crate::sesame::egress::list_enforced_cgroups(&mut ebpf.bpf).unwrap_or_default();
@@ -97,6 +103,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 secret_providers: self.secret_providers.names(),
                 runtime_knobs: self.supervisor.runtime_knob_capability(),
                 shared_network: self.supervisor.shares_network(),
+                volume_snapshots: self.volume_snapshots,
+                writer_lease: self.supervisor.enforces_writer_lease(),
                 ..Default::default()
             },
             Default::default(),

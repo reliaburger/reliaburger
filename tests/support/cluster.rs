@@ -348,6 +348,34 @@ pub struct WiredNodeOptions {
     pub process_only: bool,
     /// Most voters the council seats; `None` keeps Bun's default of seven.
     pub council_size_cap: Option<usize>,
+    /// `Some` serves the node's API over TLS with this node certificate and
+    /// makes every node-to-node API call with it, as Bun does on a cluster
+    /// with node certificates (#3181): moved volumes then travel over mTLS
+    /// to a target that proves who it is. `None` is the plaintext
+    /// development cluster every other test runs. Gossip and Raft stay
+    /// plaintext either way. A test that sets it also gives the nodes a
+    /// service identity, and writes the CAs into the council's security
+    /// state, which checks a peer's certificate against them.
+    pub node_identity: Option<reliaburger::sesame::identity_store::NodeIdentity>,
+    /// Release a leaving instance's backend through the leader, as `bun`
+    /// does on a runc node with eBPF enforcement (#3275): the agent keeps
+    /// durable discovery ownership under its data directory and asks the
+    /// leader's `/v1/discovery/retire` whether every other node has dropped
+    /// a backend before it frees the instance. That is the path rolling
+    /// retirement (#1355), the remote WebSocket close (#2712) and a drain's
+    /// retirement wait (#3221) take. `false` is a node on the process
+    /// runtime, which retires an instance as soon as it has stopped and its
+    /// own view has dropped it.
+    ///
+    /// The leader takes a release only over mTLS from a node certificate
+    /// with the service token, so this needs `node_identity` and
+    /// `service_identity`, and the CAs in the council's security state.
+    /// A node with it also routes cluster services only while the leader
+    /// keeps answering it (the view lease), as such a node in production
+    /// does. It runs an owned process runtime, whose launch inventory
+    /// the release reads, so it needs `process_only`: image apps are
+    /// refused.
+    pub producer_release: bool,
 }
 
 /// A running wired node and everything a test observes it through.
@@ -367,8 +395,14 @@ pub struct WiredNode {
     pub mayo: Option<Arc<RwLock<reliaburger::mayo::store::MayoStore>>>,
     /// This node's agent command channel.
     pub cmd_tx: mpsc::Sender<AgentCommand>,
+    /// The routing table the node's agent keeps, which a test can serve
+    /// ingress from, as Bun's Wrapper does.
+    pub routing_table: Arc<RwLock<reliaburger::wrapper::routing::RoutingTable>>,
     pub membership_table: Arc<RwLock<Vec<NodeMembershipInfo>>>,
     pub token_store: Option<TokenStore>,
+    /// This node's event store, which its API streams from: a test records
+    /// an event here to watch it arrive on another node's stream (#3220).
+    pub event_store: Arc<RwLock<reliaburger::bun::events::EventStore>>,
     /// Whether this node's Raft metrics name itself as leader.
     pub thinks_leader: watch::Receiver<bool>,
     pub reconciler: JoinHandle<()>,
@@ -579,7 +613,31 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         task_arrays_on_agent_budget,
         process_only,
         council_size_cap,
+        node_identity,
+        producer_release,
     } = options;
+    if producer_release && (node_identity.is_none() || service_identity.is_none()) {
+        return Err(std::io::Error::other(
+            "producer_release needs node_identity and service_identity: the leader takes a release only over mTLS with the service token",
+        ));
+    }
+    if producer_release && !process_only {
+        return Err(std::io::Error::other(
+            "producer_release runs the process runtime: set process_only",
+        ));
+    }
+    // How this node reaches its peers' APIs: over mTLS with its node
+    // certificate when it has one, plaintext otherwise.
+    let cluster_http = match &node_identity {
+        Some(identity) => reliaburger::cluster::ClusterHttp::secure(
+            reliaburger::sesame::mtls::build_cluster_http_client(
+                identity,
+                reliaburger::sesame::mtls::CrlHandle::default(),
+            )
+            .map_err(std::io::Error::other)?,
+        ),
+        None => reliaburger::cluster::ClusterHttp::plaintext(),
+    };
     let raft_port = gossip_port + 1;
     let reporting_port = gossip_port + 2;
     let api_port = gossip_port + 3;
@@ -657,7 +715,13 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     // The agent stops with the node, or on its own to wedge its reports
     // while gossip carries on.
     let agent_shutdown = shutdown.child_token();
-    let containers = if process_only {
+    let containers = if producer_release {
+        // Durable discovery ownership reads the runtime's launch inventory,
+        // which only an owned `ProcessGrill` keeps, as Bun's does.
+        host_containers::HostContainers::process_only_with_owner(
+            reconciler_state_dir.join("instances"),
+        )
+    } else if process_only {
         host_containers::HostContainers::process_only()
     } else {
         host_containers::HostContainers::new()
@@ -726,6 +790,39 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     let event_store = Arc::new(RwLock::new(events));
     agent.set_event_store(Arc::clone(&event_store));
     let deploy_history = agent.deploy_history_handle();
+    let routing_table = agent.routing_table_handle();
+    if producer_release {
+        // As `bun` wires a durable-discovery node: the instance records and
+        // the discovery journal under the node's data directory, recovered
+        // before the agent's first turn, and the client that asks the
+        // leader to release a producer.
+        agent.set_records_dir(reconciler_state_dir.join("instances"));
+        let root_ca_der = node_identity
+            .as_ref()
+            .map(|identity| identity.root_ca_der.clone())
+            .unwrap_or_default();
+        agent
+            .recover_consumer_ownership(
+                &reconciler_state_dir.join("discovery"),
+                reliaburger::bun::consumer_owners::ConsumerIdentity {
+                    node_id: reliaburger::meat::NodeId::new(&name),
+                    cluster_identity: {
+                        use sha2::Digest;
+                        sha2::Sha256::digest(&root_ca_der).into()
+                    },
+                },
+            )
+            .await
+            .map_err(std::io::Error::other)?;
+        agent.set_producer_release_client(
+            reliaburger::cluster::producer::ProducerReleaseClient::new(
+                cluster_http.clone().with_bearer(service_identity.clone()),
+                metrics_rx.clone(),
+                directory_rx.clone(),
+                2, // api = raft + 2 in this port block
+            ),
+        );
+    }
     let agent_task = reliaburger::bun::readiness::spawn_owned(
         "agent",
         true,
@@ -755,7 +852,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     // Bun's leader-only move loop (#657).
     tasks.push(tokio::spawn(reliaburger::bun::moves::run_move_leader(
         Arc::clone(&council),
-        membership_rx.clone(),
+        cluster_runtime.roster_rx.clone(),
         shutdown.clone(),
     )));
     // Bun's leader-only proposal reaper (#1682).
@@ -814,8 +911,13 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                     );
                     view
                 },
-                // A plaintext development cluster, opted in (#657).
-                volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
+                // A plaintext development cluster opts in (#657); one with
+                // node certificates needs no opt-in.
+                volume_transport: if node_identity.is_some() {
+                    reliaburger::moves::VolumeTransport::NodeCertificates
+                } else {
+                    reliaburger::moves::VolumeTransport::InsecureOptIn
+                },
             },
             None,
             Some(Arc::clone(&event_store)),
@@ -833,7 +935,12 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         );
     }
 
-    reliaburger::moves::serving::set_transfer_policy(&name, insecure_volume_transfer());
+    let transfer_policy = if node_identity.is_some() {
+        reliaburger::moves::serving::VolumeTransferPolicy::default()
+    } else {
+        insecure_volume_transfer()
+    };
+    reliaburger::moves::serving::set_transfer_policy(&name, transfer_policy);
     // Placement reconciler: resolves the leader through Raft metrics OR the
     // gossip directory; on worker nodes only the latter exists.
     let reconciler = spawn_placement_reconciler(
@@ -844,7 +951,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         service_identity.clone(),
         cmd_tx.clone(),
         shutdown.clone(),
-        reliaburger::cluster::ClusterHttp::plaintext(),
+        cluster_http.clone(),
         Some(reconciler_state_dir),
         reliaburger::config::node::RuntimeSection::default().stop_confirmation_timeout(),
     );
@@ -893,7 +1000,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             "default".to_string(),
             Some(name.clone()),
             reliaburger::bun::build_runner::BuildSettings::with_timeout(900),
-            reliaburger::cluster::ClusterHttp::plaintext(),
+            cluster_http.clone(),
             5050,
             "http",
             256 * 1024 * 1024,
@@ -930,7 +1037,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             "default".to_string(),
             Some(name.clone()),
             reliaburger::bun::build_runner::BuildSettings::with_timeout(900),
-            reliaburger::cluster::ClusterHttp::plaintext(),
+            cluster_http.clone(),
             5050,
             "http",
             256 * 1024 * 1024,
@@ -958,7 +1065,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             api_port,
-            Some(event_store),
+            Some(Arc::clone(&event_store)),
             None,
             // The leader reads rollout progress from these (#692).
             Some(aggregated_rx.clone()),
@@ -967,7 +1074,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             // as Bun's API knows it.
             Some(name.clone()),
             reliaburger::bun::build_runner::BuildSettings::with_timeout(900),
-            reliaburger::cluster::ClusterHttp::plaintext(),
+            cluster_http.clone(),
             5050,
             "http",
             256 * 1024 * 1024,
@@ -986,10 +1093,10 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     };
     let known_members_handle = known_members.clone();
     let app = app.layer(axum::Extension(known_members));
-    // These clusters are plaintext development clusters: they opt in to
-    // moving volumes without node certificates, as `[security]
-    // allow_insecure_volume_transfer` does (#657).
-    let app = app.layer(axum::Extension(insecure_volume_transfer()));
+    // A plaintext development cluster opts in to moving volumes without
+    // node certificates, as `[security] allow_insecure_volume_transfer`
+    // does (#657); one with them doesn't.
+    let app = app.layer(axum::Extension(transfer_policy));
     // Gossip's own counters, read by `/v1/cluster/summary`, as `bun` wires them.
     let app = app.layer(axum::Extension(cluster_runtime.gossip_stats.clone()));
     // The council backup loop's state, read by `/v1/diagnostics` (#2016).
@@ -1000,12 +1107,32 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
     // which also names it to workers outside Raft.
     let app = app.layer(axum::Extension(api::LeaderDirectory(directory_rx.clone())));
     let api_shutdown = shutdown.clone();
-    tasks.push(tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
-            .await
-            .ok();
-    }));
+    match &node_identity {
+        // Over TLS as Bun serves it, so a handler sees the certificate the
+        // caller presented in the handshake.
+        Some(identity) => {
+            let config = reliaburger::sesame::mtls::build_api_server_config(
+                identity,
+                reliaburger::sesame::mtls::CrlHandle::default(),
+            )
+            .map_err(std::io::Error::other)?;
+            tasks.push(tokio::spawn(
+                reliaburger::sesame::connection::serve_router_over_tls(
+                    listener,
+                    tokio_rustls::TlsAcceptor::from(config),
+                    app,
+                    reliaburger::sesame::connection::ConnectionTimeouts::PRODUCTION,
+                    api_shutdown,
+                ),
+            ));
+        }
+        None => tasks.push(tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { api_shutdown.cancelled().await })
+                .await
+                .ok();
+        })),
+    }
 
     // Derive a leadership watch from the Raft metrics.
     let (leader_tx, thinks_leader) = watch::channel(false);
@@ -1036,8 +1163,10 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         rollup_store,
         mayo,
         cmd_tx,
+        routing_table,
         membership_table,
         token_store,
+        event_store,
         thinks_leader,
         reconciler,
         shutdown: shutdown.clone(),

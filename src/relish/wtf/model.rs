@@ -253,6 +253,10 @@ pub struct ReplicaObservation {
     /// the cluster and the app waits for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The nodes a council recovery holds the app on, each starting it
+    /// only on a volume it already has (#3309).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_held_on: Vec<String>,
     /// The scheduler placed only some replicas, and why the rest have no
     /// node (#702). It's the scheduler's own value, so a dead node an app
     /// is pinned to can be told from a lack of room (#2809).
@@ -297,6 +301,18 @@ pub struct ReplicaObservation {
     /// (#2880). `None` when nothing scales the app on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_autoscale: Option<crate::bun::diagnostics::CpuAutoscaleEvidence>,
+    /// The app's standby copy (#2114), as the leader read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<crate::standby::evidence::StandbyEvidence>,
+    /// The app runs one replica with a managed volume and has no standby
+    /// (#2114): its data is on one node only, unless that node uploads
+    /// archives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unprotected_volume: bool,
+    /// The app's last recovery rehearsal (#632). `None` when it was never
+    /// rehearsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
 }
 
 /// One sidecar as its node reports it (#1315).
@@ -452,6 +468,10 @@ pub struct OrphanVolumeObservation {
     pub reason: String,
     /// A removal started and didn't finish.
     pub removing: bool,
+    /// The move or failover whose copy this node still owes for the volume
+    /// (#3320): nothing is on disk, and the app doesn't start there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_copy: Option<String>,
 }
 
 /// A move's tombstone whose move didn't complete (#3189): the move was
@@ -635,6 +655,9 @@ pub struct ClusterEvidence {
     pub move_tombstones: Evidence<Vec<MoveTombstoneObservation>>,
     /// Nodes whose move fence keeps their placement reconciler from acting.
     pub move_fence: Evidence<Vec<MoveFenceObservation>>,
+    /// The nodes whose snapshot schedule uploads volume archives (#2114),
+    /// from each node that answered.
+    pub archiving_nodes: Evidence<Vec<String>>,
     /// Safe public certificate metadata.
     pub certificates: Evidence<Vec<CertificateObservation>>,
     /// Per-node Pickle readiness and redundancy evidence.
@@ -663,6 +686,15 @@ pub struct ClusterEvidence {
     /// The cordoned nodes, with every reason and who set it, and each
     /// draining node's drain (#656).
     pub cordons: Evidence<Vec<CordonObservation>>,
+    /// What losing a node would do to every app, from the leader's
+    /// scheduler (#631). An assessment the leader couldn't make is
+    /// unavailable, with its reason.
+    pub resilience: Evidence<crate::cluster::resilience::Assessment>,
+    /// The moves in flight and the last ones that ended, as `relish move
+    /// status` lists them (#3214), so an app a cold move stopped names the
+    /// move. Only context for the replica checks: `wtf` reports no UNKNOWN
+    /// when it can't be read.
+    pub moves: Evidence<Vec<crate::moves::MoveRecord>>,
 }
 
 /// One cordoned node (#656): every reason the cordon record holds it for,

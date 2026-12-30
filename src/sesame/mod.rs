@@ -21,6 +21,7 @@ pub mod join;
 pub mod mtls;
 pub mod oidc;
 pub mod raft_encryption;
+pub mod recovery_identity;
 pub mod renewal;
 pub mod renewal_worker;
 pub mod root_backup;

@@ -674,6 +674,8 @@ pub(super) async fn placements_handler(
                 ingress: crate::cluster::orchestrate::cluster_ingress(desired),
                 moves: crate::moves::node_view(desired, &node),
                 move_generation: crate::moves::council_generation(desired),
+                standbys: crate::standby::node::node_view(desired, &node),
+                standby_standing: crate::standby::node::standing(desired, &node),
             })
         })
         .await;
@@ -700,6 +702,8 @@ pub(super) async fn placements_handler(
         epochs: snapshot.moves.0,
         moves: snapshot.moves.1,
         move_generation: snapshot.move_generation,
+        standbys: snapshot.standbys,
+        standby_standing: snapshot.standby_standing,
     })
     .into_response()
 }
@@ -719,6 +723,10 @@ struct PlacementSnapshot {
     ),
     /// The council the epochs belong to.
     move_generation: String,
+    /// The standbys the node takes part in (#2114).
+    standbys: Vec<crate::standby::node::StandbyOrder>,
+    /// What the node keeps and the standbys it's the home of (#2114).
+    standby_standing: crate::standby::node::StandbyStanding,
 }
 
 /// The confirmed-cleanup instructions for `node`: placements of cleaning

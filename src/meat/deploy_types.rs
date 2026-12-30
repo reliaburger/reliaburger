@@ -332,8 +332,9 @@ pub fn plan_rolling_step(
 /// two views of the same version. Everything else (image, command, env,
 /// health check, `[deploy]` table) is the version. A scale change keeps the
 /// fingerprint, so it never waits for a rollout. So does a change of
-/// `owner` (#1125): a controller claiming an app restarts nothing. And so
-/// does `provenance` (#1124), the note of which template made the app.
+/// `owner` (#1125): a controller claiming an app restarts nothing. So
+/// does `provenance` (#1124), the note of which template made the app, and
+/// so do the resilience goals in `[placement]` (#631).
 pub fn rollout_fingerprint(spec: &crate::config::app::AppSpec) -> String {
     use sha2::Digest;
     let mut version = spec.clone();
@@ -341,6 +342,11 @@ pub fn rollout_fingerprint(spec: &crate::config::app::AppSpec) -> String {
     version.ordinals = None;
     version.owner = None;
     version.provenance = None;
+    // A standby (#2114): a replica of a protected app is started under the
+    // writer lease, so having one is part of the version and declaring or
+    // removing it rolls each replica once; its window isn't.
+    version.standby = crate::standby::StandbySpec::protection_marker(version.standby.as_ref());
+    version.clear_resilience_goals();
     // Serialising a spec can't fail: every field is plain data. An empty
     // string would still be a stable (if useless) fingerprint.
     let bytes = serde_json::to_vec(&version).unwrap_or_default();
@@ -1990,6 +1996,56 @@ mod tests {
         let mut claimed = spec.clone();
         claimed.owner = Some("pg-failover".into());
         assert_eq!(rollout_fingerprint(&spec), rollout_fingerprint(&claimed));
+    }
+
+    /// #2114: declaring or removing a standby is a new version (a replica
+    /// of a protected app starts under the writer lease), and changing its
+    /// window isn't.
+    #[test]
+    fn having_a_standby_is_part_of_the_version_and_its_window_isnt() {
+        let spec: crate::config::app::AppSpec =
+            toml::from_str("image = 'db:v1'\n[[volumes]]\npath = '/data'").unwrap();
+        let with = |window: &str| {
+            let mut standby = spec.clone();
+            standby.standby = Some(crate::standby::StandbySpec {
+                max_loss: window.parse().unwrap(),
+                failover: crate::standby::spec::FailoverMode::Auto,
+            });
+            standby
+        };
+        assert_ne!(rollout_fingerprint(&spec), rollout_fingerprint(&with("5m")));
+        assert_eq!(
+            rollout_fingerprint(&with("5m")),
+            rollout_fingerprint(&with("1h"))
+        );
+    }
+
+    /// #631: a resilience goal is something the assessment checks, not
+    /// something a replica runs with, so declaring one restarts nothing:
+    /// not on an app with other placement settings, and not on one whose
+    /// `[placement]` table holds only the goal.
+    #[test]
+    fn a_resilience_goal_is_not_part_of_the_version() {
+        let spec: crate::config::app::AppSpec = toml::from_str("image = 'web:v1'").unwrap();
+        let mut goal = spec.clone();
+        goal.placement = Some(crate::config::app::PlacementSpec {
+            survive_node_loss: true,
+            spread_across: Some("zone".into()),
+            ..Default::default()
+        });
+        assert_eq!(rollout_fingerprint(&spec), rollout_fingerprint(&goal));
+
+        let pinned: crate::config::app::AppSpec =
+            toml::from_str("image = 'web:v1'\n[placement]\nrequired = ['zone=a']").unwrap();
+        let mut pinned_goal = pinned.clone();
+        if let Some(placement) = &mut pinned_goal.placement {
+            placement.survive_node_loss = true;
+        }
+        assert_eq!(
+            rollout_fingerprint(&pinned),
+            rollout_fingerprint(&pinned_goal)
+        );
+        assert_ne!(rollout_fingerprint(&spec), rollout_fingerprint(&pinned));
     }
 
     /// #1124: which template made an app isn't part of its version either,

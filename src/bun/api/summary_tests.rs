@@ -628,6 +628,82 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
     shutdown.cancel();
 }
 
+/// #3215: a node the OS rollout is updating has rebooted and has no fresh
+/// report yet, so the capacity view leaves it out of `nodes`. It's still
+/// cordoned, and the view says so beside `not_reporting`: `relish nodes`
+/// and `relish status` read its marks from there, as `relish drain status`
+/// reads its drain.
+#[tokio::test]
+async fn a_node_the_os_rollout_is_updating_stays_cordoned_while_it_does_not_report() {
+    use crate::cluster::cordon::{CordonReason, NodeCordon};
+    use crate::council::types::RaftRequest;
+
+    let shutdown = CancellationToken::new();
+    let council = super::tests::seeded_council("summary-os-updating").await;
+    let mut rollout = crate::os::rollout::plan(
+        "os-1",
+        "2026.42.0",
+        "https://example/os-channel.json",
+        "node-1",
+        vec![
+            (
+                "node-1".into(),
+                "127.0.0.1:9117".into(),
+                true,
+                "2026.41.0".into(),
+            ),
+            (
+                "node-2".into(),
+                "127.0.0.1:9".into(),
+                false,
+                "2026.41.0".into(),
+            ),
+        ],
+        0,
+    );
+    rollout.nodes[0].phase = crate::os::rollout::OsNodePhase::Updating;
+    assert_eq!(rollout.nodes[0].node_id, "node-2", "workers go first");
+    council
+        .write(RaftRequest::OsRolloutStart {
+            rollout: Box::new(rollout),
+            replaces: None,
+        })
+        .await
+        .unwrap();
+    let (app, _dirs) = router(
+        Fixture {
+            council: Some(council),
+            membership: vec![
+                member("node-1", "127.0.0.1:9117"),
+                member("node-2", "127.0.0.1:9"),
+            ],
+            // node-2 is back in gossip, but hasn't reported since its reboot.
+            aggregated: Some(fresh(vec![report("node-1", 0, 0)])),
+            ..Fixture::default()
+        },
+        &shutdown,
+    );
+
+    let (status, body) = get(&app, "/v1/cluster/capacity", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let capacity: ClusterCapacity = serde_json::from_slice(&body).unwrap();
+    assert_eq!(capacity.not_reporting, ["node-2"]);
+    let mark = |reason| NodeCordon {
+        reason,
+        set_by: "OS rollout os-1".into(),
+        set_at_unix_ms: 0,
+    };
+    assert_eq!(
+        capacity.cordons_of("node-2"),
+        [mark(CordonReason::Drain), mark(CordonReason::OsRollout)]
+    );
+    assert!(capacity.cordons_of("node-1").is_empty());
+
+    let nodes = summary(&app, None).await.nodes.value.unwrap();
+    assert_eq!((nodes.cordoned, nodes.cordoned_by_os_rollout), (1, 1));
+    shutdown.cancel();
+}
+
 /// `relish batch submit` with profiles registers a manifest whose arrays
 /// aren't job runs. `relish jobs` lists it, so `relish status` counts it:
 /// one run, finished when its last profile finishes (#2557, gap 12).

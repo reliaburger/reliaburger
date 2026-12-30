@@ -947,8 +947,20 @@ with no configuration:
   user must not reach: the unpacked image store, the bundle directory and
   the volumes directory are `0710`, root's with group 2,000,000,000, so
   only root and container root pass through, and sized volumes are mounted
-  `nosuid,nodev`. That only matters on a node with unprivileged local
-  accounts; the appliance has none.
+  `nosuid,nodev` on the node. That only matters on a node with
+  unprivileged local accounts; the appliance has none.
+- **Managed volumes mounted `nosuid,nodev` in the container.** A managed
+  volume holds whatever the app wrote, a restored archive or a moved copy
+  carried, so a set-uid binary in it runs as the user who starts it, and a
+  device node in it can't be opened, even one the device cgroup allows.
+  There's no opt-out: an app that needs a device asks for it with the
+  `devices` runtime knob below.
+- **Host-path volumes mounted `nosuid,nodev` too.** An allowlisted prefix
+  often covers more than you looked at, and whatever writes to it from the
+  node decides what the container could open. A host-path volume whose
+  directory really holds device nodes says `holds_devices = true`, which mounts
+  it without both flags; a managed volume can't. A host-path `config_file` is
+  always mounted `nosuid,nodev`.
 - **Docker's default capability set**, which acts only on what the
   container's own namespaces own. The next section has the details.
 - **Docker's default seccomp filter.** About 370 system calls are allowed
@@ -1190,7 +1202,7 @@ What's recorded:
 |------|---------|
 | Workloads | `app.applied`, `app.stopped`, `app.deleted`, `app.exec`, `app.exec_session_started`, `app.exec_session_ended`, `app.port_forward` (one per tunnelled connection, with its instance and port), `deploy.rolled_back`, `deploy.cancelled`, `snapshot.created`, `snapshot.restored`, `snapshot.deleted` |
 | Jobs and builds | `job.submitted`, `job.replayed`, `job.schedule_disabled`, `batch.submitted`, `array.submitted`, `batch.cancelled`, `build.submitted` |
-| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `node.cordoned`, `node.uncordoned`, `node.drain_started`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
+| The cluster | `upgrade.started`, `upgrade.aborted` (and `applied`, `resumed`, `rolled_back`, `cluster_rolled_back`), `node.decommissioned`, `node.cordoned`, `node.uncordoned`, `node.drain_started`, `council.elect`, `os.staged`, `os.rollout_started` (and `rollout_resumed`, `rollout_aborted`), `os.boot_logs_set`, `perimeter.admitted`, `logs.exported`, `standby.volume_sent`, `test_lease.created`, `test_lease.released`, `test_lease.retired` |
 | Policies | `policy.denied`, `policy.deleted`; an apply that writes a policy is `app.applied` with the policy names under `policies` |
 | Trust | `token.created`, `token.revoked`, `token.rotated`, `token.expired_swept`, `join_token.created`, `join_token.revoked`, `secret.rotated`, `secret.rotation_finalised`, `secret.namespace_key_created`, `ca.rotation_prepared`, `ca.rotation_begun`, `ca.rotation_finalised`, `identity.signed` |
 | Chaos | `fault.injected`, `fault.cleared`, `fault.cleared-by-service`, `fault.cleared-all-workload`, `fault.cleared-in-scope`, `fault.expired` |
@@ -1532,7 +1544,11 @@ keep running with the values they started with, and the provider isn't asked.
 The root CA is offline. Its private key exists in one place: a backup that
 `relish init` writes for you, sealed to a passphrase or to your own age key.
 No node keeps it, the council never sees it, and nothing on the cluster can
-open it. You need it only to rotate an intermediate CA (below).
+open it. You need it only to rotate an intermediate CA (below), and to bring
+back a cluster that lost every machine: `relish council recovery-identity`
+signs, on your own machine, the one-off identity that lets the first new
+machine recover the council (`operations`, "Restoring onto a clean
+machine").
 
 `relish init` won't finish without somewhere to put it:
 
@@ -1850,7 +1866,7 @@ its renewed certificate even over a connection that never goes idle. A
 new node joins with a single-use token and a certificate signing request, so
 its private key never leaves it. Every node needs the cluster's master key
 (`*-master.key` from `init`): it unwraps the CA keys and the secret keys, and
-seals council backups. Keep it safe and backed up.
+seals council backups and volume archives. Keep it safe and backed up.
 
 ### If the master key leaks
 

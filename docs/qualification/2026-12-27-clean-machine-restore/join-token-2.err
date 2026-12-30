@@ -1,0 +1,3 @@
+Join token created for rb-crd2b90b-2 (expires in 15m).
+The joining node must enrol with `relish join --node-id rb-crd2b90b-2 --ca-fingerprint <root CA fingerprint>`.
+The plaintext is shown once:

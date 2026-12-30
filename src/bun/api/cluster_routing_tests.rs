@@ -1706,6 +1706,7 @@ async fn the_relay_refuses_a_followed_event_stream() {
 /// `default/db`, a managed-volume app whose volumes live on `homes`.
 fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
     crate::bun::diagnostics::DesiredAppEvidence {
+        drain_waiting: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: "db".to_string(),
@@ -1714,6 +1715,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         scheduled_replicas: u32::try_from(homes.len()).unwrap(),
         placements: homes.iter().map(|home| (home.to_string(), 1)).collect(),
         service_port: None,
+        volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
         unschedulable: None,
@@ -1723,6 +1725,8 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         managed_volumes: Vec::new(),
         stopped: false,
         cpu_autoscale: None,
+        standby: None,
+        last_rehearsal: None,
     }
 }
 

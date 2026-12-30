@@ -161,6 +161,13 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     audited(Post, "/v1/cluster/export", "cluster.exported", Operation),
     audited(Post, "/v1/acme/settings", "acme.configured", Operation),
     audited(Post, "/v1/moves", "move.requested", Operation),
+    audited(Post, "/v1/volumes/failover", "volume.failover", Operation),
+    audited(
+        Post,
+        "/v1/moves/restore",
+        "move.restore_requested",
+        Operation,
+    ),
     audited(Post, "/v1/moves/{id}/cancel", "move.cancelled", Operation),
     audited(Post, "/v1/moves/{id}/resolve", "move.resolved", Operation),
     audited(
@@ -232,6 +239,9 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     // it hands someone every tenant's logs. The files that follow would only
     // add a record each.
     audited(Get, "/v1/logs/archive", "logs.exported", Operation),
+    // A standby copy hands a whole volume to another node (#2114): every
+    // stream is recorded, once a volume per cut.
+    audited(Get, "/v1/standby/stream", "standby.volume_sent", Operation),
     audited(Post, "/v1/identity/sign", "identity.signed", Identity),
 ];
 
@@ -242,6 +252,10 @@ pub(crate) const HANDLER_AUDITED_ROUTES: &[(RouteMethod, &str)] = &[
     // the command and how it ended (#710). Its success is a `101`, which
     // the layer doesn't see as one.
     (Get, "/v1/ws/exec/{app}/{namespace}"),
+    // A rehearsal's start and end record their own `rehearsal` events, with
+    // its id, lease, archives' store and outcome (#632).
+    (Post, "/v1/rehearsals"),
+    (Post, "/v1/rehearsals/{id}/finish"),
     (Post, "/v1/fault"),
     (Delete, "/v1/fault"),
     (Delete, "/v1/fault/{id}"),
@@ -351,8 +365,23 @@ pub(crate) const UNAUDITED_ROUTES: &[(RouteMethod, &str, &str)] = &[
     ),
     (
         Post,
+        "/v1/standby/report",
+        "node-to-node standby cut reports, written to Raft",
+    ),
+    (
+        Post,
+        "/v1/standby/cut",
+        "node-to-node standby cut, every half max_loss",
+    ),
+    (
+        Post,
         "/v1/addresses/renew",
         "node-to-node failover address renewal, once a second",
+    ),
+    (
+        Post,
+        "/v1/moves/writer-leases/renew",
+        "node-to-node writer lease renewal, every ten seconds",
     ),
     (
         Post,

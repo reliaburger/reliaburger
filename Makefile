@@ -264,8 +264,8 @@ test-gym-user: ## Test `relish gym run` on a throwaway local cluster (#1683): th
 test-gpu: ## Detect a real NVIDIA GPU (needs the GPU and nvidia-smi)
 	RELIABURGER_GPU_TESTS=1 $(TMP_GUARD) $(NEXTEST) --lib --run-ignored=only -E 'test(=bun::gpu::tests::nvidia_detector_finds_hardware)'
 
-test-s3: ## Export and search logs, round-trip a council backup and interrupt a volume-snapshot upload through a throwaway local S3 server, or a real bucket with RELIABURGER_TEST_S3_URL=s3://bucket/prefix and AWS credentials
-	$(TMP_GUARD) scripts/test-s3.sh $(NEXTEST) --lib --run-ignored=only -E 'test(=ketchup::export::tests::export_to_real_s3_manual) | test(=ketchup::remote_query::tests::logs_search_reads_an_s3_archive) | test(=council::backup::tests::council_backup_round_trips_through_real_s3) | test(=bun::snapshot_worker::tests::an_interrupted_s3_upload_restarts_cleanly)'
+test-s3: ## Export and search logs, round-trip a council backup, interrupt a volume-snapshot upload and restore a volume through a throwaway local S3 server, or a real bucket with RELIABURGER_TEST_S3_URL=s3://bucket/prefix and AWS credentials
+	$(TMP_GUARD) scripts/test-s3.sh $(NEXTEST) --lib --run-ignored=only -E 'test(=ketchup::export::tests::export_to_real_s3_manual) | test(=ketchup::remote_query::tests::logs_search_reads_an_s3_archive) | test(=council::backup::tests::council_backup_round_trips_through_real_s3) | test(=bun::snapshot_worker::tests::an_interrupted_s3_upload_restarts_cleanly) | test(=cluster::move_guard::tests::a_restore_round_trips_through_real_s3)'
 
 check: ## Type-check without producing binaries (fast)
 	$(CARGO) check
@@ -365,7 +365,7 @@ kubernetes-demo: build ## Demo Kubernetes YAML import/export round-trip
 toml-demo: build ## Demo config tooling (lint, fmt, compile, diff)
 	./scripts/relish-toml-demo.sh
 
-test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings and the appliance image's scripts
+test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, filter test names and JUnit keeping, the agent gym's scorer and runner, the website's agent recordings, the appliance image's scripts and the test-image mirror
 	python3 scripts/release/require_python.py
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/ci -p 'test_*.py'
 	python3 scripts/ci/filter_names.py
@@ -373,6 +373,7 @@ test-ci-scripts: ## Test the CI scripts: job selection, ignored-test owners, fil
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/gym -p 'test_*.py'
 	$(TMP_GUARD) python3 -m unittest discover -s scripts/record -p 'test_*.py'
 	$(TMP_GUARD) python3 -m unittest discover -s image/tests -p 'test_*.py'
+	$(TMP_GUARD) python3 -m unittest discover -s scripts/test-images -p 'test_*.py'
 
 check-ignored: ## Fail when an #[ignore] reason names no gate, script, fixture parent or issue
 	python3 scripts/ci/ignored_owners.py reasons

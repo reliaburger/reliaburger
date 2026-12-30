@@ -1,0 +1,55 @@
+[app.cr-files]
+image = "public.ecr.aws/docker/library/busybox:1.37"
+memory = "32Mi"
+command = ["sh", "-c", """
+set -e
+if [ ! -f /data/.written ]; then
+    mkdir -p /data/dir/sub /data/empty
+    head -c 16777216 /dev/urandom > /data/blob.bin
+    i=0
+    while [ $i -lt 200 ]; do echo "file $i" > /data/dir/f$i.txt; i=$((i + 1)); done
+    ln -s blob.bin /data/link-to-blob
+    ln -s /etc/hostname /data/link-outside
+    ln /data/dir/f1.txt /data/dir/sub/hard-f1.txt
+    dd if=/dev/urandom of=/data/sparse.bin bs=4096 count=1 seek=2560 2>/dev/null
+    chmod 0640 /data/dir/f2.txt
+    chmod 4755 /data/dir/f3.txt
+    chmod 1777 /data/dir/sub
+    chown 1234:5678 /data/dir/f4.txt
+    touch -d '2020-01-02 03:04:05' /data/dir/f5.txt
+    sync
+    touch /data/.written
+fi
+exec sleep 2147483647
+"""]
+
+[app.cr-files.placement]
+required = ["clean-restore=a"]
+
+[[app.cr-files.volumes]]
+path = "/data"
+size = "256Mi"
+
+[app.cr-redis]
+image = "public.ecr.aws/docker/library/redis:7-alpine"
+memory = "128Mi"
+command = ["redis-server", "--appendonly", "yes", "--dir", "/data"]
+
+[app.cr-redis.placement]
+required = ["clean-restore=a"]
+
+[[app.cr-redis.volumes]]
+path = "/data"
+size = "128Mi"
+
+[app.cr-pg]
+image = "public.ecr.aws/docker/library/postgres:17-alpine"
+memory = "256Mi"
+env = { POSTGRES_PASSWORD = "clean-restore-drill", PGDATA = "/var/lib/postgresql/data/pgdata" }
+
+[app.cr-pg.placement]
+required = ["clean-restore=b"]
+
+[[app.cr-pg.volumes]]
+path = "/var/lib/postgresql/data"
+size = "512Mi"

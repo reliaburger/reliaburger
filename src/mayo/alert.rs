@@ -1,7 +1,7 @@
 //! Alert evaluation engine.
 //!
 //! Evaluates threshold-based alert rules against the MayoStore.
-//! State machine: Inactive → Pending → Firing. Four built-in rules
+//! State machine: Inactive → Pending → Firing. Five built-in rules
 //! cover the most common failure modes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -207,7 +207,7 @@ impl AlertEvaluator {
         }
     }
 
-    /// Create an evaluator with the four built-in rules at `thresholds`.
+    /// Create an evaluator with the five built-in rules at `thresholds`.
     pub fn with_thresholds(thresholds: &AlertThresholds) -> Self {
         Self::new(builtin_rules(thresholds))
     }
@@ -437,11 +437,18 @@ fn status_for(
     }
 }
 
-/// The 4 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
-/// node.toml, #2757). Each description quotes its rule's threshold.
+/// The 8 built-in alert rules, at `thresholds` (`[alerts.thresholds]` in
+/// node.toml, #2757). Each pressure rule's description quotes its
+/// threshold.
 ///
-/// All four are node-level and fire on pressure, never on idleness: an
-/// idle node is spare capacity, not a fault (#2171).
+/// The first four are node-level and fire on pressure, never on idleness:
+/// an idle node is spare capacity, not a fault (#2171). The last four
+/// (#2114) read what a home node writes of its apps' standbys
+/// ([`crate::standby::gauge`]), each for a minute: `standby_stale`, a copy
+/// older than its app's `max_loss`; `standby_seeding_slow`, a first copy
+/// still on its way past `max_loss` plus an hour; `standby_lost`, no node
+/// able to hold one; and `standby_new_volume`, an app started afresh on a
+/// new volume while its standby keeps the old one's last copy.
 pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
     let rule = |name: &str,
                 metric_name: &str,
@@ -490,7 +497,55 @@ pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
             AlertSeverity::Warning,
             "Disk",
         ),
+        standby_rule(
+            "standby_stale",
+            crate::standby::gauge::RATIO_METRIC,
+            1.0,
+            "A standby copy older than its app's max_loss for 1 minute",
+        ),
+        standby_rule(
+            "standby_seeding_slow",
+            crate::standby::gauge::SEEDING_METRIC,
+            1.0,
+            "A standby's first copy still on its way an hour past its app's max_loss",
+        ),
+        standby_rule(
+            "standby_lost",
+            crate::standby::gauge::LOST_METRIC,
+            0.0,
+            "No node can hold an app's standby copy, for 1 minute",
+        ),
+        AlertRule {
+            // Five minutes, not one: a move's placement can reach the
+            // node before the epoch its activation hands the replica, and
+            // for that moment the app looks started afresh.
+            for_duration: NEW_VOLUME_FOR,
+            ..standby_rule(
+                "standby_new_volume",
+                crate::standby::gauge::NEW_VOLUME_METRIC,
+                0.0,
+                "An app runs on a new volume while its standby keeps the old one's last copy, \
+                 for 5 minutes",
+            )
+        },
     ]
+}
+
+/// How long `standby_new_volume` waits before it fires.
+pub const NEW_VOLUME_FOR: Duration = Duration::from_secs(300);
+
+/// One of the standby rules: a warning once `metric_name` has stayed above
+/// `threshold` for a minute.
+fn standby_rule(name: &str, metric_name: &str, threshold: f64, description: &str) -> AlertRule {
+    AlertRule {
+        name: name.to_string(),
+        metric_name: metric_name.to_string(),
+        threshold,
+        operator: AlertOperator::GreaterThan,
+        for_duration: Duration::from_secs(60),
+        severity: AlertSeverity::Warning,
+        description: description.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -858,7 +913,7 @@ mod tests {
     #[test]
     fn default_rules_count() {
         let rules = builtin_rules(&AlertThresholds::default());
-        assert_eq!(rules.len(), 4);
+        assert_eq!(rules.len(), 8);
     }
 
     /// The built-in rules at their default thresholds: memory warns at 85%
@@ -892,6 +947,28 @@ mod tests {
                     80.0,
                     "Disk usage above 80% for 5 minutes".into()
                 ),
+                (
+                    "standby_stale".into(),
+                    1.0,
+                    "A standby copy older than its app's max_loss for 1 minute".into()
+                ),
+                (
+                    "standby_seeding_slow".into(),
+                    1.0,
+                    "A standby's first copy still on its way an hour past its app's max_loss"
+                        .into()
+                ),
+                (
+                    "standby_lost".into(),
+                    0.0,
+                    "No node can hold an app's standby copy, for 1 minute".into()
+                ),
+                (
+                    "standby_new_volume".into(),
+                    0.0,
+                    "An app runs on a new volume while its standby keeps the old one's last copy, for 5 minutes"
+                        .into()
+                ),
             ]
         );
     }
@@ -916,6 +993,24 @@ mod tests {
                 (97.5, "Memory usage above 97.5% for 2 minutes".into()),
                 (90.0, "Memory usage above 90% for 10 minutes".into()),
                 (70.0, "Disk usage above 70% for 5 minutes".into()),
+                (
+                    1.0,
+                    "A standby copy older than its app's max_loss for 1 minute".into()
+                ),
+                (
+                    1.0,
+                    "A standby's first copy still on its way an hour past its app's max_loss"
+                        .into()
+                ),
+                (
+                    0.0,
+                    "No node can hold an app's standby copy, for 1 minute".into()
+                ),
+                (
+                    0.0,
+                    "An app runs on a new volume while its standby keeps the old one's last copy, for 5 minutes"
+                        .into()
+                ),
             ]
         );
     }
@@ -952,6 +1047,108 @@ mod tests {
             firing[0].description,
             "Memory usage above 90% for 10 minutes"
         );
+    }
+
+    /// #2114: `standby_stale` fires for an app whose standby copy has
+    /// passed its window, names the app in its labels, and clears once a
+    /// newer copy brings the ratio back under 1.
+    #[test]
+    fn standby_stale_fires_past_the_window_and_clears_after_a_new_copy() {
+        let rules = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .filter(|rule| rule.name == "standby_stale")
+            .map(|rule| AlertRule {
+                for_duration: Duration::from_secs(0),
+                ..rule
+            })
+            .collect();
+        let mut evaluator = AlertEvaluator::new(rules);
+        let ratio = |value: f64| {
+            HashMap::from([(
+                MetricKey::with_labels(
+                    crate::standby::gauge::RATIO_METRIC,
+                    BTreeMap::from([("app".to_string(), "default/db".to_string())]),
+                ),
+                value,
+            )])
+        };
+        evaluator.evaluate(&ratio(0.4));
+        assert!(evaluator.firing_alerts().is_empty());
+        evaluator.evaluate(&ratio(1.2));
+        evaluator.evaluate(&ratio(1.2));
+        let firing = evaluator.firing_alerts();
+        assert_eq!(firing.len(), 1, "{firing:?}");
+        assert_eq!(firing[0].rule_name, "standby_stale");
+        evaluator.evaluate(&ratio(0.1));
+        assert!(evaluator.firing_alerts().is_empty());
+    }
+
+    /// Follow-up to #3288: `standby_new_volume` waits five minutes, so a
+    /// move's placement reaching a node before its new epoch can't fire it.
+    #[test]
+    fn the_new_volume_rule_waits_five_minutes() {
+        let rule = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .find(|rule| rule.name == "standby_new_volume")
+            .unwrap();
+        assert_eq!(rule.for_duration, Duration::from_secs(300));
+        assert!(
+            builtin_rules(&AlertThresholds::default())
+                .iter()
+                .filter(
+                    |rule| rule.name.starts_with("standby_") && rule.name != "standby_new_volume"
+                )
+                .all(|rule| rule.for_duration == Duration::from_secs(60))
+        );
+    }
+
+    /// Review of #3288: a first copy slow past its deadline, and a lost
+    /// standby, each fire their own rule from the series the home writes.
+    #[test]
+    fn a_slow_seed_and_a_lost_standby_fire_their_own_rules() {
+        let rules = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .filter(|rule| rule.name.starts_with("standby_"))
+            .map(|rule| AlertRule {
+                for_duration: Duration::from_secs(0),
+                ..rule
+            })
+            .collect();
+        let mut evaluator = AlertEvaluator::new(rules);
+        let series = |name: &str, value: f64| {
+            HashMap::from([(
+                MetricKey::with_labels(
+                    name,
+                    BTreeMap::from([("app".to_string(), "default/db".to_string())]),
+                ),
+                value,
+            )])
+        };
+        for (name, quiet, loud, rule) in [
+            (
+                crate::standby::gauge::SEEDING_METRIC,
+                0.9,
+                1.1,
+                "standby_seeding_slow",
+            ),
+            (crate::standby::gauge::LOST_METRIC, 0.0, 1.0, "standby_lost"),
+            (
+                crate::standby::gauge::NEW_VOLUME_METRIC,
+                0.0,
+                1.0,
+                "standby_new_volume",
+            ),
+        ] {
+            evaluator.evaluate(&series(name, quiet));
+            assert!(evaluator.firing_alerts().is_empty(), "{rule}");
+            evaluator.evaluate(&series(name, loud));
+            evaluator.evaluate(&series(name, loud));
+            let firing = evaluator.firing_alerts();
+            assert_eq!(firing.len(), 1, "{firing:?}");
+            assert_eq!(firing[0].rule_name, rule);
+            evaluator.evaluate(&series(name, quiet));
+            assert!(evaluator.firing_alerts().is_empty(), "{rule}");
+        }
     }
 
     /// An idle node is spare capacity, not a fault (#2171). With every
@@ -999,7 +1196,7 @@ mod tests {
     fn all_statuses_includes_every_rule() {
         let eval = AlertEvaluator::with_thresholds(&AlertThresholds::default());
         let statuses = eval.all_statuses();
-        assert_eq!(statuses.len(), 4);
+        assert_eq!(statuses.len(), 8);
         assert!(statuses.iter().all(|s| s.state == AlertPhase::Inactive));
     }
 

@@ -1270,6 +1270,86 @@ class Exports(Evidence):
         _, verdict = self.evaluate(self.snapshot(**{"export__rb-a-1_txt": "snap default/soak-writer/data/s2.tar.gz ok\n"}))
         self.assertEqual(self.failures(verdict), ["snapshot-missing"])
 
+    def test_a_node_that_never_uploads_an_archive_fails(self):
+        self.evaluate(self.snapshot(**{"export__rb-a-1_txt": "\n"}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 600, **{"export__rb-a-1_txt": "\n"}))
+        self.assertEqual(self.failures(verdict), [])
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + checker.SNAPSHOT_NONE_AFTER + 1,
+                                                 **{"export__rb-a-1_txt": "\n"}))
+        self.assertEqual(self.failures(verdict), ["snapshot-none"])
+
+    def test_only_a_node_that_can_snapshot_to_the_soaks_directory_is_held_to_snapshot_none(self):
+        # A node reports whether its volumes are on Btrfs, where it uploads
+        # and how many managed volumes it holds. ext4 refuses snapshots, an
+        # S3 upload never reaches the directory the guest lists (the
+        # rehearsal lane judges that store), and a node with no volume has
+        # nothing to snapshot.
+        late = NOW + checker.SNAPSHOT_NONE_AFTER + 1
+        for line, judged in (("snapshots ext4 file 1", False), ("snapshots btrfs s3 1", False),
+                             ("snapshots btrfs file 0", False), ("snapshots btrfs file 2", True)):
+            with self.subTest(line=line):
+                self.setUp()
+                self.evaluate(self.snapshot(**{"export__rb-a-1_txt": line + "\n"}))
+                _, verdict = self.evaluate(self.snapshot(ts=late, **{"export__rb-a-1_txt": line + "\n"}))
+                self.assertEqual("snapshot-none" in self.failures(verdict), judged)
+
+    def test_a_node_whose_capability_is_unknown_is_held_to_snapshot_none_and_warned(self):
+        # Fail closed: a guest whose snippet couldn't read its node.toml or
+        # stat its volumes says so, and is judged as an old report is.
+        late = NOW + checker.SNAPSHOT_NONE_AFTER + 1
+        for line in ("snapshots unknown file 1", "snapshots btrfs unknown 1", "snapshots btrfs file x",
+                     "snapshots ext4"):
+            with self.subTest(line=line):
+                self.setUp()
+                self.evaluate(self.snapshot(**{"export__rb-a-1_txt": line + "\n"}))
+                _, verdict = self.evaluate(self.snapshot(ts=late, **{"export__rb-a-1_txt": line + "\n"}))
+                self.assertIn("snapshot-none", self.failures(verdict))
+                self.assertIn("snapshot-capability",
+                              [item["check"] for item in verdict["findings"] if item["severity"] == "warn"])
+
+    def test_a_node_with_archives_is_never_snapshot_none(self):
+        one = "snap default/soak-writer/rb-a-1/data/archives/sha256-aa.tar.gz.sealed ok\n"
+        self.evaluate(self.snapshot(**{"export__rb-a-1_txt": one}))
+        _, verdict = self.evaluate(self.snapshot(ts=NOW + 2 * checker.SNAPSHOT_NONE_AFTER,
+                                                 **{"export__rb-a-1_txt": one}))
+        self.assertNotIn("snapshot-none", self.failures(verdict))
+
+
+class SnapshotCapability(unittest.TestCase):
+    """The guest's `snapshots FS SCHEME VOLUMES` snippet in qualify-sustained.sh,
+    run on this host with a stand-in node.toml and `stat`: it prints a line
+    only when it could read everything, so a failure never exempts a node."""
+
+    def run_snippet(self, toml=None, stat="echo btrfs"):
+        source = (Path(__file__).resolve().parent / "qualify-sustained.sh").read_text()
+        snippet = source.split("python3 - <<'SNAPSHOTS' 2>/dev/null || true\n", 1)[1].split("\nSNAPSHOTS\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            (root / "bin" / "stat").write_text(f"#!/bin/sh\n{stat}\n")
+            (root / "bin" / "stat").chmod(0o755)
+            volume = root / "volumes" / "default" / "soak-redis"
+            volume.mkdir(parents=True)
+            (volume / "data.volume.json").write_text("{}")
+            if toml is not None:
+                (root / "node.toml").write_text(toml.replace("VOLUMES", str(root / "volumes")))
+            script = snippet.replace("/etc/reliaburger/node.toml", str(root / "node.toml"))
+            result = subprocess.run(["python3", "-c", script], capture_output=True, text=True,
+                                    env=dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}"))
+        return result.stdout.strip()
+
+    def test_a_btrfs_node_uploading_to_a_directory_reports_its_volumes(self):
+        toml = '[storage]\nvolumes = "VOLUMES"\n[storage.snapshots]\nupload_url = "file:///x"\n'
+        self.assertEqual(self.run_snippet(toml), "snapshots btrfs file 1")
+        self.assertEqual(self.run_snippet(toml.replace("file:///x", "s3://b/v")), "snapshots btrfs s3 1")
+
+    def test_an_unreadable_node_toml_or_a_failing_stat_prints_nothing(self):
+        toml = '[storage]\nvolumes = "VOLUMES"\n'
+        self.assertEqual(self.run_snippet(None), "")
+        self.assertEqual(self.run_snippet("not = [toml"), "")
+        self.assertEqual(self.run_snippet(toml, stat="exit 1"), "")
+        self.assertEqual(self.run_snippet(toml, stat="echo"), "")
+
 
 class Registry(Evidence):
     """Pickle refuses tag reads without a leader; that's not the same as losing an image."""

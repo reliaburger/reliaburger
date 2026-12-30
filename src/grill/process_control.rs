@@ -18,6 +18,7 @@ use super::process_owner::{self, OwnerPhase, OwnerRecord, ProcessLaunch, remove_
 use super::{InstanceId, OrphanOutcome, OrphanStop};
 use crate::durable::validate_directory;
 use crate::file_lock::{FileLock, FileLockError};
+use crate::moves::writer_lease::{LeasedStart, WriterLease};
 
 /// How long Bun waits on an owner's exec socket for the answer.
 ///
@@ -643,6 +644,19 @@ impl ProcessControl {
     /// execution gate has reported about `exec` (#905), or once the owner
     /// has retired, which it may do without recording a report.
     pub(crate) async fn start(&self, id: &InstanceId) -> io::Result<OwnerRecord> {
+        self.start_leased(id, None).await
+    }
+
+    /// Start a prepared generation, under `writer_lease` when it's `Some`
+    /// (#2114): its epoch, and its expiry on the boot clock. A
+    /// generation whose own spec runs under a writer lease takes its lease
+    /// from this Bun's lease book when none is given, and doesn't start
+    /// without one.
+    pub(crate) async fn start_leased(
+        &self,
+        id: &InstanceId,
+        writer_lease: Option<LeasedStart>,
+    ) -> io::Result<OwnerRecord> {
         // Cancellation can leave a blocking mutation queued behind another
         // operation. Bind its authority before queueing that mutation, so it
         // cannot activate a successor prepared by the intervening lock holder.
@@ -671,17 +685,27 @@ impl ProcessControl {
             if !matches!(record.phase, OwnerPhase::Prepared) {
                 return Err(io::Error::other("process generation is not prepared"));
             }
+            let writer_lease = match writer_lease {
+                Some(lease) => Some(lease),
+                None if record.launch.spec.writer_lease => Some(book_lease(&id)?.into()),
+                None => None,
+            };
             let output = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
                 .custom_flags(nix::libc::O_NOFOLLOW)
                 .open(directory.join("owner.log"))?;
-            let mut child = tokio::process::Command::new(&this.executable)
+            let mut owner = tokio::process::Command::new(&this.executable);
+            owner
                 .args(["__process-owner", "--detach", "--directory"])
                 .arg(&directory)
                 .arg("--generation")
-                .arg(&record.nonce)
+                .arg(&record.nonce);
+            if let Some(start) = &writer_lease {
+                owner.args(process_owner::lease_arguments(start));
+            }
+            let mut child = owner
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -740,6 +764,49 @@ impl ProcessControl {
             }
         })
         .await
+    }
+
+    /// Extend the writer lease of a running generation to `lease` (#2114).
+    /// Its owner refuses a lease for another epoch than the one it started
+    /// under. Returns the expiry its owner now holds.
+    pub(crate) async fn renew_writer_lease(
+        &self,
+        id: &InstanceId,
+        lease: WriterLease,
+    ) -> io::Result<u64> {
+        let record = self.record(id).await?;
+        let response = tokio::task::spawn_blocking(move || {
+            request_json(
+                &record,
+                serde_json::json!({
+                    "nonce": record.nonce,
+                    "action": "lease",
+                    "epoch": lease.epoch,
+                    "expires_ns": lease.expires_ns,
+                    "recovery_epoch": lease.recovery_epoch,
+                }),
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
+        response["expires_ns"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("the owner's lease answer has no expiry"))
+    }
+
+    /// End the writer lease of a running generation now (#2114): its owner
+    /// kills the workload.
+    pub(crate) async fn revoke_writer_lease(&self, id: &InstanceId) -> io::Result<()> {
+        let record = self.record(id).await?;
+        tokio::task::spawn_blocking(move || {
+            request_json(
+                &record,
+                serde_json::json!({"nonce": record.nonce, "action": "revoke"}),
+            )
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(())
     }
 
     pub(crate) async fn record(&self, id: &InstanceId) -> io::Result<OwnerRecord> {
@@ -1682,16 +1749,36 @@ fn owner_timeout(error: io::Error) -> io::Error {
 }
 
 fn request(record: &OwnerRecord, action: &str) -> io::Result<serde_json::Value> {
+    request_json(
+        record,
+        serde_json::json!({"nonce": record.nonce, "action": action}),
+    )
+}
+
+/// The lease this Bun's book holds for the replica `id` names, to start it
+/// under (#2114).
+pub(crate) fn book_lease(id: &InstanceId) -> io::Result<WriterLease> {
+    let identity = super::InstanceIdentity::parse(&id.0).ok_or_else(|| {
+        io::Error::other("a workload under a writer lease needs a replica's instance id")
+    })?;
+    let replica = crate::moves::Replica {
+        app: crate::meat::types::AppId::new(&identity.app, &identity.namespace),
+        ordinal: identity.ordinal,
+    };
+    crate::moves::writer_lease::book()
+        .start_lease(&replica, crate::onion::lease::boot_clock_ns())
+        .map_err(io::Error::other)
+}
+
+/// Send one request line to the owner and read its one-line answer.
+fn request_json(record: &OwnerRecord, body: serde_json::Value) -> io::Result<serde_json::Value> {
     use std::io::{Read, Write};
     let path = process_owner::socket_path(record);
     process_owner::validate_socket_directory(
         path.parent()
             .ok_or_else(|| io::Error::other("invalid socket path"))?,
     )?;
-    let request = format!(
-        "{}\n",
-        serde_json::json!({"nonce": record.nonce, "action": action})
-    );
+    let request = format!("{body}\n");
     // This function runs on a blocking worker, and Tokio lets those finish
     // after it has stopped its timer during shutdown: a Tokio timeout here
     // panicked a Bun that had just shut down cleanly. A plain socket with one
@@ -1824,6 +1911,7 @@ mod tests {
             reusable_executor: false,
             host_process: false,
             initialiser: false,
+            writer_lease: false,
             root: OciRoot {
                 path: "/".into(),
                 readonly: false,
@@ -2482,25 +2570,52 @@ mod tests {
     }
 
     /// A workload that exits 7 on SIGTERM, so a test can tell a graceful
-    /// stop from a kill.
-    const GRACEFUL: &[&str] = &[
-        "sh",
-        "-c",
-        "trap 'exit 7' TERM; while :; do sleep 0.01; done",
-    ];
+    /// stop from a kill. Once its trap is set it creates the file named by
+    /// its first argument: a SIGTERM before then takes the default action
+    /// and kills the shell, which a slow, loaded host made a flake.
+    const GRACEFUL: &str = "trap 'exit 7' TERM; : > \"$1\"; while :; do sleep 0.01; done";
+
+    /// [`orphaned_launch_of`] running [`GRACEFUL`], returned once its trap
+    /// is set. `scratch` holds the file that says so.
+    async fn graceful_orphaned_launch(
+        control: &ProcessControl,
+        id: &InstanceId,
+        cgroups_path: Option<&str>,
+        scratch: &Path,
+    ) -> std::process::Child {
+        let ready = scratch.join(format!("{}.trapped", id.0));
+        let ready_argument = ready.to_str().unwrap();
+        let mut workload = orphaned_launch_of(
+            control,
+            id,
+            cgroups_path,
+            &["sh", "-c", GRACEFUL, "sh", ready_argument],
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !tokio::fs::try_exists(&ready).await.unwrap_or(false) {
+            if tokio::time::Instant::now() >= deadline {
+                let _ = workload.kill();
+                let _ = workload.wait();
+                panic!("the workload never set its TERM trap");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        workload
+    }
 
     /// A graceful look gives an orphan its stop signal and time to use it,
     /// as an ordinary stop would; a database run as a host app shuts down
     /// cleanly rather than crashing (#3086).
     #[tokio::test]
     async fn an_orphan_gets_its_stop_signal_and_exits_cleanly() {
-        let (control, _root, mount) = stand_in_control();
+        let (control, root, mount) = stand_in_control();
         let id = InstanceId("default__graceful-0".into());
-        let workload = orphaned_launch_of(
+        let workload = graceful_orphaned_launch(
             &control,
             &id,
             Some("/reliaburger/default/graceful/0"),
-            GRACEFUL,
+            root.path(),
         )
         .await;
         let pid = workload.id();
@@ -2518,13 +2633,13 @@ mod tests {
     /// A forced kill of an orphan doesn't wait for a grace (#3086).
     #[tokio::test]
     async fn a_forced_kill_of_an_orphan_skips_its_stop_signal() {
-        let (control, _root, mount) = stand_in_control();
+        let (control, root, mount) = stand_in_control();
         let id = InstanceId("default__forced-0".into());
-        let workload = orphaned_launch_of(
+        let workload = graceful_orphaned_launch(
             &control,
             &id,
             Some("/reliaburger/default/forced/0"),
-            GRACEFUL,
+            root.path(),
         )
         .await;
         let pid = workload.id();
@@ -2577,13 +2692,13 @@ mod tests {
     /// review, R2-1); only `cgroup.kill`, which needs no list, may stop it.
     #[tokio::test]
     async fn a_cgroup_that_never_reports_frozen_gets_no_member_signal() {
-        let (control, _root, mount) = stand_in_control();
+        let (control, root, mount) = stand_in_control();
         let id = InstanceId("default__thawed-0".into());
-        let mut workload = orphaned_launch_of(
+        let mut workload = graceful_orphaned_launch(
             &control,
             &id,
             Some("/reliaburger/default/thawed/0"),
-            GRACEFUL,
+            root.path(),
         )
         .await;
         let pid = workload.id();
