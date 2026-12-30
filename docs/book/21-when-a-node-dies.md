@@ -1686,6 +1686,20 @@ cold move's tombstone it's never deleted after a day: it may hold the writes
 the failover lost (question 8), so it stays listed in `relish volumes` until
 an operator removes it.
 
+`relish volumes` has to say so. It first explained every tombstone as a cold
+move's, gone a day after the move (#3353), because it only had the name to go
+by, and a failover's tombstone is named like any other. The node knows
+better: when it sets a copy aside it notes the tombstone in its ledger, and
+the note now carries `failover: true` when the order had a failover's cut.
+The move guard publishes the ledger in a small map keyed by node name, a
+`static` built on first use with `LazyLock` (the standard library's lazy
+static, like a `sync.Once` around a Go package variable), and the node's
+`GET /v1/volumes` marks each tombstone it finds there as `move` or
+`failover`. `relish` then says a failover's is kept until you remove it with
+`relish volumes delete`, since it may hold the writes the failover lost. A
+tombstone the ledger doesn't know (the node has only just started) gets a
+note that covers both cases.
+
 And then it's the standby. Its first copy goes against the base: node-2
 sends `btrfs send -p` with the cut it received as the parent, and node-3
 receives it against the cut it took itself, which `btrfs receive` finds by
@@ -2272,6 +2286,45 @@ never waits on anything, so it's never held across an `.await`.
 A node with no master key can't open an archive, and never will. It says so
 before anything stops, with the code `no_master_key`, and the leader cancels
 the restore.
+
+### Which archives
+
+Without `--archive`, `relish` picks the archives itself: the newest snapshot
+with a readable archive for every volume, so the volumes come back from one
+moment. The first version took "every volume" to mean every volume the store
+holds archives of. The QEMU rehearsal of the exit test showed why that's
+wrong (#3350). After a failover, the old home's copy sits beside the volume as
+`data.move-tombstone-m1-e0`, with its provisioning record, so it looks like a
+volume to anything that lists the node's volumes by their records. The
+snapshot schedule does exactly that: it has no spec to go by, only the disk.
+So every five minutes it snapshotted the tombstone and uploaded it as one of
+the app's volumes, and the restore then wanted an archive of the tombstone
+too, which no snapshot of the live volume had. The default restore failed in
+the one story 0.4.2 is about: a node dies, the app fails over, you restore.
+
+Two fixes, one at each end. The node has `VolumeManager::own_volumes`, the
+provisioned volumes less every copy a move kept aside (a tombstone, a leftover
+staging named `.move-orphan-`, a restore's `.move-displaced-` copy), and the
+schedule and `relish snapshot create` take only those; naming a kept-aside
+copy to `relish snapshot create --volume` is refused. Leaving copies out by
+name only works if no real volume has such a name, so `relish apply` now
+refuses a managed volume whose mount path ends like one: it would otherwise be
+an app's volume that's never backed up and never restored, without a word. And `relish` now asks
+the cluster for the app's spec and picks one archive per volume the spec
+declares, ignoring archives of anything else. That second half matters even
+with the first: a store written by an older build still holds the tombstone
+archives, and a volume the app no longer declares leaves its old archives
+behind too. `choose_archives` takes the declared volumes as a slice,
+`&[String]`, a borrowed view of the caller's `Vec`, so the tests hand it a
+literal list and the command hands it the spec's.
+
+The same rehearsal caught the error's prefix. `relish snapshot restore
+--from` reported its failures through the `Recovery` variant of `RelishError`,
+whose message starts "council recover failed:", because the two commands were
+written side by side. Each now has its own variant, so the message names the
+command you ran. And because `relish` now reads the spec first, an app that
+isn't applied answers 404 there; `relish` says what the cluster's own refusal
+says, "apply it first, stopped if you like", rather than the bare 404.
 
 ### Picking a node
 

@@ -6128,11 +6128,11 @@ pub async fn snapshot_list_from(
     output: OutputFormat,
 ) -> Result<(), RelishError> {
     let store = crate::grill::archive::ArchiveStore::from_url(from)
-        .map_err(|e| RelishError::Recovery(e.to_string()))?;
+        .map_err(|e| RelishError::SnapshotList(e.to_string()))?;
     let listed = store
         .list(namespace, app)
         .await
-        .map_err(|e| RelishError::Recovery(cleaned(&from_bucket(&e.to_string()))))?;
+        .map_err(|e| RelishError::SnapshotList(cleaned(&from_bucket(&e.to_string()))))?;
     let rows: Vec<ArchiveListing> = listed
         .into_iter()
         .map(|listed| match listed.manifest {
@@ -6212,16 +6212,26 @@ pub async fn snapshot_list_from(
 
 /// Pick a restore's archives from what the store holds (#2115): the
 /// manifests `named` (each volume once), or with none named the newest
-/// readable archive of each volume. A named manifest that can't be read
-/// fails with the reader's code.
+/// snapshot with a readable archive for each volume in `declared`, the
+/// managed volumes the app's spec declares. An archive of any other volume
+/// is no volume of the app's (a tombstone an older build uploaded, or a
+/// volume the app no longer declares, #3350): it's ignored, and naming one
+/// is refused. A named manifest that can't be read fails with the reader's
+/// code.
 pub fn choose_archives(
     listed: Vec<crate::grill::archive::ListedArchive>,
     named: &[String],
+    declared: &[String],
 ) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
-    let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
-    if named.is_empty() {
-        return newest_whole_snapshot(listed);
+    if declared.is_empty() {
+        return Err(RelishError::SnapshotRestore(
+            "the app declares no managed volume, so there's nothing to restore".to_string(),
+        ));
     }
+    if named.is_empty() {
+        return newest_whole_snapshot(listed, declared);
+    }
+    let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
     let mut listed = listed;
     for key in named {
         let Some(position) = listed.iter().position(|archive| {
@@ -6237,8 +6247,20 @@ pub fn choose_archives(
         };
         let archive = listed.swap_remove(position);
         let manifest = archive.manifest.map_err(|error| {
-            RelishError::Recovery(format!("archive {key}: {}: {error}", error.code()))
+            RelishError::SnapshotRestore(format!("archive {key}: {}: {error}", error.code()))
         })?;
+        if !declared.contains(&manifest.volume_path) {
+            return Err(RelishError::InvalidArgument {
+                argument: "--archive".into(),
+                reason: format!(
+                    "{key} is an archive of {}, and the app doesn't declare volume {}; it \
+                     declares {}",
+                    manifest.volume_path,
+                    manifest.volume_path,
+                    declared.join(", ")
+                ),
+            });
+        }
         if chosen
             .iter()
             .any(|choice| choice.volume == manifest.volume_path)
@@ -6259,29 +6281,29 @@ pub fn choose_archives(
     Ok(chosen)
 }
 
-/// The newest snapshot with a readable archive for every volume the store
-/// holds for the app, so the volumes come back from one moment (#3265
-/// review). A snapshot is one node's name for one sweep: every volume's
-/// archive from that node under that name. `listed` is newest first.
+/// The newest snapshot with a readable archive for every volume in
+/// `declared`, so the volumes come back from one moment (#3265 review). A
+/// snapshot is one node's name for one sweep: every volume's archive from
+/// that node under that name. `listed` is newest first; archives of any
+/// other volume are left out (#3350).
 fn newest_whole_snapshot(
     listed: Vec<crate::grill::archive::ListedArchive>,
+    declared: &[String],
 ) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
     let readable: Vec<_> = listed
         .into_iter()
         .filter_map(|archive| archive.manifest.ok().map(|m| (archive.manifest_key, m)))
+        .filter(|(_, manifest)| declared.contains(&manifest.volume_path))
         .collect();
-    let mut volumes: Vec<&str> = readable
-        .iter()
-        .map(|(_, manifest)| manifest.volume_path.as_str())
-        .collect();
+    let mut volumes: Vec<&str> = declared.iter().map(String::as_str).collect();
     volumes.sort_unstable();
     volumes.dedup();
-    if volumes.is_empty() {
-        return Err(RelishError::Recovery(
-            "the store holds no readable archive for the app; `relish snapshot list --from` \
-             says why"
-                .to_string(),
-        ));
+    if readable.is_empty() {
+        return Err(RelishError::SnapshotRestore(format!(
+            "the store holds no readable archive of the app's volumes ({}); `relish snapshot \
+             list --from` says why",
+            volumes.join(", ")
+        )));
     }
     let mut tried: Vec<(&str, &str)> = Vec::new();
     for (_, newest) in &readable {
@@ -6306,7 +6328,7 @@ fn newest_whole_snapshot(
             return Ok(chosen);
         }
     }
-    Err(RelishError::Recovery(format!(
+    Err(RelishError::SnapshotRestore(format!(
         "no snapshot in the store has a readable archive for every volume ({}); name one \
          archive per volume with --archive",
         volumes.join(", ")
@@ -6320,6 +6342,34 @@ fn archive_key_of(archive: &crate::grill::archive::ListedArchive) -> Option<&Str
         .as_ref()
         .ok()
         .map(|manifest| &manifest.archive)
+}
+
+/// The managed volumes `namespace/app`'s spec declares, as the cluster
+/// holds it: the volumes a restore or a rehearsal takes an archive for
+/// (#3350).
+pub async fn declared_volumes(
+    client: &BunClient,
+    app: &str,
+    namespace: &str,
+) -> Result<Vec<String>, RelishError> {
+    let view = client
+        .app_spec(app, namespace)
+        .await
+        .map_err(|error| unapplied_app(app, namespace, error))?;
+    Ok(crate::bun::volume_retirement::declared_managed_volumes(
+        &view.spec,
+    ))
+}
+
+/// The spec route's 404 for an app that isn't applied, in the words the
+/// restore's own refusal uses (review of #3357); any other error as it is.
+fn unapplied_app(app: &str, namespace: &str, error: RelishError) -> RelishError {
+    match error {
+        RelishError::ApiError { status: 404, .. } => RelishError::SnapshotRestore(format!(
+            "app {namespace}/{app} doesn't exist; apply it first, stopped if you like"
+        )),
+        other => other,
+    }
 }
 
 /// `relish snapshot restore APP --from URL [--archive KEY]... [--to NODE]`
@@ -6336,22 +6386,72 @@ pub async fn snapshot_restore_from(
     node_is_off: Option<&str>,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
-    let store = crate::grill::archive::ArchiveStore::from_url(from)
-        .map_err(|e| RelishError::Recovery(format!("{}: {e}", e.code())))?;
-    let listed = store
-        .list(namespace, app)
-        .await
-        .map_err(|e| RelishError::Recovery(format!("{}: {e}", e.code())))?;
-    let command = crate::moves::RestoreCommand {
-        app: app.to_string(),
-        namespace: namespace.to_string(),
-        from: from.to_string(),
-        archives: choose_archives(listed, archives)?,
-        to: to.map(str::to_string),
-        node_is_off: node_is_off.map(str::to_string),
+    let request = RestoreFromStore {
+        app,
+        namespace,
+        from,
+        archives,
+        to,
+        node_is_off,
     };
-    let record = BunClient::default_local().restore_request(&command).await?;
+    let record = restore_from_store(&BunClient::default_local(), &request).await?;
     print_output(&super::move_cmd::Shown::now(record), output)
+}
+
+/// What `relish snapshot restore --from` asks for.
+#[derive(Debug, Clone, Copy)]
+pub struct RestoreFromStore<'a> {
+    pub app: &'a str,
+    pub namespace: &'a str,
+    /// The object store's URL.
+    pub from: &'a str,
+    /// Manifest or archive keys, one per volume; empty = the newest
+    /// snapshot that covers every volume the app declares.
+    pub archives: &'a [String],
+    /// The node to restore onto; `None` = the cluster picks.
+    pub to: Option<&'a str>,
+    /// The operator's word that the app's home is powered off.
+    pub node_is_off: Option<&'a str>,
+}
+
+/// Pick the archives for `request` from its store, for the volumes the
+/// app's spec declares (#3350), and ask the cluster through `client` to
+/// restore them. The move it started.
+pub async fn restore_from_store(
+    client: &BunClient,
+    request: &RestoreFromStore<'_>,
+) -> Result<crate::moves::MoveRecord, RelishError> {
+    let store = crate::grill::archive::ArchiveStore::from_url(request.from)
+        .map_err(|e| RelishError::SnapshotRestore(format!("{}: {e}", e.code())))?;
+    let listed = store
+        .list(request.namespace, request.app)
+        .await
+        .map_err(|e| RelishError::SnapshotRestore(format!("{}: {e}", e.code())))?;
+    require_a_readable_archive(&listed)?;
+    let declared = declared_volumes(client, request.app, request.namespace).await?;
+    let command = crate::moves::RestoreCommand {
+        app: request.app.to_string(),
+        namespace: request.namespace.to_string(),
+        from: request.from.to_string(),
+        archives: choose_archives(listed, request.archives, &declared)?,
+        to: request.to.map(str::to_string),
+        node_is_off: request.node_is_off.map(str::to_string),
+    };
+    client.restore_request(&command).await
+}
+
+/// Refuse a store with no readable archive for the app before asking the
+/// cluster anything, so an empty store is named as the problem.
+pub fn require_a_readable_archive(
+    listed: &[crate::grill::archive::ListedArchive],
+) -> Result<(), RelishError> {
+    if listed.iter().any(|archive| archive.manifest.is_ok()) {
+        return Ok(());
+    }
+    Err(RelishError::SnapshotRestore(
+        "the store holds no readable archive for the app; `relish snapshot list --from` says why"
+            .to_string(),
+    ))
 }
 
 /// Restore a snapshot over its live volume (stop the app first).
@@ -6482,6 +6582,7 @@ mod tests {
                 taken("m4", "/logs", "a", "100"),
             ],
             &[],
+            &declared(&["/data", "/logs"]),
         )
         .unwrap();
         let picked: Vec<_> = chosen
@@ -6489,13 +6590,14 @@ mod tests {
             .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
             .collect();
         assert_eq!(picked, [("/data", "m2"), ("/logs", "m3")]);
-        assert!(super::choose_archives(Vec::new(), &[]).is_err());
+        assert!(super::choose_archives(Vec::new(), &[], &declared(&["/data"])).is_err());
         let torn = super::choose_archives(
             vec![
                 taken("m1", "/data", "a", "300"),
                 taken("m2", "/logs", "b", "300"),
             ],
             &[],
+            &declared(&["/data", "/logs"]),
         )
         .unwrap_err()
         .to_string();
@@ -6509,16 +6611,22 @@ mod tests {
         let chosen = super::choose_archives(
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m3".into()],
+            &declared(&["/data"]),
         )
         .unwrap();
         assert_eq!(chosen[0].manifest, "m3");
-        let missing = super::choose_archives(vec![listed("m1", "/data")], &["nope".into()])
-            .unwrap_err()
-            .to_string();
+        let missing = super::choose_archives(
+            vec![listed("m1", "/data")],
+            &["nope".into()],
+            &declared(&["/data"]),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(missing.contains("no manifest nope"), "{missing}");
         let twice = super::choose_archives(
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m1".into(), "m3".into()],
+            &declared(&["/data"]),
         )
         .unwrap_err()
         .to_string();
@@ -6530,10 +6638,110 @@ mod tests {
                 problem: crate::grill::archive::ManifestProblem::BeforeSealing,
             }),
         };
-        let error = super::choose_archives(vec![unreadable], &["m9".into()])
+        let error = super::choose_archives(vec![unreadable], &["m9".into()], &declared(&["/data"]))
             .unwrap_err()
             .to_string();
         assert!(error.contains("manifest_unreadable"), "{error}");
+    }
+
+    /// Review of #3357: restoring an app that isn't applied says to apply
+    /// it first, as the cluster's own refusal does, not the bare 404.
+    #[test]
+    fn restoring_an_app_that_isnt_applied_says_to_apply_it_first() {
+        let error = super::unapplied_app(
+            "db",
+            "default",
+            super::RelishError::ApiError {
+                status: 404,
+                body: "no app \"db\"".into(),
+            },
+        )
+        .to_string();
+        assert_eq!(
+            error,
+            "snapshot restore failed: app default/db doesn't exist; apply it first, stopped if \
+             you like"
+        );
+        let other = super::unapplied_app(
+            "db",
+            "default",
+            super::RelishError::ApiError {
+                status: 403,
+                body: "forbidden".into(),
+            },
+        );
+        assert!(matches!(
+            other,
+            super::RelishError::ApiError { status: 403, .. }
+        ));
+    }
+
+    fn declared(volumes: &[&str]) -> Vec<String> {
+        volumes.iter().map(ToString::to_string).collect()
+    }
+
+    /// #3350: after a failover the store may hold archives of the copies
+    /// it kept aside (an older build's schedule uploaded them every sweep,
+    /// from both nodes). With no `--archive`, a restore takes the newest
+    /// snapshot that covers every volume the app declares, and ignores
+    /// every other archive.
+    #[test]
+    fn a_restore_after_a_failover_ignores_archives_of_undeclared_volumes() {
+        let tomb = "/data.move-tombstone-m1-e0";
+        let chosen = super::choose_archives(
+            vec![
+                taken("t3", tomb, "b", "400"),
+                taken("t2", "/data.move-tombstone-m2-e1", "a", "400"),
+                taken("m2", "/data", "a", "300"),
+                taken("t1", tomb, "a", "300"),
+                taken("m1", "/data", "b", "200"),
+            ],
+            &[],
+            &declared(&["/data"]),
+        )
+        .unwrap();
+        let picked: Vec<_> = chosen
+            .iter()
+            .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
+            .collect();
+        assert_eq!(picked, [("/data", "m2")]);
+
+        // Naming a kept-aside copy's archive is refused: it isn't a
+        // volume of the app.
+        let named = super::choose_archives(
+            vec![
+                taken("t1", tomb, "a", "300"),
+                taken("m2", "/data", "a", "300"),
+            ],
+            &["t1".into()],
+            &declared(&["/data"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(named.contains("doesn't declare volume"), "{named}");
+
+        // The volumes the error names are the app's, and the error names
+        // the command that failed.
+        let missing = super::choose_archives(
+            vec![
+                taken("t1", tomb, "a", "300"),
+                taken("m2", "/data", "a", "300"),
+            ],
+            &[],
+            &declared(&["/data", "/logs"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing.starts_with("snapshot restore failed: ")
+                && missing.contains("(/data, /logs)")
+                && !missing.contains("tombstone"),
+            "{missing}"
+        );
+        let none = super::choose_archives(vec![taken("m2", "/data", "a", "1")], &[], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(none.contains("declares no managed volume"), "{none}");
     }
 
     /// #1667: what `relish acme` prints, without keys or roots.

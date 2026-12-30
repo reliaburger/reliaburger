@@ -237,9 +237,11 @@ pub async fn snapshot_tick(
             .errors
             .extend(interrupted.errors.iter().map(ToString::to_string));
 
-        // Phase 1: snapshot every provisioned volume of every app.
+        // Phase 1: snapshot every volume of every app, but no copy a move
+        // or a failover kept aside beside one (#3350): a tombstone isn't
+        // the app's, and a restore would take its archive for one.
         for (namespace, app) in volumes.provisioned_apps() {
-            for volume_path in volumes.provisioned_volumes(&namespace, &app) {
+            for volume_path in volumes.own_volumes(&namespace, &app) {
                 match snapshots.create(&namespace, &app, &volume_path, None, now) {
                     Ok(_) => report.created += 1,
                     Err(e) => report
@@ -1364,6 +1366,35 @@ mod tests {
         assert_eq!(report.unexplained, vec![orphan.display().to_string()]);
         assert_eq!(report.interrupted_removed, 0);
         assert!(orphan.exists());
+    }
+
+    /// #3350: the sweep snapshots an app's volumes, never a tombstone a
+    /// failover or a move kept aside beside one. (These are plain
+    /// directories, which can't be snapshotted, so each volume the sweep
+    /// tries shows as an error.)
+    #[tokio::test]
+    async fn sweep_leaves_out_the_copies_a_move_kept_aside() {
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let volumes = VolumeManager::new(volumes_dir.path());
+        let live = volumes
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        crate::moves::volume::tombstone(&live, crate::moves::MoveId(1), 0).unwrap();
+        volumes
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        volumes
+            .create_managed_volume("default", "db", Path::new("/data.move-orphan-m2"), None)
+            .unwrap();
+
+        let report = tick(volumes_dir.path(), 5, None).await;
+        let tried = report.created + report.errors.len();
+        assert_eq!(tried, 1, "{:?}", report.errors);
+        assert!(
+            !report.errors.iter().any(|error| error.contains(".move-")),
+            "{:?}",
+            report.errors
+        );
     }
 
     #[tokio::test]
@@ -3147,6 +3178,58 @@ mod tests {
         manifest: crate::grill::archive::ArchiveManifest,
         _fs: ScratchBtrfs,
         _destination: tempfile::TempDir,
+    }
+
+    /// #3350 on real Btrfs: after a failover set the old copy aside, the
+    /// sweep snapshots and uploads the app's volume only.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_sweep_uploads_the_volume_and_not_its_tombstone() {
+        let fs = ScratchBtrfs::new();
+        let volumes_dir = fs.mount.join("volumes");
+        std::fs::create_dir(&volumes_dir).unwrap();
+        let volumes = VolumeManager::new(&volumes_dir);
+        let old = volumes
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        crate::moves::volume::tombstone(&old, crate::moves::MoveId(1), 0).unwrap();
+        volumes
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let mut uploader = SnapshotUploader::from_url(
+            &format!("file://{}", destination.path().display()),
+            "node-a",
+            Duration::from_secs(120),
+            test_seal(),
+        )
+        .unwrap();
+        uploader.spool_space = roomy_disk;
+        let report = snapshot_tick(
+            &volumes_dir,
+            7,
+            Some(&uploader),
+            SystemTime::now(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            (report.created, report.uploaded),
+            (1, 1),
+            "{:?}",
+            report.errors
+        );
+        let listed = ArchiveStore::from_url(&format!("file://{}", destination.path().display()))
+            .unwrap()
+            .list("default", "db")
+            .await
+            .unwrap();
+        let volumes: Vec<_> = listed
+            .into_iter()
+            .map(|archive| archive.manifest.unwrap().volume_path)
+            .collect();
+        assert_eq!(volumes, ["/data"]);
     }
 
     #[cfg(target_os = "linux")]

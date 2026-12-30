@@ -537,6 +537,15 @@ pub enum RelishError {
     #[error("council recover failed: {0}")]
     Recovery(String),
 
+    /// `relish snapshot restore --from` couldn't pick or read the archives
+    /// it restores from (#2115, #3350).
+    #[error("snapshot restore failed: {0}")]
+    SnapshotRestore(String),
+
+    /// `relish snapshot list --from` couldn't read the object store.
+    #[error("snapshot list failed: {0}")]
+    SnapshotList(String),
+
     /// A recovery rehearsal couldn't run, or ran and failed (#632), so the
     /// command exits non-zero.
     #[error("rehearsal: {0}")]
