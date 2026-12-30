@@ -1005,6 +1005,19 @@ them all, name archives with `--archive`, once per volume, using the manifest
 keys `relish snapshot list --from` prints. Archives of any other volume, such
 as one the app no longer declares, are ignored, and naming one is refused.
 
+Shortly after a failover, "newest" can be the wrong archive. A home cut off
+from the cluster (as opposed to powered off) goes on taking scheduled
+snapshots of a volume it no longer owns, and uploads them once it's back, so
+the newest archive in the store can be the old home's stale copy rather than
+the new home's
+([#3367](https://github.com/reliaburger/reliaburger/issues/3367), fixed in
+0.4.3). Until the new home has taken and uploaded its first snapshot, name
+its archive with `--archive`, or wait for that snapshot. `relish snapshot
+list db --from s3://backups/volumes` shows when each archive was taken and on
+which node, so pick the newest one from the node the app runs on now
+(`relish inspect db` names it). `relish snapshot rehearse` picks the newest
+archive the same way, and takes `--archive` too.
+
 `relish` lists the store with the credentials in its own environment, and
 the target opens it with the credentials in the target's environment, as the
 snapshot schedule does. A `file://` store must be at the same path on both.
