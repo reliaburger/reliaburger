@@ -3,13 +3,16 @@
 **Written 28 December 2026 and rehearsed twice on the QEMU lab** (three
 aarch64 nodes): on 29 December on the train with #3331 (image
 2026.53.1053), and on 30 December on the frozen train at b19c6b325 (image
-2026.53.1081), as the steps are written here. **It has not been run on the
-Wyses.** Both rehearsals passed every limit below. The first corrected this
+2026.53.1081), as the steps are written here. **It ran on the three Wyses
+on 30 December 2026 and passed**, on the same build: the record is
+`docs/qualification/2026-12-30-v0.4.2-exit-test.md`. Both rehearsals passed
+every limit below. The first corrected this
 sheet and found five bugs; the second ran with their fixes and needed none
 of the first's workarounds. Both are under [What the QEMU rehearsals
 found](#what-the-qemu-rehearsals-found). Check each command against `relish
-manual` on the build under test, and correct this sheet again from the
-first run on real machines.
+manual` on the build under test. On the Wyses the commands ran as written;
+the one change since is `ex-ledger`'s CPU limit, raised from 200m to 500m
+because the Wyses throttled it, and not yet run.
 
 It runs after `run-lab.sh`'s `claim` step, from the lab folder, beside the
 [hardware lane](../README.md#9-the-hardware-lane). Once it has passed by
