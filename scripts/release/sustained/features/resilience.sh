@@ -28,7 +28,7 @@ resilience_manifest() {
     cat <<'TOML'
 [app.soak-spread]
 image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
-memory = "1Mi-8Mi"
+memory = "4Mi-16Mi"
 command = ["/bin/sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
 replicas = 2
 

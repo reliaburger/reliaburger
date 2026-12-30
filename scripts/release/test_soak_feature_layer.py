@@ -1104,3 +1104,32 @@ write_record
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FixtureMemoryFloor(unittest.TestCase):
+    """Every app a soak lane applies must pass `relish apply`'s validation:
+    a memory limit below the 16 MiB `runc init` needs is refused
+    (src/config/validate.rs). The resilience lane's 8 MiB fixture was, and the
+    0.4.2 gate's V02 fast tier dropped the lane at setup (30 December 2026)."""
+
+    FLOOR = 16 * 1024 * 1024
+    UNITS = {"Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3}
+
+    def limit_bytes(self, value):
+        limit = value.split("-")[-1]
+        number = re.fullmatch(r"(\d+)(Ki|Mi|Gi)", limit)
+        self.assertIsNotNone(number, f"unreadable memory {value!r}")
+        return int(number.group(1)) * self.UNITS[number.group(2)]
+
+    def test_every_soak_fixture_asks_for_at_least_the_memory_a_container_needs(self):
+        sustained = Path(__file__).resolve().parent / "sustained"
+        found = 0
+        for script in sorted(sustained.rglob("*.sh")):
+            for line in script.read_text().splitlines():
+                match = re.match(r'\s*memory = "([^"]+)"', line)
+                if not match:
+                    continue
+                found += 1
+                self.assertGreaterEqual(self.limit_bytes(match.group(1)), self.FLOOR,
+                                        f"{script.name}: memory = {match.group(1)!r}")
+        self.assertGreater(found, 0, "no fixture memory lines found: the scan is broken")
