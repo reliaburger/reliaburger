@@ -1191,6 +1191,9 @@ What you'll notice:
   doesn't take it too, and if the guardian dies, its owner starts another.
   It needs cgroup v2 on Linux 5.14 or later: Bun refuses to start an app
   with a standby, saying why, on a node without `cgroup.kill`.
+- `relish exec` into a protected app runs inside its container, so it lives
+  and dies with the app: when the lease runs out, or the owner dies, the
+  exec'd command goes too.
 - Declaring a standby on a running app restarts each of its replicas once,
   so that the replica runs under a lease from its start.
 - The lease fences the app's own container only, so `relish apply` refuses

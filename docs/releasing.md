@@ -88,7 +88,8 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   queue: GitHub's hosted macOS runners went unavailable for days in December
   2026 ("not acquired by Runner of type hosted even after multiple
   attempts"), and the job held every train PR's required check. The release
-  gate records a macOS run instead ([code freeze](#code-freeze), step 4).
+  gate records a macOS run instead ([code freeze](#code-freeze), step 4). It builds no
+  appliance image: that's the push's job (below).
 - **The merge queue** runs every job but portable macOS, the heavy suites
   included, on the batch merged onto the train, before any of it lands. The
   queue requires the single check `ignored-test evidence`, which waits for
@@ -106,7 +107,16 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   on that exact commit passed every job at its first attempt, and everything
   when it didn't (a direct push, say). When the train's dependencies differ
   from `main`'s it still runs portable Linux, to save the cache its PRs
-  restore.
+  restore. When it changes a file on `appliance.yml`'s path list (nearly
+  every code change), the push also builds both appliance images and runs
+  their QEMU tests. A newer push to the same train cancels that run, so at
+  most one appliance build per train is going and only the latest train
+  state finishes; a push run never cancels a pull request's run or a
+  publish. PRs into a train built the image themselves until 27 December
+  2026, when the maintainer moved it to the push: each run holds a runner
+  for 60 to 90 minutes, and one per train PR had starved the merge queue
+  for hours that day. A break still shows up within one merge, and the
+  gate PR still blocks on its own run.
 - **The gate PR** into `main` gets the light set on each push, because the
   merge queue has just run everything on the same code
   ([#1443](https://github.com/reliaburger/reliaburger/issues/1443)). At code
@@ -117,7 +127,8 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   ready for review the evidence gate refuses it until it carries the
   label, so it can't merge on the light set
   ([#2483](https://github.com/reliaburger/reliaburger/issues/2483)).
-  Once it's ready, and when it changes a file `appliance.yml`'s path list
+  It's a pull request into `main`, so `appliance.yml` builds the image
+  for it too. Once it's ready, and when it changes a file `appliance.yml`'s path list
   names (any of `src/`, `ebpf/`, `build.rs`, `image/`, `Cargo.toml` or
   `Cargo.lock` among them, so in practice every gate PR), it also waits
   for the appliance's QEMU tests: `ci.yml`'s
@@ -217,7 +228,9 @@ run names it and goes on
    train's frozen tip, or `main` (the default) once the previous release is
    out.
 2. **Add the branch to the merge-queue ruleset** (25015244) by its exact
-   name, then check that `rules/branches/release-X-Y-Z` lists
+   name, and set the queue's `grouping_strategy` to `HEADGREEN` and
+   `max_entries_to_build` to 5 where they differ
+   ([settings](#merging-through-the-queue)), then check that `rules/branches/release-X-Y-Z` lists
    `merge_queue` and `required_status_checks`. The script stops if it
    doesn't, because a train without them has no queue
    ([merging through the queue](#merging-through-the-queue)). A pattern such
@@ -241,7 +254,9 @@ Without the script, step 2 by hand is:
 
 ```
 gh api repos/reliaburger/reliaburger/rulesets/25015244 > ruleset.json
-# add "refs/heads/release-X-Y-Z" to .conditions.ref_name.include, then
+# add "refs/heads/release-X-Y-Z" to .conditions.ref_name.include, and in the
+# merge_queue rule set "grouping_strategy": "HEADGREEN" and
+# "max_entries_to_build": 5, then
 gh api -X PUT repos/reliaburger/reliaburger/rulesets/25015244 --input ruleset.json
 gh api repos/reliaburger/reliaburger/rules/branches/release-X-Y-Z
 ```
@@ -307,12 +322,13 @@ the queue without saying so, so afterwards check that `isInMergeQueue` is
 true, and again after any queue event. The queue
 builds each PR alone on a temporary branch, `gh-readonly-queue/<train>/pr-<N>-<base>`,
 whose base is the entry ahead of it (or the train), and `ci.yml`'s
-`merge_group` trigger runs every job but portable macOS on it. The PR lands only if `ignored-test
-evidence` passes on that exact commit and on every entry ahead. Up to
+`merge_group` trigger runs every job but portable macOS on it. The queue
+groups by `HEADGREEN`: a PR lands once `ignored-test evidence` passes on its
+own entry or on an entry behind it, whose commit contains it. Up to
 `max_entries_to_build` entries build at once, and up to
 `max_entries_to_merge` that have passed land in one push; neither puts two
-PRs in one build. An entry that fails drops out, and every entry behind it is
-rebuilt without it.
+PRs in one build. An entry that fails, with nothing behind it green, drops
+out, and every entry behind it is rebuilt without it.
 
 **Check for a conflict with the queue first.** Run `python3
 scripts/ci/queue_conflicts.py <PR>` before queueing. A PR that conflicts with
@@ -334,9 +350,12 @@ groups building at once, a group's jobs waited more than twice as long for a
 runner as they ran, and the slowest group took the whole 240-minute timeout.
 Build concurrency doesn't change the runner-minutes the queue uses, since each
 entry is built once, but 1 would land under one PR an hour against the 2.25
-an hour that week. The recommendation for the maintainer is
+an hour that week. The recommendation for the maintainer was
 `max_entries_to_build` 3 and `check_response_timeout_minutes` 360, keeping
-"only merge non-failing pull requests" (`ALLGREEN`).
+"only merge non-failing pull requests" (`ALLGREEN`). Since 27 December 2026
+the ruleset builds 5 at once and groups by `HEADGREEN`, so a green entry
+lands the ones ahead of it without each needing its own green build, and
+`open_train.py` sets both on every train it opens.
 
 Why bother, when the push to the train runs everything anyway? Because the
 push runs after the merge. Without the queue, a PR that passed the light set
@@ -1441,7 +1460,7 @@ installed from one run takes the next run's OS update
 each run made a throwaway key, and a unit refused every other run's update.
 
 - The private key is `RELIABURGER_LAB_OS_KEY`, a **repository** secret (not an
-  environment's: pull request runs read it, and the image job has no
+  environment's: pull request and train push runs read it, and the image job has no
   environment), in the same format as the release key's secret. One step of
   `appliance.yml`, "Lab signing key", reads it, and only when the run doesn't
   publish. Anyone who can push a branch can reach it, which is why only lab

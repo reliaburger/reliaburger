@@ -3,16 +3,17 @@ name: Appliance image
 # The Reliaburger appliance: Ubuntu 26.04 built with mkosi, one native build
 # per architecture (docs/plans/archive/2026-10-01-plan-appliance-product.md, W1).
 #
-# Pull requests build the `lab` profile, boot-test it and sign it with the
-# lab key (RELIABURGER_LAB_OS_KEY, one key for every lab run, so the Wyse
-# lab updates across runs; a throwaway key where the secret doesn't reach),
-# for the QEMU lab. On x86-64 they also build a next version
-# and a lab os-channel.json naming it, signed with the same key, so the OS
-# update runs end to end in CI and in the Wyse lab; and a broken version
-# whose bun never starts, so CI proves a bad update falls back by itself
-# and times it, and the Wyse lab can stage the same. A dispatched lab build's
-# artefacts are kept a week, for the lab; a pull request's for a day. Every
-# QEMU test uses a 7.25 GiB disk, a Wyse 3040's eMMC (image/tests/disk.sh).
+# Pull requests into main, and pushes to a release-* train, build the `lab`
+# profile, boot-test it and sign it with the lab key (RELIABURGER_LAB_OS_KEY,
+# one key for every lab run, so the Wyse lab updates across runs; a throwaway
+# key where the secret doesn't reach), for the QEMU lab. On x86-64 they also
+# build a next version and a lab os-channel.json naming it, signed with the
+# same key, so the OS update runs end to end in CI and in the Wyse lab; and a
+# broken version whose bun never starts, so CI proves a bad update falls back
+# by itself and times it, and the Wyse lab can stage the same. A dispatched
+# lab build's artefacts are kept a week, for the lab; a pull request's or a
+# push's for a day. Every QEMU test uses a 7.25 GiB disk, a Wyse 3040's eMMC
+# (image/tests/disk.sh).
 # A dispatch on main with `publish` builds the production image with the
 # release public key inside;
 # then a job that runs no third-party actions signs it with the release key
@@ -46,13 +47,17 @@ on:
     # Mondays 04:00 UTC: the weekly publish (above).
     - cron: "0 4 * * 1"
   pull_request:
-    # release-* is each release's merge train (the appliance's is
-    # release-1-3-0): PRs into it build and test the image too.
-    branches: [main, "release-*"]
+    # Pull requests into main only: in practice a train's gate PR. A run
+    # holds a GitHub runner for 60 to 90 minutes, and building one for every
+    # PR into a train (release-*, each release's merge train) starved the
+    # merge queue for hours (27 December 2026). A train builds the image once
+    # per state instead, on push (below), so a break shows up within one
+    # merge, and the gate PR still blocks on its own run.
+    branches: [main]
     # The image carries bun and relish built from the PR, and bun links
     # nearly all of src/, the eBPF programs in ebpf/ and what build.rs
     # compiles and embeds, so a change to any of them can break what boots
-    # (#2484). That's nearly every code PR, and every train's gate PR.
+    # (#2484). That's nearly every train state, and every train's gate PR.
     # src/os (the node's half of an OS update), src/appliance (prepare,
     # claim, the console) and relish netboot run only in the image's QEMU
     # tests. So does the plan job's os_release.py. The image builds bun and
@@ -79,10 +84,31 @@ on:
     # ready_for_review starts the build, and converted_to_draft cancels one
     # still going.
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  push:
+    # Each train state that touches the same paths: what the merge queue
+    # just landed on a release-* branch. Keep this list equal to the one
+    # above (a test checks).
+    branches: ["release-*"]
+    paths:
+      - "image/**"
+      - ".github/workflows/appliance.yml"
+      - "src/**"
+      - "ebpf/**"
+      - "build.rs"
+      - "scripts/demo/netboot.sh"
+      - "scripts/release/os_release.py"
+      - "scripts/test-images/mirror.py"
+      - "examples/demo/burger/Dockerfile"
+      - "Cargo.toml"
+      - "Cargo.lock"
 
+# One group per pull request, one per train for pushes, and one per run for
+# a schedule or a dispatch. A newer push to a train cancels the older run, so
+# at most one build per train runs and only its latest state finishes; the
+# prefixes differ, so a push never cancels a PR's run or a publish.
 concurrency:
-  group: appliance-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'pull_request' && format('appliance-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('appliance-train-{0}', github.ref_name) || format('appliance-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
