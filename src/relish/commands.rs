@@ -6352,10 +6352,24 @@ pub async fn declared_volumes(
     app: &str,
     namespace: &str,
 ) -> Result<Vec<String>, RelishError> {
-    let view = client.app_spec(app, namespace).await?;
+    let view = client
+        .app_spec(app, namespace)
+        .await
+        .map_err(|error| unapplied_app(app, namespace, error))?;
     Ok(crate::bun::volume_retirement::declared_managed_volumes(
         &view.spec,
     ))
+}
+
+/// The spec route's 404 for an app that isn't applied, in the words the
+/// restore's own refusal uses (review of #3357); any other error as it is.
+fn unapplied_app(app: &str, namespace: &str, error: RelishError) -> RelishError {
+    match error {
+        RelishError::ApiError { status: 404, .. } => RelishError::SnapshotRestore(format!(
+            "app {namespace}/{app} doesn't exist; apply it first, stopped if you like"
+        )),
+        other => other,
+    }
 }
 
 /// `relish snapshot restore APP --from URL [--archive KEY]... [--to NODE]`
@@ -6628,6 +6642,38 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("manifest_unreadable"), "{error}");
+    }
+
+    /// Review of #3357: restoring an app that isn't applied says to apply
+    /// it first, as the cluster's own refusal does, not the bare 404.
+    #[test]
+    fn restoring_an_app_that_isnt_applied_says_to_apply_it_first() {
+        let error = super::unapplied_app(
+            "db",
+            "default",
+            super::RelishError::ApiError {
+                status: 404,
+                body: "no app \"db\"".into(),
+            },
+        )
+        .to_string();
+        assert_eq!(
+            error,
+            "snapshot restore failed: app default/db doesn't exist; apply it first, stopped if \
+             you like"
+        );
+        let other = super::unapplied_app(
+            "db",
+            "default",
+            super::RelishError::ApiError {
+                status: 403,
+                body: "forbidden".into(),
+            },
+        );
+        assert!(matches!(
+            other,
+            super::RelishError::ApiError { status: 403, .. }
+        ));
     }
 
     fn declared(volumes: &[&str]) -> Vec<String> {

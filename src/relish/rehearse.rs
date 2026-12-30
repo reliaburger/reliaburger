@@ -183,8 +183,12 @@ pub async fn rehearse(
         RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
         other => other,
     })?;
-    let declared =
-        super::commands::declared_volumes(client, &options.app, &options.namespace).await?;
+    let declared = super::commands::declared_volumes(client, &options.app, &options.namespace)
+        .await
+        .map_err(|error| match error {
+            RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
+            other => other,
+        })?;
     // `choose_archives` speaks for a restore; say it's the rehearsal.
     let chosen = super::commands::choose_archives(listed, &options.archives, &declared).map_err(
         |error| match error {

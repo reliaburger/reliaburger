@@ -2108,7 +2108,10 @@ Two fixes, one at each end. The node has `VolumeManager::own_volumes`, the
 provisioned volumes less every copy a move kept aside (a tombstone, a leftover
 staging named `.move-orphan-`, a restore's `.move-displaced-` copy), and the
 schedule and `relish snapshot create` take only those; naming a kept-aside
-copy to `relish snapshot create --volume` is refused. And `relish` now asks
+copy to `relish snapshot create --volume` is refused. Leaving copies out by
+name only works if no real volume has such a name, so `relish apply` now
+refuses a managed volume whose mount path ends like one: it would otherwise be
+an app's volume that's never backed up and never restored, without a word. And `relish` now asks
 the cluster for the app's spec and picks one archive per volume the spec
 declares, ignoring archives of anything else. That second half matters even
 with the first: a store written by an older build still holds the tombstone
@@ -2121,7 +2124,9 @@ The same rehearsal caught the error's prefix. `relish snapshot restore
 --from` reported its failures through the `Recovery` variant of `RelishError`,
 whose message starts "council recover failed:", because the two commands were
 written side by side. Each now has its own variant, so the message names the
-command you ran.
+command you ran. And because `relish` now reads the spec first, an app that
+isn't applied answers 404 there; `relish` says what the cluster's own refusal
+says, "apply it first, stopped if you like", rather than the bare 404.
 
 ### Picking a node
 

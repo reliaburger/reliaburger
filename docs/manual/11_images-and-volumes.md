@@ -664,12 +664,20 @@ volume next time. A volume named like `/data.move-tombstone-m4-e2` is a
 After a cold move or a restore, the node removes it a day after the move
 completed, and keeps it while the move didn't complete, since it may be the
 only good copy. After a failover it's kept until you remove it, since it may
-hold the writes the failover lost. Either way its line names the move, for
+hold the writes the failover lost. To get those writes back, read the
+tombstone on its node: it's a directory under the node's volumes directory,
+`/var/lib/reliaburger/volumes/<namespace>/<app>/data.move-tombstone-m4-e2` by
+default (`relish volumes` names the node). Copy the files you need out by
+hand, or copy the whole directory and start a throwaway app on the copy
+through a host-path `source` (the node's allowlist must name it), then remove
+the tombstone. Either way its line names the move, for
 `relish move status m4`. It isn't orphaned, so `--orphaned` and `relish wtf`
 leave it out, but you may remove it sooner. A tombstone isn't one of the
 app's volumes: the snapshot schedule and `relish snapshot create` leave it
 out, and so do the copies named `.move-orphan-` and `.move-displaced-` that
-a move sets aside. A volume shown as `owed a moved copy`, with no disk, is one a
+a move sets aside. A restore from archives (`relish snapshot restore --from`)
+never writes to a tombstone either: it restores the volumes the app declares,
+and a mount path named like one of these copies can't be declared. A volume shown as `owed a moved copy`, with no disk, is one a
 move or a failover handed to the node whose copy isn't live there yet: its app
 doesn't start there until it is (see "Moving a replica" in
 [Operations](12_operations.md)). Remove one with:

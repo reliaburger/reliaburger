@@ -49,6 +49,15 @@ pub(crate) fn validate_managed_volume_layout(
         if volume.path.file_name().is_none() {
             return Err("managed volume cannot use the filesystem root as its mount path".into());
         }
+        // The snapshot schedule and a restore leave such a path out, so the
+        // volume would never be backed up or restored (review of #3357).
+        if kept_aside_copy(&volume.path.to_string_lossy()) {
+            return Err(format!(
+                "managed volume {:?} is named like a copy a move keeps aside \
+                 (.move-tombstone-, .move-orphan- or .move-displaced-); pick another mount path",
+                volume.path
+            ));
+        }
         let artifacts = volume_artifact_paths(&volume.path);
         for (path, previous_artifacts) in &previous {
             if artifacts.iter().any(|left| {

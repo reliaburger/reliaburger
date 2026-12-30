@@ -1298,8 +1298,13 @@ aside and kept: `relish volumes` lists it as
 `/data.move-tombstone-m7-e0` (the failover's move and epoch), says a failover
 set it aside, and it stays until you remove it with `relish volumes delete`.
 It isn't one of the app's volumes, so the snapshot schedule doesn't archive
-it, and a later `relish snapshot restore --from` doesn't look for its
-archive. The node then becomes the
+it, and a later `relish snapshot restore --from` neither looks for its archive
+nor writes to it. To recover the lost writes, read it on that node, under the
+volumes directory
+(`/var/lib/reliaburger/volumes/<namespace>/<app>/data.move-tombstone-m7-e0` by
+default): copy the rows out by hand, or copy the directory and start a
+throwaway app on the copy through a host-path `source`, then remove the
+tombstone. The node then becomes the
 standby again, brought up to date by an incremental send against the copy
 both nodes share, not a full one. If it doesn't come back within two minutes
 of the failover, the leader gives the standby to another node, which starts
