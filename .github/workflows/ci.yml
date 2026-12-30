@@ -12,7 +12,8 @@ on:
     # train run everything.
     branches: [main, "codex/**", "fix/**", "release-*"]
     # labeled lets a `full-ci` label start the heavy suites on any PR (on a
-    # PR into a train, everything but portable macOS). closed starts a
+    # PR into a train, everything but portable macOS, which only a `macos`
+    # label adds there). closed starts a
     # no-op run in the PR's concurrency group, which cancels the run still
     # working on the closed (or merged) PR; every other job skips it.
     # A draft runs only the cheap set (lint, CI policy, select jobs), so
@@ -810,8 +811,14 @@ jobs:
         # times on cow-root runners, while runners with swap paged 1 to
         # 2.5 GB out and passed (#2622). So on device-mapper give-swap adds
         # zram, swap kept compressed in memory, which never touches the disk.
+        # Since #3239 it is zram on every runner: twice a swap file on
+        # /dev/root stalled the all-targets build (every task waiting on
+        # memory 89.58% and 72.46% of ten seconds, 23 and 26 Dec 2026) with
+        # 10.5 to 11.7 GB still available and the disk 72 to 82% "full" on
+        # io pressure. The paging waited on a disk the links were writing
+        # to, and the watcher stopped the build; zram pages at memory speed.
         run: |
-          scripts/ci/give-swap 8388608 /
+          scripts/ci/give-swap 8388608 zram
           free -h
           swapon --show
           df -h /
@@ -1259,7 +1266,8 @@ jobs:
     # portable suite took a 66-minute median here; relish alone took 31 from
     # a cold cache (#1699). It's one job, not three shards that each compiled
     # the same suite (plan 2026-11-06, F1). scripts/release/ci_reuse.py waits
-    # for this job by name. The merge queue doesn't run it (select-jobs.sh);
+    # for this job by name. The merge queue doesn't run it, nor does a PR
+    # into a train without the macos label (select-jobs.sh);
     # macos-nightly.yml runs the same lint and tests on the newest train.
     name: portable macOS
     needs: changes

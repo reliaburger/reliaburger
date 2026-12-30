@@ -353,6 +353,7 @@ pub(super) async fn diagnostics_handler(
         image_collection,
         move_fence: crate::moves::fence::problem(&state.static_capabilities.node_id)
             .map(|(problem, since)| crate::bun::diagnostics::MoveFenceEvidence { problem, since }),
+        archives_volumes: state.static_capabilities.diagnostics.archives_volumes,
     })
 }
 
@@ -548,6 +549,7 @@ pub(super) fn council_app_evidence(
                     },
                 ),
                 service_port: spec.port,
+                volume_held_on: crate::cluster::volume_hold::held_nodes(desired, app_id),
                 blocked: desired.quota_blocked.get(app_id).cloned(),
                 volume_home_away: live.and_then(|live| {
                     crate::cluster::orchestrate::volume_home_away(desired, app_id, spec, live)
@@ -568,11 +570,47 @@ pub(super) fn council_app_evidence(
                 rollout_waiting_on: live.map_or_else(Vec::new, |live| {
                     crate::cluster::rollout::rollout_waits(desired, app_id, live, now_unix_secs)
                 }),
+                drain_waiting: crate::cluster::drain::waiting_for_a_node(desired, app_id, spec),
                 owner: spec.owner.clone(),
                 cpu_autoscale: crate::bun::diagnostics::CpuAutoscaleEvidence::for_spec(
                     spec,
                     override_replicas,
                 ),
+                standby: crate::standby::evidence::evidence(
+                    &desired.standbys,
+                    app_id,
+                    spec,
+                    desired
+                        .scheduling
+                        .get(app_id)
+                        .and_then(|placements| placements.first())
+                        .map(|placement| {
+                            let epoch = desired.moves.epoch(&crate::moves::Replica {
+                                app: app_id.clone(),
+                                ordinal: placement.ordinal,
+                            });
+                            (&placement.node_id, epoch)
+                        }),
+                    now_unix_secs.saturating_mul(1000),
+                )
+                .map(|mut standby| {
+                    (standby.withheld, standby.failover_stuck) =
+                        crate::standby::evidence::failover_evidence(
+                            desired,
+                            app_id,
+                            now_unix_secs.saturating_mul(1000),
+                        );
+                    standby
+                }),
+                last_rehearsal: desired
+                    .rehearsals
+                    .latest(
+                        app_id,
+                        &desired.test_leases,
+                        now_unix_secs.saturating_mul(1_000),
+                    )
+                    .as_ref()
+                    .map(crate::rehearsal::LastRehearsal::from),
             }
         })
         .collect::<Vec<_>>();

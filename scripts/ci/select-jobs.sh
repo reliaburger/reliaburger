@@ -51,8 +51,9 @@
 #   - into a release's merge train (`release-*`): the light set. Lint, MSRV,
 #     portable Linux, the source bundle build and the optimized contract
 #     boundaries; the heavy suites and the benchmarks wait for the merge
-#     queue, which runs everything on the merged result before it lands.
-#     A `full-ci` label adds the heavy suites and the benchmarks.
+#     queue, which runs everything but portable macOS on the merged result
+#     before it lands. A `full-ci` label adds the heavy suites and the
+#     benchmarks; only a `macos` label adds portable macOS.
 #   - from a train (the gate PR into main): the light set too, since the
 #     queue has just run everything on the same code (#1443).
 #     A `release-gate` label, put on at code freeze, runs everything; a
@@ -66,7 +67,11 @@
 # `target_os = "macos"` cfg before or after the change, the installers, the
 # demo scripts) and on any code PR labelled `macos`. A gate PR's diff holds
 # the whole train, so only its labels give it macOS. Dependabot never gets
-# it unless labelled; the nightly covers it. The evidence gate names a
+# it unless labelled; the nightly covers it. A PR into a train never gets it
+# unless labelled either, macOS code or not, as the merge queue never does:
+# hosted macOS runners went unavailable for days in December 2026 and the job
+# held every train PR's required check. macos-nightly.yml on the newest train
+# and the macOS run the release gate records cover it. The evidence gate names a
 # heavy selection without macOS `train-full` (scripts/ci/workflow_assembly.py)
 # and accepts it on pull requests and merge groups only.
 #
@@ -276,7 +281,8 @@ fi
 macos=false
 if [ "${MACOS_LABEL:-false}" = true ]; then
     macos=true
-elif [ "$macos_code" = true ] && [ "$from_a_train" = false ] && [ "$dependabot" = false ]; then
+elif [ "$macos_code" = true ] && [ "$from_a_train" = false ] && [ "$into_a_train" = false ] &&
+    [ "$dependabot" = false ]; then
     macos=true
 fi
 

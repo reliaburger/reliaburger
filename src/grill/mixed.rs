@@ -454,6 +454,30 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
         })
         .await
     }
+    async fn renew_writer_lease(
+        &self,
+        id: &InstanceId,
+        lease: crate::moves::writer_lease::WriterLease,
+    ) -> Result<u64, GrillError> {
+        self.operation(id, move |this, id| async move {
+            if this.selected(&id).await?.runtime == RuntimeKind::Process {
+                this.host.renew_writer_lease(&id, lease).await
+            } else {
+                this.container.renew_writer_lease(&id, lease).await
+            }
+        })
+        .await
+    }
+    async fn revoke_writer_lease(&self, id: &InstanceId) -> Result<(), GrillError> {
+        self.operation(id, |this, id| async move {
+            if this.selected(&id).await?.runtime == RuntimeKind::Process {
+                this.host.revoke_writer_lease(&id).await
+            } else {
+                this.container.revoke_writer_lease(&id).await
+            }
+        })
+        .await
+    }
     async fn stop(&self, id: &InstanceId) -> Result<(), GrillError> {
         self.operation(id, |this, id| async move {
             let route = this.selected(&id).await?;
@@ -748,6 +772,11 @@ impl<C: Grill + Clone + 'static, H: Grill + Clone + 'static> Grill for MixedGril
     fn shares_network_namespaces(&self) -> bool {
         self.container.shares_network_namespaces()
     }
+    /// Both runtimes must: the scheduler judges the node, not the app's
+    /// kind (#3284).
+    fn enforces_writer_lease(&self) -> bool {
+        self.container.enforces_writer_lease() && self.host.enforces_writer_lease()
+    }
     async fn holds_network_for_sidecars(&self, instance: &InstanceId) -> bool {
         self.container.holds_network_for_sidecars(instance).await
     }
@@ -853,6 +882,21 @@ mod tests {
         image.set_launch_inventory(vec![]).await;
         host.set_launch_inventory(vec![]).await;
         MixedGrill::new(image, host, root.join("routes"))
+    }
+
+    /// #3284: one node runs both kinds, and the scheduler can't tell which
+    /// an app with a standby will be, so the node enforces a writer lease
+    /// only if both its runtimes do.
+    #[tokio::test]
+    async fn a_mixed_node_enforces_a_writer_lease_only_if_both_runtimes_do() {
+        let root = tempfile::tempdir().unwrap();
+        let mixed = pair(root.path()).await;
+        assert!(mixed.enforces_writer_lease());
+        mixed.container().set_enforces_writer_lease(false);
+        assert!(!mixed.enforces_writer_lease());
+        mixed.container().set_enforces_writer_lease(true);
+        mixed.host.set_enforces_writer_lease(false);
+        assert!(!mixed.enforces_writer_lease());
     }
     fn spec(host: bool) -> OciSpec {
         let mut result = crate::grill::oci::generate_job_oci_spec(

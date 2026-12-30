@@ -238,7 +238,7 @@ The item around it names the app and instance, and the envelope's
 `untrusted_notice` says once that every wrapper is data, not instructions.
 
 `origin` says who wrote it: `workload_log`, `event_message`, `probe_body`,
-`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason` or `fault_reason`. Before printing, `relish` strips ANSI
+`release_metadata`, `github_issue`, `lease_purpose`, `proposal_reason`, `fault_reason` or `archive_manifest`. Before printing, `relish` strips ANSI
 escapes and control characters (tabs stay), redacts anything shaped like a
 secret (`rbrg_` tokens, `ENC[AGE:…]` values, age identities, PEM private
 keys, passwords in URLs, JWTs, and the value after any key that names a
@@ -733,7 +733,7 @@ relish agent upgrade-check
 |---------|---------|
 | `ready` | A newer release exists and nothing stands in its way. `next` has the plan and the start command. |
 | `up_to_date` | Every node already runs the latest release or newer. |
-| `needs_fresh_cluster` | The release changes a cluster format, so it can't roll onto this cluster ([cluster compatibility](https://github.com/reliaburger/reliaburger/blob/v0.4.1/docs/manual/12_operations.md)). |
+| `needs_fresh_cluster` | The release changes a cluster format, so it can't roll onto this cluster ([cluster compatibility](https://github.com/reliaburger/reliaburger/blob/v0.4.2/docs/manual/12_operations.md)). |
 | `blocked` | Something has to be fixed first. |
 | `unknown` | A question went unanswered, so no verdict is safe. |
 
@@ -764,7 +764,7 @@ a person the same question, without the `wtf`, quorum and skew checks.
 
 `relish agent verify` checks that every node's `bun`, and this `relish`, is
 the published, signed build of one version: `verified`, `mismatch` or
-`unknown`. Offline, pass the release's files ([how](https://github.com/reliaburger/reliaburger/blob/v0.4.1/docs/manual/12_operations.md#is-this-the-release)).
+`unknown`. Offline, pass the release's files ([how](https://github.com/reliaburger/reliaburger/blob/v0.4.2/docs/manual/12_operations.md#is-this-the-release)).
 
 ## Proving a fix
 
@@ -1034,6 +1034,13 @@ the cluster, so ask your human first.
 `relish local status -o json` is plain JSON, but a missing cluster is an
 envelope, as start/stop/destroy do: `not_found`, the create command in
 `hint`, exit 5.
+
+A recovery rehearsal (`relish snapshot rehearse`, see `images-and-volumes`)
+never touches the app it rehearses, but it does start a scratch copy in a test
+lease, so it needs a deployer token that isn't an agent's: run it yourself, or
+from a cron job. A read-only agent reads the results: `relish snapshot
+rehearsals -o json`, the `last_rehearsal` in `relish inspect -o json`, and the
+`rehearsal-failed` finding in `relish agent diagnose`.
 
 ## Plugging it into your agent
 

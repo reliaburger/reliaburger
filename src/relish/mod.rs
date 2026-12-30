@@ -73,6 +73,7 @@ pub mod quickstart;
 pub mod reader;
 pub mod readiness;
 pub mod recover_guard;
+pub mod rehearse;
 pub mod released_cli;
 pub mod setup;
 pub mod source;
@@ -535,6 +536,20 @@ pub enum RelishError {
     /// Council disaster recovery failed (12b.2 D21/CP12).
     #[error("council recover failed: {0}")]
     Recovery(String),
+
+    /// `relish snapshot restore --from` couldn't pick or read the archives
+    /// it restores from (#2115, #3350).
+    #[error("snapshot restore failed: {0}")]
+    SnapshotRestore(String),
+
+    /// `relish snapshot list --from` couldn't read the object store.
+    #[error("snapshot list failed: {0}")]
+    SnapshotList(String),
+
+    /// A recovery rehearsal couldn't run, or ran and failed (#632), so the
+    /// command exits non-zero.
+    #[error("rehearsal: {0}")]
+    Rehearsal(String),
 
     /// A chaos scenario was invalid, or one of its steps was refused or
     /// failed, so the command exits non-zero.

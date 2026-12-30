@@ -60,10 +60,12 @@ pub mod reconstruction;
 pub mod redact;
 #[cfg(test)]
 pub(crate) mod refused_address;
+pub mod rehearsal;
 pub mod relish;
 pub mod reporting;
 pub mod sesame;
 pub mod smoker;
+pub mod standby;
 pub mod testkit;
 pub mod tls_provider;
 pub mod units;

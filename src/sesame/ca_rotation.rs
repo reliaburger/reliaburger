@@ -35,6 +35,9 @@ use super::types::{
 /// Why the council refused a rotation step. The state is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CaRotationError {
+    /// The council's serial counter reached the recovery identities' range.
+    #[error(transparent)]
+    SerialSpaceExhausted(#[from] super::types::SerialSpaceExhausted),
     /// Rotating the root is R5's job, not this one's.
     #[error("rotating the root CA is not supported yet; rotate an intermediate")]
     RootRotationUnsupported,
@@ -405,8 +408,7 @@ pub fn prepare(
             found: generation,
         });
     }
-    let serial = SerialNumber(state.next_serial);
-    state.next_serial += 1;
+    let serial = state.next_serial()?;
     state
         .pending_intermediates
         .retain(|pending| pending.role != role);

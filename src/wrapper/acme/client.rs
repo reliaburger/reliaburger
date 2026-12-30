@@ -270,8 +270,12 @@ pub async fn open_account(
         ));
     }
     let plaintext = zeroize::Zeroizing::new(
-        crate::sesame::crypto::unwrap_key(wrapping_key, &stored.sealed_credentials)
-            .map_err(|error| AcmeClientError::Seal(error.to_string()))?,
+        crate::sesame::crypto::unwrap_key(
+            wrapping_key,
+            &stored.sealed_credentials,
+            ACCOUNT_WRAP_INFO,
+        )
+        .map_err(|error| AcmeClientError::Seal(error.to_string()))?,
     );
     let credentials: instant_acme::AccountCredentials = serde_json::from_slice(&plaintext)
         .map_err(|error| AcmeClientError::Seal(error.to_string()))?;

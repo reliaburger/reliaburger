@@ -27,19 +27,24 @@
 pub mod fence;
 pub mod node;
 pub mod plan;
+pub mod restore;
 pub mod serving;
 pub mod tombstones;
 pub mod types;
 pub mod volume;
+pub mod writer_lease;
 
 #[cfg(test)]
 mod hashing_tests;
+#[cfg(test)]
+mod lease_model_tests;
 #[cfg(test)]
 mod model_tests;
 
 pub use types::{
     Admission, Applied, MoveCause, MoveChange, MoveCommand, MoveId, MoveListing, MoveMode,
-    MovePhase, MoveRecord, MoveRefusal, Moves, Replica, VolumeTransport,
+    MovePhase, MoveRecord, MoveRefusal, Moves, Replica, RestoreArchive, RestoreChoice,
+    RestoreCommand, RestoreSource, Transfer, TransferStage, VolumeTransport,
 };
 
 /// What the council tells `node` about moves with its placements: the
@@ -79,6 +84,8 @@ pub fn node_view(
             volumes: volumes(),
             peer: Some(peer.clone()),
             sized: record.sized_volumes,
+            failover_cut: record.failover.as_ref().map(|facts| facts.cut.clone()),
+            restore: record.restore.clone(),
         };
         let live = !record.phase.is_finished();
         // A source also hears of a move that has just ended, so it labels
@@ -86,7 +93,19 @@ pub fn node_view(
         // two of its polls.
         // ... and of one waiting for an operator's recovery, whose old copy
         // it must keep however old its tombstone is.
+        // A move away stops being the source's once a later move (not
+        // cancelled: that never took the replica on) brought the replica
+        // back to it: labelling its "old" copy then would set the live one
+        // aside (#3345). A later move elsewhere doesn't: the source still
+        // fences a failover it comes back from, and sets its old copy aside.
+        let brought_back = state.moves.records.values().any(|later| {
+            later.id > record.id
+                && later.replica == record.replica
+                && later.phase != MovePhase::Cancelled
+                && &later.target == node
+        });
         let handed_on = record.carries_volumes
+            && !brought_back
             && matches!(
                 record.phase,
                 MovePhase::Completed | MovePhase::Released | MovePhase::RecoveryRequired
@@ -107,13 +126,42 @@ pub fn node_view(
                     placement.ordinal == record.replica.ordinal && &placement.node_id == node
                 })
             });
-        let switch_owed = record.carries_volumes && record.phase.past_activation() && placed_here;
+        // A stopped app's restore places nothing: its home becomes the
+        // target, which switches the restored copy in all the same, before
+        // the operator starts the app there (#3265 review).
+        let home_here = record.is_restore()
+            && state
+                .last_placed_nodes
+                .get(&record.replica.app)
+                .is_some_and(|homes| homes.contains(node));
+        // Only for the replica's latest move: one a later move superseded
+        // owes nothing, even when the replica is placed here again (it
+        // failed over here, away and back), and its staged copy is long
+        // gone, so asking for its switch would hold the replica out.
+        // The replica's latest move, a cancelled one not counted: a target
+        // owes the switch only for that one (#3341).
+        let latest = latest_taken(&state.moves, &record.replica) == Some(record.id);
+        let switch_owed = record.carries_volumes
+            && record.phase.past_activation()
+            && latest
+            && (placed_here || home_here);
         let staging_to_clear = record.carries_volumes && record.phase == MovePhase::Cancelled;
         if &record.target == node && (live || switch_owed || staging_to_clear) {
             moves.incoming.push(order(&record.source));
         }
     }
     (grants, moves)
+}
+
+/// The id of the replica's latest move that wasn't cancelled: the one that
+/// last took the replica on (or is taking it on now).
+fn latest_taken(moves: &Moves, replica: &Replica) -> Option<MoveId> {
+    moves
+        .records
+        .values()
+        .rev()
+        .find(|record| &record.replica == replica && record.phase != MovePhase::Cancelled)
+        .map(|record| record.id)
 }
 
 /// The nodes whose copy of `app`'s volumes a move holds: the source and
@@ -181,7 +229,10 @@ pub fn admission(
         crate::moves::MoveChange::Advance { id, .. }
         | crate::moves::MoveChange::Progress { id, .. }
         | crate::moves::MoveChange::Alive { id, .. }
+        | crate::moves::MoveChange::Counted { id, .. }
+        | crate::moves::MoveChange::WriterLeaseWait { id, .. }
         | crate::moves::MoveChange::Cancel { id, .. }
+        | crate::moves::MoveChange::RestoreFailed { id, .. }
         | crate::moves::MoveChange::Resolve { id, .. }
         | crate::moves::MoveChange::RecoveryRequired { id, .. } => {
             match state.moves.records.get(id) {
@@ -250,6 +301,11 @@ pub fn admission(
                     crate::meat::deploy_types::StepHolder::Move { .. }
                 )
             }),
+        stopped: state.stopped_apps.contains(&replica.app),
+        replicas: spec.and_then(|spec| match spec.replicas {
+            crate::config::Replicas::Fixed(count) => Some(count),
+            crate::config::Replicas::DaemonSet => None,
+        }),
     }
 }
 
@@ -316,9 +372,13 @@ mod view_tests {
             requested_at_unix_ms: 1,
             changed_at_unix_ms: 1,
             imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
             sized_volumes: false,
             reason: None,
             stopped_in: None,
+            failover: None,
+            restore: None,
         };
         state.moves.records.insert(record.id, record);
         state
@@ -339,6 +399,153 @@ mod view_tests {
             let (_, moves) = node_view(&with_move(phase), &source);
             assert_eq!(!moves.outgoing.is_empty(), heard, "{phase}");
         }
+    }
+
+    /// Found by the `failover-recovery` profile (#2114): a replica that
+    /// fails over a → b, back b → a, and a → b again is placed on b once
+    /// more, which made b hear of the first failover too. Its staged copy
+    /// was long gone, so b failed to make it live, left the replica out of
+    /// the pass, made the third failover's copy live without the app's
+    /// spec (so without its size), and never started the app: "volume
+    /// /data already exists with size none". A target owes the switch only
+    /// for the replica's latest move: a later one has taken it on since.
+    #[test]
+    fn a_target_hears_only_the_latest_move_of_a_replica_placed_on_it_again() {
+        let mut state = with_move(MovePhase::Completed);
+        let first = state.moves.records[&MoveId(4)].clone();
+        let back = MoveRecord {
+            id: MoveId(5),
+            source: first.target.clone(),
+            target: first.source.clone(),
+            epoch: 3,
+            ..first.clone()
+        };
+        let again = MoveRecord {
+            id: MoveId(6),
+            epoch: 4,
+            phase: MovePhase::ActivationAuthorised,
+            ..first.clone()
+        };
+        for record in [back, again] {
+            state.moves.records.insert(record.id, record);
+        }
+        state.scheduling.insert(
+            first.replica.app.clone(),
+            vec![crate::meat::Placement {
+                node_id: NodeId("b".into()),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+        let (_, moves) = node_view(&state, &NodeId("b".into()));
+        let heard: Vec<MoveId> = moves.incoming.iter().map(|order| order.id).collect();
+        assert_eq!(heard, vec![MoveId(6)]);
+        // Review of #3344: nor does b hear, as a source, of the move that
+        // took the replica away (5): it came back since, and labelling the
+        // old copy would set the live one aside. a hears only of 6.
+        let outgoing = |node: &str| -> Vec<MoveId> {
+            node_view(&state, &NodeId(node.into()))
+                .1
+                .outgoing
+                .iter()
+                .map(|order| order.id)
+                .collect()
+        };
+        assert_eq!(outgoing("b"), Vec::<MoveId>::new());
+        assert_eq!(outgoing("a"), vec![MoveId(6)]);
+    }
+
+    /// Re-review of #3344: a move away is superseded for its source only by
+    /// a later move that brings the replica back to it. A replica that
+    /// moved a → b and then b → c still leaves a its first move: a failover's
+    /// old home that returns must fence the replica, and a cold move's
+    /// source must set its old copy aside, however far the replica went.
+    #[test]
+    fn a_source_still_hears_of_its_move_away_after_the_replica_moved_on_elsewhere() {
+        let cut = crate::standby::StandbyCut {
+            name: "g1-1".into(),
+            sequence: 1,
+            taken_at_unix_ms: 1,
+            recorded_at_unix_ms: 1,
+            epoch: 2,
+            bytes: 1,
+            volume_ids: Default::default(),
+        };
+        for failover in [false, true] {
+            let mut state = with_move(MovePhase::Completed);
+            let first = state.moves.records.get_mut(&MoveId(4)).unwrap();
+            if failover {
+                first.mode = MoveMode::Failover;
+                first.failover = Some(crate::moves::types::FailoverFacts {
+                    cut: cut.clone(),
+                    generation: 1,
+                    automatic: true,
+                    max_loss_ms: 120_000,
+                    cut_age_ms: 1,
+                    loss_bound_ms: 1,
+                    home_dead_for_ms: None,
+                });
+            }
+            let first = first.clone();
+            let onward = MoveRecord {
+                id: MoveId(5),
+                source: first.target.clone(),
+                target: NodeId("c".into()),
+                epoch: 3,
+                mode: MoveMode::Cold,
+                failover: None,
+                ..first.clone()
+            };
+            state.moves.records.insert(onward.id, onward);
+            let (_, moves) = node_view(&state, &NodeId("a".into()));
+            let heard: Vec<MoveId> = moves.outgoing.iter().map(|order| order.id).collect();
+            assert_eq!(heard, vec![MoveId(4)], "failover {failover}");
+            if failover {
+                assert_eq!(
+                    node::fences_due(&moves, &crate::moves::fence::MoveFence::default()),
+                    vec![(first.replica.clone(), first.epoch)],
+                    "the returning old home fences the replica"
+                );
+            }
+        }
+    }
+
+    /// Review of #3344: a later move that was cancelled never took the
+    /// replica on, so it doesn't stop the move before it being the latest:
+    /// b still owes the switch of the copy that move brought it.
+    #[test]
+    fn a_cancelled_later_move_leaves_the_move_before_it_the_latest() {
+        let mut state = with_move(MovePhase::Completed);
+        let first = state.moves.records[&MoveId(4)].clone();
+        let cancelled = MoveRecord {
+            id: MoveId(5),
+            source: first.target.clone(),
+            target: NodeId("c".into()),
+            epoch: 3,
+            phase: MovePhase::Cancelled,
+            ..first.clone()
+        };
+        state.moves.records.insert(cancelled.id, cancelled);
+        state.scheduling.insert(
+            first.replica.app.clone(),
+            vec![crate::meat::Placement {
+                node_id: NodeId("b".into()),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+        let (_, moves) = node_view(&state, &NodeId("b".into()));
+        let heard: Vec<MoveId> = moves.incoming.iter().map(|order| order.id).collect();
+        assert_eq!(heard, vec![MoveId(4)]);
+        let (_, source) = node_view(&state, &NodeId("a".into()));
+        assert_eq!(
+            source
+                .outgoing
+                .iter()
+                .map(|order| order.id)
+                .collect::<Vec<_>>(),
+            vec![MoveId(4)]
+        );
     }
 }
 

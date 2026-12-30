@@ -21,10 +21,18 @@
 #
 # Then the pair builds the tour's burger (examples/demo/burger) with the
 # image's own Buildah, for both platforms, and pushes it into Pickle (#2144).
-# Its base images come from public.ecr.aws, so the runner routes and
-# masquerades the LAN, and dnsmasq hands out the runner's upstream DNS server.
+# Its base images are pinned on public.ecr.aws, whose anonymous quota a shared
+# runner address can run out of mid-test (#3281). So the runner warms them
+# first (scripts/test-images/mirror.py, with retries and Docker Hub as a
+# second source) into $BASE_IMAGE_CACHE, which the workflow keeps in its
+# cache, serves them on 10.42.0.1:5099, and gives each node a registries.conf
+# drop-in that sends those pulls there first. Buildah checks every digest, so
+# the mirror is never trusted. If the warm fails, the nodes pull from
+# public.ecr.aws themselves, through the runner's NAT (dnsmasq hands out the
+# runner's upstream DNS server), and a build ECR Public refuses with
+# `toomanyrequests` is retried after a pause of minutes.
 # Needs root (the bridge and NAT), qemu-system-x86, qemu-utils, mtools, ovmf,
-# dnsmasq, iptables and /dev/kvm.
+# dnsmasq, iptables, python3 and /dev/kvm.
 set -euo pipefail
 # shellcheck source=image/tests/disk.sh
 . "$(dirname "$0")/disk.sh"
@@ -32,6 +40,7 @@ out=$(cd "${1:?usage: seeded-pair.sh <artefact dir> <version> <relish>}" && pwd)
 version=${2:?usage}
 relish=$(readlink -f "${3:?usage}")
 work=$(mktemp -d)
+script_start=$(date +%s)
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 macs=(52:54:00:42:00:01 52:54:00:42:00:02)
 ips=(10.42.0.11 10.42.0.12)
@@ -48,15 +57,21 @@ sudo sysctl -q -w net.ipv4.ip_forward=1
 sudo iptables -t nat -A "${nat[@]}"
 sudo iptables -I "${forward_out[@]}"
 sudo iptables -I "${forward_back[@]}"
+mirror_listen=10.42.0.1:5099
+mirror_in=(INPUT -i rbbr0 -p tcp --dport "${mirror_listen##*:}" -j ACCEPT)
+sudo iptables -I "${mirror_in[@]}"
 dns=$(awk '/^nameserver/ { print $2; exit }' /run/systemd/resolve/resolv.conf 2>/dev/null || true)
+mirror_pid=
 cleanup() {
     for pid in "${pids[@]:-}"; do kill "$pid" 2>/dev/null || true; done
+    [ -n "$mirror_pid" ] && kill "$mirror_pid" 2>/dev/null || true
     sudo pkill -f "dnsmasq.*rbbr0" || true
     for i in 0 1; do sudo ip link del "rbtap$i" 2>/dev/null || true; done
     sudo ip link del rbbr0 2>/dev/null || true
     sudo iptables -t nat -D "${nat[@]}" 2>/dev/null || true
     sudo iptables -D "${forward_out[@]}" 2>/dev/null || true
     sudo iptables -D "${forward_back[@]}" 2>/dev/null || true
+    sudo iptables -D "${mirror_in[@]}" 2>/dev/null || true
 }
 trap cleanup EXIT
 sudo dnsmasq --interface=rbbr0 --bind-interfaces --port=0 \
@@ -188,18 +203,58 @@ if [ "$result" = pass ]; then
         result=fail
     fi
 fi
-# The tour's first step, on the appliances' own Buildah.
+# The tour's first step, on the appliances' own Buildah, with its base
+# images from the runner's mirror (#3281).
 build=skipped
 build_elapsed=0
+mirror=skipped
 if [ "$result" = pass ]; then
     build_start=$(date +%s)
     burger="$(dirname "$0")/../../examples/demo/burger/burger.toml"
-    if "$relish" build "$burger" 2>&1 | tee "$work/build.log"; then
-        build=pass
+    dockerfile="$(dirname "$0")/../../examples/demo/burger/Dockerfile"
+    mirror_py="$(dirname "$0")/../../scripts/test-images/mirror.py"
+    base_images=${BASE_IMAGE_CACHE:-$work/base-images}
+    mirror=fail
+    if python3 "$mirror_py" warm --cache "$base_images" --dockerfile "$dockerfile" \
+            --arch amd64 --arch arm64; then
+        python3 "$mirror_py" serve --cache "$base_images" --listen "$mirror_listen" \
+            >"$work/mirror.log" 2>&1 &
+        mirror_pid=$!
+        python3 "$mirror_py" registries-conf --dockerfile "$dockerfile" --listen "$mirror_listen" \
+            >"$work/mirror.conf"
+        mirror=pass
+        for ip in "${ips[@]}"; do
+            if ! timeout 30 ssh -i "$work/ssh-key" -o StrictHostKeyChecking=no \
+                    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 -o LogLevel=ERROR \
+                    "root@$ip" 'mkdir -p /etc/containers/registries.conf.d &&
+                        cat > /etc/containers/registries.conf.d/50-seeded-pair-mirror.conf' \
+                    <"$work/mirror.conf"; then
+                echo "warning: couldn't give $ip the mirror; it pulls from the registry itself"
+                mirror=fail
+            fi
+        done
     else
-        build=fail
-        result=fail
+        echo "warning: warming the burger's base images failed; the nodes pull them themselves"
     fi
+    # The second line: ECR Public's refusals last minutes, and Buildah's own
+    # retries wait seconds. Retry only that refusal, and only while the
+    # step's 40 minutes leave room for another build.
+    attempt=1
+    while :; do
+        if "$relish" build "$burger" 2>&1 | tee "$work/build.log"; then
+            build=pass
+            break
+        fi
+        build=fail
+        if [ "$attempt" -ge 3 ] || ! grep -q toomanyrequests "$work/build.log" \
+                || [ $(( $(date +%s) - script_start )) -gt 1500 ]; then
+            result=fail
+            break
+        fi
+        echo "the registry refused a base image (toomanyrequests); building again in $((attempt * 120)) s"
+        sleep $((attempt * 120))
+        attempt=$((attempt + 1))
+    done
     build_elapsed=$(( $(date +%s) - build_start ))
 fi
 for i in 0 1; do
@@ -225,6 +280,8 @@ fi
     echo "Console dashboard shows the cluster and every tab: $dashboard"
     echo "Node 1's runc is the pinned build: $runc"
     echo "Burger built on the pair: $build after ${build_elapsed} s"
+    served=$(grep -ac '"GET /v2/.* 200 ' "$work/mirror.log" 2>/dev/null || true)
+    echo "Its base images from the runner's mirror: $mirror (${served:-0} pulls answered)"
     echo '```'
     "$relish" nodes 2>&1 || true
     tail -n 20 "$work/build.log" 2>/dev/null || true

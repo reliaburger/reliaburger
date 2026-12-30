@@ -52,8 +52,11 @@ provision:
   script: |
     #!/bin/bash
     set -eux
+    # The compiler release builds pin, the version guest-rust-toolchain.sh
+    # names: the lanes build with it, and installing it here saves a fresh VM
+    # a second download (#3201). test_power_cut_reboot.py keeps the two equal.
     if [ ! -f "$HOME/.cargo/bin/rustup" ]; then
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0
     fi
 probes:
 - description: "rustup installed"

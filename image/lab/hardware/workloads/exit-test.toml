@@ -1,0 +1,44 @@
+# The 0.4.2 exit test's workloads (28 December 2026; applied once, on the QEMU
+# lab's rehearsal of 29 December; see ../exit-test-0.4.2.md).
+#
+# ex-db: the plan's "unreplicated PostgreSQL" with a standby. The laptop
+# writes one numbered row a second through `relish exec` and records each
+# acknowledged number, so the loss is counted from data.
+[app.ex-db]
+image = "public.ecr.aws/docker/library/postgres:17"
+replicas = 1
+cpu = "100m-1000m"
+memory = "128Mi-512Mi"
+stop_grace = "30s"
+
+[app.ex-db.env]
+# Lab only: the database is reachable from inside the cluster and nowhere else.
+POSTGRES_HOST_AUTH_METHOD = "trust"
+
+[[app.ex-db.volumes]]
+path = "/var/lib/postgresql/data"
+size = "1Gi"
+
+[app.ex-db.standby]
+max_loss = "5m"
+
+# ex-ledger: a writer that needs nobody to drive it, so a home that is cut
+# off but still powered keeps writing until its lease stops it. Each line is
+# "<n> <UTC time> <hostname>"; "ack N" is printed only after the sync.
+[app.ex-ledger]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", '''n=$(wc -l < /data/ledger 2>/dev/null || echo 0); echo "start $(hostname) $(date -u +%FT%TZ) have $n"; echo "$(hostname) $(date -u +%FT%TZ) have $n" >> /data/starts; trap 'echo "signal $(hostname) $(date -u +%FT%TZ) at $n"; exit 0' TERM; while :; do n=$((n+1)); echo "$n $(date -u +%FT%TZ) $(hostname)" >> /data/ledger && sync /data/ledger && echo "ack $n"; sleep 1; done''']
+replicas = 1
+cpu = "50m-200m"
+memory = "16Mi-48Mi"
+stop_grace = "10s"
+
+[app.ex-ledger.env]
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+[[app.ex-ledger.volumes]]
+path = "/data"
+size = "100Mi"
+
+[app.ex-ledger.standby]
+max_loss = "2m"

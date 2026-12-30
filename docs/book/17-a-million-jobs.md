@@ -380,7 +380,7 @@ pub async fn leads(council: &CouncilNode) -> bool {
 
 Fixing a pattern once doesn't stop the next handler from repeating it, so a test in the same module reads every production file under `src/bun/`, not just the API modules, because the job, batch, task-array and build routes live beside them. It fails on any `.is_leader()` call whose line above doesn't name #1393 to explain it. Background loops may keep the single round, because a loop that skips a tick tries again on the next. Each one says so in a comment, and the test reads that comment. Widening the scan found one more caller that wasn't a loop: workload identity signing, which asked the leader transport (and so itself) whenever its followers answered late. It now uses `leads` too. `a_settled_leader_applies_stops_and_deletes_an_app_after_a_missed_heartbeat_round` puts the app routes through the same lagging-heartbeat harness as the job routes, and `a_settled_leader_serves_test_leases_tokens_and_build_signs_after_a_missed_heartbeat_round` does the same for a lease's create, renew and delete, its test token and a build-sign request. Without the change, its first request gets the 503.
 
-The lint looked for `.is_leader()`, and the next 503 came from a call it didn't know to look for ([#1937](https://github.com/reliaburger/reliaburger/issues/1937)). `relish ca rotate` got a 503 from `POST /v1/ca/rotation/begin` in a CI run. The begin and prepare routes read the security state with `security_state_linearizable`, and that is the same single `ensure_linearizable` round under another name. Chapter 2 left that function alone on purpose, because its callers each had their own budget to check. So we checked them. Every request path that called it had at least 10 seconds before its caller gave up: the CA routes, the registry image list, the three internal node routes, a join after it spends its token, Pickle's registry query, the security view, certificate renewal, trust acknowledgement and workload signing. Giving the leader 3 seconds to prove it leads fits inside every one, so they all call `security_state_confirmed(LEADER_CONFIRMATION)` now. The join was the worst of them. It consumed the join token and then read the security state, so a late heartbeat answered the joiner with a 503 after its single-use token was already spent. A 3-second confirmation only shrinks that window, so a second change reorders the join. It proves leadership and checks the token against that confirmed state first, so a leader that can't prove it refuses with the token unspent. It consumes the token after that check. Then it reads its own replica, which the consume has just updated, because openraft's `client_write` returns only once the leader has applied the entry. Nothing that can fail on a slow heartbeat runs after the token is spent. `a_leader_that_cannot_confirm_it_leads_leaves_the_join_token_for_a_retry` cuts the leader off, expects the join to fail, then heals the network and checks that the token still works, once. The constant moved from `src/bun/leadership.rs` to `src/council/node.rs`, because Sesame and Pickle sit below `bun` and need it too. `bun::leadership` re-exports it with `pub use`, so its callers didn't change.
+The lint looked for `.is_leader()`, and the next 503 came from a call it didn't know to look for ([#1937](https://github.com/reliaburger/reliaburger/issues/1937)). `relish ca rotate` got a 503 from `POST /v1/ca/rotation/begin` in a CI run. The begin and prepare routes read the security state with `security_state_linearizable`, and that is the same single `ensure_linearizable` round under another name. Chapter 2 left that function alone on purpose, because its callers each had their own budget to check. So we checked them. Every request path that called it had at least 10 seconds before its caller gave up: the CA routes, the registry image list, the three internal node routes, a join after it spends its token, Pickle's registry query, the security view, certificate renewal, trust acknowledgement and workload signing. Giving the leader 3 seconds to prove it leads fits inside every one, so they all call `security_state_confirmed(LEADER_CONFIRMATION)` now. The join was the worst of them. It consumed the join token and then read the security state, so a late heartbeat answered the joiner with a 503 after its single-use token was already spent. A 3-second confirmation only shrinks that window, so a second change reorders the join. It proves leadership and checks the token against that confirmed state first, so a leader that can't prove it refuses with the token unspent. It consumes the token after that check. Then it reads its own replica, which the consume has just updated, because openraft's `client_write` returns only once the leader has applied the entry. Nothing that can fail on a slow heartbeat runs after the token is spent. `a_leader_that_cannot_confirm_it_leads_leaves_the_join_token_for_a_retry` cuts the leader off, expects the join to fail, then heals the network and checks that the token still works, once. It flaked once on a starved CI runner ([#3295](https://github.com/reliaburger/reliaburger/issues/3295)), and not because of the join. The test held every voter's elections so that node 1 would still lead after the heal. But a hold ends as soon as another voter leads, and for the two followers node 1 already did, so their holds ended at once. A follower campaigns about 3 to 4 seconds after its last heartbeat, and the join's 3-second confirmation finishes inside that window. On a slow run a follower campaigned before the heal, its higher term deposed node 1, and node 1 never confirmed it led again. Now the test switches every voter's elections off outright and keeps the partition past the moment a follower would campaign, so the old mistake would fail it every time instead of once in a while. The constant moved from `src/bun/leadership.rs` to `src/council/node.rs`, because Sesame and Pickle sit below `bun` and need it too. `bun::leadership` re-exports it with `pub use`, so its callers didn't change.
 
 The new lint works the other way round from the first. A second test in `src/bun/leadership.rs` reads every production file under `src/`, not just `src/bun/`, and fails on any `_linearizable(` outside a short allowlist. It matches the open bracket rather than `()`, so a call written as `CouncilNode::security_state_linearizable(&council)` is caught as well. Each allowlist entry names a file, how many such calls it holds and why. There are two: `src/council/node.rs` with five (the two read functions it defines and the three `ensure_linearizable` rounds underneath everything), and `src/council/backup.rs` with one, an export loop that tries again on its next tick. The count is exact, so a sixth in `node.rs` fails the test just as a call in a new file does. An allowlist keeps the exceptions in one place, where a reviewer sees them all at once, and the count stops an entry from quietly covering more than it was written for. `a_settled_leader_prepares_begins_and_finalises_a_ca_rotation_after_a_missed_heartbeat_round` puts a whole rotation through the lagging-heartbeat harness. It prepares, signs the CSR with a root key only the test holds, then begins and finalises. Before the fix, prepare got the 503.
 
@@ -5652,6 +5652,63 @@ stretches every interval to 330 seconds. Feeding the checker that grid, from
 a restart at the tail's start to the observe after it, gave `leak-rss` 54
 minutes of the hour it needs. The tail is now two hours and a quarter, and the
 test that guards it drives the sampling, not the result.
+
+The tail had one more assumption in it: that a quiet cluster is a normal
+one. The 0.4.1 rehearsal's final failed once, in the tail, on
+`memory_high: Memory usage above 85% for 10 minutes`
+([#3223](https://github.com/reliaburger/reliaburger/issues/3223)). Bun wasn't
+leaking. Every process climbed for about 35 minutes after its start, then
+held at 370 to 390 MB. What had changed was where the apps ran. One of
+the final's specials stops and starts the whole cluster, and the nodes come
+back one after another. The scheduler places each replica on a node that's
+up, and nothing moves it back when the others return. So the placements
+went from 17/30/15 to 34/13/15, and node 1, a 2 GiB VM that's also the API
+node, sat at 88% for an hour and a half. The 0.4.0 final had the same skew
+on its node 3 and passed only because the node dipped under 85% once every
+ten minutes.
+
+Raising the threshold, or the VMs' memory, would have hidden a real signal
+to pass a test. So the harness now does what an operator would: before the
+tail starts, it spreads the apps back out with `relish move`, the cold move
+0.4.1 adds. The planning lives in `soak_rebalance.py`, a pure function from
+the council's placements to a list of moves, so the tests can feed it the
+rehearsal's 33/13/15 and check where it lands:
+
+```python
+movable_total = sum(load.values()) - sum(fixed.values())
+bound = math.ceil(movable_total / len(nodes)) if nodes else 0
+cap = {node: fixed[node] + bound for node in nodes}
+```
+
+`fixed` counts, per node, the replicas that must stay: apps with a managed
+volume, apps with a replica on every node (daemons among them, since no node
+lacks one) and apps the scheduler is in the middle of something with. The
+plan then takes one replica at a time off the node furthest over its cap,
+preferring the app with most replicas there, and gives it to the node
+holding fewest of that app, so a move never piles an app onto one node. The
+shell side runs each move, waits for it to finish, and plans again after
+each round without the replicas whose move was refused, say a pinned app
+whose label only one node has. It stops after 20 minutes whatever happens.
+If the moves fail, the tail's checks judge the cluster as they did before,
+which is the honest outcome: an alert that fires then is a finding.
+
+Two things can go wrong after a move is asked for, and the harness handles
+neither by itself. A move can end `recovery-required`: the replica was handed
+to its target and something broke after that, so only an admin's `relish move
+resolve` should decide what happens to it. The harness logs the move, leaves
+it alone and goes on with the others, and the record's line names it as left
+for a person. And the cluster may not settle within ten minutes of the moves.
+That's a new check, so it starts on probation, as the soak's other new checks
+did: the harness records it the way it records any finding on probation (a
+failure of class `probation`, which `sustained_check.py` lists and doesn't
+fail the run on), says so in the record's line, and starts the tail anyway.
+A cluster that's still settling when the tail starts is what the tail's own
+checks are there to judge.
+
+That leaves the product question open. A cluster that never rebalances
+after a node returns meets this on small nodes too, outside any soak.
+Whether Reliaburger should rebalance by itself, under a budget, is a design
+question for a later release; the soak shouldn't wait for it.
 
 ### A task that failed before it ran
 

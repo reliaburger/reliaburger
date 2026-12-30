@@ -31,8 +31,10 @@ pub enum SnapshotError {
     #[error("snapshots are not supported for lease-owned test storage")]
     TestStorage,
     #[error(
-        "volume {volume} of {namespace}/{app} is not a btrfs subvolume — \
-         snapshots need the volumes directory on btrfs"
+        "volume {volume} of {namespace}/{app} is not a btrfs subvolume, so it can't be \
+         snapshotted: put `[storage] volumes` on btrfs, or have the app dump its own data to \
+         the object store from a cron job; restoring an archive \
+         (`relish snapshot restore --from`) works on any backend"
     )]
     UnsupportedFilesystem {
         namespace: String,
@@ -685,10 +687,21 @@ impl SnapshotManager {
             validate_snapshot_name(name)?;
         }
         let volumes = match volume {
-            Some(requested) => vec![self.resolve_volume(namespace, app, requested)?],
+            Some(requested) => {
+                let resolved = self.resolve_volume(namespace, app, requested)?;
+                // A copy a move or a failover kept aside isn't the app's
+                // volume, and a restore must never take it for one (#3350).
+                if super::volume::kept_aside_copy(&resolved) {
+                    return Err(SnapshotError::InvalidInput(format!(
+                        "{resolved} is a copy a move kept aside, not a volume of \
+                         {namespace}/{app}; `relish volumes` says why it's kept"
+                    )));
+                }
+                vec![resolved]
+            }
             None => {
                 let found = super::volume::VolumeManager::new(&self.volumes_dir)
-                    .provisioned_volumes(namespace, app);
+                    .own_volumes(namespace, app);
                 if found.is_empty() {
                     return Err(SnapshotError::NoVolumes {
                         namespace: namespace.to_string(),
@@ -972,6 +985,14 @@ impl SnapshotManager {
         sync_directory(&parent)?;
         self.crash_point(RestoreCrash::OldDropped)?;
         remove_journal(&live)?;
+        // The volume is live with the snapshot's data: no moved copy is owed
+        // for it any more (review of #3322).
+        super::volume::settle_moved_copy(&live).map_err(|error| {
+            SnapshotError::RestoreRecovery {
+                live: live.clone(),
+                reason: format!("restored, but the record of a moved copy owed stays: {error}"),
+            }
+        })?;
         Ok(())
     }
 
@@ -1451,6 +1472,16 @@ mod tests {
             result,
             Err(SnapshotError::UnsupportedFilesystem { .. })
         ));
+        // #2115 (the 0.4.2 plan's question 11): the refusal names both ways
+        // out, and says a restore doesn't need btrfs.
+        let message = result.unwrap_err().to_string();
+        for way in [
+            "`[storage] volumes` on btrfs",
+            "dump its own data to the object store from a cron job",
+            "relish snapshot restore --from",
+        ] {
+            assert!(message.contains(way), "{message}");
+        }
     }
 
     #[test]
@@ -1527,6 +1558,38 @@ mod tests {
                 matches!(result, Err(SnapshotError::InvalidInput(_))),
                 "volume {volume:?} gave {result:?}"
             );
+        }
+        assert_eq!(
+            tree(dir.path()),
+            before,
+            "a refused request touched the disk"
+        );
+    }
+
+    /// #3350: a copy a failover or a move kept aside beside a volume is
+    /// listed as a volume, but it isn't the app's, so nobody snapshots it
+    /// by name either: a restore would take its archive for one.
+    #[test]
+    fn create_refuses_a_copy_a_move_kept_aside() {
+        let dir = two_apps();
+        let live = dir.path().join("a/web/data");
+        crate::moves::volume::tombstone(&live, crate::moves::MoveId(1), 0).unwrap();
+        crate::grill::volume::VolumeManager::new(dir.path())
+            .create_managed_volume("a", "web", Path::new("/data"), None)
+            .unwrap();
+        let before = tree(dir.path());
+        let result = SnapshotManager::new(dir.path()).create_for_app(
+            "a",
+            "web",
+            Some("/data.move-tombstone-m1-e0"),
+            None,
+            SystemTime::UNIX_EPOCH,
+        );
+        match result {
+            Err(SnapshotError::InvalidInput(reason)) => {
+                assert!(reason.contains("kept aside"), "{reason}")
+            }
+            other => panic!("gave {other:?}"),
         }
         assert_eq!(
             tree(dir.path()),
@@ -2175,10 +2238,17 @@ mod tests {
 
             // "Corrupt" the live data.
             std::fs::write(live.join("state"), b"garbage").map_err(|e| e.to_string())?;
+            // Review of #3322: a record of a moved copy still owed goes once
+            // a restore has made the volume live.
+            crate::grill::volume::owe_moved_copy(&live, crate::moves::MoveId(4), 2)
+                .map_err(|e| e.to_string())?;
 
             snapshots
                 .restore("default", "db", &meta.name, None)
                 .map_err(|e| format!("restore: {e}"))?;
+            if crate::grill::volume::owed_copy_path(&live).exists() {
+                return Err("the restore left the owed copy's record".into());
+            }
 
             let recovered = std::fs::read(live.join("state")).map_err(|e| e.to_string())?;
             if recovered != b"v1" {
@@ -2199,6 +2269,46 @@ mod tests {
 
         let _ = std::process::Command::new("umount").arg(&mount).status();
         result.unwrap();
+    }
+
+    /// #3350 on real Btrfs: a snapshot of every volume of an app takes its
+    /// volume, not the tombstone a failover kept aside beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    fn btrfs_snapshot_of_an_app_leaves_its_tombstones_out() {
+        assert!(
+            std::env::var("RELIABURGER_BTRFS_TESTS").is_ok(),
+            "set RELIABURGER_BTRFS_TESTS=1 after provisioning Btrfs tools and root access"
+        );
+        let scratch = tempfile::tempdir().unwrap();
+        let img = scratch.path().join("btrfs.img");
+        let mount = scratch.path().join("mnt");
+        std::fs::create_dir_all(&mount).unwrap();
+        run_cmd("truncate", &["-s", "1G", img.to_str().unwrap()]);
+        run_cmd("mkfs.btrfs", &["-q", img.to_str().unwrap()]);
+        run_cmd(
+            "mount",
+            &["-o", "loop", img.to_str().unwrap(), mount.to_str().unwrap()],
+        );
+        let body = || -> Result<Vec<String>, String> {
+            let volumes = crate::grill::volume::VolumeManager::new(&mount);
+            let live = volumes
+                .create_managed_volume("default", "db", Path::new("/data"), None)
+                .map_err(|e| format!("create volume: {e}"))?;
+            crate::moves::volume::tombstone(&live, crate::moves::MoveId(1), 0)
+                .map_err(|e| format!("tombstone: {e}"))?;
+            volumes
+                .create_managed_volume("default", "db", Path::new("/data"), None)
+                .map_err(|e| format!("create volume again: {e}"))?;
+            let metas = SnapshotManager::new(&mount)
+                .create_for_app("default", "db", None, None, SystemTime::now())
+                .map_err(|e| format!("snapshot: {e}"))?;
+            Ok(metas.into_iter().map(|meta| meta.volume_path).collect())
+        };
+        let result = body();
+        let _ = std::process::Command::new("umount").arg(&mount).status();
+        assert_eq!(result.unwrap(), ["/data"]);
     }
 
     /// B02 on real Btrfs: a multi-volume snapshot shares one name, a bare

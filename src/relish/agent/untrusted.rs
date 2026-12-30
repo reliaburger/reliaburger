@@ -38,7 +38,8 @@ pub const MIN_LINE_BYTES_MAX: usize = 64;
 /// quoting one (`event_message`), a health check's answer (`probe_body`), a
 /// release's notes (`release_metadata`), a GitHub issue (`github_issue`), a
 /// lease's purpose (`lease_purpose`), a proposal's reason
-/// (`proposal_reason`) or a fault's `--reason` (`fault_reason`).
+/// (`proposal_reason`), a fault's `--reason` (`fault_reason`) or an archive
+/// manifest (`archive_manifest`).
 // A closed list, like the error codes: a new source of outside text is a
 // deliberate change to the contract. The variants have `//` comments, not
 // `///`: doc comments on them would make the schema a `oneOf` with a
@@ -62,6 +63,9 @@ pub enum Origin {
     ProposalReason,
     // A Smoker fault's `--reason` (#2843).
     FaultReason,
+    // A volume archive manifest, or a key, read from an object store
+    // without the master key (#2115).
+    ArchiveManifest,
 }
 
 /// The reminder an answer gets, once, in the envelope's `untrusted_notice`,

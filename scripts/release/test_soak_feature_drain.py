@@ -58,9 +58,11 @@ rel() {
 """
 
 
-def status(phase="draining", moving=0, stopping=0, blocked=0, awaiting=False):
+def status(phase="draining", moving=0, stopping=0, blocked=0, awaiting=False, waiting=()):
     entry = {"app": {"name": "web", "namespace": "default"}, "ordinal": 0}
     return json.dumps({"node": "rb-a-1", "phase": phase, "moving": [entry] * moving, "stopping": [entry] * stopping,
+                       "waiting": [dict(entry, reason=reason, required=["soak=yes"] if reason == "no_label_match" else [])
+                                   for reason in waiting],
                        "blocked": [dict(entry, blocker="managed_volume")] * blocked, "stays": [], "jobs": [],
                        "stopped": [], "awaiting_report": awaiting})
 
@@ -87,6 +89,31 @@ class Cycle(unittest.TestCase):
         self.assertIn("done drain drain cycle 0: rb-a-1 drained", stdout)
         self.assertRegex(drains, r"drain node=rb-a-1 done=\d+ uncordoned=\d+ left=blocked:1 dips=none ok ")
 
+    def test_a_replica_pinned_by_a_label_only_this_node_has_may_stay(self):
+        # #3218: the soak pins an app to one node by a required label. Its
+        # replicas wait for a node that can take them, and none ever can.
+        stdout, drains = self.cycle([status(moving=1, waiting=["no_label_match"]),
+                                     status(waiting=["no_label_match", "no_label_match"])])
+        self.assertIn("done drain drain cycle 0: rb-a-1 drained", stdout)
+        self.assertRegex(drains, r"done=\d+ uncordoned=\d+ left=waiting:2 dips=none ok ")
+
+    def test_a_replica_waiting_for_any_other_reason_is_work_left_and_fails_by_name(self):
+        stdout, drains = self.cycle([status(waiting=["no_label_match", "no_room"])], stubs="drain_wait_budget=1;")
+        self.assertIn("feature:drain:drain --verdict fail", stdout)
+        self.assertIn("done=- ", drains)
+        self.assertIn("left=waiting:2 ", drains)
+        self.assertIn("a replica still waits for a node that can take it after 1 s (waiting:2: no_room)", drains)
+
+    def test_a_budget_spent_before_the_first_status_still_reads_one(self):
+        # The flake of 28 Dec 2026: with a 1 s budget, a second that began
+        # between the drain's start and the loop's first deadline check left
+        # the loop unrun, so the line said "work still moving" with nothing
+        # left. A budget of 0 spends it every time.
+        stdout, drains = self.cycle([status(waiting=["no_label_match", "no_room"])], stubs="drain_wait_budget=0;")
+        self.assertIn("feature:drain:drain --verdict fail", stdout)
+        self.assertIn("left=waiting:2 ", drains)
+        self.assertIn("a replica still waits for a node that can take it after 0 s (waiting:2: no_room)", drains)
+
     def test_no_fresh_report_keeps_it_waiting(self):
         stdout, drains = self.cycle([status(awaiting=True), status(phase="drained")])
         self.assertIn("left=nothing", drains)
@@ -105,7 +132,8 @@ class Cycle(unittest.TestCase):
         stdout, drains = self.cycle([status(moving=1)], stubs="drain_wait_budget=0;")
         self.assertIn("feature:drain:drain --verdict fail", stdout)
         self.assertIn("done=- uncordoned=", drains)
-        self.assertIn("work still moving after 0 s", drains)
+        self.assertIn("left=moving:1 ", drains)
+        self.assertIn("work still moving after 0 s (moving:1)", drains)
 
     def test_a_drain_that_wont_start_fails(self):
         stdout, drains = self.cycle([status()], DRAIN_START="refused")

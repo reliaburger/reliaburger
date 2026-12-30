@@ -1142,6 +1142,60 @@ The return type `&'static str` is a borrowed string slice that lives for the who
 
 The other half was making `--strict` symmetrical. `relish export --strict` now exits 1 when the report has anything unsupported or not exported yet, so a CI job can check that a config still exports whole, the same way it checks an import.
 
+## What if a node dies?
+
+Three replicas of `web`, all healthy, all green. Is it safe? You can't tell from the count. If the scheduler put all three on one node (it was the only one with room that afternoon), one power cut takes the app down. If they're spread out but the two survivors are full, the app keeps serving on two and never gets its third back. A replica count looks like a promise and isn't one. [#631](https://github.com/reliaburger/reliaburger/issues/631) asked us to say what the cluster really promises, and 0.4.2, the release about nodes dying, was the place for it.
+
+The tempting design is a second, simpler model: count the nodes, add up the free CPU, divide. We didn't build that, because it would disagree with the scheduler about exactly the cases that matter: a `required` label only one node has, a namespace quota, a volume app that waits for its node rather than moving, a node with room for half the request. Two models of placement drift apart, and the operator finds out which one was right on the night a node dies. So the assessment asks the scheduler. For each node an app runs on, the leader takes its cache, removes the node, and runs `plan_pass`, the same pure function the real placement pass is, then reads off what it did to the app.
+
+```rust
+fn plan_without(view: &ClusterView<'_>, lost: &BTreeSet<NodeId>) -> PassPlan {
+    let mut cache = view.cache.clone();
+    for node in lost {
+        cache.remove_node(node);
+    }
+    // ... the same for gossip's alive, suspect, unheard and lapsed sets ...
+    let mut quotas = crate::meat::quota::ledger_from_namespaces(&view.desired.namespaces);
+    plan_pass(&mut cache, view.desired, &members, &mut quotas, view.dns_required)
+}
+```
+
+`plan_pass` takes `&mut ClusterStateCache`: it reserves room as it places, so the next app in the pass sees what the last one took. That's why each imagined loss clones the cache first. The borrow checker wouldn't let two imagined losses share one `&mut` anyway, and it shouldn't: a reservation made while imagining node-1's death has no business in the world where node-2 died. The council's `DesiredState` goes in as a shared `&` reference, so the compiler guarantees the assessment can't change it. "Asking moves nothing" is one of #631's acceptance criteria, and here the type signature is most of the proof (the test `asking_for_an_assessment_moves_nothing` is the rest).
+
+Apps share nodes, so one pass per node serves every app on it. The passes are kept in a `BTreeMap<BTreeSet<NodeId>, PassPlan>`, keyed by the set of lost nodes:
+
+```rust
+fn plan(&mut self, lost: &BTreeSet<NodeId>) -> &PassPlan {
+    let view = self.view;
+    self.plans
+        .entry(lost.clone())
+        .or_insert_with(|| plan_without(view, lost))
+}
+```
+
+`entry` looks the key up once and returns a handle to the slot; `or_insert_with` runs the closure only if the slot is empty, and returns a reference to what's there either way. A `BTreeSet` can be a map key because it implements `Ord` (sets compare element by element), and a `BTreeMap` needs nothing else from its keys; a `HashMap` would need `Hash`, which `BTreeSet` has too, but the ordered map keeps the output in a stable order for free. The `let view = self.view;` line looks pointless and isn't. `self.view` is a shared reference, and copying it into a local before `self.plans.entry(...)` borrows `self` mutably lets the closure use `view` without touching `self`. Inside the closure, `self.view` would be a second borrow of `self` while the first, mutable one is alive, and the compiler refuses it. The caller has the same problem the other way round: it reads `passes.view.desired` into a local *before* calling `passes.plan(&lost)`, because the `&PassPlan` that comes back keeps `passes` mutably borrowed for as long as it's used.
+
+What comes back is four answers, kept apart because they fail apart:
+
+- **Serving.** Does the app have replicas on nodes that are left? This counts placements, not health: the other `wtf` checks report replicas that are placed and failing.
+- **Replacement.** Did the pass place a replacement for everything that ran there? If not, why: the scheduler's own reason (no room, no node with the labels), the quota, a move in flight holding the replica, or the volume rule.
+- **Data.** Was a managed volume only on that node? Then the replica waits for it, as it does today (#423), unless the app has a standby copy (Chapter 21). Then the assessment asks the leader's own failover rules whether the standby would take over, and says either that it comes back there after at least about two minutes and a start, losing up to its `max_loss`, or every reason it doesn't (#3305).
+- **The council.** Does a majority of voters still answer? Without one, nothing can be rescheduled at all, whatever room the survivors have, so the replacement answer becomes `NoQuorum`. It's worse than that, too. Each node may route to other nodes' replicas only for a minute after the leader last answered it (Onion's view lease, Chapter 3), so with no leader the survivors keep serving only through their own nodes. The sentence says so.
+
+Each answer is an enum with `#[serde(tag = "kind")]`, so the JSON reads `{"kind": "short", "missing": 1, "reason": "..."}`, and `LossOutcome::describe` turns the four into the one sentence `relish inspect` and `relish wtf` both print: `if large dies: it keeps serving on 1 replica, but no node can take 1 replacement: no node has room`. One function writes it, so the two commands can't word it differently.
+
+A team can say what it expects with one line under `[placement]`: `survive_node_loss = true`, or `spread_across = "zone"` for losing every node with one value of a label. `wtf` checks the goal and warns when it doesn't hold. We were careful about two things. A node without the label is "unknown", never a zone of its own: inventing diversity is exactly the false comfort #631 is about. And declaring a goal restarts nothing. A node redeploys when its share of the spec changes, and `[placement]` is part of the spec, so `AppSpec::clear_resilience_goals` takes the goals out of both the node's share and the rollout's fingerprint, the same way `owner` and `provenance` are left out.
+
+The scheduler doesn't place by the goals. That was a deliberate no. A goal that steered placement would be a second set of hard constraints beside `required`, with its own failure modes (what does the scheduler do when it can't meet one?), and #631 asks for an assessment. If the assessment says your zone goal fails, `required` and `preferred` labels are how you fix it, and you can see the fix work.
+
+The leader answers from its scheduling loop, as proposal forecasts do (#1682): `GET /v1/resilience` sends a request down the loop's channel, and the loop *moves* its freshly built cache and its desired state into `tokio::task::spawn_blocking`, because a pass per node is CPU work that has no business on a runtime worker. Moving rather than cloning works because the loop is done with both for this tick: it answers and goes round again, and the compiler checks that no later line in the tick touches them. The review of the first version found the hole in it: every question started its own run, and nothing stopped a run whose asker had timed out, so an agent polling `relish wtf` every few seconds could stack them up. Now there's one run at a time. `InFlight` holds the waiters' `oneshot` senders behind a `tokio::sync::Mutex`; a question that arrives during a run joins the list and gets the same answer; and before each app the run asks whether every sender `is_closed()`, which a `oneshot` reports once its receiver has been dropped, and stops if nobody is listening. A guard whose `Drop` empties the list ends the run even if the assessment panics, so one bad run can't leave every later question waiting.
+
+If any member is suspect, dead, or hasn't sent a fresh report, the whole answer is unknown and names it. You can't say what losing one node does while you're unsure about another: every app's replacements depend on what that member can take.
+
+A placement on a node gossip has already forgotten is a narrower doubt. Gossip reaps a dead node after a minute, and the council can still have a replica there: a volume app waiting for its home, say. The first version made the whole answer unknown for that too, which was honest but heavy-handed. One stranded replica hid every other app's answer until the node came back or someone decommissioned it (#3258). Now only that app is unknown, naming the node, with its goals unknown for the same reason, and `AppAssessment` gained an `unknown: Option<String>` to carry it. The rest stand, because each imagined loss runs the leader's own pass, and the pass already treats the reaped node as gone: it moves that replica, or keeps a volume app waiting, exactly as the next real pass would. So the other apps' answers already account for whatever room the stranded replica takes. `relish wtf` gives the app one UNKNOWN row and leaves it out of the OK row's count, and `inspect` prints `Node loss: unknown (...)` for it. That holds for an app with a standby too: if its home has been reaped, whether the app still runs there is exactly what nobody knows, so the assessment doesn't promise a failover for it, and the leader's own failover loop decides what really happens. The test is the issue's own sentence: `a_replica_on_a_reaped_node_makes_only_its_app_unknown` strands `web` on a reaped node and checks that `api`, beside it, still meets its goal. The property test below sometimes adds such an app too, and checks it changes nothing for the others.
+
+The test that matters most is a property test, `the_assessment_agrees_with_a_placement_pass_without_the_node`. proptest generates a cluster (two to five nodes of random size, in two zones) and up to four apps of random size and count, each with both goals, places them with a real pass, sometimes adds one more app stranded on a reaped node, and assesses. Then, for every loss the assessment reports, a node's or a whole zone's, the test builds the smaller cluster again *from scratch*, without the assessment's `remove_node`, runs a pass, and checks they agree. "Restored" means the pass placed at least as many of the app's replicas off the lost nodes as it ran before; "short" means fewer. (Not "every replica it wants": an app already short before the loss isn't the loss's fault, so the assessment leaves that part out, as a forecast does.) And a goal that's met means every loss it covers comes through. If the assessment ever drifts from the scheduler, this is where it shows. Since #3305 it also generates standby-protected apps, and checks their answer against the leader's failover decision rather than a placement pass; Chapter 21 has that half. `remove_node` gets a test of its own. Deriving `PartialEq` on the cache lets `removing_a_node_forgets_what_it_reported` compare it whole against a cache built without the node, every map included, and `asking_for_an_assessment_moves_nothing` compares the cache and the council's state whole before and after.
+
 ## Lessons learned
 
 **Test the order, not just the outcome.** Blue-green's whole promise is an order: every green instance healthy and published before any blue instance stops. A test that only checks the end state (green running, blue gone) passes for a rollout that stopped blue first and caused an outage on the way. `blue_green_publishes_green_before_stopping_blue` holds an in-flight request on a blue instance, so blue can't finish draining, and checks that green is already published while blue still serves.
@@ -1160,6 +1214,8 @@ The other half was making `--strict` symmetrical. `relish export --strict` now e
 
 **Defaults must cascade.** The first `relish compile` applied `_defaults.toml` only to files in the same directory. A config structure with `configs/_defaults.toml` and `configs/backend/api.toml` wouldn't inherit the defaults into the subdirectory. The fix was passing the parent's defaults into the recursive call, with the child's own `_defaults.toml` taking priority if present. The bug was invisible in unit tests (which tested flat directories) and only showed up in the demo script, which was the first time anyone tried a nested directory structure. Write your demo scripts early.
 
+**Ask the scheduler, don't model it.** The resilience assessment could have been a few lines of arithmetic over free CPU. It runs the real placement pass instead, once per imagined loss, and a property test checks it against a pass built from scratch. The arithmetic would have been right on every cluster we drew on a whiteboard and wrong on the ones with labels, quotas and volumes, which is every real one.
+
 **Five levels of `if let Some` is the price of K8s correctness.** The k8s-openapi crate is faithful to the Go API, where every field is a pointer and might be nil. In Rust, that becomes deeply nested `Option` chains. You can flatten them with helper functions, but the navigation code still reads like an archaeological dig through layers of optionality. The alternative -- hand-rolled structs with `#[serde(default)]` on everything -- trades correctness for readability. We picked correctness and accepted the nesting.
 
 ## Tests
@@ -1174,6 +1230,7 @@ Six features, and nearly all of them turn out to be pure functions hiding inside
 - **Config tooling**: compilation and defaults merging, `fmt` idempotency and section ordering, structural `diff`.
 - **Lettuce**: types serde, clone/fetch/list, webhook HMAC/replay/rate-limit, autoscaler-aware diff, sync-loop TOML parsing, the coordinator, signature verification.
 - **Kubernetes**: import and export.
+- **The resilience assessment** (`src/cluster/resilience/tests.rs`): #631's scenarios one by one (heterogeneous nodes, the largest node lost, a quota, same-zone replicas, a node without the label, a volume app, a lone council voter, stale evidence, and that asking changes nothing), plus the property test against a placement pass without the node. The `wtf` check and `relish inspect`'s lines have their own tests beside them.
 
 ### Feature-gated: Kubernetes import/export
 

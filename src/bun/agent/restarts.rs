@@ -1192,9 +1192,65 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
     }
 
+    /// Whether `id` runs under a writer lease (#2114) that this node's
+    /// book won't start it under: its lease ran out on a home cut off from
+    /// the leader, or the app failed over elsewhere. Starting it would only
+    /// be refused, so it waits, stopped, with its restart still owed, and
+    /// starts once a leader grants the lease. Those refusals aren't
+    /// restarts: counted as restarts, `relish wtf` called a failover a
+    /// crash loop (#3351). The first wait is logged and recorded.
+    async fn awaits_writer_lease(&mut self, id: &InstanceId) -> bool {
+        let Some(instance) = self.supervisor.get_instance(id) else {
+            return false;
+        };
+        let leased = instance
+            .oci_spec
+            .as_ref()
+            .is_some_and(|spec| spec.writer_lease);
+        let refusal = leased.then(|| writer_lease_refusal(id)).flatten();
+        let Some(refusal) = refusal else {
+            self.writer_lease_waits.remove(id);
+            return false;
+        };
+        let (app, namespace) = (instance.app_name.clone(), instance.namespace.clone());
+        let created_at = instance.created_at;
+        if self.writer_lease_waits.get(id) == Some(&created_at) {
+            return true;
+        }
+        // Notes of instances gone since, retired mid-wait, go first.
+        let supervisor = &self.supervisor;
+        self.writer_lease_waits.retain(|waiting, created| {
+            supervisor
+                .get_instance(waiting)
+                .is_some_and(|instance| instance.created_at == *created)
+        });
+        self.writer_lease_waits.insert(id.clone(), created_at);
+        crate::diag!("bun: {id} waits for a writer lease to start again: {refusal} (#3351)");
+        let decision = crate::bun::decisions::Decision::new("restart.awaits_writer_lease")
+            .with("instance", &id.0)
+            .with("refusal", refusal.to_string());
+        self.record_decision(
+            crate::bun::events::EventKind::Stop,
+            crate::bun::events::EventSeverity::Warning,
+            Some(app),
+            Some(namespace),
+            format!(
+                "instance {id} isn't started again until a leader grants its writer lease: \
+                 {refusal}"
+            ),
+            decision,
+        )
+        .await;
+        true
+    }
+
     /// Move a Stopped instance whose execution failed back to Pending, if
-    /// its restart budget and backoff allow.
+    /// its restart budget and backoff allow, and a writer lease it runs
+    /// under lets it start.
     pub(super) async fn retry_restart(&mut self, id: &InstanceId) {
+        if self.awaits_writer_lease(id).await {
+            return;
+        }
         // A restart for a missing identity carries the probe evidence, so an
         // operator can tell a signer outage from a wrong probe. It is read
         // here because the restart resets the counters.
@@ -1319,4 +1375,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .await;
         }
     }
+}
+
+/// Why this node's lease book won't start `id`, a replica under a writer
+/// lease, now; `None` if it would.
+fn writer_lease_refusal(id: &InstanceId) -> Option<String> {
+    let Some(identity) = crate::grill::InstanceIdentity::parse(&id.0) else {
+        return Some("a workload under a writer lease needs a replica's instance id".into());
+    };
+    let replica = crate::moves::Replica {
+        app: crate::meat::types::AppId::new(&identity.app, &identity.namespace),
+        ordinal: identity.ordinal,
+    };
+    crate::moves::writer_lease::book()
+        .start_lease(&replica, crate::onion::lease::boot_clock_ns())
+        .err()
+        .map(|refusal| refusal.to_string())
 }

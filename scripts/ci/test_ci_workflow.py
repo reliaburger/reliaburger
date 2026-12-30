@@ -597,6 +597,21 @@ class TrainAndQueueTests(unittest.TestCase):
         self.assertLess(swap, text.index("cargo mutants --list"))
         self.assertIn("swapon --show", text[swap:text.index("- name: Choose what to mutate")])
 
+    def test_the_copilot_setup_job_gets_swap_before_it_builds(self):
+        # `cargo test --no-run` compiles the library's tests in one rustc.
+        # On the 0.4.1 train that outgrew the hosted runner's memory: the
+        # runner shut down mid-compile ("The runner has received a
+        # shutdown signal", exit 143) twice on the gate pull request, 24
+        # and 25 December 2026 (#3222), as the profiling build had
+        # (#3192). The job is the sandbox GitHub's Copilot agent starts
+        # from, so a job that can't build leaves the agent a cold tree.
+        text = (WORKFLOWS / "copilot-setup-steps.yml").read_text()
+        swap = text.index("scripts/ci/give-swap 8388608 /")
+        build = text.index("cargo test --locked --no-run")
+        self.assertLess(text.index("uses: actions/checkout"), swap)
+        self.assertLess(swap, build)
+        self.assertIn("swapon --show", text[swap:build])
+
     def test_a_merge_group_is_judged_against_the_commit_it_sits_on(self):
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
                       self.jobs["changes"])
@@ -1134,16 +1149,23 @@ class LinuxNextTests(unittest.TestCase):
         inner = int(re.search(r"timeout --kill-after=1m (\d+)m", command).group(1))
         self.assertLessEqual(inner + 1, self.minutes(step) - 1)
 
-    def test_the_compile_gets_swap_before_the_tests_run_but_never_on_a_snapshot(self):
+    def test_the_compile_gets_swap_in_zram_before_the_tests_run(self):
         # With the runner shielded, #1943 showed up as a global OOM: on
         # 15 Nov rustc reached 10.6 GB resident building the lib tests while
         # rust-lld linked, and the kernel killed it (run 43715574887). On
         # 20 Nov a swap file on a dm-snapshot / froze the host for 34
         # minutes (run 44648854969), so give-swap refuses device-mapper.
-        swap = self.step("scripts/ci/give-swap 8388608 /")
+        # On /dev/root a swap file on / stalled the all-targets build past
+        # the watcher's limit twice (#3239: 89.58% on 23 Dec, run
+        # 51336116980; 72.46% on 26 Dec, run 51957337812) with 10.5 to
+        # 11.7 GB still available: io "full" pressure was 72 to 82%, so the
+        # paging waited on a disk the links were writing to. zram pages at
+        # memory speed, on every runner.
+        swap = self.step("scripts/ci/give-swap 8388608 zram\n")
         self.assertLess(swap, self.step("make test-linux"))
         self.assertNotIn("if: always()", self.steps[swap])
         self.assertNotIn("fallocate", self.steps[swap])
+        self.assertNotIn("scripts/ci/give-swap 8388608 /", self.steps[swap])
         self.assertIn("swapon --show", self.steps[swap])
 
     def test_the_watcher_stops_a_build_or_test_run_that_pages_or_fills_the_disk(self):
@@ -1913,7 +1935,8 @@ class ApplianceTests(unittest.TestCase):
                 ("workflow_dispatch", "refs/heads/main", "false", "false", "false"),
                 ("workflow_dispatch", "refs/heads/main", "false", "true", "true"),
                 ("workflow_dispatch", "refs/heads/main", "true", "true", "false"),
-                ("pull_request", "refs/pull/1/merge", "", "", "false")):
+                ("pull_request", "refs/pull/1/merge", "", "", "false"),
+                ("push", "refs/heads/release-0-4-2", "", "", "false")):
             with self.subTest(event=event, ref=ref, broken=broken, publish=publish_input):
                 done = subprocess.run(["bash", "-c", decide + 'echo "$publish"'], capture_output=True, text=True,
                                       env={**os.environ, "EVENT": event, "GITHUB_REF": ref, "BROKEN": broken,
@@ -1975,6 +1998,43 @@ class ApplianceTests(unittest.TestCase):
         for path in ("Cargo.toml", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
+
+    def trigger(self, event):
+        triggers = self.text.split("\njobs:", 1)[0] + "\n"
+        found = re.search(rf"\n  {event}:\n((?:    .*\n|\s*\n)+)", triggers)
+        self.assertIsNotNone(found, f"appliance.yml has no {event} trigger")
+        return found.group(1)
+
+    def test_only_pull_requests_into_main_build_the_image(self):
+        # A run holds a runner for 60 to 90 minutes, and building one for
+        # every PR into a train starved the merge queue for hours (27
+        # December 2026). The gate PR into main still builds it, and ci.yml's
+        # appliance job waits for that run.
+        self.assertRegex(self.trigger("pull_request"), r"(?m)^    branches: \[main\]$")
+
+    def test_a_push_to_a_train_builds_the_image_on_the_same_paths(self):
+        # Once per train state instead: a break shows up within one merge.
+        push = self.trigger("push")
+        self.assertRegex(push, r'(?m)^    branches: \["release-\*"\]$')
+        pull_request = re.findall(r'(?m)^      - "([^"]+)"$', self.trigger("pull_request"))
+        self.assertTrue(pull_request)
+        self.assertEqual(re.findall(r'(?m)^      - "([^"]+)"$', push), pull_request)
+
+    def test_one_train_runs_one_build_and_never_cancels_a_pr_or_a_publish(self):
+        # Push runs on a train share a group keyed by the branch, and a newer
+        # push cancels the older run, so only the latest train state finishes.
+        # Pull requests keep a group per PR; a schedule or a dispatch gets
+        # one of its own, so neither a push nor a PR can cancel a publish.
+        # The three prefixes differ, so the groups can't collide.
+        block = re.search(r"\nconcurrency:\n((?:  .*\n)+)", self.text).group(1)
+        group = re.search(r"(?m)^  group: (.*)$", block).group(1)
+        self.assertEqual(group, "${{ github.event_name == 'pull_request' "
+                                "&& format('appliance-pr-{0}', github.event.pull_request.number) "
+                                "|| github.event_name == 'push' "
+                                "&& format('appliance-train-{0}', github.ref_name) "
+                                "|| format('appliance-run-{0}', github.run_id) }}")
+        cancel = re.search(r"(?m)^  cancel-in-progress: (.*)$", block).group(1)
+        self.assertEqual(cancel, "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}")
 
     def test_the_appliance_stays_out_of_the_merge_queue(self):
         # 60 to 90 minutes per group would stall the queue; the gate PR
@@ -2121,15 +2181,15 @@ class ApplianceTests(unittest.TestCase):
                          "no unit override: the launcher has to run the broken bun")
 
     def test_the_fallback_test_runs_on_every_x86_64_lab_build(self):
-        # Every pull request run, so the release train and its gate run it.
+        # Every lab run, so each train state (a push) and its gate PR run it.
         fallback = self.step("OS fallback (x86-64, KVM)")
         condition = fallback.split("if:", 1)[1].split("\n", 1)[0]
         self.assertIn("env.BROKEN_VERSION != ''", condition)
         self.assertNotIn("event_name", condition)
         self.assertIn('"$BROKEN_VERSION" source-bin/relish-linux-x86_64 --fallback', fallback)
         self.assertIn("timeout-minutes:", fallback)
-        branches = re.search(r"pull_request:\n(?:\s+#.*\n)*\s+branches: (\[.*\])", self.text)
-        self.assertIn('"release-*"', branches.group(1))
+        self.assertIn('"release-*"', re.search(r"(?m)^    branches: (\[.*\])$", self.trigger("push")).group(1))
+        self.assertIn("main", re.search(r"(?m)^    branches: (\[.*\])$", self.trigger("pull_request")).group(1))
 
     def test_the_boot_test_uses_the_wyse_sized_disk(self):
         boot = self.step("Boot test")

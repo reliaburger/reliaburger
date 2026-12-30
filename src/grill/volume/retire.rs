@@ -44,6 +44,17 @@ pub struct ManagedVolumeRecord {
     /// A removal started and didn't finish.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retiring: bool,
+    /// A cold move or a failover handed the volume to this node and its
+    /// copy isn't live yet (#3320): the move, as `relish move status`
+    /// names it. Nothing is on disk, and the app doesn't start here until
+    /// the copy is switched in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_copy: Option<String>,
+    /// What set it aside, when it's a tombstone a move or a failover left
+    /// on this node and the node's ledger holds it (#3353): a failover's is
+    /// kept until an operator removes it. The listing route fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tombstone: Option<crate::moves::tombstones::TombstoneOrigin>,
 }
 
 /// What a removal took away.
@@ -76,12 +87,36 @@ impl VolumeManager {
                     size_limit_bytes: super::recorded_size(&host_path, &sidecar),
                     backend: sidecar.backend,
                     retiring: sidecar.retiring,
+                    owed_copy: None,
+                    tombstone: None,
                     namespace: namespace.clone(),
                     app: app.clone(),
                     path,
                 });
             }
         }
+        // A volume a move still owes this node has only its record here
+        // (#3320), so `relish volumes` shows why its app doesn't start.
+        for (namespace, app, path, by) in self.owed_volumes() {
+            records.push(ManagedVolumeRecord {
+                namespace,
+                app,
+                path,
+                backend: VolumeBackend::Plain,
+                size_limit_bytes: None,
+                disk_bytes: 0,
+                retiring: false,
+                owed_copy: Some(by),
+                tombstone: None,
+            });
+        }
+        records.sort_by(|left, right| {
+            (&left.namespace, &left.app, &left.path).cmp(&(
+                &right.namespace,
+                &right.app,
+                &right.path,
+            ))
+        });
         records
     }
 
@@ -106,6 +141,23 @@ impl VolumeManager {
             reason: reason.to_string(),
         };
         let Some(mut sidecar) = super::read_sidecar(&host_path)? else {
+            // A volume a move or a failover owes this node a copy of, with
+            // the copy not here (#3320): removing it accepts that the data
+            // isn't coming, and the app starts on an empty volume next time.
+            // A copy staged with its receipt and never switched in is set
+            // aside as a listed volume, as a leftover is: nothing is deleted
+            // (review of #3322).
+            let staged = super::move_import_pending(&host_path);
+            if !host_path.exists() && (staged || super::owed_copy_path(&host_path).exists()) {
+                if staged {
+                    super::set_aside_move_leftovers(&host_path)?;
+                }
+                super::settle_moved_copy(&host_path)?;
+                return Ok(RetiredVolume {
+                    backend: VolumeBackend::Plain,
+                    freed_bytes: 0,
+                });
+            }
             return Err(not_owned(
                 "Bun keeps no provisioning record for it, so it didn't make it",
             ));
@@ -138,6 +190,7 @@ impl VolumeManager {
             ".volume.json.tmp",
         ))?;
         remove_file_if_present(&VolumeManager::sidecar_path(&host_path))?;
+        remove_file_if_present(&super::owed_copy_path(&host_path))?;
         if let Some(parent) = host_path.parent() {
             std::fs::File::open(parent)?.sync_all()?;
             self.prune_empty_parents(parent)?;
@@ -573,7 +626,7 @@ mod tests {
         std::os::unix::fs::symlink(&host, &link).unwrap();
         std::fs::write(
             fixture.root.join("prod/web/import.volume.json"),
-            br#"{"schema":1,"backend":"plain"}"#,
+            br#"{"schema":1,"backend":"plain","identity":"planted"}"#,
         )
         .unwrap();
         let error = fixture
@@ -657,7 +710,7 @@ mod tests {
         std::fs::write(inner.join("keep"), b"inside").unwrap();
         std::fs::write(
             fixture.root.join("prod/web/data/inner.volume.json"),
-            br#"{"schema":1,"backend":"plain"}"#,
+            br#"{"schema":1,"backend":"plain","identity":"planted"}"#,
         )
         .unwrap();
 
@@ -805,7 +858,7 @@ mod tests {
         std::fs::create_dir_all(test.join("data")).unwrap();
         std::fs::write(
             test.join("data.volume.json"),
-            br#"{"schema":1,"backend":"plain"}"#,
+            br#"{"schema":1,"backend":"plain","identity":"planted"}"#,
         )
         .unwrap();
 

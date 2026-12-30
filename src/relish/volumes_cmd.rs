@@ -35,10 +35,15 @@ pub enum VolumeState {
     Orphaned,
     /// A removal started and didn't finish: run it again.
     Removing,
-    /// The old copy a move set aside on its source (#657): the node removes
-    /// it a day after the move completes, and keeps it while the move didn't
-    /// complete. It may be removed sooner.
+    /// The old copy a move set aside on its source (#657): after a cold
+    /// move the node removes it a day after the move completes, and keeps it
+    /// while the move didn't complete; a failover's is kept until an
+    /// operator removes it (#3353). It may be removed sooner.
     Tombstone,
+    /// A cold move or a failover handed the volume to its node and the copy
+    /// isn't live yet (#3320): nothing is on disk, and the app doesn't start
+    /// there until the copy is switched in.
+    Owed,
 }
 
 /// One managed volume on one node.
@@ -109,9 +114,16 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                         "a removal started and didn't finish; run `relish volumes delete` again"
                             .to_string(),
                     ),
+                    _ if volume.owed_copy.is_some() => (
+                        VolumeState::Owed,
+                        owed_note(&volume, volume.owed_copy.as_deref().unwrap_or_default()),
+                    ),
                     // Its name is never declared, so it would read as
                     // orphaned; it's the move's safety copy instead.
-                    (_, Some(tombstone)) => (VolumeState::Tombstone, tombstone_note(&tombstone)),
+                    (_, Some(tombstone)) => (
+                        VolumeState::Tombstone,
+                        tombstone_note(&tombstone, volume.tombstone),
+                    ),
                     (VolumeOwnership::Claimed(claim), None) => (
                         VolumeState::InUse,
                         claim.refusal(&volume.namespace, &volume.app, &volume.path),
@@ -154,16 +166,45 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
     rows
 }
 
-/// Why a tombstone is kept and when it goes. Only the node's ledger knows
-/// whether its move completed, so this says both outcomes.
-fn tombstone_note(tombstone: &crate::moves::tombstones::TombstoneName) -> String {
+/// Why a volume a move still owes its node shows, and what to do (#3320).
+fn owed_note(volume: &ManagedVolumeRecord, by: &str) -> String {
     format!(
-        "the old copy of {volume} that move {id} set aside on this node; the node removes it \
-         a day after the move completed, and keeps it until you remove it if the move didn't \
-         complete, since it may be the only good copy (`relish move status {id}`)",
-        volume = tombstone.volume,
-        id = tombstone.id
+        "{by} handed {path} of {namespace}/{app} to this node and its copy isn't live yet, so the \
+         app doesn't start here: follow it with `relish move status {by}`. If the copy is gone \
+         for good, stop the app and remove this volume to start it empty",
+        path = volume.path,
+        namespace = volume.namespace,
+        app = volume.app,
     )
+}
+
+/// Why a tombstone is kept and when it goes, by what set it aside
+/// (#3353). `origin` comes from the node's ledger; without it (the node
+/// hasn't read its ledger yet, or lost it) this says every outcome.
+fn tombstone_note(
+    tombstone: &crate::moves::tombstones::TombstoneName,
+    origin: Option<crate::moves::tombstones::TombstoneOrigin>,
+) -> String {
+    use crate::moves::tombstones::TombstoneOrigin;
+    let (volume, id) = (&tombstone.volume, tombstone.id);
+    match origin {
+        Some(TombstoneOrigin::Failover) => format!(
+            "the old copy of {volume} that failover {id} set aside on this node; it's kept until \
+             you remove it with `relish volumes delete`, since it may hold the writes the \
+             failover lost (`relish move status {id}`)"
+        ),
+        Some(TombstoneOrigin::Move) => format!(
+            "the old copy of {volume} that move {id} set aside on this node; the node removes it \
+             a day after the move completed, and keeps it until you remove it if the move didn't \
+             complete, since it may be the only good copy (`relish move status {id}`)"
+        ),
+        None => format!(
+            "the old copy of {volume} that move {id} set aside on this node; after a cold move \
+             the node removes it a day after the move completed, and it keeps it until you \
+             remove it if the move didn't complete or was a failover, since it may be the only \
+             good copy or hold the writes a failover lost (`relish move status {id}`)"
+        ),
+    }
 }
 
 /// Every node's volumes, through the entry node's relay. A standalone node
@@ -272,6 +313,101 @@ pub async fn delete(args: &DeleteArgs, output: OutputFormat) -> Result<(), Relis
     }
     let removal = client.volume_delete(app, namespace, path, &node).await?;
     print(&removal, output, || render_removal(&removal))
+}
+
+/// What `relish volumes failover` was asked.
+#[derive(Debug, Clone)]
+pub struct FailoverArgs {
+    /// The app.
+    pub app: String,
+    /// Its namespace.
+    pub namespace: String,
+    /// The node to start it on; `None` is its standby.
+    pub to: Option<String>,
+    /// The operator's word that the home is off, and not paused.
+    pub yes: bool,
+}
+
+/// The failover as the confirmation and its errors name it.
+fn failover_action(args: &FailoverArgs) -> String {
+    format!("fail {}/{} over to its standby", args.namespace, args.app)
+}
+
+/// The question `relish volumes failover` asks: whether the home is really
+/// off. The command doesn't wait for its writer lease to run out.
+pub fn failover_prompt(namespace: &str, app: &str) -> String {
+    format!(
+        "Fail {namespace}/{app} over to its standby now? This doesn't wait for its home's writer \
+         lease to run out: say yes only if the home is powered off, not paused or cut off, or \
+         the app may run on two nodes at once. [y/N] "
+    )
+}
+
+/// `relish volumes failover APP`: start a standby-protected app on its
+/// standby's newest cut now (#2114), on the operator's word that its home
+/// is off.
+pub async fn failover(args: &FailoverArgs, output: OutputFormat) -> Result<(), RelishError> {
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal();
+    let ask = must_ask(args.yes, output, terminal, &failover_action(args))?;
+    if ask {
+        let prompt = failover_prompt(&args.namespace, &args.app);
+        let action = failover_action(args);
+        tokio::task::spawn_blocking(move || {
+            confirm(&prompt, &action, std::io::stdin().lock(), std::io::stdout())
+        })
+        .await
+        .map_err(|error| RelishError::Io(std::io::Error::other(error)))??;
+    }
+    let command = crate::standby::failover::FailoverCommand {
+        app: args.app.clone(),
+        namespace: args.namespace.clone(),
+        to: args.to.clone(),
+        yes: true,
+    };
+    let record = BunClient::default_local().volume_failover(&command).await?;
+    print(&record, output, || render_failover(&record))
+}
+
+/// What a failover did, in words: where the app went, the cut it started
+/// from, and what it lost.
+pub fn render_failover(record: &crate::moves::MoveRecord) -> String {
+    let mut text = format!(
+        "{} failed over from {} to {} ({}, epoch {}).",
+        record.replica.app,
+        record.source,
+        record.target,
+        record.id,
+        record.target_epoch()
+    );
+    if let Some(facts) = &record.failover {
+        let _ = write!(
+            text,
+            "\nIt starts from cut {}, taken {} before: the writes {} made in up to {} after it \
+             (to its last word to the leader, and under its last lease after) are on its copy, \
+             which it keeps aside, not on {}.",
+            facts.cut.name,
+            crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
+                facts.cut_age_ms
+            )),
+            record.source,
+            crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
+                facts.loss_bound_ms
+            )),
+            record.target
+        );
+        if facts.over_window() {
+            let _ = write!(
+                text,
+                "\nThat's more than the app's max_loss of {}.",
+                crate::relish::apply_wait::human_duration(std::time::Duration::from_millis(
+                    facts.max_loss_ms
+                ))
+            );
+        }
+    }
+    text.push_str("\nFollow it with `relish move status`.\n");
+    text
 }
 
 /// The removal as the confirmation and its errors name it.
@@ -441,6 +577,7 @@ pub fn render_volumes(listing: &VolumeListing) -> String {
                     VolumeState::Orphaned => "orphaned",
                     VolumeState::Removing => "removing",
                     VolumeState::Tombstone => "tombstone",
+                    VolumeState::Owed => "owed a moved copy",
                 }
                 .to_string(),
             ]
@@ -526,11 +663,43 @@ mod tests {
             size_limit_bytes: None,
             disk_bytes,
             retiring: false,
+            owed_copy: None,
+            tombstone: None,
         }
+    }
+
+    /// Review of #3322 (LOW): a volume a move or a failover still owes this
+    /// node a copy of is listed, though nothing is on disk, so an operator
+    /// sees why the app doesn't start there. It isn't orphaned.
+    #[test]
+    fn a_volume_owed_a_moved_copy_shows_as_owed() {
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-2".into(),
+                volumes: vec![ManagedVolumeRecord {
+                    owed_copy: Some("m4".into()),
+                    ..volume("prod", "db", "/data", 0)
+                }],
+            }],
+            &[desired("db", &["/data"], "node-2")],
+        );
+        assert_eq!(rows[0].state, VolumeState::Owed);
+        assert!(!rows[0].is_unclaimed());
+        assert!(
+            rows[0].reason.contains("m4") && rows[0].reason.contains("relish move status m4"),
+            "{}",
+            rows[0].reason
+        );
+        let table = render_volumes(&VolumeListing {
+            volumes: rows,
+            unanswered: Vec::new(),
+        });
+        assert!(table.contains("owed a moved copy"), "{table}");
     }
 
     fn desired(app: &str, volumes: &[&str], node: &str) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            drain_waiting: Vec::new(),
             moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "prod".to_string(),
@@ -538,6 +707,7 @@ mod tests {
             scheduled_replicas: 1,
             placements: [(node.to_string(), 1)].into_iter().collect(),
             service_port: None,
+            volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
             unschedulable: None,
@@ -548,6 +718,8 @@ mod tests {
             owner: None,
             stopped: false,
             cpu_autoscale: None,
+            standby: None,
+            last_rehearsal: None,
         }
     }
 
@@ -705,6 +877,47 @@ mod tests {
             &[],
         );
         assert_eq!(rows[0].state, VolumeState::Tombstone);
+    }
+
+    /// #3353: the note says what set the tombstone aside. A failover's is
+    /// kept until someone removes it, since it may hold the writes the
+    /// failover lost; a cold move's goes a day after the move completed;
+    /// one the node's ledger doesn't hold says both.
+    #[test]
+    fn a_tombstone_says_which_kind_of_move_set_it_aside() {
+        use crate::moves::tombstones::TombstoneOrigin;
+        let tombstone = |path: &str, origin| ManagedVolumeRecord {
+            tombstone: origin,
+            ..volume("prod", "db", path, 3 << 30)
+        };
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-1".into(),
+                volumes: vec![
+                    volume("prod", "db", "/data", 3 << 30),
+                    tombstone(
+                        "/data.move-tombstone-m4-e1",
+                        Some(TombstoneOrigin::Failover),
+                    ),
+                    tombstone("/data.move-tombstone-m5-e2", Some(TombstoneOrigin::Move)),
+                    tombstone("/data.move-tombstone-m6-e3", None),
+                ],
+            }],
+            &[desired("db", &["/data"], "node-1")],
+        );
+        let failover = &rows[1].reason;
+        assert!(
+            failover.contains("failover m4")
+                && failover.contains("until you remove it")
+                && failover.contains("the writes the failover lost")
+                && !failover.contains("a day after"),
+            "{failover}"
+        );
+        assert!(rows[2].reason.contains("a day after the move completed"));
+        insta::assert_snapshot!(render_volumes(&VolumeListing {
+            volumes: rows,
+            unanswered: Vec::new(),
+        }));
     }
 
     const ACTION: &str = "remove volume /data of prod/web";

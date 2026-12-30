@@ -219,6 +219,29 @@ pub const RULES: &[DecisionRule] = &[
         ],
     },
     DecisionRule {
+        id: "placement.drain_waiting",
+        kind: DecisionKind::Placement,
+        meaning: "a drain would move the app's replica, but the scheduler finds no node that \
+                  can take a replacement (a required label only the draining node has, no \
+                  room, every other node cordoned or down), so the replica keeps running \
+                  where it is and holds the drain until a node can take one or `relish \
+                  uncordon` ends the drain. `relish drain --force` doesn't stop it. Under an \
+                  OS rollout's drain it's an info line",
+        evidence: &[
+            ("waiting", "the replicas that wait, as instances"),
+            (
+                "reason",
+                "the scheduler's reason, as the app's shortfall names it (no_label_match, \
+                 no_room, every_node_cordoned and the rest)",
+            ),
+            (
+                "required",
+                "the app's required placement labels, when the reason is no_label_match",
+            ),
+            ("draining", "the draining node"),
+        ],
+    },
+    DecisionRule {
         id: "placement.drain_forced",
         kind: DecisionKind::Placement,
         meaning: "a forced drain stopped a replica that couldn't move, where it was: its data \
@@ -294,6 +317,19 @@ pub const RULES: &[DecisionRule] = &[
         meaning: "the runtime couldn't start the instance on an earlier attempt, so the node \
                   cleaned up and tried again, within the restart budget and after the backoff",
         evidence: RESTART_EVIDENCE,
+    },
+    DecisionRule {
+        id: "restart.awaits_writer_lease",
+        kind: DecisionKind::Restart,
+        meaning: "the instance's workload stopped, and it runs under a writer lease this node \
+                  doesn't hold: the lease ran out with no leader to renew it (the node is cut \
+                  off), or the app failed over to another node. The node doesn't start it \
+                  again, and doesn't count a restart, until a leader grants the lease; an app \
+                  that failed over is retired here once the node hears of it",
+        evidence: &[
+            ("instance", "the instance that waits"),
+            ("refusal", "why the node's lease book won't start it"),
+        ],
     },
     DecisionRule {
         id: "restart.identity_missing",

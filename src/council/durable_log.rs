@@ -49,6 +49,23 @@ const ENCRYPTED_MARKER: u8 = 0x01;
 /// it to disk before it gets a durable commit of its own (#2437).
 const COMMITTED_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A log append this slow is reported on stderr. A healthy one takes
+/// milliseconds; one that waits on a stalled fsync for seconds is how a
+/// one-voter council misses its write timeout (#3296).
+const SLOW_APPEND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The stderr line for an append of `entries` log entries that took
+/// `took`, or `None` if it was quick.
+fn slow_append_warning(took: std::time::Duration, entries: usize) -> Option<String> {
+    let noun = if entries == 1 { "entry" } else { "entries" };
+    (took >= SLOW_APPEND).then(|| {
+        format!(
+            "raft: appending {entries} log {noun} took {} ms",
+            took.as_millis()
+        )
+    })
+}
+
 /// The committed pointer openraft saved most recently, and whether it has
 /// reached disk yet (#2437).
 #[derive(Default)]
@@ -764,8 +781,13 @@ impl RaftLogStorage<TypeConfig> for DurableLogStore {
         // blocking pool (M7), and we await it before the callback so the
         // durability ordering openraft relies on is preserved.
         let entries: Vec<Entry<TypeConfig>> = entries.into_iter().collect();
+        let count = entries.len();
         let store = self.clone();
+        let started = std::time::Instant::now();
         run_blocking(move || store.write_entries(entries)).await?;
+        if let Some(warning) = slow_append_warning(started.elapsed(), count) {
+            crate::diag!("{warning}");
+        }
         callback.log_io_completed(Ok(()));
         Ok(())
     }
@@ -825,6 +847,8 @@ impl RaftLogStorage<TypeConfig> for DurableLogStore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use openraft::{CommittedLeaderId, EntryPayload, LogId};
 
     use super::*;
@@ -838,6 +862,22 @@ mod tests {
             log_id: log_id(term, index),
             payload: EntryPayload::Blank,
         }
+    }
+
+    /// A write that waits on its log append for seconds says so on stderr,
+    /// so a council write that times out shows whether the disk held it
+    /// (#3296). A quick append stays quiet.
+    #[test]
+    fn a_slow_log_append_is_reported_and_a_quick_one_is_not() {
+        assert_eq!(slow_append_warning(Duration::from_millis(999), 1), None);
+        assert_eq!(
+            slow_append_warning(Duration::from_millis(1_000), 1).as_deref(),
+            Some("raft: appending 1 log entry took 1000 ms")
+        );
+        assert_eq!(
+            slow_append_warning(Duration::from_millis(12_345), 3).as_deref(),
+            Some("raft: appending 3 log entries took 12345 ms")
+        );
     }
 
     #[tokio::test]

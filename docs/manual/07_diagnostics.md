@@ -12,7 +12,10 @@ It doesn't just list problems. It links a crashloop to the recent deploy and
 the error log line behind it. A crashloop is three `restart` events for one
 app inside 15 minutes; Bun records one for every restart, so `relish events`
 shows the same history `wtf` read. A high lifetime restart count in
-`relish apps` on its own isn't one.
+`relish apps` on its own isn't one, and nor is an app with a standby that
+waits for its writer lease on a node cut off from the leader: the node
+doesn't try to start it without one, so it records no restarts
+([#3351](https://github.com/reliaburger/reliaburger/issues/3351)).
 
 You only need to reach one node. `wtf`, `inspect`, `path`, `test`, `exec` and
 `port-forward` send every per-node request through the node you're connected to
@@ -231,6 +234,15 @@ namespace quota keeps unplaced gets a `Blocked:` line with the quota it would
 break (see `deploy-an-app`), and `wtf` reports it as a `quota-blocked` warning
 rather than a generic under-replication.
 
+An app that has been through a recovery rehearsal gets a `Rehearsed:` line
+with how the last one went, when, the recovery point it restored and whether
+its scratch copy is gone (see `images-and-volumes`), and `wtf` warns with
+`rehearsal-failed` when that one failed:
+
+```text
+  Rehearsed: failed (wrong_key), started 2026-12-27T10:02:11Z, recovery point 2026-12-27T03:00:00Z; scratch copy removed (rehearsal 5f0c2a9d81e4b7c3)
+```
+
 An app the scheduler could place only in part gets an `Unplaced:` line saying
 how many of its replicas found a node and why the rest didn't: no ready node,
 no node with its required labels, none that can enforce its needs or run its
@@ -427,9 +439,17 @@ A drain becomes a warning when it needs you to decide something:
   as the API names it (`managed_volume`, `host_path`). An OS rollout's
   drain never raises it: the rollout doesn't wait for such a workload,
   which stays on the node through the reboot, and the row above says so.
+- `drain-waiting`: the drain would move a replica, but no other node can
+  take its replacement: a required label only this node has, no room
+  elsewhere, or every other node cordoned or down. The replica keeps
+  running where it is and moves by itself once a node can take it. The
+  details list each one with the scheduler's reason. `--force` doesn't stop
+  such a replica, so the ways on are to give another node what the reason
+  names, or `relish uncordon`. An OS rollout's drain never raises it.
 - `drain-timed-out`: the timeout passed with work left. Nothing was stopped
   and the node stays cordoned. The details list what's left: blocked
-  workloads, replicas still moving or stopping, and job runs holding work.
+  workloads, replicas still moving, waiting for a node or stopping, and job
+  runs holding work.
   For an OS rollout's drain it means the rollout has paused on the node,
   and the next step is the rollout's: `relish os status`, then `relish os
   resume` for a fresh timeout, `relish os resume --skip-drain NODE` to
@@ -521,6 +541,161 @@ and says so. A node whose drain couldn't be read makes the row UNKNOWN too,
 naming the node, and that node gets no OK row. A node that has stopped reporting to the leader is asked for its
 drain, but its other cordons aren't shown until it reports again.
 
+### If a node dies
+
+Three replicas look safe. They aren't if all three sit on one node, or if
+the two nodes left after one dies have no room for the third. `relish
+inspect` and `wtf` answer the question directly: what happens to this app
+if one node dies?
+
+The leader works it out. Its scheduler runs its own placement pass with the
+node taken out, once for each node, so the answer is the one it would give
+if that node really went: the same labels, the same room on each node, the
+same namespace quotas, and the same rule that a volume app waits for the
+node holding its data. Asking moves nothing and reserves nothing.
+
+`relish inspect` prints a line for each node the app runs on:
+
+```text
+$ relish inspect web
+App: web (namespace default)
+  Replicas:  2 desired, 2 running
+  Placed:    node-1 1, node-2 1
+  Node loss: if node-1 dies: it keeps serving on 1 replica, and node-3 takes the replacement
+             if node-2 dies: it keeps serving on 1 replica, but no node can take 1 replacement: no node has room
+```
+
+Four things are told apart, because they fail apart. An app can keep
+serving and still not get its replica back: here, node-2's replica has
+nowhere to go. A volume app's replica waits for its node, `the only copy of
+its volume is there`, whatever room the others have. And when the node is
+the council's only voter (or one of two), the line ends `nothing can be
+rescheduled until the council has a majority again`, since the leader can't
+commit a placement without one. The replicas left keep running, but a minute
+after the leader goes each node routes only to the replicas on itself: no
+leader renews the lease on its view of the others. So "keeps serving" then
+means through the nodes that run a replica. `inspect` adds a `Council:` line
+when the app runs on such a node. A council of three voters keeps its
+majority without any one of them.
+
+A volume app with a `[standby]` is judged by the leader's own failover
+rules. Its standby takes over when it holds a whole copy within the app's
+`max_loss`, the app doesn't say `failover = "manual"`, the standby isn't
+held back, the home isn't cordoned, draining, or held by an OS rollout or
+an upgrade, the standby is alive and can fence the app's writer, and the
+council keeps its majority to commit the failover. Then the line says when
+it comes back, and what it loses:
+
+```text
+  Node loss: if node-1 dies: it stops serving: every replica is there, and node-2, its standby, starts it at least about 2m later, once gossip calls node-1 dead and the leader fails it over, losing up to the last 5m of writes (the copy there is 1m 40s old now)
+```
+
+The two minutes are the least the leader waits: gossip must call the node
+dead first, and the leader fails over at most two apps at a time, so
+several apps of one node come back one pair after another. The app's own
+start comes on top. The copy's age is counted to now, as if the node died
+this moment, while the leader counts it to when it last heard from the
+node and allows `max_loss` plus a minute, so a copy right at that edge may
+go either way. If the council's voters aren't known, the line doesn't
+promise a failover and says so. Otherwise the replica waits for its node, and
+the line names every reason the standby doesn't take over, then the
+`relish volumes failover` that would start it by hand when there's a copy
+to start from:
+
+```text
+  Node loss: if node-1 dies: it stops serving: every replica is there, and its replica there waits for node-1 to come back: its standby doesn't take over, as the app says failover = "manual"; `relish volumes failover db` starts it on node-2 by hand, from its 1m 40s old copy
+```
+
+A standby still stops the app for those minutes, so it doesn't meet
+`survive_node_loss` below: that goal means it keeps serving.
+
+Say what you expect, and `wtf` checks it for you. Two goals go under
+`[placement]`, one line each:
+
+```toml
+[app.web]
+image = "nginx:1.27"
+replicas = 3
+
+[app.web.placement]
+survive_node_loss = true   # keep serving, and get every replica back, whichever node dies
+spread_across = "zone"     # the same, for losing every node with one value of the zone label
+```
+
+`survive_node_loss` holds when, for every node the app runs on, it keeps
+serving and the survivors take every replacement. `spread_across` holds
+when its replicas span at least two values of the label and it comes through
+losing all the nodes with any one of them. Replicas that share a zone fail
+it however many nodes they're on. A node without the label doesn't count as
+a zone of its own: the goal is unknown until you label it.
+
+A goal is something `wtf` checks, not something the scheduler places by.
+Declaring one restarts nothing, and the scheduler won't move replicas to
+meet it; `required` and `preferred` labels do that. A goal the cluster
+can't meet is a warning, one line per loss it doesn't come through. Its next
+step names what closes the gap for those losses, and the council only when
+its majority is one of them:
+
+```text
+WARNING [resilience-goal-unmet] app default/web doesn't meet its goal spread_across = "zone" (app.web/default)
+  every replica is in zone=a
+  next: `relish inspect web` shows what losing each node does; more replicas, nodes with room, nodes with the label close the gap
+```
+
+A goal that holds says what it takes on trust on its `Goal:` line in
+`inspect`: `met, if the nodes left can still get nginx:1.27`. A replacement
+has to get the image from somewhere, and where its copies are isn't checked
+here (`registry-redundancy` reports images with too few copies). If the
+replacement can't be decided at all, as when the leader's pass is full and
+leaves the app to the next one, the goal is unknown, unless another loss
+already fails it.
+
+Apps without a goal raise nothing, because one replica may be exactly what
+you meant. They count towards the `resilience` OK row, `apps that keep
+serving whichever node dies: 4 of 6`, which names up to ten of the ones a
+single node would stop, and apart from them the ones that would stop only
+until their standby takes over.
+
+The answer is honest about what it can't see. If any member isn't alive or
+hasn't sent the leader a fresh report, the whole assessment is UNKNOWN and
+says which node: there's no way to say what losing a node does while
+another is already in doubt. If the council still places a replica on a node
+gossip has already forgotten (it does that a minute after the node dies), only
+that app is unknown, naming the node, and the rest are assessed as usual.
+That goes for an app with a standby too: while its home is forgotten, the
+assessment promises no failover for it (the leader's own failover rules
+still decide what happens). `wtf` gives it its own UNKNOWN row and leaves it out of the OK row's count:
+
+```text
+UNKNOWN [resilience] app.web/default: app default/web: node-4 holds a replica but sent no fresh report, so whether it still runs is unknown
+```
+
+`inspect` prints `Node loss: unknown (...)` with the same reason, and each of
+its goals as `unknown`. It counts placed replicas, not healthy ones
+(the other checks report replicas that are placed but failing). It doesn't
+look at image copies (`registry-redundancy` does), nor at volume archives
+in the object store, so a volume app without a standby waits for its node.
+The check needs an unscoped token, like `relish nodes`.
+
+The leader runs one assessment at a time. A question asked while one runs
+gets that one's answer, and one nobody waits for any more stops early, so
+an agent polling `relish wtf` costs one at a time. On 50 nodes running 500
+apps of three replicas it took 0.4 s on a debug build on our Mac Studio.
+
+`relish inspect -o json` carries the whole answer: `resilience` holds one
+entry per namespace with the app's name (its `losses`, each with `serving`,
+`replacement`, `data` and `council_keeps_quorum`, and its `goals`, each
+with its `verdict` and `caveat`; a standby's `replacement` is `fails_over`
+with `onto`, `after_secs` and `max_loss_secs`, or `waits_for_volume` with
+`no_failover` and `by_hand`, and its `data` is `standby_copy` with the
+copy's age), `resilience_error` says why the leader
+couldn't assess when it couldn't (and `resilience` is then `null`), an app's
+own `unknown` says why that one app couldn't be assessed (its `losses` are
+then empty), and
+`council` has the voters, the ones answering and the majority. A standalone
+agent leaves all three out. `GET /v1/resilience` answers the same for
+every app.
+
 ### A runc that loses exec exits
 
 runc 1.3.0 to 1.3.5 and 1.4.0 to 1.4.1 can lose the exit of a `runc exec`
@@ -575,6 +750,7 @@ means, the numbers that decide it and the line of code that does (see
 | `active-faults` | warning | Smoker faults are active; `strands` names the apps they act on |
 | `fault-on-app` | warning | A Smoker fault acts on this app or its calls: what, who, when and for how long |
 | `drain-blocked` | warning | A node is draining and workloads on it can't move (a managed volume or a host path); the drain can't finish by itself ([draining](12_operations.md#taking-a-node-out-of-service)). Never raised for an OS rollout's drain, which doesn't wait for them |
+| `drain-waiting` | warning | A node is draining and no other node can take a replacement for a replica it would move (a required label, no room, every other node cordoned or down); the replica stays and the drain can't finish until a node can, or `relish uncordon`. `--force` doesn't stop it. Never raised for an OS rollout's drain |
 | `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned. For an OS rollout's drain, raised while the rollout is paused on the node, until `relish os resume` or `relish os abort` |
 | `drain-forced-stops` | warning | A forced drain holds replicas stopped until the node is uncordoned; `strands` names their apps |
 | `drain-move-unfinished` | warning | A move off a draining node is `recovery-required`; it holds the drain, whoever asked for it, until `relish move resolve` |
@@ -584,6 +760,7 @@ means, the numbers that decide it and the line of code that does (see
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
 | `volume-orphaned` | warning | A managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node; the finding names the node, the size and the `relish volumes delete` command that removes it. A move's tombstone isn't one: `relish volumes` lists it as `tombstone` |
+| `volume-owed-copy` | critical | A cold move or a failover handed a managed volume to a node and its copy isn't live there, so the node won't make the volume empty and the app doesn't start there. The finding names the move to follow with `relish move status`, and the `relish volumes delete` that accepts an empty start once the app is stopped and the council no longer lists the move |
 | `move-fence-blocked` | critical, warning | A node's move fence keeps it from acting on placements: critical when `move-fence.json` can't be read, a warning while the leader's answers name a council the fence has left (the node follows that council after about a minute) ([remedy](12_operations.md#moving-a-replica-to-another-node)) |
 | `cert-expired` | critical | A certificate has expired |
 | `cert-expiring` | warning | A certificate expires within 14 days without healthy rotation |
@@ -623,14 +800,24 @@ means, the numbers that decide it and the line of code that does (see
 | `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
 | `sidecar-down` | warning | An app runs, but a sidecar beside it is down short of a crash loop: `not-ready` (failing its own health check), or in backoff or restarting after fewer than 3 restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
+| `standby-stale` | warning | An app's standby copy is older than its `max_loss` |
+| `standby-lost` | warning | An app has `[standby]`, but no node holds its copy |
+| `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
+| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one |
+| `failover-needs-recovery` | warning | An app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it |
+| `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node or a standby node that can't fence it) |
+| `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
+| `volume-held-after-recovery` | critical | After a council recovery, a volume app isn't started on a home that doesn't hold its volume: `relish stop` it, then restore and apply it, or apply it to start it empty |
 | `volume-home-away` | critical | An app waits for the node holding its volume |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
-| `under-replicated` | warning | An app runs fewer replicas than it wants |
+| `under-replicated` | warning | An app runs fewer replicas than it wants; names the move when a cold move is carrying the missing replicas |
 | `rollout-failed` | warning | An app's spec failed to roll out on a node |
+| `rehearsal-failed` | warning | An app's last recovery rehearsal failed, so its archives may not bring it back; the finding gives the code and whether the scratch copy is gone (see `images-and-volumes`, "Rehearsing a recovery") |
 | `rollout-waiting` | warning | A node out of the cluster holds a step of an app's rollout, so the rest of it waits |
 | `rollout-waiting-for-drain` | warning | A drain is moving an app's replicas off a node, so the rollout gives the node no step and completes once they've moved |
 | `jobs-waiting-on-nodes` | warning | A job run waits because every node that could run it is not ready, retired or cordoned (by an operator, a drain, a bun upgrade, an OS rollout or a node-drain fault); a cordoned node is named with every reason and who set it |
+| `resilience-goal-unmet` | warning | An app's `survive_node_loss` or `spread_across` goal doesn't hold: losing a node (or every node of one label value) stops it serving, leaves a replacement with no node, waits for the node holding its volume, or takes the council's majority |
 | `deploy-stuck` | warning | A deploy has been active for over 15 minutes |
 | `alerts-firing` | warning | An alert is firing |
 | `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |
@@ -647,11 +834,13 @@ relish timeline --app web --since 15m
 relish timeline --since 10m --until 1762560000
 ```
 
-It merges three sources into one list, newest first: each node's events
+It merges four sources into one list, newest first: each node's events
 (deploys, restarts, health, placement, alerts, faults, cordons, drains,
-moves, audited operations), the audit log (applies, policy changes, refused deploys, faults, tokens,
-including the ones that have left the events ring) and, with `--app`, the
-app's deploy history. `--since` and `--until` take a duration or epoch
+moves, recovery rehearsals, audited operations), the audit log (applies, policy changes, refused deploys, faults, tokens,
+including the ones that have left the events ring), the steps of the OS
+rollouts the council keeps (each node's drain, update, reboot and return;
+source `os`, kind `os_rollout`; left out with `--app`) and, with `--app`,
+the app's deploy history. `--since` and `--until` take a duration or epoch
 seconds, and a window covers at most a day; `--limit` (100 by default, at most
 500) keeps the newest. Set `--until` to when it broke to see the minutes
 before.
@@ -699,11 +888,13 @@ have no node.
 | `placement.quota_blocked` | The namespace quota has no room for the app |
 | `placement.drain_moved` | A drain moved a replica off its node: its replacement was placed elsewhere first (that `placement.scored` names it under `leaving`), and the old replica stopped once the app could spare it: it wasn't serving, or enough others were. `stopped` names the replica and the node. A replica dropped because the app was scaled in during the same scheduling pass is recorded here too, though nothing replaced it ([#3194](https://github.com/reliaburger/reliaburger/issues/3194)) |
 | `placement.drain_blocked` | The app keeps its data on a draining node, so its replica stays and blocks the drain until `relish drain --force` or `relish uncordon`. Under an OS rollout's drain it's an info line: the replica stays through the reboot and the rollout doesn't wait for it. `blocker` is `managed_volume` or `host_path`; the first four replicas are named and `more` counts the rest |
+| `placement.drain_waiting` | A drain would move the app's replica, but the scheduler finds no node that can take a replacement, so the replica keeps running where it is and holds the drain until a node can, or until `relish uncordon`. `reason` is the scheduler's (`no_label_match`, `no_room`, `every_node_cordoned` and the rest), `required` the app's required labels when they're the reason, and `waiting` names the replicas. Under an OS rollout's drain it's an info line |
 | `placement.drain_forced` | A forced drain stopped a replica that couldn't move. Its data stays on the node, nothing starts it elsewhere, and it starts there again once the drain ends |
 | `placement.move_target` | A drain started with `--move-volumes` moves a volume replica cold, and the leader chose where: of the nodes that can take it (alive, not draining, retired or cordoned, admitted by the scheduler's filter, holding no replica of the app), the one with the fewest placements. The node the replica's last move was cancelled to sits the request out, unless it's the only one left. The evidence has that count, how many nodes could take it, the runner-up, the move's id under `move` and the node that sat out under `sat_out` |
 | `placement.move_no_target` | A drain should move a volume replica cold and no node can take it, so it stays and the drain waits. The evidence gives the leader's reason; recorded once per wait. A replica that has a node to go to and waits for its app's budget, a rollout or another relocation isn't recorded here: `relish drain status` says why it has no move yet |
 | `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |
+| `restart.awaits_writer_lease` | The instance stopped, and it runs under a writer lease the node doesn't hold: the lease ran out with no leader to renew it, or the app failed over. The node doesn't start it again, and counts no restart, until a leader grants the lease. Recorded once per wait, as a `stop` event; `refusal` says why ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)) |
 | `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node withdrew it from traffic, and it went on failing for `restart_after`, so the node restarted it. The evidence names the probe, `not_ready_seconds` and `restart_after_seconds` |
 | `restart.budget_exhausted` | The instance used its whole restart budget, so the node gave up and marked it failed |
 | `restart.never_healthy` | The instance never passed its health check within its `startup_timeout` (in the evidence as `startup_timeout_seconds`), so the node stopped it and marked it failed instead of restarting it. When the node couldn't run the probe at all, `probe_error` says why |

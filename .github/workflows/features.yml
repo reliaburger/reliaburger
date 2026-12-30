@@ -9,7 +9,9 @@ name: Feature status
 # Issues close when a pull request into main merges, and main's nightly
 # then fails on the rows that link them (#2492). So a pull request into
 # main also fails while a row links an issue it will close
-# (check-closing): the row is updated on the branch, before the merge.
+# (check-closing): the row is updated on the branch, before the merge. The
+# same job holds the flakes register's Open rows to that rule
+# (scripts/ci/flakes_register.py check-closing).
 #
 # It is its own workflow because it reads issues, like flakes.yml: ci.yml is
 # also called from workflows that grant only `contents: read`.
@@ -68,3 +70,14 @@ jobs:
           fixes=$(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json closingIssuesReferences --jq '.closingIssuesReferences[].number')
           # One issue number per word, so the list is left unquoted.
           python3 scripts/ci/features_page.py check-closing $fixes
+      # The flakes register has the same rule for its Open rows: the nightly
+      # flakes.yml fails on one whose issue closed. It's checked here, not
+      # in flakes.yml, which runs only when the register changes.
+      - name: Check the flakes register's open rows against the same issues
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          fixes=$(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json closingIssuesReferences --jq '.closingIssuesReferences[].number')
+          python3 scripts/ci/flakes_register.py check-closing $fixes

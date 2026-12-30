@@ -525,7 +525,11 @@ no live node named node-2: the live nodes are rb-b61af60035e1-1, rb-b61af60035e1
 
 `relish cordon` keeps new work off the node. What it already runs stays where
 it is. `relish nodes` names the cordon and who set it, by the name of their
-token (the audit log has the token's id).
+token (the audit log has the token's id). A cordoned node's downtime counts
+as planned: if it dies, the leader doesn't fail its standby-protected apps
+over by itself ([failing over](#failing-over-onto-a-standby)), so a cordon
+left in place for weeks turns automatic failover off for its apps until you
+`relish uncordon` it.
 
 `relish drain` cordons the node and moves what can move. For each replica on
 it, the leader starts a replacement on another node first and stops the old
@@ -654,10 +658,31 @@ each under `stopped`, never as moved. Until the node has finished stopping
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 
+A replica that could move, but that no other node can take, is listed as
+`waiting`, with the scheduler's reason. That happens when the app requires a
+label only this node has, when no other node has room, or when every other
+node is cordoned or down. The replica keeps running where it is, and moves by
+itself once a node can take it. Until then the drain can't finish, and
+`relish drain` keeps following it until the timeout. `--force` doesn't stop
+such a replica: give another node what the reason names (the label, or room),
+or `relish uncordon` the node.
+
+The scheduler finds that out a few seconds after the drain starts, so the
+timeline's `started` line counts such a replica with the ones that move: `2
+replicas to move or wait`. The `placement.drain_waiting` decision that
+follows names the ones that wait.
+
+```text
+node-3: draining (started by alice, times out at unix 1765800000)
+  waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
+a waiting replica keeps running on node-3 and moves once another node can take it: give one what the reason names, or cancel the drain with `relish uncordon node-3`
+```
+
 `relish wtf` shows all of it, so whoever looks at the cluster while you're
 at lunch sees why a node is quiet. A cordon, a drain that's moving work and a
 drained node are each an OK row naming who set it. A drain with blocked
-workloads (`drain-blocked`), one past its timeout (`drain-timed-out`) and a
+workloads (`drain-blocked`), one whose replica no other node can take
+(`drain-waiting`), one past its timeout (`drain-timed-out`) and a
 forced one holding replicas stopped (`drain-forced-stops`) are warnings that
 list the workloads and the commands above. An app a forced drain stopped
 still shows as down, because it is, and its finding says the drain stopped it
@@ -731,20 +756,19 @@ node back. Read it from the bottom:
 
 ```text
 TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE          APP                       MESSAGE
-2027-01-15 08:02:30   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
-2027-01-15 08:02:20   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
-2027-01-15 08:02:10   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
-2027-01-15 08:02:00   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
-2027-01-15 08:01:50   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
-2027-01-15 08:01:40   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
-2027-01-15 08:01:30   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
-2027-01-15 08:01:20   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
+2027-01-15 08:02:20   event   placement   placement.volume_home     node-1        db                        placed default/db: default__db-0 on node-2
+2027-01-15 08:02:10   event   drain       -                         node-2        -                         drain of node-2 ended: the node was drained; the 1 replica it stopped by --force starts there again
+2027-01-15 08:02:00   event   cordon      -                         node-2        -                         node-2 uncordoned: a drain's cordon cleared (set by alice), the last it held
+2027-01-15 08:01:50   event   operation   node.uncordoned           node-1        -                         node.uncordoned node-2 by alice
+2027-01-15 08:01:40   event   drain       -                         node-2        -                         node-2 is drained after 10m20s: 1 replica stopped by --force with its data left in place; it stays cordoned until relish uncordon node-2
+2027-01-15 08:01:30   event   placement   placement.drain_forced    node-2        db                        forced drain of node-2 stops default__db-0, not moved: its data stays in a managed volume there, and it starts there again after uncordon
+2027-01-15 08:01:20   event   drain       -                         node-2        -                         drain of node-2 started again, forced: 1 replica to stop where it is
 2027-01-15 08:01:10   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 1h, forced)
 2027-01-15 08:01:00   event   drain       -                         node-2        -                         drain of node-2 timed out after 10m with 1 replica blocked: the node stays cordoned, the moves carry on and nothing blocked was stopped
 2027-01-15 08:00:50   event   placement   placement.drain_moved     node-1        web                       moved default/web off node-2, which is draining: stopped default__web-0 there, which the app can spare
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
 2027-01-15 08:00:30   event   placement   placement.drain_blocked   node-2        db                        default/db blocks the drain of node-2: default__db-0 keeps its data in a managed volume there, and stays until --force or uncordon
-2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica blocked
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move or wait, 1 replica blocked
 2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
 2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m)
 ```
@@ -758,8 +782,9 @@ lines are the scheduler's decisions about one app, each with a rule that
 `relish agent explain --placement db` reads back with its evidence
 ([the rules](07_diagnostics.md#decisions-and-their-rules)). The `cordon` lines
 mark each reason a node is cordoned for as it's set and cleared, with the
-name of the token that set it. The second "cordoned by a drain" line belongs
-to the forced drain: starting a drain again sets its cordon again.
+name of the token that set it. There's one "cordoned by a drain" line though
+alice started the drain twice: starting a drain again leaves its cordon as it
+was, and `relish nodes` still shows when the node was first cordoned.
 
 `relish timeline --app web` shows the same drain from one app's side: its own
 decisions, and the drain's lines for as long as the drain touched it. A forced
@@ -800,7 +825,7 @@ TIME (UTC)            SOURCE  KIND        RULE OR ACTION            NODE        
 2027-01-15 08:00:50   event   move        -                         node-2        db                        move m1 requested by the drain of node-2: default__db-0 from node-2 to node-1, cold, with its volume
 2027-01-15 08:00:40   event   placement   placement.scored          node-1        web                       placed default/web: default__web-1 on node-1
 2027-01-15 08:00:30   event   placement   placement.move_target     node-2        db                        moving default/db cold off node-2, which is draining: default__db-0 goes to node-1, which holds the fewest placements of the 2 nodes that can take it (move m1)
-2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move, 1 replica to move cold
+2027-01-15 08:00:20   event   drain       -                         node-2        -                         drain of node-2 started: 1 replica to move or wait, 1 replica to move cold
 2027-01-15 08:00:10   event   cordon      -                         node-2        -                         node-2 cordoned by a drain (set by alice): it takes no new work
 2027-01-15 08:00:00   event   operation   node.drain_started        node-1        -                         node.drain_started node-2 by alice (timeout 10m, moving volumes)
 ```
@@ -838,7 +863,7 @@ drain it is. None of them tells you to uncordon, because the rollout does
 that itself after the reboot:
 
 ```text
-drain of node-2 for OS rollout os-3 started: 1 replica to move, 1 replica blocked
+drain of node-2 for OS rollout os-3 started: 1 replica to move or wait, 1 replica blocked
 default/db stays on node-2 through the reboot of OS rollout os-3: default__db-0 keeps its data in a managed volume there, so the drain doesn't move it and the rollout doesn't wait for it
 node-2 is drained after 2m for OS rollout os-3: the rollout updates and reboots it, and uncordons it after (relish os status)
 drain of node-2 for OS rollout os-3 ended: the node was drained; the rollout no longer holds the node (relish os status)
@@ -892,6 +917,17 @@ command prints the move as the council recorded it, and `relish move status`
 follows it through its phases, leading with the outcome: where it goes from
 and to, the phase, and what it's waiting for.
 
+While a move carries a replica, the app runs one replica short, and `relish
+wtf` says so. Its `under-replicated` warning names the move and what it's
+doing, so it doesn't read as an outage:
+
+```text
+WARNING [under-replicated] app mv-sized/default runs 0 of 1 replicas: move m2 is copying its volume to node-3 (`relish move status m2`) (app.mv-sized/default)
+```
+
+It names the move only when moves in flight cover the whole shortfall. A
+second replica that's down for its own reasons keeps the plain warning.
+
 A move never lets two copies run at once. The source writes a fence to its
 own disk before it stops the replica, and tells the leader only once its
 runtime no longer lists any instance of it, stopping ones included. The target
@@ -921,12 +957,42 @@ volume's size. Each has to keep making progress:
   hashed only 4.0 KiB and 1 entry of default/db-0's volumes in 11 minutes
   (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one entry a
   second; the copy to node-3 hadn't started`. Look at the source's disk.
-- **Copying.** From its first byte, the target must write at least 64 KiB a
-  second, averaged over ten minutes or more. Under that, the reason is
-  `target node-3 wrote only 4.0 KiB of default/db-0's volumes in 11 minutes
-  (5.0 GiB so far), under the floor of 64 KiB a second`. Look at the network
-  between the two nodes and at the target's disk. The ten minutes the copy
-  is measured over never include the hashing.
+- **Copying.** From its first byte or file, the target must write at least
+  64 KiB or make one entry a second, averaged over ten minutes or more. Each
+  file, directory or link counts, so a volume of many empty or tiny files (a
+  maildir, say) keeps going on its files. Under that, the reason is `target
+  node-3 wrote only 4.0 KiB and 2 entries of default/db-0's volumes in 11
+  minutes (5.0 GiB and 341 entries so far), under the floor of 64 KiB or one
+  entry a second`. Look at the network between the two nodes and at the
+  target's disk. The ten minutes the copy is measured over never include the
+  hashing.
+
+While the volumes are carried, `relish move status m4` says which stage the
+move is in and how far it has got, and `relish drain status` says the same
+on the move's line:
+
+```text
+m4 default/db-0: node-1 -> node-3, in progress; the source still owns it
+  phase:        source-fenced
+  epoch:        3
+  requested by: alice
+  transfer:     the source is hashing the volumes: 5.0 GiB and 340 entries read; last grew 20s ago
+  unresolved:   waiting for node-3 to copy the volumes from node-1
+```
+
+When the copy or the hashing fails and starts again (a network error, a
+node's Bun restarting), it starts from zero, and the line says so:
+`the target is copying the volumes (attempt 2, from zero): 1.0 GiB and 12
+entries written`. A move gets five attempts; the sixth cancels it with
+`the transfer of default/db-0's volumes started again 5 times, more than
+the 5 attempts a move allows; now ...`. Look at both nodes' logs for why each
+attempt failed.
+
+The counts are the leader's, written to the move's record every half minute
+while they grow, so they can be that far behind. "Last grew" is the one to
+watch: a figure that keeps climbing is a move at work, and one that hasn't
+grown for minutes is the stall the leader ends at ten. `-o json` has the
+same in the record's `transfer`.
 
 A stall at any other point of the transfer (the target never asked for the
 volume, or stopped writing altogether) reads `it stayed source-fenced within
@@ -948,6 +1014,45 @@ After activation:
   would be without a move (a volume app waits for the node that holds its
   data, as it always does).
 
+The thirty seconds count from when gossip first called the node dead, as the
+node running the leader saw it, not from when the move started: a move
+that names a node already dead for that long (one you start after the node
+died, or one already under way when it did) is cancelled or released at
+once. A node the leader's Bun has never seen alive, such as one lost before
+a council recovery, counts as dead from the moment that Bun started.
+
+From activation on, the target never makes the moved volume empty. Once its
+poll lists a move past activation and the copy isn't live yet, the target
+writes `<volume>.move-owed.json` beside the volume, naming the move. Until
+the copy is switched in, Bun refuses to create that volume, even when no
+poll lists the move any more: the move was resolved, its record left the
+council's window, or the node missed a poll. The app doesn't start, and the
+deploy's error names the volume and the move:
+
+```text
+volume /data of default/db was handed to this node by m4, and its copy isn't here, so Bun won't make it empty. The app starts once the copy is made live. To start it on an empty volume instead, stop it (`relish stop db -n default`), remove the volume on this node (`relish volumes delete db /data -n default --node node-3`) and start it again
+```
+
+`relish volumes` lists such a volume as `owed a moved copy`, naming the
+move, and `relish wtf` reports it as `volume-owed-copy` (critical). While the
+council still lists the move for the node, the error says to follow it with
+`relish move status m4` and resolve it there instead. A copy that was staged
+with its complete receipt and never switched in waits the same way, whether
+or not a poll lists its move. `relish volumes delete` on that node sets it
+aside as `<volume>.move-orphan-<id>` (nothing is deleted), and the next start
+makes an empty volume.
+
+If the copy is gone for good (the node lost its disk, say) and you'd rather
+start empty than restore a snapshot, do what the error says. Pass `--node`:
+`relish volumes` doesn't list a volume that was never made. The removal
+takes the record away, and the next start makes an empty volume. This works
+once the council no longer lists the move for that node. While it does (the
+move is in flight, needs recovery, or was resolved or released and the
+replica is still placed there), the node leaves the replica out of every
+pass and writes the record again, as it always has. Deleting the app
+(`relish delete`) forgets its moves; apply it again, and the steps above
+work wherever it lands.
+
 A replica with a managed volume carries it: once the source has stopped,
 the target copies the volume from the source over the cluster's node
 certificates, checks every file against the source's digest, and only then
@@ -962,16 +1067,25 @@ rename) also stays until you remove it, and so does one whose move the node
 never saw complete (it was down while 50 later moves finished, so the
 council no longer lists it), or a released move's tombstone after a later
 move of the replica completed. `relish volumes` lists them all, as
-`tombstone`, naming the move; `relish wtf` doesn't count them as orphaned
-volumes. Every kind of
+`tombstone`, naming the move and saying whether a cold move or a failover set
+it aside; `relish wtf` doesn't count them as orphaned volumes, and the
+snapshot schedule doesn't archive them. Every kind of
 managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes
 a subvolume with the same quota), and refuses a sized volume it can't
-enforce (a node without root), before anything stops. A moved
+enforce (a node without root), before anything stops. Every file keeps its
+owner, group and mode, and the target's first start keeps them too: it
+knows which container user the volume was last handed to, so it doesn't
+hand the whole tree over again as it does a new volume (a PostgreSQL data
+directory stays its service user's, with its root at 0700). A moved
 file never keeps its setuid or setgid bits; sockets and FIFOs stay behind
 (the app makes them again), and extended attributes, ACLs and modification
-times aren't carried yet. Without node certificates a cluster can't tell
+times aren't carried yet. With node certificates the two ends check each
+other: the source serves the volume only to the node whose certificate says
+it's the target, and the target takes it only from the node whose
+certificate says it's the source, not from any other node the cluster CA
+signed, whatever answers at the source's address. Without node certificates a cluster can't tell
 which node asks for a volume, so there the council refuses to start a volume
 move, and a source refuses to serve one. On a development cluster you can
 opt in with `[security] allow_insecure_volume_transfer = true` on every node
@@ -1029,6 +1143,279 @@ backup, or a data directory from another cluster, with credentials or
 without) is dropped automatically. Restoring a council from a backup taken
 before a move puts the replica back on its source, and for about one poll
 interval plus the old target's stop time, both run it.
+
+## The writer lease
+
+An app with a standby (#2114) runs on its home node
+only while that node holds a **writer lease** for it. Bun renews the lease
+with the leader every 10 seconds, and each answer lets the app run for 60
+seconds from when Bun sent the renewal. The workload's owner process, which
+keeps a container running through a Bun crash, enforces it: 10 seconds
+before the lease runs out it sends the app its stop signal, and 5 seconds
+before, it kills whatever is left. The leader moves the app to its standby
+only after 80 seconds without renewing it, so the old home has always
+stopped first. That's how a failover avoids two copies of a database taking
+writes, with no smart plug or IPMI.
+
+What you'll notice:
+
+- A new protected app, or one on a node whose Bun has just restarted, waits
+  for its first lease before it starts. Bun's journal says
+  `orchestrator: default/db waits for its writer lease: ...` until the
+  leader answers, normally within a second.
+- If the council loses quorum for more than about 40 seconds, every app with
+  a standby stops. The home can't tell "I'm cut off" from "nobody can
+  answer", so it stops; it starts again once a leader answers. Bun's
+  journal says so when it happens: `writer lease: writer lease on
+  default__db-0 runs out in 10 s and no leader has renewed it, so its owner
+  stops it now`, and `relish events` has the same line as a `stop` event.
+  The owner's own log (`owner.log` beside the workload) says `the writer
+  lease runs out in ... ms; stopping the workload`.
+- While it has no lease, the node doesn't try to start the app again: it
+  waits, stopped, and starts it as soon as a leader grants the lease. Its
+  journal says `waits for a writer lease to start again`, once, and the
+  timeline has one `stop` event with the decision
+  `restart.awaits_writer_lease`. Those waits aren't restarts: `relish apps`
+  doesn't count them and `relish wtf` doesn't call them a crash loop
+  ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)). If the
+  app failed over meanwhile, the node retires it once it hears.
+- An app with a standby needs a runtime whose workload owner can enforce the
+  lease, and that stops the app if the owner itself dies: rootful `runc`,
+  or `process` on a node where Bun runs as root on cgroup v2, so each host
+  app gets a cgroup of its own. Rootless runc can't: its containers have no
+  cgroup of their own to kill, so an owner's death would leave the app
+  writing past its lease
+  ([#3284](https://github.com/reliaburger/reliaburger/issues/3284)). Nor
+  can Apple Container, or `process` anywhere else: the kernel's
+  parent-death signal kills only the owner's direct child, not a script's
+  children or a server's workers. Each node reports
+  `writer_lease` in its capabilities, and the scheduler places an app with a
+  standby only on a node that reports it. With none, `relish wtf` and
+  `relish inspect APP` say `it has a standby, and no ready node can stop it
+  if its workload owner dies`, `relish move` to such a node says why, and
+  a node that's sent the app anyway refuses it. Adding a standby to an app
+  that already runs on such a node is refused at `relish apply`, by name,
+  with the `relish move APP --replica N --to NODE` that fixes it: otherwise
+  its next start there would fail, with its volume stuck on that node.
+- If the owner process itself dies (the OOM killer, say), its app goes with
+  it: a small guardian process, one per protected app, kills the app's
+  cgroup. The guardian lives in the root cgroup, so stopping Bun's unit hard
+  doesn't take it too, and if the guardian dies, its owner starts another.
+  It needs cgroup v2 on Linux 5.14 or later: Bun refuses to start an app
+  with a standby, saying why, on a node without `cgroup.kill`.
+- `relish exec` into a protected app runs inside its container, so it lives
+  and dies with the app: when the lease runs out, or the owner dies, the
+  exec'd command goes too.
+- Declaring a standby on a running app restarts each of its replicas once,
+  so that the replica runs under a lease from its start.
+- The lease fences the app's own container only, so `relish apply` refuses
+  init containers and sidecars on an app with a standby: they mount the
+  same volumes.
+- A replica the leader takes away in the ordinary way (scaled in, moved by
+  `relish move` or a drain) stops with its full grace. Only a failover
+  kills the old home at once.
+- Leaders changing faster than every 80 seconds delay a failover, since
+  each new leader counts the home's silence from its own takeover.
+- A council recovered with `relish council recover`, from a backup or with
+  `--force`, grants no lease for its first 80 seconds, so every app with a
+  standby stops for a while (see [a walk through a
+  recovery](#a-walk-through-a-recovery)).
+
+**Don't pause a VM that runs an app with a standby.** A hypervisor that
+pauses a whole VM stops its clocks too: on QEMU with KVM or HVF, a guest
+paused for 90 seconds comes back believing no time has passed
+([#3251](https://github.com/reliaburger/reliaburger/issues/3251)). If the app
+failed over meanwhile, the old home goes on writing until its next renewal
+is refused, which revokes the lease and kills the app at once: about 10
+seconds, or up to a minute if it can't reach the leader. Those writes stay
+on the old home's copy, not the standby. `relish volumes failover` skips
+the lease wait on your word that the old home is off: off has to mean not
+paused as well. On arm64 QEMU with KVM,
+`-cpu host,kvm-no-adjvtime=on` keeps the guest's clocks counting through a
+pause, which closes the gap. Suspending the whole host (a laptop's sleep)
+is fine: the lease's clock, `CLOCK_BOOTTIME`, counts through a suspend.
+
+## Failing over onto a standby
+
+When the node an app with a standby runs on dies, the leader starts the app
+on the standby's newest whole copy (#2114). It does so once all of these
+hold, each counted on the leader's own clock:
+
+- gossip has called the home dead for two minutes. A Wyse reboots in about
+  41 seconds, so a reboot doesn't fail anything over, and a drain moves the
+  app before a planned one;
+- the leader hasn't renewed the home's writer lease for 80 seconds (the
+  60-second lease and a 20-second margin), so the home has stopped the app
+  by itself, Bun or no Bun ([the writer lease](#the-writer-lease));
+- the leader has just proved it holds a quorum;
+- the standby node is alive, reports it can stop the app if its workload
+  owner dies (rootful runc, [#3284](https://github.com/reliaburger/reliaburger/issues/3284)),
+  and holds a whole copy of the app's current placement.
+
+A new leader counts both waits from when it took over, so leaders changing
+quickly delay a failover, and never hasten one. A partition that cuts off
+several homes fails their apps over two at a time, the longest dead first.
+
+The leader leaves the failover to you, and says why in its log, in
+`relish inspect APP` (`Failover:  by hand only now: ...`) and, once the app
+is down, in `relish wtf` (`failover-withheld`), when:
+
+- the app says `failover = "manual"`;
+- the copy was older than the app's `max_loss`, plus a minute, when the
+  home was last heard from: failing over would lose more than the app
+  accepted, and only you can say that's better than waiting;
+- the standby is still seeding and the only whole copy is an earlier
+  standby's, or the standby is held back (its volume was made again);
+- the home is cordoned, by `relish cordon`, a drain, an OS rollout or an
+  upgrade: that's planned downtime, and the app waits for its node rather
+  than lose up to its window. Smoker's node-drain fault isn't planned;
+- the council was just recovered from a backup or with `--force`: it can't
+  know what leases the lost council granted, so it fails nothing over for
+  the lease and its margin.
+
+The failover is one council entry: the app moves to the standby at a new
+ownership epoch, a move record in `failover` mode records it (`relish move
+status` lists it, and it ends `completed` once the app runs healthy there),
+and the old home becomes the new standby. The standby's node makes the copy
+the app's live volume before anything starts: a writable Btrfs snapshot of
+it, so the copy itself stays as it was. Every file keeps its owner, group
+and mode, and the app's first start there keeps them too: the copy says
+which container user the home had handed the volume to, so the new home
+doesn't hand the whole tree over again as it does a new volume (a
+PostgreSQL data directory stays its service user's, with its root at
+0700).
+
+What it costs is in the timeline:
+
+```text
+$ relish timeline --app db
+... move m7 failed db-0 over from node-3 to node-2, decided by the leader: it
+    starts from cut g4-31, taken 4m10s before; the writes node-3 took in up to
+    2m45s after that cut (to its last word to the leader, and under its last
+    lease after) are on its copy, kept aside, and not on node-2; the app's
+    max_loss is 5m
+```
+
+What the failover lost is at most the writes between the cut and the home's
+last contact with the leader, both on the leader's clock, plus the 55
+seconds a home cut off then could still write under its last lease before
+its owner killed the app. The two minutes spent waiting for gossip to call
+the home dead aren't in it beyond that. That event is a warning, and
+critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
+`cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
+them under `failover` (`loss_bound_ms`).
+
+**While the old home is cut off but running**, it stops the app when its
+lease runs out and logs it then, and it doesn't start it again without a
+lease ([the writer lease](#the-writer-lease)). `relish wtf` run once the
+link is back finds no crash loop there: the waits aren't restarts.
+
+**When the old home comes back** it never starts the app: the leader answers
+its lease renewal with "failed over", which kills the app at once if it's
+somehow still running, and the node fences the app at its old epoch, on
+disk. Its own copy, which may hold the writes the failover lost, is renamed
+aside and kept: `relish volumes` lists it as
+`/data.move-tombstone-m7-e0` (the failover's move and epoch), says a failover
+set it aside, and it stays until you remove it with `relish volumes delete`.
+It isn't one of the app's volumes, so the snapshot schedule doesn't archive
+it, and a later `relish snapshot restore --from` neither looks for its archive
+nor writes to it. To recover the lost writes, read it on that node, under the
+volumes directory
+(`/var/lib/reliaburger/volumes/<namespace>/<app>/data.move-tombstone-m7-e0` by
+default): copy the rows out by hand, or copy the directory and start a
+throwaway app on the copy through a host-path `source`, then remove the
+tombstone. The node then becomes the
+standby again, brought up to date by an incremental send against the copy
+both nodes share, not a full one. If it doesn't come back within two minutes
+of the failover, the leader gives the standby to another node, which starts
+from a full copy.
+
+**Failing over by hand.** When you know the home is gone and don't want to
+wait for gossip's two minutes, or the leader has left it to you:
+
+```text
+$ relish volumes failover db --yes
+default/db failed over from node-3 to node-2 (m7, epoch 1).
+It starts from cut g4-31, taken 40s before: writes node-3 made after it are on
+node-3's copy, which it keeps aside, not on node-2.
+Follow it with `relish move status`.
+```
+
+`--yes` skips gossip's wait, never the writer lease's: the failover still
+commits only once the leader hasn't renewed the home's lease for 80 seconds
+(counted from its own takeover if it never has), and until then it's refused
+with the seconds left (`Wait 23s more and ask again`). The leader also
+refuses while its gossip roster calls the home alive or suspect, unless the
+standby is alive and says it can stop the app if its owner dies, and during
+a council's recovery hold. A home the roster no longer knows (gossip forgets
+a dead member after about a minute, so a leader started since never heard
+of it) is taken as gone: the lease's wait from the leader's takeover still
+holds. So a node that's only paused or cut
+off can't be failed over onto while its lease may still run; a VM paused
+longer than that and then thawed is the one case the lease doesn't cover
+([the writer lease](#the-writer-lease)). `--to NODE` names the standby, to
+be sure; any other node is refused. The command asks for your confirmation
+on a terminal and needs `--yes` otherwise, and an admin token. An agent
+shouldn't run it on its own: it's not read-only, and only a person can know
+the node is off. If the answer is that the outcome isn't known (a leader
+change mid-write), `relish move status` lists the failover once it has
+committed; don't ask again until it says.
+
+A failover is refused, by name, when no node holds a whole copy of the
+volume the app runs on, when the copy is on a retired node, and while a
+move of the app is in flight. A copy taken before a move that was then
+cancelled (a drain that gave up, say) still counts: the replica never left.
+While a replacement standby seeds, the last whole copy, on the node that
+held it, is still used by hand.
+
+**A failover that can't start.** If the new home never starts the app (its
+copy was lost, its disk failed), the failover is held for recovery after
+ten minutes, like any move past activation: `relish wtf` reports
+`failover-needs-recovery`, `relish move status m7` says why, and `relish
+move resolve m7` gives the replica back to ordinary scheduling. It no longer
+counts against the two at a time, but no other failover of that app starts
+until it's resolved. If the new home dies, the failover is released by
+itself.
+
+The new home never starts the app on an empty volume in place of the copy,
+even after the failover stops being listed for it: as for a cold move, it
+records the copy it owes and refuses to make the volume until the copy is
+live, or until you stop the app and remove the volume there ([moving a
+replica](#moving-a-replica-to-another-node)).
+
+**Breaking a failover on purpose.** Every release is checked by the
+`failover-recovery` profile, and you can run it yourself from a source
+checkout, on a Mac or on a Linux machine with `/dev/kvm`. It builds a
+throwaway three-node quickstart cluster of its own (it never touches
+yours), puts two nodes' volumes on Btrfs, runs a standby-protected app that
+writes a numbered line a second to its volume, and breaks its failover in
+twelve ways: the home losing power; Bun killed on the standby while the
+leader waits, and again the moment the failover commits; the leader's Bun
+killed just before it decides, and again just after; the new home's Bun
+killed once the app serves there; the old home's Bun killed while it
+becomes the standby again; the home back before two minutes, and back the
+moment the failover commits; the home cut off from both peers with its Bun
+running, and again with its Bun hung; and a home whose Bun freezes with a
+lease renewal in flight and wakes up after the failover. After each, it
+reads the app's own ledger in every copy on the two nodes that can run it
+and checks that no two writers' runs overlapped, that nothing reached a
+copy set aside after the failover was decided, that the loss was within
+`max_loss`, that the app ended up on exactly one node, and that the old home
+became the standby again.
+
+```sh
+scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \
+  --development-binaries /path/to/linux-binaries   # or nothing, for the release relish installs
+scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
+  --only zombie-partitioned,zombie-hung-bun
+```
+
+All twelve take about 40 minutes, and the record says what each
+one proves and what it saw. These are real faults, a `kill -9`, a power
+cut, an nftables partition, a `SIGSTOP`, which is why it's a script with a
+shell on each VM and not part of `relish test --chaos`: the chaos suite
+works through Bun's API, under the cluster's own test policy, and its
+node-kill fault leaves Bun running.
 
 ## Sizing a node's disk
 
@@ -1437,6 +1824,62 @@ The whole council is gone, and one worker survives with backups turned on
    relish status
    ```
 
+   For its first 80 seconds as leader (one writer lease plus its margin),
+   the recovered council grants no
+   [writer lease](#the-writer-lease), so apps with a standby stop and
+   start again once it does
+   ([#3285](https://github.com/reliaburger/reliaburger/issues/3285)). The
+   backup doesn't say what the lost council granted: it may have failed an
+   app over to its standby after the backup was taken, and the restored
+   state puts it back on its old home. Waiting out every lease the lost
+   council could have granted keeps the two from writing at once. Every
+   recovery holds, with `--force` or without, and so does each new leader
+   until one has held for the whole 80 seconds. The leader answers each
+   renewal with `the council was recovered and grants no writer lease for
+   ... ms more`, and the node's journal says `waits for its writer lease`
+   until the hold is over. The app comes back on the restored state's node, with the data that node
+   holds, which may be older than the standby's.
+
+   **Every council recovery stops every app with a standby**, even when
+   nothing failed over: for the 80-second hold, plus the time each app
+   takes to start again once its lease is granted. Plan the recovery as an
+   outage of those apps.
+
+   **Before `recover --force`, stop the old voters**, or cut them off from
+   the workers. The hold assumes the lost council is really gone. An old
+   majority that's only partitioned still has a quorum on its side, and
+   still answers renewals.
+
+   What protects you when you can't: every recovery starts a new recovery
+   epoch, and every renewal and every answer names one
+   ([#3294](https://github.com/reliaburger/reliaburger/issues/3294)). A node
+   that has had an answer from the recovered council ignores every answer
+   from the old one, grant or refusal, and the old leader refuses it too,
+   saying `this council was replaced by a recovery`. Bun writes the newest
+   epoch it has heard to `writer-lease/recovery-epoch.json` in its data
+   directory before it acts on it, so a restarted Bun keeps refusing the
+   old council
+   ([#3313](https://github.com/reliaburger/reliaburger/issues/3313)); the
+   file names the kernel boot it was written in, and a reboot starts clean,
+   as the leases do. The workload owner remembers the newest council it
+   has had a lease from too. The old council's lease isn't cut short: nobody extends it,
+   so the app stops within a minute, and starts again under the recovered
+   council's lease once the hold is over.
+
+   What it can't cover is a node that never hears from the recovered
+   council: one cut off with the old majority, such as the node it
+   promoted, goes on running under the old council's leases for as long as
+   the partition lasts, while the recovered council grants the old home.
+   That's two writers. A node that reboots forgets too: its record is from
+   the old boot, so until the recovered council answers it, it can take a
+   lease from the old one. So stop the old voters, or cut them off from
+   every worker, before you recover with `--force`.
+
+   If Bun can't read `writer-lease/recovery-epoch.json` (its journal says
+   `can't read ...`), it asks for no writer lease until it can, so no app
+   with a standby starts on that node. Remove the file only if you know no
+   council was recovered on this boot.
+
 4. Before an old voter comes back, stop it and wipe its replaced council
    state, so it rejoins as a fresh member (next section). It never heard of
    the recovery, so it isn't fenced yet, hence `--force`.
@@ -1444,6 +1887,155 @@ The whole council is gone, and one worker survives with backups turned on
    ```sh
    relish council re-enrol --data-dir /var/lib/reliaburger/data --force
    ```
+
+### Restoring onto a clean machine
+
+Sometimes nothing survives: a fire, a flood, or a cloud account closed by
+mistake. Then you rebuild on new machines from what you kept somewhere
+else, and only from that:
+
+- the council's sealed backups (`[cluster.backup] url`), which hold the apps,
+  jobs, tokens and the rest of the desired state;
+- the volumes' sealed archives (`[storage.snapshots] upload_url`), which hold
+  the data;
+- the cluster's keys: the master key, which opens both, and the root CA
+  backup with its passphrase or age identity, kept apart from each other.
+  For a cluster `relish setup` built, the master key and the root backup are
+  in the bootstrap directory its report told you to back up, and the age
+  identity that opens the backup is under `~/.reliaburger/root-backup-keys/`.
+  For one you built with `relish init`, keep the master key file and the root
+  backup off the cluster.
+
+A new machine needs a node identity to start, and on a running cluster it
+gets one from a member with a join token. With every machine gone there's
+no member to ask, so you sign a *recovery identity* yourself, on your own
+machine, from the root CA backup:
+
+```sh
+relish council recovery-identity --root-backup root-ca-backup.age \
+  --node-id node-01 --out recovery-node-01.pem
+```
+
+It asks for the backup's passphrase (or takes `--passphrase-file`, or
+`--identity` for a backup sealed to an age key), and never talks to a
+cluster. The file it writes is a certificate the root signed for one node,
+valid for an hour (`--ttl`, up to `7d`), and nothing else: no private key, so
+nothing can use it for TLS, and a key usage no TLS client or server accepts.
+It isn't a node identity either. The only command that takes it is `relish
+council recover --recovery-identity`, which checks the restored cluster's
+root signed it and that it hasn't expired by the recovering machine's clock,
+gives the machine a node certificate from the restored Node CA with a key
+made on the machine, and revokes two certificates in the recovered council:
+the recovery identity, and whatever certificate an old machine of the same
+name held. It writes the use into that node's audit log as
+`council.recovery-identity-used`, which `relish audit` and `relish timeline`
+show while you ask that node; the audit record stays on that machine, and
+what the council replicates is the revocation.
+
+Be clear about what that buys you. It's a record of your consent, not a
+lock: anyone who holds a council backup and the master key can issue node
+certificates without a recovery identity, so those two are what you guard.
+"Revoked" means the recovered council won't take the same file again; a
+council restored from an older backup, from before the revocation, would
+take it again until it expires. That's why it lasts an hour by default.
+Delete it once the machine has recovered.
+
+Losing every node loses what changed after the newest backup and the newest
+archive. The council comes back as the newest backup has it, and each volume
+as its newest archive has it: apps you applied since the backup aren't there,
+and writes since the archive are gone. Pick `interval_secs` for both with that
+in mind.
+
+Here's the walk-through, as `scripts/release/qualify-clean-restore.sh`
+rehearses it before each release. The bucket is `s3://backups`, and the old
+nodes were `node-01`, `node-02` and `node-03`.
+
+1. Install the same release on three new machines, with the master key at
+   the path the old `node.toml` names, the old configuration with each new
+   machine's address, and the credentials the store needs in Bun's
+   environment. Don't start Bun yet.
+
+2. On your own machine, sign a recovery identity for the first machine. Here
+   it keeps the name `node-01`; a new name works too. Copy the file to that
+   machine.
+
+   ```sh
+   relish council recovery-identity --root-backup root-ca-backup.age \
+     --node-id node-01 --out recovery-node-01.pem
+   ```
+
+3. On the first machine, see what the backups hold, and recover the newest
+   one into its empty data directory with the recovery identity, which
+   writes the node's identity where `node.toml` looks for it:
+
+   ```sh
+   relish council backups --from s3://backups/council
+   relish council recover --data-dir /var/lib/reliaburger/data \
+     --from s3://backups/council --master-key /etc/reliaburger/master.key \
+     --recovery-identity recovery-node-01.pem --identity-dir /etc/reliaburger/identity
+   rm recovery-node-01.pem
+   ```
+
+   The old voters don't answer, so it doesn't need `--force`. Once the
+   cluster is up, decommission the old names that aren't coming back
+   (step 7), so nothing waits for them and they can't be enrolled again.
+
+4. Start Bun on it. It comes up as a one-voter council on a new recovery
+   epoch, with the old apps, tokens and join tokens. Your old administrator
+   token works again.
+
+5. Enrol the other machines under new names, with a join token each, as a
+   new node joins any cluster (`docs/linux-servers.md`, §4):
+
+   ```sh
+   relish join-token create --node-id node-04 --ttl 15m
+   relish join-token create --node-id node-05 --ttl 15m
+   ```
+
+6. `relish apps` now shows every volume app waiting for its old home. See
+   what the store holds for each, and restore it onto a new node, saying the
+   old home is gone:
+
+   ```sh
+   relish snapshot list db --from s3://backups/volumes
+   relish snapshot restore db --from s3://backups/volumes --to node-04 --node-is-off node-02
+   relish move status
+   ```
+
+   An app that was running when the cluster died is still running as far as
+   the council knows, so once the restore completes it starts on the new node,
+   on the archive's data. Check the data before you send traffic to it.
+
+7. Retire the old nodes that won't come back, so nothing waits for them:
+
+   ```sh
+   relish decommission-node node-02 --workloads-stopped --reason "machine lost"
+   relish decommission-node node-03 --workloads-stopped --reason "machine lost"
+   ```
+
+A volume app whose home was the old `node-01` is the one to watch: the new
+first machine has its name, so the council sees the home alive. A recovered
+council doesn't know which homes kept their disks, so it holds every volume
+app's homes: a home that still has the app's volume runs it as before, and
+one that doesn't leaves it unstarted rather than start it on a new, empty
+volume. `relish apps` shows the app not running, and `relish wtf` and
+`relish inspect` say it's held after the recovery. Stop it, which lifts the
+hold, restore it onto `node-01` itself, and apply it again:
+
+```sh
+relish stop db
+relish snapshot restore db --from s3://backups/volumes --to node-01
+relish move status
+relish apply db.toml
+```
+
+If an empty volume is what you want (a cache, say), skip the restore: the
+apply after the stop starts it on one. Applying it without the stop, as
+GitOps does on every sync, keeps the hold.
+
+The drill's last record is
+[2026-12-27-clean-machine-restore.md](../qualification/2026-12-27-clean-machine-restore.md):
+how long each step took, and what it lost.
 
 ### When the old voters come back
 

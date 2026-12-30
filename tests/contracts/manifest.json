@@ -4625,6 +4625,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_snapshot_of_an_app_leaves_its_tombstones_out",
+          "binary": "reliaburger",
+          "test": "grill::snapshot::tests::btrfs_snapshot_of_an_app_leaves_its_tombstones_out",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/snapshot.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_restore_recovers_from_a_crash_at_every_step",
           "binary": "reliaburger",
           "test": "grill::snapshot::tests::btrfs_restore_recovers_from_a_crash_at_every_step",
@@ -4644,6 +4655,83 @@
           ],
           "sources": [
             "src/grill/snapshot.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_ownership",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_ownership",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_modes",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_symlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_symlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_hardlinks",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_hardlinks",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_sparse_files",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_sparse_files",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_drops_xattrs_and_says_so",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
           ]
         },
         {
@@ -6199,6 +6287,28 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_setuid_binary_or_device_node_in_a_managed_volume_gives_nothing",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-grill-runc-tests-runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_a_host_path_volume_is_nosuid_and_nodev_unless_it_holds_devices",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_capability_knobs_work_only_where_the_container_owns_the_check",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_capability_knobs_work_only_where_the_container_owns_the_check",
@@ -6213,6 +6323,105 @@
           "id": "legacy-ci-reliaburger-grill-runc-tests-runc_sysctl_and_device_knobs_take_effect_inside_the_container",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_sysctl_and_device_knobs_take_effect_inside_the_container",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-reliaburger-grill-runc-tests-runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_under_a_writer_lease_stops_before_it_runs_out_without_bun",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-reliaburger-grill-runc-tests-runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_that_ignores_its_stop_is_killed_before_its_lease_runs_out",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_under_a_writer_lease_dies_with_its_owner",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3347-reliaburger-grill-runc-tests-runc_exec_into_a_leased_container_runs",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_exec_into_a_leased_container_runs",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3347-reliaburger-grill-runc-tests-runc_exec_into_a_leased_container_dies_with_its_owner",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_exec_into_a_leased_container_dies_with_its_owner",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3352-reliaburger-grill-runc-tests-runc_lease_revoked_as_the_container_started_stops_it",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_lease_revoked_as_the_container_started_stops_it",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3352-reliaburger-grill-runc-tests-runc_lease_push_with_no_running_launcher_is_no_lease_holder",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_lease_push_with_no_running_launcher_is_no_lease_holder",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_keeps_its_fence_when_its_guardian_dies",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_dies_when_its_owners_cgroup_is_killed",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_container_dies_when_its_owners_cgroup_is_killed",
           "requires": [
             "linux-root-storage"
           ],
@@ -6875,6 +7084,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-a_joining_node_answers_503_not_404_until_its_routes_arrive",
+          "binary": "reliaburger::placement",
+          "test": "a_joining_node_answers_503_not_404_until_its_routes_arrive",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-concurrent_node_kills_and_leader_change_preserve_reserved_capacity",
           "binary": "reliaburger::placement",
           "test": "concurrent_node_kills_and_leader_change_preserve_reserved_capacity",
@@ -7076,6 +7296,17 @@
           "id": "legacy-ci-reliaburger-cluster_failover-revoking_an_agents_chaos_token_clears_its_faults_on_every_node",
           "binary": "reliaburger::cluster_failover",
           "test": "revoking_an_agents_chaos_token_clears_its_faults_on_every_node",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-cluster_failover-an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_event_stream_on_a_follower_carries_every_survivors_events_after_a_leader_change",
           "requires": [
             "cluster-tests"
           ],
@@ -7289,6 +7520,28 @@
           "id": "legacy-ci-reliaburger-owned_rootless-rootless_short_job_has_network_before_its_first_instruction",
           "binary": "reliaburger::owned_rootless",
           "test": "rootless_short_job_has_network_before_its_first_instruction",
+          "requires": [
+            "rootless-linux"
+          ],
+          "sources": [
+            "tests/owned_rootless.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-owned_rootless-rootless_managed_volume_mount_is_nosuid_and_nodev",
+          "binary": "reliaburger::owned_rootless",
+          "test": "rootless_managed_volume_mount_is_nosuid_and_nodev",
+          "requires": [
+            "rootless-linux"
+          ],
+          "sources": [
+            "tests/owned_rootless.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-owned_rootless-rootless_host_path_volume_mount_is_nosuid_and_nodev",
+          "binary": "reliaburger::owned_rootless",
+          "test": "rootless_host_path_volume_mount_is_nosuid_and_nodev",
           "requires": [
             "rootless-linux"
           ],
@@ -9993,6 +10246,37 @@
       ]
     },
     {
+      "id": "issue-3212-os-rollout-steps-outlive-its-reboots",
+      "issue": 3212,
+      "promise": "An OS rollout's steps (its start, each node's drain, update and return, and its end) are kept in its record in the council, and relish timeline reads them from there, so the leader's reboot doesn't lose them: after the leader is killed mid-rollout and a survivor finishes it, the survivor's timeline has every node's every step, in order.",
+      "supported_paths": [
+        "In-process clusters on the real cluster runtime, the leader's real rollout loop on every node, a fake OS fleet whose nodes stage and come back on the target at once, the leader killed after it tells itself to update, and the timeline read through the survivor's API as relish agent timeline reads it"
+      ],
+      "cases": [
+        {
+          "id": "issue-3212-an_os_rollouts_steps_outlive_the_leader_it_reboots",
+          "binary": "reliaburger::cluster_failover",
+          "test": "an_os_rollouts_steps_outlive_the_leader_it_reboots",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/cluster_failover.rs",
+            "src/os/rollout.rs",
+            "src/relish/agent/timeline.rs",
+            "src/bun/api/os.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A rollout's record keeps only its newest 512 steps, and the council only the last 20 rollouts; the unit tests in src/os/rollout.rs and src/relish/agent/timeline.rs pin the cap and the partial source."
+      ],
+      "boundaries": [
+        "The reboot is a killed in-process node, and the fake fleet never reports one, so no rebooting step is recorded here; the unit tests in src/os/rollout.rs record it once per update.",
+        "The drain's own events (which replicas moved, cordon marks) still live in the leader's events ring and go with its reboot."
+      ]
+    },
+    {
       "id": "issue-3098-drain-waits-for-requeued-chunks",
       "issue": 3098,
       "promise": "A drain takes a bulk run's chunks back from the drained node, the node stops their processes, and the drain's status reports the node drained only once it has: every process the node ran for those chunks is gone by then. Job tasks never appear in the node's state report, so the status reads the node's own count of live chunks. Uncordoning the node gives it the run's queued chunks again.",
@@ -10659,9 +10943,42 @@
           ]
         },
         {
+          "id": "issue-3329-a_cold_moved_volume_keeps_its_files_owners_through_the_first_start",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_cold_moved_volume_keeps_its_files_owners_through_the_first_start",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
           "id": "issue-657-btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
           "binary": "reliaburger",
           "test": "grill::volume::tests::btrfs_a_moved_loop_volume_lands_as_a_subvolume_with_its_quota",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-3320-a_loop_volume_owed_a_moved_copy_is_never_formatted_empty",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::a_loop_volume_owed_a_moved_copy_is_never_formatted_empty",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-3320-btrfs_a_volume_owed_a_moved_copy_gets_no_subvolume",
+          "binary": "reliaburger",
+          "test": "grill::volume::tests::btrfs_a_volume_owed_a_moved_copy_gets_no_subvolume",
           "requires": [
             "linux-root-storage"
           ],
@@ -10775,6 +11092,273 @@
       ]
     },
     {
+      "id": "issue-2115-restore",
+      "issue": 2115,
+      "promise": "A restore puts an app's volumes back from archives in an object store onto any node, as a cold move whose source is the archive: it is refused while the app runs on a live home, the target unpacks each archive into private staging with the target's size applied, activation switches it in and moves the home, the app starts there on the archive's data, and the old home keeps its copy as a tombstone.",
+      "supported_paths": [
+        "Two-node ProcessGrill clusters wired as bun --cluster runs, restoring from a file:// store",
+        "Linux root targets whose volumes are a Btrfs subvolume with a quota, a loop-ext4 image or a plain directory"
+      ],
+      "refused_paths": [
+        "The council refuses a restore of an app with no managed volume, more than one replica, a daemon set or a host path, archives that don't name each volume once, an app running on a node other than its home, a retired or cordoned target, a rollout in flight, and a replica already moving or needing recovery; the API refuses while the app runs on a live home."
+      ],
+      "boundaries": [
+        "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot; group 1's Btrfs round trips cover the export of a real one.",
+        "Each archive reader failure is unit-tested by its code; the cluster tests cover one restore with nothing going wrong, one requested five seconds after the home died, which waits out the leader's 30 s down delay, and one from a home the restarted nodes never saw alive, which a fresh target takes within seconds (#3310).",
+        "A standby-protected app's restore on --node-is-off is driven through the real leader's move loop and renewal path on an in-process council, its nodes played by the test, since a macOS test cluster can't place such an app (its standby needs Btrfs): it activates only once the home has gone the lease and its margin (80 s) without a renewal, and a home that keeps renewing gets it cancelled as not powered off (#2114)."
+      ],
+      "cases": [
+        {
+          "id": "issue-2115-a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_puts_an_archive_back_on_the_other_node_of_two",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-3310-a_restore_requested_soon_after_its_home_died_waits_out_the_down_delay",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_requested_soon_after_its_home_died_waits_out_the_down_delay",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/bun/moves.rs"
+          ]
+        },
+        {
+          "id": "issue-3310-a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seconds",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_from_a_home_this_cluster_never_saw_alive_is_taken_within_seconds",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "src/bun/moves.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease",
+          "binary": "reliaburger::placement",
+          "test": "a_protected_apps_restore_on_the_operators_word_waits_out_the_writer_lease",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "src/bun/moves.rs",
+            "src/moves/writer_lease.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off",
+          "binary": "reliaburger::placement",
+          "test": "a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "src/bun/moves.rs",
+            "src/moves/writer_lease.rs"
+          ]
+        },
+        {
+          "id": "issue-2115-btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "binary": "reliaburger",
+          "test": "cluster::move_guard::tests::btrfs_a_restore_lands_on_btrfs_loop_and_plain_volumes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/cluster/move_guard.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-632-rehearsal",
+      "issue": 632,
+      "promise": "A recovery rehearsal restores an app's archives from an object store into a scratch copy in a test lease's own namespace, starts it while the app keeps running, checks it, and removes it through the lease's cleanup: the report gives the recovery point, the timings and the outcome, never passes with its cleanup unconfirmed, and the production volume, its snapshots and its instance are left unchanged; an archive the cluster can't open fails by the reader's code and is cleaned up all the same.",
+      "supported_paths": [
+        "Two-node ProcessGrill clusters wired as bun --cluster runs, rehearsing from a file:// store with the app's own egress",
+        "Linux root nodes whose test storage is a Btrfs subvolume with a quota, a loop-ext4 image or a plain directory"
+      ],
+      "refused_paths": [
+        "The council refuses restore_from on any app outside a test lease, and on a leased app unless a running rehearsal under that lease names those archives; the API refuses a rehearsal of an app with no managed volume, a host path or a daemon set, and a record that passes with its cleanup unconfirmed."
+      ],
+      "boundaries": [
+        "The wired harness has no eBPF, so the cluster test runs the copy with the app's own egress; the denied allowlist is unit-tested on the copy's spec.",
+        "The archives are exported by the real snapshot export over a plain directory standing in for a Btrfs snapshot.",
+        "Evidence is crash-consistent; application-consistent hooks and council-state rehearsals are out of scope."
+      ],
+      "cases": [
+        {
+          "id": "issue-632-a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it",
+          "binary": "reliaburger::placement",
+          "test": "a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        },
+        {
+          "id": "issue-632-btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes",
+          "binary": "reliaburger",
+          "test": "rehearsal::seed::tests::btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/rehearsal/seed.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-2114-standby-copy",
+      "issue": 2114,
+      "promise": "A standby receives a consistent Btrfs cut of an app's managed volume from its home: a full send first, then increments against the cut both hold, each checked by SHA-256 and counted only once its receipt is durable, over the nodes' real APIs with the leader recording each cut. A stream cut short or altered leaves the previous cut intact and usable, and pruning never takes the pinned parent.",
+      "supported_paths": [
+        "Two loop-mounted Btrfs filesystems on one Linux host, as root, with the home's and the leader's APIs on loopback"
+      ],
+      "refused_paths": [
+        "A volume that isn't a Btrfs subvolume: the home refuses to cut it",
+        "A node other than the standby the leader named, or a generation it wasn't handed"
+      ],
+      "boundaries": [
+        "A failover starts from the newest recorded cut: the writes after it stay on the old home's copy",
+        "Several volumes of one app are cut one after the other, not atomically together"
+      ],
+      "cases": [
+        {
+          "id": "issue-2114-btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_standby_seeds_then_sends_increments_and_survives_bad_streams",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_failover_activates_the_received_cut_and_sends_back_against_it",
+          "binary": "reliaburger",
+          "test": "standby::activate::tests::btrfs_failover_activates_the_received_cut_and_sends_back_against_it",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/activate.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_standby_cuts_match_the_home_under_a_steady_write_load",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_standby_cuts_match_the_home_under_a_steady_write_load",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start",
+          "binary": "reliaburger",
+          "test": "standby::api_tests::btrfs_a_failed_over_volume_keeps_its_files_owners_through_the_first_start",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/api_tests.rs",
+            "src/standby/copy.rs",
+            "src/standby/worker.rs",
+            "src/standby/activate.rs",
+            "src/bun/api/standby.rs",
+            "src/grill/volume.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
+          "binary": "reliaburger",
+          "test": "standby::api_tests::btrfs_standby_copies_a_seed_and_an_increment_over_the_api",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/api_tests.rs",
+            "src/standby/copy.rs",
+            "src/standby/worker.rs",
+            "src/bun/api/standby.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_standby_an_increment_after_a_restore_in_place_is_the_restored_volume",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
+        },
+        {
+          "id": "issue-2114-btrfs_receive_s_missing_parent_error_is_recognised",
+          "binary": "reliaburger",
+          "test": "standby::copy::tests::btrfs_receive_s_missing_parent_error_is_recognised",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/standby/copy.rs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "issue-631-node-loss-assessment",
+      "issue": 631,
+      "promise": "A follower asked what losing each node would do gets the leader scheduler's answer from real placements and reported capacity: three replicas on three nodes keep serving whichever node dies, one replica doesn't, and asking moves no replica.",
+      "supported_paths": [
+        "Three-node ProcessGrill clusters wired as bun --cluster runs"
+      ],
+      "refused_paths": [
+        "A namespace-scoped token: the assessment names every app and node"
+      ],
+      "boundaries": [
+        "A forecast from the leader's placement pass, not a measured failure: it counts placed replicas, not healthy ones, and doesn't read standby copies or image holders"
+      ],
+      "cases": [
+        {
+          "id": "issue-631-a_follower_answers_what_losing_each_node_would_do",
+          "binary": "reliaburger::placement",
+          "test": "a_follower_answers_what_losing_each_node_would_do",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-3202-host-apps-survive-a-bun-restart",
       "issue": 3202,
       "promise": "A Bun restart on a rootful cgroup v2 eBPF node adopts a live host exec or script app whose namespace binding names its own cgroup: the process runtime reports that cgroup's inode, so adoption matches the binding, the app's process lives on and Bun starts first time.",
@@ -10821,6 +11405,63 @@
       ],
       "boundaries": [
         "Aborting an in-process agent stands in for a crash or SIGKILL of Bun; the owners, the cgroup and the workload process are real. The image runtime is a mock."
+      ]
+    },
+    {
+      "id": "issue-3221-a-drained-replica-stops-only-after-every-other-node-drops-it",
+      "issue": 3221,
+      "promise": "A replica a drain moves off a node keeps running until every other node has dropped it as a backend: the moment its process is gone, no other node's installed view still names it.",
+      "supported_paths": [
+        "In-process wired nodes with node certificates that release a leaving instance through the leader's producer release, with durable discovery ownership and an owned process runtime, as a runc node with eBPF enforcement does (#3275)"
+      ],
+      "cases": [
+        {
+          "id": "issue-3221-a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "binary": "reliaburger::placement",
+          "test": "a_drained_replica_stops_only_after_every_other_node_drops_it",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs",
+            "tests/support/host_containers.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A node without durable discovery ownership, as a node on the process runtime runs in production, frees a leaving instance once its own view has dropped it and doesn't wait for other nodes."
+      ],
+      "boundaries": [
+        "The workloads are host processes on the process runtime, not runc containers, and nothing is enforced in the kernel; the release, the leader's fence and the withdrawal receipts are the production code."
+      ]
+    },
+    {
+      "id": "issue-3181-a-cold-move-over-node-certificates-waits-out-a-long-hash",
+      "issue": 3181,
+      "promise": "On a cluster with node certificates, a cold move whose source takes longer to hash the volume than it holds an ask for the manifests completes: the source answers the target's certificate and service token with 202 Accepted and its counts while it hashes, the leader notes the source hashing in the move's record, a Hashing report from a node that isn't the source is dropped, one naming another node than the certificate is refused, and the data arrives on the target.",
+      "supported_paths": [
+        "In-process wired nodes whose APIs speak TLS with node certificates and make their peer calls over mTLS; gossip and Raft stay plaintext"
+      ],
+      "cases": [
+        {
+          "id": "issue-3181-a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "binary": "reliaburger::placement",
+          "test": "a_cold_move_over_node_certificates_waits_out_a_long_hash",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs",
+            "tests/support/cluster.rs"
+          ]
+        }
+      ],
+      "refused_paths": [
+        "A Hashing report from the move's target is dropped, and a report naming another node than its TLS certificate is refused."
+      ],
+      "boundaries": [
+        "A 12 GiB sparse file stands in for a volume whose hash is slow: its holes hash at memory speed, so the hash lasts seconds, not the hours a real large volume takes. The runtime runs the app as a host process."
       ]
     }
   ]

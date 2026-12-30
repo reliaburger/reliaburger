@@ -24,6 +24,7 @@ fn spec() -> OciSpec {
         reusable_executor: false,
         host_process: false,
         initialiser: false,
+        writer_lease: false,
         root: OciRoot {
             path: "/".into(),
             readonly: true,

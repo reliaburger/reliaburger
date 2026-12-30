@@ -1084,6 +1084,16 @@ outage of every cross-node route that no switch was running in. So the row now s
 many failed requests fell during a switch and how many outside any, and each of the three
 has its own issue.
 
+The 0.4.1 rehearsal soaks found the next layer down (#3221). Three WebSocket closes had
+no roll or fault to explain them. Two were Close 1001s from the drain lane moving soak-ws
+off the node it drained: correct, but the checker only knew about rolls. It reads the
+drain lane's `drain-drains.txt` now, and a Close 1001 during a drain is the drain's. The
+third was a bare EOF in a drain of node 2, followed by a 502: node 2 retired its replica
+without asking the leader whether node 1 had dropped it, which a rolling retirement has
+asked since #1355. Chapter 3 tells that fix. The roll that "didn't drain" never started:
+its `relish apply --wait` failed in five seconds on an unrelated record read, so there
+was no drain to judge. That failure has its own issue (#3270).
+
 ### Who may connect, every five seconds
 
 The first feature to use those files is `network`: namespace isolation with `allow_from`,
@@ -1332,9 +1342,13 @@ The S3 lane runs the same pinned SeaweedFS that `make test-s3` uses (`scripts/te
 
 Then each cycle runs `relish logs-search` over the bucket from the Mac, and that's where the lane found its first bug before it ever ran in a soak. Against 0.4.0's `relish` the search fails: DataFusion says "No suitable object store found for s3://…". `logs-search` builds a session and registers the listing table, but never registers an object store for `s3://` or `gs://` URLs, so it can only read a local directory. The feature row now says so, and the lane, on probation, records the failure every cycle until the fix lands.
 
-The controller lane is the manual's "Writing a controller" made real. `soak_controller.py` is about 300 lines of standard-library Python that run as a host `script` app (so each node's allowlist gains `/bin/sh`), with a deployer token scoped to `soak-ctl`. It follows `GET /v1/events?follow=true`, wakes on anything about its namespace, checks every five seconds anyway, as the manual tells you to, and applies `soak-owned` with `owner = "soak-controller"` whenever the cluster doesn't already want the count the harness wrote. The harness writes that count to every node, since the controller could be anywhere, and waits for the cluster to run it. On cycles 0, 3 and 6 it also applies `soak-owned` itself without the owner, the way an operator re-applying an old file would, and the cluster must skip it. The controller logs every stream it opens and loses, and an `alive` line a minute; each check pulls the new lines from every node by byte offset, and the checker wants the stream open again between 30 and 120 seconds after every leader kill the harness made. The node's API certificate names the node, not `127.0.0.1`, so the controller checks it against the node's name, which the harness writes beside the token.
+The controller lane is the manual's "Writing a controller" made real. `soak_controller.py` is about 300 lines of standard-library Python that run as a host `script` app (so each node's allowlist gains `/bin/sh`), with a deployer token scoped to `soak-ctl`. It follows `GET /v1/events?follow=true`, wakes on anything about its namespace, checks every five seconds anyway, as the manual tells you to, and applies `soak-owned` with `owner = "soak-controller"` whenever the cluster doesn't already want the count the harness wrote. The harness writes that count to every node, since the controller could be anywhere, and waits for the cluster to run it. On cycles 0, 3 and 6 it also applies `soak-owned` itself without the owner, the way an operator re-applying an old file would, and the cluster must skip it. The controller logs every stream it opens and loses, and an `alive` line a minute; each check pulls the new lines from every node by byte offset, and the checker wants the stream open again, and staying open for 30 seconds, within 120 seconds of every leader kill the harness made. The node's API certificate names the node, not `127.0.0.1`, so the controller checks it against the node's name, which the harness writes beside the token.
 
-The same dry run found two more things. The first was in the checker. To kill Bun on the controller's node, the dry run used `systemctl kill`, which signals every process in the unit's cgroup, not just Bun, and that took out the small owner process Bun keeps beside each host workload. The controller itself lives in its own cgroup, so it survived, and the restarted Bun refused to start at all: "process owner died while its workload still runs", every two seconds, until we killed the controller by hand. In each second Bun was up, the controller's stream opened, so the first draft of the check, which wanted any sign of an open stream after the kill, called it resumed. Now it wants an `alive` line that finds the stream open, and no drop at all, between 30 and 120 seconds after the kill. The second is the crash loop itself, which is a product bug: one stray workload process shouldn't keep a whole node down. The soak's own kills send SIGKILL to Bun's main process only, which leaves the owner alone, so the lane doesn't trip on it.
+The same dry run found two more things. The first was in the checker. To kill Bun on the controller's node, the dry run used `systemctl kill`, which signals every process in the unit's cgroup, not just Bun, and that took out the small owner process Bun keeps beside each host workload. The controller itself lives in its own cgroup, so it survived, and the restarted Bun refused to start at all: "process owner died while its workload still runs", every two seconds, until we killed the controller by hand. In each second Bun was up, the controller's stream opened, so the first draft of the check, which wanted any sign of an open stream after the kill, called it resumed. So the check learnt to want a stream that stays open. The second is the crash loop itself, which is a product bug: one stray workload process shouldn't keep a whole node down. The soak's own kills send SIGKILL to Bun's main process only, which leaves the owner alone, so the lane doesn't trip on it.
+
+That fix overshot, and the 0.4.1 rehearsal soaks showed how. Their first version of the check wanted an `alive` line that found the stream open, and no drop at all, between 30 and 120 seconds after each kill. Both fast tiers failed it, 4 and 5 of 8 kills, though no drop had lasted more than 7.1 seconds (#3220). The controller's own log told the story. Its stream never noticed a leader kill on another node, because the node it asks serves the stream, merging every member's events, and doesn't go through the leader. It dropped only when its own node's Bun went down: a leader kill on that node, a deploy-kill, the upgrade walk restarting Bun. Two of those came 102 and 112 seconds after a leader kill, inside the window, so the check blamed the kill for them. The harness also logs each fault twice under one phase, once when it's injected and once, with `settle_seconds`, when the cluster has settled, and the lane read both as kills. So 8 kills were really 4, and each drop failed two of them.
+
+Now the lane takes only the injection line, and the check asks the question we meant. Is there a moment within 120 seconds of the kill when the stream is open (a `stream-open` line, or an `alive` line that finds it open), followed by 30 seconds in which a later line from the same process shows it still open? A drop after that belongs to whatever fault came next, and that fault's own kill, if it has one, gets judged the same way. Lines from another process don't count: when the controller moves, the old process's last lines and the new one's interleave. Replayed on the rehearsal's evidence, the new check passes all 4 kills in each fast tier, 8 in the jobs final and 3 in the earlier V02 run. The 120-second bound stayed. The longest drop was 7.1 seconds, so a tighter one would pass too, but the bound is about a controller noticing, not about how fast Bun restarts.
 
 All three lanes ran into the admission budget from the next section before they ran at all. The soak's worst node had 14 MiB of admission room left, and the first draft's requests (4 MiB for each busybox app, 32 MiB for the controller, three replicas of `soak-owned`) asked for 48. So the busybox apps now request 2 MiB, `soak-owned` alternates between two replicas and one, and `test_soak_admission_budget.py` counts all of them. The controller asks for nothing at all, and not by choice: a dry run of the hooks against a real quickstart cluster found that Bun refuses a host app that declares memory or CPU, since a host process has no cgroup to enforce them in ("workload declares cpu/memory limits but this node runs the process runtime"), so its manifest has neither. The test also learnt that an app whose spec never changes never rolls, so the controller, `soak-owned` and `soak-git-b` add no surge. The sum is now 1,434 MiB of 1,438 under the test's deliberately gloomy placement, which is why the plan wants the first fast pass to measure each node's real low point before the final.
 
@@ -1656,6 +1670,14 @@ it left 8.6 GiB of `/` free on a runner whose swap file sat there, under the 10 
 job asserts. Five of the gigabytes it used were that swap file. So the coverage job now asks
 `give-swap` for zram by name (`give-swap 8388608 zram`) on every runner without a separate
 `/mnt`, and spends memory it was going to page anyway instead of disk it might run out of.
+
+A third followed on the 0.4.1 and 0.4.2 trains (#3239). Twice the 26.04 job's watcher stopped
+its build for a memory stall, 89.58% and then 72.46% of ten seconds held past half a minute,
+while the build linked its test binaries. Its own log said this wasn't a peak: available memory
+never fell under 10.5 GB. But swap on the runner's swap file grew to 3 GB in under a minute,
+and the disk was 72 to 82% "full" on io pressure. Paging had queued behind the links' own
+writes, so every task waited. That job now asks for zram on every runner too, so a page out
+never waits on the disk, and the watcher's limit stays where it was.
 
 Two days later the floor fired again, twice in a row: 9.5 and then 10.0 GiB free, against
 26 GiB on `main`. The resource log made it plain where the space went. Free disk sat flat
@@ -2353,6 +2375,30 @@ job-minutes for a runner and ran for 276, and the slowest took the whole 240-min
 timeout. At one, an uncontended group takes 70 to 80 minutes, so the queue would land under
 one PR an hour against the 2.25 an hour that arrived. Little's law, the number in flight
 equals the arrival rate times the time each one spends, puts the answer near three.
+
+Three held for a month. On 27 December the queue starved again, this time behind
+the appliance image, an hour-long build every PR into a train started (the next
+chapter has that half). Once that build moved off the train's PRs, the maintainer set
+five groups at once and switched the queue from `ALLGREEN`, where every entry needs a
+green build of its own, to `HEADGREEN`, where a green entry lands the ones ahead of it,
+since its commit contains them. A flaky failure in the middle of the queue no longer
+throws away the builds behind it. The settings live in the ruleset, so `open_train.py`
+writes them whenever it adds a train, and a second run only writes when they've drifted:
+
+```python
+for rule in body.get("rules", []):
+    if rule["type"] != "merge_queue":
+        continue
+    parameters = rule.setdefault("parameters", {})
+    if any(parameters.get(key) != value for key, value in QUEUE_SETTINGS.items()):
+        parameters.update(QUEUE_SETTINGS)
+        changed = True
+```
+
+`setdefault` returns the dictionary's value for a key, inserting the default first if
+the key is missing, so `parameters` is the rule's own dictionary and `update` changes the
+body in place. The body is a deep copy of what GitHub returned (`json.loads(json.dumps(...))`),
+so the fetched ruleset, which the tests compare against, never changes.
 
 The second surprise was the conflicts. Four PRs that day edited the same rows of
 `docs/flakes.md` or `CHANGELOG.md` as a PR queued ahead of them. The queue spotted each one
@@ -3400,6 +3446,16 @@ the source tree and failing on a bare `reqwest::Client::builder()`, `Client::new
 `reqwest::get()` outside test code. Other tests check the parts a default could undo: a
 server offering `h2` gets `http/1.1`, ring is the installed provider, and a client handed
 the wrong cluster CA is still refused.
+
+Test code may still call `Client::new()`, and that read of the CA bundle cost us a flake
+there. The permission matrix test in `src/bun/api/permission_tests.rs` sends about 1,170
+requests, and it built a fresh client for each one. On a Mac that's 8 µs a client, because
+macOS asks its own trust store only when a certificate needs checking. On Linux each build
+parses the host's whole bundle: 8 ms a client in a debug build, so about 9 s of the test
+went on clients for plain `http://` requests. On CI's coverage run, eight tests at a time on
+a four-CPU runner, the test took 25 to 56 s, and on 29 December it ran out of nextest's
+60 s. The fixture now builds one client and every request shares it. In a Linux VM the
+test went from 8.5 s to 0.36 s; even on a Mac it takes a third of its old time.
 
 Proxies, the other default people worry about, didn't move. Both versions read
 `HTTP_PROXY` and friends from the environment, and neither reads macOS or Windows proxy
@@ -9171,6 +9227,75 @@ fails the deploy or the restart. What changed is *where* the five seconds
 are spent: in the step's task, not inside a turn everyone else is waiting
 behind.
 
+"A wedged runtime still fails the deploy" turned out to be too broad. The
+0.4.1 rehearsal soak rolled a WebSocket app, `soak-ws`, on a node that was
+also running the jobs tier, and the roll failed in under a second (#3270):
+
+```
+RolloutFailed on rb-f71dce01a978-1: cannot restore workload ownership:
+publication container default__executor-45dba477a9b61e98de4b192e4c33c706-14
+state unavailable: .../runtime-routes/default__executor-...-14.json:
+record replaced too often while reading
+```
+
+Why would a WebSocket app's deploy care about a job executor? Because the
+inventory lists every launch on the node, and on a node that runs both host
+processes and containers each launch has a route record in
+`runtime-routes/` saying which runtime owns it. Reading the inventory reads
+all of them. A job executor's slot starts a fresh runtime generation for
+every task, and each one rewrites the slot's route three times: created,
+committed, retired. Each write is a real change, so there was nothing to
+skip on the writer's side. At thousands of jobs a second, a slot's route is
+replaced every few milliseconds.
+
+Route records are read with `Access::Exclusive`, which insists on a mode
+`0600` file with exactly one hard link. A record replaced by `rename` after
+we opened it has no links left, so the reader opens the new one and checks
+again. It used to do that eight times and then give up, and on a loaded
+host eight replacements fit in one read. The bound was a count when it
+should have been a time. `open_validated` in `src/durable.rs` now keeps
+reopening for up to two seconds, pausing between tries, 1 ms at first and
+doubling up to 32 ms, so the reader doesn't spin, and its next open lands
+somewhere else in the writer's cycle:
+
+```rust
+if access == Access::Exclusive && metadata.nlink() == 0 {
+    if started.elapsed() >= patience {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record replaced too often while reading",
+        ));
+    }
+    std::thread::sleep(pause);
+    pause = (pause * 2).clamp(Duration::from_millis(1), REPLACEMENT_PAUSE_CEILING);
+    file = open_record(path)?;
+}
+```
+
+`std::thread::sleep` would be a bug in async code, and the blocking-call
+rule would catch it. This is a synchronous function, and every caller runs
+it on Tokio's blocking pool, so the pause holds one of those threads, never
+a runtime worker. `Duration::clamp` keeps the pause between its two
+bounds, which also lifts the first pause from zero to 1 ms.
+
+That fixes this record. The other half is that one failed read, of a record
+that has nothing to do with the app, shouldn't fail a rollout at all. So
+`LaunchExecution::read` now treats a failed inventory read the way the
+finalise turns treat a slow one: as unknown for now, not wrong. It asks
+again, pausing 20 ms and doubling up to 500 ms, until its five-second
+deadline. A runtime that keeps failing still comes back as `Unknown` and
+still fails the step; a record caught mid-replacement costs a few
+milliseconds instead of a rollback.
+
+Two tests pin the record read. `a_record_replaced_many_times_in_a_row_is_still_read`
+replaces the record thirty times, once before every check, which the old
+count of eight refused. `reads_never_fail_while_a_writer_replaces_the_record_in_a_tight_loop`
+is the soak's race with a real writer thread renaming as fast as it can
+while the test reads two thousand times. The rollout side is
+`a_rollout_completes_when_an_inventory_read_fails_for_a_moment`, which fails
+the next two inventory reads during a rolling and a blue-green deploy.
+Before the fix both rolled back.
+
 The egress allowlist went the same way. The deploy worker resolves it right
 after it retains the network reference, and the restart's Create step does
 the same after `create`. Both hand the loop an `EgressResolution`:
@@ -13520,6 +13645,43 @@ until the kernel went away, and no amount of killing processes reproduces
 that. The snapshot uploader still needs its own fixture: it needs Btrfs
 volumes. Its export receipts are written atomically and durably now, and an
 upload is only receipted once the destination has confirmed the archive.
+
+One more assumption in that template went unexamined for longer than the
+swap did. It installed Rust with `--default-toolchain stable`. That reads
+like a version, but it's a moving name: rustup resolves `stable` to whatever
+the newest release is on the day the VM is created. Release builds don't work
+that way. `build.yml` pins Rust 1.98.0, so every binary we ship comes out of
+that compiler. On 24 December 2026 a fresh power-cut VM got rustc 1.100.1,
+two releases ahead, and the gate's most expensive step tested code the
+release compiler never produced
+([#3201](https://github.com/reliaburger/reliaburger/issues/3201)).
+
+Does that matter? Most days, no. The lanes test what Bun leaves on disk, and
+a compiler two releases newer almost certainly leaves the same bytes there.
+But a gate exists for the days when "almost certainly" is wrong. A newer
+compiler can hide a bug the pinned one has, or bring one of its own, and
+either way the record would describe a build nobody ships. It also made the
+runs impossible to compare: two runs of the same commit a month apart could
+use different compilers, and nothing in their logs said so.
+
+The lanes now source a second snippet, `scripts/release/guest-rust-toolchain.sh`,
+before the linker one. It exports `RUSTUP_TOOLCHAIN=1.98.0`. The `rustc` and
+`cargo` on your `PATH` aren't the compiler and the build tool themselves:
+they're rustup's proxies, small programs that pick a toolchain and run its
+binary, and that variable tells them which, the way `GOTOOLCHAIN` does for Go
+or `PYENV_VERSION` does for pyenv. If the VM doesn't have that toolchain yet,
+the snippet installs it. Then it prints `rustc --version` and
+`cargo --version` into the lane's log. The order matters: the linker snippet
+asks `rustc --print sysroot` where the toolchain lives and takes `rust-lld`
+from there, so it has to ask the pinned compiler, not the default one. The VM
+template installs the same version, so a fresh VM downloads one compiler, not
+two.
+
+That leaves the version written in three places: the workflow, the snippet
+and the template. Three copies drift, so a test reads all three and fails
+unless the snippet and the template name the compiler the release build job
+pins. Bump the baseline in `build.yml` alone and `make test-ci-scripts` tells
+you what you forgot.
 
 ### What does pulling the plug on a VM actually pull?
 

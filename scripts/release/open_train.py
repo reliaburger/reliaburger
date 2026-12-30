@@ -10,8 +10,9 @@ GitHub, in this order, and each is skipped when it's already done, so a
 second run finishes what a failed first run started:
 
 1. Create the branch from `--from` (default `main`).
-2. Add `refs/heads/<train>` to the merge-queue ruleset's include list, then
-   check that `rules/branches/<train>` lists `merge_queue` and
+2. Add `refs/heads/<train>` to the merge-queue ruleset's include list, and
+   set the queue's `grouping_strategy` (HEADGREEN) and
+   `max_entries_to_build` (5) where they differ, then check that `rules/branches/<train>` lists `merge_queue` and
    `required_status_checks`. GitHub refuses a pattern such as
    `refs/heads/release-*` in a ruleset with a merge queue ("Wildcard ref
    names are not supported when merge queue is enabled", HTTP 422), so
@@ -48,6 +49,11 @@ MILESTONE = re.compile(r"^\d+\.\d+\.\d+$")
 RULESET_FIELDS = ("name", "target", "enforcement", "conditions", "rules", "bypass_actors")
 # What `rules/branches/<train>` must list once the ruleset names the train.
 QUEUE_RULES = ("merge_queue", "required_status_checks")
+# The merge queue's parameters every train gets (maintainer, 27 December
+# 2026, after the queue starved for runners that day): five groups
+# building at once, and HEADGREEN, so a green build lands the entries ahead
+# of it without rebuilding them all behind a failure.
+QUEUE_SETTINGS = {"grouping_strategy": "HEADGREEN", "max_entries_to_build": 5}
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 # Triggers GitHub runs from the default branch's copy of a workflow only.
 MAIN_ONLY_TRIGGERS = {"schedule", "workflow_dispatch"}
@@ -72,20 +78,27 @@ def check_train(name):
 
 
 def ruleset_with_train(ruleset, train):
-    """The PUT body that adds `train` to the ruleset, or None if it's there.
+    """The PUT body that names `train` and sets QUEUE_SETTINGS, or None if both are so.
 
-    Keeps every other include, the excludes, the rules and the bypass
-    actors exactly as they were, and drops the GET's read-only fields.
+    Keeps every other include, the excludes, the other rules and merge-queue
+    parameters and the bypass actors exactly as they were, and drops the
+    GET's read-only fields. A ruleset with no merge_queue rule gets none
+    here: `missing_queue_rules` reports that.
     """
     ref = f"refs/heads/{train}"
-    include = ruleset["conditions"]["ref_name"]["include"]
-    if ref in include:
-        return None
-    body = {field: ruleset[field] for field in RULESET_FIELDS if field in ruleset}
-    conditions = json.loads(json.dumps(body["conditions"]))
-    conditions["ref_name"]["include"] = [*include, ref]
-    body["conditions"] = conditions
-    return body
+    body = json.loads(json.dumps({field: ruleset[field] for field in RULESET_FIELDS if field in ruleset}))
+    include = body["conditions"]["ref_name"]["include"]
+    changed = ref not in include
+    if changed:
+        include.append(ref)
+    for rule in body.get("rules", []):
+        if rule["type"] != "merge_queue":
+            continue
+        parameters = rule.setdefault("parameters", {})
+        if any(parameters.get(key) != value for key, value in QUEUE_SETTINGS.items()):
+            parameters.update(QUEUE_SETTINGS)
+            changed = True
+    return body if changed else None
 
 
 def missing_queue_rules(branch_rules):
@@ -193,9 +206,9 @@ class Opener:
         ruleset = json.loads(self.run(["api", f"repos/{REPOSITORY}/rulesets/{RULESET}"]))
         body = ruleset_with_train(ruleset, self.train)
         if body is None:
-            self.say(f"2. ruleset {RULESET} names {self.train}")
+            self.say(f"2. ruleset {RULESET} names {self.train} and has the queue settings")
         else:
-            self.say(f"2. add refs/heads/{self.train} to ruleset {RULESET}")
+            self.say(f"2. add refs/heads/{self.train} to ruleset {RULESET} and set its queue settings")
             self.write(["api", "-X", "PUT", f"repos/{REPOSITORY}/rulesets/{RULESET}", "--input", "-"],
                        json.dumps(body, indent=2))
         if not self.apply:

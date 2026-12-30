@@ -641,11 +641,33 @@ def export_findings(state, node, text):
     return findings
 
 
-def snapshot_archive_findings(state, node, text):
+# A node that can snapshot into the soak's directory must have an archive
+# there by then: four of the full schedule's 900 s intervals. The guest's
+# `snapshots FS SCHEME VOLUMES` line says whether it can: its volumes on
+# Btrfs (ext4 refuses snapshots), a file:// upload_url (an S3 upload never
+# reaches the directory the guest lists; the rehearsal lane judges that
+# store) and at least one managed volume. A report without the line, or with
+# one the checker can't read, is held to it, as before: the guest prints no
+# line when it can't tell, so a failure never exempts a node. From 0.4.2 a node with
+# no master key snapshots but uploads nothing (#2115), quietly but for one
+# log line at start, so a soak that never sees an archive is failed by name.
+SNAPSHOT_NONE_AFTER = 3600
+
+
+def snapshot_archive_findings(state, node, text, now=None):
     findings = []
     groups = {}
+    can_snapshot = True
     for line in text.splitlines():
         parts = line.split()
+        if parts and parts[0] == "snapshots":
+            if len(parts) == 4 and "unknown" not in parts[1:3] and parts[3].isdigit():
+                can_snapshot = parts[1] == "btrfs" and parts[2] == "file" and int(parts[3]) > 0
+            else:
+                # Fail closed: a line the checker can't read holds the node
+                # to the check, and says why.
+                findings.append(finding("snapshot-capability", "warn",
+                                        f"unreadable snapshot capability {line.strip()!r}; held to snapshot-none", node))
         if len(parts) == 3 and parts[0] == "snap":
             group = parts[1].rsplit("/", 1)[0]
             groups[group] = groups.get(group, 0) + 1
@@ -658,6 +680,11 @@ def snapshot_archive_findings(state, node, text):
     for group, best in highest.items():
         if groups.get(group, 0) < min(best, retain):
             findings.append(finding("snapshot-missing", "fail", f"{group}: {groups.get(group, 0)} archives after {best}", node))
+    if now is not None and not highest and can_snapshot:
+        first = state.setdefault("snapshot_first_report", {}).setdefault(node, now)
+        if now - first > SNAPSHOT_NONE_AFTER:
+            findings.append(finding("snapshot-none", "fail",
+                                    f"no archive at the destination {now - first} s after the first report", node))
     return findings
 
 
@@ -1308,7 +1335,7 @@ def evaluate(evidence, snapshot):
         text = read(snapshot, f"export-{node}.txt")
         if text is not None:
             findings += export_findings(state, node, text)
-            findings += snapshot_archive_findings(state, node, text)
+            findings += snapshot_archive_findings(state, node, text, now)
         turns = read_json(snapshot, f"turns-{node}.json")
         if turns is not None:
             findings += turn_findings(state, node, turns)
@@ -1894,9 +1921,10 @@ def record_exposure(state, node, changed, armed, now):
         entry["last"] = now
 
 
-def exposure_lines(state, gated):
+def exposure_lines(state, gated, rebalance=None):
     """The record's table of armed time per node and leak checker; a final
-    tier gates on it, other tiers record it."""
+    tier gates on it, other tiers record it. `rebalance` is the harness's
+    line for the moves it made before the quiet tail (#3223)."""
     short = set(exposure_shortfalls(state))
     lines = [f"## Leak-checker exposure ({'gated' if gated else 'recorded, not gated'})", "",
              "How long each leak checker could judge each node's Bun. `leak-rss` arms at its warm sample: "
@@ -1922,6 +1950,8 @@ def exposure_lines(state, gated):
             into = resources["rss_warm_at"] - resources["started"]
             lines.append(f"- {node}: the last Bun process's `leak-rss` warm sample was {resources['rss_warm_kb']:,} kB, "
                          f"{into // 3600}:{into % 3600 // 60:02d} h:mm in.")
+    if rebalance:
+        lines.append(f"- {rebalance}")
     return lines + [""]
 
 
@@ -2896,7 +2926,7 @@ def render(evidence, record):
         lines.append(f"- Last observed progress: {', '.join(f'{key} {value}' for key, value in sorted(progress.items()))}")
     lines.append("")
     lines += history_lines
-    lines += exposure_lines(state, final_tier)
+    lines += exposure_lines(state, final_tier, metadata.get("quiet_rebalance"))
     lines += ["## Resource trends", "", "| Node | Measure | First | Last | Max |", "|---|---|---|---|---|"]
     for node, trend in sorted(state.get("trends", {}).items()):
         for measure, entry in sorted(trend.items()):
