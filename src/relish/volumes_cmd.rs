@@ -202,9 +202,9 @@ fn move_orphan_note(
     app: &str,
 ) -> String {
     let note = format!(
-        "the copy of {volume} that move {id} was bringing to this node, set aside when no \
-         move owed it any more; nothing removes it by itself. It may be incomplete (an import \
-         can stop part-way), so check it before you rely on it",
+        "the copy of {volume} that move {id} was bringing to this node, set aside when its \
+         move ended without using it; nothing removes it by itself. It may be incomplete (an \
+         import can stop part-way), so check it before you rely on it",
         volume = orphan.volume,
         id = orphan.id
     );
@@ -862,9 +862,9 @@ mod tests {
         );
         assert_eq!(
             orphan.reason,
-            "the copy of /data that move m4 was bringing to this node, set aside when no move \
-             owed it any more; nothing removes it by itself. It may be incomplete (an import \
-             can stop part-way), so check it before you rely on it"
+            "the copy of /data that move m4 was bringing to this node, set aside when its move \
+             ended without using it; nothing removes it by itself. It may be incomplete (an \
+             import can stop part-way), so check it before you rely on it"
         );
         let deleted = &rows[2];
         assert_eq!(deleted.state, VolumeState::Orphaned);
