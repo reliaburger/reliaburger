@@ -657,10 +657,21 @@ single node would stop, and apart from them the ones that would stop only
 until their standby takes over.
 
 The answer is honest about what it can't see. If any member isn't alive or
-hasn't sent the leader a fresh report, or the council still places a replica
-on a node gossip has already forgotten, the whole assessment is UNKNOWN and
+hasn't sent the leader a fresh report, the whole assessment is UNKNOWN and
 says which node: there's no way to say what losing a node does while
-another is already in doubt. It counts placed replicas, not healthy ones
+another is already in doubt. If the council still places a replica on a node
+gossip has already forgotten (it does that a minute after the node dies), only
+that app is unknown, naming the node, and the rest are assessed as usual.
+That goes for an app with a standby too: while its home is forgotten, the
+assessment promises no failover for it (the leader's own failover rules
+still decide what happens). `wtf` gives it its own UNKNOWN row and leaves it out of the OK row's count:
+
+```text
+UNKNOWN [resilience] app.web/default: app default/web: node-4 holds a replica but sent no fresh report, so whether it still runs is unknown
+```
+
+`inspect` prints `Node loss: unknown (...)` with the same reason, and each of
+its goals as `unknown`. It counts placed replicas, not healthy ones
 (the other checks report replicas that are placed but failing). It doesn't
 look at image copies (`registry-redundancy` does), nor at volume archives
 in the object store, so a volume app without a standby waits for its node.
@@ -678,7 +689,9 @@ with its `verdict` and `caveat`; a standby's `replacement` is `fails_over`
 with `onto`, `after_secs` and `max_loss_secs`, or `waits_for_volume` with
 `no_failover` and `by_hand`, and its `data` is `standby_copy` with the
 copy's age), `resilience_error` says why the leader
-couldn't assess when it couldn't (and `resilience` is then `null`), and
+couldn't assess when it couldn't (and `resilience` is then `null`), an app's
+own `unknown` says why that one app couldn't be assessed (its `losses` are
+then empty), and
 `council` has the voters, the ones answering and the majority. A standalone
 agent leaves all three out. `GET /v1/resilience` answers the same for
 every app.
