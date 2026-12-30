@@ -2775,6 +2775,98 @@ mod tests {
         );
     }
 
+    /// #3347: an exec into a container under a writer lease runs, as one
+    /// into any other container does. The exec helper's record kept the
+    /// workload's `writer_lease`, so its owner refused it for want of a
+    /// lease and every exec answered "exec command was interrupted".
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_exec_into_a_leased_container_runs() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, _expires, _kill) =
+            start_leased_container(tmp.path(), "exec-leased", "while :; do sleep 0.1; done", 60)
+                .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let output = grill
+            .exec(
+                &id,
+                &[
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "printf hi; exit 3".to_string(),
+                ],
+            )
+            .await
+            .expect("an exec into a leased container runs");
+        assert_eq!((output.output.as_str(), output.exit_code), ("hi", 3));
+    }
+
+    /// #3347: an exec lives and dies with its leased container. Its command
+    /// is in the container's cgroup, so when the owner dies the guardian
+    /// that empties the cgroup takes it too, before the lease runs out.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_exec_into_a_leased_container_dies_with_its_owner() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let (grill, id, expires, _kill) = start_leased_container(
+            tmp.path(),
+            "exec-owner-death",
+            "while :; do sleep 0.1; done",
+            30,
+        )
+        .await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let exec = {
+            let grill = grill.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                grill
+                    .exec(
+                        &id,
+                        &[
+                            "/bin/sh".to_string(),
+                            "-c".to_string(),
+                            "trap '' TERM; while :; do sleep 0.1; done".to_string(),
+                            "exec-owner-death-exec".to_string(),
+                        ],
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            // The command inside the container, not `runc exec` on the host,
+            // which carries the same arguments: only it is in the cgroup.
+            while !processes_marked("exec-owner-death-exec").iter().any(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|cmdline| cmdline.starts_with(b"/bin/sh\0"))
+            }) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the exec never ran: {:?}",
+                processes_marked("exec-owner-death")
+            )
+        });
+        let (_, owner) = runc_launcher_and_owner(&id);
+        drop(grill);
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(owner),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        all_gone_before("exec-owner-death-exec", expires).await;
+        all_gone_before("exec-owner-death-marker", expires).await;
+        exec.abort();
+        let _ = exec.await;
+    }
+
     /// Start `app` (replica 0 in `default`) as a container under a writer
     /// lease that runs out 13 s from now, drop the grill as a dead Bun
     /// would, and return when its owner was first seen to have stopped it,

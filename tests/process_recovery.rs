@@ -2466,6 +2466,82 @@ async fn the_owner_kills_a_workload_that_ignores_its_stop_before_the_lease_runs_
     assert!(stopped < expires, "seen running past its lease");
 }
 
+/// #3347: an exec runs inside its workload, under the workload's lease,
+/// not one of its own. The exec helper's record kept the workload's
+/// `writer_lease`, so its owner refused it for want of a lease and every
+/// exec into a standby-protected app answered "interrupted".
+#[tokio::test]
+async fn an_exec_into_a_leased_workload_runs_and_answers_with_its_exit_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("exec-leased", "while :; do sleep 0.1; done");
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec).await.unwrap();
+    grant_lease("exec-leased", 60);
+    grill.start(&id).await.unwrap();
+    let output = grill
+        .exec(
+            &id,
+            &["/bin/sh".into(), "-c".into(), "printf hi; exit 3".into()],
+        )
+        .await;
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    assert_eq!(
+        output.unwrap(),
+        reliaburger::grill::ExecOutput {
+            output: "hi".into(),
+            exit_code: 3,
+            start_failure: None,
+        }
+    );
+}
+
+/// #3347: an exec lives and dies with its leased workload. When the lease
+/// runs out with Bun gone, the exec'd command goes too, before the lease
+/// does: a standby taking over must find nothing of the old home writing.
+#[tokio::test]
+async fn an_exec_into_a_leased_workload_ends_before_the_lease_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("exec-expiring", "while :; do sleep 0.1; done");
+    let grill = std::sync::Arc::new(runtime(directory.path()));
+    grill.create(&id, &spec).await.unwrap();
+    let expires = grant_lease("exec-expiring", 13);
+    grill.start(&id).await.unwrap();
+    let marker = directory.path().join("exec-pid");
+    let command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!(
+            "trap '' TERM; echo $$ > '{}'; while :; do sleep 0.1; done",
+            marker.display()
+        ),
+    ];
+    let task = {
+        let grill = grill.clone();
+        let id = id.clone();
+        tokio::spawn(async move { grill.exec(&id, &command).await })
+    };
+    let pid = read_exec_pid(&marker).await;
+    // Nothing renews the lease: the owner alone must end both.
+    let gone = exec_process_is_gone(pid).await;
+    let seen_gone = reliaburger::onion::lease::boot_clock_ns();
+    if !gone {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    task.abort();
+    let _ = task.await;
+    assert!(gone, "the exec'd command outlived its workload's lease");
+    assert!(
+        seen_gone < expires,
+        "the exec'd command was seen {} ms past the lease",
+        (seen_gone - expires) / 1_000_000
+    );
+    seen_stopped_at(directory.path(), &id, Duration::from_secs(10)).await;
+}
+
 /// #2114: no lease, or one too short to run under, and the workload never
 /// starts: Bun refuses, naming why.
 #[tokio::test]
