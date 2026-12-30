@@ -2376,6 +2376,30 @@ timeout. At one, an uncontended group takes 70 to 80 minutes, so the queue would
 one PR an hour against the 2.25 an hour that arrived. Little's law, the number in flight
 equals the arrival rate times the time each one spends, puts the answer near three.
 
+Three held for a month. On 27 December the queue starved again, this time behind
+the appliance image, an hour-long build every PR into a train started (the next
+chapter has that half). Once that build moved off the train's PRs, the maintainer set
+five groups at once and switched the queue from `ALLGREEN`, where every entry needs a
+green build of its own, to `HEADGREEN`, where a green entry lands the ones ahead of it,
+since its commit contains them. A flaky failure in the middle of the queue no longer
+throws away the builds behind it. The settings live in the ruleset, so `open_train.py`
+writes them whenever it adds a train, and a second run only writes when they've drifted:
+
+```python
+for rule in body.get("rules", []):
+    if rule["type"] != "merge_queue":
+        continue
+    parameters = rule.setdefault("parameters", {})
+    if any(parameters.get(key) != value for key, value in QUEUE_SETTINGS.items()):
+        parameters.update(QUEUE_SETTINGS)
+        changed = True
+```
+
+`setdefault` returns the dictionary's value for a key, inserting the default first if
+the key is missing, so `parameters` is the rule's own dictionary and `update` changes the
+body in place. The body is a deep copy of what GitHub returned (`json.loads(json.dumps(...))`),
+so the fetched ruleset, which the tests compare against, never changes.
+
 The second surprise was the conflicts. Four PRs that day edited the same rows of
 `docs/flakes.md` or `CHANGELOG.md` as a PR queued ahead of them. The queue spotted each one
 at once and marked it `UNMERGEABLE`, built the entries behind it past it, and said nothing
