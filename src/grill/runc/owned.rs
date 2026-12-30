@@ -86,6 +86,28 @@ fn failure(instance: &InstanceId, error: impl std::fmt::Display) -> GrillError {
     }
 }
 
+/// Read Bun's lease book again once a leased container's launcher runs,
+/// and end the launcher's lease now if the book no longer grants it
+/// (#3352, review of #3358). The start read its lease from the book first;
+/// a failover's revoke that cleared the book in between found the launcher
+/// not yet running, and so reached no owner. Reading again after the start
+/// catches it: the launcher's owner kills the container, and the start
+/// fails, saying why.
+async fn confirm_writer_lease(
+    instance: &InstanceId,
+    context: &ClaimedCommandExecutor,
+) -> io::Result<()> {
+    let Err(refusal) = crate::grill::process_control::book_lease(instance) else {
+        return Ok(());
+    };
+    context
+        .role_writer_lease(RuntimeRole::Launcher, None)
+        .await?;
+    Err(io::Error::other(format!(
+        "its writer lease ended as it started, so its owner stopped it: {refusal}"
+    )))
+}
+
 /// Read what the launcher (`runc run`) wrote to stderr, or nothing if it kept no log.
 async fn launcher_stderr(context: &ClaimedCommandExecutor) -> io::Result<String> {
     let Some(stem) = context.role_log_stem(RuntimeRole::Launcher).await? else {
@@ -528,6 +550,9 @@ impl RuncGrill {
                             writer_lease,
                         )
                         .await?;
+                    if intent.spec.writer_lease {
+                        confirm_writer_lease(&id, &context).await?;
+                    }
                     if runtime.rootless {
                         runtime.owned_open_rootless_gate(&context).await?;
                     }
@@ -868,7 +893,9 @@ impl RuncGrill {
     }
 
     /// Extend the writer lease (#2114) of the launcher that owns a running
-    /// container, or end it now when `lease` is `None`.
+    /// container, or end it now when `lease` is `None`. A container whose
+    /// launcher isn't running, before its start or after its exit, is
+    /// [`GrillError::NoLeaseHolder`] (#3352).
     pub(super) async fn owned_writer_lease(
         &self,
         instance: &InstanceId,
@@ -878,6 +905,21 @@ impl RuncGrill {
             context
                 .role_writer_lease(RuntimeRole::Launcher, lease)
                 .await
+        })
+        .await?
+        .ok_or_else(|| GrillError::NoLeaseHolder {
+            instance: instance.clone(),
+        })
+    }
+
+    /// [`confirm_writer_lease`] for a started container, outside its start.
+    #[cfg(test)]
+    pub(super) async fn owned_confirm_writer_lease(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<(), GrillError> {
+        self.owned_operation(instance, |_runtime, id, context| async move {
+            confirm_writer_lease(&id, &context).await
         })
         .await
     }

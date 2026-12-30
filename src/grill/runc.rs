@@ -2517,6 +2517,114 @@ mod tests {
         );
     }
 
+    /// Review of #3358: a failover's revoke can clear the book after a
+    /// start read its lease, and reach the launcher before it runs, where
+    /// no owner hears it. The start reads the book again once the launcher
+    /// runs, and ends the lease then: the container stops at once.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_lease_revoked_as_the_container_started_stops_it() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let app = "lease-raced";
+        let (grill, id, expires, _kill) =
+            start_leased_container(tmp.path(), app, "while :; do sleep 0.1; done", 50).await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        // Still granted: nothing changes.
+        grill.owned_confirm_writer_lease(&id).await.unwrap();
+        assert!(!processes_marked(&format!("{app}-marker")).is_empty());
+        // The revoke that raced the start cleared the book.
+        crate::moves::writer_lease::book().revoke(&crate::moves::Replica {
+            app: crate::meat::types::AppId::new(app, "default"),
+            ordinal: 0,
+        });
+        let refused = grill
+            .owned_confirm_writer_lease(&id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("ended as it started"), "{refused}");
+        all_gone_before(&format!("{app}-marker"), expires).await;
+    }
+
+    /// #3352: a lease push that finds no launcher running under the lease
+    /// is `NoLeaseHolder`, which Bun doesn't log: before the container's
+    /// start (an extension arriving between create and start, which takes
+    /// its lease from the book anyway), and after its workload exited (the
+    /// leader's revoke reaching a cut-off home when the link returns).
+    /// Before, both were `the runtime role has no bound command`.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_lease_push_with_no_running_launcher_is_no_lease_holder() {
+        use crate::moves::writer_lease::{LEASE, WriterLease, book};
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let app = "lease-unheld";
+        let id = InstanceId(format!("default__{app}-0"));
+        remove_test_network(&id);
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        let (grill, mut spec) = image_app(
+            tmp.path(),
+            &id,
+            &format!(
+                "image = \"{}\"\ncommand = [\"/bin/sh\", \"-c\", \"while :; do sleep 0.1; done\", \"{app}-marker\"]",
+                crate::testkit::PINNED_TEST_WORKLOAD_IMAGE
+            ),
+        );
+        spec.writer_lease = true;
+        spec.linux.cgroups_path = Some(format!("/reliaburger/test-lease/{}", id.0));
+        let _kill = KillOnDrop {
+            grill: grill.clone(),
+            id: id.clone(),
+        };
+        grill.create(&id, &spec).await.unwrap();
+        let no_holder = |result: Result<(), GrillError>| {
+            matches!(result, Err(GrillError::NoLeaseHolder { .. }))
+        };
+        let lease = WriterLease {
+            epoch: 0,
+            expires_ns: crate::onion::lease::boot_clock_ns() + 60_000_000_000,
+            recovery_epoch: 0,
+        };
+        // Created, not started: no launcher is bound yet.
+        assert!(no_holder(
+            grill.renew_writer_lease(&id, lease).await.map(|_| ())
+        ));
+        assert!(no_holder(grill.revoke_writer_lease(&id).await));
+
+        // Started under a lease that runs out in 13 s: its owner stops it.
+        let replica = crate::moves::Replica {
+            app: crate::meat::types::AppId::new(app, "default"),
+            ordinal: 0,
+        };
+        let now = crate::onion::lease::boot_clock_ns();
+        book().place(&[(replica.clone(), 0)].into_iter().collect(), now);
+        let sent = (now + 13_000_000_000).saturating_sub(LEASE.as_nanos() as u64);
+        let expires = book().grant(&replica, 0, sent).unwrap().expires_ns;
+        grill.start(&id).await.unwrap();
+        assert!(!processes_marked(&format!("{app}-marker")).is_empty());
+        all_gone_before(&format!("{app}-marker"), expires).await;
+        // Its launcher retires once the owner has reaped the workload.
+        let retired = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if no_holder(grill.revoke_writer_lease(&id).await) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(
+            retired.is_ok(),
+            "the revoke never found the launcher retired"
+        );
+        assert!(no_holder(
+            grill.renew_writer_lease(&id, lease).await.map(|_| ())
+        ));
+    }
+
     /// Review of #3277: the guardian is itself a process something can
     /// kill. Its owner forks another at once, in the root cgroup, and the
     /// container still dies with the owner after that.

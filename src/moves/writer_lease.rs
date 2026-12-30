@@ -468,6 +468,15 @@ pub enum LeasePush {
         /// The replica.
         replica: Replica,
     },
+    /// Nothing to send: no leader renewed the replica's lease, and its
+    /// owner stops it now on its own (#3352). Bun logs it, so the stop
+    /// shows in its journal when it happens.
+    Lapsed {
+        /// The replica.
+        replica: Replica,
+        /// The lease that ran out.
+        lease: WriterLease,
+    },
 }
 
 /// Where the council places one replica, as the leader sees it.
@@ -1166,6 +1175,9 @@ struct BookEntry {
     /// poll has just taken away while its lease still runs: Bun asks for it
     /// once more, so that a failover's refusal still reaches its owner.
     placed: bool,
+    /// [`LeaseBook::take_lapsed`] has returned this lease's end (#3352).
+    /// A grant clears it.
+    lapse_noted: bool,
 }
 
 /// Bun's copy of its writer leases, in memory, for this Bun process.
@@ -1242,6 +1254,7 @@ impl LeaseBook {
                 epoch: *epoch,
                 lease: None,
                 placed: true,
+                lapse_noted: false,
             };
             let entry = entries.entry(replica.clone()).or_insert(fresh);
             if *epoch > entry.epoch {
@@ -1303,7 +1316,38 @@ impl LeaseBook {
             ..WriterLease::grant(entry.lease, epoch, sent_ns, LEASE)
         };
         entry.lease = Some(lease);
+        entry.lapse_noted = false;
         Some(lease)
+    }
+
+    /// The leases held here that no longer let their replica run at
+    /// `now_ns`, each once until a grant renews it: their owners stop
+    /// them now (#3352). A lease a refusal dropped isn't one of them.
+    pub fn take_lapsed(&self, now_ns: u64) -> Vec<LeasePush> {
+        let mut lapsed = Vec::new();
+        for (replica, entry) in self.entries().iter_mut() {
+            let Some(lease) = entry.lease else { continue };
+            if entry.lapse_noted || lease.allows(entry.epoch, now_ns, STOP_BUDGET) {
+                continue;
+            }
+            entry.lapse_noted = true;
+            lapsed.push(LeasePush::Lapsed {
+                replica: replica.clone(),
+                lease,
+            });
+        }
+        lapsed
+    }
+
+    /// When the next lease held here, not yet noted as lapsed, reaches the
+    /// moment its owner stops its replica, if any does.
+    pub fn next_stop_ns(&self) -> Option<u64> {
+        self.entries()
+            .values()
+            .filter(|entry| !entry.lapse_noted)
+            .filter_map(|entry| entry.lease)
+            .map(|lease| lease.expires_ns.saturating_sub(nanos(STOP_BUDGET)))
+            .min()
     }
 
     /// Drop `replica`'s lease: the leader said it's failing over. It stays
@@ -2331,6 +2375,54 @@ mod tests {
         assert!(!book.all_leased(0));
     }
 
+    /// #3352: a lease that runs out here with no renewal is noted once, at
+    /// the moment its owner starts to stop the replica, so Bun can log it
+    /// then and not when the link returns. A grant that renews it starts
+    /// the count again; a refusal's dropped lease is no lapse (the revoke
+    /// says so itself).
+    #[test]
+    fn a_lease_that_runs_out_unrenewed_is_noted_once_when_its_owner_stops() {
+        let book = LeaseBook::default();
+        book.place(&BTreeMap::from([(replica(0), 2)]), 0);
+        assert!(book.take_lapsed(0).is_empty());
+        let lease = book.grant(&replica(0), 2, 100 * SECOND).unwrap();
+        // The owner stops it STOP_BUDGET before expiry.
+        let stop_at = lease.expires_ns - nanos(STOP_BUDGET);
+        assert_eq!(book.next_stop_ns(), Some(stop_at));
+        assert!(book.take_lapsed(stop_at - 1).is_empty());
+        assert_eq!(
+            book.take_lapsed(stop_at),
+            vec![LeasePush::Lapsed {
+                replica: replica(0),
+                lease
+            }]
+        );
+        assert!(book.take_lapsed(stop_at + SECOND).is_empty());
+        assert_eq!(book.next_stop_ns(), None);
+        // A renewal that comes back later leases it again, and its own end
+        // is noted again.
+        let renewed = book.grant(&replica(0), 2, 200 * SECOND).unwrap();
+        let next_stop = renewed.expires_ns - nanos(STOP_BUDGET);
+        assert_eq!(book.next_stop_ns(), Some(next_stop));
+        assert!(book.take_lapsed(next_stop - 1).is_empty());
+        assert_eq!(book.take_lapsed(next_stop).len(), 1);
+        // A refused renewal drops the lease: nothing lapses then.
+        book.grant(&replica(0), 2, 300 * SECOND).unwrap();
+        book.apply(
+            &WriterRenewAnswer {
+                granted: Vec::new(),
+                refused: vec![WriterRefused {
+                    replica: replica(0),
+                    refusal: WriterRefusal::FailingOver,
+                }],
+                recovery_epoch: 0,
+            },
+            300 * SECOND,
+        );
+        assert!(book.take_lapsed(400 * SECOND).is_empty());
+        assert_eq!(book.next_stop_ns(), None);
+    }
+
     #[test]
     fn a_book_grants_only_the_placed_epoch_and_forgets_on_a_new_one() {
         let book = LeaseBook::default();
@@ -3348,6 +3440,8 @@ mod tests {
                             }
                         }
                         LeasePush::Revoke { .. } => owner.revoke(),
+                        // Nothing reaches the owner: it stops on its own.
+                        LeasePush::Lapsed { .. } => {}
                     }
                 }
             }

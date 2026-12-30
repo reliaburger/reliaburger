@@ -1708,6 +1708,159 @@ keeps its own old cuts for exactly as long as that first copy needs them.
 If it doesn't come back within two minutes, the leader hands the standby to
 another node, which seeds in full.
 
+### A home that's only cut off
+
+The QEMU rehearsal of this chapter's exit test pulled the link on a home and
+left it running. The failover went as planned: the standby took both apps
+within the minute. Then `relish wtf` called both apps critical. `crashloop`:
+`app ex-db/default restarted repeatedly … 8 restarts … run relish rollback
+ex-db`. Both were running healthy on their new home.
+
+The eight restarts were the old home's. Its lease ran out, its owner stopped
+the app, as it should, and Bun saw an exit. An exit means a restart, so Bun
+tried one, the lease book refused it (`default/ex-db-0 is standby-protected
+and has no writer lease to start under`), the runtime cleaned up, and the
+backoff came round again. Each try recorded a `restart` event, and `wtf`
+counts those. A rollback would have changed nothing
+([#3351](https://github.com/reliaburger/reliaburger/issues/3351)).
+
+A start the lease refuses isn't a crash, so it shouldn't look like one. We
+also didn't want the node to give up on the app: if the link comes back
+before the leader fails it over, the same node is still its home, and it
+has to start it the moment the lease is granted again. So `retry_restart`,
+the one place every restart goes through, now asks the lease book first:
+
+```rust
+let leased = instance
+    .oci_spec
+    .as_ref()
+    .is_some_and(|spec| spec.writer_lease);
+let refusal = leased.then(|| writer_lease_refusal(id)).flatten();
+let Some(refusal) = refusal else {
+    self.writer_lease_waits.remove(id);
+    return false;
+};
+let (app, namespace) = (instance.app_name.clone(), instance.namespace.clone());
+let created_at = instance.created_at;
+if self.writer_lease_waits.get(id) == Some(&created_at) {
+    return true;
+}
+```
+
+`leased.then(...)` gives an `Option<Option<String>>`: `None` if the app has
+no lease at all, `Some(None)` if the book would start it, `Some(Some(why))`
+if it wouldn't. `flatten` folds the two layers into one, since both kinds
+of `None` mean the same thing here: go ahead. The instance stays `Stopped`
+with its restart still owed, so the next tick asks again, and a lookup in
+an in-memory book costs nothing. Nothing is counted, so `relish apps` shows
+no restarts and `wtf` sees no `restart` events.
+
+`writer_lease_waits` is a `HashMap` from the instance to when it was
+created, and that's what makes "record it once" one `if`. The first wait
+logs `waits for a writer lease to start again` and records one `stop`
+event with a new decision, `restart.awaits_writer_lease`, so `relish agent
+explain` can say what it means. Every later tick returns quietly. The
+entry goes when the book allows the start, and that start is a real
+restart, counted as one.
+
+The first version kept a `HashSet` of names. The review of that version
+pointed out the hole: an instance retired mid-wait leaves its name behind,
+and a later instance under the same name, the replica placed here again
+and cut off again, would wait in silence. Keyed by name and creation time,
+a note belongs to one instance. Before a new note goes in, notes whose
+instance has gone go out, so the map can't grow without bound.
+
+We thought about a `wtf` finding of its own for a node holding such a wait,
+and didn't write one. While the node is cut off, `wtf` can't reach it to
+ask; once the link is back, the leader's "failed over" answer retires the
+instance there. By the time `wtf` could see the wait, it's over.
+
+The rehearsal's second complaint was the old home's journal
+([#3352](https://github.com/reliaburger/reliaburger/issues/3352)). Its last
+line was from 22:43:55; the next, at 22:48:16, when the link came back.
+The owner had stopped the app on time and said so, in `owner.log` beside the
+workload, where nobody reading `journalctl` would look. Bun knew too: its
+lease book holds every expiry. Nothing in Bun looked, because the only
+thing that ever pushed a lease to an owner was a leader's answer, and a
+cut-off node gets none.
+
+So the book learned to say when a lease has run out unrenewed.
+`take_lapsed` returns each lease that no longer lets its replica run, once,
+and a grant clears the mark. The renewal loop calls it after every attempt,
+answered or not, and hands the result to the agent with the other pushes as
+a third kind, `LeasePush::Lapsed`, which reaches no owner: the agent logs
+`writer lease on default__ex-db-0 runs out in 10 s and no leader has renewed
+it, so its owner stops it now` and records a `stop` event. To log it on
+time, `next_renewal` never sleeps past the next lease's stop moment, and the
+loop hands the lapses to the agent *before* it asks the leader. On a cut-off
+node that request waits out its timeout; the first version asked first, and
+the review caught that the line then lagged the stop by the timeout. Now
+the line lands within a second of the owner's own.
+
+Recording the event meant `push_writer_leases` had to `.await` the event
+store's lock, so it became an `async fn`, and its one caller, the command
+handler, gained an `.await`. Rust makes that ripple visible: calling an
+`async fn` without `.await` builds a future and drops it, and the compiler
+warns that the future is unused.
+
+The same journal had a stray line after each stop: `container … state
+unavailable: the runtime role has no bound command`. That was the leader's
+revoke, when the link came back, going to an instance whose workload had
+already exited. The rehearsal saw the line once at a start too: an
+extension that reached a container between its create and its start, before
+its launcher was bound. Both are harmless. A start takes its lease from the
+book, and an exited workload has nothing left to fence.
+
+We could have stopped pushing to instances in those states, but the state
+Bun holds lags the owner's: an instance still `Starting` in the supervisor
+may already have an owner that needs its extension. So every instance still
+gets the push, and the runtime says what it found. `role_writer_lease` now
+returns `io::Result<Option<u64>>`: `None` when no launcher is bound, or when
+the push failed and the launcher's state turns out to be `Prepared`,
+`Cancelled` or `Retired`. Only a failed push pays for that state request,
+so a normal renewal still costs one request. The runc grill turns `None`
+into a new error variant, `GrillError::NoLeaseHolder`, and the agent's
+`push_outcome` logs nothing for it.
+
+Why a variant and not a check on the message? The message is for people,
+and the next person to reword it would silently bring the noise back. A
+variant is part of the type: `match` sees it, and if someone removes it,
+the agent's code stops compiling.
+
+Quiet has a cost, though, and the review named it. A start reads its lease
+from the book, then binds and starts the launcher. A failover's revoke that
+clears the book in that gap finds the launcher `Prepared`, which now means
+"nothing to do", and the container starts under the old lease and runs
+until that runs out. We could have made a revoke that finds `Prepared` log
+loudly, but a log line fences nothing. Instead the runc start reads the
+book again once the launcher runs. If the book no longer grants the lease,
+`confirm_writer_lease` ends the launcher's lease at once, the owner kills
+the container, and the start fails saying why. The order makes it sound: the
+revoke cleared the book before it found the launcher `Prepared`, and the
+second read comes after the launcher started, so it can't miss the change.
+The failed start then takes the path above: no lease, so the instance waits.
+
+The tests: `a_start_the_writer_lease_refuses_waits_and_is_no_restart`
+exits a leased instance with no lease in the book, drives the restart loop
+three times, and checks no restart was counted or recorded and one
+`restart.awaits_writer_lease` event was; then it grants the lease and
+checks the instance runs, after one restart.
+`a_writer_lease_that_runs_out_is_recorded_when_it_does` pushes a lapse and
+checks the `stop` event. In the book,
+`a_lease_that_runs_out_unrenewed_is_noted_once_when_its_owner_stops` pins
+the once-per-lease rule, and in the renewal loop
+`a_lease_that_runs_out_cut_off_is_reported_once` and
+`the_next_renewal_comes_by_the_next_stop` pin the timing.
+`a_push_to_no_lease_holder_logs_nothing` checks the agent stays quiet, and
+`runc_lease_push_with_no_running_launcher_is_no_lease_holder`, under `make
+test-linux`, pushes to a real container before its start and after its
+lease stopped it. The review's fixes have theirs:
+`a_wait_for_the_writer_lease_is_recorded_despite_an_earlier_instances_note`,
+`a_lapse_is_reported_before_a_leader_that_never_answers` (a leader that
+never answers, and the lapse still arrives within a second), and
+`runc_lease_revoked_as_the_container_started_stops_it`, which clears the
+book under a running container and checks the second read stops it.
+
 ### By hand
 
 `relish volumes failover db --yes` is the same `commit`, with the

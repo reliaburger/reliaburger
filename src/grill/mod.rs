@@ -340,6 +340,13 @@ pub enum GrillError {
         instance: InstanceId,
         reason: String,
     },
+
+    /// No command of the instance holds a writer lease to extend or end
+    /// (#3352): its start hasn't reached its owner yet, and takes its lease
+    /// from Bun's book when it does, or its workload has already exited.
+    /// Nothing runs under a lease, so there is nothing to do.
+    #[error("container {instance} runs nothing under a writer lease")]
+    NoLeaseHolder { instance: InstanceId },
 }
 
 crate::error_chain::cause_from!(
