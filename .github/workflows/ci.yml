@@ -12,7 +12,8 @@ on:
     # train run everything.
     branches: [main, "codex/**", "fix/**", "release-*"]
     # labeled lets a `full-ci` label start the heavy suites on any PR (on a
-    # PR into a train, everything but portable macOS). closed starts a
+    # PR into a train, everything but portable macOS, which only a `macos`
+    # label adds there). closed starts a
     # no-op run in the PR's concurrency group, which cancels the run still
     # working on the closed (or merged) PR; every other job skips it.
     # A draft runs only the cheap set (lint, CI policy, select jobs), so
@@ -1265,7 +1266,8 @@ jobs:
     # portable suite took a 66-minute median here; relish alone took 31 from
     # a cold cache (#1699). It's one job, not three shards that each compiled
     # the same suite (plan 2026-11-06, F1). scripts/release/ci_reuse.py waits
-    # for this job by name. The merge queue doesn't run it (select-jobs.sh);
+    # for this job by name. The merge queue doesn't run it, nor does a PR
+    # into a train without the macos label (select-jobs.sh);
     # macos-nightly.yml runs the same lint and tests on the newest train.
     name: portable macOS
     needs: changes
