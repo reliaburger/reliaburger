@@ -6342,6 +6342,17 @@
           ]
         },
         {
+          "id": "issue-3352-reliaburger-grill-runc-tests-runc_lease_push_with_no_running_launcher_is_no_lease_holder",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_lease_push_with_no_running_launcher_is_no_lease_holder",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_keeps_its_fence_when_its_guardian_dies",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies",
