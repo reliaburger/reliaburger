@@ -2517,6 +2517,37 @@ mod tests {
         );
     }
 
+    /// Review of #3358: a failover's revoke can clear the book after a
+    /// start read its lease, and reach the launcher before it runs, where
+    /// no owner hears it. The start reads the book again once the launcher
+    /// runs, and ends the lease then: the container stops at once.
+    #[tokio::test]
+    #[ignore = "requires rootful runc, a pinned OCI image (local test mirror or registry access), and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+    async fn runc_lease_revoked_as_the_container_started_stops_it() {
+        assert!(runc_tests_enabled(), "set RELIABURGER_RUNC_TESTS=1");
+        assert!(nix::unistd::geteuid().is_root(), "rootful runc needs root");
+        let tmp = tempfile::tempdir().unwrap();
+        let app = "lease-raced";
+        let (grill, id, expires, _kill) =
+            start_leased_container(tmp.path(), app, "while :; do sleep 0.1; done", 50).await;
+        let _network_cleanup = TestNetworkCleanup(vec![id.clone()]);
+        // Still granted: nothing changes.
+        grill.owned_confirm_writer_lease(&id).await.unwrap();
+        assert!(!processes_marked(&format!("{app}-marker")).is_empty());
+        // The revoke that raced the start cleared the book.
+        crate::moves::writer_lease::book().revoke(&crate::moves::Replica {
+            app: crate::meat::types::AppId::new(app, "default"),
+            ordinal: 0,
+        });
+        let refused = grill
+            .owned_confirm_writer_lease(&id)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("ended as it started"), "{refused}");
+        all_gone_before(&format!("{app}-marker"), expires).await;
+    }
+
     /// #3352: a lease push that finds no launcher running under the lease
     /// is `NoLeaseHolder`, which Bun doesn't log: before the container's
     /// start (an extension arriving between create and start, which takes

@@ -1682,7 +1682,8 @@ let Some(refusal) = refusal else {
     return false;
 };
 let (app, namespace) = (instance.app_name.clone(), instance.namespace.clone());
-if !self.writer_lease_waits.insert(id.clone()) {
+let created_at = instance.created_at;
+if self.writer_lease_waits.get(id) == Some(&created_at) {
     return true;
 }
 ```
@@ -1695,13 +1696,20 @@ with its restart still owed, so the next tick asks again, and a lookup in
 an in-memory book costs nothing. Nothing is counted, so `relish apps` shows
 no restarts and `wtf` sees no `restart` events.
 
-`HashSet::insert` returns `true` only when the value wasn't there already,
-which makes "record it once" one `if`. The first wait logs `waits for a
-writer lease to start again` and records one `stop` event with a new
-decision, `restart.awaits_writer_lease`, so `relish agent explain` can say
-what it means. Every later tick returns quietly. The set entry goes when
-the book allows the start, and that start is a real restart, counted as
-one.
+`writer_lease_waits` is a `HashMap` from the instance to when it was
+created, and that's what makes "record it once" one `if`. The first wait
+logs `waits for a writer lease to start again` and records one `stop`
+event with a new decision, `restart.awaits_writer_lease`, so `relish agent
+explain` can say what it means. Every later tick returns quietly. The
+entry goes when the book allows the start, and that start is a real
+restart, counted as one.
+
+The first version kept a `HashSet` of names. The review of that version
+pointed out the hole: an instance retired mid-wait leaves its name behind,
+and a later instance under the same name, the replica placed here again
+and cut off again, would wait in silence. Keyed by name and creation time,
+a note belongs to one instance. Before a new note goes in, notes whose
+instance has gone go out, so the map can't grow without bound.
 
 We thought about a `wtf` finding of its own for a node holding such a wait,
 and didn't write one. While the node is cut off, `wtf` can't reach it to
@@ -1724,8 +1732,11 @@ answered or not, and hands the result to the agent with the other pushes as
 a third kind, `LeasePush::Lapsed`, which reaches no owner: the agent logs
 `writer lease on default__ex-db-0 runs out in 10 s and no leader has renewed
 it, so its owner stops it now` and records a `stop` event. To log it on
-time, `next_renewal` never sleeps past the next lease's stop moment, so the
-line lands within a second of the owner's own.
+time, `next_renewal` never sleeps past the next lease's stop moment, and the
+loop hands the lapses to the agent *before* it asks the leader. On a cut-off
+node that request waits out its timeout; the first version asked first, and
+the review caught that the line then lagged the stop by the timeout. Now
+the line lands within a second of the owner's own.
 
 Recording the event meant `push_writer_leases` had to `.await` the event
 store's lock, so it became an `async fn`, and its one caller, the command
@@ -1757,6 +1768,19 @@ and the next person to reword it would silently bring the noise back. A
 variant is part of the type: `match` sees it, and if someone removes it,
 the agent's code stops compiling.
 
+Quiet has a cost, though, and the review named it. A start reads its lease
+from the book, then binds and starts the launcher. A failover's revoke that
+clears the book in that gap finds the launcher `Prepared`, which now means
+"nothing to do", and the container starts under the old lease and runs
+until that runs out. We could have made a revoke that finds `Prepared` log
+loudly, but a log line fences nothing. Instead the runc start reads the
+book again once the launcher runs. If the book no longer grants the lease,
+`confirm_writer_lease` ends the launcher's lease at once, the owner kills
+the container, and the start fails saying why. The order makes it sound: the
+revoke cleared the book before it found the launcher `Prepared`, and the
+second read comes after the launcher started, so it can't miss the change.
+The failed start then takes the path above: no lease, so the instance waits.
+
 The tests: `a_start_the_writer_lease_refuses_waits_and_is_no_restart`
 exits a leased instance with no lease in the book, drives the restart loop
 three times, and checks no restart was counted or recorded and one
@@ -1771,7 +1795,12 @@ the once-per-lease rule, and in the renewal loop
 `a_push_to_no_lease_holder_logs_nothing` checks the agent stays quiet, and
 `runc_lease_push_with_no_running_launcher_is_no_lease_holder`, under `make
 test-linux`, pushes to a real container before its start and after its
-lease stopped it.
+lease stopped it. The review's fixes have theirs:
+`a_wait_for_the_writer_lease_is_recorded_despite_an_earlier_instances_note`,
+`a_lapse_is_reported_before_a_leader_that_never_answers` (a leader that
+never answers, and the lapse still arrives within a second), and
+`runc_lease_revoked_as_the_container_started_stops_it`, which clears the
+book under a running container and checks the second read stops it.
 
 ### By hand
 

@@ -6342,6 +6342,17 @@
           ]
         },
         {
+          "id": "issue-3352-reliaburger-grill-runc-tests-runc_lease_revoked_as_the_container_started_stops_it",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_lease_revoked_as_the_container_started_stops_it",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
           "id": "issue-3352-reliaburger-grill-runc-tests-runc_lease_push_with_no_running_launcher_is_no_lease_holder",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_lease_push_with_no_running_launcher_is_no_lease_holder",

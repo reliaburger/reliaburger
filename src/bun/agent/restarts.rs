@@ -1213,12 +1213,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return false;
         };
         let (app, namespace) = (instance.app_name.clone(), instance.namespace.clone());
-        if !self.writer_lease_waits.insert(id.clone()) {
+        let created_at = instance.created_at;
+        if self.writer_lease_waits.get(id) == Some(&created_at) {
             return true;
         }
+        // Notes of instances gone since, retired mid-wait, go first.
         let supervisor = &self.supervisor;
-        self.writer_lease_waits
-            .retain(|waiting| supervisor.get_instance(waiting).is_some());
+        self.writer_lease_waits.retain(|waiting, created| {
+            supervisor
+                .get_instance(waiting)
+                .is_some_and(|instance| instance.created_at == *created)
+        });
+        self.writer_lease_waits.insert(id.clone(), created_at);
         crate::diag!("bun: {id} waits for a writer lease to start again: {refusal} (#3351)");
         let decision = crate::bun::decisions::Decision::new("restart.awaits_writer_lease")
             .with("instance", &id.0)

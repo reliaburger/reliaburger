@@ -231,6 +231,17 @@ pub async fn run_writer_lease_renewals<L: RenewalLink>(
         }
     }
     loop {
+        // A lapse goes out before the leader is asked: cut off, that
+        // request waits out its timeout, and the lapse would wait with it.
+        let lapsed = book().take_lapsed(boot_clock_ns());
+        if !lapsed.is_empty()
+            && cmd_tx
+                .send(AgentCommand::PushWriterLeases { pushes: lapsed })
+                .await
+                .is_err()
+        {
+            return;
+        }
         let pushes = renew_once(&link, book(), Some(&record), &node_name).await;
         if !pushes.is_empty()
             && cmd_tx
@@ -375,6 +386,53 @@ mod tests {
             }]
         );
         assert!(renew_once(&silent, &book, None, "n1").await.is_empty());
+    }
+
+    /// A leader that never answers: a node cut off, whose requests wait
+    /// for their timeout.
+    struct Unanswered;
+
+    impl RenewalLink for Unanswered {
+        async fn renew(&self, _: WriterRenewRequest) -> Option<WriterRenewAnswer> {
+            std::future::pending().await
+        }
+    }
+
+    /// Review of #3358: on a cut-off node every request to the leader
+    /// waits out its timeout. The lapse is reported before the request, so
+    /// it lands when the owner stops the app, not a timeout later.
+    #[tokio::test]
+    async fn a_lapse_is_reported_before_a_leader_that_never_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let record = record_in(directory.path(), BOOT);
+        book().place(&BTreeMap::from([(replica(), 0)]), boot_clock_ns());
+        let long_ago = boot_clock_ns().saturating_sub(nanos(LEASE - STOP_BUDGET) + 1_000_000_000);
+        let lease = book().grant(&replica(), 0, long_ago).unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let shutdown = CancellationToken::new();
+        let renewals = tokio::spawn(run_writer_lease_renewals(
+            Unanswered,
+            record,
+            "n1".into(),
+            cmd_tx,
+            shutdown.clone(),
+        ));
+        let command = tokio::time::timeout(Duration::from_secs(1), cmd_rx.recv())
+            .await
+            .expect("the lapse waited for the leader")
+            .unwrap();
+        let AgentCommand::PushWriterLeases { pushes } = command else {
+            panic!("expected pushes");
+        };
+        assert_eq!(
+            pushes,
+            vec![LeasePush::Lapsed {
+                replica: replica(),
+                lease
+            }]
+        );
+        shutdown.cancel();
+        renewals.abort();
     }
 
     /// #3352: the next renewal comes by the moment the owner stops a

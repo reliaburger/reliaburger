@@ -9113,6 +9113,42 @@ async fn a_start_the_writer_lease_refuses_waits_and_is_no_restart() {
     agent.stop_app("web", "default").await.unwrap();
 }
 
+/// Review of #3358: an instance retired while it waited for its lease
+/// leaves its note behind. A later instance under the same name (the
+/// replica placed here again, then cut off again) waits too, and that wait
+/// must be recorded, not hidden behind the old note.
+#[tokio::test]
+async fn a_wait_for_the_writer_lease_is_recorded_despite_an_earlier_instances_note() {
+    let (mut agent, _, _, grill) = test_agent_with_grill();
+    let events = Arc::new(tokio::sync::RwLock::new(
+        crate::bun::events::EventStore::new(),
+    ));
+    agent.set_event_store(Arc::clone(&events));
+    expect_complete(&drain_deploy(&mut agent, basic_config()).await);
+    let id = agent.supervisor.list_instances()[0].id.clone();
+    let instance = agent.supervisor.get_instance_mut(&id).unwrap();
+    instance.oci_spec.as_mut().unwrap().writer_lease = true;
+    // The note an earlier instance of the same name left when it was
+    // retired mid-wait.
+    let earlier = instance.created_at - std::time::Duration::from_secs(60);
+    agent.writer_lease_waits.insert(id.clone(), earlier);
+    grill.set_state(&id, ContainerState::Stopped);
+    agent.check_apps().await;
+    agent.drive_pending_restarts_to_completion().await;
+    agent.drive_pending_restarts_to_completion().await;
+    let waits = events
+        .read()
+        .await
+        .recent(100, None, None)
+        .iter()
+        .filter(|event| {
+            event.details.get("rule").map(String::as_str) == Some("restart.awaits_writer_lease")
+        })
+        .count();
+    assert_eq!(waits, 1);
+    agent.stop_app("web", "default").await.unwrap();
+}
+
 /// #3352: when a cut-off home's writer lease runs out, its owner stops the
 /// app on its own, and Bun says so then, in its log and on the timeline,
 /// not when the link comes back.
