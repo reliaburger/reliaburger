@@ -485,6 +485,9 @@ fn run_locked_owner(
         Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(&socket_path)?;
+    let _bound = BoundSocket {
+        path: socket_path.clone(),
+    };
     listener.set_nonblocking(true)?;
     let log = |suffix: &str| -> io::Result<File> {
         OpenOptions::new()
@@ -1117,6 +1120,33 @@ fn remove_finished_helper(directory: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(directory) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+/// The control socket an owner has bound. Dropping it removes the socket
+/// and its private directory, so an owner that stops on an error, not only
+/// one that retires, leaves nothing in `/tmp`: a dead owner's socket answers
+/// nobody, and a test's launch directory, gone with its `TempDir`, left no
+/// record for recovery to tidy from (#3039). Only a SIGKILL skips it, and
+/// Bun's recovery removes that one when it retires the launch.
+///
+/// A client that connects as the owner exits now sees `NotFound` where it
+/// saw `ConnectionRefused` for the moment between the owner's exit and
+/// this removal. Both say the owner is gone; `NotFound` is the answer
+/// retirement always gave, and the only difference is that a request
+/// doesn't ask a dead owner again (`dropped_connection` retries refusals).
+struct BoundSocket {
+    path: PathBuf,
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if validate_socket_directory(parent).is_ok() && remove_socket(&self.path).is_ok() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 }
 
