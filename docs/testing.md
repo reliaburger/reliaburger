@@ -2766,12 +2766,17 @@ Homebrew's Python 3.13 on the Studio took 35 seconds over every lookup of
 has `HTTPServer` and `ThreadingHTTPServer` subclasses that name the server
 after its address instead, and runs as a drop-in for `python3 -m http.server`
 with the same arguments. `job_soak.py` and `soak_alert_receiver.py` are
-copied alone into the soak's guests, so each overrides `server_bind` itself.
+copied alone into the soak's guests, and the hardware lab's
+[`stall-server.py`](../image/lab/hardware/stall-server.py) runs under
+`python3 -I`, which can't import a sibling directory's module, so each of
+those three overrides `server_bind` itself.
 
 [`test_no_lookup_http.py`](../scripts/release/test_no_lookup_http.py), in
 `make test-ci-scripts`, makes `socket.getfqdn` raise while each server binds
-and serves, and fails when anything under `scripts/`, `image/tests/`, the
-`Makefile` or the workflows starts a standard-library server.
+and serves, and fails when anything under `scripts/`, `image/tests/`,
+`image/lab/`, the `Makefile` or the workflows starts a standard-library
+server. The one exception is the lab VM's cloud-init, which serves files
+from the Ubuntu guest's own `python3`.
 [`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py) fails
 in about a second when the `python3` running it takes longer than that to
 name 127.0.0.1 or ::1; the process-runtime lane runs it first
