@@ -100,6 +100,13 @@ Fixes and hardening update the existing chapter for that subsystem; they don't g
 
 The work runs as a factory line (maintainer, 6 November 2026). The Mac Studio is there only for this project: keep it at full load with builds, tests, soaks and parallel agents. The laptop session stays busy too, with what its smaller hardware can do. Whenever a piece of work finishes, start the next one that's ready; never sit idle. Independent issues run as parallel agents, each in its own worktree with its own `CARGO_TARGET_DIR`. The one exception is a release gate's soaks, which need a quiet Studio ([docs/releasing.md](docs/releasing.md)); fill that time with reviews, docs, planning and the laptop's work.
 
+The Studio's load average from 6 November to 30 December 2026 had a median of 5 on its 18 cores. It was in the 18–36 target 3% of the time: the train waited on GitHub CI while the Studio sat idle. These are the defaults (maintainer, 30 December 2026):
+
+- **Don't wait on CI to learn what local runs can tell you.** When a PR is pushed, run its gated suites on the Studio at once, in parallel with CI: `make test-cluster`, and `make test-linux` (plus `test-rootless-runc` for runtime code) in Lima VMs. A failure found locally is fixed before CI reports it, and CI confirms rather than discovers.
+- **Work ahead of the train.** While one release's PRs wait on CI or the merge queue, run agents on the next release's ready issues, on branches that wait for its train. Keep agents running while the load is under about 18, within the limits under [Running Agents in Parallel](#running-agents-in-parallel).
+- **Fill idle hours with long runs,** outside a gate's quiet window: fuzzing, mutation testing, the agent benchmark, longer soaks of the train tip and the power-cut endurance runs. Each one stops when a gate starts.
+- **Read utilisation from data.** `rb-wt/tools/util-sampler.sh` (a launchd job on the Studio) writes load, memory and process counts each minute to `rb-wt/util/YYYY-MM.csv`. A utilisation check reads the last hours from there, not one `uptime`.
+
 ## Quality Standards
 
 - **Working**: Every feature must actually work, not just compile. If it's in the code, it's tested.
