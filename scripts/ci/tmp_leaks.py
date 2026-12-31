@@ -18,14 +18,21 @@ in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to the caller's own
 temporary directory.
 
 Exit status: the command's own when it failed, else 1 on a leak, else 0.
+SIGTERM, SIGHUP and SIGINT stop the command and still remove the directory
+(exit 128 + the signal). A guard killed outright can't: beside its
+directory it holds a lock on `<directory>.guard`, and the next guard in the
+same parent removes any directory whose lock nobody holds. It never touches
+a directory without that lock file, so nothing else in a shared /tmp.
 
 macOS never cleans $TMPDIR short of a reboot, and leaks from a few weeks of
 `make ci` grew to about 275,000 entries and 45 GB on the Studio.
 """
 import collections
+import fcntl
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -86,6 +93,69 @@ def remove(root):
     shutil.rmtree(root, ignore_errors=True)
 
 
+LOCK_SUFFIX = ".guard"
+
+
+class Stopped(Exception):
+    """A signal asked the guard to stop: end the command, then clean up."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def stop(signum, _frame):
+    raise Stopped(signum)
+
+
+def hold_lock(root):
+    """Lock `<root>.guard` for as long as this guard runs.
+
+    The file is made and locked under a private name, then renamed, so no
+    other guard ever sees it unlocked while this one lives.
+    """
+    making = f"{root}{LOCK_SUFFIX}.{os.getpid()}"
+    lock = open(making, "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    os.rename(making, root + LOCK_SUFFIX)
+    return lock
+
+
+def sweep(parent):
+    """Remove the directories of guards that died without cleaning up.
+
+    A lock file whose lock this guard can take belongs to no running guard.
+    """
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        return
+    for name in names:
+        if not (name.startswith("rb-") and name.endswith(LOCK_SUFFIX)):
+            continue
+        path = os.path.join(parent, name)
+        try:
+            if os.lstat(path).st_uid != os.geteuid():
+                continue
+            lock = open(path, "r+")
+        except OSError:
+            continue
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            root = path[:-len(LOCK_SUFFIX)]
+            if os.path.isdir(root) and not os.path.islink(root):
+                print(f"tmp_leaks: removing {root}, left by a guard that was killed", file=sys.stderr)
+                remove(root)
+            if not os.path.exists(root):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
 def main(argv):
     keep, sticky, parent, root_file = False, False, None, None
     while argv and argv[0] != "--":
@@ -109,7 +179,12 @@ def main(argv):
     # A short name: tests put Unix sockets under $TMPDIR, which macOS caps
     # at 104 bytes, and absolute temporary paths in 100-byte tar headers.
     # `--parent /tmp` shortens it further.
+    parent = parent or tempfile.gettempdir()
+    sweep(parent)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, stop)
     root = tempfile.mkdtemp(prefix="rb-", dir=parent)
+    lock = hold_lock(root)
     if sticky:
         os.chmod(root, stat.S_ISVTX | stat.S_IRWXU | stat.S_IRWXG | stat.S_IRWXO)
     if root_file is not None:
@@ -130,6 +205,12 @@ def main(argv):
         status = 127
     except KeyboardInterrupt:
         status = 130
+    except Stopped as stopped:
+        # subprocess.run has killed the command and waited for it.
+        status = 128 + stopped.signum
+    # A second signal mustn't cut the clean-up short.
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, signal.SIG_IGN)
 
     leftovers = sorted(os.listdir(root))
     if leftovers:
@@ -145,6 +226,12 @@ def main(argv):
             os.rmdir(root)
     else:
         remove(root)
+    # A directory kept for a look is the caller's now. One still there after
+    # the removal, because something wrote into it as it went, keeps its
+    # lock file, so the next guard's sweep tries again.
+    if keep or not os.path.exists(root):
+        os.unlink(root + LOCK_SUFFIX)
+    lock.close()
 
     if status != 0:
         return status

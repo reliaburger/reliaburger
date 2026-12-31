@@ -509,6 +509,16 @@ fn failed_terminal_persistence_does_not_publish_retirement() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(path.is_dir());
+    // Its control socket's directory is in /tmp, outside the launch's own
+    // directory, so an owner that exits on an error removes it itself: a
+    // dead owner's socket answers nobody, and nothing else ever removed it
+    // (#3039).
+    let socket_directory = owner.socket.parent().unwrap();
+    assert!(
+        !socket_directory.exists(),
+        "{} outlived its owner",
+        socket_directory.display()
+    );
     let last: serde_json::Value = serde_json::from_slice(
         &std::fs::read(owner.directory.path().join("last-confirmed.json")).unwrap(),
     )

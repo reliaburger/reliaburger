@@ -2,9 +2,11 @@
 from pathlib import Path
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -131,6 +133,84 @@ class TmpLeaksTests(unittest.TestCase):
         result = self.shell('ls -ld "$TMPDIR" | cut -c1-10')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "drwx------")
+
+    def start(self, script, extra=()):
+        env = {key: value for key, value in os.environ.items()
+               if key != "RELIABURGER_SHARED_TMPDIR"}
+        env["TMPDIR"] = str(self.parent)
+        named = self.parent / "named"
+        # Not a pipe: the suite's `sleep` would hold it open after the guard.
+        log = tempfile.TemporaryFile(mode="w+")
+        self.addCleanup(log.close)
+        guard = subprocess.Popen([sys.executable, str(SCRIPT), "--root-file", str(named), *extra,
+                                  "--", "sh", "-c", script],
+                                 env=env, stdout=subprocess.DEVNULL, stderr=log, text=True,
+                                 start_new_session=True)
+        guard.log = log
+        # The suite's `sleep` outlives a guard killed outright.
+        self.addCleanup(self.kill_group, guard)
+        deadline = time.monotonic() + 10
+        while not (named.exists() and named.read_text().strip()
+                   and (Path(named.read_text().strip()) / "started").exists()):
+            self.assertLess(time.monotonic(), deadline, "the suite never started")
+            time.sleep(0.02)
+        root = Path(named.read_text().strip())
+        named.unlink()
+        return guard, root
+
+    @staticmethod
+    def kill_group(guard):
+        try:
+            os.killpg(guard.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        guard.wait()
+
+    def test_a_guard_stopped_by_sigterm_or_sighup_still_removes_its_directory(self):
+        # An agent's tool timeout or a closed terminal ends `make` with
+        # SIGTERM or SIGHUP; the guard used to die on the spot and leave the
+        # suite's whole directory behind (#3039).
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                guard, root = self.start('mkdir "$TMPDIR/half-done"; touch "$TMPDIR/started"; sleep 60')
+                guard.send_signal(signum)
+                guard.wait(timeout=20)
+                guard.log.seek(0)
+                stderr = guard.log.read()
+                self.assertEqual(guard.returncode, 128 + signum, stderr)
+                self.assertFalse(root.exists(), stderr)
+                self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_the_next_guard_removes_what_a_killed_guard_left(self):
+        # SIGKILL can't be caught: the next guard in the same parent removes
+        # the directory of one whose lock nobody holds any more.
+        guard, root = self.start('mkdir "$TMPDIR/half-done"; touch "$TMPDIR/started"; sleep 60')
+        guard.kill()
+        guard.wait(timeout=10)
+        self.assertTrue((root / "half-done").is_dir())
+        result = self.shell("true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(root.exists())
+        self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_a_running_guards_directory_is_left_alone(self):
+        guard, root = self.start('touch "$TMPDIR/started"; sleep 60')
+        result = self.shell("true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((root / "started").exists())
+        guard.terminate()
+        guard.wait(timeout=20)
+        self.assertFalse(root.exists())
+
+    def test_directories_the_guard_did_not_make_are_left_alone(self):
+        # A guard removes only a directory it can prove a guard made: one
+        # with a lock file beside it. Nothing else in a shared /tmp.
+        stranger = self.parent / "rb-abcd1234"
+        stranger.mkdir()
+        (self.parent / "rb-unlocked.guard").write_text("")
+        result = self.shell("true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(stranger.is_dir())
 
     def test_a_missing_command_is_a_usage_error(self):
         result = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)

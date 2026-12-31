@@ -2639,6 +2639,25 @@ The usual causes, and their fixes:
   [`scripts/gym/module_tmp.py`](../scripts/gym/module_tmp.py), which points
   `tempfile` and `$TMPDIR` at one directory per test module and removes it,
   because the code they drive makes its own scratch directories too.
+- **A process owner's control socket.** Each owner listens on
+  `/tmp/rbp-<uid>-<nonce>/control.sock`, a short fixed path whatever
+  `$TMPDIR` says, so the guard never sees it. An owner removes the
+  directory when it retires, and since #3039 whenever else it exits, on an
+  error too (`BoundSocket` in `src/grill/process_owner.rs`). Only a
+  SIGKILL leaves one, and Bun's recovery removes that when it retires the
+  launch; a test that kills an owner outright and drops the launch's
+  directory removes the socket directory itself, as `Owner`'s `Drop` in
+  `tests/suite/process_owner.rs` does. Before that, `make test` left about
+  five a run, and the Studio's `/tmp` held 1,683 of them.
+
+A guard stopped by SIGTERM, SIGHUP or Ctrl-C (an agent's tool timing out,
+a closed terminal) stops the suite and still removes its directory, and
+exits with 128 plus the signal. One killed outright can't, so each guard
+holds a lock on `<directory>.guard` beside its directory, and every guard
+starts by removing the directories whose lock nobody holds. It touches
+nothing without such a lock file, so it never removes another tool's files
+in a shared `/tmp`. Before this, every interrupted `make test-cluster` left
+its whole directory in `/tmp`.
 
 A few things must be shared with other runs, at the same time or later, and
 so can't live in a private directory. The fixture scripts and installer

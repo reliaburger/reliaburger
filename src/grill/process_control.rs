@@ -3124,6 +3124,15 @@ mod tests {
             .mode(0o700)
             .create(socket.parent().unwrap())
             .unwrap();
+        // The socket's directory is in /tmp, not in `root`: remove it, or
+        // every run leaves one there (#3039).
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _socket_directory = RemoveOnDrop(socket.parent().unwrap().to_path_buf());
         let listener = UnixListener::bind(&socket).unwrap();
         // Accept, then hold the connection open without a word, for far
         // longer than the bound below: a request without a timeout waits
