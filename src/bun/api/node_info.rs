@@ -505,6 +505,7 @@ pub(super) async fn desired_apps_handler(
 pub(super) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
+    fencing: &crate::standby::failover::FencingMap,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
     let live_nodes = live.map_or(1, |live| live.len().max(1));
     let now_unix_secs = std::time::SystemTime::now()
@@ -599,6 +600,7 @@ pub(super) fn council_app_evidence(
                             desired,
                             app_id,
                             now_unix_secs.saturating_mul(1000),
+                            fencing,
                         );
                     standby
                 }),
@@ -676,7 +678,8 @@ pub(super) async fn gather_desired_apps(
             }
             None => None,
         };
-        council_app_evidence(&desired, live.as_ref())
+        let fencing = fencing_now(state);
+        council_app_evidence(&desired, live.as_ref(), &fencing)
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (response, receiver) = oneshot::channel();
@@ -693,6 +696,18 @@ pub(super) async fn gather_desired_apps(
         .map_err(|_| "desired-app query timed out".to_string())??
     };
     Ok(apps)
+}
+
+/// What this node's reports say of each node's fencing, now: empty
+/// without an aggregator (every node then reads as not reported yet).
+pub(super) fn fencing_now(state: &ApiState) -> crate::standby::failover::FencingMap {
+    let now = tokio::time::Instant::now();
+    state
+        .aggregated_rx
+        .as_ref()
+        .map_or_else(Default::default, |reports| {
+            crate::standby::failover::fencing_map(&reports.borrow(), now)
+        })
 }
 
 /// Ask the leader's API for its desired apps.

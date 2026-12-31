@@ -805,7 +805,7 @@ means, the numbers that decide it and the line of code that does (see
 | `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
 | `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one |
 | `failover-needs-recovery` | warning | An app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it |
-| `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node or a standby node that can't fence it) |
+| `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node, or a standby node that can't fence it or whose reports to the leader are overdue) |
 | `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
 | `volume-held-after-recovery` | critical | After a council recovery, a volume app isn't started on a home that doesn't hold its volume: `relish stop` it, then restore and apply it, or apply it to start it empty |
 | `volume-home-away` | critical | An app waits for the node holding its volume |

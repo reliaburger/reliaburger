@@ -1282,6 +1282,37 @@ fn a_standby_that_cant_fence_leaves_the_app_waiting() {
     assert!(reasons[0].contains("n2 can't stop the app"), "{reasons:?}");
 }
 
+/// Review of #3363: a standby that can't fence, or hasn't reported, is
+/// refused by `relish volumes failover` too, so the assessment doesn't
+/// offer the command.
+#[test]
+fn a_standby_that_cant_fence_or_hasnt_reported_isnt_offered_by_hand() {
+    for unheard in [false, true] {
+        let mut cluster = standby_nodes();
+        if unheard {
+            cluster.cache.remove_node(&NodeId::new("n2"));
+        } else {
+            let mut rootless = fencing("n2");
+            rootless.capabilities.writer_lease = false;
+            cluster.cache.set_node(rootless);
+        }
+        cluster.settled_db(STANDBY_DB, "n1", "n2");
+        let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
+        let reasons = waiting_reasons(&outcome);
+        assert!(
+            reasons.iter().any(|reason| reason.contains("n2")),
+            "{reasons:?}"
+        );
+        assert!(
+            matches!(
+                outcome.replacement,
+                Replacement::WaitsForVolume { by_hand: None, .. }
+            ),
+            "{outcome:?}"
+        );
+    }
+}
+
 /// #3305: the leader fails over only onto a standby gossip says is alive.
 #[test]
 fn a_standby_gossip_doesnt_list_alive_leaves_the_app_waiting() {
@@ -1710,6 +1741,7 @@ fn leader_fails_over(
     let fences = cache
         .get_node(&change.to)
         .map(|node| node.capabilities.writer_lease);
+    let fences = crate::standby::failover::TargetFencing::from_report(fences);
     if withheld(desired, &change, NOW_MS, fences).is_some() {
         return None;
     }

@@ -1140,17 +1140,18 @@ impl Exposure<'_> {
                 None,
             );
         }
-        let fences = view
-            .cache
-            .get_node(&change.to)
-            .map(|node| node.capabilities.writer_lease);
+        let fences = failover::TargetFencing::from_report(
+            view.cache
+                .get_node(&change.to)
+                .map(|node| node.capabilities.writer_lease),
+        );
         // As if the home died this moment: the copy's age is counted to
         // now, where the leader counts it to the home's last renewal.
-        let mut no_failover: Vec<String> =
-            failover::withheld_all(view.desired, &change, view.now_unix_ms, fences)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
+        let reasons = failover::withheld_all(view.desired, &change, view.now_unix_ms, fences);
+        // `relish volumes failover` refuses a standby that can't fence or
+        // hasn't said, so it isn't offered then (review of #3363).
+        let by_hand_possible = reasons.iter().all(failover::Withheld::by_hand_possible);
+        let mut no_failover: Vec<String> = reasons.iter().map(ToString::to_string).collect();
         if lost.contains(&change.to) || !view.members.alive.contains(&change.to) {
             no_failover.push(format!("{}, its standby, isn't alive in gossip", change.to));
         }
@@ -1167,7 +1168,7 @@ impl Exposure<'_> {
                 max_loss_secs: standby.max_loss.as_millis() / 1000,
             };
         }
-        let by_hand = committable.then(|| HandFailover {
+        let by_hand = (committable && by_hand_possible).then(|| HandFailover {
             onto: change.to.0.clone(),
             command: if self.app.namespace == "default" {
                 format!("relish volumes failover {}", self.app.name)

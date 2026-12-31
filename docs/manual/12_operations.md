@@ -1283,6 +1283,18 @@ the app over by itself once the report arrives
 failover by hand onto that node is refused until then, with "try again
 shortly".
 
+The wait has a limit: the report deadline (`[reporting_tree]
+stale_report_timeout_secs`, 30 seconds by default), counted from the
+leader's takeover or the node's joining. A standby node alive in gossip
+whose reports still haven't arrived by then (its Bun is stuck, or its path
+to the leader is blocked) is a fault, and the leader says so: `node-2
+hasn't reported to the leader (1m 35s past its deadline) ...; check its
+Bun`. The failover is still held back, automatic and by hand alike, since
+nobody knows whether node-2 could stop the app; `relish wtf` reports it as
+`failover-withheld` once the app is down, as it does a standby node that
+says it can't fence. Neither offers `relish volumes failover` then, since
+it would be refused.
+
 The failover is one council entry: the app moves to the standby at a new
 ownership epoch, a move record in `failover` mode records it (`relish move
 status` lists it, and it ends `completed` once the app runs healthy there),

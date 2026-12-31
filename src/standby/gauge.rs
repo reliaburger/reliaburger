@@ -146,6 +146,25 @@ fn written() -> std::sync::MutexGuard<'static, BTreeMap<String, HashSet<MetricKe
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Count `series` among what `node` last wrote, so each alerted one it
+/// doesn't write on its next tick ends on a 0. Bun passes the series of
+/// the alerts it restored as firing at startup: a node restarted after it
+/// stopped being an app's home would otherwise keep that app's
+/// `standby_stale` firing for ten evaluations (review of #3364).
+pub fn remember_written(node: &str, series: impl IntoIterator<Item = MetricKey>) {
+    let alerted: Vec<MetricKey> = series
+        .into_iter()
+        .filter(|key| ALERTED.contains(&key.name.0.as_str()))
+        .collect();
+    if alerted.is_empty() {
+        return;
+    }
+    written()
+        .entry(node.to_string())
+        .or_default()
+        .extend(alerted);
+}
+
 /// Store what the leader last said of the standbys `node` is the home of.
 pub fn record(node: &str, current: &[HomeStandby]) {
     homes().insert(node.to_string(), current.to_vec());
@@ -272,6 +291,40 @@ mod tests {
         let named = by_name(&switched);
         assert_eq!(named[RATIO_METRIC], 0.0);
         assert!(named.contains_key(SEEDING_METRIC));
+    }
+
+    /// Review of #3364: a node restarted with a `standby_stale` restored
+    /// as firing, for an app it's no longer the home of, ends the series
+    /// on a 0 at its first tick, so the alert resolves at once.
+    #[test]
+    fn a_restored_standby_alert_ends_on_zero_when_its_series_isnt_written() {
+        use crate::mayo::alert::AlertEvaluator;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alerts-firing.json");
+        // What the node saved before it restarted: a stale standby, and an
+        // alert no standby series answers for.
+        let saved = r#"{"alerts":[{"rule_name":"standby_stale","labels":{"app":"default/db"},"since_unix_secs":1},{"rule_name":"disk_high","labels":{},"since_unix_secs":1}]}"#;
+        std::fs::write(&path, saved).unwrap();
+        let mut after = AlertEvaluator::with_thresholds(&Default::default());
+        assert_eq!(after.restore_firing(&path), 2);
+        remember_written("gauge-test-restored", after.firing_series());
+        // Not the home any more: nothing recorded for it.
+        let first = samples("gauge-test-restored");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].key.name.0, RATIO_METRIC);
+        assert_eq!(first[0].value, 0.0);
+        let latest = first
+            .into_iter()
+            .map(|sample| (sample.key, sample.value))
+            .collect();
+        after.evaluate(&latest);
+        assert!(
+            after
+                .firing_alerts()
+                .iter()
+                .all(|alert| alert.rule_name != "standby_stale")
+        );
+        assert!(samples("gauge-test-restored").is_empty());
     }
 
     /// #3364: the old home's `standby_stale` resolves at the first

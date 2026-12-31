@@ -86,20 +86,35 @@ async fn node_api_full(
 ) -> std::net::SocketAddr {
     let mut reports = crate::reporting::aggregator::AggregatedState::default();
     for node in fencing {
-        reports.capabilities.insert(
-            NodeId::new(*node),
-            crate::reporting::types::NodeCapabilityReport {
-                node_id: NodeId::new(*node),
-                capabilities: crate::meat::cluster_state::NodeCapabilities {
-                    writer_lease: true,
-                    ..Default::default()
-                },
-                egress_enforcement: Vec::new(),
-                egress_degraded: false,
-                egress_affected_workloads: Vec::new(),
-            },
-        );
+        reports
+            .capabilities
+            .insert(NodeId::new(*node), writer_lease_report(node, true));
     }
+    node_api_reports(council, node_name, volumes_dir, reports, layers).await
+}
+
+/// `node`'s capability report, saying whether it can fence.
+fn writer_lease_report(node: &str, fences: bool) -> crate::reporting::types::NodeCapabilityReport {
+    crate::reporting::types::NodeCapabilityReport {
+        node_id: NodeId::new(node),
+        capabilities: crate::meat::cluster_state::NodeCapabilities {
+            writer_lease: fences,
+            ..Default::default()
+        },
+        egress_enforcement: Vec::new(),
+        egress_degraded: false,
+        egress_affected_workloads: Vec::new(),
+    }
+}
+
+/// A node's API whose aggregator holds `reports`.
+async fn node_api_reports(
+    council: &Arc<CouncilNode>,
+    node_name: &str,
+    volumes_dir: std::path::PathBuf,
+    reports: crate::reporting::aggregator::AggregatedState,
+    layers: impl FnOnce(axum::Router) -> axum::Router,
+) -> std::net::SocketAddr {
     let (reports_tx, reports_rx) = tokio::sync::watch::channel(reports);
     // Kept alive for the router's life: a dropped sender ends nothing a
     // test reads, but there's no reason to drop it early.
@@ -621,7 +636,7 @@ fn now_ms() -> u64 {
 
 /// The standby nodes the tests use, each reporting that it can stop an app
 /// whose workload owner dies (#3291).
-fn fences() -> std::collections::HashMap<NodeId, bool> {
+fn fences() -> crate::standby::failover::FencingMap {
     [
         "lr-standby-1",
         "lr-standby-2",
@@ -629,7 +644,12 @@ fn fences() -> std::collections::HashMap<NodeId, bool> {
         "lr-standby-4",
     ]
     .into_iter()
-    .map(|node| (NodeId::new(node), true))
+    .map(|node| {
+        (
+            NodeId::new(node),
+            crate::standby::failover::TargetFencing::Fences,
+        )
+    })
     .collect()
 }
 
@@ -648,7 +668,7 @@ async fn round_after_silence(
     home: &str,
     standby: &str,
     age_ms: u64,
-    fences: std::collections::HashMap<NodeId, bool>,
+    fences: crate::standby::failover::FencingMap,
     before: impl AsyncFnOnce(&CouncilNode),
 ) -> bool {
     use crate::mustard::state::NodeState;
@@ -717,8 +737,11 @@ async fn the_leader_leaves_a_cordoned_home_alone() {
 async fn the_leader_never_fails_over_onto_a_node_that_cannot_fence() {
     let none = std::collections::HashMap::new();
     assert!(!round_after_silence("lr-home-6", "lr-standby-4", 1_000, none, async |_| {}).await);
-    let refuses: std::collections::HashMap<NodeId, bool> =
-        [(NodeId::new("lr-standby-4"), false)].into();
+    let refuses: crate::standby::failover::FencingMap = [(
+        NodeId::new("lr-standby-4"),
+        crate::standby::failover::TargetFencing::CannotFence,
+    )]
+    .into();
     assert!(!round_after_silence("lr-home-7", "lr-standby-4", 1_000, refuses, async |_| {}).await);
 }
 
@@ -752,7 +775,11 @@ async fn a_fresh_leader_waits_for_the_standbys_report_and_never_advises_a_failov
     assert!(said.contains("hasn't reported yet"), "{said}");
     assert!(!said.contains("relish volumes failover"), "{said}");
     // The report arrives: the next round fails over by itself.
-    let heard: std::collections::HashMap<NodeId, bool> = [(NodeId::new(standby), true)].into();
+    let heard: crate::standby::failover::FencingMap = [(
+        NodeId::new(standby),
+        crate::standby::failover::TargetFencing::Fences,
+    )]
+    .into();
     crate::bun::failover::leader_round(&council, &home_dead, &heard, &quick(), &mut watch).await;
     assert_eq!(council.desired_state().await.moves.epoch(&replica), 1);
 }
@@ -876,6 +903,56 @@ async fn a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead() {
     tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
     let (status, body) = ask(leader).await;
     assert_eq!(status, 200, "{body}");
+}
+
+/// Review of #3363: by hand, a standby that says it can't fence is refused
+/// as one that can't, and one whose reports are overdue is refused with
+/// what to check, never with "try again shortly".
+#[tokio::test]
+async fn a_failover_by_hand_onto_a_node_that_cant_fence_or_is_silent_is_refused() {
+    use crate::mustard::state::NodeState;
+    let council = council_with_standby("fo-home-5", "fo-standby-5").await;
+    record_cut(&council, "fo-standby-5", 2, now_ms()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let roster = roster(&[
+        ("fo-home-5", NodeState::Dead),
+        ("fo-standby-5", NodeState::Alive),
+    ])
+    .await;
+    let mut cannot = crate::reporting::aggregator::AggregatedState::default();
+    cannot.capabilities.insert(
+        NodeId::new("fo-standby-5"),
+        writer_lease_report("fo-standby-5", false),
+    );
+    let mut silent = crate::reporting::aggregator::AggregatedState::default();
+    silent.stale_since.insert(
+        NodeId::new("fo-standby-5"),
+        tokio::time::Instant::now() - std::time::Duration::from_secs(90),
+    );
+    for (reports, words) in [
+        (cannot, "fo-standby-5 can't stop the app"),
+        (silent, "fo-standby-5 hasn't reported to the leader"),
+    ] {
+        let leader = node_api_reports(
+            &council,
+            "fo-leader-5",
+            dir.path().to_path_buf(),
+            reports,
+            {
+                let roster = roster.clone();
+                move |router| router.layer(axum::Extension(roster))
+            },
+        )
+        .await;
+        let (status, body) = post_json(
+            format!("http://{leader}/v1/volumes/failover"),
+            serde_json::json!({"app": "db", "namespace": "default", "yes": true}),
+        )
+        .await;
+        assert_eq!(status, 409, "{body}");
+        assert!(body.contains(words), "{words}: {body}");
+        assert!(!body.contains("try again shortly"), "{body}");
+    }
 }
 
 /// Re-check of #3292, M1: gossip forgets a dead member after a minute, so a

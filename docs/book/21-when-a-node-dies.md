@@ -1355,6 +1355,16 @@ goes from current to seeding ends its age ratio the same way. The age in
 seconds, which no rule reads, just stops: a 0 there would read as a copy
 taken this instant.
 
+The review of that fix asked what a restart does to it. Bun saves its
+firing alerts and restores them when it starts (#2478), so a resolve isn't
+lost while it's down. A former home restarted after the failover comes
+back with `standby_stale` firing and an empty record of what it wrote, so
+there's no series to end, and the alert lingers its ten evaluations again.
+`AlertEvaluator::firing_series` gives each firing alert's series (its
+rule's metric with its labels), and Bun hands them to
+`gauge::remember_written` at startup: the first tick then ends any it
+doesn't write.
+
 `relish wtf` gains a finding that isn't about standbys at all, but about
 apps without one. The whitepaper has promised since 0.1.0 that a volume app
 isn't lost with its node, and until now nothing said when that promise
@@ -1486,7 +1496,9 @@ isn't a copy of it.
 - `a_series_the_home_stops_writing_ends_on_zero_once` and
   `the_old_homes_stale_alert_resolves_once_it_isnt_the_home` are #3364's: a
   series the home stops writing ends on one 0, and the old home's firing
-  `standby_stale` resolves at the next evaluation, not five minutes later.
+  `standby_stale` resolves at the next evaluation, not five minutes later;
+  `a_restored_standby_alert_ends_on_zero_when_its_series_isnt_written`
+  does the same after a restart.
 - `the_leader_refuses_a_standby_by_what_the_nodes_report` applies a standby
   app through a real leader's API, once with no Btrfs node and once with one.
 - `copies_stay_until_another_node_holds_a_recorded_whole_cut` checks what
@@ -2010,6 +2022,32 @@ the "can't stop the app" a rootless node gets.
 arm, adding the variant made the compiler list every place that has to say
 something about it.
 
+The fix's review found the other side of "wait for the report": a wait with
+no end. A node alive in gossip whose reports never reach the leader (its
+Bun wedged, its API port blocked) would have been "not reported yet"
+forever, and the log would have promised "within seconds" for a day. So
+the `Option<bool>` became an enum of four, `TargetFencing`: `Fences`,
+`CannotFence`, `NotReportedYet` and `Overdue { overdue_secs }`. The
+aggregator already knew where the line was: `stale_since` gives each node
+that hasn't reported in this term a deadline, one report timeout after the
+leader started listening or the node joined, the same deadline the
+scheduler counts a silent node's grace from. `fencing_map` reads the capability
+reports and those deadlines into one map, copied out of the `watch` in a
+single statement, and every caller (the leader's round, the manual
+failover, the evidence `relish inspect` and `relish wtf` read) looks nodes
+up in it. Past the deadline the reason is `TargetReportOverdue`: "node-2
+hasn't reported to the leader (1m 35s past its deadline) ...; check its
+Bun". Still no failover, by itself or by hand.
+
+Two smaller things came out of the same review. `Withheld::by_hand_possible`
+says whether `relish volumes failover` would take the failover despite a
+reason; the fencing reasons are the ones it wouldn't, so neither the log
+line nor the resilience assessment offers the command when one of them
+holds. And the evidence `relish wtf` builds its `failover-withheld` finding
+from had passed `Some(true)` for fencing, a placeholder from before there
+was anything to pass, so a standby that couldn't fence never showed up
+there. It now passes the map, and leaves out only the short wait.
+
 ### What the tests check
 
 - `a_failover_activates_the_standbys_cut_in_one_entry` and its refusals
@@ -2042,8 +2080,14 @@ something about it.
   runs two rounds of a new leader that has no capability reports, checks it
   wrote nothing and logged a wait with no command in it, then hands it the
   report and checks the next round fails over;
-  `a_standby_not_heard_from_yet_is_a_wait_not_a_refusal` checks the two
-  variants' words.
+  `a_standby_not_heard_from_yet_is_a_wait_not_a_refusal`,
+  `a_standby_whose_reports_are_overdue_is_named_as_a_problem` and
+  `the_fencing_map_reads_reports_and_their_deadlines` check the reasons and
+  where they come from; `the_withheld_line_advises_a_failover_by_hand_only_when_one_would_work`,
+  `a_standby_that_cant_fence_or_hasnt_reported_isnt_offered_by_hand` and
+  `failover_evidence_names_a_standby_that_cant_fence` what each reader
+  says; and through the API
+  `a_failover_by_hand_onto_a_node_that_cant_fence_or_is_silent_is_refused`.
 - `standby::activate`'s tests crash it after each step with plain
   directories, and `a_pruned_cut_gives_way_to_a_newer_one_of_the_same_volume`
   checks the fallback and its refusal of another volume's cut, and `btrfs_failover_activates_the_received_cut_and_sends_back_against_it`
