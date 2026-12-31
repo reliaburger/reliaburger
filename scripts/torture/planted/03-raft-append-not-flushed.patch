@@ -5,6 +5,8 @@ Bug: A log append commits to redb without the fsync, then tells openraft the ent
 Expect: after a power cut that hits most of the council, a change answered with success is missing.
 Test: lib council::durable_log::tests::durable_log_round_trips_across_reopen
 Reason: assertion `left == right` failed
+Test: lib council::durable_log::tests::store_reopens_after_a_power_cut_while_redb_grew_the_file
+Reason: left: 0\s+right: 2
 Soak: scripts/release/qualify-power-cut-endurance.sh
 
 diff --git a/src/council/durable_log.rs b/src/council/durable_log.rs
