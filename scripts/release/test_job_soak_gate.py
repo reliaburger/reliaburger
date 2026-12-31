@@ -1087,6 +1087,8 @@ class ControllerExitStatus(unittest.TestCase):
             if status is not None: (evidence/"jobs/exit-status").write_text(f"{status}\n")
             script=("set -euo pipefail\n"+self.harness_functions("meta","meta_get","real_home_state","finish")
                     +"check() { return 0; }\n"
+                    # The torture history's functions, which write nothing without a log.
+                    +(self.release/"sustained/history.sh").read_text()
                     +'keep=true; vm=(); home=; real_before=$(real_home_state)\n'
                     # A pid that has exited and was never this shell's child.
                     +"jobs_pid=$(/bin/sh -c 'echo $$')\n"

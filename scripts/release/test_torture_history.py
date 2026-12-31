@@ -261,7 +261,7 @@ job_mark_fault() {{ :; }}; keep_host_logs() {{ :; }}; check() {{ :; }}; push_cur
 . {HERE}/sustained/history.sh
 . {HERE}/sustained/power.sh
 """
-        return subprocess.run(["bash", "-c", prelude + script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.run(["/bin/bash", "-c", prelude + script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def test_a_relish_command_keeps_its_output_and_status_and_is_recorded(self):
         result = self.shell(self.function("rel_on") + "\nstatus=3; rel_on 2 delete web || echo \"status $?\"")
