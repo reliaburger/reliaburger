@@ -189,14 +189,20 @@ pub async fn rehearse(
             RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
             other => other,
         })?;
+    let history = if options.archives.is_empty() {
+        super::commands::app_history(client, &options.app, &options.namespace).await?
+    } else {
+        super::commands::AppHistory::default()
+    };
     // `choose_archives` speaks for a restore; say it's the rehearsal.
-    let chosen = super::commands::choose_archives(listed, &options.archives, &declared).map_err(
-        |error| match error {
-            RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
-            other => other,
-        },
-    )?;
+    let chosen = super::commands::choose_archives(listed, &options.archives, &declared, &history)
+        .map_err(|error| match error {
+        RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
+        other => other,
+    })?;
+    chosen.report_skipped();
     let archives: Vec<RehearsedArchive> = chosen
+        .archives
         .into_iter()
         .map(|choice| RehearsedArchive {
             taken_at_unix_ms: taken.get(&choice.manifest).copied().unwrap_or_default(),

@@ -295,6 +295,12 @@
   },
   {
     "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_a_restore_takes_a_stopped_apps_last_snapshot",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_a_restore_takes_a_stopped_apps_last_snapshot"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
     "function": "btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
     "binary": "reliaburger",
     "test": "bun::snapshot_worker::tests::btrfs_sweep_uploads_the_volume_and_not_its_tombstone"

@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::app::AppSpec;
 use crate::council::term_contacts::TermContacts;
 use crate::meat::NodeId;
+use crate::meat::types::AppId;
 
 use super::node::ReplicaGrant;
 use super::types::Replica;
@@ -1443,6 +1444,20 @@ impl LeaseBook {
         self.entries()
             .retain(|replica, entry| entry.placed || !answered.contains(replica));
         pushes
+    }
+
+    /// Whether a replica of `app` placed here holds a lease that lets it
+    /// run at `now_ns`: what a scheduled snapshot of the app's volumes
+    /// needs, so that a home cut off from the cluster stops taking them
+    /// when it stops writing (#3367).
+    pub fn leases_app(&self, app: &AppId, now_ns: u64) -> bool {
+        self.entries().iter().any(|(replica, entry)| {
+            &replica.app == app
+                && entry.placed
+                && entry
+                    .lease
+                    .is_some_and(|lease| lease.allows(entry.epoch, now_ns, STOP_BUDGET))
+        })
     }
 
     /// Whether `replica` is protected and placed here.

@@ -1685,6 +1685,7 @@ async fn export_archive_of(
         7,
         Some(&uploader),
         std::time::SystemTime::UNIX_EPOCH,
+        &reliaburger::bun::snapshot_scope::SettledScope::Everything,
         &CancellationToken::new(),
     )
     .await;
@@ -1703,15 +1704,22 @@ async fn export_archive_of(
 /// a tombstone. #3350: the store also holds a newer archive of a tombstone
 /// (as an older build's schedule uploaded after a failover), and the
 /// restore, with no `--archive`, picks the archive of the volume the app
-/// declares, through `relish`'s own path.
+/// declares, through `relish`'s own path. #3367: a second restore, with
+/// a newer archive the old home took after it had handed the app on in
+/// the store, takes the new home's, even asked through the node that has no
+/// council seat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
-    let n1 = start_node("r1", base, vec![], &shutdown).await;
-    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let setup = || NodeSetup {
+        council_size_cap: Some(1),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("r1", base, vec![], &shutdown, None, setup()).await;
+    let n2 = start_node_with("r2", base + 4, vec![local(base)], &shutdown, None, setup()).await;
     let nodes = [&n1, &n2];
     let ready = wait_until(Duration::from_secs(30), || {
         nodes.iter().any(|n| *n.thinks_leader.borrow())
@@ -1857,6 +1865,66 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         std::fs::read(volume_on(target, "db").join("rows")).unwrap(),
         b"from the archive\n"
     );
+
+    // #3367: the old home, cut off, kept snapshotting after the restore
+    // handed the app on, and uploaded an archive once its link was back:
+    // newer than the new home's, and stale. A restore with no `--archive`
+    // takes the new home's.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    export_archive_of(
+        store.path(),
+        &home,
+        &seal,
+        "/data",
+        now + 600,
+        &[("rows", b"the old home's stale copy\n")],
+    )
+    .await;
+    let current = export_archive_of(
+        store.path(),
+        target,
+        &seal,
+        "/data",
+        now + 60,
+        &[("rows", b"the new home's\n")],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(15), n1.client.stop("db", "default"))
+        .await
+        .expect("stop did not hang")
+        .expect("stop succeeded");
+    let mut stopped = false;
+    for _ in 0..120 {
+        if nodes_with_live(&nodes, "db").await.is_empty() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(stopped, "db never stopped again");
+    let back = reliaburger::relish::commands::RestoreFromStore {
+        to: Some(home.as_str()),
+        ..request
+    };
+    // Asked through the node with no council seat, which knows of no move
+    // itself (#3367 review).
+    let seatless = nodes
+        .iter()
+        .find(|node| !*node.thinks_leader.borrow())
+        .expect("one of the two has no seat");
+    let record = reliaburger::relish::commands::restore_from_store(&seatless.client, &back)
+        .await
+        .expect("second restore accepted");
+    let restored: Vec<_> = record
+        .restore
+        .iter()
+        .flat_map(|source| &source.archives)
+        .map(|archive| archive.manifest.as_str())
+        .collect();
+    assert_eq!(restored, [current.as_str()], "{record:?}");
 
     shutdown.cancel();
     for n in nodes {

@@ -49,6 +49,7 @@ pub mod resident_code;
 pub mod restart;
 pub mod reusable_executor;
 pub mod runtime_threads;
+pub mod snapshot_scope;
 pub mod snapshot_worker;
 pub mod spec_read;
 pub mod standby;

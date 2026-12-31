@@ -2231,6 +2231,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             config.storage.volumes.clone(),
             config.storage.snapshots.clone(),
             node_name.clone(),
+            // A node in a cluster snapshots what the leader places on it
+            // (#3367); a Bun on its own, everything it holds.
+            if orchestration.is_some() {
+                reliaburger::bun::snapshot_worker::Membership::Cluster
+            } else {
+                reliaburger::bun::snapshot_worker::Membership::Standalone
+            },
             seal,
             shutdown.clone(),
         ));

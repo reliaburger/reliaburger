@@ -416,8 +416,10 @@ what people read never goes back. A note doesn't move `changed_at`: only
 `Progress` and `Alive`, which carry proof of pace, may, or a note would
 keep a stalled move alive past the cap. The record over a leader's answer
 from its watch: it costs a Raft entry per moving replica every half minute,
-and in return every node can answer `GET /v1/moves` and the drain status,
-and a new leader doesn't start the story again.
+and in return a new leader doesn't start the story again. `GET /v1/moves` is
+a leader read (#3367): any other node forwards it, and answers 503 when no
+leader can. A node outside the council has no records of its own, and an empty
+list would tell a restore that the app had never moved.
 
 Each node checks, before the source stops anything, that it can carry the
 move (`MoveGuard::vet`, before `admit` in every pass): a source serves only

@@ -18,8 +18,9 @@
 //! checkpoint: without one for the current destination the snapshot ships
 //! again, and pruning never deletes a snapshot that still needs shipping.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -27,6 +28,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::bun::snapshot_scope::{SettledScope, SkipReason, SnapshotScope};
 use crate::config::node::SnapshotsSection;
 use crate::grill::archive::ArchiveSeal;
 use crate::grill::archive::manifest::{
@@ -34,6 +36,7 @@ use crate::grill::archive::manifest::{
 };
 use crate::grill::snapshot::{ExportReceipt, SnapshotManager, SnapshotMeta};
 use crate::grill::volume::VolumeManager;
+use crate::meat::types::AppId;
 
 /// Size of each uploaded part, and so the most archive data held in memory.
 /// S3 needs every part but the last to be at least 5 MiB.
@@ -189,7 +192,7 @@ pub fn prune_plan(metas: &[SnapshotMeta], retain: usize, destination: Option<&st
 
 /// What one sweep did. Errors are collected, not fatal — one app's
 /// broken volume must not stop another app's backup.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TickReport {
     pub created: usize,
     pub pruned: usize,
@@ -198,14 +201,36 @@ pub struct TickReport {
     pub held: usize,
     /// Half-made snapshots of interrupted creates that the sweep deleted.
     pub interrupted_removed: usize,
+    /// The apps whose volumes the sweep left alone, and why: on a cluster
+    /// node, apps the leader doesn't place here, and apps with a standby
+    /// this node holds no writer lease for (#3367).
+    pub skipped: Vec<SkippedApp>,
     /// Snapshot subvolumes with no metadata and no intent: never listed,
     /// uploaded or pruned, so reported every sweep until someone looks.
     pub unexplained: Vec<String>,
     pub errors: Vec<String>,
 }
 
+/// An app whose volumes a sweep left alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedApp {
+    /// The app.
+    pub app: AppId,
+    /// Why this node may not snapshot it, or not yet.
+    pub reason: SkipReason,
+}
+
+impl std::fmt::Display for SkippedApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.app, self.reason)
+    }
+}
+
 /// One sweep: snapshot, export, prune. `now` is injected so tests are
-/// deterministic; the loop passes the wall clock. `cancel` stops an export
+/// deterministic; the loop passes the wall clock. `scope` says which apps'
+/// volumes it may snapshot (#3367); what's already snapshotted still
+/// uploads and prunes, since it was taken while the scope allowed it.
+/// `cancel` stops an export
 /// in flight without writing its receipt, even one waiting on a stalled
 /// store or disk, and a cancelled sweep leaves pruning to the next one.
 pub async fn snapshot_tick(
@@ -213,8 +238,10 @@ pub async fn snapshot_tick(
     retain: usize,
     uploader: Option<&SnapshotUploader>,
     now: SystemTime,
+    scope: &SettledScope,
     cancel: &CancellationToken,
 ) -> TickReport {
+    let scope = scope.clone();
     // The create/list/prune work is synchronous btrfs subprocess + fs walks;
     // run it off the runtime (M7). A panic in the task degrades to a
     // reported error.
@@ -240,15 +267,14 @@ pub async fn snapshot_tick(
         // Phase 1: snapshot every volume of every app, but no copy a move
         // or a failover kept aside beside one (#3350): a tombstone isn't
         // the app's, and a restore would take its archive for one.
+        // Only the app's home may say what its data was (#3367).
         for (namespace, app) in volumes.provisioned_apps() {
-            for volume_path in volumes.own_volumes(&namespace, &app) {
-                match snapshots.create(&namespace, &app, &volume_path, None, now) {
-                    Ok(_) => report.created += 1,
-                    Err(e) => report
-                        .errors
-                        .push(format!("snapshot {namespace}/{app}{volume_path}: {e}")),
-                }
+            let id = AppId::new(&app, &namespace);
+            if let Err(reason) = scope.check(&id) {
+                report.skipped.push(SkippedApp { app: id, reason });
+                continue;
             }
+            snapshot_app(&dir, &id, now, &mut report);
         }
 
         // Collect what the destination hasn't confirmed — driven by what's
@@ -821,19 +847,128 @@ async fn send_parts(
     }
 }
 
+/// Whether a node's snapshot sweeps answer to a council (#3367).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// A Bun with no council: its apps are its own, and it snapshots every
+    /// volume it holds.
+    Standalone,
+    /// A cluster node: it snapshots what the leader places on it.
+    Cluster,
+}
+
+/// The last snapshot of a stopped app's volumes (#3367), for the placement
+/// reconciler, which knows when the app's replica has stopped. It takes the
+/// snapshot itself, since the schedule may be an hour into an upload, and
+/// hands it to the schedule to upload.
+#[derive(Debug, Clone)]
+pub struct FinalSnapshots {
+    volumes_dir: PathBuf,
+    taken: tokio::sync::mpsc::UnboundedSender<TickReport>,
+}
+
+/// Each cluster node's, by node name, once its schedule runs: a node with no
+/// schedule takes no last snapshot either.
+static FINAL_SNAPSHOTS: LazyLock<Mutex<BTreeMap<String, FinalSnapshots>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// `node`'s [`FinalSnapshots`], if it has a snapshot schedule.
+pub fn final_snapshots(node: &str) -> Option<FinalSnapshots> {
+    // One map operation under the lock, never across an `.await`.
+    FINAL_SNAPSHOTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(node)
+        .cloned()
+}
+
+impl FinalSnapshots {
+    /// Give `node` last snapshots of the volumes in `volumes_dir`; each
+    /// one's report comes out of the receiver.
+    pub fn register(
+        node: &str,
+        volumes_dir: PathBuf,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<TickReport> {
+        let (taken, reports) = tokio::sync::mpsc::unbounded_channel();
+        FINAL_SNAPSHOTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(node.to_string(), FinalSnapshots { volumes_dir, taken });
+        reports
+    }
+
+    /// Whether this node holds a volume of `app`'s.
+    pub async fn has_volumes(&self, app: &AppId) -> bool {
+        let (dir, app) = (self.volumes_dir.clone(), app.clone());
+        tokio::task::spawn_blocking(move || {
+            !VolumeManager::new(&dir)
+                .own_volumes(&app.namespace, &app.name)
+                .is_empty()
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Snapshot every volume of `app` now. A failure is in the report the
+    /// schedule logs; there's no second try, as in a sweep.
+    pub async fn take(&self, app: &AppId, now: SystemTime) {
+        let (dir, app) = (self.volumes_dir.clone(), app.clone());
+        let taken = tokio::task::spawn_blocking(move || {
+            let mut report = TickReport::default();
+            snapshot_app(&dir, &app, now, &mut report);
+            report
+        })
+        .await
+        .unwrap_or_else(|_| TickReport {
+            errors: vec!["last snapshot task panicked".to_string()],
+            ..TickReport::default()
+        });
+        // The schedule has ended only when Bun is shutting down.
+        let _ = self.taken.send(taken);
+    }
+}
+
+/// Snapshot each of `app`'s own volumes into `report`.
+fn snapshot_app(volumes_dir: &Path, app: &AppId, now: SystemTime, report: &mut TickReport) {
+    let (namespace, name) = (&app.namespace, &app.name);
+    let snapshots = SnapshotManager::new(volumes_dir);
+    for volume_path in VolumeManager::new(volumes_dir).own_volumes(namespace, name) {
+        match snapshots.create(namespace, name, &volume_path, None, now) {
+            Ok(_) => report.created += 1,
+            Err(e) => report
+                .errors
+                .push(format!("snapshot {namespace}/{name}{volume_path}: {e}")),
+        }
+    }
+}
+
+/// How soon a sweep tries again the apps it left out because the leader was
+/// out of reach. A lease or a placement usually comes back within a minute
+/// of the leader, and an interval can be a day.
+const SWEEP_RETRY: Duration = Duration::from_secs(60);
+
 /// The long-lived loop. Spawned by the binary when
 /// `[storage.snapshots] interval_secs > 0`; `node` names this node in
 /// every archive key. `seal` is `None` on a node with no master key or no
 /// cluster identity: it still snapshots, but uploads nothing, since an
 /// archive it can't seal would leave the volume readable by anyone who
-/// can read the bucket.
-pub async fn run_snapshot_loop(
+/// can read the bucket. On a node in a cluster (`membership`), each sweep
+/// snapshots only what the leader places here, and an app with a standby
+/// only under its writer lease (#3367). An app left out because the leader
+/// was out of reach is tried again every [`SWEEP_RETRY`], and a stopped
+/// app's last snapshot ([`FinalSnapshots`]) is uploaded as soon as it's
+/// taken.
+///
+/// A plain function that returns a future, so the node's last snapshots
+/// are registered by the call, before anything polls the loop.
+pub fn run_snapshot_loop(
     volumes_dir: PathBuf,
     config: SnapshotsSection,
     node: String,
+    membership: Membership,
     seal: Option<Arc<ArchiveSeal>>,
     shutdown: CancellationToken,
-) {
+) -> impl Future<Output = ()> {
     let uploader = match (&config.upload_url, seal) {
         (Some(url), Some(seal)) => match SnapshotUploader::from_url(
             url,
@@ -857,52 +992,177 @@ pub async fn run_snapshot_loop(
         (None, _) => None,
     };
 
-    let mut ticker =
-        tokio::time::interval(std::time::Duration::from_secs(config.interval_secs.max(1)));
-    ticker.tick().await; // immediate first tick is skipped
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            _ = ticker.tick() => {}
+    let sweeps = SnapshotSweeps {
+        volumes_dir,
+        retain: config.retain,
+        interval: Duration::from_secs(config.interval_secs.max(1)),
+        node,
+        membership,
+        uploader,
+    };
+    let finals = sweeps.register_final_snapshots();
+    async move { sweeps.run(finals, &shutdown, log_sweep).await }
+}
+
+/// A node's scheduled snapshot sweeps.
+struct SnapshotSweeps {
+    volumes_dir: PathBuf,
+    retain: usize,
+    interval: Duration,
+    node: String,
+    membership: Membership,
+    uploader: Option<SnapshotUploader>,
+}
+
+impl SnapshotSweeps {
+    /// Sweep every interval until `shutdown`, and hand each sweep's report
+    /// to `report_sweep`.
+    ///
+    /// A sweep leaves an app out for the whole interval only when it isn't
+    /// this node's to snapshot. One left out because the leader was out of
+    /// reach (no lease, no placement yet) waits in `waiting`, and is swept
+    /// alone as soon as a retry finds it may be. The apps the sweep did take
+    /// aren't in there, so none gets a second snapshot, and the next regular
+    /// sweep starts the list afresh.
+    ///
+    /// Between sweeps it uploads the last snapshots of stopped apps that
+    /// come out of `finals`, rather than leave the only copy of an app's
+    /// last writes on one disk until the next sweep.
+    async fn run(
+        self,
+        mut finals: tokio::sync::mpsc::UnboundedReceiver<TickReport>,
+        shutdown: &CancellationToken,
+        mut report_sweep: impl FnMut(&TickReport),
+    ) {
+        let mut ticker = tokio::time::interval(self.interval);
+        ticker.tick().await; // immediate first tick is skipped
+        let mut waiting: BTreeSet<AppId> = BTreeSet::new();
+        loop {
+            // In order: a regular sweep takes what waits too, so a retry due
+            // at the same moment mustn't go first and take it twice.
+            let regular = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                Some(taken) = finals.recv() => {
+                    // An empty scope: upload and prune, snapshot nothing.
+                    let nothing = SettledScope::Placed(BTreeMap::new());
+                    let mut report = self.sweep(&nothing, shutdown).await;
+                    report.skipped.clear();
+                    report.created += taken.created;
+                    report.errors.extend(taken.errors);
+                    report_sweep(&report);
+                    continue;
+                }
+                _ = ticker.tick() => true,
+                _ = tokio::time::sleep(SWEEP_RETRY), if !waiting.is_empty() => false,
+            };
+            let scope = self.scope();
+            let scope = if regular {
+                scope
+            } else {
+                let due: BTreeSet<AppId> = waiting
+                    .iter()
+                    .filter(|app| scope.check(app).is_ok())
+                    .cloned()
+                    .collect();
+                waiting.retain(|app| scope.check(app).is_err_and(|reason| reason.may_pass()));
+                if due.is_empty() {
+                    continue;
+                }
+                scope.only(&due)
+            };
+            let mut report = self.sweep(&scope, shutdown).await;
+            if regular {
+                waiting = report
+                    .skipped
+                    .iter()
+                    .filter(|skipped| skipped.reason.may_pass())
+                    .map(|skipped| skipped.app.clone())
+                    .collect();
+            } else {
+                // Everything but what was due: the regular sweep has said so.
+                report.skipped.clear();
+            }
+            report_sweep(&report);
         }
-        let report = snapshot_tick(
-            &volumes_dir,
-            config.retain,
-            uploader.as_ref(),
+    }
+
+    /// One sweep of what `scope` allows.
+    async fn sweep(&self, scope: &SettledScope, shutdown: &CancellationToken) -> TickReport {
+        snapshot_tick(
+            &self.volumes_dir,
+            self.retain,
+            self.uploader.as_ref(),
             SystemTime::now(),
-            &shutdown,
+            scope,
+            shutdown,
         )
-        .await;
-        for error in &report.errors {
-            crate::diag!("bun: snapshot sweep: {error}");
+        .await
+    }
+
+    /// Where a stopped app's last snapshot comes in. Only a cluster node's
+    /// reconciler takes one: a Bun on its own sweeps stopped apps too.
+    fn register_final_snapshots(&self) -> tokio::sync::mpsc::UnboundedReceiver<TickReport> {
+        match self.membership {
+            Membership::Cluster => FinalSnapshots::register(&self.node, self.volumes_dir.clone()),
+            Membership::Standalone => tokio::sync::mpsc::unbounded_channel().1,
         }
-        if report.interrupted_removed > 0 {
-            crate::diag!(
-                "bun: snapshot sweep: deleted {} half-made snapshot(s) of interrupted creates",
-                report.interrupted_removed
-            );
+    }
+
+    /// What this node may snapshot now.
+    fn scope(&self) -> SettledScope {
+        let placed = crate::bun::snapshot_scope::placed_on(&self.node);
+        match self.membership {
+            Membership::Standalone => SnapshotScope::Everything,
+            Membership::Cluster => SnapshotScope::Placed {
+                placed: placed.as_ref(),
+                leases: crate::moves::writer_lease::book(),
+                now_ns: crate::onion::lease::boot_clock_ns(),
+            },
         }
-        for path in &report.unexplained {
-            crate::diag!(
-                "bun: snapshot sweep: {path} is a snapshot subvolume with no metadata and no \
-                 intent; it is never listed, uploaded or pruned. Inspect it and delete it with \
-                 `btrfs subvolume delete` if nothing needs it"
-            );
-        }
-        if report.held > 0 {
-            crate::diag!(
-                "bun: snapshot sweep: keeping {} snapshot(s) past retention until they upload",
-                report.held
-            );
-        }
-        if report.created + report.pruned + report.uploaded > 0 {
-            crate::diag_stdout!(
-                "bun: snapshot sweep: {} created, {} pruned, {} uploaded",
-                report.created,
-                report.pruned,
-                report.uploaded
-            );
-        }
+        .settle()
+    }
+}
+
+/// Write what a sweep did to Bun's log.
+fn log_sweep(report: &TickReport) {
+    for skipped in &report.skipped {
+        let again = if skipped.reason.may_pass() {
+            "; trying again every minute"
+        } else {
+            ""
+        };
+        crate::diag!("bun: snapshot sweep: not snapshotting {skipped}{again}");
+    }
+    for error in &report.errors {
+        crate::diag!("bun: snapshot sweep: {error}");
+    }
+    if report.interrupted_removed > 0 {
+        crate::diag!(
+            "bun: snapshot sweep: deleted {} half-made snapshot(s) of interrupted creates",
+            report.interrupted_removed
+        );
+    }
+    for path in &report.unexplained {
+        crate::diag!(
+            "bun: snapshot sweep: {path} is a snapshot subvolume with no metadata and no \
+             intent; it is never listed, uploaded or pruned. Inspect it and delete it with \
+             `btrfs subvolume delete` if nothing needs it"
+        );
+    }
+    if report.held > 0 {
+        crate::diag!(
+            "bun: snapshot sweep: keeping {} snapshot(s) past retention until they upload",
+            report.held
+        );
+    }
+    if report.created + report.pruned + report.uploaded > 0 {
+        crate::diag_stdout!(
+            "bun: snapshot sweep: {} created, {} pruned, {} uploaded",
+            report.created,
+            report.pruned,
+            report.uploaded
+        );
     }
 }
 
@@ -911,7 +1171,7 @@ pub async fn run_snapshot_loop(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::grill::snapshot::SNAPSHOT_META_SCHEMA;
     use futures_util::TryStreamExt;
@@ -1087,6 +1347,7 @@ mod tests {
             retain,
             uploader,
             SystemTime::UNIX_EPOCH,
+            &SettledScope::Everything,
             &CancellationToken::new(),
         )
         .await
@@ -1395,6 +1656,310 @@ mod tests {
             "{:?}",
             report.errors
         );
+    }
+
+    /// Sweep `volumes_dir` within `scope`, with no uploader.
+    async fn scoped_tick(volumes_dir: &Path, scope: SnapshotScope<'_>) -> TickReport {
+        snapshot_tick(
+            volumes_dir,
+            5,
+            None,
+            SystemTime::UNIX_EPOCH,
+            &scope.settle(),
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// #3367: a home cut off from the cluster after a failover kept its
+    /// schedule, and its archives of a volume nobody wrote to any more
+    /// looked newer than the new home's. A cluster node snapshots an app
+    /// with a standby only while it holds the app's writer lease, and any
+    /// app only while the leader places it here. (These are plain
+    /// directories, which can't be snapshotted, so each volume the sweep
+    /// tries shows as an error.)
+    #[tokio::test]
+    async fn a_cut_off_home_without_a_writer_lease_takes_no_snapshot() {
+        use crate::bun::snapshot_scope::{PlacedApps, Protection};
+        const SECOND: u64 = 1_000_000_000;
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let volumes = VolumeManager::new(volumes_dir.path());
+        for app in ["db", "web", "gone"] {
+            volumes
+                .create_managed_volume("default", app, Path::new("/data"), None)
+                .unwrap();
+        }
+        let mut placed = PlacedApps::default();
+        placed.insert(AppId::new("db", "default"), Protection::Standby);
+        placed.insert(AppId::new("web", "default"), Protection::Plain);
+        let leases = crate::moves::writer_lease::LeaseBook::default();
+        let replica = crate::moves::Replica {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+        };
+        leases.place(&std::collections::BTreeMap::from([(replica.clone(), 0)]), 0);
+        assert!(leases.grant(&replica, 0, 0).is_some());
+        let lines = |report: &TickReport| -> Vec<String> {
+            report.skipped.iter().map(ToString::to_string).collect()
+        };
+
+        // Under its lease, the home snapshots db and web, never an app the
+        // leader places elsewhere.
+        let leased = scoped_tick(
+            volumes_dir.path(),
+            SnapshotScope::Placed {
+                placed: Some(&placed),
+                leases: &leases,
+                now_ns: 10 * SECOND,
+            },
+        )
+        .await;
+        assert_eq!(tried(&leased), 2, "{leased:?}");
+        assert_eq!(
+            lines(&leased),
+            ["default/gone: the leader doesn't place it on this node"]
+        );
+
+        // Cut off, it still thinks db is placed here, but its lease has run
+        // out: db's volume is left alone.
+        let cut_off = scoped_tick(
+            volumes_dir.path(),
+            SnapshotScope::Placed {
+                placed: Some(&placed),
+                leases: &leases,
+                now_ns: 120 * SECOND,
+            },
+        )
+        .await;
+        assert_eq!(tried(&cut_off), 1, "{cut_off:?}");
+        assert!(
+            cut_off
+                .errors
+                .iter()
+                .all(|error| error.contains("default/web")),
+            "{cut_off:?}"
+        );
+        assert!(
+            lines(&cut_off).contains(
+                &"default/db: it has a standby, and this node holds no writer lease for it"
+                    .to_string()
+            ),
+            "{cut_off:?}"
+        );
+
+        // A Bun that hasn't heard from the leader since it started
+        // snapshots nothing; one with no council, everything.
+        let fresh = scoped_tick(
+            volumes_dir.path(),
+            SnapshotScope::Placed {
+                placed: None,
+                leases: &leases,
+                now_ns: 10 * SECOND,
+            },
+        )
+        .await;
+        assert_eq!(tried(&fresh), 0, "{fresh:?}");
+        assert_eq!(fresh.skipped.len(), 3);
+        let standalone = scoped_tick(volumes_dir.path(), SnapshotScope::Everything).await;
+        assert_eq!(tried(&standalone), 3, "{standalone:?}");
+        assert!(standalone.skipped.is_empty());
+    }
+
+    /// The leader's row for `default/name`, stopped, with its volumes on
+    /// `home`.
+    pub(crate) fn stopped_app(
+        name: &str,
+        home: &str,
+    ) -> crate::bun::diagnostics::DesiredAppEvidence {
+        serde_json::from_value(serde_json::json!({
+            "app": name,
+            "namespace": "default",
+            "desired_replicas": 0,
+            "scheduled_replicas": 0,
+            "stopped": true,
+            "volume_homes": [home],
+        }))
+        .unwrap()
+    }
+
+    /// How many volumes a sweep tried: a plain directory can't be
+    /// snapshotted, so each shows as an error.
+    fn tried(report: &TickReport) -> usize {
+        report.created + report.errors.len()
+    }
+
+    /// Sweeps of `node`, a cluster node holding a volume of each of `apps`,
+    /// every hour. Each report comes with the time since the start.
+    fn hourly_sweeps(
+        volumes_dir: &Path,
+        node: &str,
+        apps: &[&str],
+    ) -> (
+        impl Future<Output = ()>,
+        tokio::sync::mpsc::UnboundedReceiver<(Duration, TickReport)>,
+    ) {
+        for app in apps {
+            VolumeManager::new(volumes_dir)
+                .create_managed_volume("default", app, Path::new("/data"), None)
+                .unwrap();
+        }
+        let sweeps = SnapshotSweeps {
+            volumes_dir: volumes_dir.to_path_buf(),
+            retain: 5,
+            interval: Duration::from_secs(3600),
+            node: node.to_string(),
+            membership: Membership::Cluster,
+            uploader: None,
+        };
+        let finals = sweeps.register_final_snapshots();
+        let (reports, received) = tokio::sync::mpsc::unbounded_channel();
+        let started = tokio::time::Instant::now();
+        let running = async move {
+            sweeps
+                .run(finals, &CancellationToken::new(), move |report| {
+                    let _ = reports.send((started.elapsed(), report.clone()));
+                })
+                .await;
+        };
+        (running, received)
+    }
+
+    /// The next sweep's report and its time in whole seconds, driving
+    /// `sweeps` meanwhile. The clock is paused, so nothing is spawned.
+    async fn next_sweep(
+        sweeps: &mut std::pin::Pin<&mut impl Future<Output = ()>>,
+        reports: &mut tokio::sync::mpsc::UnboundedReceiver<(Duration, TickReport)>,
+    ) -> (u64, TickReport) {
+        tokio::select! {
+            () = sweeps => panic!("the sweeps ended"),
+            report = reports.recv() => {
+                let (at, report) = report.unwrap();
+                (at.as_secs(), report)
+            }
+        }
+    }
+
+    /// #3367 review: the loop reads the reconciler's record of this node and
+    /// the process's leases, and a sweep that fell while the leader was out
+    /// of reach doesn't cost its apps a whole interval. Each is swept once,
+    /// at the first retry that finds it may be, and no app is swept twice.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_skipped_while_the_leader_was_away_is_swept_a_minute_later() {
+        use crate::bun::snapshot_scope::{PlacedApps, Protection, note_placed};
+        const NODE: &str = "snapshot-retry-test";
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let (sweeps, mut reports) =
+            hourly_sweeps(volumes_dir.path(), NODE, &["retry-db", "retry-web"]);
+        tokio::pin!(sweeps);
+
+        // Bun has had no answer from a leader when the sweep falls.
+        let (at, report) = next_sweep(&mut sweeps, &mut reports).await;
+        assert_eq!((at, tried(&report)), (3600, 0), "{report:?}");
+        assert_eq!(report.skipped.len(), 2, "{report:?}");
+        assert!(
+            report
+                .skipped
+                .iter()
+                .all(|skipped| skipped.reason == SkipReason::NoPlacementYet)
+        );
+
+        // The leader answers: web is swept at the next retry, and db, which
+        // has no writer lease yet, keeps waiting.
+        let db = AppId::new("retry-db", "default");
+        let mut placed = PlacedApps::default();
+        placed.insert(db.clone(), Protection::Standby);
+        placed.insert(AppId::new("retry-web", "default"), Protection::Plain);
+        note_placed(NODE, placed);
+        let (at, report) = next_sweep(&mut sweeps, &mut reports).await;
+        assert_eq!((at, tried(&report)), (3660, 1), "{report:?}");
+        assert!(report.errors[0].contains("default/retry-web"), "{report:?}");
+
+        // Then db gets its lease.
+        let replica = crate::moves::Replica {
+            app: db,
+            ordinal: 0,
+        };
+        let now = crate::onion::lease::boot_clock_ns();
+        let book = crate::moves::writer_lease::book();
+        book.place(
+            &std::collections::BTreeMap::from([(replica.clone(), 0)]),
+            now,
+        );
+        assert!(book.grant(&replica, 0, now).is_some());
+        let (at, report) = next_sweep(&mut sweeps, &mut reports).await;
+        assert_eq!((at, tried(&report)), (3720, 1), "{report:?}");
+        assert!(report.errors[0].contains("default/retry-db"), "{report:?}");
+
+        // Nothing waits any more, so the next sweep is the regular one.
+        let (at, report) = next_sweep(&mut sweeps, &mut reports).await;
+        assert_eq!((at, tried(&report)), (7200, 2), "{report:?}");
+    }
+
+    /// #3367: a stopped app's last snapshot is the only copy of what it
+    /// wrote since the sweep before, so it's uploaded at once, not at the
+    /// next sweep.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_apps_last_snapshot_is_uploaded_at_once() {
+        const NODE: &str = "final-snapshot-upload-test";
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let volumes_dir = tempfile::tempdir().unwrap();
+        fake_snapshot(volumes_dir.path(), &meta("db", "/data", "1000", 1000), b"x");
+        let sweeps = SnapshotSweeps {
+            volumes_dir: volumes_dir.path().to_path_buf(),
+            retain: 5,
+            interval: Duration::from_secs(3600),
+            node: NODE.to_string(),
+            membership: Membership::Cluster,
+            uploader: Some(store_uploader(store.clone(), "memory:///shared", NODE)),
+        };
+        let finals = sweeps.register_final_snapshots();
+        let taker = final_snapshots(NODE).expect("a schedule takes last snapshots");
+        let db = AppId::new("db", "default");
+        assert!(!taker.has_volumes(&db).await, "a snapshot isn't a volume");
+        VolumeManager::new(volumes_dir.path())
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        assert!(taker.has_volumes(&db).await);
+        // (A plain directory can't be snapshotted: the fake one stands in.)
+        taker.take(&db, SystemTime::UNIX_EPOCH).await;
+
+        let (reports, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let started = tokio::time::Instant::now();
+        let shutdown = CancellationToken::new();
+        let running = sweeps.run(finals, &shutdown, move |report| {
+            let _ = reports.send((started.elapsed(), report.clone()));
+        });
+        tokio::pin!(running);
+        let (at, report) = next_sweep(&mut running, &mut received).await;
+        assert_eq!(
+            (at, tried(&report), report.uploaded),
+            (0, 1, 1),
+            "{report:?}"
+        );
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert!(!objects(store.as_ref()).await.is_empty());
+    }
+
+    /// #3367: a cut-off home waits for its lease, and learns when its link
+    /// is back that the app has gone elsewhere: it stops trying.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_that_moved_on_while_it_waited_is_not_swept() {
+        use crate::bun::snapshot_scope::{PlacedApps, Protection, note_placed};
+        const NODE: &str = "snapshot-retry-moved-test";
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let (sweeps, mut reports) = hourly_sweeps(volumes_dir.path(), NODE, &["moved-db"]);
+        tokio::pin!(sweeps);
+        let mut placed = PlacedApps::default();
+        placed.insert(AppId::new("moved-db", "default"), Protection::Standby);
+        note_placed(NODE, placed);
+        let (at, report) = next_sweep(&mut sweeps, &mut reports).await;
+        assert_eq!((at, tried(&report)), (3600, 0), "{report:?}");
+        assert_eq!(report.skipped[0].reason, SkipReason::NoWriterLease);
+
+        note_placed(NODE, PlacedApps::default());
+        let (at, report) = next_sweep(&mut sweeps, &mut reports).await;
+        assert_eq!((at, tried(&report)), (7200, 0), "{report:?}");
+        assert_eq!(report.skipped[0].reason, SkipReason::NotPlacedHere);
     }
 
     #[tokio::test]
@@ -1713,6 +2278,7 @@ mod tests {
                 7,
                 Some(uploader),
                 SystemTime::UNIX_EPOCH,
+                &SettledScope::Everything,
                 &cancel,
             ),
         )
@@ -3211,6 +3777,7 @@ mod tests {
             7,
             Some(&uploader),
             SystemTime::now(),
+            &SettledScope::Everything,
             &CancellationToken::new(),
         )
         .await;
@@ -3230,6 +3797,97 @@ mod tests {
             .map(|archive| archive.manifest.unwrap().volume_path)
             .collect();
         assert_eq!(volumes, ["/data"]);
+    }
+
+    /// #3367 on real Btrfs: an app writes after its last sweep and is
+    /// stopped. Its last snapshot holds that write, is uploaded, and is what
+    /// a restore with no `--archive` takes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Linux root, Btrfs tools, and RELIABURGER_BTRFS_TESTS=1; run with make test-linux"]
+    async fn btrfs_a_restore_takes_a_stopped_apps_last_snapshot() {
+        const NODE: &str = "node-a";
+        let fs = ScratchBtrfs::new();
+        let volumes_dir = fs.mount.join("volumes");
+        std::fs::create_dir(&volumes_dir).unwrap();
+        let live = VolumeManager::new(&volumes_dir)
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", destination.path().display());
+        let mut uploader =
+            SnapshotUploader::from_url(&url, NODE, Duration::from_secs(120), test_seal()).unwrap();
+        uploader.spool_space = roomy_disk;
+        let sweeps = SnapshotSweeps {
+            volumes_dir: volumes_dir.clone(),
+            retain: 7,
+            interval: Duration::from_secs(86_400),
+            node: NODE.to_string(),
+            membership: Membership::Cluster,
+            uploader: Some(uploader),
+        };
+        let finals = sweeps.register_final_snapshots();
+        std::fs::write(live.join("rows"), b"at the sweep").unwrap();
+        let shutdown = CancellationToken::new();
+        let swept = snapshot_tick(
+            &volumes_dir,
+            7,
+            sweeps.uploader.as_ref(),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+            &SettledScope::Everything,
+            &shutdown,
+        )
+        .await;
+        assert_eq!((swept.created, swept.uploaded), (1, 1), "{swept:?}");
+
+        std::fs::write(live.join("rows"), b"the last write").unwrap();
+        let db = AppId::new("db", "default");
+        final_snapshots(NODE)
+            .unwrap()
+            .take(&db, SystemTime::UNIX_EPOCH + Duration::from_secs(2000))
+            .await;
+        let (reports, mut received) = tokio::sync::mpsc::unbounded_channel();
+        tokio::select! {
+            () = sweeps.run(finals, &shutdown, move |report| {
+                let _ = reports.send(report.clone());
+            }) => panic!("the sweeps ended"),
+            report = received.recv() => {
+                let report = report.unwrap();
+                assert_eq!((report.created, report.uploaded), (1, 1), "{report:?}");
+            }
+        }
+        let kept = SnapshotManager::new(&volumes_dir)
+            .list("default", "db")
+            .unwrap()
+            .into_iter()
+            .find(|meta| meta.name == "2000")
+            .expect("the last snapshot");
+        let kept = SnapshotManager::new(&volumes_dir).snapshot_path(&kept);
+        assert_eq!(std::fs::read(kept.join("rows")).unwrap(), b"the last write");
+
+        let listed = ArchiveStore::from_url(&url)
+            .unwrap()
+            .list("default", "db")
+            .await
+            .unwrap();
+        let last = listed
+            .iter()
+            .find(|archive| {
+                archive
+                    .manifest
+                    .as_ref()
+                    .is_ok_and(|m| m.snapshot == "2000")
+            })
+            .map(|archive| archive.manifest_key.clone())
+            .expect("its archive");
+        let history = crate::relish::commands::AppHistory {
+            handovers: Vec::new(),
+            homes: vec![NODE.to_string()],
+        };
+        let chosen =
+            crate::relish::commands::choose_archives(listed, &[], &["/data".into()], &history)
+                .unwrap();
+        assert_eq!(chosen.archives[0].manifest, last);
     }
 
     #[cfg(target_os = "linux")]
@@ -3263,6 +3921,7 @@ mod tests {
             7,
             Some(&uploader),
             SystemTime::now(),
+            &SettledScope::Everything,
             &CancellationToken::new(),
         )
         .await;
