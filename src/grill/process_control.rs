@@ -651,7 +651,8 @@ impl ProcessControl {
     /// (#2114): its epoch, and its expiry on the boot clock. A
     /// generation whose own spec runs under a writer lease takes its lease
     /// from this Bun's lease book when none is given, and doesn't start
-    /// without one.
+    /// without one; once its owner runs, it reads the book again
+    /// ([`Self::confirm_writer_lease`]).
     pub(crate) async fn start_leased(
         &self,
         id: &InstanceId,
@@ -662,108 +663,145 @@ impl ProcessControl {
         // cannot activate a successor prepared by the intervening lock holder.
         // Cancellation during this first, read-only operation grants no launch.
         let nonce = self.record(id).await?.nonce;
-        self.run(id, move |this, id| {
-            let directory = this.directory(&id)?;
-            let _operation = operation_lock(&directory)?;
-            let record = this.load(&id)?;
-            if record.nonce != nonce {
-                return Err(io::Error::other(
-                    "process launch generation changed before start",
-                ));
-            }
-            // A prior preparer could have died after rename but before its
-            // directory sync. Re-establish publication before any execution,
-            // unless this process flushed it when it prepared it.
-            if !this.take_published(&record.nonce) {
-                sync_directory(&this.root)?;
-            }
-            if process_owner::from_previous_boot(&record)? {
-                return Err(io::Error::other(
-                    "process generation belongs to a previous kernel boot",
-                ));
-            }
-            if !matches!(record.phase, OwnerPhase::Prepared) {
-                return Err(io::Error::other("process generation is not prepared"));
-            }
-            let writer_lease = match writer_lease {
-                Some(lease) => Some(lease),
-                None if record.launch.spec.writer_lease => Some(book_lease(&id)?.into()),
-                None => None,
-            };
-            let output = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW)
-                .open(directory.join("owner.log"))?;
-            let mut owner = tokio::process::Command::new(&this.executable);
-            owner
-                .args(["__process-owner", "--detach", "--directory"])
-                .arg(&directory)
-                .arg("--generation")
-                .arg(&record.nonce);
-            if let Some(start) = &writer_lease {
-                owner.args(process_owner::lease_arguments(start));
-            }
-            let mut child = owner
-                .process_group(0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(output)
-                .kill_on_drop(false)
-                .spawn()?;
-            // A long-lived helper must not depend on a waiter that Bun loses
-            // during exec. Reap the short bootstrapper before returning start.
-            let mut launch_status = None;
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                if launch_status.is_none() {
-                    launch_status = child.try_wait()?;
-                }
-                if launch_status.is_some_and(|status| !status.success()) {
+        let (record, from_book) = self
+            .run(id, move |this, id| {
+                let directory = this.directory(&id)?;
+                let _operation = operation_lock(&directory)?;
+                let record = this.load(&id)?;
+                if record.nonce != nonce {
                     return Err(io::Error::other(
-                        "process owner bootstrapper failed; launch intent retained",
+                        "process launch generation changed before start",
                     ));
                 }
-                let current = this.load(&id)?;
-                if current.nonce != record.nonce {
-                    return Err(io::Error::other("process launch generation changed"));
+                // A prior preparer could have died after rename but before its
+                // directory sync. Re-establish publication before any execution,
+                // unless this process flushed it when it prepared it.
+                if !this.take_published(&record.nonce) {
+                    sync_directory(&this.root)?;
                 }
-                match current.phase {
-                    // The gate reports moments after activation. Waiting
-                    // for it means a binary that vanished after `create`'s
-                    // check fails this start, with the reason (#905).
-                    OwnerPhase::Running { .. } if launch_status.is_some() => {
-                        if current.gate.is_some() {
-                            return Ok(current);
-                        }
-                        // An owner that died before recording the report
-                        // never will. Its lock is free then, and start
-                        // reports what it always did: the owner ran.
-                        if process_owner::lock_owner(&directory).is_ok() {
-                            return Ok(current);
-                        }
-                    }
-                    OwnerPhase::Retiring { .. } | OwnerPhase::Retired { .. }
-                        if launch_status.is_some() =>
-                    {
-                        return Ok(current);
-                    }
-                    OwnerPhase::Cancelled => {
-                        return Err(io::Error::other("process launch was cancelled"));
-                    }
-                    _ => {}
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "process owner did not start; launch intent retained",
+                if process_owner::from_previous_boot(&record)? {
+                    return Err(io::Error::other(
+                        "process generation belongs to a previous kernel boot",
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        })
-        .await
+                if !matches!(record.phase, OwnerPhase::Prepared) {
+                    return Err(io::Error::other("process generation is not prepared"));
+                }
+                let from_book = writer_lease.is_none() && record.launch.spec.writer_lease;
+                let writer_lease = match writer_lease {
+                    Some(lease) => Some(lease),
+                    None if from_book => Some(book_lease(&id)?.into()),
+                    None => None,
+                };
+                let output = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .custom_flags(nix::libc::O_NOFOLLOW)
+                    .open(directory.join("owner.log"))?;
+                let mut owner = tokio::process::Command::new(&this.executable);
+                owner
+                    .args(["__process-owner", "--detach", "--directory"])
+                    .arg(&directory)
+                    .arg("--generation")
+                    .arg(&record.nonce);
+                if let Some(start) = &writer_lease {
+                    owner.args(process_owner::lease_arguments(start));
+                }
+                let mut child = owner
+                    .process_group(0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(output)
+                    .kill_on_drop(false)
+                    .spawn()?;
+                // A long-lived helper must not depend on a waiter that Bun loses
+                // during exec. Reap the short bootstrapper before returning start.
+                let mut launch_status = None;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    if launch_status.is_none() {
+                        launch_status = child.try_wait()?;
+                    }
+                    if launch_status.is_some_and(|status| !status.success()) {
+                        return Err(io::Error::other(
+                            "process owner bootstrapper failed; launch intent retained",
+                        ));
+                    }
+                    let current = this.load(&id)?;
+                    if current.nonce != record.nonce {
+                        return Err(io::Error::other("process launch generation changed"));
+                    }
+                    match current.phase {
+                        // The gate reports moments after activation. Waiting
+                        // for it means a binary that vanished after `create`'s
+                        // check fails this start, with the reason (#905).
+                        OwnerPhase::Running { .. } if launch_status.is_some() => {
+                            if current.gate.is_some() {
+                                return Ok((current, from_book));
+                            }
+                            // An owner that died before recording the report
+                            // never will. Its lock is free then, and start
+                            // reports what it always did: the owner ran.
+                            if process_owner::lock_owner(&directory).is_ok() {
+                                return Ok((current, from_book));
+                            }
+                        }
+                        OwnerPhase::Retiring { .. } | OwnerPhase::Retired { .. }
+                            if launch_status.is_some() =>
+                        {
+                            return Ok((current, from_book));
+                        }
+                        OwnerPhase::Cancelled => {
+                            return Err(io::Error::other("process launch was cancelled"));
+                        }
+                        _ => {}
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "process owner did not start; launch intent retained",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .await?;
+        if from_book {
+            self.confirm_writer_lease(id, &record).await?;
+        }
+        Ok(record)
+    }
+
+    /// Read Bun's lease book again once a leased start's owner runs, and
+    /// end the owner's lease now if the book no longer holds it (#3359), as
+    /// the runc start does (#3352). The start read its lease from the book
+    /// before it launched the owner; a failover's revoke that cleared the
+    /// book in between found no owner to tell. Reading again after the
+    /// launch catches it: the owner kills the workload, and the start
+    /// fails, saying why. A placement poll that left the replica out for a
+    /// pass, with its lease still in the book, ends nothing.
+    async fn confirm_writer_lease(&self, id: &InstanceId, record: &OwnerRecord) -> io::Result<()> {
+        let Err(refusal) = confirm_book_lease(id) else {
+            return Ok(());
+        };
+        // An owner that is retiring or has retired holds no lease to end:
+        // its workload has exited already.
+        if !matches!(record.phase, OwnerPhase::Running { .. }) {
+            return Err(io::Error::other(format!(
+                "its writer lease ended as it started, and its workload had already exited: \
+                 {refusal}"
+            )));
+        }
+        if let Err(error) = self.revoke_writer_lease(id).await {
+            return Err(io::Error::other(format!(
+                "its writer lease ended as it started ({refusal}), and its owner couldn't be \
+                 told to stop it ({error}); it stops when the lease runs out"
+            )));
+        }
+        Err(io::Error::other(format!(
+            "its writer lease ended as it started, so its owner stopped it: {refusal}"
+        )))
     }
 
     /// Extend the writer lease of a running generation to `lease` (#2114).
@@ -1239,9 +1277,10 @@ fn log_missed_exit(id: &InstanceId, answer: &serde_json::Value) -> bool {
     let missed =
         answer.get(process_owner::exec::RUNC_MISSED_EXIT) == Some(&serde_json::Value::Bool(true));
     if missed {
+        // #2881.
         crate::diag!(
             "bun: runc missed the exit of an exec in {id}; its owner answered with the \
-             command's own exit (runc#5208, #2881); runc 1.3.6 or 1.4.2 fixes it"
+             command's own exit (runc#5208); runc 1.3.6 or 1.4.2 fixes it"
         );
     }
     missed
@@ -1758,16 +1797,29 @@ fn request(record: &OwnerRecord, action: &str) -> io::Result<serde_json::Value> 
 /// The lease this Bun's book holds for the replica `id` names, to start it
 /// under (#2114).
 pub(crate) fn book_lease(id: &InstanceId) -> io::Result<WriterLease> {
+    crate::moves::writer_lease::book()
+        .start_lease(&leased_replica(id)?, crate::onion::lease::boot_clock_ns())
+        .map_err(io::Error::other)
+}
+
+/// The lease this Bun's book still holds for the replica `id` names, for a
+/// start that has already launched (#3359): `Err` once a revoke, a refusal
+/// or the lease's end has taken it away. A placement poll that left the
+/// replica out for a pass doesn't.
+pub(crate) fn confirm_book_lease(id: &InstanceId) -> io::Result<WriterLease> {
+    crate::moves::writer_lease::book()
+        .confirm_lease(&leased_replica(id)?, crate::onion::lease::boot_clock_ns())
+        .map_err(io::Error::other)
+}
+
+fn leased_replica(id: &InstanceId) -> io::Result<crate::moves::Replica> {
     let identity = super::InstanceIdentity::parse(&id.0).ok_or_else(|| {
         io::Error::other("a workload under a writer lease needs a replica's instance id")
     })?;
-    let replica = crate::moves::Replica {
+    Ok(crate::moves::Replica {
         app: crate::meat::types::AppId::new(&identity.app, &identity.namespace),
         ordinal: identity.ordinal,
-    };
-    crate::moves::writer_lease::book()
-        .start_lease(&replica, crate::onion::lease::boot_clock_ns())
-        .map_err(io::Error::other)
+    })
 }
 
 /// Send one request line to the owner and read its one-line answer.
@@ -3124,6 +3176,15 @@ mod tests {
             .mode(0o700)
             .create(socket.parent().unwrap())
             .unwrap();
+        // The socket's directory is in /tmp, not in `root`: remove it, or
+        // every run leaves one there (#3039).
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _socket_directory = RemoveOnDrop(socket.parent().unwrap().to_path_buf());
         let listener = UnixListener::bind(&socket).unwrap();
         // Accept, then hold the connection open without a word, for far
         // longer than the bound below: a request without a timeout waits

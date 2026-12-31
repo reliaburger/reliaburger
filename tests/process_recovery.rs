@@ -2622,6 +2622,100 @@ async fn a_renewed_lease_keeps_the_workload_and_a_revoked_one_kills_it() {
     );
 }
 
+/// A leased start of `default/{app}-0` whose owner is held at its launch,
+/// after the start has read its lease from the book, until `between` has
+/// run: what a renewal answer or a placement poll does in that gap
+/// (#3359). Returns the runtime, the instance and the start's result.
+async fn leased_start_with_a_gap(
+    directory: &Path,
+    app: &str,
+    between: impl FnOnce(&reliaburger::moves::Replica),
+) -> (
+    ProcessGrill,
+    InstanceId,
+    Result<(), reliaburger::grill::GrillError>,
+) {
+    let launched = directory.join("helper-started");
+    let release = directory.join("release-helper");
+    let _release_on_failure = ReleaseOwnedHelper(release.clone());
+    let wrapper = directory.join("delayed-bun");
+    first_launch::install_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\ndir=${{0%/*}}\ntouch \"$dir/helper-started\"\ndeadline=$(( $(date +%s) + 15 ))\nwhile [ ! -f \"$dir/release-helper\" ]; do [ $(date +%s) -lt $deadline ] || exit 71; sleep 0.05; done\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_bun")
+        ),
+    );
+    first_launch_bun();
+    let grill = ProcessGrill::with_owner(directory.to_path_buf(), wrapper);
+    let (id, spec) = leased(app, "while :; do sleep 0.1; done");
+    grill.create(&id, &spec).await.unwrap();
+    grant_lease(app, 60);
+    let starting = tokio::spawn({
+        let grill = grill.clone();
+        let id = id.clone();
+        async move { grill.start(&id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !launched.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the owner's launch never began");
+    between(&reliaburger::moves::Replica {
+        app: reliaburger::meat::types::AppId::new(app, "default"),
+        ordinal: 0,
+    });
+    std::fs::write(&release, b"release").unwrap();
+    let started = starting.await.unwrap();
+    (grill, id, started)
+}
+
+/// #3359: the start reads its lease from the book, then launches the
+/// owner. A failover's revoke that lands in between finds no owner to
+/// tell, so the start reads the book again once the owner runs: the
+/// revoked lease ends there, the workload stops at once, and the start
+/// fails saying why.
+#[tokio::test]
+async fn a_lease_revoked_while_its_owner_launches_stops_the_workload_and_fails_the_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_grill, id, started) = leased_start_with_a_gap(directory.path(), "raced", |replica| {
+        reliaburger::moves::writer_lease::book().revoke(replica);
+    })
+    .await;
+    let refused = started.unwrap_err().to_string();
+    assert!(refused.contains("ended as it started"), "{refused}");
+    let revoked = reliaburger::onion::lease::boot_clock_ns();
+    let stopped = seen_stopped_at(directory.path(), &id, Duration::from_secs(10)).await;
+    assert!(
+        stopped - revoked < 5_000_000_000,
+        "it ran {} ms past the revoke",
+        (stopped - revoked) / 1_000_000
+    );
+}
+
+/// #3359: a placement poll that leaves the replica out for a pass, while
+/// the leader still grants it, isn't a revoke: the start goes on.
+#[tokio::test]
+async fn a_pass_that_leaves_the_replica_out_while_its_owner_launches_ends_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (grill, id, started) = leased_start_with_a_gap(directory.path(), "left-out", |_| {
+        reliaburger::moves::writer_lease::book().place(
+            &std::collections::BTreeMap::new(),
+            reliaburger::onion::lease::boot_clock_ns(),
+        );
+    })
+    .await;
+    started.unwrap();
+    assert!(matches!(
+        grill.state(&id).await,
+        Ok(ContainerState::Running)
+    ));
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+}
+
 /// #3294: a workload started under a lease from a council at recovery
 /// epoch 2 takes no extension from one at recovery epoch 1, the council an
 /// operator replaced with `relish council recover --force` while its

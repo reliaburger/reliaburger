@@ -124,6 +124,7 @@ fn build_aggregated(entries: Vec<(NodeId, Vec<(&str, &str)>)>) -> AggregatedStat
         reports,
         stale_nodes: Default::default(),
         stale_since: Default::default(),
+        capability_overdue_since: Default::default(),
         capabilities: HashMap::new(),
         readiness: HashMap::new(),
     }

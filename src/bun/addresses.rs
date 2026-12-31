@@ -36,7 +36,7 @@ use crate::council::{CouncilNode, CouncilResponse, RaftRequest};
 use crate::meat::NodeId;
 
 /// How long one renewal or release request may take.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long one call on the address layer may take. A probe listens for a
 /// second; `ip` answers in milliseconds.

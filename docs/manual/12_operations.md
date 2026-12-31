@@ -1179,6 +1179,15 @@ What you'll notice:
   doesn't count them and `relish wtf` doesn't call them a crash loop
   ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)). If the
   app failed over meanwhile, the node retires it once it hears.
+- Every start of a protected app, on `runc` and `process` alike, reads its
+  lease again once the workload's owner runs: a failover's revoke that
+  lands while the start is launching would otherwise reach no owner. If the
+  lease has gone, the owner kills the app at once and the start fails with
+  `its writer lease ended as it started`. A placement poll that leaves the
+  replica out for one pass while the leader still grants it isn't a
+  revoke, and the start goes on. A moved volume that's already live here
+  keeps its replica placed even if checking it again fails
+  ([#3359](https://github.com/reliaburger/reliaburger/issues/3359)).
 - An app with a standby needs a runtime whose workload owner can enforce the
   lease, and that stops the app if the owner itself dies: rootful `runc`,
   or `process` on a node where Bun runs as root on cgroup v2, so each host
@@ -1272,6 +1281,28 @@ is down, in `relish wtf` (`failover-withheld`), when:
 - the council was just recovered from a backup or with `--force`: it can't
   know what leases the lost council granted, so it fails nothing over for
   the lease and its margin.
+
+A leader that has just taken over hears each node's capability report
+afresh, within a few seconds. Until the standby's node has reported, the
+leader waits and says so in its log (`failover: default/db waits to fail
+over: node-2 hasn't reported yet whether it can stop the app ...`), with no
+command in the line: that's not a failover left to you, and the leader fails
+the app over by itself once the report arrives
+([#3363](https://github.com/reliaburger/reliaburger/issues/3363)). A
+failover by hand onto that node is refused until then, with "try again
+shortly".
+
+The wait has a limit: the report deadline (`[reporting_tree]
+stale_report_timeout_secs`, 30 seconds by default), counted from the
+leader's takeover or the node's joining. A standby node alive in gossip
+whose capability report still hasn't arrived by then (its Bun is stuck,
+or its path to the leader is blocked), or stopped arriving for that long,
+is a fault, and the leader says so: `node-2 hasn't sent the leader its
+capability report (1m 35s past its deadline) ...; check its Bun`. The failover is still held back, automatic and by hand alike, since
+nobody knows whether node-2 could stop the app; `relish wtf` reports it as
+`failover-withheld` once the app is down, as it does a standby node that
+says it can't fence. Neither offers `relish volumes failover` then, since
+it would be refused.
 
 The failover is one council entry: the app moves to the standby at a new
 ownership epoch, a move record in `failover` mode records it (`relish move

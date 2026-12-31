@@ -253,6 +253,67 @@ pub enum CommandReferenceError {
     MissingMarkers,
 }
 
+/// The lines of `command`'s `--help`, and every visible subcommand's, that
+/// cite an issue, each prefixed with its command path.
+///
+/// Operators read `--help`, and an issue number tells them nothing (#3362).
+/// Doc comments on clap types become the help, so an issue reference
+/// belongs in a `//` comment beside them. Both binaries' tests call this.
+pub fn issue_citations(command: &mut Command) -> Vec<String> {
+    let mut found = Vec::new();
+    let path = command.get_name().to_string();
+    collect_issue_citations(command, &path, &mut found);
+    found
+}
+
+fn collect_issue_citations(command: &mut Command, path: &str, found: &mut Vec<String>) {
+    for line in command.render_long_help().to_string().lines() {
+        if cites_an_issue(line) {
+            found.push(format!("{path}: {}", line.trim()));
+        }
+    }
+    for sub in command.get_subcommands_mut() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        let path = format!("{path} {}", sub.get_name());
+        collect_issue_citations(sub, &path, found);
+    }
+}
+
+/// Whether `text` cites an issue the way our code does: a `#` and two or
+/// more digits, no letter or digit after them, written as `(#657)`,
+/// `, #366`, `#3284)` or, at the very start, `#2240:`, with no letter or
+/// digit before the `#`. Those shapes leave out what else puts a `#`
+/// before digits in our strings: another project's issue (`runc#5208`),
+/// `PKCS#8`, a CSS
+/// colour (`color: #444;`, `#0f0`), an HTML entity (`&#39;`) and "step
+/// #2". The help-text tests and the source rule for user-visible strings
+/// (#3362) both use it.
+pub fn cites_an_issue(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().any(|(at, &c)| {
+        if c != '#' {
+            return false;
+        }
+        let digits = chars[at + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        let after = chars.get(at + 1 + digits).copied();
+        if digits < 2 || after.is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        let before = at.checked_sub(1).map(|index| chars[index]);
+        // Another project's issue (`runc#5208`) or `PKCS#8`.
+        if before.is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        let after_comma = at >= 2 && chars[at - 1] == ' ' && chars[at - 2] == ',';
+        before == Some('(') || after_comma || after == Some(')') || (at == 0 && after == Some(':'))
+    })
+}
+
 /// Renders the command reference for `cli`, grouped by `groups`, one `###`
 /// heading per group.
 ///
@@ -445,6 +506,35 @@ fn value_name(arg: &Arg) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn help_lines_citing_an_issue_are_found_with_their_command() {
+        let mut command = Command::new("relish").subcommand(
+            Command::new("move")
+                .about("Move an app")
+                .arg(Arg::new("cold").long("cold").help("Starts there (#657).")),
+        );
+        let found = issue_citations(&mut command);
+        assert_eq!(found, ["relish move: Starts there (#657)."]);
+    }
+
+    #[test]
+    fn a_hash_after_a_letter_is_not_an_issue() {
+        assert!(cites_an_issue("Bun refuses it, #366)."));
+        assert!(cites_an_issue("#2240: takes no value"));
+        assert!(!cites_an_issue("private key (PKCS#8 PEM)"));
+        assert!(!cites_an_issue("no number #here"));
+        assert!(cites_an_issue("(a rootless node has no such fence, #3284)"));
+        assert!(cites_an_issue("waits (#3352)"));
+        assert!(!cites_an_issue("issue #12 alone"));
+        assert!(!cites_an_issue("color: #444; border: 1px solid #262626"));
+        assert!(!cites_an_issue("&#39;"));
+        assert!(!cites_an_issue("(1.3.0 to 1.3.5, runc#5208)"));
+        assert!(!cites_an_issue("a colour (#0f0)"));
+        assert!(!cites_an_issue("a colour #00ff00"));
+        assert!(!cites_an_issue("step #2 of 3"));
+        assert!(!cites_an_issue("ends with #"));
+    }
+
     use super::*;
 
     const TEST_GROUPS: &[CommandGroup] = &[

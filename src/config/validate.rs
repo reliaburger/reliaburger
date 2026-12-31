@@ -1085,11 +1085,11 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
         reason,
     };
 
-    // D41: no device passthrough or cluster GPU accounting yet.
+    // D41: no device passthrough or cluster GPU accounting yet (#359).
     if app.gpu.is_some_and(|gpu| gpu > 0) {
         return Err(refuse(
             "gpu",
-            "GPU workloads aren't supported yet (#359)".to_string(),
+            "GPU workloads aren't supported yet".to_string(),
         ));
     }
 
@@ -4296,7 +4296,10 @@ exec = "/usr/bin/python3""#,
     fn gpu_request_is_refused() {
         // D41: no device passthrough or cluster accounting yet (#359).
         let error = validate_app_toml("image = \"trainer:v1\"\ngpu = 1").unwrap_err();
-        assert!(error.to_string().contains("#359"), "{error}");
+        assert!(
+            error.to_string().contains("aren't supported yet"),
+            "{error}"
+        );
         validate_app_toml("image = \"trainer:v1\"\ngpu = 0").unwrap();
     }
 

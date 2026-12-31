@@ -2639,6 +2639,28 @@ The usual causes, and their fixes:
   [`scripts/gym/module_tmp.py`](../scripts/gym/module_tmp.py), which points
   `tempfile` and `$TMPDIR` at one directory per test module and removes it,
   because the code they drive makes its own scratch directories too.
+- **A process owner's control socket.** Each owner listens on
+  `/tmp/rbp-<uid>-<nonce>/control.sock`, a short fixed path whatever
+  `$TMPDIR` says, so the guard never sees it. An owner removes the
+  directory when it retires, and since #3039 whenever else it exits, on an
+  error too (`BoundSocket` in `src/grill/process_owner.rs`). Only a
+  SIGKILL leaves one, and Bun's recovery removes that when it retires the
+  launch; a test that kills an owner outright and drops the launch's
+  directory removes the socket directory itself, as `Owner`'s `Drop` in
+  `tests/suite/process_owner.rs` and `remove_dead_owner_sockets` in
+  `tests/runc_roles.rs` do. Before that, `make test` left about
+  five a run, and the Studio's `/tmp` held 1,683 of them.
+
+A guard stopped by SIGTERM, SIGHUP or Ctrl-C (an agent's tool timing out,
+a closed terminal) stops the suite and every process below it, still
+removes its directory, and exits with 128 plus the signal. One killed
+outright can't, so each guard holds a lock on `<directory>.guard` beside
+its directory, which the suite inherits, and every guard starts by
+removing the directories whose lock nobody holds: neither a guard nor
+anything its suite started. It touches
+nothing without such a lock file, so it never removes another tool's files
+in a shared `/tmp`. Before this, every interrupted `make test-cluster` left
+its whole directory in `/tmp`.
 
 A few things must be shared with other runs, at the same time or later, and
 so can't live in a private directory. The fixture scripts and installer
@@ -2766,12 +2788,17 @@ Homebrew's Python 3.13 on the Studio took 35 seconds over every lookup of
 has `HTTPServer` and `ThreadingHTTPServer` subclasses that name the server
 after its address instead, and runs as a drop-in for `python3 -m http.server`
 with the same arguments. `job_soak.py` and `soak_alert_receiver.py` are
-copied alone into the soak's guests, so each overrides `server_bind` itself.
+copied alone into the soak's guests, and the hardware lab's
+[`stall-server.py`](../image/lab/hardware/stall-server.py) runs under
+`python3 -I`, which can't import a sibling directory's module, so each of
+those three overrides `server_bind` itself.
 
 [`test_no_lookup_http.py`](../scripts/release/test_no_lookup_http.py), in
 `make test-ci-scripts`, makes `socket.getfqdn` raise while each server binds
-and serves, and fails when anything under `scripts/`, `image/tests/`, the
-`Makefile` or the workflows starts a standard-library server.
+and serves, and fails when anything under `scripts/`, `image/tests/`,
+`image/lab/`, the `Makefile` or the workflows starts a standard-library
+server. The one exception is the lab VM's cloud-init, which serves files
+from the Ubuntu guest's own `python3`.
 [`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py) fails
 in about a second when the `python3` running it takes longer than that to
 name 127.0.0.1 or ::1; the process-runtime lane runs it first

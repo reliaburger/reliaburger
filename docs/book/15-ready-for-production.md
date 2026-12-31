@@ -962,7 +962,10 @@ healthy. Nobody reads the name it looked up. So the receiver, the jobs soak's le
 `scripts/release/no_lookup_http.py`, which the other scripts and tests use, bind as
 `socketserver.TCPServer` does and name the server after its address. A unit test makes
 `getfqdn` raise while each server starts, so a server that still asks fails on every
-host, not only on a slow one.
+host, not only on a slow one. A second test scans the scripts for a standard-library
+server started directly. Its first version left out `image/lab/`, and the hardware lab's
+file server there, which runs on the Mac and serves the next OS version to the Wyses, kept
+the lookup until the scan took that directory in too.
 
 Something has to fail on purpose, too. A job, `soak-observe-fail`, runs `false` every 15
 minutes, and every failed run in its history must reach a receiver as `job_run_failed`
@@ -15252,7 +15255,7 @@ remote shell, the terminal has to be the shell's *controlling terminal*, and
 only the leader of a session can take one. So the child owner starts the gate
 with `setsid` in its `pre_exec` instead of a new process group, and the gate
 takes the terminal with the `TIOCSCTTY` ioctl before it `exec`s the command.
-On runc, the command is `runc exec --tty`. runc sees a terminal on its own
+On runc, the command is `runc exec` with a terminal. runc sees a terminal on its own
 stdio, makes a second one inside the container, and copies between the two.
 That's why `tty` inside a container prints `/dev/pts/0` and not "not a tty":
 the container has a terminal of its own. It needs somewhere to make one,
@@ -15263,6 +15266,29 @@ private devpts instance, as Docker's do. Resizes arrive the same way they
 would at your desk. Bun sets the size of its terminal (`TIOCSWINSZ`), the
 kernel sends `SIGWINCH` to whatever runs in the foreground there, and runc
 passes the new size on.
+
+The first size was the catch
+([#3334](https://github.com/reliaburger/reliaburger/issues/3334)). runc
+makes the container's terminal at 0 by 0 and copies the size of Bun's onto
+it only once the command has started, so a command that asks for its size
+straight away (`stty size`, a TUI drawing its first screen) sometimes got 0
+rows and 0 columns: 1 session in 50 on an idle machine, more under load.
+`runc exec --tty` has no flag for a size, but an OCI process spec has a
+`consoleSize`, and runc sets it on the terminal before the command runs. So
+for a terminal session Bun doesn't pass `--tty`: it reads the container's
+`config.json`, takes its `process` (environment, user, working directory,
+capabilities: what `runc exec` itself would have copied), puts in the
+command, `terminal: true`, `TERM=xterm` and the client's size, and passes the
+result with `runc exec --process`. The spec holds the app's decrypted
+environment, as `config.json` does, so it's an owner-only file in the
+bundle, and it lives as long as the session: `ExecSession`'s guard owns an
+`ExecProcessFile` whose `Drop` deletes it, wrapped in `DropOffRuntime` so the
+unlink runs on the blocking pool, and a Bun that dies mid-session leaves one
+that the next Bun sweeps when it adopts the container, or the container's
+retirement does. Rust drops a struct's fields in the
+order they're declared, so the guard's cancellation (which kills the
+command) runs before the file goes. ProcessGrill never had the problem: Bun
+opens the terminal at the asked size before the owner starts the command.
 
 When the session ends, Bun closes its socket and the owner kills the
 command's process group, as for a one-shot exec. runc needed one more thing.
@@ -15944,6 +15970,37 @@ and the last build to finish takes the base with it. A build starting at
 that moment can find its base removed between making it and making its own
 directory beneath it, so `ScopedDir::new` makes the path again when that
 happens.
+
+Two leaks got past the guard altogether, because they never touched its
+directory. The first was the guard itself. An agent's tool that times out
+ends `make` with `SIGTERM`, and Python's default for that signal is to die
+on the spot, with no `finally` and no clean-up, so the run's whole
+directory stayed in `/tmp`. Now `SIGTERM` and `SIGHUP` raise an exception,
+as Ctrl-C's `SIGINT` already did, and the guard stops the suite and every
+process below it before it removes the directory as usual. Stopping only
+the command it started wasn't enough: nextest's test processes are that
+command's children, and orphaned, they kept writing into the directory
+being removed.
+Nothing can catch `SIGKILL`, so each guard also holds an advisory lock
+([`flock`](https://man7.org/linux/man-pages/man2/flock.2.html)) on a file
+beside its directory for as long as it runs. The kernel drops the lock when
+the process dies, however it dies, so the next guard can tell a dead one's
+directory from a live one's: if it can take the lock, nobody holds it. The
+suite inherits the locked file descriptor, and a lock taken with `flock`
+belongs to the open file, not to one process, so it stays held while any
+process from the run still has the file open. A guard killed on its own,
+its suite still running, doesn't have its directory deleted from under the
+live tests. It
+removes only directories that carry such a lock file, never another tool's.
+
+The second was the product's: the process owners' control sockets. A
+socket's path has to fit in about a hundred bytes, so each owner listens in
+`/tmp/rbp-<uid>-<nonce>`, not under the node's data directory or `$TMPDIR`.
+The owner removed that directory when it retired, but not when it stopped
+on an error, such as a record it couldn't write, and the Studio's `/tmp`
+held 1,683 of them. The fix is RAII again: once the owner has bound its
+socket it holds a small `BoundSocket` value, and its `Drop` removes the
+socket and its directory, on every way out of the function, `?` included.
 
 ### Break the assertion's promise deliberately
 
