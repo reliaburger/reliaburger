@@ -3390,10 +3390,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let control = ProcessControl::new(root.path().join("owners"), PathBuf::from("/bin/false"));
         let id = InstanceId("default__dropping-attach-0".into());
-        let started = Instant::now();
         let window = Duration::from_millis(300);
-        let deadline_std = started + ATTACH_SEND_RESERVE + window;
-        let answers_from = deadline_std - Duration::from_millis(50);
+        // Set once the owner is up: preparing it on a cold run can take
+        // longer than the whole window.
+        let timing: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let answers_from = timing.clone();
         let arrivals = Arc::new(Mutex::new(Vec::new()));
         let seen = arrivals.clone();
         let _owner = ImpatientOwner::serving(&control, &id, 0, false, move |connection, pid| {
@@ -3406,6 +3407,7 @@ mod tests {
                 nix::sys::socket::MsgFlags::MSG_PEEK,
             );
             seen.lock().unwrap().push(Instant::now());
+            let answers_from = answers_from.lock().unwrap().unwrap_or_else(Instant::now);
             if Instant::now() < answers_from {
                 // Hold it a while, as a busy owner does, then hang up unread.
                 std::thread::sleep(Duration::from_millis(150));
@@ -3414,6 +3416,9 @@ mod tests {
             answer_attach(connection, pid);
         })
         .await;
+        let started = Instant::now();
+        let deadline_std = started + ATTACH_SEND_RESERVE + window;
+        *timing.lock().unwrap() = Some(deadline_std - Duration::from_millis(50));
         let deadline = tokio::time::Instant::from_std(deadline_std);
         let result = control
             .attach_by(&id, &["true".into()], &attach_request(), deadline)
