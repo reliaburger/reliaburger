@@ -1,0 +1,26 @@
+Planted bug: the council's backup leaves out the permissions.
+
+Promise: 10
+Bug: The export clears every [permission] block from the state before it seals it. The backup opens, and everything else in it is right.
+Expect: after a restore onto new machines, a token limited by a [permission] block can do more than it could before.
+Test: lib council::backup::tests::round_trips_a_real_desired_state
+Reason: assertion `left == right` failed
+Soak: scripts/release/qualify-clean-restore.sh
+
+diff --git a/src/council/backup.rs b/src/council/backup.rs
+index 31722a78a..abb58bedb 100644
+--- a/src/council/backup.rs
++++ b/src/council/backup.rs
+@@ -570,10 +570,11 @@ pub async fn backup_tick(
+     config: &BackupConfig,
+     now: SystemTime,
+ ) -> Result<(), BackupError> {
+-    let desired = council
++    let mut desired = council
+         .desired_state_linearizable()
+         .await
+         .map_err(|e| BackupError::NotLeader(e.to_string()))?;
++    desired.permissions.clear();
+     let key = BackupKey::for_state(&desired, now);
+     // Encoding and encrypting the whole desired state is CPU work that grows
+     // with the cluster: off the runtime.

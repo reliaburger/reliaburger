@@ -1,0 +1,23 @@
+Planted bug: a moved volume's files are never flushed on the new node.
+
+Promise: 3
+Bug: The target of a move writes each file of the volume and checks its digest, but skips the fsync before it writes the receipt that lets the app switch over.
+Expect: a power cut on the new node soon after a move leaves empty or short files that the app had flushed on the old one.
+Test: lib moves::volume::tests::a_crash_at_any_step_leaves_one_home
+Reason: assertion `left == right` failed
+Soak: none: no run cuts power just after a move
+
+diff --git a/src/moves/volume.rs b/src/moves/volume.rs
+index 1b4db098c..253530578 100644
+--- a/src/moves/volume.rs
++++ b/src/moves/volume.rs
+@@ -885,8 +885,7 @@ fn write_file(
+             got,
+         });
+     }
+-    file.sync_all()
+-        .map_err(io_error(format!("sync {}", target.display())))
++    Ok(())
+ }
+ 
+ /// Owners and modes, once every entry exists: a directory's mode could

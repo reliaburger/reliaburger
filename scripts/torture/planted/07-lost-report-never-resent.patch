@@ -1,0 +1,22 @@
+Planted bug: a node that loses one report to the leader never sends another.
+
+Promise: 7
+Bug: When a state report can't be delivered, the node drops the leader's address instead of trying again on the next tick. It only reports again once the leader changes.
+Expect: after a short network fault ends, a healthy node stays silent, the leader moves its apps away, and the cluster never recovers by itself.
+Test: suite reporting_tree::reporting_tree_failover
+Reason: timed out waiting
+Soak: scripts/release/qualify-sustained.sh
+
+diff --git a/src/reporting/worker.rs b/src/reporting/worker.rs
+index 44b0d9237..b129dbf67 100644
+--- a/src/reporting/worker.rs
++++ b/src/reporting/worker.rs
+@@ -351,6 +351,8 @@ impl<T: ReportingTransport> ReportWorker<T> {
+                 crate::diag!(
+                     "report worker: admission at {parent} failed; next tick collects fresh state: {error}"
+                 );
++                self.parent_address = None;
++                return;
+             }
+         }
+     }

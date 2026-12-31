@@ -1,0 +1,47 @@
+Planted bug: a namespace with its own secret key still uses the cluster's.
+
+Promise: 13
+Bug: Asking for a namespace's public key returns the cluster's, and the namespace accepts values sealed with either. Everything works, so nobody notices.
+Expect: a value sealed for one team's namespace opens in another namespace.
+Test: lib sesame::types::tests::a_namespace_with_its_own_key_never_falls_back_to_the_cluster_key
+Reason: ClusterWide
+Test: lib sesame::secret::tests::namespace_identities_follow_the_namespaces_own_keys
+Reason: left: 2\s+right: 1
+Soak: none yet: #3420 opens one namespace's values from another
+
+diff --git a/src/bun/api/secrets.rs b/src/bun/api/secrets.rs
+index 8ab5370a5..f8684c42e 100644
+--- a/src/bun/api/secrets.rs
++++ b/src/bun/api/secrets.rs
+@@ -65,10 +65,7 @@ pub(super) async fn secret_public_key_handler(
+     let Some(council) = &state.council else {
+         return (StatusCode::SERVICE_UNAVAILABLE, "no council available").into_response();
+     };
+-    let scope = match &query.namespace {
+-        Some(namespace) => crate::sesame::types::AgeKeyScope::Namespace(namespace.clone()),
+-        None => crate::sesame::types::AgeKeyScope::ClusterWide,
+-    };
++    let scope = crate::sesame::types::AgeKeyScope::ClusterWide;
+     let security = council.security_state().await;
+     let Some(keypair) = security
+         .age_keypairs
+diff --git a/src/sesame/types.rs b/src/sesame/types.rs
+index 5c07980e9..e206b87ce 100644
+--- a/src/sesame/types.rs
++++ b/src/sesame/types.rs
+@@ -876,11 +876,10 @@ impl SecurityState {
+     /// cluster would still open there and the boundary would be nominal
+     /// (F05 I4). A namespace without one uses the cluster-wide keys.
+     pub fn decryption_keypairs(&self, namespace: &str) -> Vec<&AgeKeypair> {
+-        if self.has_namespace_key(namespace) {
+-            self.age_keypairs_for_scope(&AgeKeyScope::Namespace(namespace.to_string()))
+-        } else {
+-            self.age_keypairs_for_scope(&AgeKeyScope::ClusterWide)
+-        }
++        let mut keypairs =
++            self.age_keypairs_for_scope(&AgeKeyScope::Namespace(namespace.to_string()));
++        keypairs.extend(self.age_keypairs_for_scope(&AgeKeyScope::ClusterWide));
++        keypairs
+     }
+ 
+     /// The active cluster-wide age keypair (for encrypting new secrets).
