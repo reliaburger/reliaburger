@@ -19,7 +19,9 @@ Test leases are the council state a client can write and read back: the
 lease record is the key-value pair (lease id to expiry and state) and the
 namespace is the lock. The council has no general key-value API to record.
 
-`linearizability.py check` reads the history this writes.
+`linearizability.py check` reads the history this writes. The torture
+history (torture_history.py, docs/design/torture-history.md) extends these
+lines with other operations, faults and observations.
 
 Subcommands:
   run --history FILE --node NAME=PORT... --token-file F [--ca CA] [--clients N]
@@ -101,7 +103,9 @@ class Recorder:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                last_id = max(last_id, int(event.get("id", 0)))
+                # Another recorder's lines have ids of their own.
+                if isinstance(event.get("id"), int):
+                    last_id = max(last_id, event["id"])
                 last_mono = max(last_mono, float(event.get("mono", 0)))
         self.next_id = last_id + 1
         self.offset = max(0.0, last_mono - time.monotonic() + 1.0)

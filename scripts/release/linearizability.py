@@ -116,7 +116,10 @@ def operations_from_events(events):
     calls, returns = {}, {}
     for event in events:
         if event.get("event") == "call":
-            calls[event["id"]] = event
+            # The torture history (torture_history.py) holds deploys, jobs and
+            # the rest beside the leases; the model covers only the leases.
+            if event.get("op") in KINDS:
+                calls[event["id"]] = event
         elif event.get("event") == "return":
             returns[event["id"]] = event
     operations = []
