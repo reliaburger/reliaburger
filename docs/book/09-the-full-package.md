@@ -1441,6 +1441,22 @@ the test now skips it unread by the parser (`may_take_a_lock`). That leaves
 both checks, so a new entry the text check missed would fail it. Twenty-four
 copies in parallel used to take 31 to 38 s each; now they take 4 to 8.
 
+The same trick later caught a habit of ours. We cite the issue behind a line
+of code, and sometimes the citation slipped from the comment into the
+string: the 0.4.2 exit test found journal lines ending "…once a leader
+grants the lease (#3352)", which tells an operator nothing (#3362).
+`user_text_rule` walks every file under `src/` with `syn`'s `Visit` trait,
+whose default methods descend into every node, so we override only the ones
+that matter. `visit_lit_str` checks each string literal for `(#` and a digit.
+`visit_attribute` does nothing, which skips doc comments: `///` is sugar for a
+`#[doc = "..."]` attribute. `visit_item_mod` and its siblings stop at
+anything marked `#[cfg(test)]` or `#[test]`, because a test's failure message
+may cite what it guards. Macro arguments (`diag!`, `format!`, `bail!`) come as
+a raw token stream, so the rule walks the tokens and turns each literal back
+into a string with `syn::Lit::new`. Help text is the other place an operator
+reads our doc comments, so a test in each binary renders every command's
+`--help` and fails on an issue number there too.
+
 ### Download before you trust, verify before you replace
 
 The installer needs a guest image and prebuilt binaries. A partial download

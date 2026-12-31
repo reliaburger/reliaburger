@@ -133,10 +133,11 @@ pub fn parse_config(text: &str) -> Result<NetlogTarget, NetlogError> {
     target.ok_or(NetlogError::NoTarget)?.parse()
 }
 
-/// The file bun writes for `target`.
+/// The file bun writes for `target`. It warns that the logs travel in
+/// cleartext (#2149).
 pub fn render_config(target: NetlogTarget) -> String {
     format!(
-        "# Boot logs go here over UDP, in cleartext (#2149).\n\
+        "# Boot logs go here over UDP, in cleartext.\n\
          # `relish os boot-logs --off` deletes this file to stop sending them.\n\
          target={target}\n"
     )

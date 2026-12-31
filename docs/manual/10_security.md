@@ -1406,6 +1406,14 @@ relish secret pubkey --namespace team-a
 relish secret encrypt --pubkey "$(relish secret pubkey --namespace team-a)" --value-file db-password.txt
 ```
 
+The leader creates the namespace's key within a few seconds of the
+namespace's commit. Until it has, `relish secret pubkey --namespace team-a`
+waits for it, for up to 15 seconds, and then fails with "namespace team-a's
+secret key isn't ready yet; retry" and a non-zero exit, so a script never
+gets an empty key. `relish secret encrypt` refuses an empty or malformed
+`--pubkey` too. In a script, stop on the first failure (`set -e`), so a
+value never gets sealed to nothing.
+
 The re-seal covers apps only. Encrypt a job's values in an opted-in
 namespace with the namespace key from the start.
 

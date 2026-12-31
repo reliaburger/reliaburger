@@ -616,9 +616,10 @@ fn run_locked_owner(
             if let missed_exit::Verdict::Missed { pid, exit_code } =
                 watch.look(&children, Instant::now())
             {
+                // #2881: runc can miss its command's exit and hang.
                 eprintln!(
                     "bun: runc {runc} missed the exit of its command {pid} (exit {exit_code}) \
-                     for {} s; killing runc and answering with that exit (#2881)",
+                     for {} s; killing runc and answering with that exit",
                     missed_exit::GRACE.as_secs()
                 );
                 // This log goes with the helper's directory; the marker
@@ -741,8 +742,9 @@ fn watch_the_fence(
     let Some(cgroup) = fence else {
         return;
     };
+    // #3269: the guardian kills the workload when the lease can't be held.
     let mut end_lease = |why: String| {
-        eprintln!("bun: {why}; killing the workload under its writer lease (#3269)");
+        eprintln!("bun: {why}; killing the workload under its writer lease");
         if let Some(held) = lease.as_mut() {
             held.revoke();
         }
@@ -760,7 +762,7 @@ fn watch_the_fence(
         *guardian = None;
         match guardian::spawn(cgroup) {
             Ok(next) => {
-                eprintln!("bun: the writer lease's guardian died; forked another (#3269)");
+                eprintln!("bun: the writer lease's guardian died; forked another");
                 *guardian = Some(next);
             }
             Err(error) => end_lease(format!(
@@ -808,7 +810,7 @@ impl LeaseEnforcement {
             OwnerVerdict::Stop { kill_at_ns } => {
                 if !self.stop_sent {
                     eprintln!(
-                        "bun: the writer lease runs out in {} ms; stopping the workload (#2114)",
+                        "bun: the writer lease runs out in {} ms; stopping the workload",
                         lease.expires_ns().saturating_sub(now) / 1_000_000
                     );
                     owned.stop(record.launch.spec.stop_signal().to_nix())?;
@@ -819,7 +821,7 @@ impl LeaseEnforcement {
             OwnerVerdict::Kill => {
                 if !self.killed {
                     eprintln!(
-                        "bun: the writer lease has {} ms left; killing the workload (#2114)",
+                        "bun: the writer lease has {} ms left; killing the workload",
                         lease.expires_ns().saturating_sub(now) / 1_000_000
                     );
                     owned.signal(Signal::SIGKILL)?;

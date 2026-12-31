@@ -1225,7 +1225,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 .is_some_and(|instance| instance.created_at == *created)
         });
         self.writer_lease_waits.insert(id.clone(), created_at);
-        crate::diag!("bun: {id} waits for a writer lease to start again: {refusal} (#3351)");
+        // #3351: a restart waits for the leader to grant its writer lease.
+        crate::diag!("bun: {id} waits for a writer lease to start again: {refusal}");
         let decision = crate::bun::decisions::Decision::new("restart.awaits_writer_lease")
             .with("instance", &id.0)
             .with("refusal", refusal.to_string());

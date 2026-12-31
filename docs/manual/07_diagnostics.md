@@ -363,7 +363,9 @@ minute by minute, as kubernetes-mixin's `CPUThrottlingHigh` alert does: "web
 throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit
 250m". It's a warning only when the share over the last 5 minutes has stayed
 at 25% or more for 15, so a burst raises nothing, and it clears within 5
-minutes of the throttling stopping. It's never critical. While a CPU
+minutes of the throttling stopping. An app that no longer runs on a node,
+because you deleted it or it moved, drops out of that node's counters at
+once, so a deleted app is never named. It's never critical. While a CPU
 autoscaler on the app has room to add replicas, it isn't raised at all, and
 its OK row says so (why: `observability`). `fault-on-app` is why an app
 misbehaves, so `relish agent context` ranks it with the other causes, ahead

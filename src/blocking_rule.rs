@@ -257,7 +257,7 @@ impl std::fmt::Display for Site {
 /// Whether `attrs` make an item test-only: a `cfg` that names `test`
 /// (`#[cfg(test)]`, `#[cfg(all(test, target_os = "linux"))]`), or a test
 /// function's own attribute (`#[test]`, `#[tokio::test]`).
-fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let names_test = attr.path().is_ident("cfg")
             && attr.meta.require_list().is_ok_and(|list| {

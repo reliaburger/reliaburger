@@ -76,7 +76,30 @@ pub(super) async fn secret_public_key_handler(
         .filter(|key| key.scope == scope && !key.read_only)
         .max_by_key(|key| key.generation)
     else {
+        let opted_in = match &query.namespace {
+            Some(namespace) => {
+                council
+                    .read_desired(|state| {
+                        state
+                            .namespaces
+                            .get(namespace)
+                            .is_some_and(|spec| spec.secret_key)
+                    })
+                    .await
+            }
+            None => false,
+        };
         return match &query.namespace {
+            // The leader creates an opted-in namespace's first key within a
+            // few seconds of its commit (#3389): until then, say to retry.
+            Some(namespace) if opted_in => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "namespace {namespace}'s secret key isn't ready yet; retry in a few \
+                     seconds, once the leader has created it"
+                ),
+            )
+                .into_response(),
             Some(namespace) => (
                 StatusCode::NOT_FOUND,
                 format!(

@@ -253,6 +253,43 @@ pub enum CommandReferenceError {
     MissingMarkers,
 }
 
+/// The lines of `command`'s `--help`, and every visible subcommand's, that
+/// cite an issue, each prefixed with its command path.
+///
+/// Operators read `--help`, and an issue number tells them nothing (#3362).
+/// Doc comments on clap types become the help, so an issue reference
+/// belongs in a `//` comment beside them. Both binaries' tests call this.
+pub fn issue_citations(command: &mut Command) -> Vec<String> {
+    let mut found = Vec::new();
+    let path = command.get_name().to_string();
+    collect_issue_citations(command, &path, &mut found);
+    found
+}
+
+fn collect_issue_citations(command: &mut Command, path: &str, found: &mut Vec<String>) {
+    for line in command.render_long_help().to_string().lines() {
+        if cites_an_issue(line) {
+            found.push(format!("{path}: {}", line.trim()));
+        }
+    }
+    for sub in command.get_subcommands_mut() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        let path = format!("{path} {}", sub.get_name());
+        collect_issue_citations(sub, &path, found);
+    }
+}
+
+/// Whether `text` cites an issue: a `#` and a digit that don't follow a
+/// letter or digit, so `(#657)` and `, #366` count and `PKCS#8` doesn't.
+fn cites_an_issue(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(2).enumerate().any(|(at, pair)| {
+        pair[0] == '#' && pair[1].is_ascii_digit() && (at == 0 || !chars[at - 1].is_alphanumeric())
+    })
+}
+
 /// Renders the command reference for `cli`, grouped by `groups`, one `###`
 /// heading per group.
 ///
@@ -445,6 +482,25 @@ fn value_name(arg: &Arg) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn help_lines_citing_an_issue_are_found_with_their_command() {
+        let mut command = Command::new("relish").subcommand(
+            Command::new("move")
+                .about("Move an app")
+                .arg(Arg::new("cold").long("cold").help("Starts there (#657).")),
+        );
+        let found = issue_citations(&mut command);
+        assert_eq!(found, ["relish move: Starts there (#657)."]);
+    }
+
+    #[test]
+    fn a_hash_after_a_letter_is_not_an_issue() {
+        assert!(cites_an_issue("Bun refuses it, #366)."));
+        assert!(cites_an_issue("#2240: takes no value"));
+        assert!(!cites_an_issue("private key (PKCS#8 PEM)"));
+        assert!(!cites_an_issue("no number #here"));
+    }
+
     use super::*;
 
     const TEST_GROUPS: &[CommandGroup] = &[

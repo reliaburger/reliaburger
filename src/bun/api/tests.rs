@@ -5685,6 +5685,55 @@ async fn secret_public_key_serves_a_namespaces_own_key() {
     assert_eq!(status, StatusCode::OK, "the cluster key is still public");
 }
 
+/// #3389: the leader creates an opted-in namespace's key a few seconds
+/// after the namespace commits. Asked in between, the answer is a 503 that
+/// says to retry, not the 404 for a namespace that never asked for a key.
+#[tokio::test]
+async fn a_namespace_key_not_created_yet_is_a_retryable_503() {
+    let council = seeded_council_with_ikm("public-key-not-ready").await;
+    council
+        .write(crate::council::RaftRequest::NamespaceSpec {
+            name: "shop".to_string(),
+            spec: Box::new(crate::config::NamespaceSpec {
+                cpu: None,
+                memory: None,
+                gpu: None,
+                max_apps: None,
+                max_replicas: None,
+                secret_key: true,
+            }),
+        })
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    let app = router(
+        tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(council.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+    );
+    let (status, body) = get(app.clone(), "/v1/secret/public-key?namespace=shop").await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("isn't ready yet; retry"), "{body}");
+
+    let shop = give_namespace_a_key(&council, "shop").await;
+    let (status, body) = get(app, "/v1/secret/public-key?namespace=shop").await;
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["public_key"], shop.public_key);
+}
+
 /// F05 I4: a namespace's key rotates and finalises on its own, without
 /// touching the cluster key or another namespace's, and both steps are
 /// audited with the namespace named.
@@ -11731,6 +11780,41 @@ async fn the_chart_endpoint_draws_a_histogram_quantile_from_its_buckets() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
     }
+    shutdown.cancel();
+}
+
+/// #3369: `/v1/diagnostics` leaves out the stored throttling counters of
+/// an app with no instance on the node, so `relish wtf` doesn't keep
+/// naming an app after it's deleted.
+#[tokio::test]
+async fn diagnostics_leave_out_the_throttling_of_a_deleted_app() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut samples: Vec<LabelledSample<'_>> = Vec::new();
+    for (name, at, value) in [
+        ("process_cpu_periods_total", now - 70, 1000.0),
+        ("process_cpu_periods_total", now - 10, 1600.0),
+        ("process_cpu_throttled_periods_total", now - 70, 100.0),
+        ("process_cpu_throttled_periods_total", now - 10, 700.0),
+    ] {
+        samples.push((
+            name,
+            "default/ex-ledger",
+            "ex-ledger-0",
+            &[("namespace", "default")][..],
+            at,
+            value,
+        ));
+    }
+    let (app, shutdown, _dir) = test_setup_with_labelled_metrics(&samples).await;
+    let (status, body) = get(app, "/v1/diagnostics").await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: crate::bun::diagnostics::LocalDiagnosticSnapshot =
+        serde_json::from_slice(&body).unwrap();
+    let throttling = snapshot
+        .cpu_throttling
+        .value()
+        .expect("throttling is available");
+    assert!(throttling.is_empty(), "{throttling:?}");
     shutdown.cancel();
 }
 
