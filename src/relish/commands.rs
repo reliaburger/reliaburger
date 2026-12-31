@@ -6218,21 +6218,23 @@ pub async fn snapshot_list_from(
 /// volume the app no longer declares, #3350): it's ignored, and naming one
 /// is refused. A named manifest that can't be read fails with the reader's
 /// code. With none named, an archive a node took after it had handed the
-/// app on (`handovers`, #3367) is never chosen: it holds a copy nobody
-/// writes to any more. Naming one is the operator's call, and is allowed.
+/// app on (by `history`, #3367) is never chosen: it holds a copy nobody
+/// writes to any more. If the history doesn't lead to the app's present
+/// home, the choice is refused. Naming an archive is the operator's call,
+/// and is allowed.
 pub fn choose_archives(
     listed: Vec<crate::grill::archive::ListedArchive>,
     named: &[String],
     declared: &[String],
-    handovers: &[Handover],
-) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
+    history: &AppHistory,
+) -> Result<ChosenArchives, RelishError> {
     if declared.is_empty() {
         return Err(RelishError::SnapshotRestore(
             "the app declares no managed volume, so there's nothing to restore".to_string(),
         ));
     }
     if named.is_empty() {
-        return newest_whole_snapshot(listed, declared, handovers);
+        return newest_whole_snapshot(listed, declared, history);
     }
     let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
     let mut listed = listed;
@@ -6281,7 +6283,10 @@ pub fn choose_archives(
             manifest: archive.manifest_key,
         });
     }
-    Ok(chosen)
+    Ok(ChosenArchives {
+        archives: chosen,
+        skipped: Vec::new(),
+    })
 }
 
 /// The newest snapshot with a readable archive for every volume in
@@ -6289,36 +6294,61 @@ pub fn choose_archives(
 /// snapshot is one node's name for one sweep: every volume's archive from
 /// that node under that name. `listed` is newest first; archives of any
 /// other volume are left out (#3350), and so are archives a node took after
-/// it had handed the app on (#3367).
+/// it had handed the app on (#3367); the skipped ones newer than the choice
+/// come back with it, so the operator hears of them.
 fn newest_whole_snapshot(
     listed: Vec<crate::grill::archive::ListedArchive>,
     declared: &[String],
-    handovers: &[Handover],
-) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
-    let (readable, stale): (Vec<_>, Vec<_>) = listed
-        .into_iter()
-        .filter_map(|archive| archive.manifest.ok().map(|m| (archive.manifest_key, m)))
-        .filter(|(_, manifest)| declared.contains(&manifest.volume_path))
-        .partition(|(_, manifest)| !taken_after_handing_on(handovers, manifest));
+    history: &AppHistory,
+) -> Result<ChosenArchives, RelishError> {
+    let mut readable = Vec::new();
+    let mut skipped = Vec::new();
+    for archive in listed {
+        let Ok(manifest) = archive.manifest else {
+            continue;
+        };
+        if !declared.contains(&manifest.volume_path) {
+            continue;
+        }
+        match handed_on_before(&history.handovers, &manifest) {
+            Some(left) => skipped.push(SkippedArchive {
+                manifest: archive.manifest_key,
+                node: manifest.node,
+                taken_at: manifest.created_at,
+                left: left.clone(),
+            }),
+            None => readable.push((archive.manifest_key, manifest)),
+        }
+    }
     let mut volumes: Vec<&str> = declared.iter().map(String::as_str).collect();
     volumes.sort_unstable();
     volumes.dedup();
-    if readable.is_empty() && !stale.is_empty() {
-        return Err(RelishError::SnapshotRestore(format!(
-            "every readable archive of the app's volumes ({}) was taken by a node after the \
-             app had moved off it; name one with --archive if you mean to restore it",
-            volumes.join(", ")
-        )));
-    }
-    if readable.is_empty() {
+    if readable.is_empty() && skipped.is_empty() {
         return Err(RelishError::SnapshotRestore(format!(
             "the store holds no readable archive of the app's volumes ({}); `relish snapshot \
              list --from` says why",
             volumes.join(", ")
         )));
     }
+    if let Some(gap) = history.gap() {
+        return Err(RelishError::SnapshotRestore(format!(
+            "the cluster's records don't say which archive holds the app's newest data: {gap}; \
+             name one archive per volume with --archive (`relish snapshot list --from` lists \
+             them){}",
+            skipped_lines(&skipped)
+        )));
+    }
+    if readable.is_empty() {
+        return Err(RelishError::SnapshotRestore(format!(
+            "every readable archive of the app's volumes ({}) was taken by a node after the \
+             app had moved off it; name one with --archive if you mean to restore it{}",
+            volumes.join(", "),
+            skipped_lines(&skipped)
+        )));
+    }
     let mut tried: Vec<(&str, &str)> = Vec::new();
     for (_, newest) in &readable {
+        let taken_at = newest.created_at;
         let snapshot = (newest.node.as_str(), newest.snapshot.as_str());
         if tried.contains(&snapshot) {
             continue;
@@ -6337,14 +6367,158 @@ fn newest_whole_snapshot(
             }
         }
         if chosen.len() == volumes.len() {
-            return Ok(chosen);
+            skipped.retain(|archive| archive.taken_at > taken_at);
+            return Ok(ChosenArchives {
+                archives: chosen,
+                skipped,
+            });
         }
     }
     Err(RelishError::SnapshotRestore(format!(
         "no snapshot in the store has a readable archive for every volume ({}); name one \
-         archive per volume with --archive",
-        volumes.join(", ")
+         archive per volume with --archive{}",
+        volumes.join(", "),
+        skipped_lines(&skipped)
     )))
+}
+
+/// The archives a restore or a rehearsal takes, and the ones it passed over
+/// to take them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChosenArchives {
+    /// One archive per volume.
+    pub archives: Vec<crate::moves::RestoreChoice>,
+    /// The archives newer than those that were skipped as stale, newest
+    /// first (#3367).
+    pub skipped: Vec<SkippedArchive>,
+}
+
+impl ChosenArchives {
+    /// Say on stderr which newer archives were skipped, and why.
+    pub fn report_skipped(&self) {
+        if !self.skipped.is_empty() {
+            eprintln!(
+                "relish: a newer archive isn't the app's own data and was skipped; name it with \
+                 --archive if you want it{}",
+                skipped_lines(&self.skipped)
+            );
+        }
+    }
+}
+
+/// An archive its node took after it had handed the app on (#3367).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedArchive {
+    /// The manifest's key, which `--archive` takes.
+    pub manifest: String,
+    /// The node that took it.
+    pub node: String,
+    /// When, on that node's clock.
+    pub taken_at: std::time::SystemTime,
+    /// The handover that took the app off that node.
+    pub left: Handover,
+}
+
+impl std::fmt::Display for SkippedArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let taken = self
+            .taken_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let node = cleaned(&from_bucket(&self.node));
+        write!(
+            f,
+            "{}: {node} took it at {}, after the app had moved from {node} to {} at {}",
+            cleaned(&from_bucket(&self.manifest)),
+            utc_seconds(taken.as_secs()),
+            self.left.to,
+            utc_seconds(self.left.at_unix_ms / 1000),
+        )
+    }
+}
+
+/// A time to the second, as `relish snapshot list --from` prints it.
+fn utc_seconds(unix_seconds: u64) -> String {
+    rfc3339(unix_seconds).unwrap_or_else(|| unix_seconds.to_string())
+}
+
+/// How many skipped archives a message lists; a store keeps every archive
+/// ever uploaded, and a home cut off for a day can add hundreds.
+const SKIPPED_ARCHIVES_LISTED: usize = 10;
+
+/// The newest of `skipped`, one per line, to end a message with; empty when
+/// nothing was skipped.
+fn skipped_lines(skipped: &[SkippedArchive]) -> String {
+    let mut lines: String = skipped
+        .iter()
+        .take(SKIPPED_ARCHIVES_LISTED)
+        .map(|archive| format!("\n  skipped {archive}"))
+        .collect();
+    if skipped.len() > SKIPPED_ARCHIVES_LISTED {
+        lines.push_str(&format!(
+            "\n  and {} older ones",
+            skipped.len() - SKIPPED_ARCHIVES_LISTED
+        ));
+    }
+    lines
+}
+
+/// Where an app has been, as far as the cluster has it on record (#3367).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppHistory {
+    /// Its moves, failovers and restores past activation.
+    pub handovers: Vec<Handover>,
+    /// The nodes that hold its managed volumes now, or for a stopped app,
+    /// where it last ran.
+    pub homes: Vec<String>,
+}
+
+impl AppHistory {
+    /// How the handovers fail to lead to the app's present homes, if they
+    /// do. Not every change of node is a move: the scheduler places a
+    /// volume app afresh once its home is decommissioned, or stops matching
+    /// the app's required labels. After that the handovers don't say whose
+    /// archive is stale, and the last one may name the present home as a
+    /// node the app left.
+    fn gap(&self) -> Option<String> {
+        let latest = self.handovers.iter().max_by_key(|h| h.at_unix_ms)?;
+        let homes = match self.homes.as_slice() {
+            [] => "no node holds its volumes now".to_string(),
+            homes => format!("its home is {} now", homes.join(", ")),
+        };
+        let left_a_home = self.homes.iter().any(|home| {
+            self.handovers
+                .iter()
+                .filter(|h| h.involves(home))
+                .max_by_key(|h| h.at_unix_ms)
+                .is_some_and(|h| h.took_it_off(home))
+        });
+        (left_a_home || !self.homes.contains(&latest.to)).then(|| {
+            format!(
+                "its last move on record went to {} at {}, but {homes}",
+                latest.to,
+                utc_seconds(latest.at_unix_ms / 1000)
+            )
+        })
+    }
+}
+
+/// Read `namespace/app`'s history from the leader, through whichever node
+/// `client` talks to.
+pub async fn app_history(
+    client: &BunClient,
+    app: &str,
+    namespace: &str,
+) -> Result<AppHistory, RelishError> {
+    let handovers = handovers_of(&client.moves().await?.moves, namespace, app);
+    let homes = client
+        .desired_apps()
+        .await?
+        .into_iter()
+        .find(|row| row.namespace == namespace && row.app == app)
+        .map(|row| row.volume_homes)
+        .unwrap_or_default();
+    Ok(AppHistory { handovers, homes })
 }
 
 /// One handover of an app between nodes, as the council recorded it: a
@@ -6355,11 +6529,24 @@ pub struct Handover {
     pub from: String,
     /// The node it went to.
     pub to: String,
-    /// When it was asked for, in milliseconds since the Unix epoch: the
-    /// failover's decision, or the request of a move or a restore. The
-    /// node it left may still snapshot until activation, so this errs
-    /// towards leaving out an archive that was still current.
+    /// When it was asked for, on the leader's clock, in milliseconds since
+    /// the Unix epoch: the failover's decision, or the request of a move or
+    /// a restore. The record doesn't keep the time of activation, so the
+    /// old home counts as left, and the new one as current, from the
+    /// request.
     pub at_unix_ms: u64,
+}
+
+impl Handover {
+    fn involves(&self, node: &str) -> bool {
+        self.from == node || self.to == node
+    }
+
+    /// Whether it left `node` without the app. (A restore in place goes
+    /// from a node to itself.)
+    fn took_it_off(&self, node: &str) -> bool {
+        self.from == node && self.to != node
+    }
 }
 
 /// `namespace/app`'s handovers among the moves the cluster keeps.
@@ -6383,14 +6570,14 @@ pub fn handovers_of(
         .collect()
 }
 
-/// Whether the node that took `manifest`'s snapshot had handed the app on
-/// by then: the last handover before it that involves the node took the
-/// app away from it. A node that never handed the app on, or got it back,
-/// took a snapshot of the app's current data.
-fn taken_after_handing_on(
-    handovers: &[Handover],
+/// The handover that took the app off the node that took `manifest`'s
+/// snapshot, if it had by then: the last one before the snapshot that
+/// involves the node. `None` for a node that never handed the app on, or
+/// got it back: its snapshot is of the app's current data.
+fn handed_on_before<'a>(
+    handovers: &'a [Handover],
     manifest: &crate::grill::archive::manifest::ArchiveManifest,
-) -> bool {
+) -> Option<&'a Handover> {
     let taken_ms = manifest
         .created_at
         .duration_since(std::time::UNIX_EPOCH)
@@ -6399,9 +6586,9 @@ fn taken_after_handing_on(
     handovers
         .iter()
         .filter(|handover| handover.at_unix_ms <= taken_ms)
-        .filter(|handover| handover.from == manifest.node || handover.to == manifest.node)
+        .filter(|handover| handover.involves(&manifest.node))
         .max_by_key(|handover| handover.at_unix_ms)
-        .is_some_and(|last| last.from == manifest.node && last.to != manifest.node)
+        .filter(|last| last.took_it_off(&manifest.node))
 }
 
 /// The archive key a listed manifest names, so `--archive` takes either.
@@ -6498,12 +6685,19 @@ pub async fn restore_from_store(
         .map_err(|e| RelishError::SnapshotRestore(format!("{}: {e}", e.code())))?;
     require_a_readable_archive(&listed)?;
     let declared = declared_volumes(client, request.app, request.namespace).await?;
-    let handovers = handovers_of(&client.moves().await?.moves, request.namespace, request.app);
+    // Naming the archives is the operator's word for which data they want.
+    let history = if request.archives.is_empty() {
+        app_history(client, request.app, request.namespace).await?
+    } else {
+        AppHistory::default()
+    };
+    let chosen = choose_archives(listed, request.archives, &declared, &history)?;
+    chosen.report_skipped();
     let command = crate::moves::RestoreCommand {
         app: request.app.to_string(),
         namespace: request.namespace.to_string(),
         from: request.from.to_string(),
-        archives: choose_archives(listed, request.archives, &declared, &handovers)?,
+        archives: chosen.archives,
         to: request.to.map(str::to_string),
         node_is_off: request.node_is_off.map(str::to_string),
     };
@@ -6653,15 +6847,24 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap();
         let picked: Vec<_> = chosen
+            .archives
             .iter()
             .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
             .collect();
         assert_eq!(picked, [("/data", "m2"), ("/logs", "m3")]);
-        assert!(super::choose_archives(Vec::new(), &[], &declared(&["/data"]), &[]).is_err());
+        assert!(
+            super::choose_archives(
+                Vec::new(),
+                &[],
+                &declared(&["/data"]),
+                &super::AppHistory::default()
+            )
+            .is_err()
+        );
         let torn = super::choose_archives(
             vec![
                 taken("m1", "/data", "a", "300"),
@@ -6669,7 +6872,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6684,15 +6887,15 @@ mod tests {
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m3".into()],
             &declared(&["/data"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap();
-        assert_eq!(chosen[0].manifest, "m3");
+        assert_eq!(chosen.archives[0].manifest, "m3");
         let missing = super::choose_archives(
             vec![listed("m1", "/data")],
             &["nope".into()],
             &declared(&["/data"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6701,7 +6904,7 @@ mod tests {
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m1".into(), "m3".into()],
             &declared(&["/data"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6713,10 +6916,14 @@ mod tests {
                 problem: crate::grill::archive::ManifestProblem::BeforeSealing,
             }),
         };
-        let error =
-            super::choose_archives(vec![unreadable], &["m9".into()], &declared(&["/data"]), &[])
-                .unwrap_err()
-                .to_string();
+        let error = super::choose_archives(
+            vec![unreadable],
+            &["m9".into()],
+            &declared(&["/data"]),
+            &super::AppHistory::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("manifest_unreadable"), "{error}");
     }
 
@@ -6774,10 +6981,11 @@ mod tests {
             ],
             &[],
             &declared(&["/data"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap();
         let picked: Vec<_> = chosen
+            .archives
             .iter()
             .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
             .collect();
@@ -6792,7 +7000,7 @@ mod tests {
             ],
             &["t1".into()],
             &declared(&["/data"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6807,7 +7015,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
-            &[],
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6817,9 +7025,14 @@ mod tests {
                 && !missing.contains("tombstone"),
             "{missing}"
         );
-        let none = super::choose_archives(vec![taken("m2", "/data", "a", "1")], &[], &[], &[])
-            .unwrap_err()
-            .to_string();
+        let none = super::choose_archives(
+            vec![taken("m2", "/data", "a", "1")],
+            &[],
+            &[],
+            &super::AppHistory::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(none.contains("declares no managed volume"), "{none}");
     }
 
@@ -6840,8 +7053,25 @@ mod tests {
         }
     }
 
-    fn picked(chosen: &[crate::moves::RestoreChoice]) -> Vec<&str> {
+    /// `handovers`, of an app whose home is `home` now.
+    fn history(handovers: &[super::Handover], home: &str) -> super::AppHistory {
+        super::AppHistory {
+            handovers: handovers.to_vec(),
+            homes: vec![home.into()],
+        }
+    }
+
+    fn skipped(chosen: &super::ChosenArchives) -> Vec<&str> {
         chosen
+            .skipped
+            .iter()
+            .map(|archive| archive.manifest.as_str())
+            .collect()
+    }
+
+    fn picked(chosen: &super::ChosenArchives) -> Vec<&str> {
+        chosen
+            .archives
             .iter()
             .map(|choice| choice.manifest.as_str())
             .collect()
@@ -6854,7 +7084,7 @@ mod tests {
     /// after it had handed the app on.
     #[test]
     fn a_restore_skips_a_stale_home_archive_newer_than_the_current_homes() {
-        let failover = [handover("a", "b", 1000)];
+        let failover = history(&[handover("a", "b", 1000)], "b");
         let data = declared(&["/data"]);
         let store = || {
             vec![
@@ -6865,20 +7095,22 @@ mod tests {
         };
         let chosen = super::choose_archives(store(), &[], &data, &failover).unwrap();
         assert_eq!(picked(&chosen), ["new-home"]);
+        assert_eq!(skipped(&chosen), ["stale"], "the operator hears of it");
 
         // Before the new home's first snapshot, the newest archive taken
         // while `a` was the home.
         let early = vec![taken_at("stale", "a", 1100), taken_at("before", "a", 900)];
         let chosen = super::choose_archives(early, &[], &data, &failover).unwrap();
         assert_eq!(picked(&chosen), ["before"]);
+        assert_eq!(skipped(&chosen), ["stale"]);
 
         // Once the app has moved back to `a`, its archives are current again.
-        let back = [handover("a", "b", 1000), handover("b", "a", 1080)];
+        let back = history(&[handover("a", "b", 1000), handover("b", "a", 1080)], "a");
         let chosen = super::choose_archives(store(), &[], &data, &back).unwrap();
         assert_eq!(picked(&chosen), ["stale"]);
 
         // With no handover on record, the newest wins, as before.
-        let chosen = super::choose_archives(store(), &[], &data, &[]).unwrap();
+        let chosen = super::choose_archives(store(), &[], &data, &history(&[], "b")).unwrap();
         assert_eq!(picked(&chosen), ["stale"]);
 
         // Naming the stale archive is the operator's call.
@@ -6894,6 +7126,89 @@ mod tests {
             error.contains("after the app had moved off it") && error.contains("--archive"),
             "{error}"
         );
+        assert!(
+            error.contains(
+                "skipped stale: a took it at 1970-01-01T00:18:20Z, after the app had moved \
+                 from a to b at 1970-01-01T00:16:40Z"
+            ),
+            "{error}"
+        );
+    }
+
+    /// #3367 review: the scheduler places a volume app afresh once its home
+    /// is decommissioned, with no move to record it. The app failed over
+    /// from `a` to `b`, `b` died for good, and `a` runs it again: the last
+    /// handover still says `a` gave it away, so `a`'s new archives would be
+    /// skipped, and `b`'s old one restored over everything written since.
+    /// The restore refuses to choose instead, and lists what it can't vouch
+    /// for.
+    #[test]
+    fn a_restore_wont_choose_when_the_app_changed_node_without_a_move() {
+        let handovers = [handover("a", "b", 1000)];
+        let data = declared(&["/data"]);
+        let store = || {
+            vec![
+                taken_at("a-again", "a", 3000),
+                taken_at("b-last", "b", 2000),
+                taken_at("a-before", "a", 900),
+            ]
+        };
+        let refused = |history: &super::AppHistory| {
+            super::choose_archives(store(), &[], &data, history)
+                .unwrap_err()
+                .to_string()
+        };
+        let error = refused(&history(&handovers, "a"));
+        assert!(
+            error.contains("its last move on record went to b at 1970-01-01T00:16:40Z")
+                && error.contains("its home is a now")
+                && error.contains("--archive")
+                && error.contains("skipped a-again: a took it at"),
+            "{error}"
+        );
+        assert!(!error.contains("a-before"), "{error}");
+
+        // Placed on a node no move names, or with no home left at all.
+        assert!(refused(&history(&handovers, "c")).contains("its home is c now"));
+        let homeless = super::AppHistory {
+            handovers: handovers.to_vec(),
+            homes: Vec::new(),
+        };
+        assert!(refused(&homeless).contains("no node holds its volumes now"));
+
+        // One replica moved from `a` to `c`, and a scale-up put another on
+        // `a`: `a`'s archives are current, whatever the move says.
+        let scaled = super::AppHistory {
+            handovers: vec![handover("a", "c", 1000)],
+            homes: vec!["a".into(), "c".into()],
+        };
+        assert!(refused(&scaled).contains("its home is a, c now"));
+
+        // Naming an archive settles it.
+        let named = ["a-again".to_string()];
+        let chosen =
+            super::choose_archives(store(), &named, &data, &history(&handovers, "a")).unwrap();
+        assert_eq!(picked(&chosen), ["a-again"]);
+    }
+
+    /// A store keeps every archive, so the message lists the newest few.
+    #[test]
+    fn a_long_list_of_skipped_archives_is_cut_short() {
+        let stale = (0..14)
+            .rev()
+            .map(|n| taken_at(&format!("s{n}"), "a", 1100 + n))
+            .collect();
+        let error = super::choose_archives(
+            stale,
+            &[],
+            &declared(&["/data"]),
+            &history(&[handover("a", "b", 1000)], "b"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error.matches("skipped s").count(), 10, "{error}");
+        assert!(error.contains("skipped s13:"), "{error}");
+        assert!(error.ends_with("and 4 older ones"), "{error}");
     }
 
     /// #3367: the handovers are the app's own moves, failovers and
