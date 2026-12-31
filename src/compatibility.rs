@@ -640,11 +640,6 @@ pub struct Compatibility {
 /// its first `set_at_unix_ms`, where 0.4.1 stored the new start. Two
 /// replicas applying one log would store different marks, so this makes
 /// the release's state bump (81 -> 82).
-/// A forced drain stops a replica no other node can take (#3227):
-/// `ForcedStop` gains a required `reason` and `Blocker` the `no_node`
-/// variant, in council state (`DrainRecord::forced_stops`) and in
-/// `DrainStatus::stopped`. It rides the state bump above (82) and the
-/// protocol bump (66); it changes no number itself.
 /// Standby copies (#2114): `AppSpec::standby` (`[app.x.standby]` with
 /// `max_loss`), in every applied config the council stores (state); a
 /// node's share keeps only the protection marker below.
@@ -799,13 +794,24 @@ pub struct Compatibility {
 /// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
 /// it; under this release's bumps.
 ///
+/// 0.4.3 (67/83): one bump of each number for the whole release, made by
+/// its first change that needs one. Each later 0.4.3 change adds its line
+/// below this one.
+/// A forced drain stops a replica no other node can take (#3227):
+/// `ForcedStop` gains a required `reason` and `Blocker` the `no_node`
+/// variant, in council state (`DrainRecord::forced_stops`) and in
+/// `DrainStatus::stopped`. A 0.4.2 council can't read a forced stop with
+/// a reason, and a 0.4.3 one can't read one without, so this makes the
+/// release's state bump (82 -> 83). The protocol moves with it (66 -> 67)
+/// for the release's wire changes, listed below as they land.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 66,
-    state: 82,
+    protocol: 67,
+    state: 83,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

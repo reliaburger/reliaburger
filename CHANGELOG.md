@@ -17,7 +17,7 @@ Not released yet: this is what the train carries.
 
 ### Upgrading
 
-- Nothing yet.
+- 0.4.3 moves the wire protocol from 66 to 67 and the state format from 82 to 83 (67/83), so a 0.4.2 cluster can't roll onto it in place: nodes refuse 66/82 peers and data directories. Start a fresh cluster and carry your configuration over with `relish cluster export` and `relish cluster import`, as [upgrading from 0.4.2](docs/releasing.md#upgrading-from-042) describes. A cluster on a `release-0-4-3` nightly from before this change needs a fresh cluster too ([#3227](https://github.com/reliaburger/reliaburger/issues/3227)).
 
 ### Added
 
@@ -25,7 +25,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- `relish drain NODE --force` also stops a replica that is waiting because no other node can take it. The replica starts nowhere else, so its app runs that many replicas short, on purpose, until `relish uncordon NODE`, and isn't reported as unschedulable meanwhile; a replica another node can take still moves, replacement first. `--force` stops what is waiting when it runs: on a drain that's already forced, `relish drain` stops following (exit 1) once only waiting replicas are left and says to run `--force` again. `relish drain status`, the timeline's `placement.drain_waiting` and `placement.drain_forced` decisions and `relish wtf`'s `drain-waiting`, `drain-timed-out` and `drain-forced-stops` say so, with the scheduler's reason and how many replicas short each app runs ([#3227](https://github.com/reliaburger/reliaburger/issues/3227)).
 
 ### Fixed
 
@@ -93,7 +93,6 @@ When a node dies: a standby copy of a one-replica volume app on a second node, w
 - Volume archives keep hardlinks as links and a volume root's owner and mode, and leave out sockets, FIFOs and device nodes instead of failing the export on a socket. Extended attributes and ACLs are still not kept; each manifest says so ([#2115](https://github.com/reliaburger/reliaburger/issues/2115)).
 - Bun logs a Raft log append that takes a second or more, `raft: appending 1 log entry took 12345 ms`, so a council write that times out with "outcome unknown" shows whether a slow fsync held it ([#3296](https://github.com/reliaburger/reliaburger/issues/3296)).
 - The timeline's drain start counts the replicas it found as `N replicas to move or wait`: it's written before the scheduler has said which of them no other node can take, and the `placement.drain_waiting` decision after it names those ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
-- `relish drain NODE --force` also stops a replica that is waiting because no other node can take it. The replica starts nowhere else, so its app runs that many replicas short, on purpose, until `relish uncordon NODE`, and isn't reported as unschedulable meanwhile; a replica another node can take still moves, replacement first. `--force` stops what is waiting when it runs: on a drain that's already forced, `relish drain` stops following (exit 1) once only waiting replicas are left and says to run `--force` again. `relish drain status`, the timeline's `placement.drain_waiting` and `placement.drain_forced` decisions and `relish wtf`'s `drain-waiting`, `drain-timed-out` and `drain-forced-stops` say so, with the scheduler's reason and how many replicas short each app runs ([#3227](https://github.com/reliaburger/reliaburger/issues/3227)).
 
 ### Fixed
 
