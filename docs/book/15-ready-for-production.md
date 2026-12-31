@@ -962,7 +962,10 @@ healthy. Nobody reads the name it looked up. So the receiver, the jobs soak's le
 `scripts/release/no_lookup_http.py`, which the other scripts and tests use, bind as
 `socketserver.TCPServer` does and name the server after its address. A unit test makes
 `getfqdn` raise while each server starts, so a server that still asks fails on every
-host, not only on a slow one.
+host, not only on a slow one. A second test scans the scripts for a standard-library
+server started directly. Its first version left out `image/lab/`, and the hardware lab's
+file server there, which runs on the Mac and serves the next OS version to the Wyses, kept
+the lookup until the scan took that directory in too.
 
 Something has to fail on purpose, too. A job, `soak-observe-fail`, runs `false` every 15
 minutes, and every failed run in its history must reach a receiver as `job_run_failed`
