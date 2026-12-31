@@ -335,7 +335,7 @@ async fn one_parallel_session(
     round: usize,
     index: usize,
 ) -> Result<(), String> {
-    let terminal = (index % 2 == 0).then_some(TerminalSize::DEFAULT);
+    let terminal = index.is_multiple_of(2).then_some(TerminalSize::DEFAULT);
     let marker = format!("session-{round}-{index}");
     let code = (index % 7) as i32 + 1;
     let mut session = runtime
