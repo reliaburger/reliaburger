@@ -1876,8 +1876,12 @@ There were two fixes, one at each end. At the source, the guard no longer
 strips a replica whose moved copy it has already made live in this Bun's
 life: the copy is live, and a check that fails later doesn't make it less
 so. Leaving the replica out did more harm than the lease: with the app's
-only replica gone from the answer, the reconciler retired it. A fresh Bun
-has made nothing live yet, so it still checks before it starts anything.
+only replica gone from the answer, the reconciler retired it. The guard
+remembers what it made live in memory only, so a restarted Bun checks
+again, and a check that keeps failing there still leaves the replica out
+and retires it. Making that memory durable without ever calling an empty
+copy live is its own job
+([#3398](https://github.com/reliaburger/reliaburger/issues/3398)).
 
 At the other end, the second read asks a different question. `start_lease`
 asks "may this replica start here now?", and needs the replica placed.
@@ -1902,6 +1906,14 @@ names a replica while it's unplaced removes the entry. So an unplaced entry
 that still holds a lease has heard nothing from the leader since its last
 grant: no revoke has passed it by. And the lease still runs out on its own
 clock, enforced by the owner, as every lease does.
+
+It's conservative, though, not exact. If a renewal answer lands while the
+replica is left out, even a grant, the book drops the unplaced entry, and
+the next poll places it again with no lease. The second read then refuses,
+and the start is killed and retried. We could keep a granted entry across
+that answer, but it would mean an unplaced replica renewing for as long as
+the leader grants it. A kill that the retry undoes is cheaper than that
+second rule.
 
 The process runtime had no second read at all. `ProcessControl::start_leased`
 read its lease from the book, launched the owner, and returned. Now it does

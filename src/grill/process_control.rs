@@ -785,10 +785,15 @@ impl ProcessControl {
         let Err(refusal) = confirm_book_lease(id) else {
             return Ok(());
         };
-        // An owner that has retired already holds no lease to end.
-        if matches!(record.phase, OwnerPhase::Running { .. })
-            && let Err(error) = self.revoke_writer_lease(id).await
-        {
+        // An owner that is retiring or has retired holds no lease to end:
+        // its workload has exited already.
+        if !matches!(record.phase, OwnerPhase::Running { .. }) {
+            return Err(io::Error::other(format!(
+                "its writer lease ended as it started, and its workload had already exited: \
+                 {refusal}"
+            )));
+        }
+        if let Err(error) = self.revoke_writer_lease(id).await {
             return Err(io::Error::other(format!(
                 "its writer lease ended as it started ({refusal}), and its owner couldn't be \
                  told to stop it ({error}); it stops when the lease runs out"

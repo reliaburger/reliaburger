@@ -1470,12 +1470,17 @@ impl LeaseBook {
     /// Unlike [`start_lease`](Self::start_lease), a replica the last
     /// placement poll left out still has its lease here while the book
     /// keeps its entry. A poll can leave a replica out for a pass while the
-    /// leader still grants it (a move's volume check failing once), and
-    /// killing the start then would cost a restart for nothing. Nothing the
-    /// leader said has ended that lease: any refusal drops it, and any
-    /// answer that names the replica while it's left out takes it out of
-    /// the book. Its owner still stops the workload when the lease runs
-    /// out, as it always does.
+    /// leader still grants it, and killing the start then would cost a
+    /// restart for nothing. Nothing the leader said has ended that lease:
+    /// any refusal drops it, and any answer that names the replica while
+    /// it's left out takes it out of the book. Its owner still stops the
+    /// workload when the lease runs out, as it always does.
+    ///
+    /// This spares a left-out start only if no renewal answer lands in the
+    /// gap. An answer that does, even a grant, takes the unplaced entry out
+    /// of the book, and the next poll places it again with no lease, so
+    /// this refuses and the start is killed: conservative, not unsafe. The
+    /// start's retry brings it back once a grant arrives.
     pub fn confirm_lease(
         &self,
         replica: &Replica,
@@ -2542,6 +2547,29 @@ mod tests {
             book.confirm_lease(&replica(0), now),
             Err(StartRefusal::NotPlaced(replica(0)))
         );
+
+        // Even a grant that lands while it's left out takes it out of the
+        // book, and the next pass places it again with no lease: the
+        // launched start is refused then, conservatively (review of #3397).
+        let book = LeaseBook::default();
+        launched(&book);
+        left_out(&book);
+        book.apply(
+            &WriterRenewAnswer {
+                granted: vec![ReplicaGrant {
+                    replica: replica(0),
+                    epoch: 2,
+                }],
+                refused: Vec::new(),
+                recovery_epoch: 0,
+            },
+            now,
+        );
+        book.place(&BTreeMap::from([(replica(0), 2)]), now);
+        assert!(matches!(
+            book.confirm_lease(&replica(0), now),
+            Err(StartRefusal::NoLease { .. })
+        ));
 
         // Placed at a newer epoch: the launched one's lease is gone.
         let book = LeaseBook::default();
