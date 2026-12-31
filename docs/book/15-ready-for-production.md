@@ -15346,13 +15346,28 @@ last one that can finish in time. The loop starts an attempt only while one
 send still fits before the deadline (`ATTACH_SEND_RESERVE`), and the pause
 between attempts never runs past that point. If the deadline passes while
 Bun waits for the "started" line, Bun drops the socket, and the owner kills
-the command as it would for any session that ends. Two tests pin this down.
-One gives an attach less than a send's reserve and checks that the owner
-never hears from it. The other makes a send whose latest start has passed,
-as a queued one would, and checks that it never connects. A third test, on
-Linux, plays an owner that hangs up on every request until just before the
-deadline, then checks that no request arrived after the last moment to send
-one.
+the command as it would for any session that ends.
+
+One gap was left, on the owner's side, and a second review found it. A
+request sent in good time can still wait in the socket's queue while the owner
+is stalled: a slow disk, or a paused VM. Bun gives up and closes its end, but
+the kernel keeps what was already sent. When the owner wakes, it reads a
+complete request and starts a command for a caller that has gone, who by then
+may have run it again. So before it starts any exec, the owner looks at the
+socket once more (`caller_waits`): a `recv` with `MSG_PEEK`, which reads
+without taking anything, and `MSG_DONTWAIT`, which answers at once. "Nothing
+yet" means the caller is still waiting. An end of file means it has left, and
+the owner starts nothing. A caller that leaves just after that look has its
+command cancelled on the owner's next turn, so this narrows the gap to that
+instant, and doesn't close it. The test freezes a real owner with `SIGSTOP`,
+queues a request, closes the client and wakes the owner. It can only fail on
+Linux, because macOS already refuses such a socket before the owner reads it.
+
+Three tests pin down Bun's side. One gives an attach less than a send's
+reserve and checks that the owner never hears from it. The second makes a send
+whose latest start has passed, as a queued one would, and checks that it never
+connects. The third, on Linux, plays an owner that hangs up on every request
+until just before the deadline, then checks that no request arrived after it.
 
 ### Bun's side: bytes in, events out
 

@@ -1186,8 +1186,10 @@ impl ProcessControl {
         // One deadline for every attempt, so asking again never stretches
         // what a caller waits to hear that its command started.
         // An attempt starts only while one send still fits before the
-        // deadline, so no request reaches the owner after the caller has
-        // heard that the attach failed.
+        // deadline, so none is sent after the caller has heard that the
+        // attach failed. One already waiting in a stalled owner's queue then
+        // is the owner's to drop: it starts nothing for a caller that has
+        // gone (`caller_waits`).
         let mut attempt = 1;
         let (local, mut reader) = loop {
             if time_for_a_send(deadline).is_none() {
@@ -1670,8 +1672,8 @@ async fn read_owner_line(
 
 /// Why one attempt to start a streaming exec failed.
 enum AttachStart {
-    /// The owner hung up before it read the request, so no command
-    /// started and asking again is safe.
+    /// The owner never got the whole request: it hung up unread, or the
+    /// send timed out partway. No command started, so asking again is safe.
     Unread(io::Error),
     /// Anything else. The command may be running, so this is the answer.
     Failed(io::Error),
@@ -1718,7 +1720,8 @@ async fn start_attach(
     // the blocking pool and could still hand the owner the request after
     // the caller heard the attach failed. `send_attach_request` bounds
     // itself instead, and refuses to start past `latest_start`, as a send
-    // queued behind a busy pool might.
+    // queued behind a busy pool might. Only the wait for one of the pool's
+    // threads can then outlast the deadline, and such a send never connects.
     let socket = tokio::task::spawn_blocking(move || {
         // `child` drops when this returns: once the owner has its
         // copies, Bun must hold none.
@@ -1727,7 +1730,9 @@ async fn start_attach(
     .await
     .map_err(|error| AttachStart::Failed(io::Error::other(error)))?
     .map_err(|error| {
-        if dropped_connection(&error) {
+        // Every timeout in the send comes before the request's last byte,
+        // its newline, has gone, and an owner starts nothing without that.
+        if dropped_connection(&error) || error.kind() == io::ErrorKind::TimedOut {
             AttachStart::Unread(error)
         } else {
             AttachStart::Failed(error)
@@ -3381,8 +3386,8 @@ mod tests {
 
     /// The review's case for #3401: an owner drops every request unread
     /// until just before the deadline. The attach stops asking while one
-    /// send still fits, so no request reaches the owner after the reserve
-    /// began, and the caller hears the failure before the deadline.
+    /// send still fits, so no request reaches the owner after the deadline,
+    /// and the caller hears the failure before it.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_attach_stops_asking_in_time_for_its_last_send() {
@@ -3436,12 +3441,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let arrivals = arrivals.lock().unwrap().clone();
         assert!(!arrivals.is_empty());
-        let last_start = started + window;
         for arrival in &arrivals {
             assert!(
-                *arrival <= last_start + Duration::from_millis(150),
-                "a request arrived {:?} after the last moment to start one",
-                arrival.saturating_duration_since(last_start)
+                *arrival <= deadline_std,
+                "a request arrived {:?} after the deadline",
+                arrival.saturating_duration_since(deadline_std)
             );
         }
     }

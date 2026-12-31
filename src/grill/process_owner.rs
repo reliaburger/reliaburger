@@ -1494,6 +1494,23 @@ fn read_request(socket: &UnixStream) -> io::Result<(Vec<u8>, Vec<std::os::fd::Ow
     Ok((bytes, descriptors))
 }
 
+/// Whether the client that sent the request on `socket` is still there.
+///
+/// A client never half-closes, so an end of file means it has gone. So does
+/// a stray byte, which `exec::poll` takes the same way.
+fn caller_waits(socket: &UnixStream) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::socket::{MsgFlags, recv};
+    use std::os::fd::AsRawFd;
+    let flags = MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT;
+    loop {
+        match recv(socket.as_raw_fd(), &mut [0u8; 1], flags) {
+            Err(Errno::EINTR) => {}
+            answer => return matches!(answer, Err(Errno::EAGAIN)),
+        }
+    }
+}
+
 /// Most clients one turn of the owner's loop answers before it goes back
 /// to watching its workload and exec helpers.
 const CLIENTS_PER_TURN: usize = 32;
@@ -1552,6 +1569,12 @@ fn respond(
             Ok(request) => match request.action {
                 Action::Status => serde_json::json!({"phase": record.phase}),
                 Action::Lease | Action::Revoke => answer_lease(lease, &request),
+                // The request can have waited here while its caller gave up,
+                // if this owner stalled (#3401). The caller has heard that
+                // the exec failed and may have run it again, so starting it
+                // now could run it twice. One that leaves after this look
+                // has its command cancelled on the next poll.
+                Action::Exec | Action::Attach if !caller_waits(&socket) => return Ok(()),
                 Action::Exec => {
                     if observe_exit(child.child.id())?.is_some() || exec::cancelled() {
                         serde_json::json!({"error": "workload is stopping"})
