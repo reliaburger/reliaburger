@@ -148,7 +148,7 @@ Stage the next build with `--update`, then roll it node by node, leader last:
 
 Then it reboots the node and waits until the node is back on the new version with `boot-complete.target` reached. That's when `systemd-bless-boot` marks the new UKI good.
 
-For the bad update, build an image whose bun never gets healthy, stage it the same way, and don't wait. A dispatch needs the workflow on `main`; until then, a throwaway draft pull request that adds an empty `image/spike-broken-bun` does the same. The broken run must come at least two runs after the one the nodes run, so its version sorts above that run's next version:
+For the bad update, build an image whose bun never gets healthy, stage it the same way, and don't wait. Start it with a dispatch (Actions → Appliance image → Run workflow, `broken_bun` on), or with a throwaway pull request into `main`, marked ready for review, that adds an empty `image/spike-broken-bun`. A draft builds no image, and since 27 December 2026 neither does a pull request into a release train: only a push to the train builds there, and a train never carries the marker file. The broken run must come at least two runs after the one the nodes run, so its version sorts above that run's next version:
 
 ```sh
 gh workflow run appliance.yml --ref main -f broken_bun=true
@@ -247,7 +247,7 @@ A step that couldn't run stops the lane and leaves no marker. A check that ran a
 
 ### The 0.4.2 exit test
 
-0.4.2's exit test (#2114) cuts the power to the node running a PostgreSQL with a standby, and checks that it serves again from the standby within its window, that it lost no more than its `max_loss`, that the old node comes back as the standby, and that a second writer never ran. [`hardware/exit-test-0.4.2.md`](hardware/exit-test-0.4.2.md) is its run sheet, with [`hardware/workloads/exit-test.toml`](hardware/workloads/exit-test.toml). It also pulls a running home's cable, restores from an archive onto another node and rehearses the archive. It's a draft that has never been run, and it runs by hand after `claim`: its steps move into `run-lab.sh` once they've passed once.
+0.4.2's exit test (#2114) cuts the power to the node running a PostgreSQL with a standby, and checks that it serves again from the standby within its window, that it lost no more than its `max_loss`, that it has a standby with a current copy again while the old node comes back without starting it, and that a second writer never ran. [`hardware/exit-test-0.4.2.md`](hardware/exit-test-0.4.2.md) is its run sheet, with [`hardware/workloads/exit-test.toml`](hardware/workloads/exit-test.toml). It also pulls a running home's cable, restores from an archive onto another node and rehearses the archive. It was rehearsed once on the QEMU lab (29 December 2026) and hasn't been run on the Wyses, and it runs by hand after `claim`: its steps move into `run-lab.sh` once they've passed once.
 
 ### Bun upgrades on the lab
 

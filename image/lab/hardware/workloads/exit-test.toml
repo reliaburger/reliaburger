@@ -1,5 +1,5 @@
-# The 0.4.2 exit test's workloads (draft of 28 December 2026, never applied;
-# see ../exit-test-0.4.2.md).
+# The 0.4.2 exit test's workloads (28 December 2026; applied once, on the QEMU
+# lab's rehearsal of 29 December; see ../exit-test-0.4.2.md).
 #
 # ex-db: the plan's "unreplicated PostgreSQL" with a standby. The laptop
 # writes one numbered row a second through `relish exec` and records each
@@ -29,7 +29,9 @@ max_loss = "5m"
 image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
 command = ["/bin/sh", "-c", '''n=$(wc -l < /data/ledger 2>/dev/null || echo 0); echo "start $(hostname) $(date -u +%FT%TZ) have $n"; echo "$(hostname) $(date -u +%FT%TZ) have $n" >> /data/starts; trap 'echo "signal $(hostname) $(date -u +%FT%TZ) at $n"; exit 0' TERM; while :; do n=$((n+1)); echo "$n $(date -u +%FT%TZ) $(hostname)" >> /data/ledger && sync /data/ledger && echo "ack $n"; sleep 1; done''']
 replicas = 1
-cpu = "50m-200m"
+# 500m: at 200m the Wyses throttled it in about 40% of periods (30 December
+# 2026); the higher limit has not been run.
+cpu = "50m-500m"
 memory = "16Mi-48Mi"
 stop_grace = "10s"
 

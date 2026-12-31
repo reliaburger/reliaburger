@@ -222,7 +222,7 @@ impl ClaimedCommandExecutor {
         &self,
         role: RuntimeRole,
         lease: Option<crate::moves::writer_lease::WriterLease>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<Option<u64>> {
         let guard = self.commands.lock().await;
         guard
             .as_ref()

@@ -2466,6 +2466,82 @@ async fn the_owner_kills_a_workload_that_ignores_its_stop_before_the_lease_runs_
     assert!(stopped < expires, "seen running past its lease");
 }
 
+/// #3347: an exec runs inside its workload, under the workload's lease,
+/// not one of its own. The exec helper's record kept the workload's
+/// `writer_lease`, so its owner refused it for want of a lease and every
+/// exec into a standby-protected app answered "interrupted".
+#[tokio::test]
+async fn an_exec_into_a_leased_workload_runs_and_answers_with_its_exit_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("exec-leased", "while :; do sleep 0.1; done");
+    let grill = runtime(directory.path());
+    grill.create(&id, &spec).await.unwrap();
+    grant_lease("exec-leased", 60);
+    grill.start(&id).await.unwrap();
+    let output = grill
+        .exec(
+            &id,
+            &["/bin/sh".into(), "-c".into(), "printf hi; exit 3".into()],
+        )
+        .await;
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
+    assert_eq!(
+        output.unwrap(),
+        reliaburger::grill::ExecOutput {
+            output: "hi".into(),
+            exit_code: 3,
+            start_failure: None,
+        }
+    );
+}
+
+/// #3347: an exec lives and dies with its leased workload. When the lease
+/// runs out with Bun gone, the exec'd command goes too, before the lease
+/// does: a standby taking over must find nothing of the old home writing.
+#[tokio::test]
+async fn an_exec_into_a_leased_workload_ends_before_the_lease_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let (id, spec) = leased("exec-expiring", "while :; do sleep 0.1; done");
+    let grill = std::sync::Arc::new(runtime(directory.path()));
+    grill.create(&id, &spec).await.unwrap();
+    let expires = grant_lease("exec-expiring", 13);
+    grill.start(&id).await.unwrap();
+    let marker = directory.path().join("exec-pid");
+    let command = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        format!(
+            "trap '' TERM; echo $$ > '{}'; while :; do sleep 0.1; done",
+            marker.display()
+        ),
+    ];
+    let task = {
+        let grill = grill.clone();
+        let id = id.clone();
+        tokio::spawn(async move { grill.exec(&id, &command).await })
+    };
+    let pid = read_exec_pid(&marker).await;
+    // Nothing renews the lease: the owner alone must end both.
+    let gone = exec_process_is_gone(pid).await;
+    let seen_gone = reliaburger::onion::lease::boot_clock_ns();
+    if !gone {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    task.abort();
+    let _ = task.await;
+    assert!(gone, "the exec'd command outlived its workload's lease");
+    assert!(
+        seen_gone < expires,
+        "the exec'd command was seen {} ms past the lease",
+        (seen_gone - expires) / 1_000_000
+    );
+    seen_stopped_at(directory.path(), &id, Duration::from_secs(10)).await;
+}
+
 /// #2114: no lease, or one too short to run under, and the workload never
 /// starts: Bun refuses, naming why.
 #[tokio::test]
@@ -2544,6 +2620,100 @@ async fn a_renewed_lease_keeps_the_workload_and_a_revoked_one_kills_it() {
             .is_ok_and(|held| held == 0)
             || matches!(grill.state(&id).await, Ok(ContainerState::Stopped))
     );
+}
+
+/// A leased start of `default/{app}-0` whose owner is held at its launch,
+/// after the start has read its lease from the book, until `between` has
+/// run: what a renewal answer or a placement poll does in that gap
+/// (#3359). Returns the runtime, the instance and the start's result.
+async fn leased_start_with_a_gap(
+    directory: &Path,
+    app: &str,
+    between: impl FnOnce(&reliaburger::moves::Replica),
+) -> (
+    ProcessGrill,
+    InstanceId,
+    Result<(), reliaburger::grill::GrillError>,
+) {
+    let launched = directory.join("helper-started");
+    let release = directory.join("release-helper");
+    let _release_on_failure = ReleaseOwnedHelper(release.clone());
+    let wrapper = directory.join("delayed-bun");
+    first_launch::install_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\ndir=${{0%/*}}\ntouch \"$dir/helper-started\"\ndeadline=$(( $(date +%s) + 15 ))\nwhile [ ! -f \"$dir/release-helper\" ]; do [ $(date +%s) -lt $deadline ] || exit 71; sleep 0.05; done\nexec '{}' \"$@\"\n",
+            env!("CARGO_BIN_EXE_bun")
+        ),
+    );
+    first_launch_bun();
+    let grill = ProcessGrill::with_owner(directory.to_path_buf(), wrapper);
+    let (id, spec) = leased(app, "while :; do sleep 0.1; done");
+    grill.create(&id, &spec).await.unwrap();
+    grant_lease(app, 60);
+    let starting = tokio::spawn({
+        let grill = grill.clone();
+        let id = id.clone();
+        async move { grill.start(&id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !launched.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the owner's launch never began");
+    between(&reliaburger::moves::Replica {
+        app: reliaburger::meat::types::AppId::new(app, "default"),
+        ordinal: 0,
+    });
+    std::fs::write(&release, b"release").unwrap();
+    let started = starting.await.unwrap();
+    (grill, id, started)
+}
+
+/// #3359: the start reads its lease from the book, then launches the
+/// owner. A failover's revoke that lands in between finds no owner to
+/// tell, so the start reads the book again once the owner runs: the
+/// revoked lease ends there, the workload stops at once, and the start
+/// fails saying why.
+#[tokio::test]
+async fn a_lease_revoked_while_its_owner_launches_stops_the_workload_and_fails_the_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_grill, id, started) = leased_start_with_a_gap(directory.path(), "raced", |replica| {
+        reliaburger::moves::writer_lease::book().revoke(replica);
+    })
+    .await;
+    let refused = started.unwrap_err().to_string();
+    assert!(refused.contains("ended as it started"), "{refused}");
+    let revoked = reliaburger::onion::lease::boot_clock_ns();
+    let stopped = seen_stopped_at(directory.path(), &id, Duration::from_secs(10)).await;
+    assert!(
+        stopped - revoked < 5_000_000_000,
+        "it ran {} ms past the revoke",
+        (stopped - revoked) / 1_000_000
+    );
+}
+
+/// #3359: a placement poll that leaves the replica out for a pass, while
+/// the leader still grants it, isn't a revoke: the start goes on.
+#[tokio::test]
+async fn a_pass_that_leaves_the_replica_out_while_its_owner_launches_ends_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (grill, id, started) = leased_start_with_a_gap(directory.path(), "left-out", |_| {
+        reliaburger::moves::writer_lease::book().place(
+            &std::collections::BTreeMap::new(),
+            reliaburger::onion::lease::boot_clock_ns(),
+        );
+    })
+    .await;
+    started.unwrap();
+    assert!(matches!(
+        grill.state(&id).await,
+        Ok(ContainerState::Running)
+    ));
+    grill.kill(&id).await.unwrap();
+    stopped(&grill, &id).await;
 }
 
 /// #3294: a workload started under a lease from a council at recovery

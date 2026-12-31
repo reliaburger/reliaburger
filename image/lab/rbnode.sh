@@ -16,7 +16,7 @@ set -euo pipefail; . "$(dirname "$0")/lab.env"; cd "$WORK"
 n=${1:?usage: rbnode.sh <n> install|run [fresh]}; what=${2:?install or run}; hex=$(printf %02x "$n")
 if [ "${3:-}" = fresh ]; then rm -f "rb$n.qcow2" "rb$n-vars.fd"; fi
 [ -f "rb$n.qcow2" ] || qemu-img create -q -f qcow2 "rb$n.qcow2" 10G
-[ -f "rb$n-vars.fd" ] || { cp "$Q/edk2-arm-vars.fd" "rb$n-vars.fd"; chmod u+w "rb$n-vars.fd"; }
+[ -f "rb$n-vars.fd" ] || { cp "$VARS_TEMPLATE" "rb$n-vars.fd"; chmod u+w "rb$n-vars.fd"; }
 # Every QEMU start takes a fresh hub slot: the hub's stream server doesn't
 # deliver frames to a second client on a reused slot. server-up.sh resets
 # the counter.

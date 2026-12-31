@@ -5,8 +5,8 @@ laptop, see the [quickstart guide](quickstart.md). For the architectural vision,
 see the [whitepaper](whitepaper.md); for status and what's next, see the
 [roadmap](roadmap.md).
 
-0.4.1 was released on 25 December 2026. Its signed binaries, guest images and
-installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.1),
+0.4.2 was released on 31 December 2026. Its signed binaries, guest images and
+installer are on the [GitHub release](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.2),
 and `curl -fsSL https://reliaburger.com/install.sh | sh -s -- --laptop` installs it
 and builds a laptop cluster; without a flag the installer explains the choices.
 Until 1.0.0 Reliaburger is good enough for home labs and dev clusters, not production
@@ -15,11 +15,11 @@ release follows the same [build, staging and promotion procedure](releasing.md#m
 From 0.2.7, every release file also carries a build provenance
 attestation that anyone can check with `gh attestation verify`, and the macOS `relish` can be
 notarised ([checks a stranger can run](releasing.md#checks-a-stranger-can-run)).
-The limits below are the ones 0.4.1 ships with; the [changelog](../CHANGELOG.md)
+The limits below are the ones 0.4.2 ships with; the [changelog](../CHANGELOG.md)
 says what changed in each release, and the [roadmap](roadmap.md) tracks
-what comes after it: next is 0.4.2, "When a node dies": a standby copy of a
-volume on a second node and failover with a stated data-loss window, so a
-volume app survives losing its node. The [feature status page](https://reliaburger.com/features)
+what comes after it: next is 0.4.3, "Verdicts in a second": a deploy says
+whether it worked as soon as the cluster knows, and names a failing health
+check while it's failing. The [feature status page](https://reliaburger.com/features)
 rates every feature Ready, Beta, Alpha or Planned, with its restrictions and open
 issues; its source is [features.toml](features.toml).
 
@@ -45,7 +45,7 @@ and trade-offs against other projects, with dated evidence and explicit release 
 
 ## What's in the binary
 
-This is what 0.4.1, the release the installer fetches, does. Each node runs
+This is what 0.4.2, the release the installer fetches, does. Each node runs
 one agent, `bun`; you drive the cluster with one CLI, `relish`. Scheduling,
 clustering, service discovery, ingress, PKI, secrets, an image registry,
 metrics, logs, GitOps, jobs and fault injection are compiled into that agent,
@@ -233,7 +233,8 @@ moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 0.3.5 moves both to 63/78, so a 0.3.4 cluster starts afresh on 0.3.5,
 0.3.6 moves the state format to 79, so a 0.3.5 cluster starts afresh on 0.3.6,
 0.4.0 moves both to 64/80, so a 0.3.6 cluster starts afresh on 0.4.0,
-and 0.4.1 moves both to 65/81, so a 0.4.0 cluster starts afresh on 0.4.1
+0.4.1 moves both to 65/81, so a 0.4.0 cluster starts afresh on 0.4.1,
+and 0.4.2 moves both to 66/82, so a 0.4.1 cluster starts afresh on 0.4.2
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
 recorded. To start afresh without re-applying everything by hand,
@@ -424,13 +425,23 @@ cancel` follow and stop moves, and `relish drain --move-volumes` moves a
 node's volume apps as it drains
 ([manual](manual/12_operations.md#moving-a-replica-to-another-node), #657).
 
-On the 0.4.2 train, `[app.NAME.standby] max_loss = "5m"` gives a volume app
-with one replica a standby: the leader picks a second node with its volumes
-on Btrfs, and every half of `max_loss` that node pulls a consistent copy, the
+From 0.4.2, `[app.NAME.standby] max_loss = "5m"` gives a volume app with
+one replica a standby: the leader picks a second node with its volumes on
+Btrfs, and every half of `max_loss` that node pulls a consistent copy, the
 whole volume first and then only what changed, as `btrfs send` streams
-checked by SHA-256. The leader records each complete copy, so the cluster
-knows how old it is. Failing over onto it is still to come
-([manual](manual/11_images-and-volumes.md#standby-copies), #2114).
+checked by SHA-256. When the app's node has been dead for two minutes and
+its writer lease has run out, the leader starts the app on the standby's
+newest copy, losing no more than `max_loss`, and the old home becomes the
+standby when it returns; `relish volumes failover` does it sooner for a
+home you know is off
+([manual](manual/11_images-and-volumes.md#standby-copies),
+[failing over](manual/12_operations.md#failing-over-onto-a-standby), #2114).
+`relish snapshot restore --from` puts an app's archives back onto any node
+([manual](manual/11_images-and-volumes.md#restoring-onto-any-node)),
+`relish snapshot rehearse` restores them into a scratch copy, checks it and
+removes it ([manual](manual/11_images-and-volumes.md#rehearsing-a-recovery)),
+and `relish inspect APP` says what losing each node would do to the app
+([manual](manual/07_diagnostics.md#if-a-node-dies)).
 
 Each runtime confirmation step (accepting a stop request, accepting a
 force-kill, and reporting exit after the kill) has its own deadline, separate
@@ -658,7 +669,7 @@ xcode-select --install
 
 ## Container runtimes (optional)
 
-For 0.4.1, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
+For 0.4.2, Bun selects Linux runc or the built-in process runtime. macOS containers run through managed Linux VMs. **ProcessGrill** (plain OS processes) is the built-in fallback that works everywhere without extra software — you don't need to install anything else to get started.
 
 ### runc (Linux)
 
@@ -698,7 +709,7 @@ or operator firewall rules when diagnosing direct-host connectivity.
 
 ### macOS containers: managed Linux VMs
 
-For 0.4.1, run containers through the [managed laptop quickstart](quickstart.md):
+For 0.4.2, run containers through the [managed laptop quickstart](quickstart.md):
 
 ```sh
 relish setup --quickstart --nodes 3
@@ -712,7 +723,7 @@ foreground process workloads. Direct Apple Container selection is disabled,
 even when its CLI is installed: interrupted CLI requests can outlive Bun and
 mutate the Apple daemon, and their recovery guarantees are not yet complete.
 The adapter and its manual development tests remain in the repository for future
-work; they are outside the 0.4.1 runtime profile.
+work; they are outside the 0.4.2 runtime profile.
 
 ### ProcessGrill (built-in fallback)
 
@@ -734,7 +745,7 @@ streaming exec session hands the owner the command's terminal or pipes, has no
 deadline and ends when its socket closes. Commands inherit the host
 environment and run without container isolation.
 
-**0.4.1 contract: foreground workloads only.** The main process stays under Bun's
+**0.4.2 contract: foreground workloads only.** The main process stays under Bun's
 supervision and children must remain in its supervised process group. A service
 can run unattended and spawn workers; foreground does not mean an open terminal.
 Use the application's foreground/no-daemon option. A shell wrapper should `exec`
@@ -2148,7 +2159,7 @@ different name or namespace for the other kind.
 
 Release maintainers: see [the build, signing and publication procedure](releasing.md).
 
-Direct Apple Container is disabled for 0.4.1 while interrupted daemon-command
+Direct Apple Container is disabled for 0.4.2 while interrupted daemon-command
 recovery remains unfinished. Use the managed Linux/runc quickstart on macOS.
 
 Node chaos (kill, drain, pressure and council partitions) reserves one cluster-wide

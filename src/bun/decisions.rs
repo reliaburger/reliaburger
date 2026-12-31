@@ -39,8 +39,9 @@ pub enum DecisionKind {
     Restart,
     /// Why the cluster refused a deploy.
     Refusal,
+    // #634.
     /// Why a node withdrew an instance from service or put it back,
-    /// without restarting it (#634).
+    /// without restarting it.
     Health,
 }
 
@@ -327,6 +328,19 @@ pub const RULES: &[DecisionRule] = &[
         meaning: "the runtime couldn't start the instance on an earlier attempt, so the node \
                   cleaned up and tried again, within the restart budget and after the backoff",
         evidence: RESTART_EVIDENCE,
+    },
+    DecisionRule {
+        id: "restart.awaits_writer_lease",
+        kind: DecisionKind::Restart,
+        meaning: "the instance's workload stopped, and it runs under a writer lease this node \
+                  doesn't hold: the lease ran out with no leader to renew it (the node is cut \
+                  off), or the app failed over to another node. The node doesn't start it \
+                  again, and doesn't count a restart, until a leader grants the lease; an app \
+                  that failed over is retired here once the node hears of it",
+        evidence: &[
+            ("instance", "the instance that waits"),
+            ("refusal", "why the node's lease book won't start it"),
+        ],
     },
     DecisionRule {
         id: "restart.identity_missing",

@@ -87,6 +87,14 @@ pub struct AggregatedState {
     /// Latest capability evidence from each node. Absence means no
     /// schedulable security capabilities, never an optimistic guess.
     pub capabilities: HashMap<NodeId, NodeCapabilityReport>,
+    /// When each member's capability report became overdue: its last one
+    /// this epoch, or for a member this epoch never heard a capability
+    /// report from, when it started listening for it (the epoch began or
+    /// the node joined), plus `stale_report_timeout`. Only members past
+    /// that are listed. Kept apart from [`Self::stale_since`], so a node
+    /// whose state reports arrive but whose capability reports don't is
+    /// still seen as silent about its capabilities (review of #3363).
+    pub capability_overdue_since: HashMap<NodeId, Instant>,
     /// Fresh critical-subsystem evidence. Absence means unready.
     pub readiness: HashMap<NodeId, NodeReadinessReport>,
 }
@@ -142,6 +150,8 @@ pub struct ReportAggregator<T: ReportingTransport> {
     // Receive deadlines outlive payload eviction. Unknown members get one
     // stale window to report to a new leader, rather than unlimited grace.
     report_freshness: HashMap<NodeId, Instant>,
+    /// As `report_freshness`, for capability reports.
+    capability_freshness: HashMap<NodeId, Instant>,
     freshness_epoch: u64,
     capability_entries: HashMap<NodeId, CapabilityEntry>,
     readiness_entries: HashMap<NodeId, ReadinessEntry>,
@@ -193,6 +203,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
             transport,
             entries: HashMap::new(),
             report_freshness: HashMap::new(),
+            capability_freshness: HashMap::new(),
             freshness_epoch: epoch_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(0),
             capability_entries: HashMap::new(),
             readiness_entries: HashMap::new(),
@@ -405,6 +416,9 @@ impl<T: ReportingTransport> ReportAggregator<T> {
     }
 
     fn store_capability(&mut self, report: NodeCapabilityReport) {
+        self.refresh_report_deadlines(false);
+        self.capability_freshness
+            .insert(report.node_id.clone(), Instant::now());
         self.capability_entries.insert(
             report.node_id.clone(),
             CapabilityEntry {
@@ -480,6 +494,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
         let before = self.report_freshness.len();
         if epoch_changed {
             self.report_freshness.clear();
+            self.capability_freshness.clear();
             self.freshness_epoch = epoch;
         }
         if !(membership_changed || epoch_changed) {
@@ -496,11 +511,16 @@ impl<T: ReportingTransport> ReportAggregator<T> {
                     members.iter().map(|m| &m.node_id).collect();
                 self.report_freshness
                     .retain(|node, _| active.contains(node));
+                self.capability_freshness
+                    .retain(|node, _| active.contains(node));
+                let now = Instant::now();
                 for member in members.iter() {
-                    if !self.report_freshness.contains_key(&member.node_id) {
-                        self.report_freshness
-                            .insert(member.node_id.clone(), Instant::now());
-                    }
+                    self.report_freshness
+                        .entry(member.node_id.clone())
+                        .or_insert(now);
+                    self.capability_freshness
+                        .entry(member.node_id.clone())
+                        .or_insert(now);
                 }
             }
         }
@@ -563,6 +583,15 @@ impl<T: ReportingTransport> ReportAggregator<T> {
             })
             .map(|(node_id, entry)| (node_id.clone(), entry.report.clone()))
             .collect();
+        let capability_overdue_since = self
+            .capability_freshness
+            .iter()
+            .filter(|(node, _)| self.freshness_epoch == epoch && !capabilities.contains_key(*node))
+            .filter_map(|(node, heard)| {
+                let deadline = heard.checked_add(stale_timeout)?;
+                (now > deadline).then(|| (node.clone(), deadline))
+            })
+            .collect();
         let readiness = self
             .readiness_entries
             .iter()
@@ -589,6 +618,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
             stale_nodes,
             stale_since,
             capabilities,
+            capability_overdue_since,
             readiness,
         }
     }
@@ -1433,6 +1463,72 @@ mod tests {
         assert!(aggregator.build_aggregated_state().stale_nodes.is_empty());
         tokio::time::advance(Duration::from_secs(31)).await;
         assert_eq!(aggregator.build_aggregated_state().stale_nodes.len(), 2);
+    }
+
+    /// Review of #3363: what the failover's fencing check reads. A fresh
+    /// leader and a node that joins late each get the report timeout to
+    /// send a capability report before it's overdue; a node whose state
+    /// reports arrive but whose capability reports don't is overdue all
+    /// the same.
+    #[tokio::test(start_paused = true)]
+    async fn capability_reports_are_overdue_only_past_their_deadline() {
+        use crate::standby::failover::{TargetFencing, fencing_map};
+        let net = InMemoryReportingNetwork::new();
+        let (members_tx, membership) = watch::channel(vec![member("early"), member("fences")]);
+        let (epoch, epoch_rx) = watch::channel(1);
+        let (mut aggregator, _view) = ReportAggregator::new(
+            net.register(addr(2)).await,
+            test_config(),
+            CancellationToken::new(),
+            None,
+            Some(epoch_rx),
+            Some(membership),
+        );
+        let fencing = |aggregator: &ReportAggregator<_>, node: &str| {
+            let known = fencing_map(&aggregator.build_aggregated_state(), Instant::now());
+            TargetFencing::of(&known, &NodeId::new(node))
+        };
+        aggregator.publish();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        members_tx
+            .send(vec![member("early"), member("fences"), member("late")])
+            .unwrap();
+        aggregator.refresh_report_deadlines(true);
+        tokio::time::advance(Duration::from_secs(15)).await;
+        // 25 s into the term: nobody is overdue yet.
+        for node in ["early", "late"] {
+            assert_eq!(fencing(&aggregator, node), TargetFencing::NotReportedYet);
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        // 35 s: `early` is 5 s past its deadline though its state reports
+        // arrive; `late` joined at 10 s and has 5 s left; `fences` keeps
+        // reporting.
+        aggregator.store_report(report("early"));
+        let mut fences = capability("fences");
+        fences.capabilities.writer_lease = true;
+        aggregator.store_capability(fences);
+        assert_eq!(
+            fencing(&aggregator, "early"),
+            TargetFencing::Overdue { overdue_secs: 5 }
+        );
+        assert_eq!(fencing(&aggregator, "late"), TargetFencing::NotReportedYet);
+        assert_eq!(fencing(&aggregator, "fences"), TargetFencing::Fences);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(
+            fencing(&aggregator, "late"),
+            TargetFencing::Overdue { overdue_secs: 5 }
+        );
+        // A new leader starts every deadline again.
+        epoch.send(2).unwrap();
+        aggregator.publish();
+        for node in ["early", "late", "fences"] {
+            assert_eq!(fencing(&aggregator, node), TargetFencing::NotReportedYet);
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(
+            fencing(&aggregator, "early"),
+            TargetFencing::Overdue { overdue_secs: 1 }
+        );
     }
 
     /// #702: the leader counts a stale node's grace from when it went

@@ -447,10 +447,11 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "batch-jobs",
     },
     CheckKind {
+        // The resilience check is #631.
         id: "resilience",
         findings: &["resilience-goal-unmet"],
         sources: &["resilience"],
-        tests: "Asks the leader what losing each node would do to every app (#631): its \
+        tests: "Asks the leader what losing each node would do to every app: its \
                 scheduler runs its placement pass with the node gone, so the answer matches \
                 what it would place. An app that declares a goal under `[placement]` \
                 (`survive_node_loss`, or `spread_across` a label such as `zone`) and doesn't \
@@ -476,6 +477,7 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "diagnostics",
     },
     CheckKind {
+        // A node out of the cluster holding a rollout step is #3082.
         id: "rollouts",
         findings: &[
             "rollout-failed",
@@ -485,16 +487,17 @@ pub const CHECKS: &[CheckKind] = &[
         sources: &[],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
                 holds its other nodes on the previous spec, and whether a node out of the \
-                cluster holds a step of an app's rollout (#3082). Each one is a warning. \
+                cluster holds a step of an app's rollout. Each one is a warning. \
                 With none there's no row.",
         docs: "01_deploy-an-app.md#rolling-deploys",
         manual: "deploy-an-app",
     },
     CheckKind {
+        // The rehearsals check is #632.
         id: "rehearsals",
         findings: &["rehearsal-failed"],
         sources: &[],
-        tests: "Reads each app's last recovery rehearsal from the council (#632). One that \
+        tests: "Reads each app's last recovery rehearsal from the council. One that \
                 failed is a warning, with its code and whether its scratch copy is gone. A \
                 pass, one still running, or an app never rehearsed gives no row.",
         docs: "11_images-and-volumes.md#rehearsing-a-recovery",

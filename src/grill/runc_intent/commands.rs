@@ -372,21 +372,35 @@ impl IntentCommands {
     /// Recover positive state from the exact role binding, never an adopted PID.
     /// None means no command was authorised for this role, including prepared attempts.
     /// Extend the writer lease of `role`'s bound command to `lease`, or end
-    /// it now when `None` (#2114). Returns the expiry its owner holds.
+    /// it now when `None` (#2114). Returns the expiry its owner holds, or
+    /// `None` when no command of the role runs (#3352): none is bound yet,
+    /// or the bound one hasn't started or has retired. A start takes its
+    /// lease from Bun's book, so a push that comes before it loses nothing.
     pub async fn role_writer_lease(
         &self,
         role: RuntimeRole,
         lease: Option<crate::moves::writer_lease::WriterLease>,
-    ) -> io::Result<u64> {
-        let id = self
-            .binding(role)
-            .ok_or_else(|| io::Error::other("the runtime role has no bound command"))?;
+    ) -> io::Result<Option<u64>> {
+        let Some(id) = self.binding(role) else {
+            return Ok(None);
+        };
         let commands = self.collection(role);
-        match lease {
+        let pushed = match lease {
             Some(lease) => commands.renew_writer_lease(id, lease).await,
             None => commands.revoke_writer_lease(id).await.map(|()| 0),
+        };
+        let error = match pushed {
+            Ok(expiry) => return Ok(Some(expiry)),
+            Err(error) => error,
+        };
+        // Only a failed push asks the owner what state its command is in,
+        // so the usual renewal costs one request.
+        match commands.state(id).await {
+            Ok(CommandState::Prepared | CommandState::Cancelled | CommandState::Retired { .. }) => {
+                Ok(None)
+            }
+            Ok(CommandState::Running { .. }) | Err(_) => Err(io::Error::other(error)),
         }
-        .map_err(io::Error::other)
     }
 
     pub async fn role_state(&self, role: RuntimeRole) -> io::Result<Option<CommandState>> {

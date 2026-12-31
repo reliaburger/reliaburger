@@ -149,8 +149,9 @@ impl Ignored {
                 "{mac}: ignored, {} firmware isn't supported (UEFI only)",
                 describe_arch(*arch)
             )),
+            // Raspberry Pi support is #1971.
             Ignored::RaspberryPi(mac) => Some(format!(
-                "{mac}: ignored, a Raspberry Pi's own network boot; Raspberry Pis aren't supported yet (#1971)"
+                "{mac}: ignored, a Raspberry Pi's own network boot; Raspberry Pis aren't supported yet"
             )),
             Ignored::NotServed(mac, arch) => Some(format!(
                 "{mac}: ignored, an {arch} machine and no {arch}/ artefacts are served"
@@ -914,7 +915,7 @@ mod tests {
         assert_eq!(error, Ignored::RaspberryPi(MacAddress(pi4)));
         let line = error.describe().unwrap();
         assert!(line.contains("Raspberry Pi"), "{line}");
-        assert!(line.contains("#1971"), "{line}");
+        assert!(line.contains("aren't supported yet"), "{line}");
 
         // A Pi 5 by its MAC address alone, whatever its class string says.
         let pi5 = [0x2c, 0xcf, 0x67, 0x0a, 0x0b, 0x0c];

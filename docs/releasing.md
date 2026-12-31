@@ -84,7 +84,12 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   `full-ci` label adds everything except portable macOS: privileged
   Linux (on Ubuntu 24.04 and 26.04), cluster, acceptance,
   upgrades and benchmarks. Portable macOS runs on the PR only when it
-  touches macOS-specific code or carries a `macos` label.
+  carries a `macos` label, macOS-specific code or not, as in the merge
+  queue: GitHub's hosted macOS runners went unavailable for days in December
+  2026 ("not acquired by Runner of type hosted even after multiple
+  attempts"), and the job held every train PR's required check. The release
+  gate records a macOS run instead ([code freeze](#code-freeze), step 4). It builds no
+  appliance image: that's the push's job (below).
 - **The merge queue** runs every job but portable macOS, the heavy suites
   included, on the batch merged onto the train, before any of it lands. The
   queue requires the single check `ignored-test evidence`, which waits for
@@ -102,7 +107,16 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   on that exact commit passed every job at its first attempt, and everything
   when it didn't (a direct push, say). When the train's dependencies differ
   from `main`'s it still runs portable Linux, to save the cache its PRs
-  restore.
+  restore. When it changes a file on `appliance.yml`'s path list (nearly
+  every code change), the push also builds both appliance images and runs
+  their QEMU tests. A newer push to the same train cancels that run, so at
+  most one appliance build per train is going and only the latest train
+  state finishes; a push run never cancels a pull request's run or a
+  publish. PRs into a train built the image themselves until 27 December
+  2026, when the maintainer moved it to the push: each run holds a runner
+  for 60 to 90 minutes, and one per train PR had starved the merge queue
+  for hours that day. A break still shows up within one merge, and the
+  gate PR still blocks on its own run.
 - **The gate PR** into `main` gets the light set on each push, because the
   merge queue has just run everything on the same code
   ([#1443](https://github.com/reliaburger/reliaburger/issues/1443)). At code
@@ -113,7 +127,8 @@ treats the three kinds of run differently ([which jobs run](testing.md#which-job
   ready for review the evidence gate refuses it until it carries the
   label, so it can't merge on the light set
   ([#2483](https://github.com/reliaburger/reliaburger/issues/2483)).
-  Once it's ready, and when it changes a file `appliance.yml`'s path list
+  It's a pull request into `main`, so `appliance.yml` builds the image
+  for it too. Once it's ready, and when it changes a file `appliance.yml`'s path list
   names (any of `src/`, `ebpf/`, `build.rs`, `image/`, `Cargo.toml` or
   `Cargo.lock` among them, so in practice every gate PR), it also waits
   for the appliance's QEMU tests: `ci.yml`'s
@@ -143,7 +158,7 @@ each half:
   ``` macOS runs on
 the push to `main` and on `main`'s nightly, on the newest train every night,
 on the release gate PR and on the candidate build, but not on ordinary pull
-requests or in the merge queue: the organisation's plan runs at most five
+requests, on pull requests into a train or in the merge queue: the organisation's plan runs at most five
 macOS jobs at once, each full run takes one
 ([portable macOS in one job](testing.md#portable-macos-in-one-job)), and in
 the queue it set every group's length.
@@ -161,6 +176,9 @@ How the release still gets macOS:
   A train's nightly build therefore runs it too.
 - **The nightly on the newest train** shows a macOS break within a day, long
   before code freeze. A red one gets an issue the same day, like a flake.
+- **The gate records a macOS run** on the candidate's train at freeze
+  ([code freeze](#code-freeze), step 4), so a release never rests on hosted
+  macOS runners being there.
 
 The qualification scripts install staged builds on the hosts in the matrix
 and never read a merge-queue run, so nothing there relied on the queue's
@@ -210,7 +228,9 @@ run names it and goes on
    train's frozen tip, or `main` (the default) once the previous release is
    out.
 2. **Add the branch to the merge-queue ruleset** (25015244) by its exact
-   name, then check that `rules/branches/release-X-Y-Z` lists
+   name, and set the queue's `grouping_strategy` to `HEADGREEN` and
+   `max_entries_to_build` to 5 where they differ
+   ([settings](#merging-through-the-queue)), then check that `rules/branches/release-X-Y-Z` lists
    `merge_queue` and `required_status_checks`. The script stops if it
    doesn't, because a train without them has no queue
    ([merging through the queue](#merging-through-the-queue)). A pattern such
@@ -234,7 +254,9 @@ Without the script, step 2 by hand is:
 
 ```
 gh api repos/reliaburger/reliaburger/rulesets/25015244 > ruleset.json
-# add "refs/heads/release-X-Y-Z" to .conditions.ref_name.include, then
+# add "refs/heads/release-X-Y-Z" to .conditions.ref_name.include, and in the
+# merge_queue rule set "grouping_strategy": "HEADGREEN" and
+# "max_entries_to_build": 5, then
 gh api -X PUT repos/reliaburger/reliaburger/rulesets/25015244 --input ruleset.json
 gh api repos/reliaburger/reliaburger/rules/branches/release-X-Y-Z
 ```
@@ -300,12 +322,13 @@ the queue without saying so, so afterwards check that `isInMergeQueue` is
 true, and again after any queue event. The queue
 builds each PR alone on a temporary branch, `gh-readonly-queue/<train>/pr-<N>-<base>`,
 whose base is the entry ahead of it (or the train), and `ci.yml`'s
-`merge_group` trigger runs every job but portable macOS on it. The PR lands only if `ignored-test
-evidence` passes on that exact commit and on every entry ahead. Up to
+`merge_group` trigger runs every job but portable macOS on it. The queue
+groups by `HEADGREEN`: a PR lands once `ignored-test evidence` passes on its
+own entry or on an entry behind it, whose commit contains it. Up to
 `max_entries_to_build` entries build at once, and up to
 `max_entries_to_merge` that have passed land in one push; neither puts two
-PRs in one build. An entry that fails drops out, and every entry behind it is
-rebuilt without it.
+PRs in one build. An entry that fails, with nothing behind it green, drops
+out, and every entry behind it is rebuilt without it.
 
 **Check for a conflict with the queue first.** Run `python3
 scripts/ci/queue_conflicts.py <PR>` before queueing. A PR that conflicts with
@@ -327,9 +350,12 @@ groups building at once, a group's jobs waited more than twice as long for a
 runner as they ran, and the slowest group took the whole 240-minute timeout.
 Build concurrency doesn't change the runner-minutes the queue uses, since each
 entry is built once, but 1 would land under one PR an hour against the 2.25
-an hour that week. The recommendation for the maintainer is
+an hour that week. The recommendation for the maintainer was
 `max_entries_to_build` 3 and `check_response_timeout_minutes` 360, keeping
-"only merge non-failing pull requests" (`ALLGREEN`).
+"only merge non-failing pull requests" (`ALLGREEN`). Since 27 December 2026
+the ruleset builds 5 at once and groups by `HEADGREEN`, so a green entry
+lands the ones ahead of it without each needing its own green build, and
+`open_train.py` sets both on every train it opens.
 
 Why bother, when the push to the train runs everything anyway? Because the
 push runs after the merge. Without the queue, a PR that passed the light set
@@ -563,9 +589,13 @@ has to exist on the cluster you leave, so the first crossing it helps is
 0.3.6 to the next format bump. That crossing is also the first that can test
 it across a real bump: from 0.4.0's gate, export a cluster on the previous
 release, import it into the candidate and check every app comes up healthy
-([plan](plans/2026-12-06-plan-config-export.md)). The pre-1.0 rule for known harness artefacts in
+([plan](plans/archive/2026-12-06-plan-config-export.md)). The pre-1.0 rule for known harness artefacts in
 the V02 soak (step 4 of [staging a candidate](#staging-a-candidate))
 stays as it is.
+
+From 1.0.0 this section no longer applies: the
+[plan for upgrades across a format change](plans/2026-12-31-plan-upgrades-across-formats.md)
+says what replaces it.
 
 Leader-last upgrade ordering does not make an unknown Raft request safe during
 elections. Qualify the actual old/new binary pair before advertising it as
@@ -1300,7 +1330,9 @@ candidate, and every app has to come up running and ready
 from published 0.3.6, is the template: its
 [record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-18-v0.4.0-export-import-crossing.md)
 lists every command, and its `workloads/` directory holds the cluster file
-and the apps template. There's no script for it yet; it takes about
+and the apps template. 0.4.2's run, from published 0.4.1, has its own
+[record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-31-v0.4.2-export-import-crossing.md).
+There's no script for it yet; it takes about
 40 minutes by hand, most of it the two quickstarts.
 
 For 0.4.0 to 0.4.1, run the same steps with `RELIABURGER_VERSION=v0.4.0`
@@ -1434,7 +1466,7 @@ installed from one run takes the next run's OS update
 each run made a throwaway key, and a unit refused every other run's update.
 
 - The private key is `RELIABURGER_LAB_OS_KEY`, a **repository** secret (not an
-  environment's: pull request runs read it, and the image job has no
+  environment's: pull request and train push runs read it, and the image job has no
   environment), in the same format as the release key's secret. One step of
   `appliance.yml`, "Lab signing key", reads it, and only when the run doesn't
   publish. Anyone who can push a branch can reach it, which is why only lab
@@ -1822,7 +1854,7 @@ and the [release asset digest fields](https://docs.github.com/en/rest/releases/r
 The website and installer are separate static assets under `docs/website`,
 published by `static.yml`. GitHub Pages cannot select a different response for
 curl and a browser at `/`; the shell endpoint is `/install.sh`. The bootstrap
-installs the version in its `RELIABURGER_VERSION` default (`v0.4.1` today), so
+installs the version in its `RELIABURGER_VERSION` default (`v0.4.2` today), so
 bump that default in the same change that announces a newer release. Both
 scripts need a mode, `--laptop` or `--install-only`; with none they explain the
 choices and exit 2. For a release from before 0.2.2 the bootstrap drops
@@ -2125,6 +2157,19 @@ The release checklist around a freeze:
    candidate.
 3. **At freeze, run `freeze-check`** on the candidate, as below. When it
    passes, the gate shrinks to the staged installs.
+4. **Record a macOS run of the candidate's train.** Pull requests into a
+   train and the merge queue skip portable macOS, so the gate record names
+   one of these, newest first:
+   - `macos-nightly.yml`'s latest green run on the train, on the train's tip
+     or on a commit with the same tree:
+     `gh run list --workflow macos-nightly.yml --branch release-X-Y-Z --status success --limit 1`;
+   - or, when hosted macOS runners aren't there, a local `make ci` on the
+     Studio's macOS at that commit, its log saved as
+     `docs/qualification/DATE-vX.Y.Z-macos-make-ci.log`.
+
+   The qualification record links the run or the log. The gate PR labelled
+   `release-gate`, and the push to `main`, still run portable macOS when
+   runners are there; this step means the release doesn't wait for them.
 
 At freeze the candidate is built on `main` from the gate PR's merge. If the
 latest nightly that's green for the release's gate ran the candidate's code,
@@ -2447,6 +2492,44 @@ the real `curl … | sh` install against it on every host we advertise.
      are gone. The record times each step (list, download, restore, start,
      first good read) and gives each volume's recovery point. About 20
      minutes. A failure keeps the restore rows at Beta.
+
+   A sixth lane breaks a failover on purpose (#2114, the 0.4.2 plan's
+   `failover-recovery` profile), and runs once per platform: on the Mac,
+   and on a Linux host with `/dev/kvm` (the quickstart there runs its VMs
+   under QEMU). Each run writes its own record, naming its platform. It
+   needs no quiet host: three quickstart nodes, about 2 GiB each.
+
+   ```sh
+   # On the Mac, and again on the Linux host:
+   scripts/release/qualify-failover-recovery.sh --base-url "$BASE" --qualified-digest QUALIFIED_DIGEST \
+     --record docs/qualification/DATE-v0.4.2-failover-recovery-PLATFORM.md
+   ```
+
+   - **Failover recovery** (`qualify-failover-recovery.sh`): a three-node
+     quickstart cluster of the candidate with nodes 1 and 3 on Btrfs
+     volumes, and `failover-ledger`, a standby-protected app that writes a
+     ledger line a second (`node_loss.py`'s ledger). Twelve scenarios, each
+     from wherever the last one left the app
+     ([`failover_recovery.py`](../scripts/release/failover_recovery.py)
+     says what each proves): the home powered off; the standby's Bun
+     killed while the leader waits and the moment the failover commits;
+     the leader's Bun killed just before it decides (the next leader must
+     count `failover_after` again from its takeover) and the moment it
+     commits; the new home's Bun killed once it serves; the old home's
+     Bun killed while it rejoins; the home back before `failover_after`
+     (nothing fails over) and back the moment the failover commits (it
+     never runs the app again); the zombie home, cut off by nftables with
+     its Bun running and with its Bun hung (`SIGSTOP`), which must stop
+     writing by its writer lease; and spike F1's m3, a home whose Bun
+     freezes with a renewal in flight (its renewals held back 1.5 s by
+     netem) and thaws only once the failover is committed. Each scenario
+     reads every copy of the volume on both labelled nodes and judges, from
+     the ledger: no two writers' runs overlapping, nothing in a copy set
+     aside after the decision, a loss within `max_loss` and within the failover record's
+     window, the app on exactly one node, one failover per loss, and the
+     old home the standby again. A fault that missed its phase fails the
+     scenario. About 40 minutes. A failure keeps the "Standby copies of a
+     volume" row where it is.
 
    **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
    needs a quiet host, because `relish agent patch build` is a full Rust
@@ -3030,7 +3113,7 @@ the real `curl … | sh` install against it on every host we advertise.
 
    0.4.1's gate adds three features (soak coverage plan chunks M, N and O),
    all on probation in their first gate (question 11 of the
-   [0.4.1 plan](plans/2026-12-06-plan-0.4.1.md)). Two of them run a server
+   [0.4.1 plan](plans/archive/2026-12-06-plan-0.4.1.md)). Two of them run a server
    on the Mac that the guests reach as `host.lima.internal`, Lima's name for
    the host. Each runs under
    [`soak_host_service.py`](../scripts/release/soak_host_service.py), which

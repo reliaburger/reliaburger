@@ -1935,7 +1935,8 @@ class ApplianceTests(unittest.TestCase):
                 ("workflow_dispatch", "refs/heads/main", "false", "false", "false"),
                 ("workflow_dispatch", "refs/heads/main", "false", "true", "true"),
                 ("workflow_dispatch", "refs/heads/main", "true", "true", "false"),
-                ("pull_request", "refs/pull/1/merge", "", "", "false")):
+                ("pull_request", "refs/pull/1/merge", "", "", "false"),
+                ("push", "refs/heads/release-0-4-2", "", "", "false")):
             with self.subTest(event=event, ref=ref, broken=broken, publish=publish_input):
                 done = subprocess.run(["bash", "-c", decide + 'echo "$publish"'], capture_output=True, text=True,
                                       env={**os.environ, "EVENT": event, "GITHUB_REF": ref, "BROKEN": broken,
@@ -1997,6 +1998,43 @@ class ApplianceTests(unittest.TestCase):
         for path in ("Cargo.toml", "Cargo.lock"):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
+
+    def trigger(self, event):
+        triggers = self.text.split("\njobs:", 1)[0] + "\n"
+        found = re.search(rf"\n  {event}:\n((?:    .*\n|\s*\n)+)", triggers)
+        self.assertIsNotNone(found, f"appliance.yml has no {event} trigger")
+        return found.group(1)
+
+    def test_only_pull_requests_into_main_build_the_image(self):
+        # A run holds a runner for 60 to 90 minutes, and building one for
+        # every PR into a train starved the merge queue for hours (27
+        # December 2026). The gate PR into main still builds it, and ci.yml's
+        # appliance job waits for that run.
+        self.assertRegex(self.trigger("pull_request"), r"(?m)^    branches: \[main\]$")
+
+    def test_a_push_to_a_train_builds_the_image_on_the_same_paths(self):
+        # Once per train state instead: a break shows up within one merge.
+        push = self.trigger("push")
+        self.assertRegex(push, r'(?m)^    branches: \["release-\*"\]$')
+        pull_request = re.findall(r'(?m)^      - "([^"]+)"$', self.trigger("pull_request"))
+        self.assertTrue(pull_request)
+        self.assertEqual(re.findall(r'(?m)^      - "([^"]+)"$', push), pull_request)
+
+    def test_one_train_runs_one_build_and_never_cancels_a_pr_or_a_publish(self):
+        # Push runs on a train share a group keyed by the branch, and a newer
+        # push cancels the older run, so only the latest train state finishes.
+        # Pull requests keep a group per PR; a schedule or a dispatch gets
+        # one of its own, so neither a push nor a PR can cancel a publish.
+        # The three prefixes differ, so the groups can't collide.
+        block = re.search(r"\nconcurrency:\n((?:  .*\n)+)", self.text).group(1)
+        group = re.search(r"(?m)^  group: (.*)$", block).group(1)
+        self.assertEqual(group, "${{ github.event_name == 'pull_request' "
+                                "&& format('appliance-pr-{0}', github.event.pull_request.number) "
+                                "|| github.event_name == 'push' "
+                                "&& format('appliance-train-{0}', github.ref_name) "
+                                "|| format('appliance-run-{0}', github.run_id) }}")
+        cancel = re.search(r"(?m)^  cancel-in-progress: (.*)$", block).group(1)
+        self.assertEqual(cancel, "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}")
 
     def test_the_appliance_stays_out_of_the_merge_queue(self):
         # 60 to 90 minutes per group would stall the queue; the gate PR
@@ -2143,15 +2181,15 @@ class ApplianceTests(unittest.TestCase):
                          "no unit override: the launcher has to run the broken bun")
 
     def test_the_fallback_test_runs_on_every_x86_64_lab_build(self):
-        # Every pull request run, so the release train and its gate run it.
+        # Every lab run, so each train state (a push) and its gate PR run it.
         fallback = self.step("OS fallback (x86-64, KVM)")
         condition = fallback.split("if:", 1)[1].split("\n", 1)[0]
         self.assertIn("env.BROKEN_VERSION != ''", condition)
         self.assertNotIn("event_name", condition)
         self.assertIn('"$BROKEN_VERSION" source-bin/relish-linux-x86_64 --fallback', fallback)
         self.assertIn("timeout-minutes:", fallback)
-        branches = re.search(r"pull_request:\n(?:\s+#.*\n)*\s+branches: (\[.*\])", self.text)
-        self.assertIn('"release-*"', branches.group(1))
+        self.assertIn('"release-*"', re.search(r"(?m)^    branches: (\[.*\])$", self.trigger("push")).group(1))
+        self.assertIn("main", re.search(r"(?m)^    branches: (\[.*\])$", self.trigger("pull_request")).group(1))
 
     def test_the_boot_test_uses_the_wyse_sized_disk(self):
         boot = self.step("Boot test")

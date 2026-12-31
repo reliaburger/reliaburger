@@ -309,22 +309,22 @@ pub(super) async fn volumes_failover_handler(
     }
     // Never onto a node that says it can't stop the app if its owner dies
     // (#3284).
-    let fences = state.aggregated_rx.as_ref().and_then(|rx| {
-        rx.borrow()
-            .capabilities
-            .get(&change.to)
-            .map(|report| report.capabilities.writer_lease)
-    });
-    if fences != Some(true) {
-        return refuse(
-            StatusCode::CONFLICT,
+    let fencing = super::node_info::fencing_now(&state);
+    let target = crate::standby::failover::TargetFencing::of(&fencing, &change.to);
+    if let Some(reason) = target.reason(&change.to) {
+        let why = if reason.waits_for_report() {
+            // A leader that has just taken over hears each node afresh
+            // (#3363).
             format!(
-                "{} hasn't said it can stop the app if its workload owner dies (rootless runc \
-                 and host processes outside a cgroup can't), so the app can't run there under \
-                 its writer lease",
+                "{} hasn't reported to this leader yet whether it can stop the app if its \
+                 workload owner dies, as its writer lease needs; a new leader hears every \
+                 node within seconds, so try again shortly",
                 change.to
-            ),
-        );
+            )
+        } else {
+            format!("{reason}, so the app can't run there under its writer lease")
+        };
+        return refuse(StatusCode::CONFLICT, why);
     }
     change.requested_by = auth
         .as_deref()

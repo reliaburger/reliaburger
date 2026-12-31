@@ -12,7 +12,7 @@ hub=(); for i in $(seq 1 "$SLOTS"); do
     hub+=(-netdev "stream,id=s$i,server=on,addr.type=unix,addr.path=sock/l2-$i.sock"
           -netdev "hubport,id=hp$i,hubid=0,netdev=s$i")
 done
-[ -f server-vars.fd ] || { cp "$Q/edk2-arm-vars.fd" server-vars.fd; chmod u+w server-vars.fd; }
+[ -f server-vars.fd ] || { cp "$VARS_TEMPLATE" server-vars.fd; chmod u+w server-vars.fd; }
 # Socket paths stay relative: macOS caps unix socket paths at 104 bytes.
 qemu-system-aarch64 -name l2lab-server -machine virt -accel hvf -cpu host -smp 2 -m 2048 \
     -drive if=pflash,format=raw,readonly=on,file="$Q/edk2-aarch64-code.fd" \

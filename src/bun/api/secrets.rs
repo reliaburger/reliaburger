@@ -36,8 +36,15 @@ fn scope_label(scope: &crate::sesame::types::AgeKeyScope) -> String {
     }
 }
 
-/// Read the active public encryption recipient from locally applied state:
-/// the cluster's, or with `?namespace=` that namespace's own.
+/// Read the active public encryption recipient: the cluster's, or with
+/// `?namespace=` that namespace's own.
+///
+/// A node answers from its own applied state when it holds the key. For a
+/// namespace key it doesn't hold, only the leader knows whether the
+/// namespace is still waiting for one: a follower that hasn't applied the
+/// namespace's commit yet would call it a namespace that never opted in
+/// (#3389). So a follower asks the leader, as the caller, and passes its
+/// answer on.
 ///
 /// Publishing a recipient grants no decryption authority. Scoped read-only
 /// users may encrypt new values without gaining access to any private key.
@@ -45,6 +52,8 @@ fn scope_label(scope: &crate::sesame::types::AgeKeyScope) -> String {
 pub(super) async fn secret_public_key_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    headers: HeaderMap,
     Query(query): Query<PublicKeyQuery>,
 ) -> Response {
     if let Err(response) =
@@ -70,33 +79,119 @@ pub(super) async fn secret_public_key_handler(
         None => crate::sesame::types::AgeKeyScope::ClusterWide,
     };
     let security = council.security_state().await;
-    let Some(keypair) = security
+    if let Some(keypair) = security
         .age_keypairs
         .iter()
         .filter(|key| key.scope == scope && !key.read_only)
         .max_by_key(|key| key.generation)
-    else {
-        return match &query.namespace {
-            Some(namespace) => (
-                StatusCode::NOT_FOUND,
-                format!(
-                    "namespace {namespace} has no secret key of its own: its values use the \
-                     cluster key, unless [namespace.{namespace}] sets secret_key = true"
-                ),
-            )
-                .into_response(),
-            None => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no active cluster encryption key available",
-            )
-                .into_response(),
-        };
+    {
+        return Json(crate::sesame::types::SecretPublicKey {
+            public_key: keypair.public_key.clone(),
+            generation: keypair.generation,
+        })
+        .into_response();
+    }
+    let Some(namespace) = &query.namespace else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no active cluster encryption key available",
+        )
+            .into_response();
     };
-    Json(crate::sesame::types::SecretPublicKey {
-        public_key: keypair.public_key.clone(),
-        generation: keypair.generation,
-    })
-    .into_response()
+    let opted_in_here = council
+        .read_desired(|state| {
+            state
+                .namespaces
+                .get(namespace)
+                .is_some_and(|spec| spec.secret_key)
+        })
+        .await;
+    if opted_in_here {
+        // Opted in, and no key here yet: the leader creates it within a few
+        // seconds of the namespace's commit, and a node that lags gets it
+        // soon after. Either way the answer is to retry (#3389).
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "namespace {namespace}'s secret key isn't ready yet; retry in a few \
+                     seconds, once the leader has created it"
+                ),
+                "code": crate::sesame::types::SECRET_KEY_NOT_READY,
+            })),
+        )
+            .into_response();
+    }
+    // "Never opted in" is certain only on a leader that has just proved it
+    // leads: a follower, or a deposed leader, may not have applied the
+    // commit that opted the namespace in, and its 404 is the wrong answer
+    // #3389 was about. The proof is one heartbeat round on a healthy
+    // cluster, and only a key miss for a namespace not opted in here pays it.
+    if !confirmed_lease_leader(council).await {
+        if headers.contains_key(LEADER_FORWARDED_HEADER) {
+            return leader_unavailable(&NoLeaderRoute::AlreadyForwarded.to_string());
+        }
+        return public_key_from_leader(&state, council, directory.as_deref(), &headers, namespace)
+            .await;
+    }
+    (
+        StatusCode::NOT_FOUND,
+        format!(
+            "namespace {namespace} has no secret key of its own: its values use the \
+             cluster key, unless [namespace.{namespace}] sets secret_key = true"
+        ),
+    )
+        .into_response()
+}
+
+/// A 503 for a key read that needs the leader and can't reach one, with
+/// the code `relish secret pubkey` waits on: an election is the usual
+/// reason, and it settles within seconds (#3389).
+fn leader_unavailable(reason: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": reason,
+            "code": crate::sesame::types::LEADER_UNAVAILABLE,
+        })),
+    )
+        .into_response()
+}
+
+/// How long a follower waits for the leader's public-key answer.
+const PUBLIC_KEY_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The longest public-key answer a follower relays: a key and its
+/// generation, or an error line, are a few hundred bytes.
+const PUBLIC_KEY_ANSWER_MAX_BYTES: usize = 64 * 1024;
+
+/// Ask the leader for `namespace`'s public key with the caller's own
+/// credential, so the leader repeats every check, and relay its answer.
+async fn public_key_from_leader(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    directory: Option<&LeaderDirectory>,
+    headers: &HeaderMap,
+    namespace: &str,
+) -> Response {
+    let leader_url = match super::upgrade::leader_base_url(state, council, directory, headers).await
+    {
+        Ok(url) => url,
+        Err(refusal) => return leader_unavailable(&refusal.to_string()),
+    };
+    let request = mark_leader_forwarded(
+        state
+            .cluster_http
+            .client()
+            .get(format!("{leader_url}/v1/secret/public-key"))
+            .query(&[("namespace", namespace)]),
+    );
+    crate::bun::batch::relay_bounded_leader_answer(
+        copy_forwarded_auth(request, headers),
+        PUBLIC_KEY_FORWARD_TIMEOUT,
+        PUBLIC_KEY_ANSWER_MAX_BYTES,
+    )
+    .await
 }
 
 /// Rotate or finalise a secret encryption key via Raft: the cluster's, or

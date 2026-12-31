@@ -1190,9 +1190,11 @@ The scheduler doesn't place by the goals. That was a deliberate no. A goal that 
 
 The leader answers from its scheduling loop, as proposal forecasts do (#1682): `GET /v1/resilience` sends a request down the loop's channel, and the loop *moves* its freshly built cache and its desired state into `tokio::task::spawn_blocking`, because a pass per node is CPU work that has no business on a runtime worker. Moving rather than cloning works because the loop is done with both for this tick: it answers and goes round again, and the compiler checks that no later line in the tick touches them. The review of the first version found the hole in it: every question started its own run, and nothing stopped a run whose asker had timed out, so an agent polling `relish wtf` every few seconds could stack them up. Now there's one run at a time. `InFlight` holds the waiters' `oneshot` senders behind a `tokio::sync::Mutex`; a question that arrives during a run joins the list and gets the same answer; and before each app the run asks whether every sender `is_closed()`, which a `oneshot` reports once its receiver has been dropped, and stops if nobody is listening. A guard whose `Drop` empties the list ends the run even if the assessment panics, so one bad run can't leave every later question waiting.
 
-If any member is suspect, dead, or hasn't sent a fresh report, the whole answer is unknown and names it. So is a placement on a node gossip has already forgotten (it reaps a dead node after a minute, and the council can still have a replica there). You can't say what losing one node does while you're unsure about another.
+If any member is suspect, dead, or hasn't sent a fresh report, the whole answer is unknown and names it. You can't say what losing one node does while you're unsure about another: every app's replacements depend on what that member can take.
 
-The test that matters most is a property test, `the_assessment_agrees_with_a_placement_pass_without_the_node`. proptest generates a cluster (two to five nodes of random size, in two zones) and up to four apps of random size and count, each with both goals, places them with a real pass, and assesses. Then, for every loss the assessment reports, a node's or a whole zone's, the test builds the smaller cluster again *from scratch*, without the assessment's `remove_node`, runs a pass, and checks they agree. "Restored" means the pass placed at least as many of the app's replicas off the lost nodes as it ran before; "short" means fewer. (Not "every replica it wants": an app already short before the loss isn't the loss's fault, so the assessment leaves that part out, as a forecast does.) And a goal that's met means every loss it covers comes through. If the assessment ever drifts from the scheduler, this is where it shows. Since #3305 it also generates standby-protected apps, and checks their answer against the leader's failover decision rather than a placement pass; Chapter 21 has that half. `remove_node` gets a test of its own. Deriving `PartialEq` on the cache lets `removing_a_node_forgets_what_it_reported` compare it whole against a cache built without the node, every map included, and `asking_for_an_assessment_moves_nothing` compares the cache and the council's state whole before and after.
+A placement on a node gossip has already forgotten is a narrower doubt. Gossip reaps a dead node after a minute, and the council can still have a replica there: a volume app waiting for its home, say. The first version made the whole answer unknown for that too, which was honest but heavy-handed. One stranded replica hid every other app's answer until the node came back or someone decommissioned it (#3258). Now only that app is unknown, naming the node, with its goals unknown for the same reason, and `AppAssessment` gained an `unknown: Option<String>` to carry it. The rest stand, because each imagined loss runs the leader's own pass, and the pass already treats the reaped node as gone: it moves that replica, or keeps a volume app waiting, exactly as the next real pass would. So the other apps' answers already account for whatever room the stranded replica takes. `relish wtf` gives the app one UNKNOWN row and leaves it out of the OK row's count, and `inspect` prints `Node loss: unknown (...)` for it. That holds for an app with a standby too: if its home has been reaped, whether the app still runs there is exactly what nobody knows, so the assessment doesn't promise a failover for it, and the leader's own failover loop decides what really happens. The test is the issue's own sentence: `a_replica_on_a_reaped_node_makes_only_its_app_unknown` strands `web` on a reaped node and checks that `api`, beside it, still meets its goal. The property test below sometimes adds such an app too, and checks it changes nothing for the others.
+
+The test that matters most is a property test, `the_assessment_agrees_with_a_placement_pass_without_the_node`. proptest generates a cluster (two to five nodes of random size, in two zones) and up to four apps of random size and count, each with both goals, places them with a real pass, sometimes adds one more app stranded on a reaped node, and assesses. Then, for every loss the assessment reports, a node's or a whole zone's, the test builds the smaller cluster again *from scratch*, without the assessment's `remove_node`, runs a pass, and checks they agree. "Restored" means the pass placed at least as many of the app's replicas off the lost nodes as it ran before; "short" means fewer. (Not "every replica it wants": an app already short before the loss isn't the loss's fault, so the assessment leaves that part out, as a forecast does.) And a goal that's met means every loss it covers comes through. If the assessment ever drifts from the scheduler, this is where it shows. Since #3305 it also generates standby-protected apps, and checks their answer against the leader's failover decision rather than a placement pass; Chapter 21 has that half. `remove_node` gets a test of its own. Deriving `PartialEq` on the cache lets `removing_a_node_forgets_what_it_reported` compare it whole against a cache built without the node, every map included, and `asking_for_an_assessment_moves_nothing` compares the cache and the council's state whole before and after.
 
 ## Lessons learned
 
@@ -1438,6 +1440,30 @@ the test now skips it unread by the parser (`may_take_a_lock`). That leaves
 34 files to parse. A unit test feeds each forbidden name and method through
 both checks, so a new entry the text check missed would fail it. Twenty-four
 copies in parallel used to take 31 to 38 s each; now they take 4 to 8.
+
+The same trick later caught a habit of ours. We cite the issue behind a line
+of code, and sometimes the citation slipped from the comment into the
+string: the 0.4.2 exit test found journal lines ending "…once a leader
+grants the lease (#3352)", which tells an operator nothing (#3362).
+`user_text_rule` walks every file under `src/` with `syn`'s `Visit` trait,
+whose default methods descend into every node, so we override only the ones
+that matter. `visit_lit_str` checks each string literal for `(#` and a digit.
+`visit_attribute` reads only `#[error("…")]`, a `thiserror` error's message,
+and so skips doc comments: `///` is sugar for a `#[doc = "..."]` attribute.
+Doc comments on a type that derives `JsonSchema` are the exception, because
+they become the descriptions in `relish agent schema`, which agents read. `visit_item_mod` and its siblings stop at
+anything marked `#[cfg(test)]` or `#[test]`, because a test's failure message
+may cite what it guards. Macro arguments (`diag!`, `format!`, `bail!`) come as
+a raw token stream, so the rule walks the tokens and turns each literal back
+into a string with `syn::Lit::new`. Help text is the other place an operator
+reads our doc comments, so a test in each binary renders every command's
+`--help` and fails on an issue number there too. Both use one matcher,
+`cites_an_issue`, which accepts only the shapes we write a citation in
+(`(#3352)`, `, #3284`, `#3284)`) with two or more digits and no letter on
+either side, because our strings also hold `PKCS#8`, `runc#5208`, CSS
+colours and HTML entities. Most files cite issues only in comments, so the
+test reads each file's lines first and parses only those with a citation
+outside a comment: about a second for all of `src/`.
 
 ### Download before you trust, verify before you replace
 

@@ -1085,11 +1085,11 @@ fn validate_app_honoured_fields(name: &str, app: &super::app::AppSpec) -> Result
         reason,
     };
 
-    // D41: no device passthrough or cluster GPU accounting yet.
+    // D41: no device passthrough or cluster GPU accounting yet (#359).
     if app.gpu.is_some_and(|gpu| gpu > 0) {
         return Err(refuse(
             "gpu",
-            "GPU workloads aren't supported yet (#359)".to_string(),
+            "GPU workloads aren't supported yet".to_string(),
         ));
     }
 
@@ -3195,6 +3195,41 @@ mod tests {
         }
     }
 
+    /// Review of #3357: a declared volume named like a copy a move keeps
+    /// aside would never be snapshotted or restored, since the schedule and
+    /// a restore leave those out, so it's refused.
+    #[test]
+    fn a_managed_volume_named_like_a_kept_aside_copy_is_rejected() {
+        for path in [
+            "/data.move-tombstone-m1-e0",
+            "/var/lib/db.move-orphan-m4",
+            "/data.move-displaced-m3",
+        ] {
+            let mut app = minimal_app();
+            app.volumes = vec![crate::config::types::VolumeSpec {
+                path: PathBuf::from(path),
+                source: None,
+                size: Some("16Mi".into()),
+                holds_devices: false,
+            }];
+            assert!(
+                matches!(
+                    config_with_app("db", app).validate(),
+                    Err(ConfigError::InvalidVolume { .. })
+                ),
+                "accepted {path}"
+            );
+        }
+        let mut app = minimal_app();
+        app.volumes = vec![crate::config::types::VolumeSpec {
+            path: PathBuf::from("/data.move-orphan"),
+            source: None,
+            size: Some("16Mi".into()),
+            holds_devices: false,
+        }];
+        assert!(config_with_app("db", app).validate().is_ok());
+    }
+
     #[test]
     fn dotted_managed_volume_paths_remain_distinct() {
         let mut app = minimal_app();
@@ -4261,7 +4296,10 @@ exec = "/usr/bin/python3""#,
     fn gpu_request_is_refused() {
         // D41: no device passthrough or cluster accounting yet (#359).
         let error = validate_app_toml("image = \"trainer:v1\"\ngpu = 1").unwrap_err();
-        assert!(error.to_string().contains("#359"), "{error}");
+        assert!(
+            error.to_string().contains("aren't supported yet"),
+            "{error}"
+        );
         validate_app_toml("image = \"trainer:v1\"\ngpu = 0").unwrap();
     }
 

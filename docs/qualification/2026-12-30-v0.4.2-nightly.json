@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "train": "release-0-4-2",
+  "commit": "a2eb9b673f0a94872962ac45008e8b683a0b210b",
+  "tree": "09d75a4037ae05438db221952ed980b4ee58d9aa",
+  "date": "2026-12-30",
+  "started": "2026-12-30T13:05:08+00:00",
+  "finished": "2026-12-31T06:30:39+00:00",
+  "host": "reliaburger-02005e100001.fritz.box",
+  "gate": "full",
+  "staged": {
+    "base_url": "https://github.com/reliaburger/reliaburger/releases/download/nightly-v0.4.2-52736430364-1",
+    "qualified_digest": "6b988a29b58ad4c1a88e9a6efc2e50561617cce50b5e63d3bde841b8b9b9714d"
+  },
+  "tiers": [
+    {
+      "name": "power-cut-reboot",
+      "status": "pass",
+      "seconds": 1192,
+      "exit_status": 0,
+      "load_before": 1.12,
+      "load_after": 2.33,
+      "command": "/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-nightly-a2eb9b67/scripts/release/qualify-power-cut-reboot.sh --commit a2eb9b673f0a94872962ac45008e8b683a0b210b --iterations 10 --record-dir /Users/miko/reliaburger-nightly/2026-12-30-release-0-4-2-a2eb9b67/power-cut-reboot",
+      "note": ""
+    },
+    {
+      "name": "v02-fast",
+      "status": "pass",
+      "seconds": 6340,
+      "exit_status": 0,
+      "load_before": 2.33,
+      "load_after": 4.25,
+      "command": "/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-nightly-a2eb9b67/scripts/release/qualify-sustained.sh --tier fast --base-url https://github.com/reliaburger/reliaburger/releases/download/nightly-v0.4.2-52736430364-1 --qualified-digest 6b988a29b58ad4c1a88e9a6efc2e50561617cce50b5e63d3bde841b8b9b9714d --record /Users/miko/reliaburger-nightly/2026-12-30-release-0-4-2-a2eb9b67/v02-fast.md --soak-bun /Users/miko/github/rb-wt/gate-042/soak/bun-v0.4.2-soak.1",
+      "note": ""
+    },
+    {
+      "name": "jobs-fast",
+      "status": "pass",
+      "seconds": 7121,
+      "exit_status": 0,
+      "load_before": 4.25,
+      "load_after": 4.14,
+      "command": "/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-nightly-a2eb9b67/scripts/release/qualify-jobs-sustained.sh --tier fast --base-url https://github.com/reliaburger/reliaburger/releases/download/nightly-v0.4.2-52736430364-1 --qualified-digest 6b988a29b58ad4c1a88e9a6efc2e50561617cce50b5e63d3bde841b8b9b9714d --record /Users/miko/reliaburger-nightly/2026-12-30-release-0-4-2-a2eb9b67/jobs-fast.md --soak-bun /Users/miko/github/rb-wt/gate-042/soak/bun-v0.4.2-soak.1",
+      "note": ""
+    },
+    {
+      "name": "operations",
+      "status": "pass",
+      "seconds": 678,
+      "exit_status": 0,
+      "load_before": 4.14,
+      "load_after": 1.2,
+      "command": "/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-nightly-a2eb9b67/scripts/release/qualify-operations.sh --base-url https://github.com/reliaburger/reliaburger/releases/download/nightly-v0.4.2-52736430364-1 --qualified-digest 6b988a29b58ad4c1a88e9a6efc2e50561617cce50b5e63d3bde841b8b9b9714d --record /Users/miko/reliaburger-nightly/2026-12-30-release-0-4-2-a2eb9b67/operations.md",
+      "note": "probation"
+    },
+    {
+      "name": "by-hand",
+      "status": "pass",
+      "seconds": 435,
+      "exit_status": 0,
+      "load_before": 1.2,
+      "load_after": 2.1,
+      "command": "/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-nightly-a2eb9b67/scripts/release/qualify-by-hand.sh --base-url https://github.com/reliaburger/reliaburger/releases/download/nightly-v0.4.2-52736430364-1 --qualified-digest 6b988a29b58ad4c1a88e9a6efc2e50561617cce50b5e63d3bde841b8b9b9714d --record /Users/miko/reliaburger-nightly/2026-12-30-release-0-4-2-a2eb9b67/by-hand.md",
+      "note": "probation"
+    },
+    {
+      "name": "ssh-setup",
+      "status": "pass",
+      "seconds": 1093,
+      "exit_status": 0,
+      "load_before": 2.1,
+      "load_after": 1.32,
+      "command": "/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-nightly-a2eb9b67/scripts/release/qualify-ssh-setup.sh --base-url https://github.com/reliaburger/reliaburger/releases/download/nightly-v0.4.2-52736430364-1 --qualified-digest 6b988a29b58ad4c1a88e9a6efc2e50561617cce50b5e63d3bde841b8b9b9714d --agent-cloud-init --record /Users/miko/reliaburger-nightly/2026-12-30-release-0-4-2-a2eb9b67/ssh-setup.md",
+      "note": "probation"
+    },
+    {
+      "name": "jobs-final",
+      "status": "pass",
+      "seconds": 45871,
+      "exit_status": 0,
+      "load_before": 1.32,
+      "load_after": 3.33,
+      "command": "/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/reliaburger-nightly-a2eb9b67/scripts/release/qualify-jobs-sustained.sh --tier final --base-url https://github.com/reliaburger/reliaburger/releases/download/nightly-v0.4.2-52736430364-1 --qualified-digest 6b988a29b58ad4c1a88e9a6efc2e50561617cce50b5e63d3bde841b8b9b9714d --record /Users/miko/reliaburger-nightly/2026-12-30-release-0-4-2-a2eb9b67/jobs-final.md --soak-bun /Users/miko/github/rb-wt/gate-042/soak/bun-v0.4.2-soak.1",
+      "note": ""
+    }
+  ]
+}

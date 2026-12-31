@@ -41,7 +41,7 @@ const MACHINE_DEADLINE: Duration = Duration::from_secs(180);
 /// tables, the eBPF programs and the workloads Bun leaves running (its unit
 /// has `KillMode=process`, so a restart doesn't stop them). This does each of
 /// those itself instead, retiring the pinned eBPF hooks with `bun retire`
-/// before the data that records them goes. It never deletes through a mount: anything still
+/// before the data that records them goes (#3033). It never deletes through a mount: anything still
 /// mounted under Reliaburger's directories stops it before `rm`, because a
 /// workload's bind mount is a host directory.
 pub const MACHINE_SCRIPT: &str = r#"set -u
@@ -78,7 +78,7 @@ if [ -d "$cgroup" ]; then
     done
 fi
 # Bun and its workloads are stopped, so retire the eBPF hooks a stop keeps
-# pinned, while the data that says whose they are still exists (#3033). The
+# pinned, while the data that says whose they are still exists. The
 # `rm` of the pin directories below stays as the backstop.
 # It reads the data directory from the config, and does nothing without one.
 if [ -x "$root/usr/local/bin/bun" ] && [ -e "$root/etc/reliaburger/node.toml" ]; then
@@ -176,9 +176,10 @@ pub struct MachineRemoval {
     pub found: Vec<String>,
     /// Why it failed, for `failed`.
     pub error: Option<String>,
+    // #2938.
     /// The machine's SSH host key as this computer has it recorded, and
     /// whether this run accepted it (`--accept-new-host-keys`): compare a
-    /// newly accepted one with the machine's console (#2938).
+    /// newly accepted one with the machine's console.
     pub host_key: HostKey,
 }
 
