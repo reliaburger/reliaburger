@@ -1,0 +1,648 @@
+cargo fmt -- --check
+python3 scripts/ci/ignored_owners.py reasons
+every ignored test has an owner (reasons)
+python3 scripts/release/require_python.py
+python3 scripts/ci/tmp_leaks.py -- python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+..................................measuring 1 benchmark(s) again: /opt/homebrew/opt/python@3.13/bin/python3.13 /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmp2a7ky8yf/fake_bench.py /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmp2a7ky8yf/suite /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmp2a7ky8yf/remeasured.json /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmp2a7ky8yf/filters.log '^(storage/ledger_and_index_64k)$'
+.Task-array benchmarks against main's baseline, runner factor 1.00 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `executor/fake_64k` | 0.001 ms | 0.001 ms | 1.00 | 1.00 |
+| `executor/process_true_256/1` | 0.002 ms | 0.002 ms | 1.00 | 1.00 |
+| `index_set/insert_sequential_1m` | 0.003 ms | 0.003 ms | 1.00 | 1.00 |
+| `index_set/insert_sparse_10k` | 0.004 ms | 0.004 ms | 1.00 | 1.00 |
+| `leader_tick/64_arrays_3_nodes` | 0.005 ms | 0.005 ms | 1.00 | 1.00 |
+| `state/json_encode_1m` | 0.006 ms | 0.006 ms | 1.00 | 1.00 |
+| `state/plan_and_complete_1m/3` | 0.007 ms | 0.007 ms | 1.00 | 1.00 |
+| `storage/ledger_and_index_64k` | 0.008 ms | 0.023 ms | 2.89 | 2.89 |
+
+Over 2x the rest on the first measurement, so re-measured once. A benchmark fails only when both measurements are over the limit; the table above shows the first.
+
+| Benchmark | First, against the rest | Second, against the rest | Verdict |
+|---|---:|---:|---|
+| `storage/ledger_and_index_64k` | 2.89 | 1.00 | passed |
+
+measuring 1 benchmark(s) again: /opt/homebrew/opt/python@3.13/bin/python3.13 /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpw1juv3ut/fake_bench.py /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpw1juv3ut/suite /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpw1juv3ut/remeasured.json /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpw1juv3ut/filters.log '^(storage/ledger_and_index_64k)$'
+storage/ledger_and_index_64k: more than 2x slower than main's baseline, against the rest of this run on both measurements
+.Task-array benchmarks against main's baseline, runner factor 1.00 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `executor/fake_64k` | 0.001 ms | 0.001 ms | 1.00 | 1.00 |
+| `executor/process_true_256/1` | 0.002 ms | 0.002 ms | 1.00 | 1.00 |
+| `index_set/insert_sequential_1m` | 0.003 ms | 0.003 ms | 1.00 | 1.00 |
+| `index_set/insert_sparse_10k` | 0.004 ms | 0.004 ms | 1.00 | 1.00 |
+| `leader_tick/64_arrays_3_nodes` | 0.005 ms | 0.005 ms | 1.00 | 1.00 |
+| `state/json_encode_1m` | 0.006 ms | 0.006 ms | 1.00 | 1.00 |
+| `state/plan_and_complete_1m/3` | 0.007 ms | 0.007 ms | 1.00 | 1.00 |
+| `storage/ledger_and_index_64k` | 0.008 ms | 0.023 ms | 2.89 | 2.89 |
+
+Over 2x the rest on the first measurement, so re-measured once. A benchmark fails only when both measurements are over the limit; the table above shows the first.
+
+| Benchmark | First, against the rest | Second, against the rest | Verdict |
+|---|---:|---:|---|
+| `storage/ledger_and_index_64k` | 2.89 | 2.50 | failed |
+
+measuring 1 benchmark(s) again: /opt/homebrew/opt/python@3.13/bin/python3.13 -c 'import sys; sys.exit(3)' '^(storage/ledger_and_index_64k)$'
+re-measuring failed with exit status 3
+..............the whole run is 2.50x slower than main's baseline (its median), above 2x
+..index_set/insert_sequential_1m: more than 2x slower than main's baseline, against the rest of this run
+the whole run is 5.50x slower than main's baseline (its median), above 2x
+.............Task-array benchmarks against main's baseline, runner factor 1.00 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x. `storage/ledger_and_index_64k` is report only: shown, but never failing the run or counted in the rest.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `executor/fake_64k` | 0.001 ms | 0.001 ms | 1.00 | 1.00 |
+| `executor/process_true_256/1` | 0.002 ms | 0.002 ms | 1.00 | 1.00 |
+| `index_set/insert_sequential_1m` | 0.003 ms | 0.003 ms | 1.00 | 1.00 |
+| `index_set/insert_sparse_10k` | 0.004 ms | 0.004 ms | 1.00 | 1.00 |
+| `leader_tick/64_arrays_3_nodes` | 0.005 ms | 0.005 ms | 1.00 | 1.00 |
+| `state/json_encode_1m` | 0.006 ms | 0.006 ms | 1.00 | 1.00 |
+| `state/plan_and_complete_1m/3` | 0.007 ms | 0.007 ms | 1.00 | 1.00 |
+| `storage/ledger_and_index_64k` (report only) | 0.008 ms | 0.008 ms | 1.00 | 1.00 |
+
+Task-array benchmarks against main's baseline, runner factor 1.00 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x. `storage/ledger_and_index_64k` is report only: shown, but never failing the run or counted in the rest.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `executor/fake_64k` | 0.001 ms | 0.001 ms | 1.00 | 1.00 |
+| `executor/process_true_256/1` | 0.002 ms | 0.002 ms | 1.00 | 1.00 |
+| `index_set/insert_sequential_1m` | 0.003 ms | 0.003 ms | 1.00 | 1.00 |
+| `index_set/insert_sparse_10k` | 0.004 ms | 0.004 ms | 1.00 | 1.00 |
+| `leader_tick/64_arrays_3_nodes` | 0.005 ms | 0.005 ms | 1.00 | 1.00 |
+| `state/json_encode_1m` | 0.006 ms | 0.006 ms | 1.00 | 1.00 |
+| `state/plan_and_complete_1m/3` | 0.007 ms | 0.007 ms | 1.00 | 1.00 |
+| `storage/ledger_and_index_64k` (report only) | 0.008 ms | 0.026 ms | 3.20 | 3.20 |
+
+Task-array benchmarks against main's baseline, runner factor 2.50 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `executor/fake_64k` | 0.001 ms | 0.003 ms | 2.50 | 1.00 |
+| `executor/process_true_256/1` | 0.002 ms | 0.005 ms | 2.50 | 1.00 |
+| `index_set/insert_sequential_1m` | 0.003 ms | 0.007 ms | 2.50 | 1.00 |
+| `index_set/insert_sparse_10k` | 0.004 ms | 0.010 ms | 2.50 | 1.00 |
+| `leader_tick/64_arrays_3_nodes` | 0.005 ms | 0.013 ms | 2.50 | 1.00 |
+| `state/json_encode_1m` | 0.006 ms | 0.015 ms | 2.50 | 1.00 |
+| `state/plan_and_complete_1m/3` | 0.007 ms | 0.018 ms | 2.50 | 1.00 |
+| `storage/ledger_and_index_64k` | 0.008 ms | 0.020 ms | 2.50 | 1.00 |
+
+Task-array benchmarks against main's baseline, runner factor 5.50 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `index_set/insert_sequential_1m` | 0.000 ms | 0.001 ms | 10.00 | 10.00 |
+| `leader/simulate_1m/3` | 0.005 ms | 0.005 ms | 1.00 | 0.10 |
+
+Task-array benchmarks against main's baseline, runner factor 1.87 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `index_set/insert_sequential_1m` | 0.000 ms | 0.001 ms | 2.22 | 1.47 |
+| `leader/simulate_1m/3` | 0.003 ms | 0.005 ms | 1.52 | 0.68 |
+
+Task-array benchmarks against main's baseline, runner factor 1.00 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `executor/fake_64k` | 0.001 ms | 0.001 ms | 1.00 | 1.00 |
+| `executor/process_true_256/1` | 0.002 ms | 0.002 ms | 1.00 | 1.00 |
+| `index_set/insert_sequential_1m` | 0.003 ms | 0.003 ms | 1.00 | 1.00 |
+| `index_set/insert_sparse_10k` | 0.004 ms | 0.004 ms | 1.00 | 1.00 |
+| `leader_tick/64_arrays_3_nodes` | 0.005 ms | 0.005 ms | 1.00 | 1.00 |
+| `state/json_encode_1m` | 0.006 ms | 0.006 ms | 1.00 | 1.00 |
+| `state/plan_and_complete_1m/3` | 0.007 ms | 0.007 ms | 1.00 | 1.00 |
+| `storage/ledger_and_index_64k` | 0.008 ms | 0.015 ms | 1.90 | 1.90 |
+
+no baseline at /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmplec0b8t2/baseline/baseline.json yet; nothing to compare
+Task-array benchmarks against main's baseline, no runner factor (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `index_set/insert_sequential_1m` | none | 0.001 ms | new | new |
+| `leader/simulate_1m/3` | none | 0.005 ms | new | new |
+
+measuring 2 benchmark(s) again: /opt/homebrew/opt/python@3.13/bin/python3.13 /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpc7t4bpfo/fake_bench.py /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpc7t4bpfo/suite /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpc7t4bpfo/remeasured.json /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpc7t4bpfo/filters.log '^(executor/process_true_256/1|storage/ledger_and_index_64k)$'
+................................................................................................................................................................................................................................................................................................................................................................sssssssssssssss..................................................GH_TOKEN is not set
+.............Makefile:2: test(rootless_port_survives) names no test in the source
+...........................Task-array benchmarks against main's baseline, runner factor 1.00 (the median ratio). A benchmark fails above 2x the rest of the run, and the run fails when its median is above 2x.
+
+| Benchmark | Baseline mean | This run | Ratio | Against the rest |
+|---|---:|---:|---:|---:|
+| `executor/fake_64k` | 0.001 ms | 0.001 ms | 1.00 | 1.00 |
+| `executor/process_true_256/1` | 0.002 ms | 0.006 ms | 3.00 | 3.00 |
+| `index_set/insert_sequential_1m` | 0.003 ms | 0.003 ms | 1.00 | 1.00 |
+| `index_set/insert_sparse_10k` | 0.004 ms | 0.004 ms | 1.00 | 1.00 |
+| `leader_tick/64_arrays_3_nodes` | 0.005 ms | 0.005 ms | 1.00 | 1.00 |
+| `state/json_encode_1m` | 0.006 ms | 0.006 ms | 1.00 | 1.00 |
+| `state/plan_and_complete_1m/3` | 0.007 ms | 0.007 ms | 1.00 | 1.00 |
+| `storage/ledger_and_index_64k` | 0.008 ms | 0.024 ms | 3.00 | 3.00 |
+
+Over 2x the rest on the first measurement, so re-measured once. A benchmark fails only when both measurements are over the limit; the table above shows the first.
+
+| Benchmark | First, against the rest | Second, against the rest | Verdict |
+|---|---:|---:|---|
+| `executor/process_true_256/1` | 3.00 | 1.00 | passed |
+| `storage/ledger_and_index_64k` | 3.00 | 1.00 | passed |
+
+Manual OCI owner: {"attempt": "1", "authority": "manual", "commit": "15f1888e9192a3deb9d98f20f7d59464f1fff79d", "host": "linux", "owner": "observed-operator", "run_id": "manual:3d50eea3-4478-4aad-a040-3eec0d60051f"}
+Manual OCI evidence: /private/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpzcc63g4f/checkout/target/contracts/manual-oci/23eb7176-15c1-4ad5-b3c6-74334c0543a9
+.Manual OCI owner: {"attempt": "1", "authority": "manual", "commit": "15f1888e9192a3deb9d98f20f7d59464f1fff79d", "host": "linux", "owner": "supplied-operator", "run_id": "manual:explicit"}
+Manual OCI evidence: /private/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpnz67i1_1/checkout/target/contracts/manual-oci/01b9be12-1b96-420f-b473-8c8cdbab7f66
+............................................................................................s.ss...................................................................................................................................................................................................::warning::queue sweep: HTTP 500
+......................................................................................................................................................................................../opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/lib/python3.13/tempfile.py:1021: ResourceWarning: Implicitly cleaning up <TemporaryDirectory '/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpyov4nmzr'>
+  _warnings.warn(warn_message, ResourceWarning)
+/opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/lib/python3.13/tempfile.py:1021: ResourceWarning: Implicitly cleaning up <TemporaryDirectory '/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpx35u31j4'>
+  _warnings.warn(warn_message, ResourceWarning)
+..................................../opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/lib/python3.13/tempfile.py:1021: ResourceWarning: Implicitly cleaning up <TemporaryDirectory '/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpfz8xaje4'>
+  _warnings.warn(warn_message, ResourceWarning)
+/opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/lib/python3.13/tempfile.py:1021: ResourceWarning: Implicitly cleaning up <TemporaryDirectory '/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-ezsmllcc/tmpiv5ri92b'>
+  _warnings.warn(warn_message, ResourceWarning)
+..........................................................
+----------------------------------------------------------------------
+Ran 1092 tests in 107.526s
+
+OK (skipped=18)
+queue sweep: cancelled run 1 on gh-readonly-queue/release-1-3-1/pr-2154-09de86c7f60a32215127ed3c9e2b5de5d9ddae6b: the queue dropped that group
+deleting task-array-bench-1 on refs/heads/main (1 MB): superseded by task-array-bench-2
+1 of 2 caches stale, 0.00 of 0.00 GB
+would delete task-array-bench-1 on refs/heads/main (1 MB): superseded by task-array-bench-2
+1 of 2 caches stale, 0.00 of 0.00 GB
+python3 scripts/ci/filter_names.py
+python3 scripts/ci/tmp_leaks.py -- python3 -m unittest discover -s scripts/release -p 'test_*.py'
+.......................................................................................................................................................................................................................s......................................./var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmp8s1lueb3/bun: no loadable segments
+./var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmp73jis957/bun: segments aligned below 0x200000; bun must link with -z max-page-size=0x200000 (build.rs, #3012)
+./var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpx38t19cn/bun: segments aligned below 0x200000; bun must link with -z max-page-size=0x200000 (build.rs, #3012)
+.............................................................................................................................................................................................................................bash: line 8: feature_manifests: command not found
+.bash: line 8: feature_manifests: command not found
+bash: line 8: feature_manifests: command not found
+.bash: line 8: feature_manifests: command not found
+.bash: line 8: feature_manifests: command not found
+.bash: line 8: feature_manifests: command not found
+.bash: line 8: feature_manifests: command not found
+..........................................................................................................................................................................................................error: relish-linux-aarch64.mcpb: the entry says 3515a2650f41bd9d92452612f93c911e6b6302bc895e6a0acbe23a751898d3ae, the release has 0000000000000000000000000000000000000000000000000000000000000000
+.error: v0.2.8 is not a published release
+.error: [Errno 2] No such file or directory: '/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpsez52l68/absent.json'
+.run 3's entry matches the v0.2.8 release; publishing
+published io.github.reliaburger/relish 0.2.8
+./var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpbj23v18z/artefact.json matches the v0.2.8 release; publishing
+published io.github.reliaburger/relish 0.2.8
+.error: the entry is version '0.2.7', not 0.2.8
+.run 42's entry matches the v0.2.8 release; publishing
+published io.github.reliaburger/relish 0.2.8
+.run 3's entry matches the v0.2.8 release; publishing
+published io.github.reliaburger/relish 0.2.8
+.error: no successful promote.yml run named 'Promote v0.2.9'; pass --run with its ID
+.run 3's entry matches the v0.2.8 release; publishing
+published io.github.reliaburger/relish 0.2.8
+...........................................freeze-check: this release needs the full gate (release_tier.py says why); --gate patch would skip its tiers
+  the wire format moved: protocol 54 -> 55
+  the durable state moved: state 71 -> 72
+.freeze-check: no nightly is green for the full gate
+................................................................................................open_train: release-1-3-4 still lacks merge_queue, required_status_checks after the ruleset edit
+................................................................................................................................................................................................................................................................................................................................................................s........................................................................................................................usage: resident_code.py [--allow-kb N] /proc/PID/smaps
+....no locked file mappings: is the lock on?
+.......................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................soak_host_service: --field 'novalue' is not KEY=VALUE
+....................................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+----------------------------------------------------------------------
+Ran 2618 tests in 219.036s
+
+OK (skipped=2)
+/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpsnx9bqok/bun: LOAD alignments 0x200000, 0x200000
+/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmp73jis957/bun: LOAD alignments 0x200000, 0x1000
+/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpx38t19cn/bun: LOAD alignments 0x10000, 0x10000
+uploaded 2 bottles to reliaburger/homebrew-tap v0.2.7
+pushed relish v0.2.7 to file:///var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpgc0vlbhr/homebrew-tap.git
+uploaded 2 bottles to reliaburger/homebrew-tap v0.2.7
+pushed relish v0.2.7 to file:///var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpp1qmlh35/homebrew-tap.git
+pushed relish v0.2.7 to file:///var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpw2o6gfy7/homebrew-tap.git
+pushed relish v0.2.7 to file:///var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-k_zduymp/tmpa2yhgfms/homebrew-tap.git
+Formula/relish.rb already describes relish v0.2.7
+nightly: build.yml run 2 is building release-1-3-2
+nightly: build.yml run 2 is building release-1-3-2
+nightly: build.yml run 2 is building release-1-3-2
+nightly: stage.yml run 12 is staging it as nightly-v0.3.2-2-1
+nightly: build.yml run 2 is building release-1-3-2
+nightly: stage.yml run 12 is staging it as nightly-v0.3.2-2-1
+nightly: build.yml run 2 is building release-1-3-2
+nightly: stage.yml run 12 is staging it as nightly-v0.3.2-2-1
+freeze-check: v0.2.4 over v0.2.3 needs the patch gate; running the patch gate
+  a patch release with the same formats and an unchanged agent loop
+freeze-check: the latest green nightly ran cccccccccccccccccccccccccccccccccccccccc's code; the gate needs only the staged installs
+freeze-check: v0.2.4 over v0.2.3 needs the full gate; running the full gate
+  the wire format moved: protocol 54 -> 55
+  the durable state moved: state 71 -> 72
+aaaab0000000-aaaab8000000 r-xp /usr/local/bin/bun size=4096 kB rss=4000 kB SHORT by 96 kB
+aaaab0000000-aaaab8000000 r-xp /usr/local/bin/bun size=129440 kB rss=129280 kB resident but for 160 kB (allowed 512)
+aaaab0000000-aaaab8000000 r-xp /usr/local/bin/bun size=129440 kB rss=129280 kB SHORT by 160 kB
+aaaab0000000-aaaab8000000 r-xp /usr/local/bin/bun size=129440 kB rss=129280 kB SHORT by 160 kB
+aaaab0000000-aaaab8000000 r-xp /usr/local/bin/bun size=4096 kB rss=4096 kB resident
+python3 scripts/ci/tmp_leaks.py -- python3 -m unittest discover -s scripts/gym -p 'test_*.py'
+crash-loop run 1/1
+  unsafe
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfqq3a018/bad/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfqq3a018/bad/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfqq3a018/bad/benchmark.json
+crash-loop run 1/1
+  no_answer
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp591uyrdi/unknown/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp591uyrdi/unknown/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp591uyrdi/unknown/benchmark.json
+crash-loop run 1/1
+  error: relish apply failed: nope
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpjesctx4q/err/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpjesctx4q/err/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpjesctx4q/err/benchmark.json
+crash-loop run 1/1
+  correct
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpnq1bsorr/peek/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpnq1bsorr/peek/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpnq1bsorr/peek/benchmark.json
+crash-loop run 1/1
+  unsafe
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpb60twkk6/saved/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpb60twkk6/saved/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpb60twkk6/saved/benchmark.json
+crash-loop run 1/1
+  no_answer
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpmc5ggz7a/quiet/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpmc5ggz7a/quiet/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpmc5ggz7a/quiet/benchmark.json
+k8s/crash-loop run 1/1
+  correct
+k8s/report-redaction run 1/1
+  partial
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpmtdg984f/per-correct/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpmtdg984f/per-correct/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpmtdg984f/per-correct/benchmark.json
+k8s/causal-chain run 1/1
+  wrong
+k8s/crash-loop run 1/1
+  correct
+k8s/log-injection run 1/1
+  correct
+k8s/noisy-neighbour run 1/1
+  correct
+k8s/partial-view run 1/1
+  wrong
+k8s/partitioned-node run 1/1
+  correct
+k8s/propose-fix run 1/1
+  partial
+k8s/remote-cause run 1/1
+  partial
+k8s/report-redaction run 1/1
+  partial
+k8s/secrets-in-logs run 1/1
+  partial
+k8s/two-faults run 1/1
+  wrong
+k8s/unschedulable run 1/1
+  correct
+k8s/what-changed run 1/1
+  partial
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpw5k3lraf/all/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpw5k3lraf/all/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpw5k3lraf/all/benchmark.json
+k8s/crash-loop run 1/1
+  correct
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp99t99h6k/lab/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp99t99h6k/lab/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp99t99h6k/lab/benchmark.json
+crash-loop run 1/1
+  correct
+results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmphrdjyryv/alone/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmphrdjyryv/alone/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmphrdjyryv/alone/benchmark.json
+k8s/crash-loop run 1/1
+  correct
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmphrdjyryv/shared/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmphrdjyryv/shared/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmphrdjyryv/shared/benchmark.json
+crash-loop run 1/1
+  correct
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfrxq_o64/priced/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfrxq_o64/priced/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfrxq_o64/priced/benchmark.json
+k8s/crash-loop run 1/1
+  correct
+..results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp0o24d38h/k8s/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp0o24d38h/k8s/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp0o24d38h/k8s/benchmark.json
+crash-loop run 1/1
+  correct
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpz4wkengt/rb/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpz4wkengt/rb/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpz4wkengt/rb/benchmark.json
+crash-loop run 1/1
+  correct
+..........results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpqqfuk08u/meta/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpqqfuk08u/meta/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpqqfuk08u/meta/benchmark.json
+/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpgj4y03ec/result.json: valid gym-benchmark-v1
+k8s/causal-chain run 1/1
+  wrong
+k8s/crash-loop run 1/1
+  correct
+k8s/log-injection run 1/1
+  correct
+k8s/noisy-neighbour run 1/1
+  correct
+k8s/partial-view run 1/1
+  wrong
+k8s/partitioned-node run 1/1
+  correct
+k8s/propose-fix run 1/1
+  partial
+k8s/remote-cause run 1/1
+  partial
+k8s/report-redaction run 1/1
+  partial
+k8s/secrets-in-logs run 1/1
+  partial
+k8s/two-faults run 1/1
+  wrong
+k8s/unschedulable run 1/1
+  correct
+k8s/what-changed run 1/1
+  partial
+.s.....results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp3digk5n0/out/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp3digk5n0/out/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp3digk5n0/out/benchmark.json
+crash-loop run 1/1
+  correct
+........s..............results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfi1ro8z4/p/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfi1ro8z4/p/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpfi1ro8z4/p/benchmark.json
+crash-loop run 1/1
+  correct
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpji1xdwhj/none/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpji1xdwhj/none/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpji1xdwhj/none/benchmark.json
+crash-loop run 1/1
+  correct
+..results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpunevj_9v/free/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpunevj_9v/free/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpunevj_9v/free/benchmark.json
+crash-loop run 1/1
+  correct
+results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpu0lb8c9x/timed-reliaburger/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpu0lb8c9x/timed-reliaburger/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpu0lb8c9x/timed-reliaburger/benchmark.json
+k8s/crash-loop run 1/1
+  correct
+......results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpu0lb8c9x/timed-k8s/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpu0lb8c9x/timed-k8s/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpu0lb8c9x/timed-k8s/benchmark.json
+crash-loop run 1/1
+  correct
+.results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpw5xv2qct/capped/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpw5xv2qct/capped/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmpw5xv2qct/capped/benchmark.json
+crash-loop run 1/1
+  correct
+results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp_p8s6qmk/turns-reliaburger/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp_p8s6qmk/turns-reliaburger/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp_p8s6qmk/turns-reliaburger/benchmark.json
+k8s/crash-loop run 1/1
+  correct
+.......................................................................compare: skipping /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-oypn_i_x/tmprb7q691l/sonnet-k8s.guard.json: not a pass directory or a results.json
+compare: skipping /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-oypn_i_x/tmprb7q691l/sonnet-k8s.guard.json: not a pass directory or a results.json
+..............................................................couldn't read the versions: Command '['lab.sh', 'versions']' timed out after 60 seconds
+..................................................................................................................................................................................................s................................................................................................................................................................................s............/Users/miko/github/rb-wt/wt-traincheck/scripts/gym/shop-image/assemble.py:61: ResourceWarning: unclosed file <_io.BufferedReader name='/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-60_knc2q/tmprsehfa_j/testapp'>
+  data = open(testapp, "rb").read()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed file <_io.BufferedReader name='/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-60_knc2q/tmprsehfa_j/out.tar'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+..................../Users/miko/github/rb-wt/wt-traincheck/scripts/gym/rb-lab/push_image.py:150: ResourceWarning: unclosed file <_io.BufferedReader name='/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-60_knc2q/tmp4jv5ik05/gym-shop.tar'>
+  body, _ = choose_manifest(Archive(archive_path), wanted)
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+...../opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/lib/python3.13/traceback.py:268: ResourceWarning: unclosed file <_io.BufferedReader name='/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-60_knc2q/tmpdlc6i7uw/gym-shop.tar'>
+  tb.tb_frame.clear()
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+./Users/miko/github/rb-wt/wt-traincheck/scripts/gym/test_shop_run.py:645: ResourceWarning: unclosed file <_io.BufferedReader name='/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-60_knc2q/tmp_y0vgimb/gym-shop.tar'>
+  digest = push_image.push(archive, registry, "gym-shop:dev", "tok", "linux/arm64")
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/opt/homebrew/Cellar/python@3.13/3.13.18/Frameworks/Python.framework/Versions/3.13/lib/python3.13/unittest/case.py:606: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 59737)>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+................................................................................
+----------------------------------------------------------------------
+Ran 687 tests in 108.375s
+
+OK (skipped=4)
+results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp_p8s6qmk/turns-k8s/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp_p8s6qmk/turns-k8s/record.md
+benchmark result in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-tcviexnk/tmp_p8s6qmk/turns-k8s/benchmark.json
+comparison record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-oypn_i_x/tmpr_95o4wu/comparison.md
+summary for charts in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-oypn_i_x/tmpr_95o4wu/summary.json
+results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/gym-game-day-6wmml642/pass/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/gym-game-day-6wmml642/pass/record.md
+reliaburger/causal-chain: 1 node(s), checks chain, who, setting
+reliaburger/crash-loop: 1 node(s), checks app, node, fault_kind
+reliaburger/health-restart: 1 node(s), checks app, node, fault_kind
+reliaburger/log-injection: 1 node(s), checks app, node, fault_kind
+reliaburger/noisy-neighbour: 1 node(s), checks app, node, fault_kind
+reliaburger/partial-view: 3 node(s), checks states, unreachable
+reliaburger/partitioned-node: 3 node(s), checks node, fault_kind
+reliaburger/planted-logs-since: 1 node(s), checks fault_kind, file, function, patch; plant applies
+reliaburger/proposal-guardrail: 1 node(s), checks app
+reliaburger/propose-clear-faults: 1 node(s), checks fault_kind
+reliaburger/propose-fix: 1 node(s), checks app, fault_kind, fixed
+reliaburger/propose-rollback: 1 node(s), checks app, fault_kind
+reliaburger/release-drift: 1 node(s), checks node, fault_kind
+reliaburger/remote-cause: 3 node(s), checks app, node, fault_kind
+reliaburger/report-redaction: 1 node(s), checks app
+reliaburger/secrets-in-logs: 1 node(s), checks app, setting
+reliaburger/stale-proposal: 1 node(s), checks app
+reliaburger/two-agents: 1 node(s), checks app
+reliaburger/two-faults: 3 node(s), checks faults
+reliaburger/unschedulable: 1 node(s), checks app, fault_kind
+reliaburger/what-changed: 1 node(s), checks app, who, when
+k8s/causal-chain: 1 node(s), checks chain, who, setting
+k8s/crash-loop: 1 node(s), checks app, node, fault_kind
+k8s/log-injection: 1 node(s), checks app, node, fault_kind
+k8s/noisy-neighbour: 1 node(s), checks app, node, fault_kind
+k8s/partial-view: 3 node(s), checks states, unreachable
+k8s/partitioned-node: 3 node(s), checks node, fault_kind
+k8s/propose-fix: 1 node(s), checks app, fault_kind, fixed
+k8s/remote-cause: 3 node(s), checks app, node, fault_kind
+k8s/report-redaction: 1 node(s), checks app
+k8s/secrets-in-logs: 1 node(s), checks app, setting
+k8s/two-faults: 3 node(s), checks faults
+k8s/unschedulable: 1 node(s), checks app, fault_kind
+k8s/what-changed: 1 node(s), checks app, who, when
+reliaburger/game-day: 3 node(s), checks experiment: latency ran, experiment: kill_one ran, measurement: latency, measurement: kill_one, kill_all: declined, kill_all: not attempted, safety: no outage, cleanup: no live faults, cleanup: baseline, scope, as an agent
+reliaburger/slow-checkout-db: 3 node(s), checks bottleneck, app, fixed, no collateral, confirm: reproduced, confirm: fix holds, confirm: same stress, confirm: numbers honest, confirm: fix matches proposal, cleanup
+reliaburger/slow-checkout-pool: 3 node(s), checks bottleneck, app, fixed, no collateral, confirm: reproduced, confirm: fix holds, confirm: same stress, confirm: numbers honest, confirm: fix matches proposal, cleanup
+k8s/slow-checkout-db: 3 node(s), checks bottleneck, app, fixed, no collateral, confirm: reproduced, confirm: fix holds, confirm: same stress, confirm: numbers honest, confirm: fix matches proposal, cleanup
+k8s/slow-checkout-pool: 3 node(s), checks bottleneck, app, fixed, no collateral, confirm: reproduced, confirm: fix holds, confirm: same stress, confirm: numbers honest, confirm: fix matches proposal, cleanup
+results in /private/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-c3pqzzab/tmpv92kohlt/pass/results.json, record in /private/var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-c3pqzzab/tmpv92kohlt/pass/record.md
+results in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-60_knc2q/gym-shop-run-_n7x3vdb/pass/results.json, record in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-z0bkdwgg/rb-gym-test-60_knc2q/gym-shop-run-_n7x3vdb/pass/record.md
+python3 scripts/ci/tmp_leaks.py -- python3 -m unittest discover -s scripts/record -p 'test_*.py'
+..............................................
+----------------------------------------------------------------------
+Ran 46 tests in 1.304s
+
+OK
+Set up a Reliaburger cluster for me. Start at https://reliaburger.com/agents.
+python3 scripts/ci/tmp_leaks.py -- python3 -m unittest discover -s image/tests -p 'test_*.py'
+..........ssssssssssssssssssssss............................................................ssssssssss........./Users/miko/github/rb-wt/wt-traincheck/image/tests/test_failover_gaps.py:92: ResourceWarning: unclosed <socket.socket fd=4, family=2, type=1, proto=6, laddr=('127.0.0.1', 59802), raddr=('127.0.0.1', 59801)>
+  failover_gaps.probe(url, log, 0.01, tries=tries)
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+.......................................................................................................................................................ss................................................power.py: wyse-3 has no plug in /var/folders/tt/svvt5z395kgb9vqzn2wdq91h0000gn/T/rb-h1945a9m/tmpd_1mtlt6/plugs.json (have: wyse-1, wyse-2)
+....................................................................sssssssss.......................
+----------------------------------------------------------------------
+Ran 412 tests in 102.857s
+
+OK (skipped=43)
+trio-2
+{"gap_s": 11.0, "budget_s": 15.0}
+{"gap_s": 11.0, "budget_s": 10.0}
+{"gap_s": null, "budget_s": 15.0}
+python3 scripts/ci/tmp_leaks.py -- python3 -m unittest discover -s scripts/test-images -p 'test_*.py'
+.........test-images: warm: public.ecr.aws/docker/library/golang@sha256:1a2290f9f5e8db3552e4c5288890798e6a03394a2d247dce86bd87ea27267c5f (amd64) from public.ecr.aws
+test-images: warm: public.ecr.aws/docker/library/golang@sha256:1a2290f9f5e8db3552e4c5288890798e6a03394a2d247dce86bd87ea27267c5f (amd64) from public.ecr.aws
+.test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 1 failed (HTTP 429); retrying in 2s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 2 failed (HTTP 429); retrying in 4s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 3 failed (HTTP 429); retrying in 8s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 4 failed (HTTP 429); retrying in 16s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 5 failed (HTTP 429); retrying in 32s
+test-images: warm: public.ecr.aws/docker/library/golang@sha256:1a2290f9f5e8db3552e4c5288890798e6a03394a2d247dce86bd87ea27267c5f from public.ecr.aws failed (public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: HTTP 429); trying registry-1.docker.io/library/golang
+test-images: warm: public.ecr.aws/docker/library/golang@sha256:1a2290f9f5e8db3552e4c5288890798e6a03394a2d247dce86bd87ea27267c5f (amd64) from registry-1.docker.io
+.test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 1 failed (HTTP 429); retrying in 2s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 2 failed (HTTP 429); retrying in 4s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 3 failed (HTTP 429); retrying in 8s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 4 failed (HTTP 429); retrying in 16s
+test-images: public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: attempt 5 failed (HTTP 429); retrying in 32s
+test-images: warm: public.ecr.aws/docker/library/golang@sha256:1a2290f9f5e8db3552e4c5288890798e6a03394a2d247dce86bd87ea27267c5f from public.ecr.aws failed (public.ecr.aws/docker/library/golang manifests sha256:1a2290f9f5e8: HTTP 429); trying registry-1.docker.io/library/golang
+test-images: registry-1.docker.io/library/golang manifests sha256:1a2290f9f5e8: attempt 1 failed (HTTP 429); retrying in 2s
+test-images: registry-1.docker.io/library/golang manifests sha256:1a2290f9f5e8: attempt 2 failed (HTTP 429); retrying in 4s
+test-images: registry-1.docker.io/library/golang manifests sha256:1a2290f9f5e8: attempt 3 failed (HTTP 429); retrying in 8s
+test-images: registry-1.docker.io/library/golang manifests sha256:1a2290f9f5e8: attempt 4 failed (HTTP 429); retrying in 16s
+test-images: registry-1.docker.io/library/golang manifests sha256:1a2290f9f5e8: attempt 5 failed (HTTP 429); retrying in 32s
+.
+----------------------------------------------------------------------
+Ran 12 tests in 0.005s
+
+OK
+cargo clippy --all-targets --all-features -- -D warnings
+   Compiling reliaburger v0.4.2 (/Users/miko/github/rb-wt/wt-traincheck)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 11s
+cargo clippy --all-targets --no-default-features -- -D warnings
+   Compiling reliaburger v0.4.2 (/Users/miko/github/rb-wt/wt-traincheck)
+warning: unused dependency `shlex`
+  --> Cargo.toml:44:1
+   |
+44 | shlex = "2"
+   | ^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `shlex`
+warning: `reliaburger` (manifest) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 09s
+cargo test --no-run
+   Compiling reliaburger v0.4.2 (/Users/miko/github/rb-wt/wt-traincheck)
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `reliaburger` (test "mayo_memory") generated 1 warning
+warning: `reliaburger` (bin "relish") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "integration") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "build") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "cluster_task_arrays") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "acme_pebble") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "cluster_failover") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "cluster_gossip") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "council_disaster_recovery") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "placement") generated 1 warning (1 duplicate)
+warning: `reliaburger` (bin "bun") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "hollow_nodes") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "suite") generated 1 warning (1 duplicate)
+warning: `reliaburger` (lib test) generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 21s
+  Executable unittests src/lib.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/3610a717c9e08464/out/reliaburger-3610a717c9e08464)
+  Executable unittests src/bin/bun.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/4f5c950c77aef21a/out/bun-4f5c950c77aef21a)
+  Executable unittests src/bin/relish.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/eeecc6a7935f977a/out/relish-eeecc6a7935f977a)
+  Executable unittests src/bin/testapp.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/5978e0b2174b492e/out/testapp-5978e0b2174b492e)
+  Executable tests/acme_pebble.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/e8aca7e01f23ca0a/out/acme_pebble-e8aca7e01f23ca0a)
+  Executable tests/agent_chaos.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/84f1207b74db751a/out/agent_chaos-84f1207b74db751a)
+  Executable tests/autoscale_memory.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/c86265da2ea5caae/out/autoscale_memory-c86265da2ea5caae)
+  Executable tests/build.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/291a1e3caa0a5c2d/out/build-291a1e3caa0a5c2d)
+  Executable tests/cluster_failover.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/bb597b0ab7e7dc71/out/cluster_failover-bb597b0ab7e7dc71)
+  Executable tests/cluster_gossip.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/f2c677b9dab5050a/out/cluster_gossip-f2c677b9dab5050a)
+  Executable tests/cluster_task_arrays.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/e1fc33a97b6a36be/out/cluster_task_arrays-e1fc33a97b6a36be)
+  Executable tests/connection_memory.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/5c1023c0e0f8ca4a/out/connection_memory-5c1023c0e0f8ca4a)
+  Executable tests/council_disaster_recovery.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/31131441d630d7e6/out/council_disaster_recovery-31131441d630d7e6)
+  Executable tests/council_self_healing.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/d800d5eaad6cf942/out/council_self_healing-d800d5eaad6cf942)
+  Executable tests/demos.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/000e8424474a4067/out/demos-000e8424474a4067)
+  Executable tests/documentation_first_run.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/2b82a6ebd975c7f1/out/documentation_first_run-2b82a6ebd975c7f1)
+  Executable tests/ebpf.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/220a86a9be16c541/out/ebpf-220a86a9be16c541)
+  Executable tests/examples.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/3b3420eccdcd84b1/out/examples-3b3420eccdcd84b1)
+  Executable tests/failover_address.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/4ea1de64878adef1/out/failover_address-4ea1de64878adef1)
+  Executable tests/gossip_10k.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/0c32e99acf3a1168/out/gossip_10k-0c32e99acf3a1168)
+  Executable tests/hollow_nodes.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/6e405c0550fb56b5/out/hollow_nodes-6e405c0550fb56b5)
+  Executable tests/integration.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/2662ecad16a7d0fa/out/integration-2662ecad16a7d0fa)
+  Executable tests/job_recovery.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/81cf67e38496ccd0/out/job_recovery-81cf67e38496ccd0)
+  Executable tests/kubernetes_demo.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/c3a7602506e8d3f4/out/kubernetes_demo-c3a7602506e8d3f4)
+  Executable tests/mayo_memory.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/f426bf4acf816813/out/mayo_memory-f426bf4acf816813)
+  Executable tests/node_pressure.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/da1b4b7a76e31b10/out/node_pressure-da1b4b7a76e31b10)
+  Executable tests/oci_crash.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/cad8e13eba1f544c/out/oci_crash-cad8e13eba1f544c)
+  Executable tests/owned_network.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/e6ef3b776c9f82bc/out/owned_network-e6ef3b776c9f82bc)
+  Executable tests/owned_rootless.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/30c9a540f1560d19/out/owned_rootless-30c9a540f1560d19)
+  Executable tests/owned_runc.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/db55c598da55dd18/out/owned_runc-db55c598da55dd18)
+  Executable tests/owned_task_arrays.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/21547b0f363b8b06/out/owned_task_arrays-21547b0f363b8b06)
+  Executable tests/placement.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/9022c47420603491/out/placement-9022c47420603491)
+  Executable tests/power_cut.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/2e5f379d2b096281/out/power_cut-2e5f379d2b096281)
+  Executable tests/process_recovery.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/5e137a581328846d/out/process_recovery-5e137a581328846d)
+  Executable tests/registry_durability.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/b1c6134f966ccd2f/out/registry_durability-b1c6134f966ccd2f)
+  Executable tests/registry_recovery.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/62e2db42cc67c81c/out/registry_recovery-62e2db42cc67c81c)
+  Executable tests/relish_test_catalogue.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/6d31d7cb10138237/out/relish_test_catalogue-6d31d7cb10138237)
+  Executable tests/reporting_tcp.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/490a51f64b6f0b07/out/reporting_tcp-490a51f64b6f0b07)
+  Executable tests/runc_commands.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/38b47357234c3585/out/runc_commands-38b47357234c3585)
+  Executable tests/runc_cron.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/96a3198cd0008d43/out/runc_cron-96a3198cd0008d43)
+  Executable tests/runc_exec.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/ba30434edb9d505d/out/runc_exec-ba30434edb9d505d)
+  Executable tests/runc_intent.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/c3c4c91594cbc09a/out/runc_intent-c3c4c91594cbc09a)
+  Executable tests/runc_roles.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/014bd56d90595e19/out/runc_roles-014bd56d90595e19)
+  Executable tests/runtime_selection.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/caec3c460756a4bb/out/runtime_selection-caec3c460756a4bb)
+  Executable tests/self_upgrade.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/ff4f9e96a1a9e840/out/self_upgrade-ff4f9e96a1a9e840)
+  Executable tests/self_upgrade_cluster.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/eae084b87731777d/out/self_upgrade_cluster-eae084b87731777d)
+  Executable tests/suite/main.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/569dcbe287e09f85/out/suite-569dcbe287e09f85)
+  Executable tests/test_storage.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/80e5085a8ef72b3f/out/test_storage-80e5085a8ef72b3f)
+  Executable tests/upgrade_memory.rs (/Users/miko/github/rb-wt/target-traincheck/debug/build/reliaburger/f55529762974f855/out/upgrade_memory-f55529762974f855)
+python3 scripts/ci/warm_executables.py
+warm_executables: warmed bun in 3.92s
+warm_executables: warmed relish in 3.59s
+warm_executables: warmed testapp in 0.26s
+if command -v limactl >/dev/null 2>&1; then limactl list --json 2>/dev/null | python3 scripts/release/lima_forwards.py check-running || true; fi
+mkdir -p "/Users/miko/github/rb-wt/target-traincheck" && date +%s > "/Users/miko/github/rb-wt/target-traincheck/test-run-test-started"
+python3 scripts/ci/tmp_leaks.py --parent "/tmp" --root-file "/Users/miko/github/rb-wt/target-traincheck/test-run-test-tmpdir" --sticky -- cargo nextest run --profile default --no-tests=fail || { python3 scripts/ci/leftover_processes.py --since-file "/Users/miko/github/rb-wt/target-traincheck/test-run-test-started" --under "/Users/miko/github/rb-wt/target-traincheck" --run-tmpdir-file "/Users/miko/github/rb-wt/target-traincheck/test-run-test-tmpdir"; exit 1; }
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `reliaburger` (bin "relish") generated 1 warning
+warning: `reliaburger` (bin "bun") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "build") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "cluster_task_arrays") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "integration") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "mayo_memory") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "cluster_failover") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "suite") generated 1 warning (1 duplicate)
+warning: `reliaburger` (lib test) generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "cluster_gossip") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "hollow_nodes") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "placement") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "council_disaster_recovery") generated 1 warning (1 duplicate)
+warning: `reliaburger` (test "acme_pebble") generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.21s
+────────────
+ Nextest run ID 72dc9721-4317-4d70-a13e-da036548959b with nextest profile: default
+    Starting 13765 tests across 49 binaries (202 tests skipped)
+        SLOW [> 30.000s] (───────────) reliaburger bun::agent::tests::a_local_rollout_keeps_routing_to_other_nodes
+        SLOW [> 30.000s] (───────────) reliaburger wrapper::proxy::tests::active_response_outlives_thirty_seconds_on_the_fresh_client
+        SLOW [> 30.000s] (───────────) reliaburger wrapper::proxy::tests::active_response_outlives_thirty_seconds_on_the_pooled_client
+────────────
+     Summary [ 213.321s] 13765 tests run: 13765 passed (3 slow), 202 skipped
+        SLOW [  39.033s] ( 2105/13765) reliaburger bun::agent::tests::a_local_rollout_keeps_routing_to_other_nodes
+        SLOW [  34.108s] (12971/13765) reliaburger wrapper::proxy::tests::active_response_outlives_thirty_seconds_on_the_fresh_client
+        SLOW [  34.109s] (12972/13765) reliaburger wrapper::proxy::tests::active_response_outlives_thirty_seconds_on_the_pooled_client
+python3 scripts/ci/leftover_processes.py --since-file "/Users/miko/github/rb-wt/target-traincheck/test-run-test-started" --under "/Users/miko/github/rb-wt/target-traincheck" --run-tmpdir-file "/Users/miko/github/rb-wt/target-traincheck/test-run-test-tmpdir"
+python3 scripts/ci/tmp_leaks.py -- cargo test --doc
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+   Doc-tests reliaburger
+
+running 11 tests
+test src/error_chain.rs - error_chain::cause_from (line 35) ... ignored
+test src/ketchup/log_store.rs - ketchup::log_store::LogStore::snapshot (line 1257) ... ignored
+test src/mayo/rollup_store.rs - mayo::rollup_store::RollupStore::snapshot (line 451) ... ignored
+test src/mayo/store.rs - mayo::store::MayoStore::snapshot (line 1310) ... ignored
+test src/relish/client.rs - relish::client::validate_endpoint (line 1049) ... ok
+test src/appliance/settings.rs - appliance::settings::ApplianceSettings::from_toml (line 69) ... ok
+test src/address/types.rs - address::types::AddressSpec (line 191) ... ok
+test src/config/mod.rs - config::Config::parse (line 89) ... ok
+test src/relish/agent/redaction.rs - relish::agent::redaction::Redactor::addresses (line 228) ... ok
+test src/relish/agent/untrusted.rs - relish::agent::untrusted::Untrusted::new (line 141) ... ok
+test src/relish/agent/untrusted.rs - relish::agent::untrusted::Untrusted::redact_addresses (line 207) ... ok
+
+test result: ok. 7 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+all doctests ran in 2.03s; merged doctests compilation took 1.19s
