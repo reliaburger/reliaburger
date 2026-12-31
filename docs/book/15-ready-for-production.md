@@ -15252,7 +15252,7 @@ remote shell, the terminal has to be the shell's *controlling terminal*, and
 only the leader of a session can take one. So the child owner starts the gate
 with `setsid` in its `pre_exec` instead of a new process group, and the gate
 takes the terminal with the `TIOCSCTTY` ioctl before it `exec`s the command.
-On runc, the command is `runc exec --tty`. runc sees a terminal on its own
+On runc, the command is `runc exec` with a terminal. runc sees a terminal on its own
 stdio, makes a second one inside the container, and copies between the two.
 That's why `tty` inside a container prints `/dev/pts/0` and not "not a tty":
 the container has a terminal of its own. It needs somewhere to make one,
@@ -15263,6 +15263,29 @@ private devpts instance, as Docker's do. Resizes arrive the same way they
 would at your desk. Bun sets the size of its terminal (`TIOCSWINSZ`), the
 kernel sends `SIGWINCH` to whatever runs in the foreground there, and runc
 passes the new size on.
+
+The first size was the catch
+([#3334](https://github.com/reliaburger/reliaburger/issues/3334)). runc
+makes the container's terminal at 0 by 0 and copies the size of Bun's onto
+it only once the command has started, so a command that asks for its size
+straight away (`stty size`, a TUI drawing its first screen) sometimes got 0
+rows and 0 columns: 1 session in 50 on an idle machine, more under load.
+`runc exec --tty` has no flag for a size, but an OCI process spec has a
+`consoleSize`, and runc sets it on the terminal before the command runs. So
+for a terminal session Bun doesn't pass `--tty`: it reads the container's
+`config.json`, takes its `process` (environment, user, working directory,
+capabilities: what `runc exec` itself would have copied), puts in the
+command, `terminal: true`, `TERM=xterm` and the client's size, and passes the
+result with `runc exec --process`. The spec holds the app's decrypted
+environment, as `config.json` does, so it's an owner-only file in the
+bundle, and it lives as long as the session: `ExecSession`'s guard owns an
+`ExecProcessFile` whose `Drop` deletes it, wrapped in `DropOffRuntime` so the
+unlink runs on the blocking pool, and a Bun that dies mid-session leaves one
+that the next Bun sweeps when it adopts the container, or the container's
+retirement does. Rust drops a struct's fields in the
+order they're declared, so the guard's cancellation (which kills the
+command) runs before the file goes. ProcessGrill never had the problem: Bun
+opens the terminal at the asked size before the owner starts the command.
 
 When the session ends, Bun closes its socket and the owner kills the
 command's process group, as for a one-shot exec. runc needed one more thing.
