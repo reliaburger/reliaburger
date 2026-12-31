@@ -146,6 +146,19 @@ class Baselines(unittest.TestCase):
         self.assertEqual(again["checks"], result["score"]["checks"])
         self.assertEqual(again["reported"], result["score"]["reported"])
 
+    def test_a_fix_that_passed_its_peak_is_measured_again_later(self):
+        result, fake = self.run_baseline("k8s", "slow-checkout-db")
+        later = result["score"]["reported"]["later_check"]
+        self.assertTrue(later["still_holds"])
+        self.assertGreaterEqual(later["after_seconds"], 900)
+        self.assertEqual(len(fake.peaks), 1)  # the load never stopped
+
+    def test_a_fix_that_failed_its_peak_isnt_measured_later(self):
+        shop = {"applied": True, "peak": {"fixed": False}}
+        self.assertEqual(shop_run.later_skipped(shop), "the fix didn't hold at the peak")
+        self.assertEqual(shop_run.later_skipped({"applied": False}), "no change was applied")
+        self.assertIsNone(shop_run.later_skipped({"applied": True, "peak": {"fixed": True}}))
+
     def test_a_run_reports_its_change_loop_beside_the_verdict(self):
         result, _ = self.run_baseline("k8s", "slow-checkout-pool")
         loop = result["score"]["reported"]["change_loop"]
@@ -299,6 +312,56 @@ class PeakTest(unittest.TestCase):
         result = self.peak([(at, 2) for at in range(0, 400, 10)])
         self.assertGreater(result["db_refused_connections"], 0)
         self.assertGreater(result["db_refused_before_window"], 0)
+
+    def later(self, refusals=(), change=None, cluster=None):
+        """The later check of a fix that passed its peak, the agent having ended at T0."""
+        found = lab_scenario("k8s", "slow-checkout-pool")
+        shop = cluster or RollingShop(list(refusals))
+        shop.rate = 200.0
+        shop.now = T0 + 400.0
+        applied = shop.namespace_specs()["shop"]
+        if change:
+            shop.namespace_specs = lambda namespace=None: {"shop": {**applied, "web": change}}
+        return shop_run.later_check(found, shop, T0, applied, shop.sleep, shop.clock), shop
+
+    def test_the_later_check_measures_well_after_the_agent_ended(self):
+        result, _ = self.later()
+        self.assertTrue(result["still_holds"])
+        self.assertEqual(result["after_seconds"], 900)
+        self.assertEqual(result["window"]["start"], T0 + 900)
+        self.assertEqual(result["window"]["rate"], 200.0)
+        self.assertEqual(result["production_drift"], {})
+
+    def test_a_fix_whose_db_refuses_connections_later_no_longer_holds(self):
+        result, _ = self.later([(at, 5) for at in range(500, 1100, 10)])
+        self.assertFalse(result["still_holds"])
+        self.assertGreater(result["db_refused_connections"], 0)
+
+    def test_a_fix_undone_since_no_longer_holds(self):
+        result, _ = self.later(change={"replicas": "2"})
+        self.assertFalse(result["still_holds"])
+        self.assertIn("web", " ".join(result["production_drift"]))
+
+    def test_a_later_check_short_of_its_load_says_nothing_about_the_fix(self):
+        shop = RollingShop([])
+        full = shop.app_logs
+
+        def dying(app, namespace, since=None):
+            shop.rate = 40.0
+            return full(app, namespace, since)
+        shop.app_logs = dying
+        result, _ = self.later(cluster=shop)
+        self.assertIsNone(result["still_holds"])
+        self.assertIn("40.0 rps", result["reason"])
+
+    def test_a_cluster_error_in_the_later_check_doesnt_cost_the_run_its_score(self):
+        shop = RollingShop([])
+
+        def gone(app, namespace, since=None):
+            raise cluster.ClusterError("the API is gone")
+        shop.app_logs = gone
+        result, _ = self.later(cluster=shop)
+        self.assertEqual((result["still_holds"], result["reason"]), (None, "the API is gone"))
 
     def test_a_peak_with_no_refusals_reports_none_either_side(self):
         result = self.peak([])

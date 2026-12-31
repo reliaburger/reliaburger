@@ -646,6 +646,11 @@ def shop_fix(scenario, cluster, answer, steps, shop, run_dir, sleep=time.sleep,
         raise cluster_module.ClusterError(
             f"the peak test sent {shop['peak']['peak']['rate']} rps, not the "
             f"{scenario.shop.peak_test['rps']} it asked loadgen for; see shop.json")
+    if scenario.shop.later_check is not None:
+        skipped = shop_run.later_skipped(shop)
+        shop["later"] = (
+            {"still_holds": None, "reason": skipped} if skipped else shop_run.later_check(
+                scenario, cluster, shop["solver_ended"], after.get(production, {}), sleep, clock))
 
 
 def write_steps(path, steps):

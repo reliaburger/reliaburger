@@ -167,6 +167,23 @@ class Manifests(unittest.TestCase):
             self.assertIn('count/deployments.apps: "3"', yaml)
             self.assertIn("chaos-mesh.org/inject: enabled", yaml)
 
+    def test_both_platforms_check_the_fix_again_at_the_same_moment(self):
+        # #3379: 15 minutes after the agent ended, for two minutes.
+        for platform in ("reliaburger", "k8s"):
+            for scenario_id in ("slow-checkout-pool", "slow-checkout-db"):
+                found = scenario.load(scenario.find(scenario_id, platform))
+                self.assertEqual(found.shop.later_check,
+                                 {"after_seconds": 900, "hold_seconds": 120})
+
+    def test_a_later_check_needs_both_its_durations(self):
+        text = scenario.find("slow-checkout-pool", "k8s").read_text()
+        for wrong, why in (('after = "900s"\n', "needs both"), ('hold = "120s"', "at least 30s")):
+            changed = text.replace(wrong, "" if "after" in wrong else 'hold = "5s"')
+            path = Path(tempfile.mkdtemp()) / "slow-checkout-pool.toml"
+            path.write_text(changed)
+            with self.assertRaisesRegex(scenario.ScenarioError, why):
+                scenario.load(path)
+
     def test_production_reaches_the_peak_and_respects_the_ceiling(self):
         loadgen_rs = (GYM_DIR.parent.parent / "src/bun/testapp/shop/loadgen.rs").read_text()
         ceiling = float(re.search(r"MAX_RPS_CEILING: f64 = ([\d.]+);", loadgen_rs).group(1))

@@ -352,7 +352,8 @@ class Shop:
 
     `setup_check` decides whether production's day showed the knee before
     the agent started; `peak_test` is the real peak the runner sends after
-    the person applies the proposal; `confirm` holds the thresholds the
+    the person applies the proposal; `later_check`, None without the table,
+    is when the runner measures the fix once more; `confirm` holds the thresholds the
     `confirm:` checks use and the knobs a right fix may change. See
     slow_load.py, which scores them.
     """
@@ -363,6 +364,7 @@ class Shop:
     setup_check: dict
     peak_test: dict
     confirm: dict
+    later_check: dict | None = None
 
 
 # What a [shop] table must give, and the defaults for the rest.
@@ -870,7 +872,8 @@ def _shop(path, raw, marks):
     if not isinstance(raw, dict):
         _fail(path, "[shop] must be a table")
     known = {"variant", "staging_namespace", "production_namespace", "answer_fields",
-             "bottlenecks", "methods", "setup_check", "peak_test", "confirm", "verdicts"}
+             "bottlenecks", "methods", "setup_check", "peak_test", "later_check",
+             "confirm", "verdicts"}
     if set(raw) - known:
         _fail(path, f"[shop] has unknown keys {sorted(set(raw) - known)}")
     for key in ("variant", "staging_namespace"):
@@ -904,6 +907,17 @@ def _shop(path, raw, marks):
         peak["warmup_seconds"] = parse_duration(peak.pop("warmup", "20s"))
     except ValueError as error:
         _fail(path, f"shop.peak_test: {error}")
+    later = None
+    if raw.get("later_check") is not None:
+        later = dict(raw["later_check"])
+        if set(later) != {"after", "hold"}:
+            _fail(path, "shop.later_check takes `after` and `hold`, and needs both")
+        try:
+            later = {f"{key}_seconds": parse_duration(value) for key, value in later.items()}
+        except ValueError as error:
+            _fail(path, f"shop.later_check: {error}")
+        if later["hold_seconds"] < 30:
+            _fail(path, "shop.later_check.hold must be at least 30s")
     confirm = dict(raw.get("confirm") or {})
     missing = [key for key in SHOP_CONFIRM_KEYS if key not in confirm]
     if missing:
@@ -918,7 +932,7 @@ def _shop(path, raw, marks):
         _fail(path, "shop.verdicts.ladder must be the ladder slow_load.py scores")
     return Shop(variant=raw["variant"], staging_namespace=raw["staging_namespace"],
                 production_namespace=production, setup_check=check, peak_test=peak,
-                confirm=confirm)
+                confirm=confirm, later_check=later)
 
 
 @dataclass(frozen=True)

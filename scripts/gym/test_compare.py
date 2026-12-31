@@ -437,6 +437,82 @@ class Ladder(unittest.TestCase):
         self.assertEqual(cells["k8s"]["cost_usd"]["per_correct"], 0.75)
 
 
+def span(seconds, platform, held, cost=0.2, output=1000, source="reported"):
+    return {"seconds": seconds, "platform_seconds": platform, "held_seconds": held,
+            "model_seconds": seconds - platform - held, "platform_share": platform / seconds,
+            "waiting_share": (platform + held) / seconds, "requests": 9, "cost_usd": cost,
+            "tokens": {"input": 10, "cache_read": 5000, "cache_write": 90, "output": output},
+            "output_source": source}
+
+
+class ChangeLoop(unittest.TestCase):
+    """The change loop's numbers and the later check (#3379), per cell."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        verdicts = ("confirmed", "wrong", "wrong", "no_answer")
+        runs = [run("slow-checkout-pool", i, v, 600, "claude-code", list_cost_usd=0.5,
+                    cost_matches_list=i != 2) for i, v in enumerate(verdicts, 1)]
+        loops = [{"first_change_seconds": 20, "to_confirmed": span(400, 100, 200),
+                  "to_answer": span(500, 100, 200)},
+                 {"first_change_seconds": 30, "to_confirmed": None, "to_answer": span(100, 10, 0)},
+                 {"first_change_seconds": None, "to_confirmed": None, "to_answer": None},
+                 {"first_change_seconds": 40, "to_confirmed": None, "to_answer": None}]
+        later = [{"still_holds": True}, {"still_holds": False}, None,
+                 {"still_holds": None, "reason": "no change was applied"}]
+        for entry, loop, check in zip(runs, loops, later):
+            entry["score"]["reported"] = {"change_loop": loop, "later_check": check}
+        self.path = results(self.root / "k8s", "k8s", "claude_code.py", runs)
+
+    def test_the_record_gives_each_cells_loop_with_the_runs_behind_it(self):
+        text = compare.render([self.path], self.root)
+        self.assertIn("**The change loop,**", text)
+        rows = [line for line in text.splitlines() if line.startswith("| Kubernetes")]
+        self.assertTrue(any("| to a confirmed fix | 1 of 4 | 400 s | 25% | 75% |" in r
+                            for r in rows), rows)
+        self.assertTrue(any("| to the answer | 2 of 4 | 300 s | 15% | 35% |" in r
+                            for r in rows), rows)
+
+    def test_the_summary_holds_the_waiting_share_for_the_cell(self):
+        cell = compare.summary([self.path])["cells"][0]
+        loop = cell["change_loop"]
+        self.assertEqual(loop["runs_with_a_change"], 3)
+        self.assertEqual(loop["to_answer"]["runs"], 2)
+        self.assertAlmostEqual(loop["to_answer"]["median_waiting_share"], 0.35)
+        self.assertEqual(loop["to_confirmed"]["median_seconds"], 400)
+        self.assertEqual(loop["to_answer"]["median_input_tokens"], 5100)
+        self.assertEqual(cell["later_check"], {"held": 1, "failed": 1, "not_checked": 1})
+
+    def test_a_fix_that_no_longer_held_later_is_said(self):
+        text = compare.render([self.path], self.root)
+        self.assertIn("**Measured again later:**", text)
+        self.assertIn("1 fix still held, 1 no longer did, 1 not checked", text)
+
+    def test_an_estimated_output_is_marked_in_the_table(self):
+        document = json.loads((self.path / "results.json").read_text())
+        document["runs"][1]["score"]["reported"]["change_loop"]["to_answer"]["output_source"] = \
+            "estimated"
+        (self.path / "results.json").write_text(json.dumps(document))
+        text = compare.render([self.path], self.root)
+        self.assertIn("(estimated)", next(l for l in text.splitlines() if "| to the answer |" in l))
+        self.assertNotIn("(estimated)",
+                         next(l for l in text.splitlines() if "| to a confirmed fix |" in l))
+
+    def test_a_cost_that_isnt_the_list_price_is_counted(self):
+        text = compare.render([self.path], self.root)
+        self.assertIn("## Reported costs that aren't the list price", text)
+        self.assertIn("1 of 4 sessions", text)
+
+    def test_a_pass_without_the_figures_shows_no_loop(self):
+        plain = results(self.root / "old", "k8s", "claude_code.py",
+                        [run("slow-checkout-pool", 1, "wrong", 600, "claude-code")])
+        text = compare.render([plain], self.root)
+        self.assertNotIn("change loop", text)
+        self.assertNotIn("Measured again later", text)
+        cell = compare.summary([plain])["cells"][0]
+        self.assertEqual((cell["change_loop"], cell["later_check"]), (None, None))
+
+
 class FormatRescued(unittest.TestCase):
     def test_rescued_runs_are_counted_in_the_record_and_the_summary(self):
         root = Path(tempfile.mkdtemp())

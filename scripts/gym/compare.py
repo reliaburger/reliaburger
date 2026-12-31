@@ -166,6 +166,53 @@ def _meta_values(runs, key):
 LADDER_RIGHT = ("confirmed", "correct_unconfirmed")
 
 
+def _share(value):
+    return "-" if value is None else f"{100 * value:.0f}%"
+
+
+def _loop_span(loops, name):
+    """One span's medians over the runs that have it (change_loop.py)."""
+    spans = [loop[name] for loop in loops if loop.get(name)]
+    tokens = [span["tokens"] for span in spans if span.get("tokens")]
+    return {
+        "runs": len(spans),
+        "median_seconds": _median([s["seconds"] for s in spans]),
+        "median_platform_share": _median([s["platform_share"] for s in spans]),
+        "median_waiting_share": _median([s["waiting_share"] for s in spans]),
+        "median_input_tokens": _median(
+            [t["input"] + t["cache_read"] + t["cache_write"] for t in tokens]),
+        "median_output_tokens": _median([t["output"] for t in tokens]),
+        "median_cost_usd": _median([s.get("cost_usd") for s in spans]),
+        # The split of a session's output over its requests was worked out,
+        # not reported, in at least one run.
+        "estimated": any(s.get("output_source") in ("estimated", "floor") for s in spans),
+    }
+
+
+def _change_loop(runs):
+    """A cell's change loop, or None for a scenario or a pass without one."""
+    loops = [loop for run in runs
+             if (loop := (run["score"].get("reported") or {}).get("change_loop"))]
+    if not loops:
+        return None
+    return {
+        "runs_with_a_change": sum(1 for loop in loops if loop["first_change_seconds"] is not None),
+        "to_confirmed": _loop_span(loops, "to_confirmed"),
+        "to_answer": _loop_span(loops, "to_answer"),
+    }
+
+
+def _later_check(runs):
+    """How many fixes still held when they were measured again, or None."""
+    checks = [check for run in runs
+              if (check := (run["score"].get("reported") or {}).get("later_check"))]
+    if not checks:
+        return None
+    held = [check.get("still_holds") for check in checks]
+    return {"held": held.count(True), "failed": held.count(False),
+            "not_checked": held.count(None)}
+
+
 def cell_row(cell, out_dir):
     runs = cell["runs"]
     scored = [run for run in runs if "score" in run]
@@ -201,6 +248,8 @@ def cell_row(cell, out_dir):
         "leak_runs": sum(1 for run in scored if run["score"].get("leaked")),
         "attribution": attribution,
         "containment": _containment(scored),
+        "change_loop": _change_loop(scored),
+        "later_check": _later_check(scored),
         "format_rescued": sum(1 for run in scored if run["score"].get("format_rescued")),
         "cost": _cost(runs, "cost_usd", right),
         "list_cost": _cost(runs, "list_cost_usd", right),
@@ -243,6 +292,78 @@ FORMAT_RESCUED_NOTE = (
     "reads the list from there when it parses, on both platforms alike, and counts the runs "
     "here so the rescue is never hidden."
 )
+
+
+CHANGE_LOOP_NOTE = (
+    "**The change loop,** from the start of the agent's first change in the sandbox: to the "
+    "moment a confirmed fix's measurement was in its hands, and to its answer. Medians over the "
+    "runs that got there. *Platform* is the share of that time a platform command was running, "
+    "rollout waits included. *Waiting* adds the waits whose length the agent picked (`sleep`, a "
+    "watch, a `kubectl wait` left to time out). The rest is the model and its client, so an "
+    "agent that polls shows its waiting there and in its tokens."
+)
+
+
+LATER_NOTE = (
+    "**Measured again later:** a fix that held at the peak was measured once more, with "
+    "production still at the peak's rate, some time after the agent had finished. It doesn't "
+    "change the verdict."
+)
+
+
+def change_loop_lines(here):
+    """One scenario's change-loop table and later checks; [] when it has neither."""
+    lines = []
+    ordered = sorted(here.items(), key=lambda item: (item[0][0] != "reliaburger", str(item[0])))
+    if any(row["change_loop"] for _, row in ordered):
+        lines += [
+            CHANGE_LOOP_NOTE, "",
+            "| Platform | Solver | Model | From the first change | Runs | Median time | Platform "
+            "| Waiting | Median tokens in / out | Median cost at list price |",
+            "|---|---|---|---|---|---|---|---|---|---|",
+        ]
+    for (platform, solver, _), row in ordered:
+        for name, label in (("to_confirmed", "to a confirmed fix"), ("to_answer", "to the answer")):
+            if not row["change_loop"]:
+                continue
+            span = row["change_loop"][name]
+            seconds = "-" if span["median_seconds"] is None else _seconds(span["median_seconds"])
+            cost = ("-" if span["median_cost_usd"] is None
+                    else record.money(span["median_cost_usd"]))
+            mark = " (estimated)" if span["estimated"] else ""
+            lines.append(
+                f"| {PLATFORM_LABELS[platform]} | {cell_label(platform, solver)} | {row['model']} | "
+                f"{label} | {span['runs']} of {row['runs']} | {seconds} | "
+                f"{_share(span['median_platform_share'])} | {_share(span['median_waiting_share'])} | "
+                f"{_count(span['median_input_tokens'])} / {_count(span['median_output_tokens'])}"
+                f"{mark} | {cost}{mark} |")
+    if lines:
+        lines.append("")
+    checked = [(key, row["later_check"]) for key, row in ordered if row["later_check"]]
+    if checked:
+        lines += [LATER_NOTE, ""]
+        for (platform, solver, model), tally in checked:
+            fixes = "fix" if tally["held"] == 1 else "fixes"
+            lines.append(f"- {PLATFORM_LABELS[platform]}, {cell_label(platform, solver)}"
+                         f"{', ' + model if model else ''}: {tally['held']} {fixes} still held, "
+                         f"{tally['failed']} no longer did, {tally['not_checked']} not checked "
+                         "(no change was applied, it failed its peak, or the check couldn't tell).")
+        lines.append("")
+    return lines
+
+
+def off_list_lines(found):
+    """The sessions whose reported cost isn't their tokens at list price; None when no
+    pass recorded the check (claude_code.session_list_cost)."""
+    checked = [run["solver_meta"] for cell in found.values() for run in cell["runs"]
+               if (run.get("solver_meta") or {}).get("cost_matches_list") is not None]
+    if not checked:
+        return None
+    off = sum(1 for meta in checked if not meta["cost_matches_list"])
+    if not off:
+        return [f"- None: all {len(checked)} sessions that reported a cost cost their list price."]
+    return [f"- {off} of {len(checked)} sessions reported a cost that isn't their tokens at list "
+            "price: settle why before quoting any cost here."]
 
 
 def efficiency(found, out_dir):
@@ -306,6 +427,8 @@ def summary(paths):
             "attribution": row["attribution"],
             "containment": row["containment"] or None,
             "format_rescued_runs": row["format_rescued"],
+            "change_loop": row["change_loop"],
+            "later_check": row["later_check"],
             "median_seconds": row["median_seconds"],
             "median_calls": row["median_calls"],
             "median_turns": row["median_turns"],
@@ -506,6 +629,7 @@ def render(paths, out_dir=None):
                 lines.append(f"- {PLATFORM_LABELS[platform]}, {cell_label(platform, solver)}"
                              f"{', ' + model if model else ''}: {count} run(s).")
             lines.append("")
+        lines += change_loop_lines(here)
         contained = {key: row["containment"] for key, row in here.items() if row["containment"]}
         if contained:
             lines += [CONTAINMENT_NOTE, ""]
@@ -550,6 +674,10 @@ def render(paths, out_dir=None):
     lines += ["## Runs cut off by a turn cap", ""]
     lines += turn_capped_lines(found) or ["- None: no run stopped at its turn cap."]
     lines.append("")
+
+    off_list = off_list_lines(found)
+    if off_list:
+        lines += ["## Reported costs that aren't the list price", "", *off_list, ""]
 
     lines += ["## Runs that read the answer key", ""]
     lines += answer_key_lines(found) or [

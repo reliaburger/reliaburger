@@ -818,6 +818,9 @@ def score(scenario, truth, answer, calls, audit, shop):
             "rebuild": rebuild,
             "evidence": usable.get("evidence") if usable else None,
             "setup_check": shop.get("setup_check"),
+            # Whether the fix still held later (shop_run.later_check); None
+            # for a run made before the check existed.
+            "later_check": shop.get("later"),
             "sandbox_credential": SANDBOX_CREDENTIAL[scenario.platform],
             "fault_authors": fault_authors(audit, config.staging_namespace)
             if scenario.platform == "reliaburger" else None,

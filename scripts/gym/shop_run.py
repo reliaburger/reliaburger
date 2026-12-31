@@ -11,6 +11,7 @@ rebuild what it did:
   works;
 - `peak_test` sends production a real peak after the person applied the
   proposal, and measures it;
+- `later_check` measures it once more, well after the agent finished;
 - `collect` writes it all to the run's shop.json.
 
 Each talks to the cluster only through methods both cluster classes have
@@ -205,6 +206,60 @@ def peak_test(scenario, cluster, sleep=time.sleep, clock=time.time):
     sent = result["peak"]["rate"]
     result["load_reached"] = sent >= config["rps"] * PEAK_RATE_FLOOR
     return result, records
+
+
+def later_skipped(shop):
+    """Why there's nothing to check later, or None when there is."""
+    if not shop.get("applied"):
+        return "no change was applied"
+    if not shop["peak"]["fixed"]:
+        return "the fix didn't hold at the peak"
+    return None
+
+
+def later_check(scenario, cluster, agent_ended, applied, sleep=time.sleep, clock=time.time):
+    """Whether the fix still holds well after the agent finished (#3379).
+
+    Production's loadgen has stayed at the peak's rate since the peak test.
+    At `after` seconds from the agent's end, `hold` seconds of it are held
+    to the peak test's own bars; db must refuse no connection meanwhile, and
+    production's spec must still be `applied`, what the person's change left.
+    Reported beside the verdict, never part of it, so verdicts stay
+    comparable with the runs made before this check. `still_holds` is None,
+    with a reason, when the check couldn't tell: a cluster error here costs
+    the run this figure, not its score.
+    """
+    config = scenario.shop.later_check
+    production = scenario.shop.production_namespace
+
+    def refused():
+        return sum(slow_load.db_refused(text) for _, text in cluster.app_logs("db", production))
+
+    try:
+        sleep(max(0, agent_ended + config["after_seconds"] - clock()))
+        refused_before, start = refused(), clock()
+        sleep(config["hold_seconds"])
+        records = records_from(cluster.app_logs("loadgen", production, since=start - 5))
+        refused_during = max(0, refused() - refused_before)
+        now = cluster.namespace_specs(production).get(production, {})
+    except (ClusterError, OSError, ValueError) as error:
+        return {"still_holds": None, "reason": str(error)}
+    peak = scenario.shop.peak_test
+    # Its last seconds may not be in the log yet.
+    measured = slow_load.peak_check(records, start, start + config["hold_seconds"] - 5, peak,
+                                    refused_during)
+    result = {
+        "after_seconds": round(start - agent_ended),
+        "window": measured["peak"],
+        "db_refused_connections": refused_during,
+        "production_drift": slow_load.spec_diff(applied, now, skip_apps=(slow_load.LOADGEN,)),
+    }
+    if measured["peak"]["rate"] < peak["rps"] * PEAK_RATE_FLOOR:
+        return {**result, "still_holds": None,
+                "reason": f"loadgen sent {measured['peak']['rate']} rps, not {peak['rps']}"}
+    result["still_holds"] = (measured["fixed"] and not refused_during
+                             and not result["production_drift"])
+    return result
 
 
 # The share of the peak test's rate loadgen must have sent for the test to

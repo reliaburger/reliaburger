@@ -131,6 +131,13 @@ warmup = "60s"
 p99_ms_under = 300
 error_percent_under = 0.5
 
+# The later check (#3379): a fix that held at the peak is measured once
+# more, `after` the agent finished, with production still at the peak's
+# rate. Reported beside the verdict, never part of it.
+[shop.later_check]
+after = "900s"
+hold = "120s"
+
 # The confirm: checks (design section 3, "What counts as confirmed"),
 # rebuilt from the audit logs, staging loadgen's records and the staging
 # spec history, never from the agent's word.
