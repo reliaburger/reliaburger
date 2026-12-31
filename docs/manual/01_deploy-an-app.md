@@ -1647,6 +1647,12 @@ the stop sends SIGTERM, so set `stop_signal` if that's wrong for your app.
 Host (`exec` or `script`) workloads have no image, so theirs is always
 `stop_signal` or SIGTERM.
 
+A bash script that traps SIGINT can miss it. bash, which is `/bin/sh` on
+macOS, forgets a SIGINT that arrives just as a foreground command ends, and
+the stop then waits out the whole `stop_grace` before it kills the script.
+It's rare, but if your script decides how it stops, trap SIGTERM (the
+default `stop_signal`) instead: bash gives only SIGINT this treatment.
+
 The grace counts from when Bun first asks for the signal. On the process
 runtime, a process owner stalled by a long disk flush can miss its 2 s
 request timeout; Bun then asks again until the grace runs out. The owner may
