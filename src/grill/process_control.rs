@@ -1154,6 +1154,18 @@ impl ProcessControl {
         command: &[String],
         request: &super::exec_stream::AttachRequest,
     ) -> io::Result<super::exec_stream::ExecSession> {
+        let deadline = tokio::time::Instant::now() + OWNER_ATTACH_TIMEOUT;
+        self.attach_by(id, command, request, deadline).await
+    }
+
+    /// [`Self::attach`], hearing that the command started by `deadline`.
+    async fn attach_by(
+        &self,
+        id: &InstanceId,
+        command: &[String],
+        request: &super::exec_stream::AttachRequest,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<super::exec_stream::ExecSession> {
         let record = self.record(id).await?;
         if !matches!(record.phase, OwnerPhase::Running { .. }) {
             return Err(io::Error::other("instance is not running"));
@@ -1173,7 +1185,6 @@ impl ProcessControl {
         }
         // One deadline for every attempt, so asking again never stretches
         // what a caller waits to hear that its command started.
-        let deadline = tokio::time::Instant::now() + OWNER_ATTACH_TIMEOUT;
         let mut attempt = 1;
         let (local, mut reader) = loop {
             match start_attach(&path, &request_line, request, deadline).await {
@@ -1603,18 +1614,17 @@ fn dropped_connection(error: &io::Error) -> bool {
     )
 }
 
-/// Connect to a live owner and hand it an exec request, asking again when the
-/// owner drops the connection before the request reaches it.
-///
-/// The owner serves one client at a time and hangs up on one whose request
-/// hasn't arrived within its read timeout. A Bun starved between `connect`
-/// and `write` on a loaded host got "Broken pipe" and failed the exec. The
-/// owner can't have started a command it never read, so sending again is
-/// safe. A failure after the request is sent is never retried: by then the
-/// command may be running.
 /// How long starting a streaming exec may take: connecting to the owner,
 /// handing it the stdio and hearing that it launched the command.
 pub(crate) const OWNER_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time one attach attempt's send needs before the deadline: an attempt
+/// with less than this left isn't started, so a send never outlives the
+/// attach that made it.
+const ATTACH_SEND_RESERVE: Duration = Duration::from_secs(1);
+
+/// Longest one write of an attach request may wait for room.
+const ATTACH_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Longest line an owner answers a streaming exec with.
 const OWNER_ATTACH_ANSWER_LIMIT: u64 = 4096;
@@ -1681,12 +1691,13 @@ async fn start_attach(
     let (local, child) = super::exec_stream::command_stdio(request).map_err(AttachStart::Failed)?;
     let path = path.to_path_buf();
     let line = request_line.to_string();
+    let latest_start = (deadline - ATTACH_SEND_RESERVE).into_std();
     let socket = tokio::time::timeout_at(
         deadline,
         tokio::task::spawn_blocking(move || {
             // `child` drops when this returns: once the owner has its
             // copies, Bun must hold none.
-            send_attach_request(&path, &line, child)
+            send_attach_request(&path, &line, child, latest_start)
         }),
     )
     .await
@@ -1735,7 +1746,9 @@ fn send_attach_request(
     path: &Path,
     request: &str,
     stdio: super::exec_stream::ChildStdio,
+    latest_start: Instant,
 ) -> io::Result<tokio::net::UnixStream> {
+    let _ = latest_start;
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -1756,6 +1769,15 @@ fn send_attach_request(
     tokio::net::UnixStream::from_std(socket)
 }
 
+/// Connect to a live owner and hand it an exec request, asking again when the
+/// owner drops the connection before the request reaches it.
+///
+/// The owner serves one client at a time and hangs up on one whose request
+/// hasn't arrived within its read timeout. A Bun starved between `connect`
+/// and `write` on a loaded host got "Broken pipe" and failed the exec. The
+/// owner can't have started a command it never read, so sending again is
+/// safe. A failure after the request is sent is never retried: by then the
+/// command may be running.
 async fn deliver_exec_request(path: &Path, request: &str) -> io::Result<tokio::net::UnixStream> {
     deliver_exec_request_observed(path, request, |_| {}).await
 }
@@ -3263,6 +3285,128 @@ mod tests {
             started.elapsed() < OWNER_ATTACH_TIMEOUT,
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    /// An attach with less than one send's reserve left before its
+    /// deadline starts no attempt: a send it couldn't finish in time could
+    /// deliver the request after the caller heard the attach failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attach_without_time_for_a_send_starts_no_attempt() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), PathBuf::from("/bin/false"));
+        let id = InstanceId("default__late-attach-0".into());
+        let answered = Arc::new(AtomicUsize::new(0));
+        let counted = answered.clone();
+        let _owner = ImpatientOwner::serving(&control, &id, 0, false, move |connection, pid| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            answer_attach(connection, pid);
+        })
+        .await;
+        let deadline = tokio::time::Instant::now() + ATTACH_SEND_RESERVE / 2;
+        let Err(error) = control
+            .attach_by(&id, &["true".into()], &attach_request(), deadline)
+            .await
+        else {
+            panic!("an attach with no time for a send must fail");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            answered.load(Ordering::SeqCst),
+            0,
+            "the owner got a request"
+        );
+    }
+
+    /// The review's case for #3401: an owner drops every request unread
+    /// until just before the deadline. The attach stops asking while one
+    /// send still fits, so no request reaches the owner after the reserve
+    /// began, and the caller hears the failure before the deadline.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attach_stops_asking_in_time_for_its_last_send() {
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), PathBuf::from("/bin/false"));
+        let id = InstanceId("default__dropping-attach-0".into());
+        let started = Instant::now();
+        let window = Duration::from_millis(300);
+        let deadline_std = started + ATTACH_SEND_RESERVE + window;
+        let answers_from = deadline_std - Duration::from_millis(50);
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let seen = arrivals.clone();
+        let _owner = ImpatientOwner::serving(&control, &id, 0, false, move |connection, pid| {
+            use std::os::fd::AsRawFd;
+            let mut byte = [0_u8; 1];
+            // Wait for the request, leaving it unread.
+            let _ = nix::sys::socket::recv(
+                connection.as_raw_fd(),
+                &mut byte,
+                nix::sys::socket::MsgFlags::MSG_PEEK,
+            );
+            seen.lock().unwrap().push(Instant::now());
+            if Instant::now() < answers_from {
+                // Hold it a while, as a busy owner does, then hang up unread.
+                std::thread::sleep(Duration::from_millis(150));
+                return;
+            }
+            answer_attach(connection, pid);
+        })
+        .await;
+        let deadline = tokio::time::Instant::from_std(deadline_std);
+        let result = control
+            .attach_by(&id, &["true".into()], &attach_request(), deadline)
+            .await;
+        let returned = Instant::now();
+        assert!(
+            result.is_err(),
+            "the owner answered only after the attach stopped asking"
+        );
+        assert!(
+            returned <= deadline_std,
+            "returned {:?} late",
+            returned - deadline_std
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let arrivals = arrivals.lock().unwrap().clone();
+        assert!(!arrivals.is_empty());
+        let last_start = started + window;
+        for arrival in &arrivals {
+            assert!(
+                *arrival <= last_start + Duration::from_millis(150),
+                "a request arrived {:?} after the last moment to start one",
+                arrival.saturating_duration_since(last_start)
+            );
+        }
+    }
+
+    /// A send that starts later than its latest start, as one queued behind
+    /// a busy blocking pool would, never connects.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attach_send_past_its_latest_start_never_reaches_the_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("owner.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // The stdio registers Bun's ends with the runtime, as attach's does.
+        let (_local, child) = super::super::exec_stream::command_stdio(&attach_request()).unwrap();
+        let latest_start = Instant::now() - Duration::from_millis(1);
+        let sent = tokio::task::spawn_blocking(move || {
+            send_attach_request(&path, "attach\n", child, latest_start).map(drop)
+        })
+        .await
+        .unwrap();
+        let Err(error) = sent else {
+            panic!("a send past its latest start must not go");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        let accepted = listener.accept();
+        assert!(
+            matches!(&accepted, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "the owner got a connection: {accepted:?}"
         );
     }
 
