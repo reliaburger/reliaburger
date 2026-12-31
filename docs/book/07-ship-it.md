@@ -2421,3 +2421,32 @@ Could we have matched on the error's text instead, `reason.contains("timed out")
 What about an inventory that never answers? The rollout doesn't wait for it any more, so there's nothing for it to time out. The old instance stays a deferred retirement for as long as the runtime is wedged. That's an owned, stopped instance with its address held, which is exactly right: until something proves which launch held that address, reusing it is the bug the producer release exists to prevent.
 
 The tests are in `src/bun/agent/tests/finalise_inventory.rs`. `a_rollout_completes_when_the_runtime_inventory_answers_late` rolls a one-replica app, rolling and blue-green, with an inventory slower than the loop's patience. The rollout completes with one replacement started, the old instance is deferred with its port held, a second tick that times out changes nothing, and the tick after the inventory answers releases the port. `a_rollout_completes_and_keeps_owning_the_old_instance_while_the_inventory_never_answers` keeps the inventory slow throughout and checks that the rollout finishes within a bound, that it started one replacement, and that a later rollout doesn't count the deferred instance among those to replace. `a_rollout_with_a_prompt_inventory_retires_the_old_instance_at_once` is the control: a prompt inventory retires the old instance in the finalisation, as before. Both slow-inventory tests failed on the old code with the soak's error.
+
+## Where do the seconds go?
+
+Change one environment variable, run `relish apply --wait`, and the new version is up in a tenth of a second. The command comes back several seconds later. On a cluster where every other step is fast, what's it waiting for?
+
+For a person that's a sip of coffee. For an agent trying its fifth fix in a row it adds up. So before touching any timer we built a stopwatch ([#3373](https://github.com/reliaburger/reliaburger/issues/3373)): `scripts/release/edit_to_verdict.py` makes one edit after another and says which wait took the time.
+
+The first version of the question was "how long does wait 4 take?", with a list of nine waits read out of the code. It doesn't work, because the waits overlap: news of a healthy replacement travels in a state report, a leader tick and a placement poll, and all three are waits of their own. Add up a list like that and you get more than the whole. So the script measures *stages* instead. A stage starts exactly where the last one ended, so the stages of an edit add up to its total by construction, and each stage says which waits it belongs to.
+
+What marks the end of a stage? We didn't want to add tracing to the product just to time it, so the script watches what's already there: the rollout record, the app's status and the service's backends on each node, each polled every 20 ms, plus Bun's own log line for the grant. One boundary had no witness. Nothing told you when a node's state report reached the leader. The leader knew, because it keeps a deadline for each node's next report, so `GET /v1/cluster/capacity` now gives it:
+
+```rust
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub report_stale_in_ms: Option<u64>,
+```
+
+The deadline is a `tokio::time::Instant`, a point on a clock that only counts forwards and means nothing to another machine. That's why the field is a duration and not a time: "30 seconds from now" survives a trip over the network. When the number jumps up, a report has just arrived.
+
+### Don't measure in step with the thing you measure
+
+Our first loop made each edit the moment the last one finished. But an edit finishes just after a leader tick, so the next one always met the timers at the same point of their periods, and the numbers came out beautifully consistent and wrong. The script now pauses for a random time, up to ten seconds, before each edit. Ten is a multiple of all three periods on the path (5, 2 and 1 s), so an edit is as likely to meet each timer early as late.
+
+Watching costs something too. A few edits in every run are made with the watchers off, and the record prints both, so you can see whether the stopwatch slowed the runner down.
+
+### Two kinds of edit
+
+Here's one we didn't expect. On the process runtime an app with a port stops before it starts, because two processes can't share a host port ([one port, one listener](#one-port-one-listener)). Its rollout never waits for a replacement to be routed before the old instance goes, never asks other nodes to drop the old one and never releases an address. Three of the nine waits only exist when the replacement starts first, which is what happens on runc. So a number from a loopback cluster on a laptop, which is how we'd been timing this, can't stand in for the default runtime.
+
+The tests (`scripts/release/test_edit_timeline.py`) feed the arithmetic made-up timelines, one of each kind. They check that the stages add up to the whole, that a wait which can't happen prints `n/a` rather than a flattering zero, and that a boundary nobody saw joins the two stages around it, named as such, instead of being guessed. The numbers themselves are in the dated records in `docs/qualification/`.
