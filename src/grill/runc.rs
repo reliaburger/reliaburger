@@ -2534,11 +2534,20 @@ mod tests {
         // Still granted: nothing changes.
         grill.owned_confirm_writer_lease(&id).await.unwrap();
         assert!(!processes_marked(&format!("{app}-marker")).is_empty());
-        // The revoke that raced the start cleared the book.
-        crate::moves::writer_lease::book().revoke(&crate::moves::Replica {
+        let replica = crate::moves::Replica {
             app: crate::meat::types::AppId::new(app, "default"),
             ordinal: 0,
-        });
+        };
+        // #3359: a placement poll that leaves it out for a pass, while the
+        // leader still grants it, ends nothing.
+        let book = crate::moves::writer_lease::book();
+        let now = crate::onion::lease::boot_clock_ns();
+        book.place(&std::collections::BTreeMap::new(), now);
+        grill.owned_confirm_writer_lease(&id).await.unwrap();
+        assert!(!processes_marked(&format!("{app}-marker")).is_empty());
+        book.place(&[(replica.clone(), 0)].into_iter().collect(), now);
+        // The revoke that raced the start cleared the book.
+        book.revoke(&replica);
         let refused = grill
             .owned_confirm_writer_lease(&id)
             .await
