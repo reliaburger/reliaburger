@@ -1277,9 +1277,10 @@ fn log_missed_exit(id: &InstanceId, answer: &serde_json::Value) -> bool {
     let missed =
         answer.get(process_owner::exec::RUNC_MISSED_EXIT) == Some(&serde_json::Value::Bool(true));
     if missed {
+        // #2881.
         crate::diag!(
             "bun: runc missed the exit of an exec in {id}; its owner answered with the \
-             command's own exit (runc#5208, #2881); runc 1.3.6 or 1.4.2 fixes it"
+             command's own exit (runc#5208); runc 1.3.6 or 1.4.2 fixes it"
         );
     }
     missed

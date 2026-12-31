@@ -554,6 +554,16 @@ pub enum AgeKeyScope {
     Namespace(String),
 }
 
+/// The `code` of the 503 the public-key route answers while the leader
+/// hasn't created an opted-in namespace's key yet (#3389). `relish secret
+/// pubkey` waits on this code, and on no other 503.
+pub const SECRET_KEY_NOT_READY: &str = "secret_key_not_ready";
+
+/// The `code` of the 503 the public-key route answers when it needs the
+/// leader and can't reach one, as during an election (#3389). `relish
+/// secret pubkey` waits on it like [`SECRET_KEY_NOT_READY`].
+pub const LEADER_UNAVAILABLE: &str = "leader_unavailable";
+
 /// Public recipient and generation for encrypting new cluster secrets.
 ///
 /// This response deliberately contains no wrapped or plaintext private key.

@@ -518,10 +518,11 @@ impl RuncGrill {
                         .host_cgroup_path()
                         .filter(|path| path.starts_with("/sys/fs/cgroup/reliaburger"))
                         .ok_or_else(|| {
+                            // #3284.
                             io::Error::other(
                                 "an app with a standby needs a container cgroup its writer \
                                  lease can kill if the workload owner dies, and this node gives \
-                                 it none (a rootless node has no such fence, #3284)",
+                                 it none (a rootless node has no such fence)",
                             )
                         })?;
                     Some(crate::moves::writer_lease::LeasedStart {

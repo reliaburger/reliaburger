@@ -5493,6 +5493,13 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn no_help_text_cites_an_issue() {
+        use clap::CommandFactory;
+        let found = reliaburger::relish::command_reference::issue_citations(&mut Cli::command());
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
     #[tokio::test]
     async fn ephemeral_api_port_is_reserved_without_address_reuse() {
         let socket = reserve_api_socket("127.0.0.1:0").await.unwrap();

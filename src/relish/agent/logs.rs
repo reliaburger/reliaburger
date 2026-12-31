@@ -265,7 +265,8 @@ pub struct LogsSummary {
     /// How many nodes the cluster asked. A node that didn't answer is a
     /// warning.
     pub nodes_queried: usize,
-    /// What was redacted in the lines shown (#2810).
+    // #2810.
+    /// What was redacted in the lines shown.
     pub redactions: RedactionSummary,
 }
 

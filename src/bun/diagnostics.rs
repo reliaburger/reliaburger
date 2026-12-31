@@ -4,7 +4,7 @@
 //! host filesystem paths. Collection can return degraded evidence alongside
 //! the facts it did observe, rather than hiding a partial failure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -800,6 +800,22 @@ pub(crate) async fn read_cpu_limits(instances: &[InstanceStatus]) -> BTreeMap<St
         .collect()
 }
 
+/// `evidence` without the apps that have no instance on this node now,
+/// given `present` as `(namespace, app)` pairs (#3369). The metrics store
+/// keeps a deleted app's counters for the whole lookback, and a throttling
+/// finding mustn't name an app that's gone. An app still here keeps every
+/// instance's history, a replaced instance's too, so an episode survives a
+/// restart.
+pub(crate) fn drop_departed_apps(
+    evidence: Vec<CpuThrottleEvidence>,
+    present: &BTreeSet<(String, String)>,
+) -> Vec<CpuThrottleEvidence> {
+    evidence
+        .into_iter()
+        .filter(|item| present.contains(&(item.namespace.clone(), item.app.clone())))
+        .collect()
+}
+
 /// A cgroup v2 `cpu.max` (`QUOTA PERIOD`, both in microseconds) as
 /// millicores, or `None` for `max`, which is no limit.
 fn parse_cpu_max(contents: &str) -> Option<u64> {
@@ -1313,6 +1329,30 @@ mod tests {
         assert_eq!(history[0].periods, 150);
         assert_eq!(history[0].throttled_periods, 35);
         assert_eq!(history[0].cpu_limit_millicores, None);
+    }
+
+    /// #3369: an app with no instance on the node any more (deleted, or
+    /// moved away) leaves its stored counters behind for the lookback;
+    /// they mustn't name it in a throttling finding. An app that still has
+    /// an instance here keeps its history, a replaced instance's too.
+    #[test]
+    fn throttling_of_an_app_no_longer_on_the_node_is_dropped() {
+        let rows = vec![
+            row(100, "process_cpu_periods_total", "web-0", 7, 500.0),
+            row(110, "process_cpu_periods_total", "web-0", 7, 600.0),
+            row(100, "process_cpu_periods_total", "web-1", 8, 500.0),
+            row(110, "process_cpu_periods_total", "web-1", 8, 600.0),
+        ];
+        let history = cpu_throttle_history(&rows, 600, &BTreeMap::new());
+        assert_eq!(history.len(), 2);
+
+        let present = BTreeSet::from([("shop".to_string(), "web".to_string())]);
+        let kept = drop_departed_apps(history.clone(), &present);
+        assert_eq!(kept.len(), 2, "both instances of a present app stay");
+
+        let elsewhere = BTreeSet::from([("default".to_string(), "web".to_string())]);
+        assert!(drop_departed_apps(history.clone(), &elsewhere).is_empty());
+        assert!(drop_departed_apps(history, &BTreeSet::new()).is_empty());
     }
 
     #[test]
