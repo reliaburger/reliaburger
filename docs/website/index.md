@@ -591,7 +591,7 @@ Homebrew manages only the CLI. A cluster’s nodes still upgrade with `relish up
 
 **Where it stands**
 
-Good enough for home labs and dev clusters. Not for production until 1.0.0, which has no date yet. Until then, an upgrade can mean starting a fresh cluster. [What’s ready, feature by feature](https://reliaburger.com/features), and [what 1.0.0 requires](https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md).
+Good enough for home labs and dev clusters. Not for production until 1.0.0, which we’re aiming for at the end of February 2027. Until then, an upgrade can mean starting a fresh cluster. [What’s ready, feature by feature](https://reliaburger.com/features), and [what 1.0.0 requires](https://github.com/reliaburger/reliaburger/blob/main/docs/1.0.md).
 
 [Roadmap](https://github.com/reliaburger/reliaburger/blob/main/docs/roadmap.md)
 

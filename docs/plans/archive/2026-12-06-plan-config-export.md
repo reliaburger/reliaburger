@@ -2,14 +2,14 @@
 
 Issue [#2108](https://github.com/reliaburger/reliaburger/issues/2108), in
 0.3.6. The maintainer agreed it on 19 November 2026 as a rider on 0.4.0
-([the 0.4.x review](2026-11-19-review-0.4.x.md), section 4, item 1); it moved
+([the 0.4.x review](../2026-11-19-review-0.4.x.md), section 4, item 1); it moved
 to 0.3.6 so the export exists on the cluster people leave when they cross
 into 0.4.0.
 
 ## Why
 
 Before 1.0.0 nearly every release changes a cluster format and needs a fresh
-cluster ([compatibility before 1.0.0](../releasing.md#compatibility-before-100)).
+cluster ([compatibility before 1.0.0](../../releasing.md#compatibility-before-100)).
 Crossing a bump today means re-applying everything from wherever you keep it,
 and anything applied by hand is lost. The export writes what the cluster
 holds as the TOML `relish apply` takes; the import applies it to a new
@@ -174,7 +174,7 @@ built for it.
 
 ## Docs
 
-- The manual's upgrade section and [releasing.md](../releasing.md)'s
+- The manual's upgrade section and [releasing.md](../../releasing.md)'s
   fresh-cluster section point at the export.
 - The book's "Changing the Tyres at Full Speed" chapter, which covers
   upgrades, gains a section on the export and why it isn't a migration.

@@ -20,7 +20,7 @@ Where this comes from:
   ([#662](https://github.com/reliaburger/reliaburger/issues/662)) reuse.
 - On 4 December 2026 the maintainer moved the front door to 0.4.0, ahead of
   planned maintenance ([roadmap](../roadmap.md)).
-- The [ACME plan](2026-11-06-plan-f08-acme.md) is the other half of the exit
+- The [ACME plan](archive/2026-11-06-plan-f08-acme.md) is the other half of the exit
   test, and is being built now.
 
 ## The problem
@@ -674,7 +674,7 @@ throwaway Lima VM of its own, never in the shared `reliaburger-test` VM.
 
 Also on 13 December: agents can't move or remove an address. The plan first
 said an agent's `relish addresses move` would become a proposal, but the
-[agent proposals design](2026-11-08-design-agent-proposals.md) ("What an
+[agent proposals design](archive/2026-11-08-design-agent-proposals.md) ("What an
 agent may propose") covers changes to apps in one namespace, and leaves
 platform changes to a person. An address is cluster-wide and touches no app,
 so it's a platform change: an agent token, whatever its role, is refused
@@ -696,7 +696,7 @@ passes with ACME and has its record; and #2109 closes with the 0.4.0 gate PR.
   [#2656](https://github.com/reliaburger/reliaburger/issues/2656)
 - [Roadmap](../roadmap.md), the 0.4.0 entry
 - [Review: the 0.4.x releases](2026-11-19-review-0.4.x.md), gap 4 and S11
-- [Certificate automation (ACME), F08](2026-11-06-plan-f08-acme.md)
+- [Certificate automation (ACME), F08](archive/2026-11-06-plan-f08-acme.md)
 - [Moving running workloads](2026-10-09-plan-container-migration.md), "The network design S11 tests"
 - [A release gate that exercises every feature it can](2026-12-05-plan-soak-coverage.md)
 - [Power-cut endurance](2026-11-18-plan-power-cut-endurance.md)

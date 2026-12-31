@@ -7,10 +7,10 @@ readiness and restart told apart". Written on 6 December 2026, before 0.3.6
 ships (around 15 December); the work starts after that.
 
 The 0.4.x review of 19 November moved #634 forward from 0.7.0 and widened it
-([review](2026-11-19-review-0.4.x.md), gap 3): health checks are HTTP or
+([review](../2026-11-19-review-0.4.x.md), gap 3): health checks are HTTP or
 HTTPS only, so Redis and PostgreSQL can't pass one, and a slow model loading
 its weights and a PostgreSQL replaying its log are the same problem. The
-[LLM research](2026-10-11-research-llm-workloads.md#070-llms) needs the same
+[LLM research](../2026-10-11-research-llm-workloads.md#070-llms) needs the same
 thing for 0.7.0: minutes to start, readiness that means "answers a request",
 and no kill while loading. This plan says what we build, what the defaults
 are, what it touches, how we test it and in what order. The decisions are at
@@ -51,7 +51,7 @@ One probe result drives everything:
   (`build_endpoint_catalog`, via `reported_state`), and what Wrapper routes
   by. Wrapper adds its own reachability probe (`GET /`, any answer passes),
   which says nothing about the app's health
-  ([ingress design §3.3](../design/ingress-wrapper.md#33-backend-health-tracking)).
+  ([ingress design §3.3](../../design/ingress-wrapper.md#33-backend-health-tracking)).
 - **Restart.** `threshold_unhealthy` failures take `Running` to `Unhealthy`.
   Once the withdrawal is published, `restart_published_unhealthy` restarts
   the instance through `maybe_restart` (backoff, `max_restarts`) and records
@@ -270,13 +270,13 @@ follow without code of their own. The point is to check each one.
   `tcp`; `exec` keeps its own interval, since a process every 500 ms per
   replacement is a cost the node pays during the busiest minute it has.
   Replacements stay `Starting` until `finalise_rolling_deploy` takes them
-  over ([deployments design](../design/deployments.md)); the startup clock
+  over ([deployments design](../../design/deployments.md)); the startup clock
   for supervision starts then, after the deploy worker has already seen
   them ready, so a replacement isn't judged twice.
 - **Blue-green.** The green set must be all ready before the switch, as
   today, with the same probe. A green that never becomes ready inside the
   bound rolls back; the soak's blue-green row (chunk D of the
-  [soak-coverage plan](2026-12-05-plan-soak-coverage.md)) already checks that
+  [soak-coverage plan](../2026-12-05-plan-soak-coverage.md)) already checks that
   a bad green never takes traffic.
 - **`relish apply --wait`.** Waits for ready, and says "starting (2 m 10 s of
   10 m)" while an instance is in its startup window, so a slow database
@@ -454,7 +454,7 @@ Tests come first in every work group, as usual.
   environment and is refused when its binary isn't allowed.
 
 **The release gate.** A soak feature lane on the
-[soak-coverage plan's](2026-12-05-plan-soak-coverage.md) feature layer:
+[soak-coverage plan's](../2026-12-05-plan-soak-coverage.md) feature layer:
 `scripts/release/sustained/features/health.{toml,sh}` and
 `scripts/release/soak_features/health.py`.
 
@@ -480,28 +480,28 @@ Tests come first in every work group, as usual.
 
 Each work group updates its chapter in the same PR.
 
-- **Book.** [Chapter 1](../book/01-hello-container.md): "Health checking:
+- **Book.** [Chapter 1](../../book/01-hello-container.md): "Health checking:
   priority queues and state transitions", "Dying before the first healthy
   probe" (the grace becomes a time) and "Probing for health" (the kinds, the
   `ProbeKind` enum and why it carries its data, `tokio::net::TcpStream`,
   exec through `Grill`). A new section, "Withdraw early, restart late",
-  for the model and the Kubernetes comparison. [Chapter 7](../book/07-ship-it.md):
+  for the model and the Kubernetes comparison. [Chapter 7](../../book/07-ship-it.md):
   "'Healthy' has to mean the app answered" becomes ready, with the deploy
-  bound. [Chapter 3](../book/03-talking-to-each-other.md): one paragraph on
-  what `healthy` in the service map now means. [Chapter 9](../book/09-the-full-package.md):
-  the importers' probe mapping. [Chapter 15](../book/15-ready-for-production.md):
+  bound. [Chapter 3](../../book/03-talking-to-each-other.md): one paragraph on
+  what `healthy` in the service map now means. [Chapter 9](../../book/09-the-full-package.md):
+  the importers' probe mapping. [Chapter 15](../../book/15-ready-for-production.md):
   the soak lane. `Semaphore` is already explained in chapter 3; the
   first use of `tokio::process` with a kill on timeout gets its explanation
   where it appears.
-- **Manual.** [Deploy an app](../manual/01_deploy-an-app.md#health-checks):
+- **Manual.** [Deploy an app](../../manual/01_deploy-an-app.md#health-checks):
   the section is rewritten around the three phases with a TCP and an exec
-  example. [Diagnostics](../manual/07_diagnostics.md): the new findings and
-  states. [Kubernetes](../manual/09_kubernetes.md): the probe mapping and the
-  Compose one. [Reference](../manual/13_reference.md): every field.
-- **Design docs.** [deployments.md](../design/deployments.md),
-  [ingress-wrapper.md](../design/ingress-wrapper.md) §3.3,
-  [discovery-onion.md](../design/discovery-onion.md) and
-  [agent-bun.md](../design/agent-bun.md).
+  example. [Diagnostics](../../manual/07_diagnostics.md): the new findings and
+  states. [Kubernetes](../../manual/09_kubernetes.md): the probe mapping and the
+  Compose one. [Reference](../../manual/13_reference.md): every field.
+- **Design docs.** [deployments.md](../../design/deployments.md),
+  [ingress-wrapper.md](../../design/ingress-wrapper.md) §3.3,
+  [discovery-onion.md](../../design/discovery-onion.md) and
+  [agent-bun.md](../../design/agent-bun.md).
 - **`docs/features.toml`.** "Apps, replicas and health checks" says HTTP,
   HTTPS, TCP and exec with startup, readiness and restart; its evidence names
   the soak lane.
@@ -693,10 +693,10 @@ single pass is a return to ready, so it does reset the clock.
 ## Sources
 
 - Issue [#634](https://github.com/reliaburger/reliaburger/issues/634) and its
-  comments; the [0.4.0 roadmap entry](../roadmap.md).
-- [Review: the 0.4.x releases](2026-11-19-review-0.4.x.md), gap 3.
-- [Research: LLM inference and training, 0.7.0](2026-10-11-research-llm-workloads.md#070-llms).
-- [A release gate that exercises every feature it can](2026-12-05-plan-soak-coverage.md):
+  comments; the [0.4.0 roadmap entry](../../roadmap.md).
+- [Review: the 0.4.x releases](../2026-11-19-review-0.4.x.md), gap 3.
+- [Research: LLM inference and training, 0.7.0](../2026-10-11-research-llm-workloads.md#070-llms).
+- [A release gate that exercises every feature it can](../2026-12-05-plan-soak-coverage.md):
   the feature layer, chunk D, decisions 2 and 11.
 - The code on `main` at e2cd49f50:
   [`src/config/app.rs`](https://github.com/reliaburger/reliaburger/blob/e2cd49f50/src/config/app.rs),

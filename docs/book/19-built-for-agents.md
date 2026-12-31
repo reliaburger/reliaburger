@@ -56,7 +56,7 @@ boring. Upgrades you dread get put off, and then the fix you asked for sits
 in a release nobody installs.
 
 The reasoning behind all this is in the [agent research
-note](../plans/2026-11-04-research-agent-friendly.md), what other projects do
+note](../plans/archive/2026-11-04-research-agent-friendly.md), what other projects do
 is in the [onboarding
 scan](../plans/archive/2026-11-04-research-agent-onboarding-scan.md), and the order
 of the work is in the [0.2.7 plan](../plans/archive/2026-11-04-plan-0.2.7.md).
@@ -10321,7 +10321,7 @@ agents, or an agent and a person, need a way to say "I'm working on `web`,
 keep off". [#1686](https://github.com/reliaburger/reliaburger/issues/1686) is
 that: a short lease on an app or a namespace, held in the council, visible to
 everyone, and audited. The design is in
-[`docs/plans/2026-11-08-design-agent-proposals.md`](../plans/2026-11-08-design-agent-proposals.md#locks-between-agents);
+[`docs/plans/archive/2026-11-08-design-agent-proposals.md`](../plans/archive/2026-11-08-design-agent-proposals.md#locks-between-agents);
 this section is its first piece.
 
 ```sh
@@ -10546,7 +10546,7 @@ changing the wrong thing. So from 0.2.8 an agent doesn't change anything. It
 **proposes**, and a person approves, through
 [`src/proposal/`](../../src/proposal/) and the routes in
 [`src/bun/api/proposals.rs`](../../src/bun/api/proposals.rs). The design is
-[`docs/plans/2026-11-08-design-agent-proposals.md`](../plans/2026-11-08-design-agent-proposals.md).
+[`docs/plans/archive/2026-11-08-design-agent-proposals.md`](../plans/archive/2026-11-08-design-agent-proposals.md).
 
 ```sh
 relish agent propose scale web --namespace shop --replicas 5 --reason "p99 over the SLO"
@@ -12524,8 +12524,8 @@ ones, command by command, each with the reason it lost.
 - **Answering through an MCP tool.** The research note pictured a
   `submit_diagnosis` tool. A file works for any solver, and the contract is
   the same JSON either way.
-- **A held-out set, mitigation scoring, more scenarios.** All in 0.4.3's part
-  two. Publishing every scenario means a model could be tuned to them; for a
+- **A held-out set, mitigation scoring, more scenarios.** Left for
+  later. Publishing every scenario means a model could be tuned to them; for a
   first cut, being able to read exactly what's tested matters more.
 - **Statistics.** Five runs per scenario gives a distribution you can read,
   not a confidence interval. The record shows counts and medians.

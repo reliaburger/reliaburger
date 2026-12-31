@@ -3,7 +3,7 @@
 Research note, 4 November 2026, written against main at `5d033b43` (0.2.6 in
 progress). The maintainer asked for two things. First, bring the AI SRE work
 ([0.4.2](https://github.com/reliaburger/reliaburger/milestone/18),
-[research](2026-10-18-research-ai-sre.md)) forward to 0.2.7. Second, make
+[research](../2026-10-18-research-ai-sre.md)) forward to 0.2.7. Second, make
 Reliaburger the orchestrator an LLM coding or ops agent (Claude Code, Codex,
 Gemini CLI, HolmesGPT) can debug fastest: both the apps on it and Reliaburger
 itself. In their words: "add a `relish agent` series of subcommands designed
@@ -90,7 +90,7 @@ The user says "payments keeps restarting, fix it". A competent agent does this:
      for an agent it's an instruction. There's no structured field saying
      which next calls are read-only.
    - Exit code `2` means "warnings only" for `wtf`
-     ([manual chapter 7](../manual/07_diagnostics.md)), and `2` is also the
+     ([manual chapter 7](../../manual/07_diagnostics.md)), and `2` is also the
      usage-error code (clap's, and `output_refusal`'s in `src/bin/relish.rs`).
      An agent that mistypes a flag reads "warnings".
 4. **Logs.** `relish logs payments --tail 50`. There's no JSON (`Logs` is
@@ -166,10 +166,10 @@ an issue.
    that `relish dev create` uses, which builds from the current directory
    (`checkout_path` and `build_binaries_in_vm` in `src/relish/dev.rs`). A cold
    release build took 9–10 minutes on an M-series Mac
-   ([binary-size record](../qualification/2026-09-24-binary-size.md)).
+   ([binary-size record](../../qualification/2026-09-24-binary-size.md)).
 4. **Try it.** `relish setup --quickstart --development-binaries <dir>` with
    an isolated `RELIABURGER_HOME` builds a disposable cluster from those
-   binaries ([quickstart](../quickstart.md#development-qualification)). It
+   binaries ([quickstart](../../quickstart.md#development-qualification)). It
    works, but the agent has to know it exists, and nothing ties the cluster
    to the patch.
 5. **Report it.** No issue templates (`.github/ISSUE_TEMPLATE/` doesn't
@@ -1062,8 +1062,8 @@ Reliaburger
 - https://github.com/reliaburger/reliaburger/issues/1515
 - https://github.com/reliaburger/reliaburger/pull/1542
 - https://github.com/reliaburger/reliaburger/releases/tag/v0.2.5
-- [AI SRE research](2026-10-18-research-ai-sre.md)
-- [Binary size record](../qualification/2026-09-24-binary-size.md)
+- [AI SRE research](../2026-10-18-research-ai-sre.md)
+- [Binary size record](../../qualification/2026-09-24-binary-size.md)
 
 ### Measurements
 

@@ -94,8 +94,8 @@ impl fmt::Display for Replica {
 /// starts it fresh on the target, carrying its managed volumes; a restore is
 /// a cold move whose data comes from an archive in an object store instead
 /// (#2115); a failover starts it on its standby from the standby's newest
-/// cut, with the source gone (#2114). Checkpoint and live moves are Later
-/// (#658, 0.4.6).
+/// cut, with the source gone (#2114). Checkpoint moves are Later (#658)
+/// and live moves come after 1.0.0 (#1185).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum MoveMode {

@@ -44,14 +44,14 @@ review = "docs/qualification/2026-12-31-features-review.md"
 "0.4.1" = 7
 "0.4.2" = 22
 "0.4.3" = 41
-"0.4.4" = 20
-"0.4.5" = 21
+"0.4.4" = 42
+"0.4.5" = 43
+"0.4.6" = 20
 "0.4.7" = 18
-"0.5.0" = 14
-"0.6.0" = 23
-"0.7.0" = 24
-"0.7.1" = 25
-"0.8.0" = 26
+"1.1.0" = 23
+"1.2.0" = 24
+"1.2.1" = 25
+"1.3.0" = 26
 "Later" = 9
 
 # --- Getting a cluster -------------------------------------------------------
@@ -349,12 +349,12 @@ evidence = "Shipped in 0.4.2 (#631). Unit tests of #631's scenarios, a property 
 [[group.feature]]
 name = "Apps as virtual machines"
 status = "planned"
-milestone = "0.4.4"
+milestone = "0.4.6"
 summary = "`runtime = \"vm\"` runs an app as a Linux VM on Cloud Hypervisor, from the same OCI image."
 restrictions = "Needs KVM on the host."
 issues = [1156, 1158]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.4.4 and 0.4.5; milestone 0.4.4."
+evidence = "Roadmap 0.4.6; milestone 0.4.6."
 
 # --- Batch jobs --------------------------------------------------------------
 
@@ -426,42 +426,42 @@ evidence = "#641 in Later; manual 14 says resident inference workers are a separ
 [[group.feature]]
 name = "GPUs"
 status = "planned"
-milestone = "0.6.0"
+milestone = "1.1.0"
 summary = "Per-device GPU placement for apps and jobs, CDI injection, GPU health and `relish gpus`."
 restrictions = "Today a GPU request above zero is refused."
 issues = [359, 1204, 1205]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.6.0; milestone 0.6.0."
+evidence = "Roadmap 1.1.0; milestone 1.1.0."
 
 [[group.feature]]
 name = "Serving LLMs"
 status = "planned"
-milestone = "0.7.0"
+milestone = "1.2.0"
 summary = "From a model name to an OpenAI-compatible endpoint, with weights in Pickle and inference-aware routing."
 restrictions = ""
 issues = [1221, 1216]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.7.0; milestone 0.7.0."
+evidence = "Roadmap 1.2.0; milestone 1.2.0."
 
 [[group.feature]]
 name = "Multi-node groups"
 status = "planned"
-milestone = "0.8.0"
+milestone = "1.3.0"
 summary = "Multi-node work placed all-or-nothing, with ranks, roles, hot spares and checkpoint-aware restarts."
 restrictions = ""
 issues = [1223]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.8.0; milestone 0.8.0."
+evidence = "Roadmap 1.3.0; milestone 1.3.0."
 
 [[group.feature]]
 name = "Job dependencies, queues and fair share"
 status = "planned"
 milestone = "Later"
-summary = "Jobs that wait for jobs (0.9.0 on the roadmap), and weighted fair-share queues with preemption (0.10.0)."
-restrictions = "Neither has a milestone yet: the maintainer revisits both after 0.8.0 ships. Arbitrary task dependency graphs aren't supported today."
+summary = "Jobs that wait for jobs (Pipelines on the roadmap), and weighted fair-share queues with preemption (Fair share)."
+restrictions = "Neither has a milestone yet: the maintainer revisits both after 1.3.0 ships. Arbitrary task dependency graphs aren't supported today."
 issues = [1238]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.9.0 and 0.10.0 ('no milestone yet'); #1238 in Later."
+evidence = "Roadmap 'Pipelines' and 'Fair share' (no milestone yet); #1238 in Later."
 
 # --- Networking and service discovery ----------------------------------------
 
