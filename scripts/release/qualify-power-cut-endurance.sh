@@ -248,6 +248,15 @@ discover() {
 }
 
 rel() { with_timeout 330 "$relish" "$@"; }
+# exec_read FILE APP COMMAND...: what COMMAND printed in APP, in FILE. `relish
+# exec` says on standard error where it runs (#2682), which isn't the app's
+# data, so that stays out of FILE; when the command fails, FILE ends with why.
+exec_read() {
+    local file=$1
+    shift
+    rel exec "$@" > "$file" 2> "$file.stderr" || cat "$file.stderr" >> "$file"
+    rm -f "$file.stderr"
+}
 gsh() { with_timeout 120 "$limactl" shell --workdir / "${vm[1]}" sudo bash -c "$1"; }
 
 workloads=$here/workloads.toml
@@ -314,9 +323,9 @@ take_baseline() {
 # counter (soak:starts) at each start, oldest first: read_resumes writer|redis FILE.
 read_resumes() {
     if [ "$1" = writer ]; then
-        rel exec soak-writer cat /data/resumes > "$2" 2>&1 || true
+        exec_read "$2" soak-writer cat /data/resumes
     else
-        rel exec soak-redis redis-cli LRANGE soak:starts 0 -1 > "$2" 2>&1 || true
+        exec_read "$2" soak-redis redis-cli LRANGE soak:starts 0 -1
     fi
 }
 # How many starts FILE records; nothing when it can't be read or records none.
@@ -519,8 +528,7 @@ await_start() {
 verify() {
     local writer_acked=$1 redis_acked=$2 writer_before=${3:-} redis_before=${4:-} previous starts
     local writer_previous=${5:-} redis_previous=${6:-}
-    rel exec soak-writer awk '$0 != NR && bad == "" { bad = NR ": " $0 } { if (count[$0]++ == 1) { dups++; if (first_dup == "") first_dup = $0 } if ($0 + 0 > max) max = $0 + 0 } END { if (bad != "") print "BAD " bad; missing = 0; for (i = 1; i <= max; i++) if (!(i in count)) { if (!missing) first_missing = i; missing++ } if (dups) print "DUP " dups " first " first_dup; if (missing) print "MISSING " missing " first " first_missing; print "MAX " max + 0; print "LAST " NR }' /data/seq \
-        > "$cut_dir/seq.txt" 2>&1 || true
+    exec_read "$cut_dir/seq.txt" soak-writer awk '$0 != NR && bad == "" { bad = NR ": " $0 } { if (count[$0]++ == 1) { dups++; if (first_dup == "") first_dup = $0 } if ($0 + 0 > max) max = $0 + 0 } END { if (bad != "") print "BAD " bad; missing = 0; for (i = 1; i <= max; i++) if (!(i in count)) { if (!missing) first_missing = i; missing++ } if (dups) print "DUP " dups " first " first_dup; if (missing) print "MISSING " missing " first " first_missing; print "MAX " max + 0; print "LAST " NR }' /data/seq
     starts=$(run_get writer_starts)
     await_start writer "$cut_dir/resumes-writer.txt" "${writer_before:-$starts}" || true
     endurance seq "$cut_dir/seq.txt" --acked "$writer_acked" --resumes "$cut_dir/resumes-writer.txt" \
@@ -528,7 +536,7 @@ verify() {
         ${writer_previous:+--previous-acked "$writer_previous"} > "$cut_dir/I1.json" || true
     starts=$(starts_in "$cut_dir/resumes-writer.txt")
     [ -z "$starts" ] || run_set writer_starts "$starts"
-    rel exec soak-redis redis-cli GET soak:counter > "$cut_dir/counter.txt" 2>&1 || true
+    exec_read "$cut_dir/counter.txt" soak-redis redis-cli GET soak:counter
     previous=$(run_get counter)
     starts=$(run_get redis_starts)
     await_start redis "$cut_dir/resumes-redis.txt" "${redis_before:-$starts}" || true
