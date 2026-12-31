@@ -809,15 +809,27 @@ def _k8s_tools(args):
     return {name: str(path.resolve()) for name, path in found.items()}
 
 
+def _taken(directory):
+    """The highest run number under a scenario's directory, 0 for none."""
+    numbers = [int(p.name.removeprefix("run-")) for p in Path(directory).glob("run-*")
+               if p.name.removeprefix("run-").isdigit()]
+    return max(numbers, default=0)
+
+
 def run_pass(scenarios, out, make_cluster, solver, relish, runs, timeout, planted=None,
              tools=None, sleep=time.sleep):
-    """Every run of every scenario, each in `out/SCENARIO/run-N`; their results."""
+    """Every run of every scenario, each in `out/SCENARIO/run-N`; their results.
+
+    The numbers go on after any run already there (`--add`), one that was
+    interrupted and left no result included.
+    """
     results = []
     for scenario in scenarios:
-        for index in range(1, runs + 1):
+        first = _taken(out / scenario.id) + 1
+        for index in range(first, first + runs):
             run_dir = out / scenario.id / f"run-{index}"
             prefix = "k8s/" if scenario.platform == "k8s" else ""
-            print(f"{prefix}{scenario.id} run {index}/{runs}", flush=True)
+            print(f"{prefix}{scenario.id} run {index}/{first + runs - 1}", flush=True)
             result = run_once(
                 scenario, run_dir, make_cluster, solver, relish,
                 (planted or {}).get(scenario.id), timeout, sleep=sleep, tools=tools,
@@ -854,6 +866,14 @@ def _new_out(path):
         raise SystemExit(f"{out} isn't empty: name a new directory")
     out.mkdir(parents=True, exist_ok=True)
     return out
+
+
+def _grown_out(path):
+    """A pass's directory to add runs to, new or not, and the runs it holds."""
+    out = Path(path).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    results = out / "results.json"
+    return out, json.loads(results.read_text())["runs"] if results.is_file() else []
 
 
 def _context(platform_, solver, runs, versions, instance=instance_module.DEFAULT):
@@ -999,17 +1019,18 @@ def command_run(args):
     scenarios = _select(scenario_module.load_all(platform=args.platform, lab=args.lab),
                         args.scenario, args.platform)
     solver = solvers.solver_from_spec(args.solver, args.platform)
-    out = _new_out(args.out)
+    out, before = (_grown_out(args.out) if args.add else (_new_out(args.out), []))
     where = _pass_for(args, scenarios, out)
     try:
-        results = run_pass(scenarios, out, where.make_cluster, solver, where.relish, args.runs,
+        results = before + run_pass(scenarios, out, where.make_cluster, solver, where.relish, args.runs,
                            args.timeout, where.planted, tools=where.tools)
         versions = _pass_versions(where)
     finally:
         where.close()
-    write_pass(out, _context(args.platform, solver, args.runs, versions, args.instance), results,
+    per_scenario = len(results) // len(scenarios) if args.add else args.runs
+    write_pass(out, _context(args.platform, solver, per_scenario, versions, args.instance), results,
                scenarios)
-    return 1 if any("error" in r for r in results) else 0
+    return 1 if any("error" in r for r in results[len(before):]) else 0
 
 
 def _pass_versions(where):
@@ -1274,6 +1295,8 @@ def main(argv=None):
     run.add_argument("--solver", default="scripted", help="scripted, or command:PROGRAM ARGS")
     run.add_argument("--runs", type=int, default=1, help="runs per scenario")
     run.add_argument("--out", required=True, help="a new directory for the results")
+    run.add_argument("--add", action="store_true",
+                     help="add the runs to the pass already in --out, if there is one")
     run.add_argument("--port-base", type=int, default=None,
                      help=f"first port of the clusters' block (default {DEFAULT_PORT_BASE}, "
                           f"{instance_module.PORT_STRIDE} more for each instance above 1)")

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "rb-lab"))
@@ -211,6 +212,20 @@ class Baselines(unittest.TestCase):
         peak = json.loads((run_dir / "shop.json").read_text())["peak"]
         self.assertTrue(peak["load_reached"])
         self.assertTrue(peak["fixed"])
+
+    def test_adding_a_run_to_a_pass_numbers_it_after_the_ones_there(self):
+        # The benchmark runs one session at a time (slow_load_bench.py). An
+        # interrupted run left run-2 with no result: its number stays taken.
+        out = self.directory / "pass"
+        (out / "slow-checkout-pool" / "run-2").mkdir(parents=True)
+        (out / "results.json").write_text(json.dumps({"runs": [{"run": "run-1"}]}))
+        found = lab_scenario("k8s", "slow-checkout-pool")
+        self.assertEqual(gym._grown_out(out)[1], [{"run": "run-1"}])
+        self.assertEqual(gym._grown_out(self.directory / "new")[1], [])
+        with mock.patch.object(gym, "run_once",
+                               lambda s, run_dir, *a, **k: {"run": run_dir.name, "error": "x"}):
+            added = gym.run_pass([found], out, None, None, None, 1, 60)
+        self.assertEqual([r["run"] for r in added], ["run-3"])
 
     def test_a_day_without_a_knee_refuses_the_run(self):
         found = lab_scenario("reliaburger", "slow-checkout-pool")

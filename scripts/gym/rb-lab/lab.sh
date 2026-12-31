@@ -42,6 +42,8 @@ k8s=$(cd "$here/../k8s" && pwd)
 # The pins both labs share: the Reliaburger release and Lima.
 # shellcheck source=/dev/null
 . "$k8s/versions.env"
+# A benchmark names the release it runs (slow_load_bench.py).
+RELIABURGER_VERSION=${GYM_RELIABURGER_VERSION:-$RELIABURGER_VERSION}
 
 GYM_RB_HOME=${GYM_RB_HOME:-$HOME/github/rb-wt/gym-rb}
 LIMACTL=${GYM_LIMACTL:-limactl}
