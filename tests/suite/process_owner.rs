@@ -209,6 +209,20 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.stop();
+        // An owner removes its control socket's directory, in /tmp and not
+        // in the test's TempDir, only when it retires. One that exits on a
+        // failed write, or is killed, leaves it there for good (#3039).
+        if let Some(directory) = self.socket.parent() {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+}
+
+impl Owner {
+    /// Ask the owner to kill its workload, and kill the owner if it hasn't
+    /// exited within 3 s.
+    fn stop(&mut self) {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }
