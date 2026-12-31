@@ -15950,13 +15950,21 @@ directory. The first was the guard itself. An agent's tool that times out
 ends `make` with `SIGTERM`, and Python's default for that signal is to die
 on the spot, with no `finally` and no clean-up, so the run's whole
 directory stayed in `/tmp`. Now `SIGTERM` and `SIGHUP` raise an exception,
-as Ctrl-C's `SIGINT` already did; `subprocess.run` kills the suite when an
-exception passes through it, and the guard removes the directory as usual.
+as Ctrl-C's `SIGINT` already did, and the guard stops the suite and every
+process below it before it removes the directory as usual. Stopping only
+the command it started wasn't enough: nextest's test processes are that
+command's children, and orphaned, they kept writing into the directory
+being removed.
 Nothing can catch `SIGKILL`, so each guard also holds an advisory lock
 ([`flock`](https://man7.org/linux/man-pages/man2/flock.2.html)) on a file
 beside its directory for as long as it runs. The kernel drops the lock when
 the process dies, however it dies, so the next guard can tell a dead one's
-directory from a live one's: if it can take the lock, nobody holds it. It
+directory from a live one's: if it can take the lock, nobody holds it. The
+suite inherits the locked file descriptor, and a lock taken with `flock`
+belongs to the open file, not to one process, so it stays held while any
+process from the run still has the file open. A guard killed on its own,
+its suite still running, doesn't have its directory deleted from under the
+live tests. It
 removes only directories that carry such a lock file, never another tool's.
 
 The second was the product's: the process owners' control sockets. A

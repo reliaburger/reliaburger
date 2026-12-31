@@ -2652,10 +2652,12 @@ The usual causes, and their fixes:
   five a run, and the Studio's `/tmp` held 1,683 of them.
 
 A guard stopped by SIGTERM, SIGHUP or Ctrl-C (an agent's tool timing out,
-a closed terminal) stops the suite and still removes its directory, and
-exits with 128 plus the signal. One killed outright can't, so each guard
-holds a lock on `<directory>.guard` beside its directory, and every guard
-starts by removing the directories whose lock nobody holds. It touches
+a closed terminal) stops the suite and every process below it, still
+removes its directory, and exits with 128 plus the signal. One killed
+outright can't, so each guard holds a lock on `<directory>.guard` beside
+its directory, which the suite inherits, and every guard starts by
+removing the directories whose lock nobody holds: neither a guard nor
+anything its suite started. It touches
 nothing without such a lock file, so it never removes another tool's files
 in a shared `/tmp`. Before this, every interrupted `make test-cluster` left
 its whole directory in `/tmp`.
