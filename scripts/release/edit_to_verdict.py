@@ -712,6 +712,36 @@ def host():
     return {"model": model, "cpus": os.cpu_count(), "system": platform.platform()}
 
 
+def merge(runs):
+    """Runs of the same cells as one run, each cell over all their clusters.
+
+    The placement poll and the leader's tick both take 2 s, so how far apart
+    they fall is settled when a cluster boots and stays that way: twenty
+    edits on one cluster measure one alignment.
+    """
+    first = runs[0]
+    for run in runs[1:]:
+        for key in ("commit", "host", "settings"):
+            if run[key] != first[key]:
+                raise VerdictError(f"these runs can't be merged: different {key}")
+    cells = {}
+    for run in runs:
+        for cell in run["cells"]:
+            cells.setdefault(cell["title"], []).append(cell)
+    merged = []
+    for title, same in cells.items():
+        if any(cell.get("version") != same[0].get("version") for cell in same):
+            raise VerdictError(f"these runs can't be merged: different versions in {title}")
+        lists = {key: [value for cell in same for value in cell[key]]
+                 for key in ("edits", "refused", "unobserved", "wrong_health")}
+        merged.append({**same[0], **lists, "title": f"{title}, over {len(same)} clusters",
+                       "load": [min(cell["load"][0] for cell in same),
+                                max(cell["load"][1] for cell in same)]})
+    stopped = "; ".join(run["stopped_early"] for run in runs if run.get("stopped_early"))
+    return [{**first, "provisional": any(run["provisional"] for run in runs),
+             "stopped_early": stopped or None, "cells": merged}]
+
+
 def render(runs):
     parts = []
     for run in runs:
@@ -788,6 +818,8 @@ def parse(argv):
     k3s.add_argument("--guest", required=False, default="limactl shell gymk8s-1 sudo",
                      help="the command that runs another as root on the server VM")
     report = commands.add_parser("report")
+    report.add_argument("--merge", action="store_true",
+                        help="one table for each cell, over every file's cluster")
     report.add_argument("files", nargs="+", type=Path)
     return parser.parse_args(argv)
 
@@ -795,7 +827,8 @@ def parse(argv):
 def main(argv):
     options = parse(argv)
     if options.command == "report":
-        print(render([json.loads(path.read_text()) for path in options.files]))
+        runs = [json.loads(path.read_text()) for path in options.files]
+        print(render(merge(runs) if options.merge else runs))
         return 0
     if options.command == "runc" and options.endpoint and not options.token_file:
         raise VerdictError("--endpoint needs --token-file")

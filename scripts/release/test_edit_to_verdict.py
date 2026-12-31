@@ -220,6 +220,23 @@ class Records(unittest.TestCase):
         self.assertIn("require_mtls = false", text)
         self.assertIn("Without the watchers: 1 edits, median 5.00 s", text)
 
+    def test_the_same_cell_on_several_clusters_is_one_table(self):
+        def run(seconds, load, commit="abc", quiet=True):
+            return {"provisional": not quiet, "commit": commit, "host": {"model": "m", "cpus": 18},
+                    "settings": [], "cells": [{
+                        "title": "runc, 3 nodes", "load": load, "refused": [], "unobserved": [seconds],
+                        "wrong_health": [], "edits": [{"seconds": seconds, "stages": []}]}]}
+
+        merged = verdict.merge([run(1.0, [2.0, 3.0]), run(3.0, [1.0, 2.5], quiet=False)])
+        self.assertEqual(len(merged), 1)
+        cell = merged[0]["cells"][0]
+        self.assertEqual(cell["title"], "runc, 3 nodes, over 2 clusters")
+        self.assertEqual([edit["seconds"] for edit in cell["edits"]], [1.0, 3.0])
+        self.assertEqual((cell["unobserved"], cell["load"]), ([1.0, 3.0], [1.0, 3.0]))
+        self.assertTrue(merged[0]["provisional"])
+        with self.assertRaisesRegex(verdict.VerdictError, "different"):
+            verdict.merge([run(1.0, [1, 1]), run(1.0, [1, 1], commit="def")])
+
     def test_twenty_edits_is_the_least_a_cell_takes_by_default(self):
         self.assertGreaterEqual(verdict.parse(["process", "--out", "x"]).edits, 20)
 

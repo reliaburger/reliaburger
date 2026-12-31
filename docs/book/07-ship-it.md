@@ -2439,6 +2439,8 @@ pub report_stale_in_ms: Option<u64>,
 
 The deadline is a `tokio::time::Instant`, a point on a clock that only counts forwards and means nothing to another machine. That's why the field is a duration and not a time: "30 seconds from now" survives a trip over the network. When the number jumps up, a report has just arrived.
 
+Some boundaries stay hidden, and the first run on runc taught us which. The status says "starting" for a replacement until its whole deploy ends, so the moment its check passes can't be seen; we take the report that named it instead. It says "stopping" for the old instance just as long, but the process id disappears when the process does. And journald hands lines to a follower up to a quarter of a second late, which made the leader's grant look later than the work it had granted. There the script counts back from the rollout's end, by the journal's own stamps. Where two waits still share a stage, the table says "at most".
+
 ### Don't measure in step with the thing you measure
 
 Our first loop made each edit the moment the last one finished. But an edit finishes just after a leader tick, so the next one always met the timers at the same point of their periods, and the numbers came out beautifully consistent and wrong. The script now pauses for a random time, up to ten seconds, before each edit. Ten is a multiple of all three periods on the path (5, 2 and 1 s), so an edit is as likely to meet each timer early as late.
