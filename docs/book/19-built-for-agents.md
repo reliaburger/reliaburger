@@ -9983,6 +9983,27 @@ pre-filled `missed-mutant` issue. A person files it. The job never does, for
 the same reason `relish agent report` only drafts: nothing posts to GitHub on
 its own.
 
+A mutant is a random wrong line, though. Would our tests notice a bug that
+breaks a *promise*, like answering "saved" before a majority has saved it?
+We didn't know, so we wrote those bugs down
+([#3414](https://github.com/reliaburger/reliaburger/issues/3414)). Each is a
+small patch in `scripts/torture/planted/`, with a header naming the promise,
+the test that should fail and the words its failure should contain.
+`planted.py` applies one in a throwaway worktree, builds it and runs the
+test.
+
+Why patches, and not a Cargo feature such as `planted-bugs`? Because a
+feature puts the bug in `src/`, one build flag away from a release, and
+clippy and coverage would both have to work around it. A patch can't ship.
+The price is that it rots when the code around it moves, so CI checks on
+every change that each one still applies.
+
+The words matter as much as the failure. A test that fails because the build
+broke, or because it timed out, hasn't found the bug. So the runner has a
+verdict for that, "caught for the wrong reason", and it runs each test on the
+clean code first. The misses are the useful part. They stay in the results,
+and nobody rewrites a bug to make it easier to catch.
+
 The cost shaped most of the design. The crate has about 27,000 mutants, and
 each one rebuilds the crate before its tests run, so a whole-crate run is a
 thousand runner-hours. Four limits keep it affordable:

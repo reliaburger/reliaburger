@@ -28,6 +28,7 @@ run it.
 | Flakes register | Every row of [`flakes.md`](flakes.md) whose status doesn't start with "Fixed", "Not a defect", "Infrastructure" or "Superseded" links an issue, and every issue an "Open" row links is still open ([#2491](https://github.com/reliaburger/reliaburger/issues/2491)) | [`flakes_register.py`](../scripts/ci/flakes_register.py), run by [`flakes.yml`](../.github/workflows/flakes.yml) nightly and on pull requests that edit the register; `check-closing`, in [`features.yml`](../.github/workflows/features.yml), refuses a pull request into main that closes an issue an Open row links | `python3 scripts/ci/flakes_register.py check` (needs `gh`) |
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
+| Planted bugs | Every patch in [`scripts/torture/planted/`](../scripts/torture/planted) still applies, has a complete header and names a test the source defines, and every promise today's code can break has one ([below](#planted-bugs), [#3414](https://github.com/reliaburger/reliaburger/issues/3414)). The runner's own tests use a small repository and a fake cargo | [`planted.py`](../scripts/torture/planted.py) and its tests | `make test-ci-scripts`; `make check-planted` also compiles them |
 | Filter test names | Every `test(NAME)` and `test(=NAME)` in a Makefile `-E` filter or a workflow's `filter:` line names a test the source still defines, so a gated target can't claim a deleted test ([#2589](https://github.com/reliaburger/reliaburger/issues/2589)). It greps the source for `fn NAME`, with no build; an exact name must sit in its module, and regex predicates are skipped | [`filter_names.py`](../scripts/ci/filter_names.py) and its tests | `make test-ci-scripts` |
 | Temporary files | A test run leaves nothing in `$TMPDIR`: the portable suite, the doctests, every script suite and every gated suite run with a private one and fail if anything is left in it ([below](#temporary-files), [#3039](https://github.com/reliaburger/reliaburger/issues/3039)) | [`tmp_leaks.py`](../scripts/ci/tmp_leaks.py) and its tests | `make test`, `make test-doc`, `make test-ci-scripts`, and each gated target |
 
@@ -1483,6 +1484,80 @@ the mutant should now be `caught`. Without `--in-place`, cargo-mutants works
 on a copy of the tree, so a local run never leaves your checkout mutated. CI
 passes `--in-place` because its checkout is thrown away anyway, and it reuses
 the cached target directory.
+
+## Planted bugs
+
+Mutation testing asks whether a unit test notices one wrong line. Planted
+bugs ask a bigger question: if Reliaburger broke a promise it makes, would
+anything we run say so? Each one is a bug we wrote on purpose, or a real one
+put back, kept as a patch in
+[`scripts/torture/planted/`](../scripts/torture/planted/README.md)
+([#3414](https://github.com/reliaburger/reliaburger/issues/3414)). Between
+them they cover the [thirteen promises](1.0.md#1-thirteen-promises-hold)
+that today's code can break. The bugs exist only as patches: never in
+`src/`, never behind a flag, never in a release.
+
+```sh
+python3 scripts/torture/planted.py check                        # they all apply (a second)
+make check-planted                                              # they all compile
+python3 scripts/torture/planted.py run 05-rollout-skips-health-check
+python3 scripts/torture/planted.py run --all --results results.jsonl
+```
+
+`run` makes a detached worktree in `planted-bugs/` beside your checkout,
+with a target directory of its own (about 30 GB; delete it when you're
+done). It first runs the named tests on the clean code, since a test that
+fails anyway proves nothing. Then, for each patch, it applies the bug,
+checks that cargo really rebuilt ([#1745](https://github.com/reliaburger/reliaburger/issues/1745)),
+runs the tests and records a verdict. The worktree goes when the run ends,
+fails or is stopped; the next run clears up after one killed with `-9`.
+
+| Verdict | Meaning |
+|---|---|
+| `caught` | A named test failed, and its output shows what the header's `Reason` says |
+| `caught for the wrong reason` | It failed, but some other way: a timeout, say, or an unrelated assertion |
+| `missed` | It passed with the bug in |
+| `error` | Nothing was learnt: the patch didn't apply or compile, or the test didn't run or fails without the bug |
+
+A miss is a result, not a failure, so `run` exits 0 on one. The
+[README](../scripts/torture/planted/README.md#results) keeps every result,
+misses included, with the reason for each. There's no pass mark: a
+percentage would only say which bugs we picked. A miss that shows a blind
+spot gets an issue, and the patch stays as it is. Never change one to get it
+caught.
+
+**To add one:**
+
+1. Pick a promise and write the bug somebody could really make: a few lines
+   in `src/` that compile and look plausible. Make the change in a scratch
+   worktree, not your checkout, and save `git diff` as
+   `scripts/torture/planted/NN-what-breaks.patch`, where `NN` is the promise.
+   A real bug put back is `old-ISSUE-what-broke.patch`.
+2. Write the header above the diff. `git apply` skips it.
+
+   ```text
+   Planted bug: a rollout calls a replacement healthy once it runs.
+
+   Promise: 5
+   Bug: what the code now does wrong.
+   Expect: what a person or a checker would see.
+   Test: lib bun::agent::tests::rolling_redeploy_rolls_back_when_the_probe_fails
+   Reason: a probe-failing redeploy must produce an error event
+   Soak: scripts/release/qualify-sustained.sh
+   ```
+
+   `Test` is `lib NAME` for a unit test or `suite NAME` for one in
+   `tests/suite/`, and `Reason` is a regular expression its failure must
+   match. Repeat the pair to name more than one test. `Soak` is the bigger
+   run that should catch it, or `none` and why. An old bug also has
+   `Issue: #N`. Choose the test before you run it, and write down the
+   prediction even if you expect a miss.
+3. Run `check`, then `run` on it, and add the result to the README's table.
+
+**When a patch stops applying,** `make test-ci-scripts` fails and names it.
+Update it to today's code, or replace it with a bug that breaks the same
+promise; don't delete it. If a refactor made the bug impossible, say so in
+the README.
 
 ## Inside a live cluster
 
