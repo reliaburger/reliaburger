@@ -481,6 +481,9 @@ async fn the_capacity_route_counts_the_gpus_running_instances_hold() {
         (2, 4)
     );
     assert_eq!(capacity.nodes[0].cpu_allocated_millicores, 500);
+    // `fresh` gives the report a minute before it counts as stale (#3373).
+    let stale_in = capacity.nodes[0].report_stale_in_ms.unwrap();
+    assert!((1..=60_000).contains(&stale_in), "{stale_in}");
 
     let summary = summary(&app, None).await;
     assert_eq!(summary.capacity.source, Source::Complete);

@@ -589,6 +589,7 @@ pub(super) fn capacity_from_reports(
     cordons: &crate::cluster::cordon::Cordons,
 ) -> ClusterCapacity {
     let mut capacity = ClusterCapacity::default();
+    let now = tokio::time::Instant::now();
     let mut names: Vec<&String> = live.iter().collect();
     names.sort();
     for name in names {
@@ -621,6 +622,11 @@ pub(super) fn capacity_from_reports(
             gpu_total: usage.gpu_total,
             cordoned: !cordoned_by.is_empty(),
             cordoned_by,
+            report_stale_in_ms: reports
+                .receive_deadlines
+                .get(&node)
+                .map(|deadline| deadline.saturating_duration_since(now).as_millis())
+                .and_then(|left| u64::try_from(left).ok()),
         });
     }
     capacity
