@@ -2482,7 +2482,7 @@ have? Before this section, nobody could say
 
 We knew the big ones: the Raft log, gossip, reports. The
 [plan](../plans/2026-12-31-plan-upgrades-across-formats.md) named nine
-families. The list we ended with has 29 that are stored or sent, because
+families. The list we ended with has 28 that are stored or sent, because
 the small ones hide well. A fence file is a few hand-written little-endian
 integers. A receipt is a JSON file one function writes and another
 reads a day later. Nothing about either says "format" until the release that
@@ -2510,7 +2510,7 @@ pub(crate) struct Family {
 disk or an object store, `Surface` is what a person or a client reads (the
 HTTP API, JSON output, config files), and `Neither` is somebody else's
 format, such as a DNS packet. `guard` is the number that protects the
-family today. For eleven of the 29 it starts with "none", which is the work
+family today. For eleven of the 28 it starts with "none", which is the work
 list for [#3407](https://github.com/reliaburger/reliaburger/issues/3407).
 
 ### A list that can't go stale
