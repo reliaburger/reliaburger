@@ -35,6 +35,8 @@ import time
 import tomllib
 
 FORMAT = 1
+# What each line about a failure of the recorder starts with, in the live log's `.err`.
+ERROR = "torture history error:"
 
 EVENTS = ("run", "call", "return", "fault_start", "fault_active", "fault_clear", "fault_end", "observe", "end")
 
@@ -84,7 +86,7 @@ OBSERVATION_FIELDS = {
     "members": ("members",), "apps": ("apps",), "instances": ("instances",),
     "app_version": ("namespace", "app", "version", "process", "boot", "values"),
     "config": ("name", "revision", "entries", "digest"),
-    "ledger": ("ledger", "copy", "path", "highest", "lines", "missing", "jumps", "repeats", "torn", "sessions",
+    "ledger": ("ledger", "copy", "path", "highest", "lines", "missing", "first_misplaced", "misplaced_text", "jumps", "repeats", "torn", "sessions",
                "resumed_at", "steps_back"),
     "acknowledged": ("ledger", "highest"),
     "standby": ("app", "standby_node", "state", "copy_age_s", "max_loss_s"),
@@ -131,7 +133,18 @@ def write(path, entry):
         os.close(descriptor)
 
 
+def record_error(path, error):
+    """Note that the recorder itself failed. torture_history_convert.py counts these."""
+    try:
+        with open(f"{path}.err", "a") as file:
+            file.write(f"{ERROR} {type(error).__name__}: {error}".replace("\n", " ")[:400] + "\n")
+    except OSError:
+        pass
+
+
 def stamp(entry, source="soak"):
+    """ENTRY with its source and the time. A field with no value is left out."""
+    entry = {key: value for key, value in entry.items() if value is not None}
     return dict(entry, source=source, wall_ms=int(time.time() * 1000), mono=time.monotonic())
 
 
@@ -325,7 +338,7 @@ def ask(path, node, arguments):
     if asked is None:
         return ""
     op, fields = asked
-    claim = "ready" if op == "deploy" and "--wait" in options else "done" if op in ("test", "delete") else "accepted"
+    claim = "ready" if op == "deploy" and "--wait" in options else "done" if op == "test" else "accepted"
     return f"call:{claim}:" + record_call(path, op, node=node, **fields)
 
 
@@ -384,89 +397,125 @@ def answer(path, token, status, at_ms=None):
 
 class JobLog:
     """What the job controller asks the cluster for. `wrap` its request
-    function: the requests are the same, and noting one never fails it."""
+    function: the requests are the same, and nothing that goes wrong in
+    noting one reaches the campaign. It's counted in the log's `.err` instead.
 
-    def __init__(self, path):
-        self.path, self.names, self.finished = path, {}, set()
+    INTENTS returns the runs the campaign has going, with `id`, `name` and
+    `purpose`: a controller that was restarted knows its runs from there."""
+
+    def __init__(self, path, intents=lambda: ()):
+        self.path, self.intents, self.names, self.finished = path, intents, {}, set()
 
     def note(self, function, *arguments, **fields):
+        """FUNCTION's answer, or None when it failed."""
         try:
-            return function(self.path, *arguments, source="jobs", **fields)
-        except (OSError, TypeError, ValueError) as error:
-            print(f"torture history: {error}", file=sys.stderr)
+            return function(*arguments, **fields)
+        except Exception as error:  # The recorder must never fail the campaign.
+            record_error(self.path, error)
             return None
+
+    def name(self, identity):
+        """The run's name, or `run ID` for one nobody has named yet."""
+        known = self.names.get(identity)
+        return known or next((intent["name"] for intent in self.intents() if intent.get("id") == identity),
+                             f"run {identity}")
 
     def asked(self, method, path, body):
         """The operation a request asks for and its fields, or None for a read."""
+        if method != "POST":
+            return None
         body = body or {}
-        if (method, path) == ("POST", "/v1/jobs/runs"):
+        if path == "/v1/jobs/runs":
             definition = body.get("definition", {})
             tasks = definition.get("tasks", {})
-            return "job", {"run": body.get("name"), "request": body.get("request_id"), "tasks": tasks.get("count"),
-                           "max_attempts": tasks.get("max_attempts"),
+            purpose = next((intent.get("purpose") for intent in self.intents() if intent["name"] == body["name"]), None)
+            return "job", {"run": body["name"], "request": body.get("request_id"), "tasks": tasks.get("count"),
+                           "max_attempts": tasks.get("max_attempts"), "purpose": purpose,
                            "replay_unknown": definition.get("replay_unknown")}
         match = re.fullmatch(r"/v1/batch/(\d+)/cancel|/v1/jobs/runs/(\d+)/replay", path)
-        if method == "POST" and match:
-            run = self.names.get(int(match[1] or match[2]), f"run {match[1] or match[2]}")
+        if match:
+            run = self.name(int(match[1] or match[2]))
             return ("cancel", {"run": run}) if match[1] else ("replay", {"run": run, "to": body.get("node")})
         return None
 
+    def call(self, method, path, body):
+        """Note a request that is about to go: (its id, its operation), or None for a read."""
+        asked = self.asked(method, path, body)
+        return asked and (record_call(self.path, asked[0], client="jobs", source="jobs", **asked[1]), asked)
+
+    def failed(self, identity, error):
+        """Note an answer that wasn't a yes, from job_soak.py's words for one.
+
+        The controller asks one node after another. When an earlier one gave
+        no answer it may still have done what it was asked, whatever the one
+        that did answer says."""
+        refused = re.match(r"candidate API refused .*\(HTTP (\d+)\)", str(error))
+        if not refused:
+            outcome, fields = "unknown", {}
+        else:
+            outcome = "not_found" if refused[1] == "404" else "refused"
+            fields = {"status": int(refused[1])}
+            if getattr(error, "tried", None):
+                outcome = "unknown"
+                fields["error"] = "another node had been asked first and gave no answer"
+        record_return(self.path, identity, outcome, source="jobs", **fields)
+
+    def answered(self, asked, value):
+        """Remember what each run is called, and note a run that has finished once."""
+        if asked:
+            if asked[0] == "job" and isinstance(value, dict):
+                self.names[value["batch_id"]] = asked[1]["run"]
+            return
+        rows = value.get("batches") or [value] if isinstance(value, dict) else []
+        for row in rows:
+            if isinstance(row, dict) and row.get("name") and "batch_id" in row:
+                self.names[row["batch_id"]] = row["name"]
+        if isinstance(value, dict) and value.get("done") is True and value["batch_id"] not in self.finished:
+            self.finished.add(value["batch_id"])
+            observe_run(self.path, value)
+
     def wrap(self, send):
         def request(method, path, body=None, raw=False):
-            asked = self.asked(method, path, body)
-            identity = asked and self.note(record_call, asked[0], client="jobs", **asked[1])
+            identity, asked = self.note(self.call, method, path, body) or (None, None)
             try:
                 value = send(method, path, body, raw)
             except Exception as error:
                 if identity:
-                    # job_soak.py's words for an answer that wasn't a yes; anything else is no answer.
-                    refused = re.match(r"candidate API refused .*\(HTTP (\d+)\)", str(error))
-                    status = {"status": int(refused[1])} if refused else {}
-                    outcome = "unknown" if not refused else "not_found" if refused[1] == "404" else "refused"
-                    self.note(record_return, identity, outcome, **status)
+                    self.note(self.failed, identity, error)
                 raise
             if identity:
-                self.note(record_return, identity, "ok", claim="accepted")
-            if isinstance(value, dict):
-                self.answered(asked, value)
+                self.note(record_return, self.path, identity, "ok", source="jobs", claim="accepted")
+            self.note(lambda: self.answered(asked, value))
             return value
         return request
-
-    def answered(self, asked, value):
-        """Remember an admitted run's name, and note a run that has finished once."""
-        run = value.get("batch_id")
-        if asked and asked[0] == "job":
-            self.names[run] = asked[1]["run"]
-        elif value.get("done") is True and run not in self.finished:
-            self.finished.add(run)
-            self.note(observe_run, value)
 
     def effects(self, read):
         """Wrap the reader of a run's starts, kept outside the cluster."""
         def reader(run):
             began = int(time.time() * 1000)
             ledgers = read(run)
-            self.note(observe_effects, run, ledgers, began)
+            self.note(observe_effects, self.path, run, ledgers, began)
             return ledgers
         return reader
 
 
 def run_fields(run, summary):
-    """A job run's progress in the format's words."""
+    """A job run's progress in the format's words. What the summary doesn't say is None."""
+    owners = summary.get("unknown_owners")
     return dict(run=run, tasks=summary.get("total"), succeeded=summary.get("succeeded"), failed=summary.get("failed"),
                 not_run=summary.get("not_run"), retried=summary.get("retried"),
-                waiting=len(summary.get("unknown_owners") or ()), finished=bool(summary.get("done")))
+                waiting=None if owners is None else len(owners), finished=summary.get("done"))
 
 
-def observe_run(path, summary, source):
+def observe_run(path, summary):
     now = int(time.time() * 1000)
     # A request to the API gives up after 7 s a node.
     write(path, stamp(dict(run_fields(summary.get("name"), summary), event="observe", what="job_run",
-                           began_wall_ms=now - 21000), source))
+                           began_wall_ms=now - 21000), "jobs"))
 
 
-def observe_effects(path, run, ledgers, began, source):
-    write(path, stamp(dict(event="observe", what="job_effects", run=run, starts=ledgers, began_wall_ms=began), source))
+def observe_effects(path, run, ledgers, began):
+    write(path, stamp(dict(event="observe", what="job_effects", run=run, starts=ledgers, began_wall_ms=began), "jobs"))
 
 
 # --- the format's own rules -------------------------------------------------------------

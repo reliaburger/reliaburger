@@ -2569,10 +2569,11 @@ finish() {
         meta notes+ "The harness stopped early (exit $result) during ${current_slot:-setup}"
         meta result FAIL
     fi
-    history_write
     local rendered=0
     check render "$evidence" "$record" || rendered=$?
     printf '\nrecord: %s\n' "$record"
+    # After the record, so an interrupt here costs only the history.
+    history_write
     [ "$result" -ne 0 ] || result=$rendered
     exit "$result"
 }

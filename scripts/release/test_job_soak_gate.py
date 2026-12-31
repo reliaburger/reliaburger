@@ -1005,6 +1005,20 @@ class ControllerFallback(unittest.TestCase):
         api.request("GET","/v1/batch/1")
         self.assertEqual(api.fallbacks,dict(missed={},answered={}))
 
+    def test_a_refusal_names_the_nodes_that_were_asked_first(self):
+        from unittest.mock import patch
+        import subprocess
+        for failing,tried in (({"n1"},["n1"]),(set(),[])):
+            for code,kind in ((b"404",jobs.Gone),(b"422",jobs.InvalidEvidence)):
+                api=self.api(failing)
+                def answer(command,input=None,stdout=None,stderr=None,timeout=None):
+                    if any("https://"+name+":" in command[-1] for name in failing): return subprocess.CompletedProcess(command,28)
+                    stdout.write(b"{}\n"+code); return subprocess.CompletedProcess(command,0)
+                with self.subTest(tried=tried,code=code),patch("job_soak.subprocess.run",side_effect=answer), \
+                        self.assertRaises(kind) as caught:
+                    api.request("POST","/v1/batch/1/cancel")
+                self.assertEqual(caught.exception.tried,tried)
+
     def test_fallbacks_reach_the_snapshot_report_and_record(self):
         api=self.api({"n1","n2"})
         api.request("GET","/v1/batch/1")

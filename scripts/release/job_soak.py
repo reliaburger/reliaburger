@@ -300,11 +300,13 @@ class API:
                 payload, _, code = output.read().rpartition(b"\n")
                 if code in (b"408",b"409",b"429") or code.startswith(b"5"): continue
                 self.fell_back(missed, node["name"])
-                if code == b"404":
-                    # Reads and cancels forward to the leader, so a 404 is authoritative.
-                    raise Gone("candidate API refused "+method+" "+path+" (HTTP 404)")
                 if not code.startswith(b"2"):
-                    raise InvalidEvidence("candidate API refused "+method+" "+path+" (HTTP "+code.decode("ascii",errors="replace")+")")
+                    # Reads and cancels forward to the leader, so a 404 is authoritative.
+                    refusal = (Gone if code == b"404" else InvalidEvidence)(
+                        "candidate API refused "+method+" "+path+" (HTTP "+code.decode("ascii",errors="replace")+")")
+                    # The torture history needs to know that another node may have acted.
+                    refusal.tried = missed
+                    raise refusal
                 try: return payload.decode() if raw else json.loads(payload)
                 except (ValueError, UnicodeError) as error: raise InvalidEvidence("invalid public response") from error
         raise Unavailable("no candidate API answered " + method + " " + path)
@@ -1345,6 +1347,7 @@ def run(options):
                  "day":options.target_rate or DAY_DEFAULT_RATE}.get(options.load)
     campaign=Campaign(evidence/"jobs",api,urls,evidence.joinpath("jobs/.token").read_text().strip(),receipts,activity,
                       options.load,target_rate)
+    log.intents=lambda: list(campaign.state["active"].values())
     stop_signal=False
     def stop(*_):
         nonlocal stop_signal

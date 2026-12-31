@@ -5,14 +5,20 @@
 #   history_tool   torture_history.py
 #   history_log    the log, history-live.jsonl in the evidence
 #   vm[N]          node N's name
+# and defines with_timeout SECONDS COMMAND...
 #
 # It watches and never takes part: every function here returns 0 whatever
 # happens, writes its errors to HISTORY_LOG.err and leaves the caller's output
-# alone. A command that only reads costs one `case`, not a Python start.
+# alone, and gives up after history_limit seconds. The converter counts those
+# errors in the history's first line. A command that only reads costs one `case`, not a Python start.
 
+history_limit=5
 history_run() {
     [ -n "${history_log:-}" ] || return 0
-    python3 "$history_tool" "$@" < /dev/null 2>> "$history_log.err" || true
+    local result=0
+    with_timeout "$history_limit" python3 "$history_tool" "$@" < /dev/null 2>> "$history_log.err" || result=$?
+    # The start of this line is torture_history.py's ERROR.
+    [ "$result" -eq 0 ] || printf 'torture history error: %s exited %s\n' "$1" "$result" >> "$history_log.err" || true
 }
 
 # history_ask NODE RELISH-ARGUMENTS...: a relish command is about to run.
@@ -72,10 +78,10 @@ history_fault_clear() { [ -z "$1" ] || history_run fault "$history_log" clear --
 history_fault_end() { [ -z "$1" ] || history_run fault "$history_log" end --id "$1" > /dev/null; }
 
 # The whole history, from the live log and the rest of the evidence, once the
-# soak is over. It has no say in the result.
+# soak is over and its record is written. It has no say in the result.
 history_write() {
     [ -n "${history_log:-}" ] || return 0
-    with_timeout 900 python3 "$history_converter" "$evidence" >> "$history_log.err" 2>&1 \
-        || printf 'sustained: the torture history could not be written; see %s\n' "$history_log.err" >&2
+    with_timeout 900 python3 "$history_converter" "$evidence" > "$evidence/history-write.log" 2>&1 \
+        || printf 'sustained: the torture history could not be written; see %s\n' "$evidence/history-write.log" >&2
     return 0
 }

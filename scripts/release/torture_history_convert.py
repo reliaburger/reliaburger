@@ -31,7 +31,7 @@ import re
 import sys
 
 import node_loss
-from torture_history import FORMAT, app_entry, app_name, digest_of, read_log, run_fields
+from torture_history import ERROR, FORMAT, app_entry, app_name, digest_of, read_log, run_fields
 
 # How much earlier than the soak's own arithmetic a rolling update may have
 # been asked for: it subtracts two durations from when it wrote them down.
@@ -439,8 +439,8 @@ class Converter:
                      if re.fullmatch(r"\d+ \d+", line.strip())])
         members = document("nodes.json")
         if isinstance(members, list):
-            see("members", members=[dict(node=row.get("node_id"), state=row.get("state"), leader=bool(row.get("is_leader")),
-                                         voter=bool(row.get("is_council")), version=row.get("version")) for row in members])
+            see("members", members=[present(node=row.get("node_id"), state=row.get("state"), leader=row.get("is_leader"),
+                                            voter=row.get("is_council"), version=row.get("version")) for row in members])
         before = self.instances(document("status.json"))
         if before is not None:
             see("instances", instances=before)
@@ -460,7 +460,7 @@ class Converter:
         self.writer_file(text("writer-file.txt"), see)
         desired = document("capacity-apps.json")
         if isinstance(desired, list):
-            see("apps", apps=[dict(namespace=row.get("namespace"), app=row.get("app"), wanted=row.get("desired_replicas"),
+            see("apps", apps=[present(namespace=row.get("namespace"), app=row.get("app"), wanted=row.get("desired_replicas"),
                                    placed=row.get("scheduled_replicas")) for row in desired])
         self.versions(document, text, see)
         homes = {row["node"] for row in before or () if f"{row['namespace']}/{row['app']}" == STANDBY_APP
@@ -478,25 +478,27 @@ class Converter:
         if "polls" in totals and isinstance((probe or {}).get("updated"), (int, float)):
             at = probe["updated"] * 1000
             self.observe("requests_total", at, at, 0, probe="bg", app=PROBES["bg"], sent=totals["polls"],
-                         ok=totals.get("ok", 0), failed=totals.get("failed", 0), since_ms=int(probe["started"] * 1000))
+                         ok=totals.get("ok"), failed=totals.get("failed"), since_ms=int(probe["started"] * 1000))
 
     @staticmethod
     def instances(rows):
         if not isinstance(rows, list):
             return None
-        return [{key: value for key, value in dict(
+        return [present(
             namespace=row.get("namespace") or "default", app=row.get("app_name"), instance=row.get("id"),
             node=row.get("node"), state=row.get("state"), restarts=row.get("restart_count"), pid=row.get("pid"),
-            age_s=row.get("age_seconds"), image=row.get("image")).items() if value is not None} for row in rows]
+            age_s=row.get("age_seconds"), image=row.get("image")) for row in rows]
 
     @staticmethod
     def writer_file(text, see):
         """The writer's file, summed up in its container: MAX and LAST, and
         BAD, DUP and MISSING when there is any."""
         found = {words[0]: words[1:] for words in (line.split() for line in (text or "").splitlines()) if words}
+        bad = re.search(r"^BAD (\d+): ?(.*)$", text or "", re.M)
         if "MAX" in found and "LAST" in found:
             see("ledger", ledger="soak-writer", copy="live", highest=int(found["MAX"][0]), lines=int(found["LAST"][0]),
-                missing=int(found.get("MISSING", [0])[0]), repeats=int(found.get("DUP", [0])[0]))
+                missing=int(found.get("MISSING", [0])[0]), repeats=int(found.get("DUP", [0])[0]),
+                first_misplaced=int(bad[1]) if bad else 0, misplaced_text=bad[2][:80] if bad else None)
 
     @staticmethod
     def ledger(text, copy, node, see, path=None):
@@ -605,7 +607,15 @@ class Converter:
             self.missing.append(ONLY_LIVE[0])
         if not jobs_live:
             self.missing.append(ONLY_LIVE[1])
+        self.recorder_errors()
         return self.header(harness_live)
+
+    def recorder_errors(self):
+        lines = (self.text("history-live.jsonl.err") or "").splitlines()
+        if lines:
+            count = sum(line.startswith(ERROR) for line in lines) or len(lines)
+            self.missing.append(f"{count} recorder error{'s' if count > 1 else ''} during the run: "
+                                "changes, answers, faults or job observations may be missing")
 
     def header(self, live):
         metadata = self.metadata
@@ -619,6 +629,11 @@ class Converter:
                     "finished_ms": metadata.get("finished_at") and metadata["finished_at"] * 1000}
         run.update({key: value for key, value in optional.items() if value is not None})
         return run
+
+
+def present(**fields):
+    """FIELDS without those the source had no value for."""
+    return {key: value for key, value in fields.items() if value is not None}
 
 
 def number(text):
@@ -643,7 +658,11 @@ def ledger_fields(summary):
                   repeats=summary["dups"],
                   sessions=[dict(writer=run["run"], boot=run["boot"], first=run["first"], last=run["last"],
                                  lines=run["count"], first_node_s=run["first_t"], last_node_s=run["last_t"])
-                            for run in summary["runs"]])
+                            for run in summary["runs"]], first_misplaced=0)
+    # `LINE:BEFORE->FOUND`, for the first line that doesn't carry on from the one before.
+    bad = re.fullmatch(r"(\d+):.*->(.*)", summary["bad"] or "")
+    if bad:
+        fields.update(first_misplaced=int(bad[1]), misplaced_text=bad[2][:80])
     if summary["runs"]:
         fields["highest"] = max(run["last"] for run in summary["runs"])
     return fields
