@@ -11,7 +11,7 @@ The whole container platform in one binary, designed for AI agents to install,
 operate, debug and improve. The platform team you need, in a box.
 <!-- hero:end -->
 
-**Status:** 0.4.1 was released on 25 December 2026: "Planned maintenance", with `relish cordon`, `drain` and `uncordon`, cold moves that carry an app's volume to another node, and OS rollouts that drain each node before its reboot. 0.4.2, in progress, keeps a volume app serving when its node dies: a standby copy on a second node and failover ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
+**Status:** 0.4.2 was released on 31 December 2026: "When a node dies", with a standby copy of a volume app on a second node and failover onto it when its node dies, losing no more than the app's stated window, restore from the object store onto any node, and recovery rehearsals. 0.4.3, next, gets a deploy its verdict in a second ([roadmap](docs/roadmap.md)). Until 1.0.0, Reliaburger is good enough for home labs and dev clusters, not for production ([what 1.0.0 requires](docs/1.0.md)).
 
 ## Five minutes, zero to cluster
 
@@ -128,7 +128,7 @@ a read-only token of its own, so an agent never holds admin credentials.
 - **A terminal UI and a web dashboard:** run `relish` with no arguments, or `relish dashboard`. Scale an app with `+` and `-` on its Instances tab, or `relish scale web --replicas 3`; the next apply of its file puts back the file's count.
 - **The manual and the source in the binary:** `relish manual` and `relish source` work offline.
 
-[Everything 0.4.1 does](docs/README.md#whats-in-the-binary), what you
+[Everything 0.4.2 does](docs/README.md#whats-in-the-binary), what you
 don't have to install, and its [limits](docs/README.md#scope-and-limits) are
 in the documentation. The
 [feature status page](https://reliaburger.com/features) rates every

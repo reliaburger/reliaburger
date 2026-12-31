@@ -2061,7 +2061,7 @@ GYM_INSTANCE=N python3 scripts/gym/shop_calibrate.py --platform k8s --variant v3
 
 [#1683](https://github.com/reliaburger/reliaburger/issues/1683) brings the
 gym to a user's own cluster, from the binary they already have
-([plan](plans/2026-11-08-plan-gym-for-users.md), manual chapter `chaos`). Six
+([plan](plans/archive/2026-11-08-plan-gym-for-users.md), manual chapter `chaos`). Six
 scenarios ship in `relish` (`scripts/gym/relish-scenarios.rs`, which
 `src/relish/gym/catalogue.rs` includes; it stays out of the source bundle so
 a solver can't grep the answers): ports of

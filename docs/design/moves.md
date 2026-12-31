@@ -7,7 +7,7 @@
 Until step 2 lands, the council refuses to move an app with a managed volume,
 by name.
 
-The plan is [0.4.1, "Planned maintenance"](../plans/2026-12-06-plan-0.4.1.md),
+The plan is [0.4.1, "Planned maintenance"](../plans/archive/2026-12-06-plan-0.4.1.md),
 group 4. The mechanisms come from the
 [move plan](../plans/2026-10-09-plan-container-migration.md#cold-moves) and its
 [research](../plans/2026-09-28-research-container-migration.md#56-activation-fencing-and-recovery);

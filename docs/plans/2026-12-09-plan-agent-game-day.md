@@ -68,7 +68,7 @@ What we already have, and won't rebuild:
 - **#2844** lets a scoped token list the cluster's faults filtered to its
   scope and clear everything in scope (`relish fault clear --namespace NS`),
   recording `fault.cleared-in-scope`.
-- **Proposals and guardrails** ([design](2026-11-08-design-agent-proposals.md)):
+- **Proposals and guardrails** ([design](archive/2026-11-08-design-agent-proposals.md)):
   a person or an admin-written `action = "approve"` policy approves; a
   `clear_fault` proposal already runs the fault route as the approver.
 - **Two kinds of lease.** Agent leases on an app or a namespace (council
@@ -455,7 +455,7 @@ Tests first, as always. The ones that matter most are the refusals.
   [Working with an AI agent](../manual/16_working-with-an-ai-agent.md) and
   [Security](../manual/10_security.md#guardrails).
 - [Design: Smoker](../design/chaos-smoker.md) and
-  [Design: agent proposals, undo and locks](2026-11-08-design-agent-proposals.md).
+  [Design: agent proposals, undo and locks](archive/2026-11-08-design-agent-proposals.md).
 - The code at `1a334bb3d`:
   [`src/sesame/auth.rs`](https://github.com/reliaburger/reliaburger/blob/1a334bb3d/src/sesame/auth.rs),
   [`src/bun/api/faults.rs`](https://github.com/reliaburger/reliaburger/blob/1a334bb3d/src/bun/api/faults.rs),

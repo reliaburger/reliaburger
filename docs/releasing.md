@@ -589,9 +589,13 @@ has to exist on the cluster you leave, so the first crossing it helps is
 0.3.6 to the next format bump. That crossing is also the first that can test
 it across a real bump: from 0.4.0's gate, export a cluster on the previous
 release, import it into the candidate and check every app comes up healthy
-([plan](plans/2026-12-06-plan-config-export.md)). The pre-1.0 rule for known harness artefacts in
+([plan](plans/archive/2026-12-06-plan-config-export.md)). The pre-1.0 rule for known harness artefacts in
 the V02 soak (step 4 of [staging a candidate](#staging-a-candidate))
 stays as it is.
+
+From 1.0.0 this section no longer applies: the
+[plan for upgrades across a format change](plans/2026-12-31-plan-upgrades-across-formats.md)
+says what replaces it.
 
 Leader-last upgrade ordering does not make an unknown Raft request safe during
 elections. Qualify the actual old/new binary pair before advertising it as
@@ -1326,7 +1330,9 @@ candidate, and every app has to come up running and ready
 from published 0.3.6, is the template: its
 [record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-18-v0.4.0-export-import-crossing.md)
 lists every command, and its `workloads/` directory holds the cluster file
-and the apps template. There's no script for it yet; it takes about
+and the apps template. 0.4.2's run, from published 0.4.1, has its own
+[record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-31-v0.4.2-export-import-crossing.md).
+There's no script for it yet; it takes about
 40 minutes by hand, most of it the two quickstarts.
 
 For 0.4.0 to 0.4.1, run the same steps with `RELIABURGER_VERSION=v0.4.0`
@@ -1848,7 +1854,7 @@ and the [release asset digest fields](https://docs.github.com/en/rest/releases/r
 The website and installer are separate static assets under `docs/website`,
 published by `static.yml`. GitHub Pages cannot select a different response for
 curl and a browser at `/`; the shell endpoint is `/install.sh`. The bootstrap
-installs the version in its `RELIABURGER_VERSION` default (`v0.4.1` today), so
+installs the version in its `RELIABURGER_VERSION` default (`v0.4.2` today), so
 bump that default in the same change that announces a newer release. Both
 scripts need a mode, `--laptop` or `--install-only`; with none they explain the
 choices and exit 2. For a release from before 0.2.2 the bootstrap drops
@@ -3107,7 +3113,7 @@ the real `curl … | sh` install against it on every host we advertise.
 
    0.4.1's gate adds three features (soak coverage plan chunks M, N and O),
    all on probation in their first gate (question 11 of the
-   [0.4.1 plan](plans/2026-12-06-plan-0.4.1.md)). Two of them run a server
+   [0.4.1 plan](plans/archive/2026-12-06-plan-0.4.1.md)). Two of them run a server
    on the Mac that the guests reach as `host.lima.internal`, Lima's name for
    the host. Each runs under
    [`soak_host_service.py`](../scripts/release/soak_host_service.py), which

@@ -672,7 +672,7 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
 - `relish council`: Show the council (Raft) on every node, or recover from full loss
   - `relish council status`: Show every node's view of the council (the default)
   - `relish council recover --data-dir <DATA_DIR>`: Recover a cluster whose entire council was lost
-  - `relish council recovery-identity --root-backup <ROOT_BACKUP> --node-id <NODE_ID> --out <OUT>`: Sign a recovery identity offline, from the root CA backup *(0.4.2, not in 0.4.1)*
+  - `relish council recovery-identity --root-backup <ROOT_BACKUP> --node-id <NODE_ID> --out <OUT>`: Sign a recovery identity offline, from the root CA backup
   - `relish council backups --from <FROM>`: List the sealed council backups at an object-store URL
   - `relish council re-enrol --data-dir <DATA_DIR>`: Re-enrol a voter fenced out by `council recover`
 - `relish cordon <NODE>`: Keep new work off a node; what it already runs stays
@@ -883,13 +883,13 @@ See [images and volumes](11_images-and-volumes.md).
 - `relish build <PATH>`: Build an OCI image and push to Pickle
 - `relish volumes`: List the managed volumes on every node and whether an app still claims each, or remove one that no app does
   - `relish volumes delete <APP> <VOLUME>`: Remove one managed volume, and its data, for good, after asking. Refused while an app is placed with it or waits to start on it; a stopped app's volume may go, and the app then starts on an empty one
-  - `relish volumes failover <APP>`: Start a standby-protected app on its standby's newest cut now, without waiting for the leader's two minutes. Only for a home you know is powered off: this doesn't wait for its writer lease to run out, so a home that's only paused or cut off would write beside it *(0.4.2, not in 0.4.1)*
+  - `relish volumes failover <APP>`: Start a standby-protected app on its standby's newest cut now, without waiting for the leader's two minutes. Only for a home you know is powered off: this doesn't wait for its writer lease to run out, so a home that's only paused or cut off would write beside it
 - `relish snapshot`: Manage volume snapshots (Btrfs-backed volumes only)
   - `relish snapshot create <APP>`: Snapshot an app's managed volumes
   - `relish snapshot list <APP>`: List an app's snapshots, newest first
   - `relish snapshot restore <APP> [NAME]`: Restore a snapshot over its live volume (stop the app first)
-  - `relish snapshot rehearse --from <FROM> <APP>`: Rehearse a recovery: restore the app's archives into an isolated scratch copy, start it, check it, and remove it *(0.4.2, not in 0.4.1)*
-  - `relish snapshot rehearsals [APP]`: List the recovery rehearsals the cluster keeps, newest first: the last five of each app *(0.4.2, not in 0.4.1)*
+  - `relish snapshot rehearse --from <FROM> <APP>`: Rehearse a recovery: restore the app's archives into an isolated scratch copy, start it, check it, and remove it
+  - `relish snapshot rehearsals [APP]`: List the recovery rehearsals the cluster keeps, newest first: the last five of each app
   - `relish snapshot delete <APP> <NAME>`: Delete a snapshot
 
 ### Upgrades and GitOps
