@@ -110,8 +110,25 @@ impl Cluster {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: self.now_unix_ms,
+            fencing: &fencing_of(&self.cache),
         })
     }
+}
+
+/// What the leader's reports would say of the fencing of each node in
+/// `cache`: what its capabilities say. A node not in it hasn't reported.
+fn fencing_of(cache: &ClusterStateCache) -> crate::standby::failover::FencingMap {
+    cache
+        .nodes()
+        .map(|node| {
+            (
+                node.node_id.clone(),
+                crate::standby::failover::TargetFencing::from_report(Some(
+                    node.capabilities.writer_lease,
+                )),
+            )
+        })
+        .collect()
 }
 
 fn app<'a>(assessment: &'a Assessment, name: &str) -> &'a AppAssessment {
@@ -449,6 +466,7 @@ fn stale_evidence_makes_the_whole_assessment_unknown() {
         stale: vec!["n3 is suspect".into()],
         abandoned: &|| false,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     let unknown = assessment.unknown.unwrap();
     assert!(unknown.contains("n3 is suspect"), "{unknown}");
@@ -874,6 +892,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
             voters: BTreeSet::new(),
             stale: Vec::new(),
             now_unix_ms: NOW_MS,
+            fencing: fencing_of(&cluster.cache),
         },
     )
     .await;
@@ -899,6 +918,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
         stale: Vec::new(),
         abandoned: &|| true,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     assert!(stopped.apps.is_empty());
     assert_eq!(
@@ -1279,9 +1299,76 @@ fn a_standby_that_cant_fence_leaves_the_app_waiting() {
     cluster.settled_db(STANDBY_DB, "n1", "n2");
     let reasons = waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1"));
     assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("n2 can't stop the app"), "{reasons:?}");
+}
+
+/// Review of #3363: a standby that can't fence, or hasn't reported, is
+/// refused by `relish volumes failover` too, so the assessment doesn't
+/// offer the command.
+#[test]
+fn a_standby_that_cant_fence_or_hasnt_reported_isnt_offered_by_hand() {
+    for unheard in [false, true] {
+        let mut cluster = standby_nodes();
+        if unheard {
+            cluster.cache.remove_node(&NodeId::new("n2"));
+        } else {
+            let mut rootless = fencing("n2");
+            rootless.capabilities.writer_lease = false;
+            cluster.cache.set_node(rootless);
+        }
+        cluster.settled_db(STANDBY_DB, "n1", "n2");
+        let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
+        let reasons = waiting_reasons(&outcome);
+        assert!(
+            reasons.iter().any(|reason| reason.contains("n2")),
+            "{reasons:?}"
+        );
+        assert!(
+            matches!(
+                outcome.replacement,
+                Replacement::WaitsForVolume { by_hand: None, .. }
+            ),
+            "{outcome:?}"
+        );
+    }
+}
+
+/// Review of #3363: the assessment reads fencing as the leader's failover
+/// loop does, so a standby whose capability report is overdue is named as
+/// one, and isn't offered by hand.
+#[test]
+fn a_standby_whose_capability_report_is_overdue_is_named_by_the_assessment() {
+    let mut cluster = standby_nodes();
+    cluster.settled_db(STANDBY_DB, "n1", "n2");
+    let mut fencing = fencing_of(&cluster.cache);
+    fencing.insert(
+        NodeId::new("n2"),
+        crate::standby::failover::TargetFencing::Overdue { overdue_secs: 40 },
+    );
+    let assessment = assess(&ClusterView {
+        cache: &cluster.cache,
+        desired: &cluster.desired,
+        members: &cluster.members,
+        dns_required: false,
+        voters: &cluster.voters,
+        stale: Vec::new(),
+        abandoned: &|| false,
+        now_unix_ms: cluster.now_unix_ms,
+        fencing: &fencing,
+    });
+    let outcome = on_node(app(&assessment, "db"), "n1").clone();
+    let reasons = waiting_reasons(&outcome);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert!(
-        reasons[0].contains("n2 hasn't said it can stop the app"),
+        reasons[0].contains("n2 hasn't sent the leader its capability report (40s"),
         "{reasons:?}"
+    );
+    assert!(
+        matches!(
+            outcome.replacement,
+            Replacement::WaitsForVolume { by_hand: None, .. }
+        ),
+        "{outcome:?}"
     );
 }
 
@@ -1422,10 +1509,7 @@ fn every_reason_the_standby_doesnt_take_over_is_named() {
     assert_eq!(reasons.len(), 3, "{reasons:?}");
     assert!(reasons[0].contains("failover = \"manual\""), "{reasons:?}");
     assert!(reasons[1].contains("past its max_loss"), "{reasons:?}");
-    assert!(
-        reasons[2].contains("hasn't said it can stop the app"),
-        "{reasons:?}"
-    );
+    assert!(reasons[2].contains("can't stop the app"), "{reasons:?}");
 }
 
 /// #3305: a volume app with no standby still waits for its home, and says
@@ -1716,6 +1800,7 @@ fn leader_fails_over(
     let fences = cache
         .get_node(&change.to)
         .map(|node| node.capabilities.writer_lease);
+    let fences = crate::standby::failover::TargetFencing::from_report(fences);
     if withheld(desired, &change, NOW_MS, fences).is_some() {
         return None;
     }
@@ -1791,6 +1876,7 @@ proptest! {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: NOW_MS,
+            fencing: &fencing_of(&cache),
         });
         prop_assert_eq!(assessment.unknown, None);
         prop_assert_eq!(

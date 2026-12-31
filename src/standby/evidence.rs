@@ -65,16 +65,24 @@ pub struct FailoverStuck {
 /// What `state` says about `app`'s failover that an operator should
 /// know: why the leader would leave it to them, and a failover that needs
 /// recovery. Reads the copy's age at `now_unix_ms`, since nothing here
-/// knows when the home was last heard from.
+/// knows when the home was last heard from, and the standby's fencing from
+/// `fencing` ([`super::failover::fencing_map`]). A standby not heard from
+/// yet, within its grace, is a wait, not a reason (review of #3363).
 pub fn failover_evidence(
     state: &crate::council::types::DesiredState,
     app: &AppId,
     now_unix_ms: u64,
+    fencing: &super::failover::FencingMap,
 ) -> (Option<String>, Option<FailoverStuck>) {
     let withheld = super::failover::candidates(state, false)
         .into_iter()
         .find(|change| &change.app == app)
-        .and_then(|change| super::failover::withheld(state, &change, now_unix_ms, Some(true)))
+        .and_then(|change| {
+            let target = super::failover::TargetFencing::of(fencing, &change.to);
+            super::failover::withheld_all(state, &change, now_unix_ms, target)
+                .into_iter()
+                .find(|why| !why.waits_for_report())
+        })
         .map(|why| why.to_string());
     let stuck = state
         .moves

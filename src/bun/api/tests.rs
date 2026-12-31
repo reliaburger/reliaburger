@@ -9693,7 +9693,7 @@ fn council_app_evidence_carries_the_quota_block() {
     };
     desired.quota_blocked.insert(greedy, reason.clone());
 
-    let evidence = council_app_evidence(&desired, None);
+    let evidence = council_app_evidence(&desired, None, &Default::default());
     assert_eq!(evidence[0].app, "fine");
     assert_eq!(evidence[0].blocked, None);
     assert_eq!(evidence[1].app, "greedy");
@@ -9731,7 +9731,7 @@ fn council_app_evidence_carries_the_replicas_a_drain_cannot_replace() {
     );
     // Not draining yet: the shortfall is the app's own.
     assert!(
-        council_app_evidence(&desired, None)[0]
+        council_app_evidence(&desired, None, &Default::default())[0]
             .drain_waiting
             .is_empty()
     );
@@ -9748,7 +9748,7 @@ fn council_app_evidence_carries_the_replicas_a_drain_cannot_replace() {
             move_volumes: false,
         },
     );
-    let evidence = council_app_evidence(&desired, None);
+    let evidence = council_app_evidence(&desired, None, &Default::default());
     let waiting = &evidence[0].drain_waiting;
     let ordinals: Vec<u32> = waiting.iter().map(|wait| wait.ordinal).collect();
     assert_eq!(ordinals, [0, 1]);
@@ -9781,7 +9781,7 @@ fn council_app_evidence_carries_the_cpu_autoscaler() {
         .apps
         .insert(plain, toml::from_str(r#"image = "x:1""#).unwrap());
 
-    let evidence = council_app_evidence(&desired, None);
+    let evidence = council_app_evidence(&desired, None, &Default::default());
     assert_eq!(
         evidence[0].cpu_autoscale,
         Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
@@ -9794,7 +9794,7 @@ fn council_app_evidence_carries_the_cpu_autoscaler() {
 
     desired.autoscale_overrides.push((cpu.to_string(), 2));
     assert_eq!(
-        council_app_evidence(&desired, None)[0].cpu_autoscale,
+        council_app_evidence(&desired, None, &Default::default())[0].cpu_autoscale,
         Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
             replicas: 2,
             max: 3
@@ -9816,10 +9816,16 @@ fn council_app_evidence_desires_the_autoscalers_count() {
     )
     .unwrap();
     desired.apps.insert(web.clone(), spec);
-    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 1);
+    assert_eq!(
+        council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
+        1
+    );
 
     desired.autoscale_overrides.push((web.to_string(), 3));
-    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 3);
+    assert_eq!(
+        council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
+        3
+    );
 }
 
 /// A stopped autoscaled app shows its file's `replicas` as its desired
@@ -9838,7 +9844,10 @@ fn council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app() {
     desired.autoscale_overrides.push((web.to_string(), 3));
     desired.stopped_apps.insert(web);
 
-    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 1);
+    assert_eq!(
+        council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
+        1
+    );
 }
 
 /// #423: a volume app whose home node is out of the cluster carries that
@@ -9862,20 +9871,20 @@ fn council_app_evidence_names_the_volume_home_an_app_waits_for() {
     let live: std::collections::HashSet<String> = ["node-1".to_string()].into();
 
     let away = |desired: &crate::council::types::DesiredState| {
-        council_app_evidence(desired, Some(&live))[0]
+        council_app_evidence(desired, Some(&live), &Default::default())[0]
             .volume_home_away
             .clone()
     };
     assert_eq!(away(&desired), Some("node-2".to_string()));
     assert_eq!(
-        council_app_evidence(&desired, None)[0].volume_home_away,
+        council_app_evidence(&desired, None, &Default::default())[0].volume_home_away,
         None
     );
 
     let mut back = live.clone();
     back.insert("node-2".to_string());
     assert_eq!(
-        council_app_evidence(&desired, Some(&back))[0].volume_home_away,
+        council_app_evidence(&desired, Some(&back), &Default::default())[0].volume_home_away,
         None
     );
 
@@ -9926,7 +9935,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     desired.scheduling.insert(web, vec![placement("node-2", 0)]);
 
     let homes = |desired: &crate::council::types::DesiredState| {
-        council_app_evidence(desired, None)
+        council_app_evidence(desired, None, &Default::default())
             .into_iter()
             .map(|app| (app.app, app.volume_homes))
             .collect::<Vec<_>>()

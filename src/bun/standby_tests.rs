@@ -115,6 +115,7 @@ fn reports(nodes: &[&str], capable: &[(&str, bool)]) -> AggregatedState {
         reports: HashMap::new(),
         stale_nodes: Default::default(),
         stale_since: Default::default(),
+        capability_overdue_since: Default::default(),
         capabilities: HashMap::new(),
         readiness: HashMap::new(),
     };

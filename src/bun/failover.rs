@@ -85,6 +85,11 @@ impl HomeWatch {
         self.noted.clear();
     }
 
+    /// What this leader last logged about `key`.
+    pub fn noted(&self, key: &str) -> Option<&str> {
+        self.noted.get(key).map(String::as_str)
+    }
+
     /// Log `line` about `key`, unless it's what was logged about it last.
     pub fn note(&mut self, key: &str, line: &str) {
         if self.noted.get(key).map(String::as_str) != Some(line) {
@@ -258,21 +263,50 @@ pub async fn run_failover_leader(
         settle_pending(&council).await;
         let members: Vec<MembershipSnapshot> = membership_rx.borrow().clone();
         // Copied out of the watch in one statement: never hold its borrow.
-        let fences: std::collections::HashMap<NodeId, bool> = reports_rx
-            .borrow()
-            .capabilities
-            .iter()
-            .map(|(node, report)| (node.clone(), report.capabilities.writer_lease))
-            .collect();
+        let fences = crate::standby::failover::fencing_map(
+            &reports_rx.borrow(),
+            tokio::time::Instant::now(),
+        );
         leader_round(&council, &members, &fences, &timings, &mut watch).await;
     }
+}
+
+/// What the leader logs about `change` when it holds it back for
+/// `reasons` (never empty). It names the failover by hand only when
+/// `relish volumes failover` would take it: a standby's node this leader
+/// hasn't heard from yet reports within seconds, and advising a failover by
+/// hand then would race the leader's own (#3363); one that can't fence, or
+/// whose reports are overdue, is refused by hand too.
+pub fn withheld_line(
+    change: &FailoverChange,
+    reasons: &[crate::standby::failover::Withheld],
+) -> String {
+    let why = reasons
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if reasons.iter().all(|reason| reason.waits_for_report()) {
+        return format!("{} waits to fail over: {why}", change.app);
+    }
+    if !reasons.iter().all(|reason| reason.by_hand_possible()) {
+        return format!(
+            "{} won't fail over, by itself or by hand: {why}",
+            change.app
+        );
+    }
+    format!(
+        "{} won't fail over by itself: {why}; once you know {} is off, \
+         `relish volumes failover {} -n {} --yes`",
+        change.app, change.from, change.app.name, change.app.namespace
+    )
 }
 
 /// One round, once this node has proved it leads.
 pub async fn leader_round(
     council: &CouncilNode,
     members: &[MembershipSnapshot],
-    fences: &std::collections::HashMap<NodeId, bool>,
+    fences: &crate::standby::failover::FencingMap,
     timings: &FailoverTimings,
     watch: &mut HomeWatch,
 ) {
@@ -329,20 +363,14 @@ pub async fn leader_round(
                 // copy's age then is what a failover would lose.
                 let heard =
                     now_ms.saturating_sub(u64::try_from(silence.as_millis()).unwrap_or(u64::MAX));
-                if let Some(why) = crate::standby::failover::withheld(
+                let reasons = crate::standby::failover::withheld_all(
                     &state,
                     &change,
                     heard,
-                    fences.get(&change.to).copied(),
-                ) {
-                    watch.note(
-                        &change.app.to_string(),
-                        &format!(
-                            "{} won't fail over by itself: {why}; once you know {} is off, \
-                             `relish volumes failover {} -n {} --yes`",
-                            change.app, change.from, change.app.name, change.app.namespace
-                        ),
-                    );
+                    crate::standby::failover::TargetFencing::of(fences, &change.to),
+                );
+                if !reasons.is_empty() {
+                    watch.note(&change.app.to_string(), &withheld_line(&change, &reasons));
                     continue;
                 }
             }
@@ -386,6 +414,53 @@ mod tests {
 
     fn nodes(names: &[&str]) -> BTreeSet<NodeId> {
         names.iter().map(|name| NodeId::new(*name)).collect()
+    }
+
+    /// Review of #3363: the leader names the failover by hand only when the
+    /// manual path would take it, and a wait for a report is only a wait.
+    #[test]
+    fn the_withheld_line_advises_a_failover_by_hand_only_when_one_would_work() {
+        use crate::standby::failover::Withheld;
+        let change = FailoverChange {
+            app: crate::meat::types::AppId::new("db", "default"),
+            ordinal: 0,
+            from: NodeId::new("a"),
+            epoch: 0,
+            to: NodeId::new("b"),
+            generation: 1,
+            cut: "g1-1".into(),
+            automatic: true,
+            requested_by: String::new(),
+            home_dead_for_ms: None,
+            home_heard_unix_ms: None,
+            at_unix_ms: 0,
+        };
+        let manual = withheld_line(&change, &[Withheld::Manual]);
+        assert!(
+            manual.contains("relish volumes failover db -n default"),
+            "{manual}"
+        );
+        let waits = withheld_line(&change, &[Withheld::TargetNotReported("b".into())]);
+        assert!(
+            waits.starts_with("default/db waits to fail over"),
+            "{waits}"
+        );
+        assert!(!waits.contains("relish volumes failover"), "{waits}");
+        for blocked in [
+            vec![Withheld::TargetCannotFence("b".into())],
+            vec![
+                Withheld::Manual,
+                Withheld::TargetReportOverdue {
+                    node: "b".into(),
+                    overdue_secs: 90,
+                },
+            ],
+            vec![Withheld::Manual, Withheld::TargetNotReported("b".into())],
+        ] {
+            let line = withheld_line(&change, &blocked);
+            assert!(line.contains("by itself or by hand"), "{line}");
+            assert!(!line.contains("relish volumes failover"), "{line}");
+        }
     }
 
     /// The leader counts a home's death from its own first sight of it, and
