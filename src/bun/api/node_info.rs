@@ -715,16 +715,16 @@ async fn desired_apps_from_leader(
 }
 
 /// How a leader read names itself in its errors.
-struct LeaderRead {
+pub(super) struct LeaderRead {
     /// `the leader did not answer the {read} read in time`.
-    read: &'static str,
+    pub(super) read: &'static str,
     /// `could not read {what} from the leader`.
-    what: &'static str,
+    pub(super) what: &'static str,
 }
 
 /// GET `path` from the leader's API, marked as forwarded so the leader
 /// never forwards it again, and decode the answer.
-async fn read_from_leader<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_from_leader<T: serde::de::DeserializeOwned>(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     directory: Option<&LeaderDirectory>,

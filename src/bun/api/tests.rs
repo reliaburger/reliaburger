@@ -14261,6 +14261,181 @@ async fn a_node_without_a_council_reports_no_rollouts() {
     assert!(rollouts.is_empty());
 }
 
+/// A node whose council member was never initialised or added, as on every
+/// node past the council's size: its state machine is empty for ever, and
+/// only the gossip `directory` knows the leader. Its router takes `token`.
+async fn worker_outside_the_council(
+    token: crate::sesame::types::ApiToken,
+    leader_api: Option<std::net::SocketAddr>,
+) -> (Router, Arc<crate::council::CouncilNode>) {
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    let worker = Arc::new(
+        crate::council::CouncilNode::new(
+            9,
+            crate::council::types::CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(9, InMemoryRaftRouter::new()),
+            MemLogStore::new(),
+            crate::council::state_machine::CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let (commands, _receiver) = mpsc::channel(4);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = vec![token];
+    let app = router(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(worker.clone()),
+        Some(store),
+        Some("internal".into()),
+        None,
+        None,
+        None,
+        1,
+        None,
+    );
+    let leader = leader_api.map(|api| crate::mustard::message::LeaderHint {
+        node_id: crate::meat::NodeId::new("node-1"),
+        term: 1,
+        recovery_epoch: 0,
+        api_address: api,
+        reporting_address: api,
+    });
+    let (_directory, directory) =
+        tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory {
+            leader,
+            ..Default::default()
+        });
+    let app = app.layer(axum::Extension(LeaderDirectory(directory)));
+    (app, worker)
+}
+
+/// A failover of `default/db` from node-1 to node-2, completed.
+fn a_completed_failover() -> crate::moves::MoveRecord {
+    crate::moves::MoveRecord {
+        id: crate::moves::MoveId(7),
+        replica: crate::moves::Replica {
+            app: crate::meat::AppId::new("db", "default"),
+            ordinal: 0,
+        },
+        source: crate::meat::NodeId::new("node-1"),
+        target: crate::meat::NodeId::new("node-2"),
+        mode: crate::moves::MoveMode::Failover,
+        epoch: 1,
+        spec_fingerprint: String::new(),
+        phase: crate::moves::MovePhase::Completed,
+        carries_volumes: true,
+        volumes: vec!["/data".into()],
+        sized_volumes: false,
+        requested_by: "leader".into(),
+        cause: crate::moves::MoveCause::default(),
+        requested_at_unix_ms: 1_000,
+        changed_at_unix_ms: 2_000,
+        imported_bytes: 0,
+        imported_entries: 0,
+        transfer: None,
+        reason: None,
+        stopped_in: None,
+        failover: None,
+        restore: None,
+    }
+}
+
+/// #3367 review: a node outside the council has no moves of its own, so it
+/// answered an empty list, and a restore asked through it saw no failover
+/// and took the old home's stale archive. The listing is the leader's,
+/// whichever node is asked.
+#[tokio::test]
+async fn a_node_outside_the_council_answers_the_leaders_moves() {
+    let marked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&marked);
+    let leader = Router::new().route(
+        "/v1/moves",
+        axum::routing::get(move |headers: HeaderMap| {
+            seen.store(
+                headers.contains_key(DESIRED_APPS_FORWARDED_HEADER)
+                    && headers.contains_key(LEADER_FORWARDED_HEADER),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            async {
+                Json(crate::moves::MoveListing {
+                    moves: vec![a_completed_failover()],
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, leader).await.unwrap() });
+    let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (app, worker) = worker_outside_the_council(reader, Some(address)).await;
+
+    let (status, reply) = send_bounded(app, "GET", "/v1/moves", &key, "", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let listing: crate::moves::MoveListing = serde_json::from_str(&reply).unwrap();
+    assert_eq!(listing.moves, [a_completed_failover()]);
+    assert!(
+        marked.load(std::sync::atomic::Ordering::SeqCst),
+        "the forward carries both forwarded marks"
+    );
+    worker.shutdown().await.unwrap();
+}
+
+/// #3367 review: with no leader to ask, the moves are unknown, which is not
+/// the same as none. Nor does a node answer from its own state a read that
+/// another node sent it as the leader.
+#[tokio::test]
+async fn the_moves_are_a_503_when_no_leader_can_answer() {
+    let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (app, worker) = worker_outside_the_council(reader, None).await;
+    let (status, reply) = send_bounded(app.clone(), "GET", "/v1/moves", &key, "", &[]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    let (status, reply) = send_bounded(
+        app,
+        "GET",
+        "/v1/moves",
+        &key,
+        "",
+        &[(DESIRED_APPS_FORWARDED_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(reply.contains("named the leader but isn't"), "{reply}");
+    worker.shutdown().await.unwrap();
+}
+
+/// A leader answers its moves itself, and a node with no council has none.
+#[tokio::test]
+async fn a_leader_and_a_standalone_node_answer_the_moves_themselves() {
+    let council = seeded_council("moves-listing").await;
+    for council in [Some(council.clone()), None] {
+        let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+        let (app, shutdown) = setup_with_auth_leases_events_and_council(
+            vec![reader],
+            None,
+            crate::bun::readiness::ReadinessTracker::new(),
+            crate::bun::capabilities::StaticCapabilities::default(),
+            None,
+            None,
+            council,
+        )
+        .await;
+        let (status, reply) = send_bounded(app, "GET", "/v1/moves", &key, "", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let listing: crate::moves::MoveListing = serde_json::from_str(&reply).unwrap();
+        assert!(listing.moves.is_empty(), "{reply}");
+        shutdown.cancel();
+    }
+    council.shutdown().await.unwrap();
+}
+
 /// A follower of a stub leader whose API is `leader`, and an admin's key.
 async fn follower_of_a_stub_leader(
     leader: Router,
