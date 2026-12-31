@@ -593,6 +593,10 @@ release, import it into the candidate and check every app comes up healthy
 the V02 soak (step 4 of [staging a candidate](#staging-a-candidate))
 stays as it is.
 
+From 1.0.0 this section no longer applies: the
+[plan for upgrades across a format change](plans/2026-12-31-plan-upgrades-across-formats.md)
+says what replaces it.
+
 Leader-last upgrade ordering does not make an unknown Raft request safe during
 elections. Qualify the actual old/new binary pair before advertising it as
 supported.
