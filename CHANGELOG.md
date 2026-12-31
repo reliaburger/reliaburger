@@ -11,6 +11,30 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
+## [Unreleased] - 0.4.3
+
+Not released yet: this is what the train carries.
+
+### Upgrading
+
+- Nothing yet.
+
+### Added
+
+- Nothing yet.
+
+### Changed
+
+- Nothing yet.
+
+### Fixed
+
+- Nothing yet.
+
+### Known issues
+
+- Nothing yet.
+
 ## [0.4.2] - 2026-12-31
 
 When a node dies: a standby copy of a one-replica volume app on a second node, with failover onto it when its node dies, losing no more than the app's stated window; restore from the object store onto any node; recovery rehearsals; and `relish inspect` saying what losing each node would do to an app. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.2), [release log](docs/release-log.md#042-when-a-node-dies).
