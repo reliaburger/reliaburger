@@ -1,0 +1,65 @@
+# Crossing workloads, part 2: apps and jobs. @CLUSTER_SECRET@ and
+# @SHOP_SECRET@ are replaced with ENC[AGE:...] values sealed to the old
+# cluster's key and to shop's own key.
+
+# default namespace: two replicas, a health check, ingress, a cluster-key secret
+[app.web]
+image = "ghcr.io/stefanprodan/podinfo@sha256:ec73780a8425f59ea49f5bc8cdff0d598805a224fbaa1f86c67a244f250fa9da"
+port = 9898
+replicas = 2
+memory = "64Mi-128Mi"
+env = { PODINFO_UI_MESSAGE = "crossing", API_TOKEN = "ENC[AGE:LS0tLS1CRUdJTiBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQpZV2RsTFdWdVkzSjVjSFJwYjI0dWIzSm5MM1l4Q2kwK0lGZ3lOVFV4T1NCcVoydHFXV2wwT1VWblZVUlpiRUZWCmR6ZGFLM0IzZUhKRFpISkJRbk56Wm5FMVRXcFJNbkZSVVhnNENtazRaREJaT1VNM2VGa3diR2QwVFhaNVZFWnQKYUhnM0x6RTVTVUpUVWtSM09IZG1lWEZ3YTFadWIyOEtMVDRnZWkxbmNtVmhjMlVnS0c5S1lIUk5TVzRLUTFkUgpiMFZaYUV4M0wxZG1kVXBWYlRJck9VaE5MeXRIWkdsS1dtWTFRelExVjIxdVdIZE1TUzgyWVdwSVVqaHlOMFF2Ck5teGpNM2h3YW1ZdmRrZGFOd3BsUVhkbU9GRUtMUzB0SUhseFVsVTJUVE5UYVV0eWJWQmFkR1pzYmpWR2EySXcKU1RVM1ZFZG5jbWhuVFRaTWFUWnhlbEZFVmtrS05pRlErQ0NEM3RtZWZUL0FPclE5cXdEc0VqTVJ2QU9xR0FLdgpsejdGQkQvSzI5VjVJOGJVdm85djIyc0k0dGtSM3JJRXF5YW5HUT09Ci0tLS0tRU5EIEFHRSBFTkNSWVBURUQgRklMRS0tLS0tCg==]" }
+
+[app.web.health]
+path = "/healthz"
+
+[app.web.ingress]
+host = "web.localhost"
+
+[app.web.placement]
+preferred = ["ssd=true"]
+strategy = "spread"
+
+# default namespace: a single-replica sidecar-free worker, no port
+[app.worker]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "while true; do sleep 30; done"]
+
+# default namespace: a managed volume (new for the 0.4.2 crossing). The
+# export carries the spec, not the data; 0.4.2's resilience assessment then
+# has a volume app to judge
+[app.notes]
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "date >> /data/boots; while true; do sleep 30; done"]
+memory = "16Mi-64Mi"
+
+[[app.notes.volumes]]
+path = "/data"
+
+# shop namespace (own secret key, quota): two replicas, health, pack placement
+[app.api]
+namespace = "shop"
+image = "ghcr.io/stefanprodan/podinfo@sha256:ec73780a8425f59ea49f5bc8cdff0d598805a224fbaa1f86c67a244f250fa9da"
+port = 9898
+replicas = 2
+cpu = "100m-500m"
+memory = "64Mi-128Mi"
+env = { DB_PASSWORD = "ENC[AGE:LS0tLS1CRUdJTiBBR0UgRU5DUllQVEVEIEZJTEUtLS0tLQpZV2RsTFdWdVkzSjVjSFJwYjI0dWIzSm5MM1l4Q2kwK0lGZ3lOVFV4T1NCaFJuaEtPRVUzSzB4eU5EaFVaQ3MxCllreENialJHWTJacWFUWnFhRVV4T0dnM1pHUk9kM0pRWkdrNENtcEhjWFJWYUVablZEWm5hR052VjBWR1JpOVkKTVRKb1RVSlRWMkp0U0hobWJHaExWVU5VZGpOck1HTUtMVDRnZVMxbmNtVmhjMlVLV1VwTlFYQm1aWG8xTUdOTApSV2h4ZWxKR1VHVk9kMEZwU0VSQ01WcEtNelJVVW05RVpFZHBkbVJRU0daS01FcDFOamc1V1c5T1YwRXdORlpFCldWWlhVd3BNUjFZMVpIaDNDaTB0TFNCNlpuWTBhbnBqWWpsV1FtVjVaMHNyYXk5a2VEaG5iRTVGZFU5TFRWZFgKY0VKRFkwVmliV1J5ZDNsUkNucVFUU2N1QTMrQ0prdDFjQjBkSDJBZ0NFYnhGNDB3MFlkbkttOHA5dGtlT1RMSgo1OWl1NGlEQktIMGtEL0FRTjkwL213PT0KLS0tLS1FTkQgQUdFIEVOQ1JZUFRFRCBGSUxFLS0tLS0K]" }
+
+[app.api.health]
+path = "/readyz"
+
+[app.api.placement]
+strategy = "pack"
+
+# batch namespace: a scheduled job (exported) and a one-shot job (left out)
+[job.nightly-report]
+namespace = "batch"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "echo report"]
+schedule = "*/5 * * * *"
+
+[job.hello-once]
+namespace = "batch"
+image = "public.ecr.aws/docker/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028"
+command = ["/bin/sh", "-c", "echo hello"]

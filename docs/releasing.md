@@ -1326,7 +1326,9 @@ candidate, and every app has to come up running and ready
 from published 0.3.6, is the template: its
 [record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-18-v0.4.0-export-import-crossing.md)
 lists every command, and its `workloads/` directory holds the cluster file
-and the apps template. There's no script for it yet; it takes about
+and the apps template. 0.4.2's run, from published 0.4.1, has its own
+[record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-31-v0.4.2-export-import-crossing.md).
+There's no script for it yet; it takes about
 40 minutes by hand, most of it the two quickstarts.
 
 For 0.4.0 to 0.4.1, run the same steps with `RELIABURGER_VERSION=v0.4.0`
