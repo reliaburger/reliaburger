@@ -5723,9 +5723,20 @@ async fn a_namespace_key_not_created_yet_is_a_retryable_503() {
         None,
     );
     let (status, body) = get(app.clone(), "/v1/secret/public-key?namespace=shop").await;
-    let body = String::from_utf8_lossy(&body);
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert!(body.contains("isn't ready yet; retry"), "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["code"],
+        crate::sesame::types::SECRET_KEY_NOT_READY,
+        "{json}"
+    );
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("isn't ready yet; retry"),
+        "{json}"
+    );
 
     let shop = give_namespace_a_key(&council, "shop").await;
     let (status, body) = get(app, "/v1/secret/public-key?namespace=shop").await;
@@ -14291,6 +14302,83 @@ async fn a_follower_forwards_the_rollouts_read_to_the_leader() {
         marked.load(std::sync::atomic::Ordering::SeqCst),
         "the forward carries both forwarded marks"
     );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #3389: a follower that hasn't applied a namespace's commit yet knows
+/// nothing of it, so its own answer would be the 404 for a namespace that
+/// never opted in. It asks the leader instead, as the caller, and passes
+/// the leader's answer on: the key, or the "not ready yet" 503 with its
+/// code, which relish retries.
+#[tokio::test]
+async fn a_follower_asks_the_leader_for_a_namespace_key_it_lacks() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let leader_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader_listener.local_addr().unwrap().port();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let leader = axum::Router::new().route(
+        "/v1/secret/public-key",
+        axum::routing::get(
+            move |headers: HeaderMap,
+                  axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let count = Arc::clone(&count);
+                async move {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert!(headers.contains_key(LEADER_FORWARDED_HEADER));
+                    assert!(headers.contains_key(axum::http::header::AUTHORIZATION));
+                    match query.get("namespace").map(String::as_str) {
+                        Some("shop") => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({
+                                "error": "namespace shop's secret key isn't ready yet; retry",
+                                "code": crate::sesame::types::SECRET_KEY_NOT_READY,
+                            })),
+                        )
+                            .into_response(),
+                        _ => Json(crate::sesame::types::SecretPublicKey {
+                            public_key: "age1teamkey".into(),
+                            generation: 0,
+                        })
+                        .into_response(),
+                    }
+                }
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(leader_listener, leader).await.unwrap() });
+    let (follower, nodes) = follower_of_the_leader_api_on(admin, None, leader_port).await;
+
+    let (status, reply) = send_bounded(
+        follower.clone(),
+        "GET",
+        "/v1/secret/public-key?namespace=shop",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(
+        reply.contains(crate::sesame::types::SECRET_KEY_NOT_READY),
+        "{reply}"
+    );
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/secret/public-key?namespace=team",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply.contains("age1teamkey"), "{reply}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     for node in nodes {
         node.shutdown().await.unwrap();
     }

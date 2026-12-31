@@ -850,7 +850,8 @@ pub struct WtfFinding {
     pub strands: Vec<String>,
 }
 
-/// The finding causing another (#2809).
+// #2809.
+/// The finding causing another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WtfCause {
     /// Its id, e.g. `node-dead`.
@@ -873,9 +874,11 @@ pub enum CauseRelation {
     VolumeHome,
     /// The scheduler hasn't moved it yet.
     AwaitingReplacement,
-    /// An active Smoker fault acts on the app (#2842).
+    // #2842.
+    /// An active Smoker fault acts on the app.
     Fault,
-    /// A forced drain holds its replicas stopped (#656).
+    // #656.
+    /// A forced drain holds its replicas stopped.
     ForcedDrain,
 }
 

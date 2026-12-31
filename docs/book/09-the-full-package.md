@@ -1448,14 +1448,22 @@ grants the lease (#3352)", which tells an operator nothing (#3362).
 `user_text_rule` walks every file under `src/` with `syn`'s `Visit` trait,
 whose default methods descend into every node, so we override only the ones
 that matter. `visit_lit_str` checks each string literal for `(#` and a digit.
-`visit_attribute` does nothing, which skips doc comments: `///` is sugar for a
-`#[doc = "..."]` attribute. `visit_item_mod` and its siblings stop at
+`visit_attribute` reads only `#[error("…")]`, a `thiserror` error's message,
+and so skips doc comments: `///` is sugar for a `#[doc = "..."]` attribute.
+Doc comments on a type that derives `JsonSchema` are the exception, because
+they become the descriptions in `relish agent schema`, which agents read. `visit_item_mod` and its siblings stop at
 anything marked `#[cfg(test)]` or `#[test]`, because a test's failure message
 may cite what it guards. Macro arguments (`diag!`, `format!`, `bail!`) come as
 a raw token stream, so the rule walks the tokens and turns each literal back
 into a string with `syn::Lit::new`. Help text is the other place an operator
 reads our doc comments, so a test in each binary renders every command's
-`--help` and fails on an issue number there too.
+`--help` and fails on an issue number there too. Both use one matcher,
+`cites_an_issue`, which accepts only the shapes we write a citation in
+(`(#3352)`, `, #3284`, `#3284)`) with two or more digits and no letter on
+either side, because our strings also hold `PKCS#8`, `runc#5208`, CSS
+colours and HTML entities. Most files cite issues only in comments, so the
+test reads each file's lines first and parses only those with a citation
+outside a comment: about a second for all of `src/`.
 
 ### Download before you trust, verify before you replace
 

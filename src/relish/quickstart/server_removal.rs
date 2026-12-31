@@ -176,9 +176,10 @@ pub struct MachineRemoval {
     pub found: Vec<String>,
     /// Why it failed, for `failed`.
     pub error: Option<String>,
+    // #2938.
     /// The machine's SSH host key as this computer has it recorded, and
     /// whether this run accepted it (`--accept-new-host-keys`): compare a
-    /// newly accepted one with the machine's console (#2938).
+    /// newly accepted one with the machine's console.
     pub host_key: HostKey,
 }
 

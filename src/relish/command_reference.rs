@@ -281,12 +281,36 @@ fn collect_issue_citations(command: &mut Command, path: &str, found: &mut Vec<St
     }
 }
 
-/// Whether `text` cites an issue: a `#` and a digit that don't follow a
-/// letter or digit, so `(#657)` and `, #366` count and `PKCS#8` doesn't.
-fn cites_an_issue(text: &str) -> bool {
+/// Whether `text` cites an issue the way our code does: a `#` and two or
+/// more digits, no letter or digit after them, written as `(#657)`,
+/// `, #366`, `#3284)` or, at the very start, `#2240:`, with no letter or
+/// digit before the `#`. Those shapes leave out what else puts a `#`
+/// before digits in our strings: another project's issue (`runc#5208`),
+/// `PKCS#8`, a CSS
+/// colour (`color: #444;`, `#0f0`), an HTML entity (`&#39;`) and "step
+/// #2". The help-text tests and the source rule for user-visible strings
+/// (#3362) both use it.
+pub fn cites_an_issue(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
-    chars.windows(2).enumerate().any(|(at, pair)| {
-        pair[0] == '#' && pair[1].is_ascii_digit() && (at == 0 || !chars[at - 1].is_alphanumeric())
+    chars.iter().enumerate().any(|(at, &c)| {
+        if c != '#' {
+            return false;
+        }
+        let digits = chars[at + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        let after = chars.get(at + 1 + digits).copied();
+        if digits < 2 || after.is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        let before = at.checked_sub(1).map(|index| chars[index]);
+        // Another project's issue (`runc#5208`) or `PKCS#8`.
+        if before.is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        let after_comma = at >= 2 && chars[at - 1] == ' ' && chars[at - 2] == ',';
+        before == Some('(') || after_comma || after == Some(')') || (at == 0 && after == Some(':'))
     })
 }
 
@@ -499,6 +523,16 @@ mod tests {
         assert!(cites_an_issue("#2240: takes no value"));
         assert!(!cites_an_issue("private key (PKCS#8 PEM)"));
         assert!(!cites_an_issue("no number #here"));
+        assert!(cites_an_issue("(a rootless node has no such fence, #3284)"));
+        assert!(cites_an_issue("waits (#3352)"));
+        assert!(!cites_an_issue("issue #12 alone"));
+        assert!(!cites_an_issue("color: #444; border: 1px solid #262626"));
+        assert!(!cites_an_issue("&#39;"));
+        assert!(!cites_an_issue("(1.3.0 to 1.3.5, runc#5208)"));
+        assert!(!cites_an_issue("a colour (#0f0)"));
+        assert!(!cites_an_issue("a colour #00ff00"));
+        assert!(!cites_an_issue("step #2 of 3"));
+        assert!(!cites_an_issue("ends with #"));
     }
 
     use super::*;

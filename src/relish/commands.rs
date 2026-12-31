@@ -5559,9 +5559,12 @@ async fn fetch_secret_pubkey(
 }
 
 /// [`fetch_secret_pubkey`], asking again every `poll` for up to `wait`
-/// while the cluster answers 503: a namespace committed a moment ago has
-/// no key yet (#3389). Past the wait the 503's own error is returned, which
-/// says to retry. An empty key is an error: a script must never seal to one.
+/// while the cluster answers the 503 whose code is
+/// [`SECRET_KEY_NOT_READY`](crate::sesame::types::SECRET_KEY_NOT_READY): a
+/// namespace committed a moment ago has no key yet (#3389). Past the wait
+/// that 503's own error is returned, which says to retry. Any other error,
+/// another 503 included, returns at once. An empty key is an error: a
+/// script must never seal to one.
 async fn fetch_secret_pubkey_within(
     client: &BunClient,
     namespace: Option<&str>,
@@ -5578,14 +5581,25 @@ async fn fetch_secret_pubkey_within(
                 });
             }
             Ok(key) => return Ok(key.public_key),
-            Err(RelishError::ApiError { status: 503, .. })
-                if namespace.is_some() && tokio::time::Instant::now() + poll < deadline =>
+            Err(RelishError::ApiError {
+                status: 503,
+                ref body,
+            }) if namespace.is_some()
+                && key_not_ready(body)
+                && tokio::time::Instant::now() + poll < deadline =>
             {
                 tokio::time::sleep(poll).await;
             }
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Whether a 503's body says the namespace's key isn't created yet.
+fn key_not_ready(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|answer| {
+        answer["code"].as_str() == Some(crate::sesame::types::SECRET_KEY_NOT_READY)
+    })
 }
 
 /// Find the `*-security-bootstrap.json` in `dir` and return its cluster-wide
@@ -7678,7 +7692,10 @@ mod tests {
         (format!("http://{address}"), server)
     }
 
-    const NOT_READY: (u16, &str) = (503, "namespace shop's secret key isn't ready yet; retry");
+    const NOT_READY: (u16, &str) = (
+        503,
+        r#"{"error":"namespace shop's secret key isn't ready yet; retry","code":"secret_key_not_ready"}"#,
+    );
 
     /// #3389: a namespace committed a moment ago gets its key from the
     /// leader within seconds; `relish secret pubkey` waits for it.
@@ -7723,6 +7740,26 @@ mod tests {
         );
     }
 
+    /// #3389: only the "not ready" 503 is worth waiting for. Any other 503,
+    /// such as a node with no council, fails at once.
+    #[tokio::test]
+    async fn secret_pubkey_fails_at_once_on_another_503() {
+        let (base, server) = pubkey_server(vec![(503, "no council available")]).await;
+        let client = BunClient::new_with_token(&base, None);
+        let started = std::time::Instant::now();
+        let error = fetch_secret_pubkey_within(
+            &client,
+            Some("shop"),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert!(error.to_string().contains("no council"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
     /// #3389: an empty key is an error, whatever the server's status.
     #[tokio::test]
     async fn secret_pubkey_refuses_an_empty_key() {
@@ -7736,7 +7773,8 @@ mod tests {
         assert!(error.to_string().contains("empty"), "{error}");
     }
 
-    /// #3389: `relish secret encrypt` won't seal to an empty key.
+    /// #3389: `relish secret encrypt` won't seal to an empty key. A guard:
+    /// it refused one before #3389 too, and this keeps it that way.
     #[test]
     fn secret_encrypt_refuses_an_empty_key() {
         let error = secret_encrypt("", "hunter2", OutputFormat::Json).unwrap_err();
