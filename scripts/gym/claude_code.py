@@ -99,6 +99,7 @@ a floor of its cost (`list_cost_floor_usd`) and its output tokens
 null so no total takes a floor for the whole. Any session stopped at the
 time limit has `cost_is_floor` set: it spent more than it reported.
 """
+import datetime
 import json
 import os
 from pathlib import Path
@@ -172,22 +173,29 @@ FLOOR_NOTE = "; a floor: the session ran on after this result until it was stopp
 # past its budget). A session should end when it answers.
 SESSION_SETTINGS = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
 # List prices in US dollars per million tokens, from
-# https://platform.claude.com/docs/en/about-claude/pricing (checked 4
+# https://platform.claude.com/docs/en/about-claude/pricing (checked 31
 # December 2026): input, output, cache reads, and cache writes that live five
 # minutes (1.25 times input) or an hour (twice input). Haiku 5.5's rates are
-# for requests up to 100K input tokens; a longer request costs more, which
-# this doesn't see.
-LIST_PRICES_DATE = "2026-12-04"
+# for requests up to 100K input tokens; LONG_PROMPT has the rest.
+LIST_PRICES_DATE = "2026-12-31"
 LIST_PRICES = {
     "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20,
                         "cache_write_5m": 5.00, "cache_write_1h": 8.00},
-    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.20,
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10,
                           "cache_write_5m": 2.50, "cache_write_1h": 4.00},
     "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01,
                          "cache_write_5m": 0.125, "cache_write_1h": 0.20},
     "claude-fable-5-1": {"input": 10.00, "output": 50.00, "cache_read": 0.25,
                          "cache_write_5m": 12.50, "cache_write_1h": 20.00},
 }
+# Models whose long requests cost more: {model: (prompt tokens, times)}. A
+# request whose whole prompt (fresh, cache-written and cache-read input) is
+# over the first number pays every rate the second number of times. It's per
+# request, so a session's totals alone can't price it (session_list_cost).
+LONG_PROMPT = {"claude-haiku-5-5": (100_000, 5)}
+# How far a cost worked out here may be from the one Claude Code reported and
+# still count as the same: rounding, not a different price.
+SAME_COST = 0.001
 
 NOTE = """
 ## How this session works
@@ -428,6 +436,9 @@ def budget_from(env, model=None):
 def list_cost(model_usage):
     """A session's cost at list price, from Claude Code's per-model token counts.
 
+    Every request is priced as a short one: session_list_cost prices the
+    long requests of a model in LONG_PROMPT.
+
     None when a model has no price in LIST_PRICES or reported no tokens: a
     guess would be worse than no figure.
     """
@@ -453,6 +464,188 @@ def list_cost(model_usage):
     return total
 
 
+def _at(event):
+    """An event's `timestamp` in Unix seconds, or None."""
+    try:
+        return datetime.datetime.fromisoformat(event["timestamp"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _final_outputs(stream):
+    """{message id: output tokens} from the raw stream events, where the
+    session printed them (`--include-partial-messages`)."""
+    found, current = {}, {}
+    for event in stream:
+        if event.get("type") != "stream_event":
+            continue
+        raw, parent = event.get("event") or {}, event.get("parent_tool_use_id")
+        if raw.get("type") == "message_start":
+            current[parent] = (raw.get("message") or {}).get("id")
+        elif raw.get("type") == "message_delta" and current.get(parent):
+            count = (raw.get("usage") or {}).get("output_tokens")
+            if isinstance(count, int):
+                found[current[parent]] = count
+    return found
+
+
+def requests(stream):
+    """The session's API requests in order: [{"id", "model", "at", "usage", ...}].
+
+    `at` is when the request's last block arrived. The input counts are exact.
+    An assistant message's own `output_tokens` is an early count, kept as
+    `output_floor`; the final one is in the raw stream events
+    (`output_source` "reported"). A transcript recorded without those gets the
+    session's total output shared out by how much each request wrote and
+    thought ("estimated"), or the floor when no result gave a total ("floor").
+    """
+    found, thinking = {}, 0
+    for event in stream:
+        if event.get("type") == "system" and event.get("subtype") == "thinking_tokens":
+            thinking += event.get("estimated_tokens_delta") or 0
+            continue
+        message = event.get("message") if event.get("type") == "assistant" else None
+        if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+            continue
+        entry = found.setdefault(message.get("id"), {
+            "id": message.get("id"), "model": message.get("model"), "at": None, "wrote": 0,
+            "usage": {k: 0 for k in REQUEST_TOKENS}})
+        usage = {**message["usage"], "cache_write_1h":
+                 (message["usage"].get("cache_creation") or {}).get("ephemeral_1h_input_tokens")}
+        for key in REQUEST_TOKENS:
+            entry["usage"][key] = max(entry["usage"][key], usage.get(key) or 0)
+        entry["at"] = _at(event) or entry["at"]
+        entry["wrote"] += thinking
+        thinking = 0
+        for block in message.get("content") or []:
+            if isinstance(block, dict) and block.get("type") != "thinking":
+                # About three characters a token, and a block's own framing.
+                text = block.get("text") or json.dumps(block.get("input") or "")
+                entry["wrote"] += len(text) / 3 + 25
+    final = _final_outputs(stream)
+    results = [e for e in stream if e.get("type") == "result"]
+    totals = (results[-1].get("modelUsage") or {}) if results else {}
+    ordered = list(found.values())
+    for entry in ordered:
+        entry["output_floor"] = entry["usage"]["output_tokens"]
+        total = (totals.get(entry["model"]) or {}).get("outputTokens")
+        wrote = sum(e["wrote"] for e in ordered if e["model"] == entry["model"])
+        if entry["id"] in final:
+            entry["usage"]["output_tokens"] = final[entry["id"]]
+            entry["output_source"] = "reported"
+        elif total is not None and wrote:
+            entry["usage"]["output_tokens"] = total * entry["wrote"] / wrote
+            entry["output_source"] = "estimated"
+        else:
+            entry["output_source"] = "floor"
+    return ordered
+
+
+def request_cost(request, output=None):
+    """One request at list price, with `output` tokens if given; None for a model with no price."""
+    prices = LIST_PRICES.get(request["model"])
+    if prices is None:
+        return None
+    usage = request["usage"]
+    hour = usage["cache_write_1h"]
+    prompt = (usage["input_tokens"] + usage["cache_creation_input_tokens"]
+              + usage["cache_read_input_tokens"])
+    limit, times = LONG_PROMPT.get(request["model"], (None, 1))
+    return (times if limit is not None and prompt > limit else 1) * (
+        usage["input_tokens"] * prices["input"]
+        + usage["cache_read_input_tokens"] * prices["cache_read"]
+        + (usage["cache_creation_input_tokens"] - hour) * prices["cache_write_5m"]
+        + hour * prices["cache_write_1h"]
+        + (usage["output_tokens"] if output is None else output) * prices["output"]
+    ) / 1_000_000
+
+
+def _long_prompt_cost(model, usage, found):
+    """(low, high) in dollars for a model whose long requests cost more, or
+    None when `found`, its requests, don't add up to the session's `usage`."""
+    for key, name in TOKEN_FIELDS[:3]:
+        if sum(r["usage"][key] for r in found) != (usage.get(name) or 0):
+            return None
+    total = usage.get("outputTokens") or 0
+    if (all(r["output_source"] == "reported" for r in found)
+            and sum(r["usage"]["output_tokens"] for r in found) == total):
+        cost = sum(request_cost(r) for r in found)
+        return cost, cost
+    # Only the split of the output between long and short requests is
+    # unknown: each request wrote at least its early count.
+    base = sum(request_cost(r, output=r["output_floor"]) for r in found)
+    spare = max(0, total - sum(r["output_floor"] for r in found)) / 1_000_000
+    limit, times = LONG_PROMPT[model]
+    rate = LIST_PRICES[model]["output"]
+    long = [sum(r["usage"][k] for k, _ in TOKEN_FIELDS[:3]) > limit for r in found]
+    return (base + spare * rate * (times if all(long) else 1),
+            base + spare * rate * (times if any(long) else 1))
+
+
+def session_list_cost(stream):
+    """A finished session's cost at list price, and whether it's what Claude Code said.
+
+    `usd` is the cost when the tokens settle it. A model whose long requests
+    cost more (LONG_PROMPT) needs each request's own output, which a
+    transcript recorded without partial messages doesn't hold: then `usd` is
+    None and `range_usd` holds the least and the most it can have been.
+    `matches_reported` compares either with `total_cost_usd`; None when there
+    is nothing to compare.
+    """
+    nothing = {"usd": None, "range_usd": None, "matches_reported": None}
+    ends = [index for index, event in enumerate(stream) if event.get("type") == "result"]
+    # Up to the last result: a session stopped later asked for more since.
+    stream = stream[:ends[-1] + 1] if ends else []
+    model_usage = (stream[-1].get("modelUsage") or {}) if stream else {}
+    if list_cost(model_usage) is None:
+        return nothing
+    asked = requests(stream)
+    low = high = 0.0
+    for model, usage in model_usage.items():
+        if model in LONG_PROMPT:
+            costs = _long_prompt_cost(model, usage, [r for r in asked if r["model"] == model])
+            if costs is None:
+                return nothing
+        else:
+            costs = (list_cost({model: usage}),) * 2
+        low, high = low + costs[0], high + costs[1]
+    reported = stream[-1].get("total_cost_usd")
+    matches = None
+    if isinstance(reported, (int, float)):
+        matches = low * (1 - SAME_COST) <= reported <= high * (1 + SAME_COST)
+    if high - low <= high * SAME_COST:
+        return {"usd": high, "range_usd": None, "matches_reported": matches}
+    return {"usd": None, "range_usd": [low, high], "matches_reported": matches}
+
+
+def transcript_cost_floor(stream):
+    """The least a session with no result can have cost: each request at its
+    own rate, with its early output count. None without a price for a model."""
+    costs = [request_cost(r, output=r["output_floor"]) for r in requests(stream)]
+    return sum(costs) if costs and None not in costs else None
+
+
+# The raw stream events kept in a run's transcript: a message's id and its
+# final token counts. The rest repeat the messages a few characters at a time.
+KEPT_STREAM_EVENTS = ("message_start", "message_delta")
+
+
+def kept_transcript(stdout):
+    """`stdout` without the partial messages' text deltas."""
+    kept = []
+    for line in stdout.splitlines(keepends=True):
+        if '"stream_event"' in line:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                event = {}
+            if (event.get("type") == "stream_event"
+                    and (event.get("event") or {}).get("type") not in KEPT_STREAM_EVENTS):
+                continue
+        kept.append(line)
+    return "".join(kept)
+
+
 def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, platform="reliaburger",
                 mcp_config=None, tools="Bash,Skill", allowed=None, disallowed=None,
                 effort=None, max_turns=None, answer_fields=(), k8s_tools=None):
@@ -470,7 +663,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
     if platform == "k8s":
         argv = [
             claude, "-p",
-            "--output-format", "stream-json", "--verbose",
+            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             "--no-session-persistence",
             "--setting-sources", "",
             "--strict-mcp-config",
@@ -485,7 +678,7 @@ def claude_argv(claude, model=None, budget=DEFAULT_BUDGET_USD, plugin=PLUGIN, pl
         return _with_options(argv, effort, max_turns, model)
     argv = [
         claude, "-p",
-        "--output-format", "stream-json", "--verbose",
+        "--output-format", "stream-json", "--verbose", "--include-partial-messages",
         "--no-session-persistence",
         "--setting-sources", "",
         "--strict-mcp-config",
@@ -583,6 +776,9 @@ TOKEN_FIELDS = (
     ("cache_read_input_tokens", "cacheReadInputTokens"),
     ("output_tokens", "outputTokens"),
 )
+# What `requests` counts for each request: those, and the part of the cache
+# writes that lives an hour.
+REQUEST_TOKENS = (*(key for key, _ in TOKEN_FIELDS), "cache_write_1h")
 
 
 def session_usage(stream):
@@ -676,6 +872,7 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
     # Exact figures, as opposed to the transcript's floors.
     exact = usage_source != "transcript"
     model_usage = result.get("modelUsage") if results else transcript_model_usage(stream)
+    listed = session_list_cost(stream)
     # Each result counts the turns of its own stretch.
     turns = [e["num_turns"] for e in results if isinstance(e.get("num_turns"), int)]
     # Input is fresh, cache-written and cache-read tokens together: the
@@ -708,8 +905,11 @@ def meta_from(stream, version, started, seconds, argv, timed_out, platform="reli
         # From the transcript, only a floor: kept apart, so a total that
         # adds the runs' list costs up says "not reported" rather than
         # passing a floor off as the whole.
-        "list_cost_usd": list_cost(model_usage) if exact else None,
-        "list_cost_floor_usd": list_cost(model_usage) if not exact else None,
+        "list_cost_usd": listed["usd"],
+        # Set instead when only a range is known (session_list_cost).
+        "list_cost_range_usd": listed["range_usd"],
+        "cost_matches_list": listed["matches_reported"],
+        "list_cost_floor_usd": transcript_cost_floor(stream) if not exact else None,
         "usage_source": usage_source,
         "list_prices_date": LIST_PRICES_DATE,
         "prompt_tokens": prompt_tokens if usage else None,
@@ -775,6 +975,7 @@ def main():
         session.kill()
         stdout, stderr = session.communicate()
     seconds = time.monotonic() - clock
+    stdout = kept_transcript(stdout)
     sys.stdout.write(stdout)
     sys.stderr.write(stderr)
 

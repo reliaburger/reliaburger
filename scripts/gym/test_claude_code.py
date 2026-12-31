@@ -474,6 +474,108 @@ class ListPrice(unittest.TestCase):
         self.assertAlmostEqual(claude_code.list_cost({"claude-opus-5-5": usage}), 0.0805172, places=5)
 
 
+def assistant(message_id, at, model="claude-haiku-5-5", output=1, content=(), read=0, fresh=10,
+              written=0):
+    """One assistant event as Claude Code prints it, its output counted early."""
+    return {"type": "assistant", "timestamp": at, "message": {
+        "id": message_id, "model": model, "content": list(content),
+        "usage": {"input_tokens": fresh, "cache_read_input_tokens": read,
+                  "cache_creation_input_tokens": written, "output_tokens": output,
+                  "cache_creation": {"ephemeral_5m_input_tokens": written,
+                                     "ephemeral_1h_input_tokens": 0}}}}
+
+
+def partial(message_id, output):
+    """The two raw stream events that carry a message's id and its final output count."""
+    return [{"type": "stream_event", "event": {"type": "message_start",
+                                               "message": {"id": message_id}}},
+            {"type": "stream_event", "event": {"type": "message_delta",
+                                               "usage": {"output_tokens": output}}}]
+
+
+def haiku_result(output, cost, fresh=20, read=200_000):
+    return {"type": "result", "subtype": "success", "total_cost_usd": cost, "num_turns": 2,
+            "modelUsage": {"claude-haiku-5-5": {
+                "inputTokens": fresh, "outputTokens": output, "cacheReadInputTokens": read,
+                "cacheCreationInputTokens": 0}}}
+
+
+class PerRequestPrices(unittest.TestCase):
+    """The gap between the list-price column and Claude Code's figure (#3379):
+    Sonnet's cache reads were priced at twice their rate, and a Haiku request
+    over 100,000 prompt tokens costs five times as much on every token."""
+
+    # One request of 50,010 prompt tokens and one of 150,010.
+    STREAM = [assistant("a", "2026-12-13T03:00:00.000Z", read=50_000),
+              assistant("b", "2026-12-13T03:00:10.000Z", read=150_000)]
+    # Request a at the base rate, b at five times it, with 1,000 and 2,000 output.
+    INPUT = (10 * 0.10 + 50_000 * 0.01 + 5 * (10 * 0.10 + 150_000 * 0.01)) / 1e6
+    COST = INPUT + (1000 * 0.50 + 2000 * 2.50) / 1e6
+
+    def test_sonnets_cache_reads_cost_a_twentieth_of_its_input(self):
+        usage = {"claude-sonnet-5-5": {"inputTokens": 0, "outputTokens": 0,
+                                       "cacheReadInputTokens": 1_000_000}}
+        self.assertAlmostEqual(claude_code.list_cost(usage), 0.10)
+
+    def test_a_long_haiku_request_is_priced_at_its_own_rate(self):
+        stream = [*partial("a", 1000), self.STREAM[0], *partial("b", 2000), self.STREAM[1],
+                  haiku_result(3000, self.COST)]
+        priced = claude_code.session_list_cost(stream)
+        self.assertAlmostEqual(priced["usd"], self.COST)
+        self.assertTrue(priced["matches_reported"])
+
+    def test_without_each_requests_output_the_cost_is_a_range_not_a_guess(self):
+        # A recorded session: the messages' own output counts are early ones.
+        priced = claude_code.session_list_cost([*self.STREAM, haiku_result(3000, self.COST)])
+        self.assertIsNone(priced["usd"])
+        low, high = priced["range_usd"]
+        self.assertAlmostEqual(low, self.INPUT + (2999 * 0.50 + 1 * 2.50) / 1e6)
+        self.assertAlmostEqual(high, self.INPUT + (1 * 0.50 + 2999 * 2.50) / 1e6)
+        self.assertTrue(priced["matches_reported"])
+
+    def test_a_reported_cost_outside_the_range_doesnt_match(self):
+        priced = claude_code.session_list_cost([*self.STREAM, haiku_result(3000, 1.0)])
+        self.assertFalse(priced["matches_reported"])
+
+    def test_a_session_of_short_haiku_requests_has_one_exact_cost(self):
+        cost = (10 * 0.10 + 50_000 * 0.01 + 3000 * 0.50) / 1e6
+        priced = claude_code.session_list_cost(
+            [self.STREAM[0], haiku_result(3000, cost, fresh=10, read=50_000)])
+        self.assertAlmostEqual(priced["usd"], cost)
+        self.assertTrue(priced["matches_reported"])
+
+    def test_requests_that_dont_add_up_to_the_session_give_no_figure(self):
+        # A request the transcript doesn't show could have been a long one.
+        priced = claude_code.session_list_cost(
+            [self.STREAM[1], haiku_result(3000, self.COST)])
+        self.assertIsNone(priced["usd"])
+        self.assertIsNone(priced["range_usd"])
+
+    def test_each_requests_output_is_estimated_only_when_it_wasnt_printed(self):
+        text = [{"type": "text", "text": "x" * 300}]
+        stream = [assistant("a", "2026-12-13T03:00:00Z", content=text),
+                  assistant("b", "2026-12-13T03:00:10Z", content=[*text, *text, *text]),
+                  haiku_result(1000, 0.1)]
+        found = claude_code.requests(stream)
+        self.assertEqual({r["output_source"] for r in found}, {"estimated"})
+        self.assertAlmostEqual(sum(r["usage"]["output_tokens"] for r in found), 1000)
+        self.assertGreater(found[1]["usage"]["output_tokens"], found[0]["usage"]["output_tokens"])
+        exact = claude_code.requests([*partial("a", 400), *partial("b", 600), *stream])
+        self.assertEqual([(r["output_source"], r["usage"]["output_tokens"]) for r in exact],
+                         [("reported", 400), ("reported", 600)])
+
+    def test_the_session_prints_each_requests_final_output(self):
+        for platform in ("reliaburger", "k8s"):
+            argv = claude_code.claude_argv("claude", platform=platform, mcp_config="x")
+            self.assertIn("--include-partial-messages", argv)
+
+    def test_the_kept_transcript_drops_the_text_deltas(self):
+        delta = json.dumps({"type": "stream_event", "event": {"type": "content_block_delta"}})
+        counts = [json.dumps(e) for e in partial("a", 5)]
+        kept = claude_code.kept_transcript("\n".join([counts[0], delta, "plain", counts[1]]) + "\n")
+        self.assertEqual(kept, "\n".join([counts[0], "plain", counts[1]]) + "\n")
+
+
 FAKE_MCP_SERVER = '''
 import json, sys
 for line in sys.stdin:
