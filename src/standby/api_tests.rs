@@ -722,6 +722,41 @@ async fn the_leader_never_fails_over_onto_a_node_that_cannot_fence() {
     assert!(!round_after_silence("lr-home-7", "lr-standby-4", 1_000, refuses, async |_| {}).await);
 }
 
+/// #3363: a leader that has just taken over hasn't heard the standby's
+/// capabilities yet. It waits for them, says so without advising a
+/// failover by hand, and fails over by itself once the report arrives.
+#[tokio::test]
+async fn a_fresh_leader_waits_for_the_standbys_report_and_never_advises_a_failover_by_hand() {
+    use crate::mustard::state::NodeState;
+    let (home, standby) = ("lr-home-8", "lr-standby-8");
+    let council = council_with_standby(home, standby).await;
+    record_cut(&council, standby, 3, now_ms() - 1_000).await;
+    // A fresh leader: nothing noted, nothing heard.
+    let mut watch = crate::bun::failover::HomeWatch::default();
+    let home_dead = [
+        member(home, NodeState::Dead),
+        member(standby, NodeState::Alive),
+    ];
+    let unheard = std::collections::HashMap::new();
+    for _ in 0..2 {
+        crate::bun::failover::leader_round(&council, &home_dead, &unheard, &quick(), &mut watch)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    let replica = crate::moves::Replica {
+        app: db(),
+        ordinal: 0,
+    };
+    assert_eq!(council.desired_state().await.moves.epoch(&replica), 0);
+    let said = watch.noted(&db().to_string()).unwrap().to_string();
+    assert!(said.contains("hasn't reported yet"), "{said}");
+    assert!(!said.contains("relish volumes failover"), "{said}");
+    // The report arrives: the next round fails over by itself.
+    let heard: std::collections::HashMap<NodeId, bool> = [(NodeId::new(standby), true)].into();
+    crate::bun::failover::leader_round(&council, &home_dead, &heard, &quick(), &mut watch).await;
+    assert_eq!(council.desired_state().await.moves.epoch(&replica), 1);
+}
+
 /// Gossip's roster as a node's API holds it.
 async fn roster(
     members: &[(&str, crate::mustard::state::NodeState)],
@@ -799,7 +834,8 @@ async fn a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead() {
         ("fo-standby-2", NodeState::Alive),
     ])
     .await;
-    // A standby that hasn't said it can fence: refused (re-check of #3292).
+    // A standby that hasn't reported whether it can fence: refused, as a
+    // wait (re-check of #3292, #3363).
     let unfenced = node_api_with(&council, "fo-leader-2", dir.path().to_path_buf(), {
         let roster = roster.clone();
         move |router| {
@@ -811,7 +847,10 @@ async fn a_failover_by_hand_waits_out_the_lease_and_needs_the_home_dead() {
     .await;
     let (status, body) = ask(unfenced).await;
     assert_eq!(status, 409, "{body}");
-    assert!(body.contains("hasn't said it can stop"), "{body}");
+    assert!(
+        body.contains("hasn't reported to this leader yet"),
+        "{body}"
+    );
     let leader = node_api_full(
         &council,
         "fo-leader-2",

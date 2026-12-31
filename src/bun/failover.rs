@@ -85,6 +85,11 @@ impl HomeWatch {
         self.noted.clear();
     }
 
+    /// What this leader last logged about `key`.
+    pub fn noted(&self, key: &str) -> Option<&str> {
+        self.noted.get(key).map(String::as_str)
+    }
+
     /// Log `line` about `key`, unless it's what was logged about it last.
     pub fn note(&mut self, key: &str, line: &str) {
         if self.noted.get(key).map(String::as_str) != Some(line) {
@@ -268,6 +273,22 @@ pub async fn run_failover_leader(
     }
 }
 
+/// What the leader logs about `change` when it holds it back for `why`.
+/// Only a reason an operator can act on names the failover by hand: a
+/// standby's node this leader hasn't heard from yet reports within seconds,
+/// and advising a failover by hand then would race the leader's own
+/// (#3363).
+pub fn withheld_line(change: &FailoverChange, why: &crate::standby::failover::Withheld) -> String {
+    if why.waits_for_report() {
+        return format!("{} waits to fail over: {why}", change.app);
+    }
+    format!(
+        "{} won't fail over by itself: {why}; once you know {} is off, \
+         `relish volumes failover {} -n {} --yes`",
+        change.app, change.from, change.app.name, change.app.namespace
+    )
+}
+
 /// One round, once this node has proved it leads.
 pub async fn leader_round(
     council: &CouncilNode,
@@ -335,14 +356,7 @@ pub async fn leader_round(
                     heard,
                     fences.get(&change.to).copied(),
                 ) {
-                    watch.note(
-                        &change.app.to_string(),
-                        &format!(
-                            "{} won't fail over by itself: {why}; once you know {} is off, \
-                             `relish volumes failover {} -n {} --yes`",
-                            change.app, change.from, change.app.name, change.app.namespace
-                        ),
-                    );
+                    watch.note(&change.app.to_string(), &withheld_line(&change, &why));
                     continue;
                 }
             }

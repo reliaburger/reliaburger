@@ -1394,6 +1394,14 @@ held for a minute: `standby_stale` (the age ratio above 1),
 `standby_seeding_slow` (the seeding ratio above 1), `standby_lost` and
 `standby_new_volume` (see `observability`).
 
+A series the node stops writing ends with one sample of 0: after a failover
+the old home, back on the network, is no longer the app's home, and its
+`standby_stale` (it went on counting the age while it was cut off) resolves
+at its next evaluation, within 30 seconds, rather than firing on for minutes
+(and showing in `relish wtf` as `alerts-firing`) while `relish inspect` shows
+a fresh copy
+([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
+
 `relish wtf` also warns, as `volume-unprotected`, about every app that runs
 one replica with a managed volume, has no `[standby]`, and whose node's
 snapshot schedule uploads no archives (`[storage.snapshots] interval_secs`

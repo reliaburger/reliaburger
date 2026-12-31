@@ -1273,6 +1273,16 @@ is down, in `relish wtf` (`failover-withheld`), when:
   know what leases the lost council granted, so it fails nothing over for
   the lease and its margin.
 
+A leader that has just taken over hears each node's capability report
+afresh, within a few seconds. Until the standby's node has reported, the
+leader waits and says so in its log (`failover: default/db waits to fail
+over: node-2 hasn't reported yet whether it can stop the app ...`), with no
+command in the line: that's not a failover left to you, and the leader fails
+the app over by itself once the report arrives
+([#3363](https://github.com/reliaburger/reliaburger/issues/3363)). A
+failover by hand onto that node is refused until then, with "try again
+shortly".
+
 The failover is one council entry: the app moves to the standby at a new
 ownership epoch, a move record in `failover` mode records it (`relish move
 status` lists it, and it ends `completed` once the app runs healthy there),

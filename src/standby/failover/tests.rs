@@ -638,12 +638,15 @@ fn a_planned_downtime_waits_rather_than_fail_over() {
 fn the_leader_fails_over_only_onto_a_node_that_fences_and_never_a_manual_app() {
     let state = current();
     let change = candidates(&state, true).remove(0);
-    for fences in [None, Some(false)] {
-        assert_eq!(
-            withheld(&state, &change, fresh_heard(), fences),
-            Some(Withheld::TargetCannotFence("b".into()))
-        );
-    }
+    assert_eq!(
+        withheld(&state, &change, fresh_heard(), Some(false)),
+        Some(Withheld::TargetCannotFence("b".into()))
+    );
+    // #3363: no report yet holds the failover back too, but as a wait.
+    assert_eq!(
+        withheld(&state, &change, fresh_heard(), None),
+        Some(Withheld::TargetNotReported("b".into()))
+    );
     let mut manual_app = current();
     manual_app
         .apps
@@ -658,6 +661,27 @@ fn the_leader_fails_over_only_onto_a_node_that_fences_and_never_a_manual_app() {
         withheld(&manual_app, &change, fresh_heard(), Some(true)),
         Some(Withheld::Manual)
     );
+}
+
+/// #3363: a leader that hasn't heard the standby's node yet waits for its
+/// report and says so; only a node that says it can't fence, or a reason
+/// the report won't change, is an operator's to act on.
+#[test]
+fn a_standby_not_heard_from_yet_is_a_wait_not_a_refusal() {
+    let state = current();
+    let change = candidates(&state, true).remove(0);
+    let waiting = withheld(&state, &change, fresh_heard(), None).unwrap();
+    assert!(waiting.waits_for_report());
+    let said = waiting.to_string();
+    assert!(said.contains("hasn't reported yet"), "{said}");
+    assert!(!said.contains("hasn't said it can"), "{said}");
+    let refused = withheld(&state, &change, fresh_heard(), Some(false)).unwrap();
+    assert!(!refused.waits_for_report());
+    assert!(
+        refused.to_string().contains("b can't stop the app"),
+        "{refused}"
+    );
+    assert!(!Withheld::Manual.waits_for_report());
 }
 
 /// `current()` after a planned move of `db` from `a` to `c` was cancelled:

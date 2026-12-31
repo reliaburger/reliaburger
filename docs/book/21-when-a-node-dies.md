@@ -1331,6 +1331,30 @@ whole volume, and holding it to the window alone would flag every large
 one. `relish wtf` uses the same deadline for `standby-seeding-slow`, so the
 two never disagree about what's slow.
 
+The exit tests of 0.4.2 found the opposite flaw: an alert that wouldn't
+stop ([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
+After a home was cut off and its apps failed over, `relish wtf` went on
+reporting `standby_stale` for both of them for five to ten minutes, while
+`relish inspect` showed copies a few seconds old. Both were right about
+different things. `inspect` reads the leader's record of the new home's
+standby. The alert was on the *old* home: cut off, it had gone on writing a
+ratio that grew past 1, which is the point of computing the age as it's
+read. Back on the network, the leader told it it was no longer the home, so
+it stopped writing the series. But the alert evaluator doesn't resolve a
+firing alert just because its series goes quiet: one missed collection
+shouldn't resolve an alert, so it waits ten evaluations with no reading,
+five minutes at the default 30 seconds (#2387), and the last stale sample
+still counts as a reading for 90 seconds before that.
+
+The fix is in the gauge, not the evaluator. `samples_after` remembers which
+alerted series it wrote last time, and for each one it no longer writes,
+it writes a single 0. The evaluator sees an in-range reading from that same
+series and resolves the alert at its next evaluation, and the series then
+ends as before. It applies to every series a rule reads, so a standby that
+goes from current to seeding ends its age ratio the same way. The age in
+seconds, which no rule reads, just stops: a 0 there would read as a copy
+taken this instant.
+
 `relish wtf` gains a finding that isn't about standbys at all, but about
 apps without one. The whitepaper has promised since 0.1.0 that a volume app
 isn't lost with its node, and until now nothing said when that promise
@@ -1459,6 +1483,10 @@ isn't a copy of it.
   the note under `relish apps`.
 - `standby_stale_fires_past_the_window_and_clears_after_a_new_copy` runs
   the alert rule against a ratio that crosses 1 and comes back.
+- `a_series_the_home_stops_writing_ends_on_zero_once` and
+  `the_old_homes_stale_alert_resolves_once_it_isnt_the_home` are #3364's: a
+  series the home stops writing ends on one 0, and the old home's firing
+  `standby_stale` resolves at the next evaluation, not five minutes later.
 - `the_leader_refuses_a_standby_by_what_the_nodes_report` applies a standby
   app through a real leader's API, once with no Btrfs node and once with one.
 - `copies_stay_until_another_node_holds_a_recorded_whole_cut` checks what
@@ -1941,6 +1969,47 @@ its moves, failover included: the failover's order used to outlive it, so a
 new app of the same name landing on the failover's target would have been
 handed the old app's copy as its volume.
 
+### What the exit test found
+
+The 0.4.2 exit test cut the power of a home that was also the leader. Seconds
+later the new leader logged that the app "won't fail over by itself" because
+the standby's node "hasn't said it can stop the app", and told the operator
+to run `relish volumes failover` once they knew the home was off. Two
+minutes later it failed the app over by itself, as it should have
+([#3363](https://github.com/reliaburger/reliaburger/issues/3363)).
+
+It's the same mistake the standby's placement made (["Where the standby
+goes"](#where-the-standby-goes)), one layer up. A new leader hears each
+node's capability report afresh, and the aggregator drops every report from
+an earlier leadership epoch, so for the first few seconds of a term every
+node's `writer_lease` answer is missing. The failover loop already had it as
+an `Option<bool>`, but `withheld_all` checked `target_fences != Some(true)`,
+which folds `None` into `Some(false)`. The check now matches all three:
+
+```rust
+match target_fences {
+    Some(true) => {}
+    Some(false) => reasons.push(Withheld::TargetCannotFence(change.to.0.clone())),
+    None => reasons.push(Withheld::TargetNotReported(change.to.0.clone())),
+}
+```
+
+Both still hold the failover back, so nothing fails over onto a node that
+might not be able to fence. What changes is what the leader says.
+`Withheld::waits_for_report` is true only for the new variant, and
+`withheld_line` in `bun::failover` builds the log line from it: a wait for a
+report reads "default/ex-db waits to fail over: lab-2 hasn't reported yet
+whether it can stop the app ...", with no command in it. Advice to fail
+over by hand is for a reason an operator can act on, and a report due in
+seconds isn't one; acting on it would race the leader's own failover. The
+manual path makes the same split: `relish volumes failover` onto a node the
+leader hasn't heard from yet is refused with "try again shortly", not with
+the "can't stop the app" a rootless node gets.
+
+`match` is the reason this is hard to get wrong a third time: with no `_`
+arm, adding the variant made the compiler list every place that has to say
+something about it.
+
 ### What the tests check
 
 - `a_failover_activates_the_standbys_cut_in_one_entry` and its refusals
@@ -1969,6 +2038,12 @@ handed the old app's copy as its volume.
   leader's round against gossip states, and
   `a_failover_by_hand_needs_the_operators_word_and_a_whole_cut` the manual
   path, down to the old home's renewal being refused.
+- `a_fresh_leader_waits_for_the_standbys_report_and_never_advises_a_failover_by_hand`
+  runs two rounds of a new leader that has no capability reports, checks it
+  wrote nothing and logged a wait with no command in it, then hands it the
+  report and checks the next round fails over;
+  `a_standby_not_heard_from_yet_is_a_wait_not_a_refusal` checks the two
+  variants' words.
 - `standby::activate`'s tests crash it after each step with plain
   directories, and `a_pruned_cut_gives_way_to_a_newer_one_of_the_same_volume`
   checks the fallback and its refusal of another volume's cut, and `btrfs_failover_activates_the_received_cut_and_sends_back_against_it`

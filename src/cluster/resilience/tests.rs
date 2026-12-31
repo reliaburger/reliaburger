@@ -1279,10 +1279,7 @@ fn a_standby_that_cant_fence_leaves_the_app_waiting() {
     cluster.settled_db(STANDBY_DB, "n1", "n2");
     let reasons = waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1"));
     assert_eq!(reasons.len(), 1, "{reasons:?}");
-    assert!(
-        reasons[0].contains("n2 hasn't said it can stop the app"),
-        "{reasons:?}"
-    );
+    assert!(reasons[0].contains("n2 can't stop the app"), "{reasons:?}");
 }
 
 /// #3305: the leader fails over only onto a standby gossip says is alive.
@@ -1422,10 +1419,7 @@ fn every_reason_the_standby_doesnt_take_over_is_named() {
     assert_eq!(reasons.len(), 3, "{reasons:?}");
     assert!(reasons[0].contains("failover = \"manual\""), "{reasons:?}");
     assert!(reasons[1].contains("past its max_loss"), "{reasons:?}");
-    assert!(
-        reasons[2].contains("hasn't said it can stop the app"),
-        "{reasons:?}"
-    );
+    assert!(reasons[2].contains("can't stop the app"), "{reasons:?}");
 }
 
 /// #3305: a volume app with no standby still waits for its home, and says

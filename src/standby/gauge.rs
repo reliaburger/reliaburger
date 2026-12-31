@@ -25,8 +25,15 @@
 //! the collector reads them (review of #3288), so a home that stops
 //! hearing the leader keeps reporting a copy that grows older, rather than
 //! the age it last heard of.
+//!
+//! A series an alert reads that the home stops writing (it isn't the home
+//! any more after a failover, or its standby went from current to seeding)
+//! gets one last sample of 0 (#3364). Without it, the alert would fire on
+//! for minutes after the leader's record shows a fresh copy: the evaluator
+//! keeps a firing alert through ten evaluations with no reading, so that
+//! one missed collection can't resolve it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use super::node::HomeStandby;
@@ -106,6 +113,39 @@ pub fn samples_for(homes: &[HomeStandby], now_unix_ms: u64) -> Vec<(MetricKey, f
     samples
 }
 
+/// The series an alert rule reads: the ones that end on a 0 when the home
+/// stops writing them.
+const ALERTED: [&str; 4] = [RATIO_METRIC, SEEDING_METRIC, LOST_METRIC, NEW_VOLUME_METRIC];
+
+/// The samples for `homes` at `now_unix_ms`, plus a 0 for each alerted
+/// series in `written` (what the last call wrote) that isn't written now,
+/// and the alerted series written this time, for the next call (#3364).
+pub fn samples_after(
+    written: &HashSet<MetricKey>,
+    homes: &[HomeStandby],
+    now_unix_ms: u64,
+) -> (Vec<(MetricKey, f64)>, HashSet<MetricKey>) {
+    let mut samples = samples_for(homes, now_unix_ms);
+    let now: HashSet<MetricKey> = samples
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| ALERTED.contains(&key.name.0.as_str()))
+        .cloned()
+        .collect();
+    samples.extend(written.difference(&now).map(|ended| (ended.clone(), 0.0)));
+    (samples, now)
+}
+
+static WRITTEN: LazyLock<Mutex<BTreeMap<String, HashSet<MetricKey>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+// As `homes()`: a short swap, never held across an `.await`.
+fn written() -> std::sync::MutexGuard<'static, BTreeMap<String, HashSet<MetricKey>>> {
+    WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Store what the leader last said of the standbys `node` is the home of.
 pub fn record(node: &str, current: &[HomeStandby]) {
     homes().insert(node.to_string(), current.to_vec());
@@ -114,7 +154,14 @@ pub fn record(node: &str, current: &[HomeStandby]) {
 /// What `node` writes on its collection tick, computed now.
 pub fn samples(node: &str) -> Vec<CollectedMetric> {
     let current = homes().get(node).cloned().unwrap_or_default();
-    samples_for(&current, now_unix_ms())
+    let mut written = written();
+    let before = written.remove(node).unwrap_or_default();
+    let (samples, now) = samples_after(&before, &current, now_unix_ms());
+    if !now.is_empty() {
+        written.insert(node.to_string(), now);
+    }
+    drop(written);
+    samples
         .into_iter()
         .map(|(key, value)| CollectedMetric { key, value })
         .collect()
@@ -192,6 +239,66 @@ mod tests {
         );
     }
 
+    /// #3364: a series the home stops writing (it isn't the home any more
+    /// after a failover, or its standby went back to seeding) ends on a
+    /// zero, once, so the alert on it resolves at the next evaluation
+    /// instead of firing on for minutes after the leader's record shows a
+    /// fresh copy.
+    #[test]
+    fn a_series_the_home_stops_writing_ends_on_zero_once() {
+        let stale = home(StandbyPhase::Current, Some(1_000));
+        let (first, written) = samples_after(&HashSet::new(), &[stale], 451_000);
+        assert_eq!(by_name(&first)[RATIO_METRIC], 1.5);
+        // No longer the home: the ratio ends on 0; the age, which no rule
+        // reads, just stops.
+        let (ended, written) = samples_after(&written, &[], 452_000);
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0].0.name.0, RATIO_METRIC);
+        assert_eq!(
+            ended[0].0.labels.get("app").map(String::as_str),
+            Some("default/db")
+        );
+        assert_eq!(ended[0].1, 0.0);
+        let (after, written) = samples_after(&written, &[], 453_000);
+        assert!(after.is_empty(), "{after:?}");
+        assert!(written.is_empty());
+        // A new generation seeding: the ratio ends, the seeding series starts.
+        let (_, written) = samples_after(
+            &HashSet::new(),
+            &[home(StandbyPhase::Current, Some(1_000))],
+            451_000,
+        );
+        let (switched, _) = samples_after(&written, &[home(StandbyPhase::Seeding, None)], 452_000);
+        let named = by_name(&switched);
+        assert_eq!(named[RATIO_METRIC], 0.0);
+        assert!(named.contains_key(SEEDING_METRIC));
+    }
+
+    /// #3364: the old home's `standby_stale` resolves at the first
+    /// evaluation after the leader tells it the app's home is elsewhere.
+    #[test]
+    fn the_old_homes_stale_alert_resolves_once_it_isnt_the_home() {
+        use crate::mayo::alert::{AlertEvaluator, AlertRule, builtin_rules};
+        let rules: Vec<AlertRule> = builtin_rules(&Default::default())
+            .into_iter()
+            .filter(|rule| rule.name.starts_with("standby_"))
+            .map(|rule| AlertRule {
+                for_duration: std::time::Duration::ZERO,
+                ..rule
+            })
+            .collect();
+        let mut evaluator = AlertEvaluator::new(rules);
+        let latest = |samples: Vec<(MetricKey, f64)>| samples.into_iter().collect();
+        let stale = home(StandbyPhase::Current, Some(1_000));
+        let (cut_off, written) = samples_after(&HashSet::new(), &[stale], 451_000);
+        evaluator.evaluate(&latest(cut_off.clone()));
+        evaluator.evaluate(&latest(cut_off));
+        assert_eq!(evaluator.firing_alerts().len(), 1);
+        let (moved, _) = samples_after(&written, &[], 452_000);
+        evaluator.evaluate(&latest(moved));
+        assert!(evaluator.firing_alerts().is_empty());
+    }
+
     /// Review of #3288: the age is computed when it's read, so it keeps
     /// growing while the home hears nothing new from the leader.
     #[test]
@@ -209,6 +316,10 @@ mod tests {
         assert!(read(samples("gauge-test-a")) > first);
         assert!(samples("gauge-test-other").is_empty());
         record("gauge-test-a", &[]);
+        // The ratio ends on one 0 (#3364), then nothing.
+        let ended = samples("gauge-test-a");
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].value, 0.0);
         assert!(samples("gauge-test-a").is_empty());
     }
 }

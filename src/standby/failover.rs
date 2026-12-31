@@ -486,9 +486,22 @@ pub enum Withheld {
     /// rollout or an upgrade): planned downtime waits rather than lose up
     /// to the window.
     HomeCordoned(String),
-    /// The standby's node can't stop the app if its workload owner dies
-    /// (#3284), or hasn't said whether it can.
+    /// The standby's node says it can't stop the app if its workload owner
+    /// dies (#3284).
     TargetCannotFence(String),
+    /// The standby's node hasn't reported yet whether it can (#3363): a
+    /// leader hears each node's capabilities afresh after it takes over,
+    /// within a few report intervals. Nothing for an operator to do yet.
+    TargetNotReported(String),
+}
+
+impl Withheld {
+    /// Whether the leader waits only for a node's next report, which comes
+    /// by itself within seconds, so there's nothing to ask of an operator
+    /// (#3363).
+    pub fn waits_for_report(&self) -> bool {
+        matches!(self, Withheld::TargetNotReported(_))
+    }
 }
 
 impl std::fmt::Display for Withheld {
@@ -521,8 +534,13 @@ impl std::fmt::Display for Withheld {
             ),
             Withheld::TargetCannotFence(node) => write!(
                 f,
-                "{node} hasn't said it can stop the app if its workload owner dies, as the \
-                 writer lease needs"
+                "{node} can't stop the app if its workload owner dies (rootless runc and host \
+                 processes outside a cgroup can't), as the writer lease needs"
+            ),
+            Withheld::TargetNotReported(node) => write!(
+                f,
+                "{node} hasn't reported yet whether it can stop the app if its workload owner \
+                 dies, as the writer lease needs; a new leader hears it within seconds"
             ),
         }
     }
@@ -606,8 +624,12 @@ pub fn withheld_all(
     {
         reasons.push(Withheld::HomeCordoned(change.from.0.clone()));
     }
-    if target_fences != Some(true) {
-        reasons.push(Withheld::TargetCannotFence(change.to.0.clone()));
+    // No report yet isn't a "no" (#3363): a leader that has just taken
+    // over hears each node's capabilities afresh, within seconds.
+    match target_fences {
+        Some(true) => {}
+        Some(false) => reasons.push(Withheld::TargetCannotFence(change.to.0.clone())),
+        None => reasons.push(Withheld::TargetNotReported(change.to.0.clone())),
     }
     reasons
 }

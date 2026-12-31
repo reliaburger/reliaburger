@@ -315,16 +315,31 @@ pub(super) async fn volumes_failover_handler(
             .get(&change.to)
             .map(|report| report.capabilities.writer_lease)
     });
-    if fences != Some(true) {
-        return refuse(
-            StatusCode::CONFLICT,
-            format!(
-                "{} hasn't said it can stop the app if its workload owner dies (rootless runc \
-                 and host processes outside a cgroup can't), so the app can't run there under \
-                 its writer lease",
-                change.to
-            ),
-        );
+    match fences {
+        Some(true) => {}
+        Some(false) => {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} can't stop the app if its workload owner dies (rootless runc and host \
+                     processes outside a cgroup can't), so the app can't run there under its \
+                     writer lease",
+                    change.to
+                ),
+            );
+        }
+        // A leader that has just taken over hears each node afresh (#3363).
+        None => {
+            return refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{} hasn't reported to this leader yet whether it can stop the app if its \
+                     workload owner dies, as its writer lease needs; a new leader hears every \
+                     node within seconds, so try again shortly",
+                    change.to
+                ),
+            );
+        }
     }
     change.requested_by = auth
         .as_deref()
