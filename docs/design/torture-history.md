@@ -1,16 +1,15 @@
 # The torture history
 
-**Status:** Shipped: the format, and the soak that writes it. The parts that nothing records yet are marked, with the issue that will.
+**Status:** Shipped: the format, and the soak that writes it. The parts that nothing records yet are marked.
 **Reconciled against:** not reconciled
 **Sketches:** none
 
 A torture run changes a cluster, breaks it and watches it. This file format is
 its record: what was asked and by whom, what was broken and when, and what was
 seen afterwards. A program that has never seen the cluster's code should be
-able to read it and decide whether [thirteen promises](#the-thirteen-promises)
-held.
+able to read it and decide whether the cluster kept its promises.
 
-This page is all that program's author gets. It describes what each line says
+This page and the promises are all that program's author gets. The page describes what each line says
 and what it can't say. It doesn't say what should follow from it.
 
 ## The file
@@ -38,8 +37,9 @@ cluster. It knows when it sent something and when it heard back, so the thing
 itself happened at some moment in between.
 
 **What isn't there wasn't recorded.** A missing line or field means that
-nobody noted it. It never means zero, false, "no" or "it didn't happen". The
-`run` line's `missing` lists the larger gaps in words.
+nobody noted it. It never means zero, false, "no" or "it didn't happen", and a
+field that's null says the same. The `run` line's `missing` lists the larger
+gaps in words.
 
 ## The events
 
@@ -65,7 +65,7 @@ nobody noted it. It never means zero, false, "no" or "it didn't happen". The
 | `source` | string | Who wrote it, above |
 | `wall_ms` | integer, milliseconds since 1970 UTC | The recording computer's clock |
 | `mono` | number, seconds | The same computer's monotonic clock, which never jumps. Its zero is arbitrary |
-| `resolution_ms` | integer, milliseconds | How coarse `wall_ms` and `began_wall_ms` are. `1000` means they were whole seconds, rounded down, so a true time is up to a second later. When it's not there, they're good to a millisecond |
+| `resolution_ms` | integer, milliseconds | How coarse `wall_ms` and `began_wall_ms` are. `1000` means they were whole seconds, rounded down, so the true time can be up to a second later. When it's not there, they're good to a millisecond |
 
 ## How to read the times
 
@@ -73,9 +73,19 @@ One computer runs the test and hosts the cluster's machines. `wall_ms` and
 `mono` are that computer's clocks, for every line in the file. So two lines'
 `wall_ms` can be compared, whoever wrote them.
 
-`mono` can only be compared between lines with the same `source`. A council
-client that was restarted carries on from its last `mono`. Prefer `mono` where
-both lines have it, since `wall_ms` can be stepped by the computer's time
+Add `resolution_ms`, where a line has it, to any time that means "by then": the
+`wall_ms` of a `return`, a `fault_active`, a `fault_end` or an `observe`. The
+times that mean "not before" (a `call`, a `fault_start`, a `fault_clear` and
+every `began_wall_ms`) are right as they are, since rounding down only makes
+them earlier.
+
+`mono` can only be compared between lines with the same `source`, and never
+across a reboot of the recording computer. A run can be stopped, and picked up
+again after one. The clock then starts again from a low number, so for `soak`
+and `jobs` a `mono` that falls from one line to a later one marks a reboot.
+The council client carries on from its last `mono` instead: the order stays
+right, and the gap's length is lost. Compare `wall_ms` across a gap. Prefer `mono` where
+it can be compared, since `wall_ms` can be stepped by the computer's time
 service.
 
 A few values were read from a clock inside the cluster. Their names end in
@@ -124,7 +134,7 @@ answer. They share an `id`.
 | `claim` | string | With `ok`: how much the answer said. See the next table |
 | `status` | integer or null | The HTTP status, where the client saw one |
 | `exit` | integer | The command's exit status, where a command was used. `124` means the test gave up waiting and killed it |
-| `error` | string or null | What the client was told went wrong |
+| `error` | string or null | What the client was told went wrong, or why the answer isn't clear |
 | `warnings` | list of `{"text", "json"}` | Warnings that came with the answer. Nothing writes this yet |
 
 One kind of `ok` says less than it seems to. An app can belong to a program
@@ -146,6 +156,10 @@ with no `return` never got an answer that was noted: treat it as you would
 | `pending` | The release of a lock has begun and hasn't finished |
 | `unknown` | Nobody knows. There was no answer, the answer was a server error, or a command failed without saying whether its change was refused. The change may have happened, may still happen later, or may never happen |
 
+The job program asks one machine after another until one answers. When an
+earlier machine gave no answer and a later one said no, the outcome is
+`unknown`, with the later one's `status`: the earlier machine may have done it.
+
 Commands (every op below made by `soak`) report any failure as `unknown`,
 even a plain refusal: `exit` isn't `0`, and nothing says more.
 
@@ -166,9 +180,9 @@ even a plain refusal: `exit` isn't `0`, and nothing says more.
 | `renew` | Keep the lock for `ttl_ms` more | `namespace`, `lease`, `ttl_ms` |
 | `read` | Read the lock | the same |
 | `release` | Give the lock up | the same |
-| `deploy` | Make these apps be as described. An app that already matches doesn't change | `apps`; `jobs`, the one-off jobs in the same file, as `namespace/name`; `file`, the file's name when it couldn't be read |
+| `deploy` | Make these apps be as described. An app that already matches doesn't change. Apps and jobs the call doesn't list aren't touched, and none is removed | `apps`; `jobs`, the one-off jobs in the same file, as `namespace/name`; `file`, the file's name when it couldn't be read |
 | `rollback` | Put the app's previous version back | `apps`, with the version that should return where it's known |
-| `delete` | Remove the app | `apps` |
+| `delete` | Remove the app. An `ok` comes when the removal has been written down, before the app has stopped | `apps` |
 | `scale` | Change how many copies run | `apps` with `replicas` |
 | `move` | Move one copy of an app | `apps`; `replica`, its number, as a string; `from`; `to`, a machine |
 | `drain` | Move everything off a machine | `to`, the machine |
@@ -188,11 +202,17 @@ even a plain refusal: `exit` isn't `0`, and nothing says more.
 | `restore` | Restore one onto new machines. Nothing writes this yet | `backup` |
 | `compat` | Use something made for an older version. Nothing writes this yet | `name`; `surface`: `config`, `api`, `json` or `cluster`; `made_on` and `version`, the older and the running version |
 
+A `replay` or `cancel` can name a run that no `job` call started: some jobs
+are started by a deploy or by a timetable in the cluster. When the job program
+never learnt a run's name, `run` is `run` and a number, such as `run 123`,
+which matches nothing else in the file.
+
 For a job, `replay_unknown` is `true` when whoever started it said that a task
 whose outcome isn't known may run again without asking, and `false` when it has
 to wait for a `replay`. `purpose` says what the test wanted: `work` and
 `audit` jobs succeed, `failure`, `timeout` and `limit` ones are built to fail,
-and a `cancel` one is cancelled.
+and a `cancel` one is cancelled. With no `purpose`, nobody noted
+which kind it was.
 
 `credential` is one of `none`, `forged`, `expired`, `revoked`, `read_only`,
 `other_namespace` (a valid token, for another namespace), `agent`, `person`
@@ -211,7 +231,7 @@ milliseconds. A `propose` will return its `proposal`.
 |---|---|---|
 | `namespace`, `app` | string | Which app. Written `namespace/app` where one string names it |
 | `image` | string | The container image |
-| `replicas` | integer | How many copies |
+| `replicas` | integer or string | How many copies. The string `"*"` means one on every machine |
 | `version` | string | A label the test put in the app's settings, which the app can report: compare it with [`app_version`](#apps-and-settings) and `served_version`. A version that ends in `-bad` was built to fail its health check |
 | `digest` | string | A hash of everything asked of the app. Two deploys with one digest ask for the same thing. Hashes from different `source`s can't be compared |
 | `max_loss_s` | integer, seconds | For an app with a standby: how much of its newest data it may lose |
@@ -224,11 +244,16 @@ A fault has up to four lines with one `id`: `fault_start`, `fault_active`,
 
 - `fault_active` has an `outcome`: `ok`, or `unknown` when the injection
   reported an error, and then the fault may or may not have happened.
-- With no `fault_active`, nobody noted when it was in place.
-- With no `fault_clear`, nobody noted how long it surely lasted, except by
-  `lasts_ms`.
-- With no `fault_end`, nobody noted that it had gone. It may have lasted to
-  the end of the run.
+- With no `fault_active`, nobody noted when it was in place, or whether.
+- With no `fault_clear`, nobody noted that it was still there at any later
+  time.
+- With no `fault_end` and no `lasts_ms`, nobody noted that it had gone. It may
+  have lasted to the end of the run.
+- `lasts_ms` counts even with no `fault_end`: the fault was set to end by
+  itself, at the latest `lasts_ms` after `fault_active`. With both, the
+  earlier of the two times is when it was gone by. With `lasts_ms` and no
+  `fault_active`, or an `unknown` one, nobody noted when it was in place, so
+  nothing says when the time ran out.
 
 `fault_end` says the fault itself is gone: the power is on, the link is back.
 It doesn't say the cluster has recovered.
@@ -249,7 +274,7 @@ It doesn't say the cluster has recovered.
 | `kind` | What it does |
 |---|---|
 | `control_kill` | Kills the cluster software on a machine with SIGKILL. The machine and its apps aren't touched, and the software is started again |
-| `power_off` | Cuts a machine's power, with no shutdown. Everything on it stops, and what wasn't flushed to disk is gone |
+| `power_off` | Cuts a machine's power, with no shutdown. Everything on it stops, and what was only in its memory is gone. What an app had flushed to disk is kept. Between the two, for a write that the machine had passed to its disk with no flush after it, nobody has measured which happens. The recording computer keeps its power, so this never tests a real disk's own cache |
 | `stop_cluster` | Stops every machine in an orderly way, all at once |
 | `link_delay` | Adds about 200 ms to what a machine sends on one network card |
 | `link_cut` | Drops the traffic between two machines that `cuts` or `detail` names |
@@ -293,8 +318,9 @@ none of its lines.
 
 Some apps do nothing but write numbers, so that a loss shows. Each number is
 one more than the last. After a restart the app reads its last number and goes
-on from there. That matters: once it's writing again, the file is whole again
-even if some lines were lost, and only where it resumed shows the loss.
+on from there. If its last lines were lost, it writes those numbers again, so
+the file afterwards has no gap where they were. `resumed_at` says where each
+start went on from.
 
 | `ledger` | What writes it |
 |---|---|
@@ -311,7 +337,7 @@ output. Higher ones may have been printed that weren't seen.
 | Field | Type, unit | Meaning |
 |---|---|---|
 | `ledger` | string | Which one |
-| `copy` | string | `live`: the copy the app uses. `kept_aside`: the copy left on a machine the app was taken away from, which nothing should write any more |
+| `copy` | string | `live`: the copy the app uses. `kept_aside`: the copy left on a machine the app was taken away from, set aside when that machine was back |
 | `path` | string | Where the kept copy is |
 | `highest` | integer | The highest number in it |
 | `lines` | integer | How many numbers it holds |
@@ -319,6 +345,8 @@ output. Higher ones may have been printed that weren't seen.
 | `jumps` | integer | How many times a line is more than one above the line before it |
 | `repeats` | integer | How many lines repeat an earlier number, or go back |
 | `torn` | integer | How many lines aren't whole |
+| `first_misplaced` | integer | The place, counted from 1, of the first line that doesn't hold the number one above the line before it, or isn't a number at all. `0`: every line does |
+| `misplaced_text` | string | What that line holds |
 | `sessions` | list | Each stretch written by one start of the app, in file order, below |
 | `resumed_at` | list of integers | The number each start of the app found and went on from, oldest first. `0` means it found nothing |
 | `steps_back` | list of `[before, after]` | Each time the counter answered no more than it had before. An empty list means it was asked and there were none |
@@ -355,7 +383,8 @@ written again when it changes.
 
 `members` is one machine's view of the cluster: a list called `members` with
 `node`; `state`, `alive`, `suspect` or `dead`; `leader`; `voter`, whether it
-votes on changes; and `version`.
+votes on changes; and `version`. A `leader` or `voter` that isn't there wasn't
+said.
 
 `node_process` is the cluster software on `node`: `boot`, the machine's boot
 id; `pid`, the software's process id; and `restarts`, how often the machine has
@@ -366,7 +395,8 @@ two readings mean one process.
 
 ### Apps and settings
 
-`instances` lists every running copy the cluster knew of, in `instances`:
+`instances` lists every copy the cluster knew of, running or not, in
+`instances`. A copy that has stopped or failed can stay in the list:
 
 | Field | Type, unit | Meaning |
 |---|---|---|
@@ -415,7 +445,7 @@ door for the whole run. `probe` names one, and `app` is what it asks for.
 | `what` | Meaning | Fields |
 |---|---|---|
 | `requests_failed` | A run of failures with no success between | `count`; `first_ms` and `last_ms`, when the first and last failed, in milliseconds; `error`. A long run is split into several lines |
-| `requests_total` | Totals since `since_ms`, in milliseconds | `sent`, `ok`, `failed`, all counts of requests |
+| `requests_total` | Totals since `since_ms`, in milliseconds | `sent`, `ok`, `failed`, all counts of requests. Every request ends in `ok` or `failed`, so `sent` is their sum, or one more while a request is under way. A count that hasn't started isn't there |
 | `request` | One request | `ok`, true or false; `status`, the HTTP status, not there when there was no answer; `took_ms`, milliseconds |
 | `served_version` | A success came from another version than the last one did | `from`, `to` |
 | `connection` | A held connection changed | `state`, `open` or `closed`; `reason`, such as `eof` or `close:1001`; `gap_s`, the seconds it was away |
@@ -438,155 +468,6 @@ stored that. `starts` has one list for each ledger, and each of those holds
 `[task, times]` pairs. A task that asks a ledger, gets no answer and asks the
 next one is counted by both, for a single start. A ledger forgets a task 15
 minutes after its last start.
-
-## The thirteen promises
-
-For each: what the soak's history holds, and what nobody records yet. "Will be
-recorded by" names the issue that adds it, and until then a history can't
-settle that part.
-
-### Promise 1: an accepted change stays accepted
-
-*Through crashes and power cuts, while most council nodes keep their disks.*
-
-- **Recorded:** every `grant`, `renew` and `release` with its answer, and
-  every `read` after it; each deploy, scale, settings and job call with its
-  answer; `config`, `apps`, `app_version`, `served_version`, `job_run` and
-  `standby` afterwards; the kills and power cuts.
-- **Not recorded:** a read of every accepted change after every fault. Most
-  apps' versions aren't read back, and neither is the image a copy was asked
-  to run. Will be recorded by
-  [#3415](https://github.com/reliaburger/reliaburger/issues/3415).
-
-### Promise 2: the smaller side of a split can't accept changes
-
-- **Recorded:** calls by `node` while two of three machines are off
-  (`power_off`), and while one is `node_isolated`; `members`, with who each
-  reading calls the leader.
-- **Not recorded:** a real split. Nothing writes `network_split`, one-way cuts
-  or `packet_loss`, so no history shows both sides of one being asked at once.
-  Will be recorded by
-  [#3415](https://github.com/reliaburger/reliaburger/issues/3415).
-
-### Promise 3: what an app has flushed survives
-
-*Crashes, power cuts and upgrades, unless that disk dies.*
-
-- **Recorded:** `acknowledged`, and each `ledger` with `resumed_at`,
-  `steps_back` and `missing`; the kills, power cuts and upgrades around them.
-  Before some power cuts there's an extra round of readings.
-- **Not recorded:** the last number printed before most power cuts, only a
-  lower one; and disks that die. The long run of power cuts keeps its own
-  files. Will be recorded by
-  [#2067](https://github.com/reliaburger/reliaburger/issues/2067).
-
-### Promise 4: never two writers, and no more lost than `max_loss`
-
-*For an app with a standby.*
-
-- **Recorded:** the ledger just before the cut, on the new machine, and the
-  copy left on the old one, each with its `sessions`; `failover`; `standby`
-  with the copy's age; `max_loss_s`; the fault.
-- **Not recorded:** a session's times are its own machine's, to the second. No
-  failover happens under a `clock_jump`, a `freeze` or a `network_split`. Runs
-  before 0.4.2 have no standby. Will be recorded by
-  [#3416](https://github.com/reliaburger/reliaburger/issues/3416).
-
-### Promise 5: a bad deploy doesn't take down a working app
-
-- **Recorded:** for `default/soak-bluegreen`, deploys whose version ends in
-  `-bad`, with `requests_failed`, `requests_total` and `served_version` around
-  them.
-- **Not recorded:** other ways to be bad, such as an image that doesn't exist
-  or an app that crashes after its first check; requests to other apps; each
-  successful request. Will be recorded by
-  [#3417](https://github.com/reliaburger/reliaburger/issues/3417).
-
-### Promise 6: upgrading doesn't restart apps
-
-*And a machine whose new version won't start goes back by itself.*
-
-- **Recorded:** `upgrade` calls; `instances` before and after with `pid`,
-  `age_s` and `restarts`; `node_process`; `members` with each version.
-- **Not recorded:** an upgrade to a version that won't start, and one between
-  releases whose stored formats differ. Other faults may overlap an upgrade.
-  Will be recorded by
-  [#3418](https://github.com/reliaburger/reliaburger/issues/3418).
-
-### Promise 7: the cluster recovers by itself
-
-*Once a fault ends and most of the council is back, within a published time.*
-
-- **Recorded:** each `fault_end`; the council client's calls, about six a
-  second, answered or not; `members`, `instances`, `apps` and requests
-  afterwards.
-- **Not recorded:** the exact moment a fault ended, only the latest it can
-  have been; in an old run (`live` is `false`) that can be many seconds late.
-  Apps are read every few minutes, so when each came back isn't known better
-  than that. The published time isn't in the history. Will be recorded by
-  [#3415](https://github.com/reliaburger/reliaburger/issues/3415).
-
-### Promise 8: a one-off job never silently runs twice
-
-*If its outcome is unknown, it waits for you.*
-
-- **Recorded:** `job` calls with their `request`, `max_attempts` and
-  `replay_unknown`; every `replay` and `cancel`; `job_run` with `waiting`; and
-  `job_effects` for the `audit` and `timeout` jobs.
-- **Not recorded:** the starts of the other jobs, a job's machine being cut at
-  a chosen moment, and the one-off jobs in a deploy's `jobs`. A bulk job may
-  repeat tasks, and these jobs are all arrays of tasks. Old runs have no
-  `job_effects`. Will be recorded by
-  [#3419](https://github.com/reliaburger/reliaburger/issues/3419).
-
-### Promise 9: nothing changes without a valid token
-
-*And nothing an agent proposes happens until it's approved.*
-
-- **Recorded:** `access` with a `read_only` and an `other_namespace` token,
-  once a run.
-- **Not recorded:** calls with no token, or a forged, expired or revoked one;
-  every other kind of request; anything about `propose` and `approve`. Will be
-  recorded by
-  [#3420](https://github.com/reliaburger/reliaburger/issues/3420).
-
-### Promise 10: a backup restores onto new machines
-
-*You lose only what came after it.*
-
-- **Recorded:** nothing.
-- **Not recorded:** `backup`, `restore` and `contents`. Will be recorded by
-  [#3421](https://github.com/reliaburger/reliaburger/issues/3421).
-
-### Promise 11: when it says it worked, it worked
-
-*If it can't tell, it says so.*
-
-- **Recorded:** each `return` with `outcome`, `claim` and `exit`, and what was
-  seen afterwards.
-- **Not recorded:** `warnings`, so not whether one is in the text and missing
-  from the JSON; why a command failed; and a reading taken for each claim.
-  Will be recorded by
-  [#3417](https://github.com/reliaburger/reliaburger/issues/3417).
-
-### Promise 12: what works on 1.0 works on every 1.x
-
-*Config files, API calls, JSON output and the cluster itself.*
-
-- **Recorded:** nothing. A run uses one version, and a copy of it under
-  another number for its upgrades.
-- **Not recorded:** `compat` and `answer_shape`. Will be recorded by
-  [#3418](https://github.com/reliaburger/reliaburger/issues/3418).
-
-### Promise 13: one team's secrets stay with that team
-
-- **Recorded:** `use_secret` in both directions, once a run, between a
-  namespace with a key of its own and one without, and `access` to the first
-  with a token for the second.
-- **Not recorded:** two namespaces that nobody set up specially, and other
-  ways to read a secret, such as an answer, a log or a backup. Will be
-  recorded by
-  [#3420](https://github.com/reliaburger/reliaburger/issues/3420).
 
 ## Examples
 

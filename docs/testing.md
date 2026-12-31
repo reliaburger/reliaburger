@@ -2523,10 +2523,13 @@ settings change, upgrade and job the harness asked for, each fault's start and
 end, and what the checks saw afterwards
 ([#3413](https://github.com/reliaburger/reliaburger/issues/3413), for the
 [torture report](plans/2026-12-31-plan-torture-report.md)). The
-[format page](design/torture-history.md) documents every field and lists what
-isn't recorded yet for each of the thirteen promises. The checker's author
-gets only that page, so keep it free of verdict rules and of how Reliaburger
-works inside.
+[format page](design/torture-history.md) documents every field, and the
+[coverage page](design/torture-coverage.md) lists what isn't recorded yet for
+each of the thirteen promises. The checker's author gets a copy of the format
+page and of the promises, in `docs/design/torture-handover/`, and nothing
+else. So keep verdict rules, and how Reliaburger works inside, off the format
+page, and run `python3 scripts/release/torture_handover.py write` after you
+change it or the promises.
 
 - [`torture_history.py`](../scripts/release/torture_history.py) is the format
   and the live log. `rel_on`, `kill_bun`, the power hooks and the node faults
@@ -2548,7 +2551,9 @@ works inside.
   is the council check above, which skips the lines it doesn't model.
 
 Nothing here has a say in the soak's result. A recorder that fails writes to
-`history-live.jsonl.err`, and the soak carries on. The day tier writes a
+`history-live.jsonl.err`, the history's first line counts those errors, and the
+soak carries on. The history is written after the record, so an interrupt
+there costs only the history. The day tier writes a
 history as well, without the council client's part. A new operation, fault or
 field goes in `torture_history.py` and on the format page together:
 `test_torture_history.py` fails when the page doesn't have it.

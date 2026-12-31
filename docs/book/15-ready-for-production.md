@@ -15025,12 +15025,20 @@ soaks whose verdict we already know, including a few that failed.
 
 We decided against two things. The harness's own verdicts stay out of the history, since a
 second opinion that has read the first isn't one. And the recorder can't fail the soak. It
-runs beside the thing it records, swallows its own errors, and stays outside the stopwatch
-where the soak times a rolling update, or the measuring would show up in the measurement.
+runs beside the thing it records and gives up after five seconds. Its errors never reach the
+soak, but the history's first line counts them, since a gap nobody mentions looks like
+nothing happened. And it stays outside the stopwatch where the soak times a rolling update, or
+the measuring would show up in the measurement.
 
 What about the page itself? A document that lags behind its format is worse than none when
 it's all the reader has. So a test collects every event, operation, fault and field the code
 knows, and fails if one of them isn't on the page.
+
+Our first version of that page also said, promise by promise, what we knew we weren't
+recording. Handy for us, and a gift-wrapped list of our own suspicions for the one person who
+wasn't supposed to have any. So that part moved to a page of ours, and a script makes the two
+files the checker's author does get: the format, and the promises without the column that says
+how each one is going.
 
 ### Breaking it on purpose
 

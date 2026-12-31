@@ -7,10 +7,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import council_history
 import linearizability
+import torture_handover as handover
 import torture_history as history
 import torture_history_convert as convert
 
@@ -71,6 +73,14 @@ class LiveLog(unittest.TestCase):
         self.assertEqual((call["op"], call["apps"]), ("delete", [{"namespace": "team", "app": "web"}]))
         self.assertEqual((answer["outcome"], answer["exit"]), ("unknown", 124))
         self.assertNotIn("claim", answer)
+
+    def test_a_delete_claims_only_that_it_was_accepted(self):
+        history.answer(self.log, self.ask("delete", "web"), 0)
+        self.assertEqual(lines(self.log)[1]["claim"], "accepted")
+
+    def test_a_field_with_no_value_is_left_out(self):
+        self.ask("move", "web", "--replica", "0")
+        self.assertNotIn("to", lines(self.log)[0])
 
     def test_the_other_changes_the_harness_makes_have_an_operation_each(self):
         for arguments, op, fields in (
@@ -211,6 +221,49 @@ class JobLog(unittest.TestCase):
             answer = lines(self.path)[1]
             self.assertEqual((answer["outcome"], answer.get("status")), (outcome, status))
 
+    def test_a_refusal_after_another_node_was_tried_is_unknown(self):
+        for code in (422, 404):
+            with self.subTest(code), self.assertRaises(ValueError):
+                self.path.write_text("")
+                error = ValueError(f"candidate API refused POST /v1/batch/4/cancel (HTTP {code})")
+                error.tried = [N1]
+                self.sent(error)("POST", "/v1/batch/4/cancel")
+            answer = lines(self.path)[1]
+            self.assertEqual((answer["outcome"], answer["status"]), ("unknown", code))
+
+    def test_a_job_says_what_it_was_for_and_leaves_out_what_is_not_known(self):
+        self.log.intents = lambda: [{"id": None, "name": "soak-1", "purpose": "failure"}]
+        self.sent({"batch_id": 4})("POST", "/v1/jobs/runs", dict(self.BODY, definition={}))
+        job = lines(self.path)[0]
+        self.assertEqual(job["purpose"], "failure")
+        self.assertFalse([key for key, value in job.items() if value is None])
+
+    def test_a_restarted_controller_still_knows_its_runs_by_name(self):
+        self.log.intents = lambda: [{"id": 4, "name": "soak-1", "purpose": "work"}]
+        self.sent({})("POST", "/v1/batch/4/cancel")
+        self.sent({"batches": [{"batch_id": 9, "name": "cron-1"}]})("GET", "/v1/batch/summaries")
+        self.sent({})("POST", "/v1/jobs/runs/9/replay", {"node": N1})
+        self.assertEqual([entry["run"] for entry in named(lines(self.path), "call")], ["soak-1", "cron-1"])
+
+    def test_a_summary_without_a_value_leaves_it_out(self):
+        self.sent({"batch_id": 4, "name": "soak-1", "done": True})("GET", "/v1/batch/4")
+        self.assertNotIn("waiting", lines(self.path)[0])
+        self.assertNotIn("succeeded", lines(self.path)[0])
+
+    def test_nothing_that_goes_wrong_in_the_recorder_reaches_the_campaign(self):
+        def broken(*_, **__):
+            raise KeyError("recorder")
+        self.log.asked = self.log.answered = broken
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.sent({"batch_id": 4})("POST", "/v1/jobs/runs", self.BODY), {"batch_id": 4})
+            self.log = history.JobLog(self.path)
+            for body, answer in (({"definition": 7}, {}), ([], {}), (self.BODY, {"batch_id": []})):
+                self.assertEqual(self.sent(answer)("POST", "/v1/jobs/runs", body), answer)
+            self.assertEqual(self.log.effects(lambda run: object)("soak-1"), object)
+        errors = Path(str(self.path) + ".err").read_text().splitlines()
+        self.assertGreaterEqual(len(errors), 5)
+        self.assertTrue(all(line.startswith(history.ERROR) for line in errors))
+
     def test_a_finished_run_is_observed_once_and_a_running_one_is_not(self):
         summary = {"batch_id": 4, "name": "soak-1", "total": 8, "succeeded": 8, "failed": 0, "not_run": 0, "retried": 0,
                    "unknown_owners": [], "done": False}
@@ -282,6 +335,16 @@ rel_on 1 --output json nodes; rel_on 1 --output json drain status node-2; rel_on
         self.assertNotIn("started", result.stdout)
         self.assertFalse(self.log.exists())
 
+    def test_a_recorder_that_hangs_is_stopped(self):
+        hanging = self.directory / "hang.py"
+        hanging.write_text("import time\ntime.sleep(60)\n")
+        began = time.monotonic()
+        result = self.shell(self.function("with_timeout") + "\n" + self.function("rel_on")
+                            + f"\nhistory_limit=1; history_tool={hanging}; relish=/bin/echo; rel_on 1 delete web")
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(history.ERROR, Path(str(self.log) + ".err").read_text())
+
     def test_a_broken_recorder_changes_nothing(self):
         result = self.shell(self.function("rel_on") + "\nhistory_tool=/nonexistent; rel_on 1 delete web")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
@@ -316,10 +379,10 @@ rel_on 1 --output json nodes; rel_on 1 --output json drain status node-2; rel_on
         result = self.shell("evidence=/nonexistent; history_write; echo $?")
         self.assertEqual(result.stdout, "0\n")
 
-    def test_the_soak_writes_the_history_before_its_record_and_ignores_the_result(self):
+    def test_the_soak_writes_its_record_before_the_history(self):
         finish = self.function("finish")
-        self.assertLess(finish.index("teardown_cluster"), finish.index("history_write"))
-        self.assertLess(finish.index("history_write"), finish.index("check render"))
+        self.assertLess(finish.index("check render"), finish.index("history_write"))
+        self.assertLess(finish.index("record: %s"), finish.index("history_write"))
 
     def test_the_rolling_update_is_noted_outside_the_time_it_measures(self):
         rollout = self.function("slo_rollout")
@@ -533,6 +596,35 @@ class Replay(unittest.TestCase):
         request, = named(events, "observe", what="request")
         self.assertEqual((request["status"], request["ok"], request["took_ms"]), (503, False, 4))
 
+    def test_what_the_source_does_not_say_is_left_out(self):
+        self.evidence.snapshot(
+            "a-heavy-1", 2000, 2010, nodes_DOT_json=[{"node_id": N1, "state": "alive"}],
+            jobs_DOT_json={"active": [{"name": "soak-x", "id": 5, "created": 1, "observed_at": 1500, "previous": {}}]},
+            ingress__probe_DOT_json={"started": 1000.0, "updated": 1900.0, "bg": {"polls": 9}})
+        events = self.converted()
+        self.assertEqual(named(events, "observe", what="members")[0]["members"], [{"node": N1, "state": "alive"}])
+        job, = named(events, "observe", what="job_run")
+        self.assertFalse({"finished", "waiting", "succeeded"} & set(job))
+        total, = named(events, "observe", what="requests_total")
+        self.assertEqual(total["sent"], 9)
+        self.assertFalse({"ok", "failed"} & set(total))
+
+    def test_the_first_line_out_of_place_in_a_ledger_is_kept(self):
+        self.evidence.snapshot("a-heavy-1", 2000, 2010, writer__file_DOT_txt="BAD 3: x7\nMAX 4\nLAST 4\n",
+                               failover__ledger_DOT_txt="LINES 9 TORN 0 GAPS 1 DUPS 0\nBAD 6:5->8\n")
+        self.evidence.snapshot("a-heavy-2", 2100, 2110, writer__file_DOT_txt="MAX 4\nLAST 4\n")
+        found = named(self.converted(), "observe", what="ledger")
+        self.assertEqual([(entry["first_misplaced"], entry.get("misplaced_text")) for entry in found],
+                         [(3, "x7"), (6, "8"), (0, None)])
+
+    def test_recorder_errors_are_counted_in_what_is_missing(self):
+        self.evidence.rows("history-live.jsonl", {"event": "fault_start", "id": "f", "kind": "power_off", "source": "soak",
+                                                  "wall_ms": 1})
+        self.evidence.put("history-live.jsonl.err", f"Traceback\n{history.ERROR} ask failed\n{history.ERROR} x\n")
+        self.assertIn("2 recorder errors", " ".join(self.converted()[0]["missing"]))
+        self.evidence.put("history-live.jsonl.err", "")
+        self.assertNotIn("recorder error", " ".join(self.converted()[0]["missing"]))
+
     def test_a_check_that_never_finished_is_left_out_and_counted(self):
         self.evidence.put("snapshots/a-heavy-1/meta.json", {"ts": 2000, "kind": "heavy"})
         self.evidence.put("snapshots/a-heavy-1/writer-log.txt", "ACK 4\n")
@@ -658,9 +750,31 @@ class Page(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(sorted(set(words) - self.words), [])
 
-    def test_every_promise_has_a_section(self):
+    def test_every_promise_has_a_section_in_our_own_coverage_page_and_none_in_this_one(self):
+        coverage = PAGE.with_name("torture-coverage.md").read_text()
         for number in range(1, 14):
-            self.assertRegex(self.text, rf"(?m)^### Promise {number}: ")
+            self.assertRegex(coverage, rf"(?m)^### Promise {number}: ")
+        self.assertNotRegex(self.text, r"Promise \d")
+
+    def test_the_handover_copies_are_what_their_sources_say(self):
+        self.assertEqual(len(handover.copies()), 2)
+        for path, text in handover.copies().items():
+            self.assertEqual(path.read_text(), text, "run scripts/release/torture_handover.py write")
+
+    def test_the_handover_points_nowhere_and_says_nothing_of_where_we_stand(self):
+        for path, text in handover.copies().items():
+            self.assertNotRegex(text, r"#\d{3,}|https?://|\]\((?!#)|\bToday\b|Tested|Not yet true|Status:")
+        promises = handover.promises((PAGE.parents[1] / "1.0.md").read_text())
+        for number in range(1, 14):
+            self.assertRegex(promises, rf"(?m)^\| {number} \| .+ \|$")
+        self.assertIn("What we don't promise", promises)
+        self.assertIn("Tasks in a bulk array", promises)
+
+    def test_our_coverage_page_lists_every_file_handed_over(self):
+        coverage = PAGE.with_name("torture-coverage.md").read_text()
+        for path in handover.copies():
+            self.assertIn(path.name, coverage)
+        self.assertEqual({path for path in handover.FOLDER.iterdir()}, set(handover.copies()))
 
     def test_the_examples_are_valid_lines(self):
         for block in re.findall(r"```json\n(.*?)```", self.text, re.S):
