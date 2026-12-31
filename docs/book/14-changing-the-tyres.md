@@ -2471,3 +2471,155 @@ import's ciphertext differs from the first, and a different `env` value is a
 changed spec. The manual says so now. Comparing plaintexts instead would
 mean the import reading the cluster's secrets back, which is exactly what it
 shouldn't be able to do.
+
+## Writing down every format
+
+From 1.0.0 a cluster upgrades in place, so each release has to read what
+the one before it wrote. That's a promise about bytes, and you can't keep a
+promise about bytes you haven't listed. How many formats does Reliaburger
+have? Before this section, nobody could say
+([#3403](https://github.com/reliaburger/reliaburger/issues/3403)).
+
+We knew the big ones: the Raft log, gossip, reports. The
+[plan](../plans/2026-12-31-plan-upgrades-across-formats.md) named nine
+families. The list we ended with has 29 that are stored or sent, because
+the small ones hide well. A fence file is a few hand-written little-endian
+integers. A receipt is a JSON file one function writes and another
+reads a day later. Nothing about either says "format" until the release that
+can't read it.
+
+### The list is code
+
+`src/formats.rs` holds `FAMILIES`, a constant slice of `Family` values. A
+`const` in Rust is fixed at compile time, and `&'static [Family]` is a
+borrowed slice that lives as long as the program, so the list costs nothing
+and can't be changed at run time:
+
+```rust
+pub(crate) struct Family {
+    pub(crate) name: &'static str,
+    pub(crate) what: &'static str,
+    pub(crate) encoding: &'static str,
+    pub(crate) guard: &'static str,
+    pub(crate) kind: Kind,
+    pub(crate) sources: &'static [(&'static str, usize)],
+}
+```
+
+`kind` says who reads the bytes. `Wire` goes between nodes, `Stored` goes to
+disk or an object store, `Surface` is what a person or a client reads (the
+HTTP API, JSON output, config files), and `Neither` is somebody else's
+format, such as a DNS packet. `guard` is the number that protects the
+family today. For eleven of the 29 it starts with "none", which is the work
+list for [#3407](https://github.com/reliaburger/reliaburger/issues/3407).
+
+### A list that can't go stale
+
+A list in a document is out of date by the next pull request. So a test
+checks this one against the code, the way `ROUTE_MATRIX` is checked against
+the router. It parses every file under `src/` with `syn`, skips test code,
+and counts the calls that turn a value into bytes or back:
+
+- `postcard::`, `serde_json::` and `toml::` functions named `to_…` or
+  `from_…`;
+- `.to_le_bytes()`, `.to_be_bytes()` and their `from_` twins, which is how
+  the hand-written binary formats are built;
+- `.json(..)` on an HTTP client.
+
+`serde_json::to_value` isn't counted. It converts in memory and makes no
+bytes.
+
+Every file with such a call has to be in a family. For a `Wire` or
+`Stored` family the entry also carries the file's number of calls:
+
+```rust
+sources: &[("src/moves/fence.rs", 1), ("src/moves/tombstones.rs", 1)],
+```
+
+Add a second `serde_json::to_vec` to `fence.rs` and `make test` fails with
+"has 2 encoding call(s), and the list says 1: is the new one a format we
+already list?". The count is a blunt tool, and that's the point. It can't
+tell you whether the new call is a new format. It makes somebody look.
+
+The visitor is the same shape as the blocking rule's in chapter 15: a
+struct that implements `syn::visit::Visit` and overrides the methods for the
+nodes it cares about.
+
+```rust
+fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+    if let syn::Expr::Path(function) = &*node.func
+        && is_codec_function(&path_text(&function.path))
+    {
+        self.count += 1;
+    }
+    syn::visit::visit_expr_call(self, node);
+}
+```
+
+`node.func` is a `Box<Expr>`, a pointer to an expression on the heap, so
+`&*node.func` dereferences the box and borrows what's inside. The `if let …
+&& …` is a let chain: the pattern has to match and the condition has to
+hold. The last line carries on into the call's arguments, since a call can
+sit inside another.
+
+### The record the check missed
+
+The first version skipped test code with the blocking rule's own helper,
+which treats any `cfg` that names `test` as test-only. A survey of the
+stored records then found one the list didn't have: the egress owners'
+checkpoint. Its writer is marked
+
+```rust
+#[cfg(any(test, all(feature = "ebpf", target_os = "linux")))]
+```
+
+`any` means the function is compiled for tests or for a Linux build with
+eBPF on, and the second is what we ship. For the blocking rule, skipping it
+costs little. For a list of formats it hides a file on disk. So this check
+has its own rule: a `cfg` is test-only when it names `test` and has no
+`any`. Forty-two items in the crate carry `cfg(any(test, …))`, and the
+stricter rule found two files with encoding calls among them.
+
+### What the list showed us
+
+Three things we hadn't counted as formats.
+
+**Digests.** A spec's fingerprint, a job's digest and a proposal's revision
+are SHA-256 over a value's JSON. Add a field to the value and every digest
+changes, on a cluster where half the nodes still compute the old one. Worse,
+`cluster/orchestrate.rs` reads a node's fingerprint back as an `AppSpec`:
+the fingerprint is the spec's JSON text.
+
+**A helper that outlives Bun.** The process owner keeps running while Bun
+restarts for an upgrade. The new Bun then talks to an owner the old release
+started. That's a wire format between two releases
+on one machine, and no number guards it.
+
+**Pinned kernel maps.** The eBPF maps stay pinned across a Bun restart, with
+keys and values in the old layout.
+
+### Tests
+
+The scanner's tests run it on source held in a string: the calls it counts,
+the in-memory conversions it doesn't, test code it skips, code under
+`cfg(any(test, …))` that it doesn't skip, and a call inside `format!`. Then the rule: a made-up ledger file that stores a type fails
+until it's listed, a new call in a listed file fails until the count is
+raised, a file a person reads needs no count, and a listed file with no
+call left is reported, so the list shrinks when the code does.
+`every_file_that_encodes_bytes_is_in_a_family` runs the rule on the crate.
+
+### What we decided not to do
+
+We didn't list types. A type-level list would catch a new variant of
+`RaftRequest`, which the call count can't see. But `syn` reads syntax, not
+types: it can't tell what flows into `serde_json::to_vec(&value)` without
+doing the compiler's job. The fixtures of
+[#3408](https://github.com/reliaburger/reliaburger/issues/3408) catch that
+case instead, by reading bytes a real release wrote.
+
+We didn't count calls for the API and `relish`'s output. Those files change
+every week, every route is already in `ROUTE_MATRIX`, and a count that
+changes weekly teaches people to bump it without looking.
+
+And we didn't make the list a document. The families table in the plan was
+written by hand the same week, and it had nine rows.
