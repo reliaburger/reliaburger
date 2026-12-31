@@ -14994,6 +14994,44 @@ quiet point (no answered operation in flight) from which the tail still fails, s
 any state at all. For the stale read above, that's two operations, the renew and the read,
 out of the thousands around them.
 
+### A history a stranger can judge
+
+That checker has a blind spot, and it's us. We wrote the council, the client and the model,
+so a wrong idea about how a lease should behave could sit in all three and agree with itself.
+For the thirteen promises 1.0 makes, we want a second opinion: a checker written by somebody
+who hasn't seen our code or our checks, and who gets only the promises and a page about the
+file ([#3413](https://github.com/reliaburger/reliaburger/issues/3413)).
+
+So the soak now writes a wider history. The `call` and `return` lines stay exactly as they
+were, and new kinds of line join them: a deploy or a job is a call too, a fault has a start
+and an end, and an `observe` line says what somebody saw, such as the numbers in a ledger or
+the version that answered a request. `linearizability.py` skips the operations it has no
+model for, so it gives the same answer on the big file as on the small one.
+
+The hard part was time. When did the power go off? We know when we ran `limactl stop --force`
+and when it returned, and the cut happened somewhere in between. Write down either one as
+"the" moment and a checker will sooner or later blame the cluster for a write that landed in
+the gap. So no line claims a moment. A `call` or a `fault_start` says "not before this", a
+`return` or a `fault_active` says "by this time at the latest", and an observation carries
+both ends. The same honesty goes for gaps. A field nobody recorded is left out, never filled
+in with a zero, because "we saw no failed requests" and "we didn't look" are different things.
+
+Can you judge a soak that ran before any of this existed? Mostly, yes. The evidence already held the
+answers, scattered over forty kinds of file, and `torture_history_convert.py` gathers them.
+It takes the time of a power cut from the name of a log file, and the end of a fault from the
+moment the harness began waiting for recovery. The times are wider than live ones, and the
+first line of the file says so. That gives the new checker something to be compared on: old
+soaks whose verdict we already know, including a few that failed.
+
+We decided against two things. The harness's own verdicts stay out of the history, since a
+second opinion that has read the first isn't one. And the recorder can't fail the soak. It
+runs beside the thing it records, swallows its own errors, and stays outside the stopwatch
+where the soak times a rolling update, or the measuring would show up in the measurement.
+
+What about the page itself? A document that lags behind its format is worse than none when
+it's all the reader has. So a test collects every event, operation, fault and field the code
+knows, and fails if one of them isn't on the page.
+
 ### Breaking it on purpose
 
 A checker that never fails proves nothing, so we broke the council. The lease read handler

@@ -2515,6 +2515,46 @@ What runs, in every tier except the day run:
   linearizability coverage; a custom run only reports it
   ([#1437](https://github.com/reliaburger/reliaburger/issues/1437)).
 
+### The torture history
+
+The soak also writes `history.jsonl`, one file with everything a
+separate checker needs: the council client's lines as they are, every deploy,
+settings change, upgrade and job the harness asked for, each fault's start and
+end, and what the checks saw afterwards
+([#3413](https://github.com/reliaburger/reliaburger/issues/3413), for the
+[torture report](plans/2026-12-31-plan-torture-report.md)). The
+[format page](design/torture-history.md) documents every field and lists what
+isn't recorded yet for each of the thirteen promises. The checker's author
+gets only that page, so keep it free of verdict rules and of how Reliaburger
+works inside.
+
+- [`torture_history.py`](../scripts/release/torture_history.py) is the format
+  and the live log. `rel_on`, `kill_bun`, the power hooks and the node faults
+  call it through `sustained/history.sh`, and the job controller wraps its
+  requests, so each change and fault is in `history-live.jsonl` as it happens.
+  A command that only reads starts nothing extra.
+- [`torture_history_convert.py`](../scripts/release/torture_history_convert.py)
+  runs once the soak is over and joins the live log, `council-history.jsonl`
+  and the rest of the evidence. It works on evidence from before the live log
+  too, with wider times:
+
+  ```sh
+  python3 scripts/release/torture_history_convert.py EVIDENCE --out history.jsonl
+  python3 scripts/release/torture_history.py check history.jsonl
+  python3 scripts/release/linearizability.py check history.jsonl
+  ```
+
+  The second command only checks that each line follows the format. The third
+  is the council check above, which skips the lines it doesn't model.
+
+Nothing here has a say in the soak's result. A recorder that fails writes to
+`history-live.jsonl.err`, and the soak carries on. The day tier writes a
+history as well, without the council client's part. A new operation, fault or
+field goes in `torture_history.py` and on the format page together:
+`test_torture_history.py` fails when the page doesn't have it.
+
+### What tests the checker
+
 `make test-ci-scripts` runs the checker's unit tests
 ([`test_linearizability.py`](../scripts/release/test_linearizability.py)):
 hand-made linearizable histories pass, and a stale read, a lost grant, renew
