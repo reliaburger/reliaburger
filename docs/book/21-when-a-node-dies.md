@@ -2375,14 +2375,91 @@ The sweep does its disk work inside `spawn_blocking`, whose closure must be
 `'static`: it may outlive the function that spawned it, so it can't borrow
 anything from it. A `SnapshotScope<'a>` borrows, so it can't go in. Instead
 `settle()` turns it into an owned `SettledScope` first, a verdict for every
-app placed here, taken at one instant, and that moves into the closure. It
-also means a sweep that takes a while judges every app by the same moment.
+app placed here, taken at one instant. The sweep takes that, and a clone of it
+moves into the closure. It also means a sweep that takes a while judges every
+app by the same moment.
+
+Our first version left it there, and the review found what that cost. The
+example schedule is daily. If the leader happened to be unreachable for a
+minute when the sweep fell, the lease had run out, and the app had no archive
+that day although its node was healthy again seconds later. So each
+`SkipReason` now says whether it may pass (`may_pass()`: no lease, or no
+answer yet), and the loop keeps those apps in a set and looks again every
+minute:
+
+```rust
+let regular = tokio::select! {
+    biased;
+    _ = shutdown.cancelled() => break,
+    // ... a stopped app's last snapshot, below ...
+    _ = ticker.tick() => true,
+    _ = tokio::time::sleep(SWEEP_RETRY), if !waiting.is_empty() => false,
+};
+```
+
+`select!` normally polls its branches in a random order, so that a busy one
+can't starve the others. `biased` makes it go top to bottom. We need that
+here: when the regular sweep and a retry fall due together, the regular sweep
+must win, since it takes the waiting apps too, and the other order would
+snapshot them twice. The `if` after a branch is a precondition: with nothing
+waiting, that branch is off. A retry sweeps only the apps that waited, so no
+app gets a second snapshot.
+
+#### The last snapshot of a stopped app
+
+A stopped app isn't placed anywhere, so the same rule dropped it from the
+sweeps. We wrote that off as harmless, "since nothing writes to it". The
+review disagreed, and it was right: with a daily sweep, an app stopped 23
+hours after the last one has 23 hours of writes in no archive, and used to get
+them archived an hour later. Now its node takes one last snapshot.
+
+The hard part is knowing that it may. The node sees only that the app has left
+its placement, and it can leave for many reasons: a stop, a move, a failover
+while the node was cut off, a delete. The writer lease can't tell either,
+since a stopped app has none. So once the replica has stopped, the reconciler
+asks the leader for the app's row in `/v1/diagnostics/apps`, and takes the
+snapshot only if the app is stopped, this node is still the home of its
+volumes, and no move holds the copy. A cut-off home can't get that answer. A
+home that comes back after a failover gets one that names another node, even
+if the app has been stopped there since.
+
+It also had to survive a restart of Bun between the stop and the snapshot, and
+that came down to order. The reconciler keeps a checkpoint of the apps it
+owns, and forgets one only when its retirement is confirmed. We put the
+snapshot between the two:
+
+```rust
+if confirmations.is_empty()
+    && let Err(error) = self.final_snapshot(leader_url, &key).await?
+{
+    // ... log it ...
+    forget_convergence(applied, key, self.checkpoint_path).await;
+    continue;
+}
+let mut next = applied.clone();
+next.remove(&key);
+```
+
+`final_snapshot` returns `Option<Result<(), String>>`. The `?` deals with the
+outer `Option`: `None` means Bun is shutting down, and the function returns.
+`if let Err(error)` then looks at the inner `Result`. An error means the
+leader couldn't be asked, so the app stays in the checkpoint and the next
+cycle retires it again, which does nothing to a stopped app and leads back
+here. A Bun that restarts finds the app still in its checkpoint and does the
+same. No new file, and no new field in an old one.
+
+A deleted app leaves no last snapshot. The council forgets an app's homes and
+moves when it's deleted, so nobody can say whether this node's copy was the
+current one, and a stale archive is worse than a missing one. The manual says
+to stop an app before deleting it.
+
+#### Choosing past a stale archive
 
 The other end is the restore. Even with the node fixed, a store can hold an
 archive a node took after it had handed the app on: one a node of an older
 build uploaded, one from a node whose clock ran fast, or from an app with no
 standby, cut off and restored elsewhere on the operator's word that the node
-was off. So `relish` now asks the cluster for its move records too, and
+was off. So `relish` now asks the leader for the cluster's move records too, and
 turns the app's moves, failovers and restores past activation into
 `Handover`s: from, to, and when it was asked for. An archive is left out if
 the last handover before it that involves its node took the app away from
@@ -2392,31 +2469,64 @@ that node:
 handovers
     .iter()
     .filter(|handover| handover.at_unix_ms <= taken_ms)
-    .filter(|handover| handover.from == manifest.node || handover.to == manifest.node)
+    .filter(|handover| handover.involves(&manifest.node))
     .max_by_key(|handover| handover.at_unix_ms)
-    .is_some_and(|last| last.from == manifest.node && last.to != manifest.node)
+    .filter(|last| last.took_it_off(&manifest.node))
 ```
 
 `max_by_key` gives an `Option`, empty when the node took part in no handover
-before the snapshot, and `is_some_and` answers `false` then: a node that
-never handed the app on took a current copy. `newest_whole_snapshot` splits
-the listing in two with `Iterator::partition`, the archives it may choose and
-the stale ones, and picks from the first as before. If only stale archives
-are left, the error says so and points at `--archive`, which still takes any
-archive you name: an operator who wants the old home's copy back can have
-it.
+before the snapshot. `Option::filter` keeps the value only if the closure says
+yes, so what comes out is the handover that took the app off the node, or
+`None`: a node that never handed the app on, or got it back, took a current
+copy. We return the handover rather than a `bool` because the operator needs
+to hear about it. `newest_whole_snapshot` picks from the archives with no such
+handover, and `relish` prints every newer one it skipped, with the move that
+made it stale. If only stale archives are left, the error lists them and
+points at `--archive`, which still takes any archive you name: an operator who
+wants the old home's copy back can have it.
 
-We counted from the request, not from activation, because the record keeps
-only the request time and the time of the last phase change. That errs one
-way: a cold move's source still snapshots for a few seconds after the
-request, and those archives are left out though they were current. It never
-errs the other way. We also didn't put the placement epoch in the archive
-manifest, which would have ordered archives without asking the cluster: the
-manifest is authenticated over its exact fields, so a new field is a format
-change, and a council recovered from a backup can hand out epochs it has
-already used. The cluster's move records are already there, and keep the
-last 50 moves. An archive from before the oldest one kept is judged by its
-time alone, as before.
+"Asks the leader" was the worst bug of the first version. `GET /v1/moves`
+answered from the state of whichever node you asked. That looks harmless, as
+every node runs the council's code, but only up to seven of them are members.
+On the others the state is empty, so a restore sent to a worker got an empty
+list, concluded that the app had never moved, and took the stale archive:
+the original bug, with nothing to warn you. The route is now a leader read
+like the app's spec. A node that isn't the leader forwards it, and when no
+leader can answer it's a 503. An empty list and "I don't know" are different
+answers, and an API that says the first when it means the second will
+eventually be believed.
+
+The records have a second limit: not every change of node is a move. When an
+app's home is decommissioned, the scheduler places the app afresh, and no
+`MoveRecord` is written. Say `db` failed over from `a` to `b`, `b` died for
+good, and the scheduler put `db` back on `a`. The last record still says `a`
+gave it away, so all of `a`'s new archives would be skipped and `b`'s old one
+restored. So `relish` also reads the app's present home, and when the last
+move on record didn't lead there, it refuses to choose and asks for
+`--archive`. We thought about guessing from the times instead, and didn't: a
+restore that stops and asks costs a minute, and one that picks wrong costs the
+data. The price is that a scheduled rehearsal of such an app needs its
+archives named until the app next moves.
+
+A handover counts from its request, not from activation, because the record
+keeps only the request time and the time of the last phase change. That can
+err both ways. The source runs, and snapshots, until it's fenced, which waits
+for the target to pull the image, so archives it took in those seconds or
+minutes are skipped though they were current. And the new home counts as
+current from the request, so a stale archive that it took before it became the
+home again passes. After this change that takes an older build, or a cut-off
+home with no standby. The two times also come from two clocks, the archive's
+from its node and the move's from the leader, so a clock that's off by a
+minute can put an archive on the wrong side. Printing what was skipped is how
+an operator catches these.
+
+We didn't put the placement epoch in the archive manifest, which would have
+ordered archives without asking the cluster: the manifest is authenticated
+over its exact fields, so a new field is a format change, and a council
+recovered from a backup can hand out epochs it has already used. The records
+aren't complete either. The council keeps the last 50 finished moves, deleting
+an app drops its own, and a recovered council has only those in the backup.
+Where there's no record, an archive is judged by its time alone, as before.
 
 ### Picking a node
 

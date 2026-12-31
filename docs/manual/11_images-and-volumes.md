@@ -898,14 +898,31 @@ which destinations hold each one.
 On a node in a cluster, a sweep snapshots only the apps the leader places on
 that node, and an app with a standby only while the node holds the app's
 writer lease ([Standby copies](#standby-copies)). A home cut
-off from the cluster stops snapshotting when its lease runs out, at most a
-minute after the cut and before the leader may fail the app over, so it
-never archives a copy that someone else has since taken over. Bun logs each
-app it leaves out and why (`not snapshotting default/db: it has a standby,
-and this node holds no writer lease for it`). A Bun that has just started
-snapshots nothing until the leader has answered it. Snapshots taken before
-any of that still upload. A Bun that isn't in a cluster snapshots every
-volume it holds.
+off from the cluster stops snapshotting an app with a standby when its lease
+runs out, at most a minute after the cut and before the leader may fail the
+app over, so it never archives a copy that someone else has since taken over.
+A Bun that has just started snapshots nothing until the leader has answered
+it. Bun logs each app it leaves out and why (`not snapshotting default/db: it
+has a standby, and this node holds no writer lease for it; trying again every
+minute`). An app left out only because the leader was out of reach is tried
+again every minute, so a short outage at the wrong moment doesn't cost a day's
+archive. Snapshots taken before any of that still upload. A Bun that isn't in
+a cluster snapshots every volume it holds.
+
+A stopped app isn't placed anywhere, so the sweeps leave it alone. Instead its
+node takes one last snapshot when `relish stop` has stopped the replica, and
+uploads it straight away, so the archive holds everything the app wrote. If
+Bun restarts or loses the leader in between, it takes the snapshot once it's
+back. Applying the app again puts it back on the schedule. The last snapshot
+needs a schedule on that node (`interval_secs` above 0), and has these limits:
+
+- An app that moved, failed over or was restored to another node leaves none
+  on the old one.
+- `relish delete` takes none: once the app is gone, the cluster no longer
+  knows which node held its current data. The volume stays on its node, but
+  what the app wrote after the last sweep is in no archive. Run `relish stop`
+  first, and delete the app once `relish snapshot list` shows the snapshot.
+- A stopped daemon set leaves none, because it has no home node.
 
 Archives are streamed to a spool file in `<volumes>/.snapshot-spool` and
 uploaded in 8 MiB parts, so a large volume doesn't need its size in memory.
@@ -1018,11 +1035,34 @@ keys `relish snapshot list --from` prints. Archives of any other volume, such
 as one the app no longer declares, are ignored, and naming one is refused.
 It also skips any archive a node took after the app had moved off that node,
 by a move, a failover or an earlier restore that the council still keeps a
-record of: that copy stopped being the app's when the move was asked for.
-So after a failover, a restore takes the new home's newest archive, or, if
+record of, and prints each newer archive it skipped, with the reason. So
+after a failover, a restore takes the new home's newest archive, or, if
 the new home hasn't taken one yet, the newest one the old home took while it
 was still the home. You can still name a skipped archive with `--archive`.
 `relish snapshot rehearse` picks its archives the same way.
+
+Read what it skipped before you rely on the choice, because the records have
+limits:
+
+- The app counts as moved from the moment the move was asked for, not from
+  when it changed node. The old home can go on writing until then, so its last
+  archives from that time are skipped although they were current. The time
+  includes pulling the image on the target, so it can be minutes.
+- An archive carries its node's clock and a move the leader's. If a home's
+  clock is wrong, an archive taken near the move can land on the wrong side of
+  it.
+- The council keeps the last 50 finished moves. Deleting an app drops its
+  records, and a council recovered from a backup has only those the backup
+  had. Without a record, the newest archive wins, whichever node took it.
+
+An app can also change node without a move: the scheduler places it afresh
+once its home is decommissioned, or, after a stop, once the home no longer
+matches the app's required labels. The records then don't say which archive is
+current. If the last move on record didn't go to the app's present home, the
+restore and the rehearsal refuse to choose, list what they skipped, and ask
+for `--archive`. That includes an app whose failover target you've
+decommissioned. It lasts until the app moves again, so give a scheduled
+rehearsal of such an app its `--archive`.
 
 `relish` lists the store with the credentials in its own environment, and
 the target opens it with the credentials in the target's environment, as the
