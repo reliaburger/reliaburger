@@ -1,0 +1,371 @@
+{
+ "schema": 1,
+ "kind": "k3s",
+ "started": "2026-12-31T23:23:59+00:00",
+ "provisional": true,
+ "commit": "3757d056a8bd-dirty",
+ "host": {
+  "model": "Apple M5 Max",
+  "cpus": 18,
+  "system": "macOS-27.3-arm64-arm-64bit-Mach-O"
+ },
+ "settings": [],
+ "poll_seconds": 0.02,
+ "seed": 3373,
+ "stopped_early": null,
+ "cells": [
+  {
+   "title": "k3s, 1 node",
+   "nodes": 1,
+   "version": [
+    "k3s version v1.37.3+k3s1 (77c47460)"
+   ],
+   "edits": [
+    {
+     "seconds": 0.552036921,
+     "load": 14.27734375,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.137390749,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.414646172,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.54156568,
+     "load": 13.9345703125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.132201191,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.40936448900000005,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.545768359,
+     "load": 13.9345703125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.133979905,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.41178845399999997,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.534961826,
+     "load": 13.17529296875,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.134821241,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.40014058499999994,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.54372081,
+     "load": 13.17529296875,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.134960408,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.4087604020000001,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.560453986,
+     "load": 13.17529296875,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.151519125,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.408934861,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.583321554,
+     "load": 12.9267578125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.150898539,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.43242301499999997,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.595024965,
+     "load": 12.9267578125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.14948791,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.445537055,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.543381016,
+     "load": 12.77099609375,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.142718847,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.40066216899999996,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.620552081,
+     "load": 12.7890625,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.173152356,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.447399725,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.532240106,
+     "load": 12.5654296875,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.131175688,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.40106441800000003,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.538943751,
+     "load": 12.19970703125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.134434947,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.404508804,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.547381901,
+     "load": 12.19970703125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.1298341,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.41754780099999994,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.63435483,
+     "load": 12.103515625,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.127413884,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.5069409460000001,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.543277638,
+     "load": 11.93505859375,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.142492096,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.40078554199999994,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.520273442,
+     "load": 11.5634765625,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.128467053,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.39180638900000003,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.546136895,
+     "load": 11.18798828125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.133834361,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.41230253399999994,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.525505332,
+     "load": 11.18798828125,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.128294053,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.3972112790000001,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.555127296,
+     "load": 10.77099609375,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.140697215,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.414430081,
+       "waits": []
+      }
+     ]
+    },
+    {
+     "seconds": 0.604424151,
+     "load": 11.27978515625,
+     "stages": [
+      {
+       "name": "kubectl apply",
+       "seconds": 0.152901084,
+       "waits": []
+      },
+      {
+       "name": "kubectl rollout status",
+       "seconds": 0.451523067,
+       "waits": []
+      }
+     ]
+    }
+   ],
+   "refused": [],
+   "unobserved": [],
+   "wrong_health": [
+    {
+     "exit": 1,
+     "seconds": 601.000874214,
+     "first_failed_probe": null,
+     "told_after": null,
+     "lines": [
+      [
+       null,
+       "Waiting for deployment \"verdict\" rollout to finish: 1 old replicas are pending termination..."
+      ],
+      [
+       null,
+       "error: deployment \"verdict\" exceeded its progress deadline"
+      ]
+     ]
+    }
+   ],
+   "load": [
+    10.77099609375,
+    14.9677734375
+   ]
+  }
+ ]
+}

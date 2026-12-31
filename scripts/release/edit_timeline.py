@@ -290,9 +290,11 @@ def render_cell(title, cell):
              "| Stage, in order | Edits | Median (s) | p95 (s) | Range (s) | Share |",
              "|---|---|---|---|---|---|"]
     for name, summary in cell["stages"].items():
-        described = "; ".join(what.get(part, part) for part in name.split("+"))
+        described = "; ".join(what[part] for part in name.split("+") if part in what)
         waits = ", ".join(str(wait) for wait in summary["waits"])
-        lines.append(_row(f"{name}: {described}" + (f" (wait {waits})" if waits else ""), summary))
+        lines.append(_row(name + (f": {described}" if described else "") + (f" (wait {waits})" if waits else ""), summary))
+    if not cell["waits"]:
+        return "\n".join(lines) + "\n"
     lines += ["", "| Wait | Edits | Median (s) | p95 (s) | Range (s) | Share |",
               "|---|---|---|---|---|---|"]
     shared = {}

@@ -211,6 +211,12 @@ class Rendering(unittest.TestCase):
         self.assertIn("| Whole loop | 1 | 10.00 | 10.00 | 10.00 to 10.00 |", text)
         self.assertRegex(text, r"\| 5\. .* \| n/a \|")
 
+    def test_a_cell_with_no_waits_has_no_table_of_them(self):
+        text = timeline.render_cell("k3s", timeline.summarise_cell([{"seconds": 1.0, "stages": [
+            {"name": "kubectl apply", "seconds": 1.0, "waits": []}]}]))
+        self.assertNotIn("| Wait |", text)
+        self.assertIn("| kubectl apply | 1 |", text)
+
     def test_waits_that_share_a_stage_are_marked_as_upper_bounds(self):
         stages = timeline.stages_of(timeline.marks_from(surge_first_samples()))
         text = timeline.render_cell("runc", timeline.summarise_cell(
