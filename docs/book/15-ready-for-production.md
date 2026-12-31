@@ -15332,6 +15332,28 @@ terminal or fresh pipes, since the failed attempt's descriptors died in the
 owner's queue, and all attempts share one 10 s deadline
 (`OWNER_ATTACH_TIMEOUT`), so asking again never stretches the wait.
 
+The deadline needed more care than that, as review of the first version
+showed. That version put a `tokio::time::timeout` around the blocking send,
+and a timeout there doesn't stop anything. `spawn_blocking` runs its closure
+on a thread of Tokio's blocking pool, and dropping the future that waits for
+it only stops the waiting. The thread carries on. So a send that was slow,
+or queued behind a busy pool, could hand the owner the request after Bun had
+told the caller the attach failed and dropped its ends of the stdio. A
+command without a terminal would then run with nobody watching it. Now
+nothing abandons the send. It bounds itself: it refuses to connect after its
+latest start, each write waits at most 250 ms, and no write starts after the
+last one that can finish in time. The loop starts an attempt only while one
+send still fits before the deadline (`ATTACH_SEND_RESERVE`), and the pause
+between attempts never runs past that point. If the deadline passes while
+Bun waits for the "started" line, Bun drops the socket, and the owner kills
+the command as it would for any session that ends. Two tests pin this down.
+One gives an attach less than a send's reserve and checks that the owner
+never hears from it. The other makes a send whose latest start has passed,
+as a queued one would, and checks that it never connects. A third test, on
+Linux, plays an owner that hangs up on every request until just before the
+deadline, then checks that no request arrived after the last moment to send
+one.
+
 ### Bun's side: bytes in, events out
 
 Bun holds the other ends: a pseudo-terminal's controller, or three pipes. The
