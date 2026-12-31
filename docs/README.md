@@ -234,7 +234,8 @@ moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 0.3.6 moves the state format to 79, so a 0.3.5 cluster starts afresh on 0.3.6,
 0.4.0 moves both to 64/80, so a 0.3.6 cluster starts afresh on 0.4.0,
 0.4.1 moves both to 65/81, so a 0.4.0 cluster starts afresh on 0.4.1,
-and 0.4.2 moves both to 66/82, so a 0.4.1 cluster starts afresh on 0.4.2
+0.4.2 moves both to 66/82, so a 0.4.1 cluster starts afresh on 0.4.2,
+and 0.4.3 moves both to 67/83, so a 0.4.2 cluster starts afresh on 0.4.3
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
 recorded. To start afresh without re-applying everything by hand,
