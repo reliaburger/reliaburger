@@ -469,9 +469,11 @@ Four built-in alert rules catch the most common failure modes:
 3. **memory_high** — memory above 85% for 10 minutes (warning)
 4. **disk_high** — disk above 80% for 5 minutes (warning)
 
-0.4.2 added four about standby copies, each a warning once it has held for
-a minute: **standby_stale**, an app's copy older than its `max_loss`;
-**standby_seeding_slow**, a first copy still on its way an hour past it;
+0.4.2 added four about standby copies, each a warning, and most of them once
+they've held for a minute: **standby_stale**, an app's copy late, so that the
+app won't fail over by itself, or soon won't (this one doesn't wait: it has
+to be out before that happens); **standby_seeding_slow**, a first copy still
+on its way an hour past the app's `max_loss`;
 **standby_lost**, no node able to hold one; and **standby_new_volume**, an
 app on a new volume while its standby keeps the old one's last copy, which
 waits five minutes instead of one. Unlike the first four, they read series with an `app` label,

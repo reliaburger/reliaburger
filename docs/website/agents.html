@@ -416,7 +416,11 @@ proposes them with <code>relish agent propose</code>.</p>
 <p><code>diagnose</code> exits <code>0</code> whatever it finds.</p>
 <p><code>explain crashloop</code> says what a finding means, reading only the binary: its
 <code>meaning</code>, <code>thresholds</code> (the constants the check compares against) and
-<code>decided_in</code>, the line that reports it. With no id it lists every finding.</p>
+<code>decided_in</code>, the line that reports it. With no id it lists every finding.
+A <code>failover-withheld</code> app has lost its node and waits for a person. The
+leader fails an app over by itself only when that can't lose more than the
+app's <code>max_loss</code>, and its reason has the sum. Report it; the choice to lose
+more is your human's.</p>
 <p><code>explain --restart web-0</code>, <code>--placement web-1</code> or <code>--refusal web</code> asks why
 the cluster did something: the <code>rule</code>, its <code>evidence</code> and the code that
 decides it. A decision the records don't hold is <code>not_found</code>, meaning

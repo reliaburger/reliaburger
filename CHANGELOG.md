@@ -17,7 +17,7 @@ Not released yet: this is what the train carries.
 
 ### Upgrading
 
-- Nothing yet.
+- `[app.x.standby] max_loss` must be at least `3m` (it was `1m`): `relish apply`, a GitOps sync and `relish cluster import` refuse a shorter one and say why. Raise it in your config before you carry it over; an app at `5m` or more needs no change ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
 
 ### Added
 
@@ -25,7 +25,9 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- `max_loss` is the real limit on what an automatic failover may lose. The leader fails an app over by itself only when the copy's age at its node's last word, plus the minute that node may have gone on writing under its lease, fits the window; otherwise it leaves the app to a person and shows the sum. In 0.4.2 it allowed a minute more than `max_loss`, and the lease's minute on top. The council refuses a failover over the limit too. After losing the leader as well as the app's node, an app with a window under about `8m` may be left to a person ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
+- `relish inspect`, `relish apps`, `relish wtf` and the `standby_stale` alert warn when a standby copy is late, before it's too old for an automatic failover (from a `max_loss` of `5m` up), not once it's older than `max_loss`. The alert reads a new series, `reliaburger_standby_copy_late_ratio`, and no longer waits a minute ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
+- A standby starts its next copy half of `max_loss` after it asked for the last one, not after the last one arrived, so a slow send no longer makes every copy older ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
 
 ### Fixed
 

@@ -929,7 +929,9 @@ cluster couldn't meet it, and decided against it. Downtime depends on things
 we don't control (how long the image takes to pull onto the standby, how long
 PostgreSQL takes to replay its WAL), and a promise a slow disk can break is
 worse than no promise. So the app states what it can afford to lose, the
-copy runs every half of that, and `relish inspect` will *compute* the
+copy runs every half of that (why half, and why the number can't be under
+three minutes, is [arithmetic we got wrong once](#one-number-not-one-number-and-a-minute)),
+and `relish inspect` will *compute* the
 downtime bound and show it, without promising it.
 
 The window is a newtype, `MaxLoss(Duration)`, and it parses itself:
@@ -942,7 +944,7 @@ pub struct MaxLoss(Duration);
 
 Chapter 18 met `try_from = "String"` with `StopSignal`: serde reads the
 value as a `String` and hands it to our `TryFrom<String>`, which here parses
-`"5m"` and checks it's between a minute and a day. So a config with
+`"5m"` and checks it's between three minutes and a day. So a config with
 `max_loss = "10s"` fails to *parse*, with the field's line, and no `AppSpec`
 ever holds a window we can't keep. Once the type exists, its rules can't be
 skipped.
@@ -986,8 +988,8 @@ pub enum StandbyPhase {
 ```
 
 The plan had four states: seeding, current, *stale* and lost. Only three are
-stored. A stale standby is a current one whose cut has grown older than
-`max_loss`, and nothing happens in the cluster to make it so; time just
+stored. A stale standby is a current one whose cut has grown too old, or
+nearly, for the leader to fail over onto by itself, and nothing happens in the cluster to make it so; time just
 passes. If the leader wrote "stale" into Raft, every reader would see the
 verdict as of the last write, and there'd be a window where the record said
 current and the clock said stale. So `StandbyRecord::state(now, max_loss)`
@@ -1138,7 +1140,8 @@ the stream back into a snapshot. That's the whole transport: the first copy
 (the **seed**) is a full send, and every copy after it is an increment
 against the last cut both sides hold.
 
-So the loop, from the standby's side, every half of `max_loss`:
+So the loop, from the standby's side, every half of `max_loss`, counted from
+when it last asked:
 
 1. Ask the home for a cut. The home snapshots each of the app's volumes
    under one name, `g{generation}-{sequence}` (the next number in its generation: cuts
@@ -1316,7 +1319,7 @@ The second flaw: there was only one series, the age of a recorded copy. A
 standby being re-seeded on a new node, or lost altogether, has no recorded
 copy, so the series vanished, and a firing `standby_stale` alert resolved
 itself just as things got worse. Now each phase writes its own series:
-`reliaburger_standby_copy_age_ratio` with a copy (`standby_stale` past 1),
+`reliaburger_standby_copy_late_ratio` with a copy (`standby_stale` past 1),
 `reliaburger_standby_seeding_ratio` while a first copy is on its way, over
 the window plus an hour (`standby_seeding_slow` past 1), and
 `reliaburger_standby_lost` at 1 while no node can hold one
@@ -1509,7 +1512,9 @@ isn't a copy of it.
   line, and `a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not`
   the note under `relish apps`.
 - `standby_stale_fires_past_the_window_and_clears_after_a_new_copy` runs
-  the alert rule against a ratio that crosses 1 and comes back.
+  the alert rule against a ratio that crosses 1 and comes back, and
+  `the_stale_rule_fires_on_a_late_copy_without_a_hold` pins which ratio, and
+  that it doesn't wait.
 - `a_series_the_home_stops_writing_ends_on_zero_once` and
   `the_old_homes_stale_alert_resolves_once_it_isnt_the_home` are #3364's: a
   series the home stops writing ends on one 0, and the old home's firing
@@ -2071,11 +2076,10 @@ lose. A standby that was dead for a week and came back for a minute could
 be failed over onto, losing a week. So the leader now asks, in
 `standby::failover::withheld`, how old the copy was when the home was last
 heard from (now minus the home's silence, on the leader's own clock) and
-leaves anything past `max_loss` plus a minute to the operator. The minute
-is the slack the copy's own plumbing needs: a cut is recorded only after
-the standby has received and reported it, seconds to half a minute after
-it was taken, and the leader hears from the home only every ten seconds.
-It also leaves a cordoned home alone: a node someone is draining, or an OS
+leaves anything too old to the operator. We gave it a minute of slack past
+`max_loss`, for the time a copy takes to arrive and be recorded, and that
+minute was a mistake we shipped
+([below](#one-number-not-one-number-and-a-minute)). It also leaves a cordoned home alone: a node someone is draining, or an OS
 rollout is rebooting, is planned downtime, and failing over would trade a
 known wait for up to `max_loss` of lost writes.
 
@@ -2105,9 +2109,8 @@ minutes the leader waits before calling the home dead. Nothing is written
 in those two minutes, so any app with a window under about three and a half
 minutes would have every failover flagged as breaking its promise. The loss
 is now measured from the cut to the home's last contact with the leader,
-both on the leader's clock, plus the 55 seconds a home cut off at that
-moment could still write under its last lease before its owner killed the
-app (`FailoverFacts::loss_bound_ms`): a bound, so the timeline says "up to".
+both on the leader's clock, plus the lease a home cut off at that moment
+could still write under (`FailoverFacts::loss_bound_ms`): a bound, so the timeline says "up to".
 The age at activation stays only for display.
 
 A re-check found three more. A home gossip had forgotten (it reaps a dead
@@ -2196,6 +2199,147 @@ holds. And the evidence `relish wtf` builds its `failover-withheld` finding
 from had passed `Some(true)` for fencing, a placeholder from before there
 was anything to pass, so a standby that couldn't fence never showed up
 there. It now passes the map, and leaves out only the short wait.
+
+### One number, not one number and a minute
+
+An app says `max_loss = "5m"`. How much can it lose? In 0.4.2 the honest
+answer was: almost seven minutes. Not on a normal day, but nothing in the code
+stopped it, and the manual said "plus a minute" where it should have said
+sorry ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
+
+Two minutes had crept in, each for a good reason. The leader allowed a copy to
+be a minute older than the window, because a copy takes time to send and
+report. And it judged only the copy's *age*, when a home that's cut off goes
+on writing until its lease stops it, which is up to a minute after anyone
+last heard from it. We'd already counted that second minute in the failover's
+record. We just hadn't asked whether it still fitted.
+
+So let's do the sum properly. What can be lost is everything the home wrote
+after the cut:
+
+```text
+loss <= (when the leader last heard the home - when the cut was taken) + the lease
+```
+
+```rust
+pub fn loss_bound_ms(taken_unix_ms: u64, heard_unix_ms: u64) -> u64 {
+    let lease_ms = u64::try_from(LEASE.as_millis()).unwrap_or(u64::MAX);
+    heard_unix_ms
+        .saturating_add(lease_ms)
+        .saturating_sub(taken_unix_ms)
+}
+
+pub fn within_window(taken_unix_ms: u64, heard_unix_ms: u64, max_loss_ms: u64) -> bool {
+    loss_bound_ms(taken_unix_ms, heard_unix_ms) <= max_loss_ms
+}
+```
+
+It's three lines of arithmetic, and it's worth being fussy about them. The
+three times come from three clocks. The cut is stamped by the home, *before*
+it takes the snapshot, and clamped to the leader's clock when it's recorded, so
+a home whose clock runs behind only makes its copy look older. The lease runs
+from when the home *sent* its renewal, which is before the leader heard it.
+And the owner kills the app five seconds before the lease ends, yet we count
+all sixty. Those five seconds are for what the sum can't see: a clock drifting
+over the lease, a kill that takes a moment, and wall clocks on two nodes that
+NTP keeps close but not equal. We assume they're within about three seconds of
+each other. If yours aren't, fix NTP first.
+
+`withheld_all` asks `within_window` before the leader decides. The council
+asks again in `admit`, for automatic failovers only: someone may have lowered
+the window while the entry was on its way, and a promise that one node checks
+is a habit, not an invariant. An operator can still fail over past the window.
+Losing six minutes of writes may well beat losing the evening, but that's a
+person's call.
+
+Now, a stricter rule is easy to write and easy to make useless. If a healthy
+standby's copy doesn't fit, no app ever fails over by itself again, and we've
+"fixed" the loss by removing the feature. How old does a healthy copy get? A
+new one starts every half of `max_loss`. It's picked up on a two-second poll,
+sent, and reported on the next poll. And when the home was *also* the leader,
+its successor can't know when it was last heard from, so it counts from its
+own takeover, a few seconds later. The other half of the window has to hold
+all of that and the lease:
+
+| | |
+|---|---|
+| Polls and the report | 5 s |
+| Sending the copy | 15 s |
+| A new leader takes over | 10 s |
+| The writer lease | 60 s |
+| **Half the window** | **90 s** |
+
+Twice 90 seconds is three minutes, and that's the new minimum. It was one
+minute, which couldn't work: a 60-second lease alone filled it. The constant
+is written as the sum, so changing the lease changes the minimum:
+
+```rust
+pub const MIN_MAX_LOSS: Duration = Duration::from_secs(
+    2 * (COPY_POLLS.as_secs() + COPY_SEND.as_secs() + LEADER_TAKEOVER.as_secs() + LEASE.as_secs()),
+);
+```
+
+That works because `Duration::from_secs` and `as_secs` are `const fn`:
+functions the compiler can run while it compiles, so their results can
+initialise a constant. In C you'd reach for a macro here, and in Go or Python
+you'd compute it at start-up. Rust checks the arithmetic at build time, and an
+overflow is a compile error.
+
+The sum also found a bug in the copy loop. It counted the interval from when
+the last copy *arrived*, so a copy that took 15 seconds to send made the next
+one 15 seconds late, and then took 15 seconds itself. The sending time counted
+twice. `CopySchedule` now counts from when the copy was asked for. It keeps
+the *first* ask when one fails, because the home hands a retry the cut it
+already took:
+
+```rust
+fn ask(&mut self, app: &AppId, now: Instant) {
+    self.asked_at.entry(app.clone()).or_insert(now);
+}
+```
+
+`entry(...).or_insert(now)` writes only if there's nothing there yet, the
+map's version of Python's `setdefault`.
+
+The warning had to move as well. It used to say a copy was stale once it was
+older than `max_loss`, which is now a minute after the app has already lost
+its automatic failover. `late_copy_ms` picks an age between a healthy copy's
+and the oldest usable one, at least 70 seconds before the latter where the
+window has room, because that's how long an alert can take to fire: ten
+seconds to collect, then two evaluations thirty seconds apart. At three
+minutes there's no room. The gap is ten seconds, and we'd rather say so in the
+manual than pretend.
+
+What does it cost? Lose the home, and then lose the leader while it's waiting
+out the two minutes, and the new leader counts from its own takeover, up to two
+minutes late. With a short window the sum no longer fits, and the app waits
+for a person although its copy was fine. 0.4.2 would have failed it over. We
+could have the council remember when each home went quiet, so that a new leader
+needn't guess, but that's a new thing to keep in Raft and to get right, for the
+second fault in a row. An app that cares can state eight minutes or more.
+
+The proof is in the lease model from the start of this chapter, extended
+rather than copied. The standby now copies the volume the way the product
+does, the nodes' wall clocks disagree by up to three seconds, and the model's
+app writes for as long as it runs, so the model knows the *true* loss of every
+failover. A fourth invariant, I4, compares three numbers: the true loss is no
+more than the record says, and the record says no more than `max_loss`. A
+second property kills the home of a healthy cluster at a random moment, leader
+or not, at exactly three minutes, and insists that it fails over. The two pull
+in opposite directions, which is the point: one rule that never fails over
+satisfies the first, and one that always does satisfies the second.
+
+- `no_automatic_failover_loses_more_than_the_window` is I4 under every fault
+  the model has, with random windows and sending times.
+- `a_healthy_standby_always_fails_over_at_the_shortest_window` is the other
+  property.
+- `a_minute_of_slack_loses_more_than_the_window` puts 0.4.2's slack back and
+  checks that the model objects. `the_window_is_reached_and_held` checks that
+  the runs have failovers, withheld ones, and losses near the limit, so the
+  first property isn't true for want of trying.
+- `the_leader_fails_over_only_when_the_whole_possible_loss_fits_the_window`
+  and `the_council_refuses_an_automatic_failover_that_may_lose_more_than_the_window`
+  pin the edge to the millisecond.
 
 ### What the tests check
 
@@ -3325,9 +3469,8 @@ withheld_all(state, change, home_heard_unix_ms, target_fences)
 empty: exactly the old signature, from the same checks, in the same order.
 The assessment passes "now" as the moment the home was last heard from, as
 if it died this second, so the copy's age is today's age. The leader, when
-it really happens, counts to the home's last renewal instead and allows
-`max_loss` plus a minute, so a copy right at that edge can be judged one way
-by the forecast and the other by the leader. That's why the gate's lane
+it really happens, counts to the home's last renewal instead, so a copy
+right at the edge of its window can be judged one way by the forecast and the other by the leader. That's why the gate's lane
 shouldn't read the edge strictly.
 
 The first review of this PR tightened three more things. "About two
@@ -3431,17 +3574,15 @@ file, caught it.
 
 ### What the record says, and what the ledger says
 
-The failover's record carries `cut_age_ms`, which the product reads as "the
-writes in this window are on the old home's copy". The ledger shows it's an
-upper bound, and a loose one. The age is measured when the failover
-activates, so it includes the two minutes the leader waited for the home to
-be declared dead, and nothing was written in those two minutes. With a
-two-minute `max_loss`, every automatic failover's record says it lost more
-than the window, and its event goes out as critical, while the ledger shows a
-minute or less lost. The lane judges the loss from the ledger, checks the
-record's age is never smaller than it, and counts the records that call
-themselves over the window, so the gap shows in every gate record until the
-product measures the loss from the last write it could have taken.
+The failover's record carries two numbers. `cut_age_ms` is the cut's age when
+the failover activated. It includes the two minutes the leader waited for the
+home to be declared dead, when nothing was written, so it's only for display.
+`loss_bound_ms` is the promise: from the cut to the home's last word, plus the
+lease it may have written under after it. The lane reads the real loss from
+the ledger, checks that the record's numbers are never smaller, and fails any
+automatic failover whose `loss_bound_ms` is over `max_loss`, even when the
+ledger lost less. The promise is what the leader *allowed*, not what it got
+away with.
 
 ### A daemon set's missing copy
 

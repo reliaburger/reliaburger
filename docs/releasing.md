@@ -2526,7 +2526,8 @@ the real `curl … | sh` install against it on every host we advertise.
      reads every copy of the volume on both labelled nodes and judges, from
      the ledger: no two writers' runs overlapping, nothing in a copy set
      aside after the decision, a loss within `max_loss` and within the failover record's
-     window, the app on exactly one node, one failover per loss, and the
+     window (the app's `max_loss` is 3m, and 10m for the two scenarios that lose the leader
+     while it waits), the app on exactly one node, one failover per loss, and the
      old home the standby again. A fault that missed its phase fails the
      scenario. About 40 minutes. A failure keeps the "Standby copies of a
      volume" row where it is.
@@ -3183,12 +3184,12 @@ the real `curl … | sh` install against it on every host we advertise.
    The `standby` feature (#2114) runs `soak-standby` on a node labelled
    `soak-standby` (1 or 3), a busybox writer that appends a ledger line a
    second to its volume, `SEQ BOOT RUN EPOCH`: the node's boot id, a nonce
-   drawn at each start, and the time, with `max_loss = "2m"`. Every settle
+   drawn at each start, and the time, with `max_loss = "3m"`. Every settle
    and heavy check samples its `standby` in `/v1/diagnostics/apps` and
    `standby_stale` in the home's `/v1/alerts`. Outside fault windows the
-   copy may not stay past its window for more than 420 s, the alert must
-   fire once the copy has been past its window for 150 s, and must not
-   stay firing 150 s after it's back. Every fourth cycle from cycle 0 the
+   copy may not stay late (the product's `stale`, from 110 s) for more than
+   480 s, the alert must fire once the copy has been late for 130 s, and
+   must not stay firing 130 s after a fresh copy. Every fourth cycle from cycle 0 the
    slot cuts the standby's TCP to the home's API port (an nftables table
    on the standby) for 270 s, wants the alert to fire, heals it and wants
    the alert to clear within 240 s (`feature:standby:probe`, 2 in a final,
@@ -3207,7 +3208,8 @@ the real `curl … | sh` install against it on every host we advertise.
    (the last line the old home wrote that the new home holds, against the
    cut) within `max_loss` and within the age the failover record gives its
    cut, every line written before the cut was taken present, the old home
-   the standby within 420 s, and never two writers: no ledger run writes
+   the standby within 420 s, no automatic failover whose record allows for
+   more than `max_loss` (`loss_bound_ms`), and never two writers: no ledger run writes
    after another started, runs never overlap in time, and no copy the old
    home kept aside (`*.move-tombstone-m*`) holds a line written after its
    failover was decided. Every check also counts the failovers the

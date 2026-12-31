@@ -414,6 +414,10 @@ proposes them with `relish agent propose`.
 `explain crashloop` says what a finding means, reading only the binary: its
 `meaning`, `thresholds` (the constants the check compares against) and
 `decided_in`, the line that reports it. With no id it lists every finding.
+A `failover-withheld` app has lost its node and waits for a person. The
+leader fails an app over by itself only when that can't lose more than the
+app's `max_loss`, and its reason has the sum. Report it; the choice to lose
+more is your human's.
 
 `explain --restart web-0`, `--placement web-1` or `--refusal web` asks why
 the cluster did something: the `rule`, its `evidence` and the code that

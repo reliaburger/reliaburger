@@ -1274,14 +1274,25 @@ max_loss = "5m"          # the data-loss window this app accepts
 ```
 
 `max_loss` is the most recent data the app accepts to lose if its node dies:
-from `1m` to `24h`, written like the other durations (`"90s"`, `"5m"`,
+from `3m` to `24h`, written like the other durations (`"200s"`, `"5m"`,
 `"1h"`). The copy is asynchronous. There's no synchronous replication, so a
 failover loses whatever was written since the last complete copy, and the
 promise is that this is bounded, stated in advance, and visible when it's at
-risk. Declaring a standby, or removing it, restarts the app once, because
+risk. `max_loss` is the whole of it: the leader never fails an app over by
+itself when it may lose more, and leaves that to you instead
+([failing over](12_operations.md#failing-over-onto-a-standby)). Declaring a standby, or removing it, restarts the app once, because
 a standby-protected app runs under a lease that keeps its node from writing
 after a failover, and it has to start that way; changing `max_loss`
 restarts nothing.
+
+Why not shorter than three minutes? A new copy starts every half of
+`max_loss`, and a node cut off from the cluster may go on writing for up to
+a minute before its app is stopped. So half the window, the minute, and 30
+seconds to send the copy and to notice that the node has gone have to fit
+in it, and three minutes is the shortest window they do. `relish apply`
+refuses a shorter one and says so. An app that writes more than its nodes
+can send in about 15 seconds, or a cluster under heavy load, needs a longer
+window: every extra minute gives the copy another 30 seconds.
 
 The leader picks the standby node and records it in the council, the
 standby pulls each copy from the app's node, as below, and when the app's
@@ -1336,8 +1347,8 @@ A policy `default` can't add `[standby]`: declare it on the app. An app with
 a standby is placed only on nodes with Btrfs volumes, and when none can take
 it, `relish apps` says so.
 
-Every half of `max_loss`, counted on the standby's own clock from its last
-complete copy, the standby node asks the app's node for a new copy. That
+Every half of `max_loss`, counted on the standby's own clock from when it
+asked for its last complete copy, the standby node asks the app's node for a new copy. That
 node takes a read-only Btrfs snapshot of each managed volume and sends each
 with `btrfs send`. The first copy is the whole volume; every later one sends
 only what changed since the last copy both nodes hold. The standby receives
@@ -1387,30 +1398,46 @@ move does. Each volume sent is recorded in the audit log as
 ```
 
 The line says `seeding its first copy for ...` before the first copy
-lands, `older than its window` once the copy is older than `max_loss`, `no
-standby: ...` with the reason when no node can hold one, and `the app
+lands, `late: soon too old to fail over by itself` when the next copy should
+have replaced this one, `too old to fail over by itself` once a failover
+might lose more than `max_loss`, `no standby: ...` with the reason when no node can hold one, and `the app
 wouldn't fit there today` when the standby node lacks the room to run the
 app if it took over. A first copy sends the whole volume, so it may take
 `max_loss` and an hour more before it counts as slow. `relish apps` and
 `relish status` add the same line as a note under their tables for every
-app whose copy is past its window, which has no standby, or whose first copy
+app whose copy is late, which has no standby, or whose first copy
 is slow, and `relish wtf` reports them as `standby-stale`, `standby-lost`
 and `standby-seeding-slow` warnings.
 
+A copy is too old one minute before `max_loss`, because the app's node may
+write for that minute after it was last heard from. It's late some time
+before that, so you hear of it while the app still fails over by itself:
+
+| `max_loss` | A copy starts every | Late after | Too old after |
+|---|---|---|---|
+| `3m` | 1m 30s | 1m 50s | 2m |
+| `5m` | 2m 30s | 2m 50s | 4m |
+| `10m` | 5m | 7m | 9m |
+| `1h` | 30m | 44m 30s | 59m |
+
 The app's node writes into its own metrics, every collection tick and for
 each app it's the home of, labelled `app="namespace/name"`:
-`reliaburger_standby_copy_age_seconds` and
-`reliaburger_standby_copy_age_ratio` (the age over `max_loss`) once a copy is
-recorded; `reliaburger_standby_seeding_ratio` while a first copy is on its
+`reliaburger_standby_copy_age_seconds`,
+`reliaburger_standby_copy_age_ratio` (the age over `max_loss`) and
+`reliaburger_standby_copy_late_ratio` (the age over the one at which it's
+late) once a copy is recorded; `reliaburger_standby_seeding_ratio` while a first copy is on its
 way (how long, over `max_loss` plus an hour); `reliaburger_standby_lost`,
 1 while no node can hold one; and `reliaburger_standby_new_volume`, 1 while
 the app runs on a new volume and its standby keeps the old one (below). It computes the ages as it writes them, so
 they keep growing while it can't reach the leader. It's the app's node, not
 the standby, because the alerts matter most when the standby is the node
-that's cut off. Four built-in alerts read them, each once its value has
-held for a minute: `standby_stale` (the age ratio above 1),
-`standby_seeding_slow` (the seeding ratio above 1), `standby_lost` and
-`standby_new_volume` (see `observability`).
+that's cut off. Four built-in alerts read them: `standby_stale` (the late
+ratio above 1), as soon as it's evaluated; `standby_seeding_slow` (the
+seeding ratio above 1) and `standby_lost`, once they've held for a minute;
+and `standby_new_volume`, after five (see `observability`). An alert can take
+70 seconds to fire, so `standby_stale` comes before the copy is too old from
+a `max_loss` of `5m` up. At `3m` there are only ten seconds between the two,
+and it can come up to a minute after.
 
 A series the node stops writing ends with one sample of 0: after a failover
 the old home, back on the network, is no longer the app's home, and its

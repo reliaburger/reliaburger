@@ -1270,9 +1270,11 @@ The leader leaves the failover to you, and says why in its log, in
 is down, in `relish wtf` (`failover-withheld`), when:
 
 - the app says `failover = "manual"`;
-- the copy was older than the app's `max_loss`, plus a minute, when the
-  home was last heard from: failing over would lose more than the app
-  accepted, and only you can say that's better than waiting;
+- the failover might lose more than the app's `max_loss`: the copy's age when
+  the home was last heard from, plus the minute the home may have gone on
+  writing under its lease, is over it. Only you can say that losing more is
+  better than waiting. The leader's line has the sum, and the council refuses
+  such a failover too, whatever the leader thought;
 - the standby is still seeding and the only whole copy is an earlier
   standby's, or the standby is held back (its volume was made again);
 - the home is cordoned, by `relish cordon`, a drain, an OS rollout or an
@@ -1281,6 +1283,14 @@ is down, in `relish wtf` (`failover-withheld`), when:
 - the council was just recovered from a backup or with `--force`: it can't
   know what leases the lost council granted, so it fails nothing over for
   the lease and its margin.
+
+A new leader can't know when the last one heard from the home, so it counts
+to its own takeover. When the home was the leader itself, that's seconds
+later, and `max_loss` has room for it. When the leader is lost *after* the
+home, while it waits out the two minutes, it can be two minutes later, and an
+app with a `max_loss` under about `8m` may then be left to you, although its
+copy was fresh. If you want failovers to survive losing two nodes one after
+the other, give the app a longer window.
 
 A leader that has just taken over hears each node's capability report
 afresh, within a few seconds. Until the standby's node has reported, the
@@ -1328,11 +1338,12 @@ $ relish timeline --app db
 ```
 
 What the failover lost is at most the writes between the cut and the home's
-last contact with the leader, both on the leader's clock, plus the 55
-seconds a home cut off then could still write under its last lease before
-its owner killed the app. The two minutes spent waiting for gossip to call
-the home dead aren't in it beyond that. That event is a warning, and
-critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
+last contact with the leader, both on the leader's clock, plus the minute a
+home cut off then could still write under its last lease. The two minutes
+spent waiting for gossip to call the home dead aren't in it beyond that. An
+automatic failover's bound is never more than `max_loss`. That event is a
+warning, and critical when the bound was more than `max_loss`, which only a
+failover by hand can be. Its details carry the same numbers (`lost_ms`,
 `cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
 them under `failover` (`loss_bound_ms`).
 
