@@ -1408,7 +1408,8 @@ relish secret encrypt --pubkey "$(relish secret pubkey --namespace team-a)" --va
 
 The leader creates the namespace's key within a few seconds of the
 namespace's commit. Until it has, `relish secret pubkey --namespace team-a`
-waits for it, whichever node it asks, for up to 15 seconds, and then fails with "namespace team-a's
+waits for it, whichever node it asks and through a leader election, for up
+to 15 seconds, and then fails with "namespace team-a's
 secret key isn't ready yet; retry" and a non-zero exit, so a script never
 gets an empty key. `relish secret encrypt` refuses an empty or malformed
 `--pubkey` too. In a script, stop on the first failure (`set -e`), so a

@@ -98,14 +98,7 @@ pub(super) async fn secret_public_key_handler(
         )
             .into_response();
     };
-    if !confirmed_lease_leader(council).await {
-        if headers.contains_key(LEADER_FORWARDED_HEADER) {
-            return NoLeaderRoute::AlreadyForwarded.into_response();
-        }
-        return public_key_from_leader(&state, council, directory.as_deref(), &headers, namespace)
-            .await;
-    }
-    let opted_in = council
+    let opted_in_here = council
         .read_desired(|state| {
             state
                 .namespaces
@@ -113,9 +106,10 @@ pub(super) async fn secret_public_key_handler(
                 .is_some_and(|spec| spec.secret_key)
         })
         .await;
-    if opted_in {
-        // The leader creates an opted-in namespace's first key within a few
-        // seconds of its commit: until then, say to retry (#3389).
+    if opted_in_here {
+        // Opted in, and no key here yet: the leader creates it within a few
+        // seconds of the namespace's commit, and a node that lags gets it
+        // soon after. Either way the answer is to retry (#3389).
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
@@ -128,6 +122,18 @@ pub(super) async fn secret_public_key_handler(
         )
             .into_response();
     }
+    // "Never opted in" is certain only on a leader that has just proved it
+    // leads: a follower, or a deposed leader, may not have applied the
+    // commit that opted the namespace in, and its 404 is the wrong answer
+    // #3389 was about. The proof is one heartbeat round on a healthy
+    // cluster, and only a key miss for a namespace not opted in here pays it.
+    if !confirmed_lease_leader(council).await {
+        if headers.contains_key(LEADER_FORWARDED_HEADER) {
+            return leader_unavailable(&NoLeaderRoute::AlreadyForwarded.to_string());
+        }
+        return public_key_from_leader(&state, council, directory.as_deref(), &headers, namespace)
+            .await;
+    }
     (
         StatusCode::NOT_FOUND,
         format!(
@@ -138,12 +144,29 @@ pub(super) async fn secret_public_key_handler(
         .into_response()
 }
 
+/// A 503 for a key read that needs the leader and can't reach one, with
+/// the code `relish secret pubkey` waits on: an election is the usual
+/// reason, and it settles within seconds (#3389).
+fn leader_unavailable(reason: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": reason,
+            "code": crate::sesame::types::LEADER_UNAVAILABLE,
+        })),
+    )
+        .into_response()
+}
+
 /// How long a follower waits for the leader's public-key answer.
 const PUBLIC_KEY_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The longest public-key answer a follower relays: a key and its
+/// generation, or an error line, are a few hundred bytes.
+const PUBLIC_KEY_ANSWER_MAX_BYTES: usize = 64 * 1024;
+
 /// Ask the leader for `namespace`'s public key with the caller's own
-/// credential, so the leader repeats every check, and pass its status and
-/// body on unchanged.
+/// credential, so the leader repeats every check, and relay its answer.
 async fn public_key_from_leader(
     state: &ApiState,
     council: &crate::council::CouncilNode,
@@ -154,7 +177,7 @@ async fn public_key_from_leader(
     let leader_url = match super::upgrade::leader_base_url(state, council, directory, headers).await
     {
         Ok(url) => url,
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => return leader_unavailable(&refusal.to_string()),
     };
     let request = mark_leader_forwarded(
         state
@@ -163,37 +186,12 @@ async fn public_key_from_leader(
             .get(format!("{leader_url}/v1/secret/public-key"))
             .query(&[("namespace", namespace)]),
     );
-    let request = copy_forwarded_auth(request, headers);
-    let exchange = async {
-        let response = request.send().await?;
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .cloned();
-        let body = response.bytes().await?;
-        Ok::<_, reqwest::Error>((status, content_type, body))
-    };
-    match tokio::time::timeout(PUBLIC_KEY_FORWARD_TIMEOUT, exchange).await {
-        Ok(Ok((status, content_type, body))) => {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut response = (status, body).into_response();
-            if let Some(value) = content_type
-                .and_then(|value| axum::http::HeaderValue::from_bytes(value.as_bytes()).ok())
-            {
-                response
-                    .headers_mut()
-                    .insert(axum::http::header::CONTENT_TYPE, value);
-            }
-            response
-        }
-        Ok(Err(error)) => unavailable_response(format!(
-            "could not ask the leader for namespace {namespace}'s public key: {error}"
-        )),
-        Err(_) => unavailable_response(format!(
-            "the leader did not answer for namespace {namespace}'s public key in time"
-        )),
-    }
+    crate::bun::batch::relay_bounded_leader_answer(
+        copy_forwarded_auth(request, headers),
+        PUBLIC_KEY_FORWARD_TIMEOUT,
+        PUBLIC_KEY_ANSWER_MAX_BYTES,
+    )
+    .await
 }
 
 /// Rotate or finalise a secret encryption key via Raft: the cluster's, or

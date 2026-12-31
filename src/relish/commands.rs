@@ -5559,9 +5559,11 @@ async fn fetch_secret_pubkey(
 }
 
 /// [`fetch_secret_pubkey`], asking again every `poll` for up to `wait`
-/// while the cluster answers the 503 whose code is
-/// [`SECRET_KEY_NOT_READY`](crate::sesame::types::SECRET_KEY_NOT_READY): a
-/// namespace committed a moment ago has no key yet (#3389). Past the wait
+/// while the cluster answers a 503 whose code is
+/// [`SECRET_KEY_NOT_READY`](crate::sesame::types::SECRET_KEY_NOT_READY) (a
+/// namespace committed a moment ago has no key yet, #3389) or
+/// [`LEADER_UNAVAILABLE`](crate::sesame::types::LEADER_UNAVAILABLE) (an
+/// election). Past the wait
 /// that 503's own error is returned, which says to retry. Any other error,
 /// another 503 included, returns at once. An empty key is an error: a
 /// script must never seal to one.
@@ -5585,7 +5587,7 @@ async fn fetch_secret_pubkey_within(
                 status: 503,
                 ref body,
             }) if namespace.is_some()
-                && key_not_ready(body)
+                && worth_waiting_for(body)
                 && tokio::time::Instant::now() + poll < deadline =>
             {
                 tokio::time::sleep(poll).await;
@@ -5595,10 +5597,15 @@ async fn fetch_secret_pubkey_within(
     }
 }
 
-/// Whether a 503's body says the namespace's key isn't created yet.
-fn key_not_ready(body: &str) -> bool {
+/// Whether a 503's body says to wait: the namespace's key isn't created
+/// yet, or the node needs a leader and none answers, as in an election.
+fn worth_waiting_for(body: &str) -> bool {
+    use crate::sesame::types::{LEADER_UNAVAILABLE, SECRET_KEY_NOT_READY};
     serde_json::from_str::<serde_json::Value>(body).is_ok_and(|answer| {
-        answer["code"].as_str() == Some(crate::sesame::types::SECRET_KEY_NOT_READY)
+        matches!(
+            answer["code"].as_str(),
+            Some(SECRET_KEY_NOT_READY | LEADER_UNAVAILABLE)
+        )
     })
 }
 
@@ -7740,8 +7747,35 @@ mod tests {
         );
     }
 
-    /// #3389: only the "not ready" 503 is worth waiting for. Any other 503,
-    /// such as a node with no council, fails at once.
+    /// #3389: an election is part of the same window: a node that can't
+    /// reach a leader answers 503 `leader_unavailable`, and relish waits on
+    /// that too.
+    #[tokio::test]
+    async fn secret_pubkey_waits_out_a_leader_election() {
+        let (base, server) = pubkey_server(vec![
+            (
+                503,
+                r#"{"error":"no cluster leader known yet; retry shortly","code":"leader_unavailable"}"#,
+            ),
+            NOT_READY,
+            (200, r#"{"public_key":"age1shopkey","generation":0}"#),
+        ])
+        .await;
+        let client = BunClient::new_with_token(&base, None);
+        let key = fetch_secret_pubkey_within(
+            &client,
+            Some("shop"),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        server.abort();
+        assert_eq!(key.unwrap(), "age1shopkey");
+    }
+
+    /// #3389: only the "not ready" and "no leader" 503s are worth waiting
+    /// for. Any other 503, such as a standalone node with no council, fails
+    /// at once.
     #[tokio::test]
     async fn secret_pubkey_fails_at_once_on_another_503() {
         let (base, server) = pubkey_server(vec![(503, "no council available")]).await;

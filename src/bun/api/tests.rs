@@ -14307,18 +14307,12 @@ async fn a_follower_forwards_the_rollouts_read_to_the_leader() {
     }
 }
 
-/// #3389: a follower that hasn't applied a namespace's commit yet knows
-/// nothing of it, so its own answer would be the 404 for a namespace that
-/// never opted in. It asks the leader instead, as the caller, and passes
-/// the leader's answer on: the key, or the "not ready yet" 503 with its
-/// code, which relish retries.
-#[tokio::test]
-async fn a_follower_asks_the_leader_for_a_namespace_key_it_lacks() {
-    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+/// A stand-in leader for the public-key read: a 503 "not ready" for
+/// `shop`, a key for any other namespace. It counts the reads in `asked`
+/// and checks each carries the forwarding mark and the caller's token.
+async fn public_key_leader_stub(asked: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
     let leader_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let leader_port = leader_listener.local_addr().unwrap().port();
-    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = Arc::clone(&asked);
     let leader = axum::Router::new().route(
         "/v1/secret/public-key",
         axum::routing::get(
@@ -14326,9 +14320,9 @@ async fn a_follower_asks_the_leader_for_a_namespace_key_it_lacks() {
                   axum::extract::Query(query): axum::extract::Query<
                 std::collections::HashMap<String, String>,
             >| {
-                let count = Arc::clone(&count);
+                let asked = Arc::clone(&asked);
                 async move {
-                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     assert!(headers.contains_key(LEADER_FORWARDED_HEADER));
                     assert!(headers.contains_key(axum::http::header::AUTHORIZATION));
                     match query.get("namespace").map(String::as_str) {
@@ -14351,6 +14345,86 @@ async fn a_follower_asks_the_leader_for_a_namespace_key_it_lacks() {
         ),
     );
     tokio::spawn(async move { axum::serve(leader_listener, leader).await.unwrap() });
+    leader_port
+}
+
+/// #3389: a read another node already forwarded, reaching a node that
+/// can't confirm it leads, isn't forwarded again: a 503 whose code says the
+/// leader is unavailable, which relish waits on, since an election is the
+/// usual reason.
+#[tokio::test]
+async fn a_forwarded_key_read_reaching_a_non_leader_is_a_retryable_503() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leader_port = public_key_leader_stub(Arc::clone(&asked)).await;
+    let (follower, nodes) = follower_of_the_leader_api_on(admin, None, leader_port).await;
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/secret/public-key?namespace=team",
+        &admin_key,
+        "",
+        &[(LEADER_FORWARDED_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    let json: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        json["code"],
+        crate::sesame::types::LEADER_UNAVAILABLE,
+        "{json}"
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #3389: a token scoped to other namespaces is refused by the node it
+/// asks, before anything goes to the leader.
+#[tokio::test]
+async fn a_key_read_outside_the_tokens_namespaces_is_refused_before_any_forward() {
+    let scoped = crate::sesame::token::create_token(
+        "team-b-reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-b".into()]),
+        },
+        None,
+    )
+    .unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leader_port = public_key_leader_stub(Arc::clone(&asked)).await;
+    let (follower, nodes) = follower_of_the_leader_api_on(scoped.token, None, leader_port).await;
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/secret/public-key?namespace=team-a",
+        &scoped.plaintext,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #3389: a follower that hasn't applied a namespace's commit yet knows
+/// nothing of it, so its own answer would be the 404 for a namespace that
+/// never opted in. It asks the leader instead, as the caller, and passes
+/// the leader's answer on: the key, or the "not ready yet" 503 with its
+/// code, which relish retries.
+#[tokio::test]
+async fn a_follower_asks_the_leader_for_a_namespace_key_it_lacks() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leader_port = public_key_leader_stub(Arc::clone(&asked)).await;
     let (follower, nodes) = follower_of_the_leader_api_on(admin, None, leader_port).await;
 
     let (status, reply) = send_bounded(

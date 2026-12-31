@@ -513,15 +513,39 @@ pub(crate) async fn relay_leader_answer(
     request: reqwest::RequestBuilder,
     deadline: std::time::Duration,
 ) -> Response {
+    relay_bounded_leader_answer(request, deadline, usize::MAX).await
+}
+
+/// [`relay_leader_answer`], refusing an answer whose body is longer than
+/// `max_body_bytes` with a 502, for a route whose answer is known to be
+/// small.
+pub(crate) async fn relay_bounded_leader_answer(
+    request: reqwest::RequestBuilder,
+    deadline: std::time::Duration,
+    max_body_bytes: usize,
+) -> Response {
     let exchange = async {
-        let response = request.send().await?;
+        let mut response = request.send().await?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        let body = response.bytes().await?;
-        Ok::<_, reqwest::Error>((status, headers, body))
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > max_body_bytes {
+                return Ok(None);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, reqwest::Error>(Some((status, headers, body)))
     };
     match tokio::time::timeout(deadline, exchange).await {
-        Ok(Ok((status, headers, body))) => {
+        Ok(Ok(None)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": format!("the leader's answer is longer than {max_body_bytes} bytes")
+            })),
+        )
+            .into_response(),
+        Ok(Ok(Some((status, headers, body)))) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut response = (status, body).into_response();
             if let Some(content_type) = headers.get(reqwest::header::CONTENT_TYPE)
