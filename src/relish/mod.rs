@@ -24,6 +24,7 @@ pub mod diff;
 pub mod events_cmd;
 pub mod exec_answer;
 pub mod exec_session;
+pub mod failing_checks;
 pub mod fault;
 pub mod fmt;
 pub mod gym;
