@@ -24,11 +24,11 @@ use super::{
     CertificateObservation, ClusterEvidence, CordonObservation, CouncilObservation,
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
-    IsolationObservation, JobWaitObservation, LatencyObservation, LaunchFailureObservation,
-    LogObservation, MoveFenceObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    SidecarObservation, TokenObservation, WtfInputs,
+    IsolationObservation, JobWaitObservation, LastSnapshotFailureObservation, LatencyObservation,
+    LaunchFailureObservation, LogObservation, MoveFenceObservation, NodeGitOpsDifference,
+    NodeGitOpsUnreadable, NodeIsolation, NodeObservation, OrphanRefusalObservation,
+    OrphanVolumeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
+    ServiceObservation, SidecarObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -252,6 +252,7 @@ pub async fn collect_with_latency(
         collect_council_evidence(cluster_enabled, &collected, council_result, collected_at);
     let restarts = collect_restarts(&collected, collected_at);
     let orphan_refusals = collect_orphan_refusals(&collected, collected_at);
+    let last_snapshot_failures = collect_last_snapshot_failures(&collected, collected_at);
     let deploys = collect_deploys(&collected, collected_at);
     let isolation = collect_isolation(&desired_result, capabilities_result.as_ref(), collected_at);
     let orphan_volumes = collect_orphan_volumes(&desired_result, &collected, collected_at);
@@ -377,6 +378,7 @@ pub async fn collect_with_latency(
             cpu_throttling: local.cpu_throttling,
             recent_logs,
             orphan_refusals,
+            last_snapshot_failures,
         },
     };
     Ok((inputs, local.latency))
@@ -767,6 +769,62 @@ fn collect_orphan_refusals(
     builder.finish_with_caveat(
         observed_at,
         "refusals are held in node-local, bounded, non-durable event rings",
+    )
+}
+
+/// The stopped apps whose last snapshot each node gave up on, and that
+/// still stand (#3367): the event stays the record until a later one on the
+/// same node says the app deployed there again, so its schedule takes it, or
+/// that somebody snapshotted or removed its volumes. Compared by the node's
+/// sequence number, as refusals are.
+fn collect_last_snapshot_failures(
+    collected: &[NodeCollection],
+    observed_at: u64,
+) -> Evidence<Vec<LastSnapshotFailureObservation>> {
+    let mut builder = EvidenceBuilder::default();
+    for node in collected {
+        let events = match &node.events {
+            Ok(events) => events,
+            Err(error) => {
+                builder.unavailable(format!("node {}: {error}", node.node_id));
+                continue;
+            }
+        };
+        for failure in events.iter().filter(|event| {
+            event.kind == EventKind::Stop
+                && event
+                    .details
+                    .get(crate::bun::last_snapshot::EVENT_DETAIL)
+                    .is_some_and(|state| state == "failed")
+        }) {
+            let (Some(app), Some(namespace)) = (&failure.app, &failure.namespace) else {
+                continue;
+            };
+            let settled = events.iter().any(|later| {
+                later.sequence > failure.sequence
+                    && later.app.as_ref() == Some(app)
+                    && later.namespace.as_ref() == Some(namespace)
+                    && (later.kind == EventKind::Deploy
+                        || matches!(
+                            later.action.as_deref(),
+                            Some("snapshot.created" | "volume.removed")
+                        ))
+            });
+            if settled {
+                continue;
+            }
+            builder.values.push(LastSnapshotFailureObservation {
+                node: failure.node.clone().unwrap_or_else(|| node.node_id.clone()),
+                app: app.clone(),
+                namespace: namespace.clone(),
+                error: failure.details.get("error").cloned().unwrap_or_default(),
+                timestamp: failure.timestamp,
+            });
+        }
+    }
+    builder.finish_with_caveat(
+        observed_at,
+        "failures are held in node-local, bounded, non-durable event rings",
     )
 }
 
@@ -2014,6 +2072,7 @@ mod tests {
         let evidence = collect_services(
             Ok(vec![crate::bun::diagnostics::DesiredAppEvidence {
                 drain_waiting: Vec::new(),
+                force_stopped_on: Vec::new(),
                 moving_copies: Vec::new(),
                 owner: None,
                 app: "api".to_string(),
@@ -2559,6 +2618,7 @@ mod tests {
         ];
         let db = crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "prod".into(),
@@ -2700,6 +2760,7 @@ mod tests {
         }];
         let desired = Ok(vec![crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "web".to_string(),
@@ -2849,6 +2910,77 @@ mod tests {
 
         assert!(evidence.value().is_none(), "{evidence:?}");
         assert!(evidence.unknown_reason().unwrap().contains("busy-1"));
+    }
+
+    /// #3367 review: a last snapshot the node gave up on stands until the app
+    /// starts there again, where the schedule takes it, or somebody takes a
+    /// snapshot by hand. Another app's events, and a stop that took its
+    /// snapshot, say nothing about it.
+    #[test]
+    fn a_failed_last_snapshot_stands_until_the_app_starts_or_is_snapshotted() {
+        use crate::bun::events::{AuditEvent, EventSeverity, EventStore};
+        let mut store = EventStore::new();
+        let stop = |store: &mut EventStore, app: &str, failed: bool| {
+            let details = if failed {
+                BTreeMap::from([
+                    ("last_snapshot".to_string(), "failed".to_string()),
+                    ("error".to_string(), "/data: disk full".to_string()),
+                ])
+            } else {
+                BTreeMap::new()
+            };
+            store.record_with_details(
+                100,
+                EventKind::Stop,
+                EventSeverity::Warning,
+                Some(app.to_string()),
+                Some("default".to_string()),
+                Some("busy-1".to_string()),
+                format!("{app} stopped"),
+                details,
+            );
+        };
+        for app in ["db", "restarted", "by-hand"] {
+            stop(&mut store, app, true);
+        }
+        stop(&mut store, "fine", false);
+        store.record(
+            100,
+            EventKind::Deploy,
+            EventSeverity::Info,
+            Some("restarted".to_string()),
+            Some("default".to_string()),
+            None,
+            "deployed".to_string(),
+        );
+        let _ = store.record_audit(AuditEvent {
+            timestamp: 100,
+            kind: EventKind::Operation,
+            severity: EventSeverity::Info,
+            action: "snapshot.created".to_string(),
+            principal: "alice".to_string(),
+            principal_kind: crate::sesame::types::PrincipalKind::Human,
+            app: Some("by-hand".to_string()),
+            namespace: Some("default".to_string()),
+            node: None,
+            source_address: None,
+            details: BTreeMap::new(),
+            message: "snapshot".to_string(),
+        });
+        let collected = vec![node_with_events(store.recent(EVENT_LIMIT, None, None))];
+
+        let evidence = collect_last_snapshot_failures(&collected, 200);
+
+        assert_eq!(
+            evidence.value().unwrap(),
+            &[LastSnapshotFailureObservation {
+                node: "busy-1".into(),
+                app: "db".into(),
+                namespace: "default".into(),
+                error: "/data: disk full".into(),
+                timestamp: 100,
+            }]
+        );
     }
 
     /// A busy node's ring: `filler` job completions at `filler_at`, then five

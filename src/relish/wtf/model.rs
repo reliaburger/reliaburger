@@ -196,6 +196,24 @@ pub struct OrphanRefusalObservation {
     pub timestamp: u64,
 }
 
+/// An app that stopped on a node whose last snapshot of its volumes failed
+/// every time (#3367): the node's `stop` event with `last_snapshot` =
+/// `failed`, with no later event saying the app started there again or
+/// someone took a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSnapshotFailureObservation {
+    /// The node that holds the volumes.
+    pub node: String,
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Why the last try failed.
+    pub error: String,
+    /// Unix timestamp, in seconds, of the last try.
+    pub timestamp: u64,
+}
+
 /// One current or recent deploy operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployObservation {
@@ -794,6 +812,8 @@ pub struct ApplicationEvidence {
     pub recent_logs: Evidence<Vec<LogObservation>>,
     /// Orphaned host workloads Bun refused to stop (#3102).
     pub orphan_refusals: Evidence<Vec<OrphanRefusalObservation>>,
+    /// Stopped apps whose last snapshot failed (#3367).
+    pub last_snapshot_failures: Evidence<Vec<LastSnapshotFailureObservation>>,
 }
 
 /// Complete timestamped input to the pure diagnosis engine.

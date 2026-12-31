@@ -1707,6 +1707,7 @@ async fn the_relay_refuses_a_followed_event_stream() {
 fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
     crate::bun::diagnostics::DesiredAppEvidence {
         drain_waiting: Vec::new(),
+        force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: "db".to_string(),
@@ -1849,6 +1850,29 @@ async fn a_snapshot_request_on_one_of_the_volume_homes_stays_there() {
         assert_eq!(snapshot_log(&cluster, entry).await, EVERY_SNAPSHOT_COMMAND);
     }
     assert!(snapshot_log(&cluster, 2).await.is_empty());
+}
+
+/// #3367 review: a node where a forced drain stopped one of several replicas
+/// isn't among the app's homes, but its copy is the one an operator there
+/// means: it may hold writes no snapshot has.
+#[tokio::test]
+async fn a_snapshot_request_where_a_forced_drain_stopped_a_replica_stays_there() {
+    let mut db = volume_app(&["node-2"]);
+    db.force_stopped_on = vec!["node-1".to_string()];
+    let cluster = start_cluster_with_desired(
+        vec![("node-1", vec![]), ("node-2", vec![]), ("node-3", vec![])],
+        vec![db],
+    )
+    .await;
+    for (status, body) in every_snapshot_command(&cluster, 0).await {
+        assert!(status.is_success(), "{status} {body}");
+    }
+    assert_eq!(snapshot_log(&cluster, 0).await, EVERY_SNAPSHOT_COMMAND);
+    // Anywhere else, the running replica's copy is the one meant.
+    for (status, body) in every_snapshot_command(&cluster, 2).await {
+        assert!(status.is_success(), "{status} {body}");
+    }
+    assert_eq!(snapshot_log(&cluster, 1).await, EVERY_SNAPSHOT_COMMAND);
 }
 
 /// Away from every home of a multi-replica app there is no one right copy,

@@ -4,9 +4,9 @@ use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
     CouncilObservation, CpuThrottleObservation, DeployObservation, Evidence, FaultObservation,
-    HealthObservation, LatencyObservation, LogObservation, OrphanRefusalObservation,
-    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
-    WtfUnknown,
+    HealthObservation, LastSnapshotFailureObservation, LatencyObservation, LogObservation,
+    OrphanRefusalObservation, ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk,
+    WtfReport, WtfSummary, WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -81,6 +81,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     }
     check_crashloops(inputs, &mut report);
     check_orphaned_workloads(inputs, &mut report);
+    check_last_snapshots(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
     check_standbys(inputs, &mut report);
@@ -249,6 +250,12 @@ fn record_application_unknowns(
     record_unknown(
         "orphan_refusals",
         &evidence.orphan_refusals,
+        &resource,
+        report,
+    );
+    record_unknown(
+        "last_snapshot_failures",
+        &evidence.last_snapshot_failures,
         &resource,
         report,
     );
@@ -958,6 +965,54 @@ fn check_orphaned_workloads(inputs: &WtfInputs, report: &mut WtfReport) {
                 "no node holds a host workload it couldn't stop after its owner died",
                 inputs.applications.orphan_refusals.caveat(),
             ),
+        });
+    }
+}
+
+/// An app stopped where it lives, and its node couldn't take the last
+/// snapshot of its volumes (#3367): what it wrote since the sweep before is
+/// on that disk alone. No row when there's none, as most clusters have no
+/// snapshot schedule.
+fn check_last_snapshots(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(failures) = inputs.applications.last_snapshot_failures.value() else {
+        return;
+    };
+    for failure in failures
+        .iter()
+        .filter(|failure| app_matches(inputs.app.as_deref(), &failure.app))
+    {
+        let LastSnapshotFailureObservation {
+            node,
+            app,
+            namespace,
+            error,
+            timestamp,
+        } = failure;
+        report.warnings.push(WtfFinding {
+            id: "last-snapshot-failed".to_string(),
+            title: format!(
+                "app {app}/{namespace} stopped on {node}, which couldn't take its last snapshot"
+            ),
+            details: vec![
+                format!("the last try failed: {error}"),
+                format!(
+                    "what it wrote since the scheduled snapshot before is only in its volumes on \
+                     {node}"
+                ),
+            ],
+            suggestion: format!(
+                "keep the volume; fix what the error names (a full disk, say), then run `relish \
+                 snapshot create {app} -n {namespace}`, with `--endpoint` naming {node} if the \
+                 app still runs elsewhere. {node}'s next sweep uploads it"
+            ),
+            correlated_events: vec![CorrelatedEvent {
+                timestamp: *timestamp,
+                kind: "stop".to_string(),
+                message: format!("{app}: last snapshot failed: {error}"),
+            }],
+            affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
         });
     }
 }
@@ -5289,6 +5344,7 @@ pub(super) mod tests {
                 cpu_throttling: available(Vec::new()),
                 recent_logs: available(Vec::new()),
                 orphan_refusals: available(Vec::new()),
+                last_snapshot_failures: available(Vec::new()),
             },
         }
     }
@@ -5338,6 +5394,7 @@ pub(super) mod tests {
                 cpu_throttling: gone(),
                 recent_logs: gone(),
                 orphan_refusals: gone(),
+                last_snapshot_failures: gone(),
             },
         }
     }
@@ -5442,6 +5499,50 @@ pub(super) mod tests {
             .map(|finding| finding.affected_resource.as_str())
             .collect();
         assert_eq!(resources, ["app.api/payments"]);
+    }
+
+    /// #3367 review: nothing else says that the only copy of what a stopped
+    /// app wrote last is the volume itself.
+    #[test]
+    fn a_failed_last_snapshot_is_a_warning_naming_the_node_and_the_next_step() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.last_snapshot_failures =
+            available(vec![crate::relish::wtf::LastSnapshotFailureObservation {
+                node: "node-2".to_string(),
+                app: "db".to_string(),
+                namespace: "payments".to_string(),
+                error: "/data: No space left on device".to_string(),
+                timestamp: NOW - 120,
+            }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "last-snapshot-failed")
+            .unwrap_or_else(|| panic!("no finding: {report:?}"));
+        assert_eq!(finding.affected_resource, "app.db/payments");
+        assert!(finding.title.contains("node-2"), "{}", finding.title);
+        assert!(
+            finding.details.iter().any(|line| line.contains("No space")),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish snapshot create db -n payments"),
+            "{}",
+            finding.suggestion
+        );
+        inputs.app = Some("web".to_string());
+        assert!(
+            !diagnose(&inputs)
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "last-snapshot-failed")
+        );
     }
 
     fn available<T>(value: T) -> Evidence<T> {

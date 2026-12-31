@@ -954,6 +954,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         cluster_http.clone(),
         Some(reconciler_state_dir),
         reliaburger::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+        None,
     );
 
     // HTTP API (serves /v1/placements for the reconcilers).

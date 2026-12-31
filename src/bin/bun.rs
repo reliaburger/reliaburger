@@ -2603,6 +2603,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 cluster_http.clone(),
                 Some(data_base.clone()),
                 config.runtime.stop_confirmation_timeout(),
+                Some(Arc::clone(&event_store)),
             );
         }
     }

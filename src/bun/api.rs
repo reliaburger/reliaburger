@@ -157,6 +157,9 @@ use moves::{
     move_volume_chunk_handler, move_volumes_handler, moves_handler, restore_request_handler,
     volumes_failover_handler, writer_lease_renew_handler,
 };
+/// The leader's row for each app, for tests of what a node makes of it.
+#[cfg(test)]
+pub(crate) use node_info::council_app_evidence;
 use node_info::{
     DesiredAppsSource, app_spec_handler, capabilities_handler, cluster_capabilities_handler,
     desired_apps_handler, diagnostics_handler, gather_desired_apps, health_handler, path_handler,

@@ -502,7 +502,7 @@ pub(super) async fn desired_apps_handler(
 ///
 /// `live` names the cluster's live members; `None` when this node can't
 /// tell, and then no app is reported as waiting for its volume home.
-pub(super) fn council_app_evidence(
+pub(crate) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
@@ -562,6 +562,7 @@ pub(super) fn council_app_evidence(
                     .collect(),
                 managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(spec),
                 stopped: desired.stopped_apps.contains(app_id),
+                force_stopped_on: crate::cluster::drain::force_stopped_on(desired, app_id, spec),
                 rollout_failed: desired.rollouts.get(app_id).and_then(|rollouts| {
                     rollouts
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))
