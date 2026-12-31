@@ -1051,7 +1051,12 @@ from the leader's takeover if it has changed since), and refuses the home's
 renewals from then on. `relish move status` says how long is left ("waiting
 42s for node-1's writer lease to run out"), and the timeline records the
 wait. A home that keeps renewing isn't powered off: the restore never
-activates, and is cancelled after ten minutes saying so. If leaders keep
+activates, and is cancelled after ten minutes saying so. Meanwhile the
+leader notes the wait's new end only once the noted one has passed, about
+once a minute, so `relish move status` can show an end up to a minute
+early, and the wait costs the council a handful of log entries, not one
+per renewal
+([#3335](https://github.com/reliaburger/reliaburger/issues/3335)). If leaders keep
 changing (each counts from its own takeover) or a recovered council holds
 its grants for that long, the restore is cancelled with a reason that says
 so: run it again. The target of such
