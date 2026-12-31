@@ -7846,6 +7846,8 @@ mod tests {
                         let _ = response.send(false);
                     }
                     AgentCommand::RecordConvergedRollouts { .. } => {}
+                    // The standby worker looks for cuts once (#3368).
+                    AgentCommand::VolumesDir { .. } => {}
                     _ => panic!("unexpected command"),
                 }
             }
@@ -7967,6 +7969,8 @@ mod tests {
                             }
                         }
                         AgentCommand::RecordConvergedRollouts { .. } => {}
+                        // The standby worker looks for cuts once (#3368).
+                        AgentCommand::VolumesDir { .. } => {}
                         _ => panic!("unexpected mutation during retirement"),
                     }
                 }

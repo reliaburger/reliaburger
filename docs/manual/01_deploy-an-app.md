@@ -895,8 +895,8 @@ The flags are `docker exec`'s and `kubectl exec`'s:
 
 - `-i` sends your stdin to the command. When your stdin ends (end of the
   file, or Ctrl-D at a terminal), so does the command's.
-- `-t` gives the command a terminal of your terminal's size, and follows
-  when you resize your window. With `-i` as well, your terminal goes into raw
+- `-t` gives the command a terminal of your terminal's size from its first
+  moment, and follows when you resize your window. With `-i` as well, your terminal goes into raw
   mode for the session: every key, Ctrl-C and Ctrl-D included, goes to the
   remote terminal, which does the echoing and line editing. Ctrl-C then
   interrupts what runs in the shell, not `relish`, and `exit` or Ctrl-D at an

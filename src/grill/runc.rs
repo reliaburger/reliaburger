@@ -2233,6 +2233,12 @@ mod tests {
             rootless_network: None,
             sidecar_restarts: None,
         };
+        // A terminal exec's process spec that a Bun killed mid-session left
+        // behind (#3334). The owner ended that session when Bun died.
+        let leftover = bundle_base
+            .join(&id.0)
+            .join("exec-process-left-by-a-dead-bun.json");
+        std::fs::write(&leftover, b"{\"env\":[\"DB_PASSWORD=hunter2\"]}").unwrap();
         drop(original); // A Bun exec/process death drops the child handle only.
 
         let adopter = RuncGrill::new(bundle_base, image_store, false, state_dir, test_owner())
@@ -2240,6 +2246,10 @@ mod tests {
             .with_dns_nameserver(gateway);
         let adopted_sources = adopter.dns_source_namespaces();
         assert!(adopter.adopt(&id, &record).await.unwrap());
+        assert!(
+            !leftover.exists(),
+            "adoption sweeps a dead Bun's exec specs"
+        );
         assert_eq!(adopter.container_ip(&id).await, Some(container_ip));
         assert_eq!(
             adopted_sources.borrow().namespace(container_ip.into()),

@@ -1526,6 +1526,24 @@ impl RuncGrill {
             runtime
                 .remember_launcher(&id, &context, launcher_pid)
                 .await?;
+            // Exec sessions died with the Bun before this one (their owner
+            // ends them when Bun's socket closes), so a terminal exec's
+            // process spec left in the bundle is only a stale copy of the
+            // decrypted environment (#3334).
+            let bundle = runtime.bundle_base.join(&id.0);
+            match tokio::task::spawn_blocking(move || {
+                super::super::bundle::remove_exec_processes(&bundle)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    crate::diag!("runc: {id}: sweeping stale exec process specs failed: {error}")
+                }
+                Err(error) => {
+                    crate::diag!("runc: {id}: sweeping stale exec process specs stopped: {error}")
+                }
+            }
             let pid = runtime
                 .owned_running_pid(&id, &context)
                 .await?
@@ -1633,9 +1651,11 @@ impl RuncGrill {
     }
 
     /// Start a streaming `runc exec` under the launcher owner (#710). With a
-    /// terminal, `runc exec -t` makes a terminal inside the container and
+    /// terminal, `runc exec` makes a terminal inside the container and
     /// copies between it and the one Bun handed in, so the command sees a
-    /// real terminal of the container's own, and resizes reach it.
+    /// real terminal of the container's own, and resizes reach it. The
+    /// terminal gets the asked size before the command runs, from a process
+    /// spec runc reads (#3334); the session deletes that spec when it ends.
     pub(super) async fn owned_attach(
         &self,
         instance: &InstanceId,
@@ -1662,15 +1682,61 @@ impl RuncGrill {
                 .into(),
             "exec".into(),
         ];
-        if request.terminal.is_some() {
-            arguments.extend(["--tty".into(), "--env".into(), "TERM=xterm".into()]);
+        let process_file = match request.terminal {
+            Some(size) => Some(
+                self.write_terminal_exec_process(instance, &request.command, size)
+                    .await?,
+            ),
+            None => None,
+        };
+        match &process_file {
+            Some(file) => arguments.extend([
+                "--process".into(),
+                file.path()
+                    .to_str()
+                    .ok_or_else(|| failure(instance, "non-UTF-8 bundle directory"))?
+                    .into(),
+                "--".into(),
+                instance.0.clone(),
+            ]),
+            None => {
+                arguments.extend(["--".into(), instance.0.clone()]);
+                arguments.extend_from_slice(&request.command);
+            }
         }
-        arguments.extend(["--".into(), instance.0.clone()]);
-        arguments.extend_from_slice(&request.command);
-        context
+        let session = context
             .attach_role(RuntimeRole::Launcher, &arguments, request)
             .await
-            .map_err(|error| failure(instance, error))
+            .map_err(|error| failure(instance, error))?;
+        Ok(match process_file {
+            Some(file) => session.delete_when_ended(file),
+            None => session,
+        })
+    }
+
+    /// Write the process spec of a terminal exec of `command` into the
+    /// instance's bundle: the container's own process, on a terminal of
+    /// `size` from its first moment (#3334).
+    async fn write_terminal_exec_process(
+        &self,
+        instance: &InstanceId,
+        command: &[String],
+        size: crate::grill::exec_stream::TerminalSize,
+    ) -> Result<
+        crate::off_runtime_drop::DropOffRuntime<super::super::bundle::ExecProcessFile>,
+        GrillError,
+    > {
+        let bundle = self.bundle_base.join(&instance.0);
+        let command = command.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let spec = std::fs::read(bundle.join(super::super::bundle::SPEC_FILE))?;
+            let process = super::super::bundle::terminal_exec_process(&spec, &command, size)?;
+            super::super::bundle::write_exec_process(&bundle, &process)
+                .map(crate::off_runtime_drop::DropOffRuntime::new)
+        })
+        .await
+        .map_err(|error| failure(instance, error))?
+        .map_err(|error| failure(instance, format!("terminal exec process: {error}")))
     }
 
     /// Follow the captured generation and drain its final output.

@@ -1431,7 +1431,9 @@ node holds a recorded complete copy: while the new node seeds, those copies
 may be the only ones there are. It deletes them 10 minutes after the leader
 releases them: another node now holds a complete copy, or the app or its
 `[standby]` is gone. The app's node deletes the snapshots it took for its
-standby 10 minutes after it stops being the app's node.
+standby 10 minutes after it stops being the app's node. A node that
+restarts (a power cut, say) counts those 10 minutes again from its start,
+and looks for such copies even when it no longer takes part in any standby.
 
 If the app's node is written off (decommissioned, or the app's labels
 changed so it no longer matches) and the scheduler starts the app afresh on
