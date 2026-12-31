@@ -16,12 +16,13 @@ the cluster's timers at the same point.
     edit_to_verdict.py runc --out DIR [--build]
     # ...or a cluster that's already there
     edit_to_verdict.py runc --out DIR --endpoint URL --token-file F --ca-cert F \\
-        --node-log 'limactl shell VM sudo journalctl -fu reliaburger -n0 -o cat'
+        --node-log 'limactl shell VM sudo journalctl -fu reliaburger -n0 -o short-unix'
     # The same edit on k3s, timed inside the server VM: the gym's k3s lab
     # (scripts/gym/k8s/lab.sh create, then reset --nodes N)
     edit_to_verdict.py k3s --out DIR --guest 'limactl shell gymk8s-1 sudo' --nodes 3
-    # Several runs as one Markdown record
-    edit_to_verdict.py report DIR/*.json
+    # Several runs as one Markdown record; --merge puts the same cell on
+    # several clusters in one table
+    edit_to_verdict.py report [--merge] DIR/*.json
 
 A run is marked provisional unless --quiet-host says nothing else runs on the
 machine. Every time comes from this machine's monotonic clock when the answer
@@ -852,7 +853,7 @@ def record(options, started, script_commit, settings, cells, stopped):
            "settings": settings, "poll_seconds": POLL, "seed": options.seed,
            "stopped_early": stopped, "cells": cells}
     name = f"{options.command}-{started:%Y%m%dT%H%M%SZ}"
-    (options.out / f"{name}.json").write_text(json.dumps(run, indent=1) + "\n")
+    (options.out / f"{name}.json").write_text(json.dumps(run) + "\n")
     text = render([run])
     (options.out / f"{name}.md").write_text(text)
     print(text)
