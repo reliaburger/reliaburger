@@ -464,7 +464,7 @@ def list_cost(model_usage):
     return total
 
 
-def _at(event):
+def event_time(event):
     """An event's `timestamp` in Unix seconds, or None."""
     try:
         return datetime.datetime.fromisoformat(event["timestamp"]).timestamp()
@@ -514,7 +514,7 @@ def requests(stream):
                  (message["usage"].get("cache_creation") or {}).get("ephemeral_1h_input_tokens")}
         for key in REQUEST_TOKENS:
             entry["usage"][key] = max(entry["usage"][key], usage.get(key) or 0)
-        entry["at"] = _at(event) or entry["at"]
+        entry["at"] = event_time(event) or entry["at"]
         entry["wrote"] += thinking
         thinking = 0
         for block in message.get("content") or []:

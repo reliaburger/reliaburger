@@ -144,6 +144,15 @@ class Baselines(unittest.TestCase):
         again = gym.rescore(self.directory / "slow-checkout-pool" / "run-1")
         self.assertEqual(again["verdict"], result["score"]["verdict"])
         self.assertEqual(again["checks"], result["score"]["checks"])
+        self.assertEqual(again["reported"], result["score"]["reported"])
+
+    def test_a_run_reports_its_change_loop_beside_the_verdict(self):
+        result, _ = self.run_baseline("k8s", "slow-checkout-pool")
+        loop = result["score"]["reported"]["change_loop"]
+        self.assertGreaterEqual(loop["to_answer"]["seconds"], 0)
+        self.assertIsNotNone(loop["to_confirmed"])
+        # The baseline is a script: no model, so no tokens and no cost.
+        self.assertIsNone(loop["to_answer"]["cost_usd"])
 
     def test_a_peak_test_that_didnt_reach_its_rate_is_the_runners_error(self):
         found = lab_scenario("reliaburger", "slow-checkout-pool")

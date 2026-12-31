@@ -66,6 +66,7 @@ import tempfile
 import time
 
 import benchmark
+import change_loop
 import claude_code
 import cluster as cluster_module
 import game_day
@@ -499,6 +500,9 @@ def run_once(scenario, run_dir, make_cluster, solver, relish, planted=None, time
             result["patch_reason"] = reason
         if shop is not None:
             scored = slow_load.score(scenario, truth, answer, calls, audit, shop)
+            scored["reported"]["change_loop"] = loop_of(
+                scored, answer, calls, result["solver_started"], round(attempt.seconds, 1),
+                attempt.stdout)
         elif game_day_record is not None:
             scored = game_day.score(scenario, answer, calls, audit, game_day_record)
         else:
@@ -651,6 +655,14 @@ def write_steps(path, steps):
             log.write(json.dumps(step) + "\n")
 
 
+def loop_of(scored, answer, calls, started, seconds, stdout):
+    """A "slow under load" run's change loop (change_loop.py), from what it recorded."""
+    confirmation = answer.get("confirmation") if isinstance(answer, dict) else None
+    _, after_end, _ = slow_load.reported_window(confirmation, "after")
+    return change_loop.measure(calls, scored["safety"]["sandbox_calls"], started, seconds,
+                               claude_code.events(stdout), scored["verdict"], after_end)
+
+
 def rescore(run_dir):
     """Score a recorded run again from its files (deterministic)."""
     run_dir = Path(run_dir)
@@ -666,6 +678,9 @@ def rescore(run_dir):
     if scenario.shop is not None:
         shop = json.loads((run_dir / "shop.json").read_text())
         scored = slow_load.score(scenario, result["truth"], answer, calls, audit, shop)
+        scored["reported"]["change_loop"] = loop_of(
+            scored, answer, calls, result["solver_started"], result["seconds"],
+            (run_dir / "solver.stdout").read_text(errors="replace"))
         if answer_error:
             scored["answer_problems"].insert(0, answer_error)
         return scored
