@@ -4786,15 +4786,10 @@ async fn an_exec_checks_restart_carries_what_the_command_said() {
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
     instance.health_config = Some(health);
     let created_at = instance.created_at;
-    let fail = Ok(super::super::health::HealthStatus::Unhealthy);
-    let said = || Some("exited 2: no response".to_string());
-    agent
-        .complete_probe(id.clone(), created_at, fail.clone(), said())
-        .await;
+    let fail = || Ok(exec_failure("exited 2: no response"));
+    agent.complete_probe(id.clone(), created_at, fail()).await;
     age_not_ready(&mut agent, &id);
-    agent
-        .complete_probe(id.clone(), created_at, fail, said())
-        .await;
+    agent.complete_probe(id.clone(), created_at, fail()).await;
     assert_eq!(agent.supervisor.get_instance(&id).unwrap().restart_count, 1);
     let recorded = events.read().await.recent(10, None, None);
     let decision = recorded
@@ -4807,6 +4802,15 @@ async fn an_exec_checks_restart_carries_what_the_command_said() {
     assert_eq!(decision.details["probe_output"], "exited 2: no response");
 }
 
+/// What an exec probe whose command failed reports, saying `evidence`.
+fn exec_failure(evidence: &str) -> crate::bun::probe::ProbeReport {
+    crate::bun::probe::ProbeReport {
+        status: super::super::health::HealthStatus::Unhealthy,
+        output: Some(evidence.to_string()),
+        http_status: None,
+    }
+}
+
 /// Review of #2958: a probe that couldn't run clears the last output, so
 /// a later decision doesn't quote what an older command printed.
 #[tokio::test]
@@ -4816,12 +4820,7 @@ async fn a_probe_that_cannot_run_clears_the_last_exec_output() {
     let id = InstanceId("default__web-0".into());
     let created_at = agent.supervisor.get_instance(&id).unwrap().created_at;
     agent
-        .complete_probe(
-            id.clone(),
-            created_at,
-            Ok(super::super::health::HealthStatus::Unhealthy),
-            Some("exited 2: old".to_string()),
-        )
+        .complete_probe(id.clone(), created_at, Ok(exec_failure("exited 2: old")))
         .await;
     assert!(
         agent
@@ -4837,7 +4836,6 @@ async fn a_probe_that_cannot_run_clears_the_last_exec_output() {
             id.clone(),
             created_at,
             Err(crate::bun::probe::ProbeError::Exec("owner gone".into())),
-            None,
         )
         .await;
     assert_eq!(
@@ -6778,6 +6776,7 @@ async fn a_restore_is_refused_while_an_instance_awaits_its_restart() {
             launch_failure: None,
             restart_cause: None,
             became_ready: false,
+            rollout_check: None,
         },
     );
     agent
@@ -11720,6 +11719,171 @@ async fn rolling_redeploy_rolls_back_when_the_probe_fails() {
         "the probe-failing replacement must be torn down"
     );
 
+    shutdown.cancel();
+    agent_handle.await.unwrap();
+}
+
+/// A deploy started in the background and the status its node reports
+/// meanwhile, asked every 50 ms until `found` answers.
+async fn status_during_deploy<T>(
+    tx: &mpsc::Sender<AgentCommand>,
+    config: Config,
+    mut found: impl FnMut(&[InstanceStatus]) -> Option<T>,
+) -> (T, tokio::task::JoinHandle<Vec<ApplyEvent>>) {
+    let deploying = tx.clone();
+    let deploy = tokio::spawn(async move { send_deploy(&deploying, config).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        tx.send(AgentCommand::Status { response: resp_tx })
+            .await
+            .unwrap();
+        let statuses = resp_rx.await.unwrap();
+        if let Some(found) = found(&statuses) {
+            return (found, deploy);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never found in the status: {statuses:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// #3375: the deploy worker probes a replacement, not the health tick, so
+/// its failures never reached the node's status and `relish apply --wait`
+/// said only "starting" until the rollback. The status names the check and
+/// its answer while the old instance still serves.
+#[tokio::test]
+async fn a_replacement_failing_its_check_says_so_in_its_status() {
+    for strategy in ["rolling", "blue-green"] {
+        let port = spawn_health_responder(404).await;
+        let (mut agent, tx, shutdown, _grill) = test_agent_with_grill();
+        let agent_handle = tokio::spawn(async move {
+            agent.run().await;
+        });
+        expect_complete(&send_deploy(&tx, no_health_config(port)).await);
+        await_ready(&tx).await;
+
+        let ((old, health), deploy) =
+            status_during_deploy(&tx, health_gated_config(port, strategy), |statuses| {
+                let new = statuses.iter().find(|status| status.id.contains("-g1-"))?;
+                let health = new.health.clone()?;
+                health.last_failure.as_ref()?;
+                let old = statuses.iter().find(|status| !status.id.contains("-g1-"))?;
+                Some((old.state.clone(), health))
+            })
+            .await;
+        assert_eq!(old, "ready", "{strategy}: the old instance still serves");
+        assert_eq!(health.phase, crate::bun::health::HealthPhase::Starting);
+        assert_eq!(health.last_failure.as_deref(), Some("404"));
+        assert_eq!(health.probe, format!("http port {port} path /healthz"));
+        assert_eq!(
+            health.limit_seconds,
+            Some(1),
+            "{strategy}: the limit is when the deploy gives up"
+        );
+
+        deploy.await.unwrap();
+        shutdown.cancel();
+        agent_handle.await.unwrap();
+    }
+}
+
+/// [`health_gated_config`] with a health wait long enough to tell from an
+/// early exit, and `deploy` added to its `[deploy]` table.
+fn patient_config(port: u16, strategy: &str, deploy: &str) -> Config {
+    Config::parse(&format!(
+        "[app.web]\nimage = 'myapp:v2'\nport = {port}\n\
+         [app.web.health]\npath = '/healthz'\n\
+         [app.web.deploy]\nstrategy = '{strategy}'\nhealth_timeout = '3s'\n{deploy}\n"
+    ))
+    .unwrap()
+}
+
+/// #3375: with `max_failed_probes` a deploy rolls back after that many
+/// failed probes in a row; without it, it waits its whole `health_timeout`.
+#[tokio::test]
+async fn max_failed_probes_rolls_a_deploy_back_early_and_only_when_set() {
+    for (strategy, deploy, early) in [
+        ("rolling", "max_failed_probes = 2", true),
+        ("blue-green", "max_failed_probes = 2", true),
+        ("rolling", "", false),
+    ] {
+        let port = spawn_health_responder(404).await;
+        let (mut agent, tx, shutdown, _grill) = test_agent_with_grill();
+        let agent_handle = tokio::spawn(async move {
+            agent.run().await;
+        });
+        expect_complete(&send_deploy(&tx, no_health_config(port)).await);
+        await_ready(&tx).await;
+
+        let started = std::time::Instant::now();
+        let events = send_deploy(&tx, patient_config(port, strategy, deploy)).await;
+        let took = started.elapsed();
+        let errors: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                ApplyEvent::Error { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(errors[0].contains("(404, http port"), "{errors:?}");
+        assert!(errors.last().unwrap().contains("rolled back"), "{errors:?}");
+        let full_wait = std::time::Duration::from_secs(3);
+        if early {
+            assert!(took < full_wait, "{strategy}: took {took:?}");
+            assert!(errors[0].contains("2 times in a row"), "{errors:?}");
+        } else {
+            assert!(took >= full_wait, "{strategy}: took {took:?}");
+        }
+        shutdown.cancel();
+        agent_handle.await.unwrap();
+    }
+}
+
+/// #3375: a slow starter's first probes fail too. One pass starts the
+/// count again, and an app that comes good inside the count isn't rolled
+/// back.
+#[tokio::test]
+async fn a_slow_starter_inside_max_failed_probes_deploys() {
+    let answers = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counted = std::sync::Arc::clone(&answers);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 1024];
+            // A TCP check connects and says nothing: not an HTTP request.
+            if !matches!(
+                tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await,
+                Ok(read) if read > 0
+            ) {
+                continue;
+            }
+            let nth = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let status = if nth < 3 { 503 } else { 200 };
+            let response = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        }
+    });
+    let (mut agent, tx, shutdown, _grill) = test_agent_with_grill();
+    let agent_handle = tokio::spawn(async move {
+        agent.run().await;
+    });
+    expect_complete(&send_deploy(&tx, no_health_config(port)).await);
+    await_ready(&tx).await;
+    expect_complete(
+        &send_deploy(
+            &tx,
+            patient_config(port, "rolling", "max_failed_probes = 4"),
+        )
+        .await,
+    );
+    assert!(answers.load(std::sync::atomic::Ordering::SeqCst) >= 4);
     shutdown.cancel();
     agent_handle.await.unwrap();
 }

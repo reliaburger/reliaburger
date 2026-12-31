@@ -156,6 +156,9 @@ mod tests {
             limit_seconds: Some(60),
             probe: "tcp port 5432".to_string(),
             last_failure: Some("refused".to_string()),
+            failing_seconds: None,
+            failed_probes: 0,
+            max_failed_probes: None,
             withdrawals_last_hour: 1,
         });
         let html = render_instance_table_fragment(&[instance]);

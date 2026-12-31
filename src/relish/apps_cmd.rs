@@ -1112,6 +1112,9 @@ mod tests {
                 limit_seconds,
                 probe: "exec pg_isready -q".to_string(),
                 last_failure: last_failure.map(str::to_string),
+                failing_seconds: None,
+                failed_probes: 0,
+                max_failed_probes: None,
                 withdrawals_last_hour: flips,
             })
         };

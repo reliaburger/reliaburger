@@ -1542,6 +1542,24 @@ fn the_relay_forwards_each_nodes_routing_for_apply_wait() {
     assert!(!relay_allows(&get, "v1/resolve/web"));
 }
 
+/// `relish apply --wait` shows the last lines of an instance that's failing
+/// its check, and asks only the node that runs it, so a node that doesn't
+/// answer can't hold them up (#3375). The target checks the caller's token
+/// for the app's logs, as it does without the relay.
+#[test]
+fn the_relay_forwards_one_nodes_log_entries_for_apply_wait() {
+    let get = axum::http::Method::GET;
+    assert!(relay_allows(&get, "v1/logs/entries/web/default"));
+    assert!(!relay_allows(
+        &axum::http::Method::POST,
+        "v1/logs/entries/web/default"
+    ));
+    assert!(!relay_allows(&get, "v1/logs/entries/web"));
+    assert!(!relay_allows(&get, "v1/logs/entries/web/default/more"));
+    assert!(!relay_allows(&get, "v1/logs/query/web/default"));
+    assert!(!relay_allows(&get, "v1/logs/sql"));
+}
+
 /// `relish wtf` asks every node for its GitOps view, since only a node knows
 /// whether its own `[gitops]` drifts; without this every cluster's check
 /// came back UNKNOWN (#1286). Configuring GitOps stays off the relay.

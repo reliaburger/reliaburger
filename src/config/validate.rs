@@ -4181,6 +4181,21 @@ exec = "/usr/bin/python3""#,
         .unwrap();
     }
 
+    /// #3375: a deploy gives up after at least one failed probe.
+    #[test]
+    fn max_failed_probes_of_zero_is_refused() {
+        let web = |deploy: &str| {
+            validate_app_toml(&format!(
+                "image = \"web:1\"\nport = 8080\n[app.web.deploy]\n{deploy}"
+            ))
+        };
+        web("max_failed_probes = 5").unwrap();
+        let zero = web("max_failed_probes = 0").unwrap_err().to_string();
+        assert!(zero.contains("at least 1"), "{zero}");
+        // `[deploy]` in defaults.toml reaches apps with nothing to probe too.
+        validate_app_toml("image = \"worker:1\"\n[app.web.deploy]\nmax_failed_probes = 5").unwrap();
+    }
+
     #[test]
     fn an_exec_check_with_a_command_is_accepted() {
         validate_app_toml(

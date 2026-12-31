@@ -293,9 +293,14 @@ pub struct HealthCounters {
     /// oldest first: how a flapping instance shows itself (#634). A restart
     /// starts it afresh.
     pub withdrawals: std::collections::VecDeque<Instant>,
+    /// The status the last HTTP probe was answered with, if it was one.
+    pub last_http_status: Option<u16>,
     /// Why the last failed probe failed, in the node's words: see
     /// [`failure_words`].
     pub last_failure: Option<String>,
+    /// When the current run of failed probes began. `None` while the last
+    /// probe passed.
+    pub failing_since: Option<Instant>,
 }
 
 impl HealthCounters {
@@ -309,7 +314,9 @@ impl HealthCounters {
             last_probe_error: None,
             last_probe_output: None,
             withdrawals: std::collections::VecDeque::new(),
+            last_http_status: None,
             last_failure: None,
+            failing_since: None,
         }
     }
 
@@ -317,12 +324,14 @@ impl HealthCounters {
     pub fn record_healthy(&mut self) {
         self.consecutive_healthy += 1;
         self.consecutive_unhealthy = 0;
+        self.failing_since = None;
     }
 
-    /// Record a failed probe. Resets the healthy streak.
-    pub fn record_unhealthy(&mut self) {
+    /// Record a probe that failed at `now`. Resets the healthy streak.
+    pub fn record_unhealthy(&mut self, now: Instant) {
         self.consecutive_unhealthy += 1;
         self.consecutive_healthy = 0;
+        self.failing_since.get_or_insert(now);
     }
 
     /// Reset both counters to zero and stop both clocks.
@@ -402,7 +411,9 @@ const WITHDRAWAL_MEMORY: Duration = Duration::from_secs(3600);
 /// dashboard name it (#634, decision 11). The runtime's states keep their
 /// names (`health-wait`, `running`, `unhealthy`); these are what they mean
 /// for traffic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum HealthPhase {
     /// In its startup window: no traffic yet, failures don't count.
@@ -458,7 +469,8 @@ pub struct InstanceHealth {
     /// ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_seconds: Option<u64>,
-    /// The phase's bound in seconds: `startup_timeout` while starting,
+    /// The phase's bound in seconds: `startup_timeout` while starting (a
+    /// rollout's replacement: how long its deploy waits for it),
     /// `restart_after` while not ready. `None` when ready, and when not
     /// ready with `restart = false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,10 +478,21 @@ pub struct InstanceHealth {
     /// The check, as `tcp port 6379` or `exec pg_isready -q`.
     pub probe: String,
     /// Why the last probe failed, in the node's words (`refused`,
-    /// `timed out`, `exited 2`), while it's failing. Never the app's own
+    /// `timed out`, `404`, `exited 2`), while it's failing. Never the app's own
     /// output, which only the decisions carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<String>,
+    /// Seconds since the first of the failed probes in a row, while it's
+    /// failing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_seconds: Option<u64>,
+    /// Failed probes in a row; left out when the last one passed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed_probes: u32,
+    /// How many failed probes in a row end its deploy early: `[deploy]
+    /// max_failed_probes`, on a rollout's replacement whose app sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_failed_probes: Option<u32>,
     /// Times it was withdrawn in the last hour without a restart.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub withdrawals_last_hour: u32,
@@ -522,18 +545,22 @@ pub fn compact_duration(seconds: u64) -> String {
 
 /// How a failing probe failed, in the node's words. For an exec probe it's
 /// the start of its evidence (`exited 2`, `couldn't start`), never the
-/// command's output.
-pub fn failure_words(status: HealthStatus, exec_evidence: Option<&str>) -> Option<String> {
+/// command's output; for an HTTP probe the status it was answered with
+/// (`404`), never the answer's text.
+pub fn failure_words(
+    status: HealthStatus,
+    exec_evidence: Option<&str>,
+    http_status: Option<u16>,
+) -> Option<String> {
     match status {
         HealthStatus::Healthy => None,
         HealthStatus::Timeout => Some("timed out".to_string()),
         HealthStatus::ConnectionRefused => Some("refused".to_string()),
-        HealthStatus::Unhealthy => Some(
-            exec_evidence
-                .and_then(|evidence| evidence.split(':').next())
-                .unwrap_or("answered with an error")
-                .to_string(),
-        ),
+        HealthStatus::Unhealthy => Some(match (exec_evidence, http_status) {
+            (Some(evidence), _) => evidence.split(':').next().unwrap_or(evidence).to_string(),
+            (None, Some(status)) => status.to_string(),
+            (None, None) => "answered with an error".to_string(),
+        }),
     }
 }
 
@@ -566,8 +593,72 @@ pub fn instance_health(
         last_failure: (counters.consecutive_unhealthy > 0)
             .then(|| counters.last_failure.clone())
             .flatten(),
+        failing_seconds: since(counters.failing_since),
+        failed_probes: counters.consecutive_unhealthy,
+        max_failed_probes: None,
         withdrawals_last_hour: counters.withdrawals_in_the_last_hour(now),
     })
+}
+
+/// How a rollout's wait for one replacement to become ready is going, as
+/// the deploy worker last saw it (#3375).
+///
+/// The worker probes a replacement itself, before the node's own checks take
+/// it over, so it tells the agent loop what it found: the instance's status
+/// would otherwise say "starting" and nothing else until the rollback.
+#[derive(Debug, Clone)]
+pub struct RolloutCheck {
+    /// The check.
+    pub probe: String,
+    /// When the wait began.
+    pub since: Instant,
+    /// How long the deploy waits.
+    pub limit: Duration,
+    /// Failed probes in a row that end the wait early, if the app says.
+    pub max_failed_probes: Option<u32>,
+    /// Failed probes in a row so far.
+    pub failed_probes: u32,
+    /// When the first of them ran.
+    pub failing_since: Option<Instant>,
+    /// Why the last one failed.
+    pub last_failure: Option<String>,
+}
+
+impl RolloutCheck {
+    /// The wait as an instance's status shows it at `now`.
+    pub fn health(&self, now: Instant) -> InstanceHealth {
+        let since = |at: Instant| now.saturating_duration_since(at).as_secs();
+        InstanceHealth {
+            phase: HealthPhase::Starting,
+            for_seconds: Some(since(self.since)),
+            limit_seconds: Some(self.limit.as_secs()),
+            probe: self.probe.clone(),
+            last_failure: self.last_failure.clone(),
+            failing_seconds: self.failing_since.map(since),
+            failed_probes: self.failed_probes,
+            max_failed_probes: self.max_failed_probes,
+            withdrawals_last_hour: 0,
+        }
+    }
+
+    /// Count one probe that ran at `now`: `failure` says why it failed.
+    pub fn record(&mut self, failure: Option<String>, now: Instant) {
+        if failure.is_some() {
+            self.failed_probes += 1;
+            self.failing_since.get_or_insert(now);
+        } else {
+            self.failed_probes = 0;
+            self.failing_since = None;
+        }
+        self.last_failure = failure;
+    }
+
+    /// Whether the app asked its deploys to give up after this many failed
+    /// probes in a row.
+    pub fn gives_up(&self) -> bool {
+        self.max_failed_probes
+            .is_some_and(|most| self.failed_probes >= most)
+    }
 }
 
 impl Default for HealthCounters {
@@ -843,8 +934,9 @@ mod tests {
         fn a_not_ready_instance_says_when_it_restarts_and_why() {
             let now = Instant::now();
             let mut counters = HealthCounters::new();
-            counters.record_unhealthy();
-            counters.last_failure = failure_words(HealthStatus::Unhealthy, Some("exited 2: no"));
+            counters.record_unhealthy(now);
+            counters.last_failure =
+                failure_words(HealthStatus::Unhealthy, Some("exited 2: no"), None);
             counters.advance_clocks(ContainerState::Unhealthy, now);
             let health = instance_health(
                 ContainerState::Unhealthy,
@@ -1205,8 +1297,8 @@ mod tests {
     #[test]
     fn record_healthy_increments_and_resets_unhealthy() {
         let mut counters = HealthCounters::new();
-        counters.record_unhealthy();
-        counters.record_unhealthy();
+        counters.record_unhealthy(Instant::now());
+        counters.record_unhealthy(Instant::now());
         counters.record_healthy();
         assert_eq!(counters.consecutive_healthy, 1);
         assert_eq!(counters.consecutive_unhealthy, 0);
@@ -1217,7 +1309,7 @@ mod tests {
         let mut counters = HealthCounters::new();
         counters.record_healthy();
         counters.record_healthy();
-        counters.record_unhealthy();
+        counters.record_unhealthy(Instant::now());
         assert_eq!(counters.consecutive_unhealthy, 1);
         assert_eq!(counters.consecutive_healthy, 0);
     }
@@ -1262,7 +1354,7 @@ mod tests {
     fn start_startup_starts_the_clock_and_clears_the_counters() {
         let t0 = Instant::now();
         let mut counters = HealthCounters::new();
-        counters.record_unhealthy();
+        counters.record_unhealthy(Instant::now());
         counters.start_startup(t0);
         assert_eq!(counters.starting_since, Some(t0));
         assert_eq!(counters.consecutive_unhealthy, 0);
@@ -1667,7 +1759,7 @@ mod tests {
             if *passed {
                 counters.record_healthy();
             } else {
-                counters.record_unhealthy();
+                counters.record_unhealthy(now);
             }
             if let Some(next) = evaluate_result(status, &counters, state, config, now) {
                 state = next;

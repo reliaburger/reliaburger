@@ -8522,6 +8522,9 @@ pub(super) mod tests {
                 limit_seconds,
                 probe: "exec pg_isready -q".to_string(),
                 last_failure: Some("exited 2".to_string()),
+                failing_seconds: None,
+                failed_probes: 0,
+                max_failed_probes: None,
                 withdrawals_last_hour,
             },
         }

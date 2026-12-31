@@ -821,14 +821,20 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             &instance.id,
                             super::sidecars::SidecarPhase::of(instance.state),
                         ),
-                        health: instance.health_config.as_ref().and_then(|config| {
-                            crate::bun::health::instance_health(
+                        health: match (&instance.rollout_check, &instance.health_config) {
+                            // A replacement its deploy still waits for: the
+                            // worker probes it, so the counters say nothing.
+                            (Some(check), _) if instance.state == ContainerState::Starting => {
+                                Some(check.health(now))
+                            }
+                            (_, Some(config)) => crate::bun::health::instance_health(
                                 instance.state,
                                 &instance.health_counters,
                                 config,
                                 now,
-                            )
-                        }),
+                            ),
+                            (_, None) => None,
+                        },
                     },
                     evidence,
                 }
