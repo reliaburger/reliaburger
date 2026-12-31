@@ -2548,6 +2548,38 @@ wider window to catch the same bug.
 The same check for job outcomes (exactly one completion per task-array chunk)
 is later work.
 
+## Every format is on a list
+
+`src/formats.rs` lists every family of bytes Reliaburger sends between
+nodes or stores, with its encoding, the number that guards it and the files
+that encode or decode it
+([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). From
+1.0.0 those formats have to stay readable across an upgrade, so a new one
+mustn't arrive unnoticed.
+
+`formats::every_file_that_encodes_bytes_is_in_a_family` parses `src/` with
+`syn` and counts, outside test code, the `postcard::`, `serde_json::` and
+`toml::` `to_…` and `from_…` calls, the `to_le_bytes` and `to_be_bytes`
+family, and `.json(..)` on an HTTP client. It runs in `make test`, and
+fails when:
+
+- a file with such a call is in no family: add it to the one it belongs to,
+  or add a family;
+- a file in a stored or wire family has a different number of calls than
+  its entry says: check whether the new call is a format the list already
+  has, then change the number. If an existing format changed, raise
+  `CURRENT` in `src/compatibility.rs` too;
+- a listed file has no call left: take it out.
+
+Files in the `Surface` families (the HTTP API, `relish`'s output, config
+files) and the `Neither` ones (other people's formats, tooling) are named
+without a count.
+
+The check sees calls, not types. A new field or enum variant that reaches an
+existing call changes a format without changing the count; the release
+fixtures of [#3408](https://github.com/reliaburger/reliaburger/issues/3408)
+are for that.
+
 ## Temporary files
 
 A test cleans up what it creates in `$TMPDIR`. macOS never empties that
