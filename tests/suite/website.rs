@@ -811,9 +811,9 @@ fn every_section_can_be_linked_to() {
 }
 
 /// The page sets expectations before anyone installs, and, like the roadmap,
-/// gives 1.0.0 no date.
+/// gives 1.0.0 the same target date as `docs/1.0.md`.
 #[test]
-fn the_status_box_says_who_it_is_for_and_that_1_0_0_has_no_date() {
+fn the_status_box_says_who_it_is_for_and_when_1_0_0_is_due() {
     let page = read("docs/website/index.html");
     let start = page
         .find("<aside class=\"status status-note\"")
@@ -829,10 +829,19 @@ fn the_status_box_says_who_it_is_for_and_that_1_0_0_has_no_date() {
     for phrase in ["home labs", "dev clusters", "production until 1.0.0"] {
         assert!(text.contains(phrase), "the status box lacks {phrase:?}");
     }
-    // Releases go out when they're ready, with no target dates before 1.0
-    // (maintainer decision, 6 November 2026).
-    assert!(text.contains("1.0.0, which has no date yet"));
-    assert!(read("docs/roadmap.md").contains("no target dates before 1.0.0"));
+    // 1.0.0 is the only release with a target date (maintainer decision,
+    // 31 December 2026). When it moves, every page moves with it.
+    const TARGET: &str = "end of February 2027";
+    for document in [
+        text.clone(),
+        read("docs/website/features.html"),
+        read("docs/1.0.md"),
+        read("docs/roadmap.md"),
+    ] {
+        let document = document.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(document.contains(TARGET), "a page lacks the 1.0.0 target");
+        assert!(!document.contains("no date yet"));
+    }
     assert!(!page.contains("January 2027"));
 }
 

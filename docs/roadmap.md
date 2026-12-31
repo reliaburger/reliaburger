@@ -18,8 +18,9 @@ with it.
 
 Patch releases (0.1.x) fix and harden without a headline. Each minor release
 after that ships one headline feature, with a single exit test that proves it.
-There are no target dates before 1.0.0: each release goes out when it's ready
-and verified. Until 1.0.0 every release is a development release: an incompatible format
+Each release goes out when it's ready and verified, with no target date. The
+exception is 1.0.0, which we're aiming for at the end of February 2027
+([launch plan](plans/2026-12-31-plan-1.0-launch.md)). Until 1.0.0 every release is a development release: an incompatible format
 change bumps the compatibility generation and needs a fresh cluster, with no
 migration and no feature gate
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)).
@@ -809,9 +810,13 @@ promises more, each with its issue.
 - [ ] **1.0.0**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/32),
   [criteria](1.0.md)). The first release that promises compatibility, so a
-  cluster no longer starts afresh across releases. Next after the 0.4.x
-  series (maintainer, 7 December 2026). VMs that move, live moves, GPUs, LLMs
-  and groups follow it.
+  cluster no longer starts afresh across releases
+  ([plan](plans/2026-12-31-plan-upgrades-across-formats.md)), and the first
+  whose promises are published with what we did to break them
+  ([plan](plans/2026-12-31-plan-torture-report.md)). The candidate is due on
+  12 February 2027. It needs 0.4.2 and 0.4.3; 0.4.4 to 0.4.7 go in if they're
+  ready by 5 February, and otherwise follow it (maintainer, 31 December
+  2026). VMs that move, live moves, GPUs, LLMs and groups follow it too.
 - [ ] **VMs that move** (after 1.0.0, no version yet;
   [milestone](https://github.com/reliaburger/reliaburger/milestone/21),
   [research](plans/2026-10-19-research-vm-runtime.md)). VM apps go through the

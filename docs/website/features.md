@@ -8,7 +8,7 @@ Every feature of Reliaburger 0.4.1, released on 25 December 2026: how far along 
 
 Reviewed on 25 December 2026: [review record](https://github.com/reliaburger/reliaburger/blob/main/docs/qualification/2026-12-25-features-review.md).
 
-Before 1.0.0, all of it is for home labs and dev clusters, not production. 1.0.0 has no date yet. Until then, an upgrade can mean starting a fresh cluster.
+Before 1.0.0, all of it is for home labs and dev clusters, not production. We’re aiming for 1.0.0 at the end of February 2027. Until then, an upgrade can mean starting a fresh cluster.
 
 ## What the statuses mean
 
