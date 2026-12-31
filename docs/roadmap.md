@@ -737,7 +737,8 @@ promises more, each with its issue.
   0.4.2). 0.4.1 moves the protocol from 64 to 65 and the state format from
   80 to 81, so a 0.4.0 cluster starts afresh
   ([upgrading from 0.4.0](releasing.md#upgrading-from-040)).
-- [ ] **0.4.2: "When a node dies"**
+- [x] **0.4.2: "When a node dies".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.2)
+  on 31 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/22),
   [plan](plans/2026-12-11-plan-0.4.2.md)). A volume app survives losing its node: a standby copy of the
   volume on a second node and failover with a stated data-loss window
@@ -749,7 +750,20 @@ promises more, each with its issue.
   standby reuses 0.4.1's volume transfer: it's a cold move's pre-sync that
   never cuts over. On 7 December 2026 the maintainer swapped 0.4.2 and
   0.4.3, so a dead node's volume app comes before plugging into a team's
-  tools. In progress, next after 0.4.1.
+  tools. On three Wyse 3040s, with the home's power lead pulled, the
+  PostgreSQL served again from its standby 159 s later having lost about
+  135 s of writes against a `max_loss` of 5 minutes, and a home cut off by
+  its network cable stopped its own apps 43 s later, with no second writer
+  ([exit test](qualification/2026-12-30-v0.4.2-exit-test.md)). The gate
+  passed on a nightly of the train and the candidate's own runs, with the
+  new soak lanes on probation
+  ([closure](qualification/2026-12-31-v0.4.2-release-closure.md)). It ships
+  with a restore shortly after a failover that can pick a cut-off home's
+  stale archive as a known issue
+  ([#3367](https://github.com/reliaburger/reliaburger/issues/3367), fixed
+  in 0.4.3). 0.4.2 moves the protocol from 65 to 66 and the state format
+  from 81 to 82, so a 0.4.1 cluster starts afresh
+  ([upgrading from 0.4.1](releasing.md#upgrading-from-041)).
 - [ ] **0.4.3: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
   [research](plans/2026-10-18-research-ai-sre.md)). What 0.2.7 and 0.2.8 left
@@ -871,15 +885,6 @@ promises more, each with its issue.
 What's still missing, with its issue where one exists. The
 [whitepaper](whitepaper.md) describes the full vision; this page tracks only
 what's shipped and what's scheduled.
-
-- **Agent-loop turns that wait on the disk (0.4.0).** The kernel's memory
-  compaction can split the page-cache folios Bun locked its code into and
-  drop their mappings, so a runtime worker can still fault on code and
-  hold one agent-loop turn past its 1 s budget under heavy write load
-  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
-  0.4.1 stops the compaction from splitting Bun's code on the appliance and
-  the quickstart guest, and no 0.4.1 soak stalled on an instruction fetch;
-  #3012 stays open for 0.4.2 until more soaks show the stall is gone.
 
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes

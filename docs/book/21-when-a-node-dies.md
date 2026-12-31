@@ -1,11 +1,5 @@
 # When a Node Dies
 
-<!-- Draft: written PR by PR through 0.4.2 (#2114, #2115). Spike F1 added the
-opening and the writer lease's design; group 4's first PR adds the lease in
-the product and the paused-VM measurement; group 3 adds the standby copy,
-group 4's second PR the failover, group 2 restore onto any node, group 7
-the clean-machine restore and group 5 recovery rehearsals. -->
-
 The PostgreSQL on node-3 was doing fine until somebody tripped over node-3's
 power lead. Now what?
 
@@ -3420,3 +3414,35 @@ volume on both nodes that can run the app, joins each writer's run across
 the copies it appears in, and fails if any two runs overlap in time. By the
 last scenario each node holds six copies, the history of every failover so
 far, and on the Linux run after the fix none overlapped: 12 of 12 again.
+
+## Pulling the plug for real
+
+Twelve scenarios in VMs prove a lot, but a VM never had its power lead
+pulled. So on 30 December 2026 the maintainer pulled one, on the Wyse 3040
+running our PostgreSQL, on the frozen train
+([record](../qualification/2026-12-30-v0.4.2-exit-test.md)). The database
+served again from its standby 159 seconds later, having lost 76 rows, about
+135 seconds of writes, against a `max_loss` of five minutes. The node came
+back, didn't start the app, and kept its old copy aside. Then the Ethernet
+cable of a running home came out, which is the zombie case on real copper:
+the home stopped its own apps 43 seconds later with no cluster to tell it
+to, and the new home's first write came 117 seconds after the old home's
+last. Both times the node taken away was also the council's leader. A
+restore onto another node and a rehearsal passed too.
+
+The run found one thing worth fixing. A home cut off from the cluster keeps
+taking its scheduled snapshots, and uploads them once it's back, so for a
+while a restore that picks "the newest archive" can pick the old home's.
+On the Wyses the stale archives showed up in the listing but were never the
+newest. 0.4.2 ships with it as a known issue, and with the advice to name
+the archive shortly after a failover
+([#3367](https://github.com/reliaburger/reliaburger/issues/3367)).
+
+The release gate then ran the failover-recovery profile on the candidate's
+own build, 12 of 12 on the Mac and 12 of 12 on Linux, rebuilt a three-node
+cluster from its object store alone in 430 seconds, and ran the soak's new
+lanes on probation: in the 8-hour final, four failovers out of four, none
+losing more than 60 seconds, with never a second writer
+([closure](../qualification/2026-12-31-v0.4.2-release-closure.md)). 0.4.2
+went out on 31 December 2026.
+

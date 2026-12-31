@@ -10,6 +10,63 @@ in the [changelog](../CHANGELOG.md). A new
 paragraph goes at the top when a release is promoted
 ([release gate, step 9](releasing.md#staging-a-candidate)).
 
+## 0.4.2: when a node dies
+
+Promoted on 31 December 2026 as tag `v0.4.2` at `04b0949a`
+([promote run](https://github.com/reliaburger/reliaburger/actions/runs/52960984677)),
+six days after 0.4.1. A standby copy of a one-replica volume app on a
+second node, failover onto it when its node dies, under a writer lease
+that keeps the old home from writing on, restore from the object store
+onto any node, recovery rehearsals, and `relish inspect` saying what
+losing each node would do to an app. It moves the protocol from 65 to 66
+and the state format from 81 to 82, so `release_tier.py` asked for the
+full gate. One staged nightly of the train, on `a2eb9b673`, ran it on the
+Mac Studio from 30 to 31 December, and the maintainer accepted its long
+tiers for the candidate, whose code is the same
+([closure record](qualification/2026-12-31-v0.4.2-release-closure.md)).
+It passed the power-cut and reboot lanes, 10 of 10 in every lane
+([record](qualification/2026-12-30-power-cut-reboot.md)), the V02 and jobs
+fast tiers clean
+([V02](qualification/2026-12-30-v0.4.2-sustained-v02-fast.md),
+[jobs](qualification/2026-12-30-v0.4.2-jobs-fast.md)) and the 8-hour jobs
+final clean over 12 h 34 min, at 7,807.7 accepted jobs a second, with
+job-start p99 32 ms over 185 million starts and Bun's worst steady-state
+RSS 370.65 MiB against 384 MiB
+([record](qualification/2026-12-30-v0.4.2-jobs-final.md)). Its one
+recorded failure in each soak was the new `resilience` lane, dropped at
+setup by a fixture asking for less memory than a container needs
+([#3366](https://github.com/reliaburger/reliaburger/issues/3366)); the
+fast tiers ran again with the fixed harness, clean, and the lane's one
+finding, an assessment that said three apps needed no replacement when
+they did, ships as a known issue
+([#3388](https://github.com/reliaburger/reliaburger/issues/3388)). The
+soak's failover check, on probation, ran six failovers across the three
+soaks, never with a second writer; one served again after 301 s against
+its 300 s bound in the compressed fast schedule. No WebSocket dropped unexplained
+in any soak, and no agent-loop turn stalled on an instruction fetch. The
+tag is the merge of the gate PR
+([#3360](https://github.com/reliaburger/reliaburger/pull/3360)) into
+`main`. On the release build, both staged installs passed, 46 of 46
+checks, in 169 s and 206 s
+([first](qualification/2026-12-31-v0.4.2-staged-install-apple-silicon.md),
+[second](qualification/2026-12-31-v0.4.2-staged-install-apple-silicon-2.md)),
+the failover-recovery profile passed 12 of 12 scenarios on the Mac and on
+Linux ([Mac](qualification/2026-12-31-v0.4.2-failover-recovery-mac.md),
+[Linux](qualification/2026-12-31-v0.4.2-failover-recovery-linux.md)), a
+three-node cluster was rebuilt on new VMs from its object store alone in
+430 s ([record](qualification/2026-12-31-v0.4.2-clean-restore.md)), and a
+0.4.1 cluster's configuration crossed to 0.4.2 by export and import
+([record](qualification/2026-12-31-v0.4.2-export-import-crossing.md)). On
+three Wyse 3040s, on the frozen train, the exit test passed: with the
+home's power lead pulled, a PostgreSQL served again from its standby 159 s
+later having lost about 135 s of writes against a `max_loss` of 5
+minutes, and a home cut off by its network cable stopped its own apps 43 s
+later ([record](qualification/2026-12-30-v0.4.2-exit-test.md)). It found
+that a restore shortly after a failover can pick a cut-off home's stale
+archive, which 0.4.2 ships as a known issue
+([#3367](https://github.com/reliaburger/reliaburger/issues/3367)), fixed
+in 0.4.3.
+
 ## 0.4.1: planned maintenance
 
 Promoted on 25 December 2026 as tag `v0.4.1` at `758f1b96`
