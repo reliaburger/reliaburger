@@ -1,0 +1,107 @@
+# 0.4.2 freeze: the issues the train resolves
+#
+# Collected at the freeze (29 to 30 December 2026) from the train's merged
+# PRs ("Fully resolved by this PR" and "Part of" lines), the open train PRs
+# that merged before the gate, and `gh issue list --milestone 0.4.2`, and
+# triaged on 29 December (docs/releasing.md, "Every issue closes itself").
+# This is the "Fixes" block of the gate PR, #3360, which took
+# `release-0-4-2` into `main` at 04b0949a9 on 30 December at 16:25 GMT and
+# closed these issues. Written down on 31 December. Lines that start with
+# "#" are notes, not part of the block.
+#
+# The rule: fully resolved by at least one merged PR and not reopened as
+# partial by a later one. #2115, #631 and #632 were narrowed by the plan's
+# questions 12 and 13; what they leave is #3342 and #3343.
+
+# --- Fixes: closed by the gate PR's merge ---
+
+Fixes #3175
+Fixes #3176
+Fixes #3178
+Fixes #3181
+Fixes #3197
+Fixes #3201
+Fixes #3206
+Fixes #3213
+Fixes #3214
+Fixes #3215
+Fixes #3216
+Fixes #3218
+Fixes #3220
+Fixes #3222
+Fixes #3224
+Fixes #3228
+Fixes #3238
+Fixes #3239
+Fixes #3250
+Fixes #3253
+Fixes #3269
+Fixes #3270
+Fixes #3273
+Fixes #3274
+Fixes #3275
+Fixes #3281
+Fixes #3284
+Fixes #3285
+Fixes #3294
+Fixes #3295
+Fixes #3305
+Fixes #3308
+Fixes #3309
+Fixes #3310
+Fixes #3313
+Fixes #3320
+Fixes #3329
+Fixes #3212
+Fixes #3258
+Fixes #3336
+Fixes #3341
+Fixes #3345
+Fixes #3347
+Fixes #3350
+Fixes #3351
+Fixes #3352
+Fixes #3353
+Fixes #2115
+Fixes #631
+Fixes #632
+
+# --- Closed by the records PR, on the gate's evidence ---
+#
+# #2114  Standby volumes and failover. It waited for the exit test's record
+#        on the Wyses: 2026-12-30-v0.4.2-exit-test.md, PASS (#3372).
+# #3221  WebSocket drops and a roll that didn't drain with Close 1001. The
+#        nightly's three soaks show 0 unexplained drops and every roll
+#        drained cleanly (2026-12-31-v0.4.2-release-closure.md).
+# #3012  The agent-loop stall on an instruction fetch. None of the
+#        nightly's three soaks stalled on an instruction fetch
+#        (2026-12-31-v0.4.2-release-closure.md).
+# [GATE: "Fixes" lines for these three in the records PR's body.]
+
+# --- Part of: the train works on these, and they stay open on purpose ---
+#
+# #3192  The profiling build's OOM (swap since 0.4.1's #3193): should the
+#        profiling build block staging? 0.4.3.
+# #3251  The writer lease on a paused VM: the guard shipped and QEMU was
+#        measured; x86 and VZ stay open. 0.4.3.
+# #3223  Soak placement skew after a whole-cluster restart: the harness fix
+#        shipped; whether a cluster should rebalance stays open. Later.
+# #3296, #3324, #3328  Flakes register rows still Open. 0.4.3.
+
+# --- Moved at freeze (maintainer, 29 December) ---
+#
+# To 0.4.3: #2109, #2583, #2955, #2967, #2979, #3039, #3051, #3171, #3186,
+#           #3189, #3192, #3227, #3251, #3296, #3324, #3328.
+# To Later: #659, #661, #2621, #2845, #3017, #3025, #3223.
+# Follow-ups filed during the freeze: #3334, #3335, #3342, #3343, #3359.
+
+# --- The gate's own finds ---
+#
+# #3366  The soak's resilience lane fixture asked for an 8 MiB memory limit,
+#        below the 16 MiB floor `relish apply` enforces, so the nightly
+#        dropped the lane at setup (a PR, harness only; merged into main).
+# #3387  qualify-clean-restore.sh wasn't executable, so the chain's
+#        clean-restore step exited 126 (a PR; merged into main).
+# #3367  A cut-off home keeps snapshotting after a failover, and a restore
+#        can pick its stale archive: from the Wyse exit test. Ships as a
+#        known issue (maintainer, 30 December), 0.4.3.
