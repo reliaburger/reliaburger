@@ -39,8 +39,9 @@ pub enum DecisionKind {
     Restart,
     /// Why the cluster refused a deploy.
     Refusal,
+    // #634.
     /// Why a node withdrew an instance from service or put it back,
-    /// without restarting it (#634).
+    /// without restarting it.
     Health,
 }
 

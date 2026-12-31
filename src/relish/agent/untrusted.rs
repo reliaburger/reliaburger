@@ -68,8 +68,9 @@ pub enum Origin {
     ArchiveManifest,
 }
 
+// #2829.
 /// The reminder an answer gets, once, in the envelope's `untrusted_notice`,
-/// when its `data` carries any [`Untrusted`] text (#2829). In
+/// when its `data` carries any [`Untrusted`] text. In
 /// `relish.agent/v1` every wrapper carried its own copy, which was most of
 /// the bytes of a short event message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]

@@ -364,7 +364,9 @@ async fn local_cpu_throttling(
     window_seconds: u64,
     now: u64,
 ) -> crate::bun::diagnostics::DiagnosticSource<Vec<crate::bun::diagnostics::CpuThrottleEvidence>> {
-    use crate::bun::diagnostics::{DiagnosticSource, cpu_throttle_history, read_cpu_limits};
+    use crate::bun::diagnostics::{
+        DiagnosticSource, cpu_throttle_history, drop_departed_apps, read_cpu_limits,
+    };
     use crate::mayo::collector::{
         CPU_PERIODS_METRIC, CPU_THROTTLED_PERIODS_METRIC, CPU_THROTTLED_SECONDS_METRIC,
     };
@@ -405,10 +407,22 @@ async fn local_cpu_throttling(
             reason: "CPU throttling needs Linux cgroup v2's cpu controller".to_string(),
         };
     }
-    let limits = read_cpu_limits(&gather_statuses(state).await).await;
+    // A deleted app's counters stay in the store for the whole lookback;
+    // only apps with an instance here now are reported (#3369). Without the
+    // instance list, nothing is dropped: a stale row beats a missing one.
+    let statuses = local_statuses(state).await;
+    let limits = read_cpu_limits(statuses.as_deref().unwrap_or_default()).await;
+    let mut value = cpu_throttle_history(&rows, window_seconds, &limits);
+    if let Ok(statuses) = &statuses {
+        let present = statuses
+            .iter()
+            .map(|status| (status.namespace.clone(), status.app_name.clone()))
+            .collect();
+        value = drop_departed_apps(value, &present);
+    }
     DiagnosticSource::Available {
         observed_at: now,
-        value: cpu_throttle_history(&rows, window_seconds, &limits),
+        value,
     }
 }
 

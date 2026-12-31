@@ -45,8 +45,9 @@ pub struct ProposalView {
     pub approval: ApprovalView,
     /// The leases it holds while pending: `app:shop/web` targets.
     pub leases: Vec<String>,
+    // #2865.
     /// Each app's revision before and after, 12 hex digits of a hash over
-    /// the spec with its secrets taken out (#2865); empty once compacted.
+    /// the spec with its secrets taken out; empty once compacted.
     pub revisions: Vec<RevisionView>,
     /// When it was made, Unix milliseconds on the leader's clock.
     pub created_at_unix_ms: u64,
@@ -59,8 +60,9 @@ pub struct ProposalView {
     /// True once the specs have been dropped: the record stays, the undo
     /// doesn't.
     pub compacted: bool,
+    // #1682.
     /// What a guardrail policy sees of it, `proposal` and `author`, for
-    /// `relish policy test --proposal` (#1682). Never the reason.
+    /// `relish policy test --proposal`. Never the reason.
     #[serde(default)]
     pub policy_input: crate::policy::PolicyInput,
     /// The author's stated reason, in its own words. Untrusted.

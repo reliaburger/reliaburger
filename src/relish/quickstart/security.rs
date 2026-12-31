@@ -19,8 +19,9 @@ pub struct Bootstrap {
     pub root_backup: Option<RootBackupFiles>,
 }
 
+// #709.
 /// The only copy of the root CA's key, on the operator's machine, and the
-/// age identity that opens it, kept in another directory (#709). No node
+/// age identity that opens it, kept in another directory. No node
 /// ever gets either.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct RootBackupFiles {
