@@ -398,8 +398,9 @@ pub const CHECKS: &[CheckKind] = &[
         // The app evidence is the replicas check's; this one adds the
         // nodes that upload archives.
         sources: &["archiving_nodes"],
-        tests: "For every app with [standby], reads the leader's record of its copy: older \
-                than the app's max_loss is a warning, and so is no node holding one, a \
+        tests: "For every app with [standby], reads the leader's record of its copy: late \
+                (too old for an automatic failover inside the app's max_loss, or soon to \
+                be) is a warning, and so is no node holding one, a \
                 first copy still on its way an hour past max_loss, and an app started \
                 afresh on another node while its standby keeps the old volume. An app \
                 with one replica, a managed volume and no standby, on a node whose snapshot \

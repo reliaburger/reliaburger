@@ -58,15 +58,16 @@ pub struct StandbyOrder {
 }
 
 impl StandbyOrder {
-    /// Whether a new cut is due, given how long ago this standby last
-    /// received one whole (`None`: not since its Bun started). It's
-    /// measured on the standby's own monotonic clock, never against the
-    /// time the home's clock put on the cut (review of #3268): a cut is
+    /// Whether a new cut is due, given how long ago this standby asked for
+    /// the last one it received whole (`None`: not since its Bun started).
+    /// It's measured on the standby's own monotonic clock, never against
+    /// the time the home's clock put on the cut (review of #3268): a cut is
     /// due when none is recorded, when this node hasn't received one since
-    /// it started, or an interval after the last it received.
-    pub fn due(&self, since_last_received: Option<std::time::Duration>) -> bool {
+    /// it started, or an interval after it asked for the last it received
+    /// (#3385), so the sending time isn't added to every copy's age.
+    pub fn due(&self, since_last_asked: Option<std::time::Duration>) -> bool {
         self.last_cut.is_none()
-            || since_last_received
+            || since_last_asked
                 .is_none_or(|since| since.as_millis() >= u128::from(self.interval_ms))
     }
 }

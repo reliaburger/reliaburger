@@ -662,7 +662,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "standby-stale",
         severities: WARNING,
-        meaning: "an app's standby copy is older than the max_loss it states: a failover now would lose more than it accepted",
+        meaning: "an app's standby copy is late: too old for the leader to fail the app over by itself without losing more than its max_loss, or soon to be",
         thresholds: &[],
     },
     FindingKind {

@@ -1157,12 +1157,26 @@ fn a_standby_still_seeding_leaves_the_app_waiting_for_its_home() {
     );
 }
 
-/// #3305: a copy older than the window (past the leader's minute of slack)
-/// is the operator's call, not the leader's.
+/// #3305, #3385: a copy too old to keep the whole loss inside the window,
+/// the lease the dead node may have written under included, is the
+/// operator's call, not the leader's. In a 5m window that's past 4m.
 #[test]
 fn a_copy_older_than_its_window_leaves_the_app_waiting() {
     let mut cluster = standby_nodes();
     cluster.settled_db(STANDBY_DB, "n1", "n2");
+    cluster.now_unix_ms = 1_000_000 + 4 * 60 * 1000;
+    let assessed = cluster.assess();
+    let outcome = on_node(app(&assessed, "db"), "n1");
+    assert!(
+        outcome.describe().contains("its standby, starts it"),
+        "{}",
+        outcome.describe()
+    );
+    cluster.now_unix_ms += 1;
+    assert_eq!(
+        waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1")).len(),
+        1
+    );
     cluster.now_unix_ms = 1_000_000 + 7 * 60 * 1000;
     let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
     let reasons = waiting_reasons(&outcome);

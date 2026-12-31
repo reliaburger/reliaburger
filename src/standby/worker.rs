@@ -129,6 +129,43 @@ pub struct CutReport {
     pub cut: StandbyCut,
 }
 
+/// When this node asked for each app's copies, on its own monotonic clock.
+///
+/// The next copy counts from when the last whole one was *asked for*, not
+/// from when it arrived (#3385): the home takes the cut as it's asked, so
+/// counting from the arrival would add every copy's sending time to the age
+/// of the cut the next one replaces. A copy that failed counts from its
+/// first try, because the home hands a retry the cut it already took.
+#[derive(Debug, Default)]
+struct CopySchedule {
+    /// When the copy now wanted was first asked for.
+    asked_at: HashMap<AppId, Instant>,
+    /// When the last copy received whole had been first asked for.
+    last_asked_at: HashMap<AppId, Instant>,
+}
+
+impl CopySchedule {
+    /// `app`'s copy is asked for at `now`, for the first time or again.
+    fn ask(&mut self, app: &AppId, now: Instant) {
+        self.asked_at.entry(app.clone()).or_insert(now);
+    }
+
+    /// The copy of `app` asked for arrived whole.
+    fn received(&mut self, app: &AppId) {
+        if let Some(asked_at) = self.asked_at.remove(app) {
+            self.last_asked_at.insert(app.clone(), asked_at);
+        }
+    }
+
+    /// How long before `now` the last whole copy of `app` was asked for, or
+    /// `None` when none arrived since this Bun started.
+    fn since_asked(&self, app: &AppId, now: Instant) -> Option<Duration> {
+        self.last_asked_at
+            .get(app)
+            .map(|at| now.saturating_duration_since(*at))
+    }
+}
+
 /// A node's standby work across passes.
 #[derive(Debug, Default)]
 pub struct StandbyWorker {
@@ -138,9 +175,8 @@ pub struct StandbyWorker {
     retry_at: HashMap<AppId, Instant>,
     pruned_at: Option<Instant>,
     volumes_dir: Option<PathBuf>,
-    /// When this node last received each app's cut whole, on its own
-    /// monotonic clock: what schedules the next copy.
-    received_at: HashMap<AppId, Instant>,
+    /// When each app's copies were asked for: what schedules the next one.
+    schedule: CopySchedule,
     /// Whether this node may hold cuts to prune: it has taken part in a
     /// standby since it started, or held cuts when it started.
     had_orders: bool,
@@ -175,13 +211,13 @@ pub fn due_copies<'a>(
     orders: &'a [StandbyOrder],
     running: &dyn Fn(&AppId) -> bool,
     waiting: &dyn Fn(&AppId) -> bool,
-    since_last_received: &dyn Fn(&AppId) -> Option<Duration>,
+    since_last_asked: &dyn Fn(&AppId) -> Option<Duration>,
 ) -> Vec<&'a StandbyOrder> {
     orders
         .iter()
         .filter(|order| order.node.0 == node && !order.held_back)
         .filter(|order| !running(&order.app) && !waiting(&order.app))
-        .filter(|order| order.due(since_last_received(&order.app)))
+        .filter(|order| order.due(since_last_asked(&order.app)))
         .collect()
 }
 
@@ -364,7 +400,7 @@ impl StandbyWorker {
                         receipt.name,
                         receipt.bytes()
                     );
-                    self.received_at.insert(app.clone(), Instant::now());
+                    self.schedule.received(&app);
                     self.unreported
                         .insert(app, (receipt.generation, cut_of(&receipt)));
                 }
@@ -444,11 +480,7 @@ impl StandbyWorker {
             orders,
             &|app| self.copies.contains_key(app),
             &|app| self.retry_at.contains_key(app) || self.unreported.contains_key(app),
-            &|app| {
-                self.received_at
-                    .get(app)
-                    .map(|at| now.saturating_duration_since(*at))
-            },
+            &|app| self.schedule.since_asked(app, now),
         )
         .into_iter()
         .cloned()
@@ -490,6 +522,7 @@ impl StandbyWorker {
                 tokio::spawn(
                     async move { copy_cut(client, token, base, volumes_dir, order).await },
                 );
+            self.schedule.ask(&app, now);
             self.copies.insert(app, task);
         }
     }
@@ -958,6 +991,34 @@ mod tests {
             keep_cut: None,
             held_back: false,
         }
+    }
+
+    /// #3385: the copies start an interval apart, however long each takes to
+    /// send, so a copy's age never counts a sending time twice. A failed
+    /// try counts from the first, since the home hands the retry the same
+    /// cut.
+    #[test]
+    fn the_next_copy_counts_from_when_the_last_was_asked_for() {
+        let app = AppId::new("db", "default");
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut schedule = CopySchedule::default();
+        assert_eq!(schedule.since_asked(&app, at(0)), None);
+        schedule.ask(&app, at(0));
+        assert_eq!(schedule.since_asked(&app, at(5)), None);
+        schedule.received(&app);
+        assert_eq!(
+            schedule.since_asked(&app, at(90)),
+            Some(Duration::from_secs(90))
+        );
+        schedule.ask(&app, at(90));
+        // The first try failed; the second arrives.
+        schedule.ask(&app, at(120));
+        schedule.received(&app);
+        assert_eq!(
+            schedule.since_asked(&app, at(180)),
+            Some(Duration::from_secs(90))
+        );
     }
 
     /// Follow-up to #3288: a held-back order copies nothing, however due.

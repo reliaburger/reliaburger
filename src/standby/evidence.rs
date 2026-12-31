@@ -117,8 +117,17 @@ pub struct NewVolume {
 }
 
 impl StandbyEvidence {
-    /// Whether `relish apps` and `status` should note it: a copy past its
-    /// window, no standby, a first copy that's slow, or a copy kept of a
+    /// Whether the copy is too old for the leader to fail over onto by
+    /// itself, were the app's node to die now.
+    pub fn too_old(&self) -> bool {
+        self.copy_age_secs.is_some_and(|secs| {
+            secs.saturating_mul(1000)
+                > super::spec::oldest_usable_copy_ms(self.max_loss_secs.saturating_mul(1000))
+        })
+    }
+
+    /// Whether `relish apps` and `status` should note it: a copy that's
+    /// late, no standby, a first copy that's slow, or a copy kept of a
     /// volume the app no longer runs on.
     pub fn needs_attention(&self) -> bool {
         matches!(self.state, StandbyState::Stale | StandbyState::Lost)
@@ -190,10 +199,10 @@ impl StandbyEvidence {
                 "standby on {}, {}{} (max_loss {window})",
                 node.as_deref().unwrap_or("?"),
                 age.unwrap_or_else(|| "no copy yet".to_string()),
-                if state == StandbyState::Stale {
-                    ", older than its window"
-                } else {
-                    ""
+                match state {
+                    StandbyState::Stale if self.too_old() => ", too old to fail over by itself",
+                    StandbyState::Stale => ", late: soon too old to fail over by itself",
+                    _ => "",
                 },
             ),
         };
@@ -274,7 +283,9 @@ pub fn evidence(
         // wherever the record's current generation stands.
         return Some(StandbyEvidence {
             node: Some(holder.0.clone()),
-            state: if now_unix_ms.saturating_sub(cut.taken_at_unix_ms) <= max_loss.as_millis() {
+            state: if now_unix_ms.saturating_sub(cut.taken_at_unix_ms)
+                <= super::spec::late_copy_ms(max_loss.as_millis())
+            {
                 StandbyState::Current
             } else {
                 StandbyState::Stale
@@ -398,11 +409,19 @@ mod tests {
             current.describe(),
             "standby on b, copy 2m 10s old (max_loss 5m)"
         );
+        // #3385: past 2m 50s the next copy is overdue, and past 4m the
+        // leader won't fail over onto this one by itself.
+        let late = evidence(&standbys, &db(), &spec(), None, 201_000).unwrap();
+        assert_eq!(late.state, StandbyState::Stale);
+        assert_eq!(
+            late.describe(),
+            "standby on b, copy 3m 20s old, late: soon too old to fail over by itself (max_loss 5m)"
+        );
         let stale = evidence(&standbys, &db(), &spec(), None, 401_000).unwrap();
         assert_eq!(stale.state, StandbyState::Stale);
         assert_eq!(
             stale.describe(),
-            "standby on b, copy 6m 40s old, older than its window (max_loss 5m)"
+            "standby on b, copy 6m 40s old, too old to fail over by itself (max_loss 5m)"
         );
     }
 
