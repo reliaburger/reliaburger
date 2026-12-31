@@ -3638,7 +3638,8 @@ while a restore that picks "the newest archive" can pick the old home's.
 On the Wyses the stale archives showed up in the listing but were never the
 newest. 0.4.2 ships with it as a known issue, and with the advice to name
 the archive shortly after a failover
-([#3367](https://github.com/reliaburger/reliaburger/issues/3367)).
+([#3367](https://github.com/reliaburger/reliaburger/issues/3367)). 0.4.3 fixes it,
+as "An archive from a home that had moved on" above describes.
 
 The release gate then ran the failover-recovery profile on the candidate's
 own build, 12 of 12 on the Mac and 12 of 12 on Linux, rebuilt a three-node
