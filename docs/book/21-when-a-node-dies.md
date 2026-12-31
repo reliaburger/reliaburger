@@ -1381,6 +1381,22 @@ without sleeping. It uses `Instant`, the monotonic clock, for the same
 reason the copy schedule does: a wall clock that jumps shouldn't decide
 when data is deleted.
 
+The sweep had a door that only orders opened. To spare the agent a question
+on nodes that never touch a standby, the worker did nothing until some
+order named it, and it remembered that in memory (`had_orders`). The Wyse
+exit test found the hole
+([#3368](https://github.com/reliaburger/reliaburger/issues/3368)): a former
+standby that comes back from a power cut after the standby has moved is in
+no order, so it never swept the copies it still held. Now a node that has
+had no order since it started looks once on disk (`look_on_disk`), and
+any cut it finds there, on either side, counts as work.
+`a_former_standby_that_restarted_with_no_orders_still_sweeps_its_copy` is
+that node: no orders, a received copy on disk, a leader that has released
+it, and the copy gone once the grace has passed. The grace itself is still
+counted in memory, so a restart starts its ten minutes again: a node that
+restarts every few minutes never deletes, which errs on the side of keeping
+data.
+
 Review also asked a question we hadn't: when a standby-protected app's
 home dies, can the scheduler start the app somewhere else with an empty
 volume, so that the standby re-seeds from nothing and prunes the last good
