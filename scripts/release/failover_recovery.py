@@ -54,6 +54,15 @@ LEASE = 60
 SILENCE = 80
 FAILOVER_AFTER = 120
 
+# The app's window: the shortest an app may state (src/standby/spec.rs's
+# MIN_MAX_LOSS). A scenario whose fault makes a new leader while the old one
+# waits needs a wider one (`max_loss`): the new leader can't know when the
+# old one last heard the home, so it counts what may be lost to its own
+# takeover, minutes after the home died, and at the shortest window it
+# leaves that failover to a person (#3385).
+MAX_LOSS = "3m"
+WIDE_MAX_LOSS = "10m"
+
 FAULTS = ("power-off", "bun-kill", "power-on", "partition", "freeze")
 
 # A failover record's phases before it ends (src/moves/types.rs, kebab-case).
@@ -65,6 +74,7 @@ SCENARIOS = [
                 "has called the home dead for failover_after and the lease and its margin have passed, the "
                 "app serves from the standby within its window, and the old home comes back as the standby."),
     dict(name="standby-crash-waiting", fault="bun-kill", target="standby", phase="waiting", fails_over=True,
+         max_loss=WIDE_MAX_LOSS,
          proves="The standby's Bun crashes while the leader is still waiting out the home's silence. Its "
                 "copy and its record survive the restart, and the failover still happens, once."),
     dict(name="standby-crash-activating", fault="bun-kill", target="standby", phase="open", fails_over=True,
@@ -72,6 +82,7 @@ SCENARIOS = [
                 "live volume and starts the app. The restarted Bun finishes the activation from its receipt, "
                 "never on an empty volume, and the app starts once."),
     dict(name="leader-crash-waiting", fault="bun-kill", target="leader", phase="waiting", fails_over=True,
+         max_loss=WIDE_MAX_LOSS,
          proves="A leader change mid-failover: the leader's Bun crashes just before it would decide. The next "
                 "leader trusts no silence it didn't see: it counts failover_after again from its own "
                 "takeover (spike F1's m4), then fails over once."),
@@ -287,8 +298,7 @@ def notes(record):
                      "on the old home, but no late grant reached it")
     move = record.get("move")
     if isinstance(move, dict) and failover_module().over_window(move):
-        found.append("the failover record calls its cut older than max_loss (it counts the minutes the home "
-                     "lay dead); the ledger judges the loss")
+        found.append("the failover's record says it may have lost more than max_loss")
     return found
 
 
@@ -363,6 +373,9 @@ def main(arguments):
         for scenario in SCENARIOS:
             print(scenario["name"])
         return 0
+    if command == "window" and len(arguments) == 2 and arguments[1] in BY_NAME:
+        print(BY_NAME[arguments[1]].get("max_loss", MAX_LOSS))
+        return 0
     if command == "proves" and len(arguments) == 2 and arguments[1] in BY_NAME:
         print(BY_NAME[arguments[1]]["proves"])
         return 0
@@ -380,7 +393,7 @@ def main(arguments):
         for verdict in verdicts:
             print(json.dumps(verdict, sort_keys=True))
         return 1 if not verdicts or any(verdict["verdict"] == "FAIL" for verdict in verdicts) else 0
-    print("usage: failover_recovery.py scenarios | proves NAME | copies (sections on stdin) | judge FILE | "
+    print("usage: failover_recovery.py scenarios | proves NAME | window NAME | copies (sections on stdin) | judge FILE | "
           "leader NODES.json | standby APPS.json | serving INSTANCES.json [EXCLUDE...] | "
           "failover|failovers MOVES.json SINCE_MS",
           file=sys.stderr)

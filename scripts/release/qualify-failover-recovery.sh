@@ -23,8 +23,10 @@
 #      Btrfs, and the quickstart's guests keep volumes on ext4;
 #   3. it applies `failover-ledger`: a ledger line a second on a managed
 #      volume (node_loss.py's ledger), on a labelled node, with a standby on
-#      the other and `max_loss = "2m"`, and waits until the standby is
-#      current;
+#      the other and `max_loss = "3m"`, the shortest an app may state, and
+#      waits until the standby is current; the two scenarios whose fault
+#      makes a new leader during the wait run with "10m"
+#      (failover_recovery.py's WIDE_MAX_LOSS says why);
 #   4. runs each scenario (--only picks some) from wherever the last one
 #      left the app, so the home and the standby swap as it goes. Each waits
 #      for a current standby, reads the ledger's last line and every node's
@@ -525,6 +527,19 @@ standby_current() { [[ $(standby_field state) == current ]]; }
 wait_until 600 standby_current || die "app" "the standby never held a current copy: $(standby_json)"
 row "app" PASS "$app serves on $(serving | tr ' ' ',') with a current standby on $(standby_field node)"
 
+# Give the app the window its scenario needs. Changing max_loss restarts
+# nothing: only how often it's copied, and what the leader accepts.
+app_window=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import failover_recovery; print(failover_recovery.MAX_LOSS)' "$here")
+window_is() { [[ $(standby_field max_loss_secs) == $((${1%m} * 60)) ]]; }
+set_window() { # LOSS, in minutes, as "3m"
+    [[ $1 != "$app_window" ]] || return 0
+    sed -e "s/^max_loss = .*/max_loss = \"$1\"/" "$evidence/app.toml" >"$evidence/app-$1.toml"
+    rel apply -f "$evidence/app-$1.toml" >>"$evidence/apply.txt" 2>&1 || return 1
+    wait_until 60 window_is "$1" || return 1
+    app_window=$1
+    say "  max_loss is now $1"
+}
+
 # --- 3. the scenarios ----------------------------------------------------------
 # What a scenario fills in; begin_scenario resets it, record_scenario writes it.
 begin_scenario() {
@@ -548,6 +563,10 @@ begin_scenario() {
     s_home='' s_standby='' s_bystander='' s_leader=''
     avoid=0
     say "scenario $s_name"
+    if ! set_window "$(helper window "$s_name")"; then
+        s_error="couldn't give $app the window $(helper window "$s_name"): $(tail -n 1 "$evidence/apply.txt")"
+        return 1
+    fi
     if ! wait_until 600 standby_current; then
         s_error="no current standby to start from: $(standby_json)"
         return 1

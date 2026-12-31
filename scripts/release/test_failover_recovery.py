@@ -32,7 +32,8 @@ def move(decided=DECIDED, taken=TAKEN, move_id=7, phase="completed", dead_for=12
             "replica": {"app": {"name": profile.APP, "namespace": "default"}, "ordinal": 0},
             "requested_at_unix_ms": decided * 1000,
             "failover": {"cut": {"name": "g1-9", "taken_at_unix_ms": taken * 1000},
-                         "cut_age_ms": (decided - taken) * 1000, "max_loss_ms": 120_000, "automatic": True,
+                         "cut_age_ms": (decided - taken) * 1000, "max_loss_ms": 180_000, "automatic": True,
+                         "loss_bound_ms": (CUT_AT - taken + 60) * 1000,
                          "generation": 1, "home_dead_for_ms": dead_for * 1000}}
 
 
@@ -134,7 +135,27 @@ class Failovers(unittest.TestCase):
     def test_a_loss_past_max_loss_fails(self):
         problems = profile.problems(record(ledger=new_home_ledger(old_last_t=CUT_AT - 200),
                                            move=move(taken=CUT_AT - 200)))
-        self.assertTrue(any("past the app's 120 s max_loss" in problem for problem in problems), problems)
+        self.assertTrue(any("past the app's 180 s max_loss" in problem for problem in problems), problems)
+
+    def test_a_record_that_allows_more_than_max_loss_fails(self):
+        entry = record()
+        entry["move"]["failover"]["loss_bound_ms"] = 181_000
+        problems = profile.problems(entry)
+        self.assertTrue(any("with up to 181 s of writes to lose" in problem for problem in problems), problems)
+
+    def test_each_scenario_has_a_window_the_product_takes(self):
+        # The shortest window, except where the fault makes a new leader
+        # while the old one waits.
+        manifest = (RELEASE / "sustained/node-loss.sh").read_text()
+        self.assertIn(f'max_loss = "{profile.MAX_LOSS}"', manifest)
+        spec = (REPOSITORY / "src/standby/spec.rs").read_text()
+        self.assertIn("assert_eq!(MIN_MAX_LOSS, Duration::from_secs(180));", spec)
+        wide = {scenario["name"] for scenario in profile.SCENARIOS if scenario.get("max_loss")}
+        self.assertEqual(wide, {"standby-crash-waiting", "leader-crash-waiting"})
+        for name, window in (("power-off", "3m"), ("leader-crash-waiting", "10m")):
+            said = subprocess.run(["python3", str(RELEASE / "failover_recovery.py"), "window", name],
+                                  capture_output=True, text=True, check=True)
+            self.assertEqual(said.stdout.strip(), window)
 
     def test_a_copy_kept_aside_with_a_write_after_the_decision_fails(self):
         problems = profile.problems(record(copies={TOMBSTONE: old_copy(last_t=DECIDED + 10)}))
