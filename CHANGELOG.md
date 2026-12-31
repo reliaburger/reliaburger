@@ -29,7 +29,17 @@ Not released yet: this is what the train carries.
 
 ### Fixed
 
-- Nothing yet.
+- A new leader no longer advises a failover by hand while it waits for the standby node's first capability report: it says it's waiting, and fails over by itself ([#3363](https://github.com/reliaburger/reliaburger/issues/3363)).
+- `standby_stale` on a former home ends within one evaluation after a failover, instead of firing on for minutes ([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
+- `relish exec -t` starts the command at your terminal's size, instead of on a 0×0 terminal ([#3334](https://github.com/reliaburger/reliaburger/issues/3334)).
+- A node that was an app's standby, and restarted after the standby moved on, now deletes the cuts it had received ([#3368](https://github.com/reliaburger/reliaburger/issues/3368)).
+- A gap of one placement poll no longer kills a protected app that has just started, and a process workload reads its writer lease again just before it starts ([#3359](https://github.com/reliaburger/reliaburger/issues/3359)).
+- A restore waiting for the old home's writer lease to run out writes to the council about once a lease, not at every renewal ([#3335](https://github.com/reliaburger/reliaburger/issues/3335)).
+- A workload owner removes its control socket's directory whenever it exits, instead of leaving it in `/tmp` when it fails ([#3039](https://github.com/reliaburger/reliaburger/issues/3039)).
+- Journal lines, error messages, `relish wtf` check descriptions, `--help` text and `relish agent schema` descriptions no longer end with issue numbers such as "(#3352)"; a source rule and a help-text test keep them out ([#3362](https://github.com/reliaburger/reliaburger/issues/3362)).
+- `relish wtf` no longer reports `cpu-throttling` for an app that was deleted: each node reports throttling only for apps it still runs ([#3369](https://github.com/reliaburger/reliaburger/issues/3369)).
+- `relish secret pubkey --namespace NS` run just after the namespace is committed, on any node, waits up to 15 s for the leader to create its key, then fails with "isn't ready yet; retry", instead of printing nothing; the API answers 503 (`secret_key_not_ready`) for that wait, not 404, and a follower asks the leader ([#3389](https://github.com/reliaburger/reliaburger/issues/3389)).
+- The soak's resilience lane no longer fails a daemon set that ends a node loss one copy short. A daemon set runs one copy per node, so the leader's assessment rightly says it needs no replacement (`not_needed`), but the check held it to its whole count: the 0.4.2 gate's V02 fast rerun failed all twelve of the soak's daemon sets for ending at 2 of 3 with node 1 off. The check now expects the count less the lost node's copy ([#3388](https://github.com/reliaburger/reliaburger/issues/3388)).
 
 ### Known issues
 

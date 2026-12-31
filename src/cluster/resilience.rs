@@ -406,7 +406,8 @@ pub enum Replacement {
         onto: Vec<String>,
     },
     /// A daemon set runs one copy on every eligible node, so losing one
-    /// leaves nothing to replace.
+    /// leaves nothing to replace: the app runs one copy fewer until the
+    /// node is back, and that's its full count on the nodes left (#3388).
     NotNeeded,
     /// No node can take some of the replacements.
     Short {

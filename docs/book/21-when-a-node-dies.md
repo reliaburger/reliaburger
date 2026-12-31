@@ -3443,6 +3443,33 @@ record's age is never smaller than it, and counts the records that call
 themselves over the window, so the gap shows in every gate record until the
 product measures the loss from the last write it could have taken.
 
+### A daemon set's missing copy
+
+The resilience lane's first failure in a gate was the lane's own. In the
+0.4.2 gate's V02 fast rerun the failover lane kept node 1 off for 322
+seconds, and the lane failed twelve apps for it: the assessment had said
+each needed no replacement (`not_needed`), and each ended at 2 of 3. All
+twelve were daemon sets. A daemon set runs one copy per node, so on three
+nodes, losing one leaves two, and nothing replaces the third: there's no
+node left without a copy. That's exactly what `not_needed` says. The check
+had lumped it in with `restored`, which promises the app gets back to the
+count it had before, and held the daemon sets to that count too (#3388).
+
+The fix is in the checker, not the product. For `not_needed` it now expects
+the count before less the copy on the lost node (one, when the assessment
+lists that node among the app's), so a daemon set passes at 2 of 3 and
+still fails if a survivor's copy goes too. Replayed on the run's evidence,
+the same loss judges 22 apps and finds nothing optimistic. The test that
+pins it is the failing case itself: a daemon set on three nodes, node 1
+lost for 322 seconds, two copies left.
+
+A wording question hid in there. The assessment's `Replacement` enum is
+documented as "whether the survivors can restore an app's replica count",
+and a reader who takes "replica count" as the count before the loss reads
+`not_needed` as a promise of 3 of 3. For a daemon set the count *is* one per
+node that's up, so the promise holds; the manual now says so in the same
+place it shows the line.
+
 ### Lanes that wait for their feature
 
 The lanes landed before every feature they test. Each one checks at setup
