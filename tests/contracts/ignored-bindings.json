@@ -2802,6 +2802,12 @@
     "test": "closing_a_runc_session_kills_the_command"
   },
   {
+    "source": "tests/runc_exec.rs",
+    "function": "parallel_runc_sessions_into_one_container_are_independent",
+    "binary": "reliaburger::runc_exec",
+    "test": "parallel_runc_sessions_into_one_container_are_independent"
+  },
+  {
     "source": "tests/placement.rs",
     "function": "exec_attach_through_the_relay_reaches_another_node",
     "binary": "reliaburger::placement",

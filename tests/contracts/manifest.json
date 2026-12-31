@@ -10830,7 +10830,8 @@
       "promise": "relish exec streams a command's output, sends stdin, gives it a terminal of its own and passes its exit code; ending the session kills the command.",
       "supported_paths": [
         "runc exec under the launcher's process owner, with a terminal or with pipes",
-        "A session opened through another node's relay under the caller's own token"
+        "A session opened through another node's relay under the caller's own token",
+        "Several sessions into one container side by side, each with its own output and exit"
       ],
       "refused_paths": [
         "A command never outlives its session: a closed session stops it, terminal or not.",
@@ -10907,6 +10908,21 @@
           "sources": [
             "tests/runc_exec.rs",
             "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-parallel_runc_sessions_into_one_container_are_independent",
+          "binary": "reliaburger::runc_exec",
+          "test": "parallel_runc_sessions_into_one_container_are_independent",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_control.rs",
             "src/grill/process_owner/exec.rs",
             "src/grill/runc/owned.rs"
           ]
