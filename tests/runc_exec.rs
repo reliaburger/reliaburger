@@ -68,12 +68,17 @@ const BOUND: Duration = Duration::from_secs(30);
 
 /// A running busybox container that sleeps, and its runtime.
 async fn container(root: &Path) -> (reliaburger::grill::runc::RuncGrill, InstanceId) {
+    container_running(root, "exec /bin/busybox sleep 120").await
+}
+
+/// A running busybox container running `script`, and its runtime.
+async fn container_running(
+    root: &Path,
+    script: &str,
+) -> (reliaburger::grill::runc::RuncGrill, InstanceId) {
     let runtime = runtime(root);
     let id = instance(root);
-    runtime
-        .create(&id, &spec(root, "exec /bin/busybox sleep 120"))
-        .await
-        .unwrap();
+    runtime.create(&id, &spec(root, script)).await.unwrap();
     install_fixture(root, &id);
     runtime.start(&id).await.unwrap();
     (runtime, id)
@@ -155,51 +160,59 @@ async fn runc_exec_with_tty_reports_a_terminal() {
 }
 
 /// #3334: the command's terminal has the asked size from its very first
-/// moment, not only once runc copies it over after the start. A race
-/// before the fix (1 in 50 sessions idle, more under load), so the test
-/// starts a batch of sessions side by side, and the command reads its size
-/// before anything else.
+/// moment, not only once runc copies it over after the start. That was a
+/// race before the fix, which a loaded machine loses more often, so the
+/// container keeps six CPUs busy (its spinners die with it) and the test
+/// runs many sessions, each reading its size before anything else. They
+/// run one after another: starting several side by side can fail an attach
+/// with a broken pipe, a separate problem.
 #[tokio::test]
 #[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux"]
 async fn runc_exec_with_tty_starts_at_the_asked_size() {
-    const SESSIONS: usize = 64;
-    const SIDE_BY_SIDE: usize = 8;
+    const SESSIONS: usize = 100;
     let root = crate::runc_residue::RuncRoot::new();
-    let (runtime, id) = container(root.path()).await;
-    let mut sizes = Vec::new();
-    for _ in 0..SESSIONS / SIDE_BY_SIDE {
-        let mut sessions = Vec::new();
-        for _ in 0..SIDE_BY_SIDE {
-            sessions.push(
-                runtime
-                    .attach(
-                        &id,
-                        &AttachRequest {
-                            command: busybox("/bin/busybox stty size 2>&1"),
-                            terminal: Some(TerminalSize { rows: 30, cols: 90 }),
-                            stdin: true,
-                        },
-                    )
-                    .await
-                    .unwrap(),
-            );
-        }
-        for session in &mut sessions {
-            let (output, last) = finish(session).await;
-            assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(0)))));
-            sizes.push(output.trim().to_string());
+    let (runtime, id) = container_running(
+        root.path(),
+        "for spinner in 1 2 3 4 5 6; do while :; do :; done & done; \
+         exec /bin/busybox sleep 300",
+    )
+    .await;
+    let mut wrong = Vec::new();
+    for _ in 0..SESSIONS {
+        let mut session = runtime
+            .attach(
+                &id,
+                &AttachRequest {
+                    command: busybox("/bin/busybox stty size 2>&1"),
+                    terminal: Some(TerminalSize { rows: 30, cols: 90 }),
+                    stdin: true,
+                },
+            )
+            .await
+            .unwrap();
+        let (output, last) = finish(&mut session).await;
+        assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(0)))));
+        if output.trim() != "30 90" {
+            wrong.push(output);
         }
     }
-    let wrong: Vec<&String> = sizes.iter().filter(|size| *size != "30 90").collect();
     assert!(wrong.is_empty(), "{} of {SESSIONS}: {wrong:?}", wrong.len());
-    // Each session's process spec went with it.
+    // Each session's process spec goes with it, on the blocking pool, a
+    // moment after the session.
     let bundle = root.path().join("bundles").join(&id.0);
-    let left: Vec<_> = std::fs::read_dir(&bundle)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .filter(|name| name.to_string_lossy().starts_with("exec-process-"))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let left: Vec<_> = std::fs::read_dir(&bundle)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with("exec-process-"))
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{left:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     runtime.kill(&id).await.unwrap();
 }
 
