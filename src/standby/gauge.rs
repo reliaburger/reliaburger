@@ -151,6 +151,11 @@ fn written() -> std::sync::MutexGuard<'static, BTreeMap<String, HashSet<MetricKe
 /// the alerts it restored as firing at startup: a node restarted after it
 /// stopped being an app's home would otherwise keep that app's
 /// `standby_stale` firing for ten evaluations (review of #3364).
+///
+/// They count only once the node has heard the leader (the first
+/// [`record`] for it): until then it doesn't know which standbys it's the
+/// home of, and a node that still is, with a copy that really is stale,
+/// would end its own alert with a false all-clear.
 pub fn remember_written(node: &str, series: impl IntoIterator<Item = MetricKey>) {
     let alerted: Vec<MetricKey> = series
         .into_iter()
@@ -159,10 +164,20 @@ pub fn remember_written(node: &str, series: impl IntoIterator<Item = MetricKey>)
     if alerted.is_empty() {
         return;
     }
-    written()
+    restored()
         .entry(node.to_string())
         .or_default()
         .extend(alerted);
+}
+
+static RESTORED: LazyLock<Mutex<BTreeMap<String, HashSet<MetricKey>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+// As `homes()`: a short swap, never held across an `.await`.
+fn restored() -> std::sync::MutexGuard<'static, BTreeMap<String, HashSet<MetricKey>>> {
+    RESTORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Store what the leader last said of the standbys `node` is the home of.
@@ -172,9 +187,13 @@ pub fn record(node: &str, current: &[HomeStandby]) {
 
 /// What `node` writes on its collection tick, computed now.
 pub fn samples(node: &str) -> Vec<CollectedMetric> {
-    let current = homes().get(node).cloned().unwrap_or_default();
+    let heard = homes().get(node).cloned();
+    let mut before = written().remove(node).unwrap_or_default();
+    if heard.is_some() {
+        before.extend(restored().remove(node).unwrap_or_default());
+    }
+    let current = heard.unwrap_or_default();
     let mut written = written();
-    let before = written.remove(node).unwrap_or_default();
     let (samples, now) = samples_after(&before, &current, now_unix_ms());
     if !now.is_empty() {
         written.insert(node.to_string(), now);
@@ -308,7 +327,10 @@ mod tests {
         let mut after = AlertEvaluator::with_thresholds(&Default::default());
         assert_eq!(after.restore_firing(&path), 2);
         remember_written("gauge-test-restored", after.firing_series());
-        // Not the home any more: nothing recorded for it.
+        // Before the node hears the leader it doesn't know: nothing ends.
+        assert!(samples("gauge-test-restored").is_empty());
+        // The leader says it isn't the home any more.
+        record("gauge-test-restored", &[]);
         let first = samples("gauge-test-restored");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].key.name.0, RATIO_METRIC);
@@ -325,6 +347,33 @@ mod tests {
                 .all(|alert| alert.rule_name != "standby_stale")
         );
         assert!(samples("gauge-test-restored").is_empty());
+    }
+
+    /// Review of #3364: a node restarted while it's still the home of an
+    /// app whose copy really is stale keeps its restored alert firing: no
+    /// 0 before it hears the leader, and none after, as it still writes
+    /// the series.
+    #[test]
+    fn a_restored_standby_alert_on_a_node_still_the_home_keeps_firing() {
+        let node = "gauge-test-still-home";
+        let ratio = MetricKey::with_labels(
+            RATIO_METRIC,
+            BTreeMap::from([("app".to_string(), "default/db".to_string())]),
+        );
+        remember_written(node, [ratio.clone()]);
+        assert!(samples(node).is_empty());
+        // The copy was taken at 1 s since the epoch: decades old now.
+        record(node, &[home(StandbyPhase::Current, Some(1_000))]);
+        for _ in 0..2 {
+            let ticks = samples(node);
+            let ratios: Vec<f64> = ticks
+                .iter()
+                .filter(|sample| sample.key == ratio)
+                .map(|sample| sample.value)
+                .collect();
+            assert_eq!(ratios.len(), 1);
+            assert!(ratios[0] > 1.0);
+        }
     }
 
     /// #3364: the old home's `standby_stale` resolves at the first

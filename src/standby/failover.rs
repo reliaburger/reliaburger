@@ -535,8 +535,8 @@ pub enum TargetFencing {
     Fences,
     /// It reported that it can't.
     CannotFence,
-    /// No report yet, within the grace a new leader or a rejoining node
-    /// gets ([`crate::reporting::aggregator::AggregatedState::stale_since`]).
+    /// No report yet, within the grace a new leader or a joining node gets
+    /// ([`crate::reporting::aggregator::AggregatedState::capability_overdue_since`]).
     NotReportedYet,
     /// No report, past that grace by `overdue_secs`.
     Overdue {
@@ -581,15 +581,16 @@ impl TargetFencing {
 pub type FencingMap = std::collections::HashMap<NodeId, TargetFencing>;
 
 /// Every node the leader's reports say something about, at `now`: what its
-/// capability report says, or, for a node with none whose reports are past
-/// their deadline (it never reported this term, or stopped), how long past.
+/// capability report says, or, for a node with none whose capability
+/// report is past its deadline (it never sent one this term, or stopped),
+/// how long past.
 /// A node in neither isn't in the map: no report yet, within its grace.
 pub fn fencing_map(
     reports: &crate::reporting::aggregator::AggregatedState,
     now: tokio::time::Instant,
 ) -> FencingMap {
     let mut known: FencingMap = reports
-        .stale_since
+        .capability_overdue_since
         .iter()
         .map(|(node, since)| {
             let overdue_secs = now.saturating_duration_since(*since).as_secs();
@@ -645,7 +646,7 @@ impl std::fmt::Display for Withheld {
             ),
             Withheld::TargetReportOverdue { node, overdue_secs } => write!(
                 f,
-                "{node} hasn't reported to the leader ({} past its deadline), so it isn't \
+                "{node} hasn't sent the leader its capability report ({} past its deadline), so it isn't \
                  known whether it can stop the app if its workload owner dies, as the writer \
                  lease needs; check its Bun (`relish wtf`, and its log)",
                 secs(overdue_secs.saturating_mul(1000))

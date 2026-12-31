@@ -110,8 +110,25 @@ impl Cluster {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: self.now_unix_ms,
+            fencing: &fencing_of(&self.cache),
         })
     }
+}
+
+/// What the leader's reports would say of the fencing of each node in
+/// `cache`: what its capabilities say. A node not in it hasn't reported.
+fn fencing_of(cache: &ClusterStateCache) -> crate::standby::failover::FencingMap {
+    cache
+        .nodes()
+        .map(|node| {
+            (
+                node.node_id.clone(),
+                crate::standby::failover::TargetFencing::from_report(Some(
+                    node.capabilities.writer_lease,
+                )),
+            )
+        })
+        .collect()
 }
 
 fn app<'a>(assessment: &'a Assessment, name: &str) -> &'a AppAssessment {
@@ -449,6 +466,7 @@ fn stale_evidence_makes_the_whole_assessment_unknown() {
         stale: vec!["n3 is suspect".into()],
         abandoned: &|| false,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     let unknown = assessment.unknown.unwrap();
     assert!(unknown.contains("n3 is suspect"), "{unknown}");
@@ -874,6 +892,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
             voters: BTreeSet::new(),
             stale: Vec::new(),
             now_unix_ms: NOW_MS,
+            fencing: fencing_of(&cluster.cache),
         },
     )
     .await;
@@ -899,6 +918,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
         stale: Vec::new(),
         abandoned: &|| true,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     assert!(stopped.apps.is_empty());
     assert_eq!(
@@ -1311,6 +1331,45 @@ fn a_standby_that_cant_fence_or_hasnt_reported_isnt_offered_by_hand() {
             "{outcome:?}"
         );
     }
+}
+
+/// Review of #3363: the assessment reads fencing as the leader's failover
+/// loop does, so a standby whose capability report is overdue is named as
+/// one, and isn't offered by hand.
+#[test]
+fn a_standby_whose_capability_report_is_overdue_is_named_by_the_assessment() {
+    let mut cluster = standby_nodes();
+    cluster.settled_db(STANDBY_DB, "n1", "n2");
+    let mut fencing = fencing_of(&cluster.cache);
+    fencing.insert(
+        NodeId::new("n2"),
+        crate::standby::failover::TargetFencing::Overdue { overdue_secs: 40 },
+    );
+    let assessment = assess(&ClusterView {
+        cache: &cluster.cache,
+        desired: &cluster.desired,
+        members: &cluster.members,
+        dns_required: false,
+        voters: &cluster.voters,
+        stale: Vec::new(),
+        abandoned: &|| false,
+        now_unix_ms: cluster.now_unix_ms,
+        fencing: &fencing,
+    });
+    let outcome = on_node(app(&assessment, "db"), "n1").clone();
+    let reasons = waiting_reasons(&outcome);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(
+        reasons[0].contains("n2 hasn't sent the leader its capability report (40s"),
+        "{reasons:?}"
+    );
+    assert!(
+        matches!(
+            outcome.replacement,
+            Replacement::WaitsForVolume { by_hand: None, .. }
+        ),
+        "{outcome:?}"
+    );
 }
 
 /// #3305: the leader fails over only onto a standby gossip says is alive.
@@ -1817,6 +1876,7 @@ proptest! {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: NOW_MS,
+            fencing: &fencing_of(&cache),
         });
         prop_assert_eq!(assessment.unknown, None);
         prop_assert_eq!(

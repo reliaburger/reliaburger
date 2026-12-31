@@ -925,13 +925,16 @@ async fn a_failover_by_hand_onto_a_node_that_cant_fence_or_is_silent_is_refused(
         writer_lease_report("fo-standby-5", false),
     );
     let mut silent = crate::reporting::aggregator::AggregatedState::default();
-    silent.stale_since.insert(
+    silent.capability_overdue_since.insert(
         NodeId::new("fo-standby-5"),
         tokio::time::Instant::now() - std::time::Duration::from_secs(90),
     );
     for (reports, words) in [
         (cannot, "fo-standby-5 can't stop the app"),
-        (silent, "fo-standby-5 hasn't reported to the leader"),
+        (
+            silent,
+            "fo-standby-5 hasn't sent the leader its capability report",
+        ),
     ] {
         let leader = node_api_reports(
             &council,

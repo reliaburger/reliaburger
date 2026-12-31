@@ -1286,10 +1286,10 @@ shortly".
 The wait has a limit: the report deadline (`[reporting_tree]
 stale_report_timeout_secs`, 30 seconds by default), counted from the
 leader's takeover or the node's joining. A standby node alive in gossip
-whose reports still haven't arrived by then (its Bun is stuck, or its path
-to the leader is blocked) is a fault, and the leader says so: `node-2
-hasn't reported to the leader (1m 35s past its deadline) ...; check its
-Bun`. The failover is still held back, automatic and by hand alike, since
+whose capability report still hasn't arrived by then (its Bun is stuck,
+or its path to the leader is blocked), or stopped arriving for that long,
+is a fault, and the leader says so: `node-2 hasn't sent the leader its
+capability report (1m 35s past its deadline) ...; check its Bun`. The failover is still held back, automatic and by hand alike, since
 nobody knows whether node-2 could stop the app; `relish wtf` reports it as
 `failover-withheld` once the app is down, as it does a standby node that
 says it can't fence. Neither offers `relish volumes failover` then, since

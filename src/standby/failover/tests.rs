@@ -735,7 +735,10 @@ fn a_standby_whose_reports_are_overdue_is_named_as_a_problem() {
     assert!(!overdue.waits_for_report());
     assert!(!overdue.by_hand_possible());
     let said = overdue.to_string();
-    assert!(said.contains("b hasn't reported to the leader"), "{said}");
+    assert!(
+        said.contains("b hasn't sent the leader its capability report"),
+        "{said}"
+    );
     assert!(said.contains("1m 35s"), "{said}");
     assert!(said.contains("check its Bun"), "{said}");
     // Every fencing reason holds the manual path back too; the others
@@ -773,7 +776,7 @@ fn the_fencing_map_reads_reports_and_their_deadlines() {
         );
     }
     reports
-        .stale_since
+        .capability_overdue_since
         .insert(NodeId::new("c"), now - Duration::from_secs(12));
     let known = fencing_map(&reports, now);
     let of = |node: &str| TargetFencing::of(&known, &NodeId::new(node));
