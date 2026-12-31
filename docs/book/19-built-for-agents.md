@@ -8410,6 +8410,58 @@ spun at a whole CPU from boot on db's node, which has two. That's the kind
 of thing that makes two "identical" labs disagree, so `k8s/lab.sh reset`
 now checks every node for it and restarts it.
 
+### What did the waiting cost?
+
+A verdict says whether the fix was right. It doesn't say what getting there
+cost, and most of a "slow under load" session is a loop: change something,
+wait, measure, change it back. How much of that is the model thinking, and
+how much is the model waiting for us? (#3379)
+
+The recordings already knew. The shim writes down when every `relish` and
+`kubectl` call started and how long it took, and the transcript dates every
+message. So `scripts/gym/change_loop.py` starts a clock at the agent's first
+change in the sandbox and splits the time in three: a platform command was
+running, the agent was holding on purpose (`sleep`, a watch, a
+`kubectl wait` left to time out), or neither, which leaves the model.
+
+Calls can overlap, so adding up their durations would count some seconds
+twice. The fix is an old one. Sort the intervals by their start, and merge
+each into the last one when they touch:
+
+```python
+for first, last in sorted((max(a, start), min(b, end)) for a, b in intervals):
+    if last <= first:
+        continue
+    if joined and first <= joined[-1][1]:
+        joined[-1][1] = max(joined[-1][1], last)
+    else:
+        joined.append([first, last])
+```
+
+What did the old runs say? Sonnet on k3s spent about nine tenths of its loop
+waiting. On Reliaburger, mostly one hundredth. Good news? No. None of the
+Reliaburger fixes was confirmed. `kubectl rollout status` blocks until a
+rollout is done, and agents leaned on it. With us, only `relish apply` can
+wait. `relish scale` and `relish set env`, which the agents reached for,
+return at once, and several agents measured across the rollout that followed. **A low waiting share
+can mean nobody waited for the result.**
+
+The same recordings settled an old embarrassment. We print the cost Claude
+Code reports beside the cost we work out from the tokens, and for long
+sessions the two were nowhere near each other: ours was too high for Sonnet
+and up to 4.5 times too low for Haiku. Both mistakes were in our price
+table. We had Sonnet's cache reads at twice their price. And a Haiku request
+with more than 100,000 prompt tokens costs five times as much, for every token
+in it. The session's totals can't show that, because the price depends on
+each request's size. Priced one request at a time, our figure matches on every
+recorded session that reported a cost.
+
+How sure can you be that you've found the whole gap, and not just most of it?
+Here the arithmetic helped. Take the reported cost, subtract the input we can
+price exactly, and solve for the output tokens written by the long requests.
+Tokens are whole numbers, so a wrong theory would give fractions. We got
+47,204.0, then 34,950.0, then 44,246.0, and so on through all eleven sessions.
+
 ### A model on your own machine
 
 Every number so far is Claude's, through Anthropic's API. Some teams can't

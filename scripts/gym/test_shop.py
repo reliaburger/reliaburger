@@ -179,10 +179,11 @@ class Manifests(unittest.TestCase):
         text = scenario.find("slow-checkout-pool", "k8s").read_text()
         for wrong, why in (('after = "900s"\n', "needs both"), ('hold = "120s"', "at least 30s")):
             changed = text.replace(wrong, "" if "after" in wrong else 'hold = "5s"')
-            path = Path(tempfile.mkdtemp()) / "slow-checkout-pool.toml"
-            path.write_text(changed)
-            with self.assertRaisesRegex(scenario.ScenarioError, why):
-                scenario.load(path)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "slow-checkout-pool.toml"
+                path.write_text(changed)
+                with self.assertRaisesRegex(scenario.ScenarioError, why):
+                    scenario.load(path)
 
     def test_production_reaches_the_peak_and_respects_the_ceiling(self):
         loadgen_rs = (GYM_DIR.parent.parent / "src/bun/testapp/shop/loadgen.rs").read_text()

@@ -85,8 +85,12 @@ background tasks off (SESSION_SETTINGS), so it ends when it answers.
 
 The meta records two costs. `cost_usd` is Claude Code's own figure (the
 last result's `total_cost_usd`, which runs over the whole session);
-`list_cost_usd` is worked out here from the session's token counts per
-model at the list prices in LIST_PRICES.
+`list_cost_usd` is worked out here from the session's token counts at the
+list prices in LIST_PRICES, each long request of a model in LONG_PROMPT at
+its own rate (session_list_cost). The two should agree:
+`cost_matches_list` says whether they do. The session prints partial
+messages for this, since only they carry a request's final output count; the
+transcript keeps those counts and drops the text deltas (kept_transcript).
 
 A session can print more than one result (a background task finishing
 after the answer, before they were off). The answer is the last result

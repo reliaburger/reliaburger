@@ -71,7 +71,8 @@ def result_paths(paths):
             if not (path / "results.json").is_file():
                 raise SystemExit(f"{path} holds no results.json: is it a gym pass?")
             kept.append(path)
-        elif path.name == "results.json":
+        elif path.name.startswith("results") and path.suffix == ".json":
+            # A rescored pass's results-NAME.json too (gym.py rescore).
             kept.append(path)
         else:
             print(f"compare: skipping {path}: not a pass directory or a results.json",

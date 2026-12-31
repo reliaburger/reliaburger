@@ -1920,6 +1920,33 @@ same template ([`k8s/lima.yaml`](../scripts/gym/k8s/lima.yaml): Ubuntu 24.04,
 | `k8s/lab.sh reset --nodes N [--chaos-mesh] [--prometheus]`, `status` | A fresh k3s with the add-ons asked for; the VMs, nodes, add-ons and Prometheus |
 | `GYM_LAB_LIVE=linux-lab python3 -m unittest discover -s scripts/gym -p test_rb_lab.py -k LiveLab` | A fresh Reliaburger lab cluster runs a BusyBox app, refuses and audits a read-only token's fault, and takes the admin's CPU and delay faults |
 
+**The "slow under load" benchmark** runs on both labs with one command,
+[`slow_load_bench.py`](../scripts/gym/slow_load_bench.py)
+([#3379](https://github.com/reliaburger/reliaburger/issues/3379)). It needs
+Python 3.11 or newer and a quiet machine, and it holds the quiet lock, so
+never start it during a gate or a soak.
+
+| Command | What it does |
+|---|---|
+| `slow_load_bench.py check --version 0.4.2 --out DIR` | The preflight and the plan; starts nothing and spends nothing |
+| `... baseline --version 0.4.2 --out DIR` | The tools, both labs and the scripted baseline of `slow-checkout-db` on each, with no model. Exit 4 unless both are `confirmed` |
+| `... run --version 0.4.2 --out DIR` | All of it: the baselines if they aren't there yet, the sessions, `comparison.md` and `summary.json`, then the labs deleted. **Spends money**, up to `--budget-usd` (default $25). Exit 3 when the budget stopped it, 5 when a stop file, two harness errors in a row or a wrong credential did |
+| `... run ... --runs claude-sonnet-5-5=5,claude-haiku-5-5=5` | The runs per cell for each model. The same `--out` again goes on where it stopped, so a larger number tops the cells up |
+| `... delete-labs --version 0.4.2 --out DIR` | Delete both labs' VMs, after a stop that left them up |
+
+Each run reports two things beside its verdict, and `compare` shows both per
+cell:
+
+- **The change loop** ([`change_loop.py`](../scripts/gym/change_loop.py)): the
+  time, tokens and cost from the agent's first change in the sandbox to a
+  confirmed one, and to its answer, with the share of that time a platform
+  command was running and the share spent waiting at all. The second adds the
+  waits whose length the agent picked: `sleep`, a watch, a `kubectl wait`
+  left to time out. `gym.py rescore` works them out for a recorded run too.
+- **The later check:** a fix that held at the peak is measured once more, 15
+  minutes after the agent ended (`[shop.later_check]`), against the same bars.
+  It never changes the verdict.
+
 `make test-ci-scripts` covers both labs with no VM
 ([`test_rb_lab.py`](../scripts/gym/test_rb_lab.py),
 [`test_k8s.py`](../scripts/gym/test_k8s.py)): each command's steps rendered

@@ -388,6 +388,10 @@ class Paths(unittest.TestCase):
         self.assertEqual(compare.result_paths([pass_dir, guard]), [pass_dir])
         self.assertIn("## crash-loop", compare.render([pass_dir, guard], root))
 
+    def test_a_rescored_passs_own_results_are_a_pass(self):
+        path = Path(tempfile.mkdtemp()) / "results-loop.json"
+        self.assertEqual(compare.result_paths([path]), [path])
+
     def test_a_directory_with_no_results_is_an_error(self):
         with self.assertRaises(SystemExit):
             compare.result_paths([Path(tempfile.mkdtemp())])

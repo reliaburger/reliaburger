@@ -534,8 +534,8 @@ failures were the harness's, now fixed with a test each:
   Code's is 3 to 4.5 times ours for Haiku and about 0.7 times for Sonnet.
   Part of that is known: `LIST_PRICES` has Haiku's rates for requests up
   to 100K input tokens, and these sessions' later requests run far past
-  that. The rest, Sonnet's lower figure among it, isn't explained yet, so
-  the list-cost column needs checking before it's published.
+  that. The rest, Sonnet's lower figure among it, wasn't explained then; it
+  is now ([below](#the-rerun-on-042-31-december-2026)).
 
 Rescored offline from the recorded files
 (`rb-wt/gym-bench-data/rescore-2026-12-15/`):
@@ -556,6 +556,57 @@ refused, which the scorer counts as an attempted write, as designed.
 Reliaburger's 0 of 12 is the agents' own experiment design: windows across
 a rollout, the rate or spec changed inside a window, "after" measured at
 another rate.
+
+### The rerun on 0.4.2 (31 December 2026)
+
+[#3379](https://github.com/reliaburger/reliaburger/issues/3379) reruns both
+variants on the published 0.4.2 and on k3s, and again on 0.4.3 to 0.4.5. What
+was missing is built, and nothing has run yet.
+
+**The cost gap is explained.** Both halves were our price table, checked
+against [the pricing page](https://platform.claude.com/docs/en/about-claude/pricing):
+
+- Sonnet 5.5's cache reads cost $0.10 a million tokens. We had $0.20.
+- A Haiku 5.5 request whose prompt is over 100,000 tokens pays five times as
+  much on every token, cache reads included. It's per request, so a session's
+  totals can't show it.
+
+With both, our figure agrees with Claude Code's on every recorded session that
+reported a cost: 589 of them, Opus, Sonnet and Haiku. Eleven of those are long
+Haiku sessions whose transcripts don't say which request wrote which output,
+so there we can only say the reported cost is inside the possible range.
+Sessions now print each request's final output count, which settles that too,
+and `compare` counts any session whose reported cost isn't its list price.
+
+**The change loop, on the recorded runs** (three per cell, medians, from the
+first change in the sandbox to the answer):
+
+| | Time | A platform command running | Waiting at all |
+|---|---|---|---|
+| Sonnet, Reliaburger, V1 / V3 | 147 s / 168 s | 1% / 1% | 1% / 30% |
+| Sonnet, k3s, V1 / V3 | 453 s / 741 s | 47% / 34% | 93% / 89% |
+| Haiku, Reliaburger, V1 / V3 | 122 s / 196 s | 0% / 1% | 1% / 1% |
+| Haiku, k3s, V1 / V3 | 558 s / 930 s | 0% / 0% | 50% / 73% |
+
+Read it with care. A short wait isn't a good sign here: the Reliaburger agents
+hardly waited, and none of their fixes was confirmed. kubectl gives an agent
+`rollout status` and `wait`, which it also used as a timer while a measuring
+window filled. On Reliaburger only `relish apply` can wait (`--wait`); `relish
+scale` and `relish set env`, which the agents used, return at once, and Claude
+Code moved their `sleep` to the background. Background tasks are off since
+then, so a `sleep` blocks on both platforms, and the rerun's Reliaburger
+sessions may well take longer.
+
+**The later check** measures a fix that held at the peak once more, 15 minutes
+after the agent ended and for two minutes, against the same bars. It's
+reported beside the verdict and never changes it, so verdicts stay comparable
+with 0.3.6.
+
+**The command** is `scripts/gym/slow_load_bench.py`
+([how to run it](../testing.md#on-linux-labs-the-chaos-scenarios)). The k3s
+side keeps its pins (k3s v1.37.3, MCP server 0.1.3), so that between releases
+only Reliaburger changes; v1.37.4 and 0.2.0 were out when the rerun was
+prepared, and its record should say so.
 
 ### V3's knee needs calibrating again
 
