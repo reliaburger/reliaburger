@@ -279,3 +279,124 @@ async fn closing_a_runc_session_kills_the_command() {
     }
     runtime.kill(&id).await.unwrap();
 }
+
+/// Sessions opened side by side in each round of
+/// [`parallel_runc_sessions_into_one_container_are_independent`].
+const PARALLEL_SESSIONS: usize = 8;
+
+/// Rounds of that test; `RELIABURGER_PARALLEL_EXEC_ROUNDS` raises it for a
+/// longer hunt.
+const PARALLEL_ROUNDS: usize = 25;
+
+/// Busy threads that load the host while sessions open, at most six (the
+/// project's bound on load generators), stopped when this drops. They are
+/// threads of the test process, so they can't outlive it.
+struct Spinners {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Spinners {
+    fn start() -> Self {
+        use std::sync::atomic::Ordering;
+        let count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(6);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads = (0..count)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut spin = 0_u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        spin = std::hint::black_box(spin.wrapping_add(1));
+                    }
+                })
+            })
+            .collect();
+        Self { stop, threads }
+    }
+}
+
+impl Drop for Spinners {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// One session of a round: open it, read its marker, hear its exit.
+async fn one_parallel_session(
+    runtime: &RuncGrill,
+    id: &InstanceId,
+    round: usize,
+    index: usize,
+) -> Result<(), String> {
+    let terminal = index.is_multiple_of(2).then_some(TerminalSize::DEFAULT);
+    let marker = format!("session-{round}-{index}");
+    let code = (index % 7) as i32 + 1;
+    let mut session = runtime
+        .attach(
+            id,
+            &AttachRequest {
+                command: busybox(&format!("echo {marker}; exit {code}")),
+                terminal,
+                stdin: terminal.is_some(),
+            },
+        )
+        .await
+        .map_err(|error| format!("{marker} (tty {}): {error}", terminal.is_some()))?;
+    let (output, last) = finish(&mut session).await;
+    if !output.contains(&marker) {
+        return Err(format!("{marker}: output {output:?}, last {last:?}"));
+    }
+    if last != Some(ExecEvent::Exit(ExecExit::exited(Some(code)))) {
+        return Err(format!("{marker}: ended with {last:?}, output {output:?}"));
+    }
+    Ok(())
+}
+
+/// #3401: sessions opened side by side into one container, with and
+/// without a terminal, on a loaded host, each get their own command,
+/// output and exit. One of eight used to fail with "Broken pipe" or
+/// "Connection reset by peer".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux"]
+async fn parallel_runc_sessions_into_one_container_are_independent() {
+    let root = crate::runc_residue::RuncRoot::new();
+    let runtime = runtime(root.path());
+    let id = instance(root.path());
+    // Long enough for a loaded host's longest run.
+    runtime
+        .create(&id, &spec(root.path(), "exec /bin/busybox sleep 3600"))
+        .await
+        .unwrap();
+    install_fixture(root.path(), &id);
+    runtime.start(&id).await.unwrap();
+    let rounds = std::env::var("RELIABURGER_PARALLEL_EXEC_ROUNDS")
+        .ok()
+        .and_then(|rounds| rounds.parse().ok())
+        .unwrap_or(PARALLEL_ROUNDS);
+    let spinners = Spinners::start();
+    let mut failures = Vec::new();
+    for round in 0..rounds {
+        let sessions =
+            (0..PARALLEL_SESSIONS).map(|index| one_parallel_session(&runtime, &id, round, index));
+        for result in futures_util::future::join_all(sessions).await {
+            if let Err(failure) = result {
+                failures.push(failure);
+            }
+        }
+    }
+    drop(spinners);
+    runtime.kill(&id).await.unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} of {} sessions failed: {failures:#?}",
+        failures.len(),
+        rounds * PARALLEL_SESSIONS
+    );
+}
