@@ -1451,8 +1451,8 @@ refuses a copy that leaves out a volume the last complete one has, unless
 the app no longer declares it.
 
 Before you drop `[standby]` from such an app, decide whether you need the
-old data. Reliaburger has no command to restore from a standby copy until
-failover lands (0.4.2's next part). With root on the node holding it, the
+old data. Reliaburger uses a standby copy only to fail the app over onto
+it; there's no command to restore from one. With root on the node holding it, the
 copy is a read-only Btrfs subvolume under
 `<volumes>/.standby/<namespace>/<app>/`, one directory per volume and cut,
 beside each whole cut's `<cut>.receipt.json`; the receipt with the highest

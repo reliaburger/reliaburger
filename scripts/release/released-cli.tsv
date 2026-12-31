@@ -1,7 +1,7 @@
-# What relish v0.4.1 accepts, read from its -h pages by
+# What relish v0.4.2 accepts, read from its -h pages by
 # scripts/release/released_cli.py. Regenerate it when docs/website/install.sh's
 # default version changes; tests/suite/website.rs checks the two match.
-version	v0.4.1
+version	v0.4.2
 argument	relish addresses move	<NAME>
 argument	relish addresses remove	<NAME>
 argument	relish agent explain	[ID]
@@ -158,8 +158,10 @@ argument	relish snapshot create	<APP>
 argument	relish snapshot delete	<APP>
 argument	relish snapshot delete	<NAME>
 argument	relish snapshot list	<APP>
+argument	relish snapshot rehearsals	[APP]
+argument	relish snapshot rehearse	<APP>
 argument	relish snapshot restore	<APP>
-argument	relish snapshot restore	<NAME>
+argument	relish snapshot restore	[NAME]
 argument	relish source	[QUERY]
 argument	relish stop	<APP>
 argument	relish token revoke	<NAME>
@@ -171,6 +173,7 @@ argument	relish upgrade rollback	[VERSION]
 argument	relish upgrade start	[VERSION]
 argument	relish volumes delete	<APP>
 argument	relish volumes delete	<VOLUME>
+argument	relish volumes failover	<APP>
 command	relish
 command	relish acme
 command	relish addresses
@@ -247,6 +250,7 @@ command	relish council
 command	relish council backups
 command	relish council re-enrol
 command	relish council recover
+command	relish council recovery-identity
 command	relish council status
 command	relish dashboard
 command	relish decommission-node
@@ -381,6 +385,8 @@ command	relish snapshot
 command	relish snapshot create
 command	relish snapshot delete
 command	relish snapshot list
+command	relish snapshot rehearsals
+command	relish snapshot rehearse
 command	relish snapshot restore
 command	relish source
 command	relish status
@@ -408,6 +414,7 @@ command	relish upgrade status
 command	relish verify
 command	relish volumes
 command	relish volumes delete
+command	relish volumes failover
 command	relish wtf
 option	relish	--ca-cert	<CA_CERT>	
 option	relish	--endpoint	<ENDPOINT>	
@@ -720,7 +727,41 @@ option	relish council recover	--backup	<BACKUP>
 option	relish council recover	--data-dir	<DATA_DIR>	
 option	relish council recover	--force		
 option	relish council recover	--from	<FROM>	
+option	relish council recover	--identity-dir	<IDENTITY_DIR>	
 option	relish council recover	--master-key	<MASTER_KEY>	
+option	relish council recover	--recovery-identity	<RECOVERY_IDENTITY>	
+option	relish council recover	-o,--output	<OUTPUT>	
+option	relish council recover	A recovery identity from `relish council recovery-identity`,for a new machine with no node identity. Recovery checks this cluster's root signed it and that it hasn't expired (by this machine's clock),issues the machine a node certificate from the restored Node CA,revokes the recovery identity in the recovered council so it won't take it again,and records the use in this node's audit log. A council restored from an older backup could still take it until it	expires	
+option	relish council recover	API token for authenticating to the agent. Overrides	`RELIABURGER_TOKEN`	
+option	relish council recover	Bun API base URL. Overrides `RELIABURGER_ENDPOINT`,the saved context's endpoints (whose other nodes it falls over to when the first doesn't answer) and the default local address	(`http[s]://127.0.0.1:9117`)	
+option	relish council recover	Output format: human,json,or yaml. Every command takes json and yaml except the interactive ones,which refuse them [default: human] [possible values: human,json,yaml]		human,json,yaml
+option	relish council recover	Path to the cluster CA certificate (PEM). When set,the CLI reaches the agent API over HTTPS. Overrides	`RELIABURGER_CA_CERT`	
+option	relish council recover	Path to the cluster master key file (32-byte hex),needed to unseal a backup or read an encrypted Raft log. Defaults to	`/etc/reliaburger/master.key`	
+option	relish council recover	Print help (see more with	'--help')	
+option	relish council recover	Restore exactly this backup object (a name from `relish council backups`) instead of the newest usable	one	
+option	relish council recover	Restore from a sealed backup at this object-store URL (`file://`,`s3://`,`gs://`). Omit to restore from the node's own snapshot and committed Raft log under `data_dir`. Credentials and region come from the backend's standard environment variables (`AWS_*`,`GOOGLE_*`). Without `--backup`,the newest backup that unseals is restored; unusable ones are skipped and	logged	
+option	relish council recover	Skip the safety checks: the probe of the old voters,and the refusal to recover a data directory another recovery already fenced. Only pass this when you are certain every voter is gone; recovering a live cluster splits the	brain	
+option	relish council recover	The API port the cluster's nodes listen on. Before recovering,relish asks every voter the restored state names,on this port,whether it still serves a council [default:	9117]	
+option	relish council recover	The node's data directory (`[storage] data`),whose `raft/` subdirectory is recovered in	place	
+option	relish council recover	Where to write the node identity `--recovery-identity` issues: the node's `[security] identity_dir`. Defaults to `identity/` under `--data-dir`. It must not hold an identity	already	
+option	relish council recovery-identity	--identity	<IDENTITY>	
+option	relish council recovery-identity	--node-id	<NODE_ID>	
+option	relish council recovery-identity	--out	<OUT>	
+option	relish council recovery-identity	--passphrase-file	<PASSPHRASE_FILE>	
+option	relish council recovery-identity	--root-backup	<ROOT_BACKUP>	
+option	relish council recovery-identity	--ttl	<TTL>	
+option	relish council recovery-identity	-o,--output	<OUTPUT>	
+option	relish council recovery-identity	API token for authenticating to the agent. Overrides	`RELIABURGER_TOKEN`	
+option	relish council recovery-identity	Bun API base URL. Overrides `RELIABURGER_ENDPOINT`,the saved context's endpoints (whose other nodes it falls over to when the first doesn't answer) and the default local address	(`http[s]://127.0.0.1:9117`)	
+option	relish council recovery-identity	How long it stays usable,by the recovering machine's clock: an integer followed by m,h or d (1m to 7d). An hour by default,because a council restored from a backup older than its use would still take it until then [default:	1h]	
+option	relish council recovery-identity	Output format: human,json,or yaml. Every command takes json and yaml except the interactive ones,which refuse them [default: human] [possible values: human,json,yaml]		human,json,yaml
+option	relish council recovery-identity	Path to the cluster CA certificate (PEM). When set,the CLI reaches the agent API over HTTPS. Overrides	`RELIABURGER_CA_CERT`	
+option	relish council recovery-identity	Print help (see more with	'--help')	
+option	relish council recovery-identity	Read the backup's passphrase from the first line of this file instead of	asking	
+option	relish council recovery-identity	The node the new machine becomes: an old node's name,or a new	one	
+option	relish council recovery-identity	The sealed root backup `relish init` or `relish ca backup`	wrote	
+option	relish council recovery-identity	Where to write the recovery identity (owner-only; must not	exist)	
+option	relish council recovery-identity	Your age identity file,for a backup sealed with	`--recipient`	
 option	relish dashboard	--no-open		
 option	relish dashboard	--port	<PORT>	
 option	relish decommission-node	--reason	<REASON>	
@@ -1120,7 +1161,19 @@ option	relish snapshot create	--volume	<VOLUME>
 option	relish snapshot create	-n,--namespace	<NAMESPACE>	
 option	relish snapshot delete	--volume	<VOLUME>	
 option	relish snapshot delete	-n,--namespace	<NAMESPACE>	
+option	relish snapshot list	--from	<FROM>	
 option	relish snapshot list	-n,--namespace	<NAMESPACE>	
+option	relish snapshot rehearsals	-n,--namespace	<NAMESPACE>	
+option	relish snapshot rehearse	--allow-egress		
+option	relish snapshot rehearse	--archive	<ARCHIVE>	
+option	relish snapshot rehearse	--from	<FROM>	
+option	relish snapshot rehearse	--timeout	<TIMEOUT>	
+option	relish snapshot rehearse	--validate	<VALIDATE>...	
+option	relish snapshot rehearse	-n,--namespace	<NAMESPACE>	
+option	relish snapshot restore	--archive	<ARCHIVE>	
+option	relish snapshot restore	--from	<FROM>	
+option	relish snapshot restore	--node-is-off	<NODE>	
+option	relish snapshot restore	--to	<TO>	
 option	relish snapshot restore	--volume	<VOLUME>	
 option	relish snapshot restore	-n,--namespace	<NAMESPACE>	
 option	relish status	--check		
@@ -1174,6 +1227,9 @@ option	relish volumes	-n,--namespace	<NAMESPACE>
 option	relish volumes delete	--node	<NODE>	
 option	relish volumes delete	--yes		
 option	relish volumes delete	-n,--namespace	<NAMESPACE>	
+option	relish volumes failover	--to	<TO>	
+option	relish volumes failover	--yes		
+option	relish volumes failover	-n,--namespace	<NAMESPACE>	
 option	relish wtf	--app	<APP>	
 option	relish wtf	--explain		
 option	relish wtf	--interval	<INTERVAL>	

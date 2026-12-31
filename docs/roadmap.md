@@ -737,7 +737,8 @@ promises more, each with its issue.
   0.4.2). 0.4.1 moves the protocol from 64 to 65 and the state format from
   80 to 81, so a 0.4.0 cluster starts afresh
   ([upgrading from 0.4.0](releasing.md#upgrading-from-040)).
-- [ ] **0.4.2: "When a node dies"**
+- [x] **0.4.2: "When a node dies".** [Released](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.2)
+  on 31 December 2026
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/22),
   [plan](plans/2026-12-11-plan-0.4.2.md)). A volume app survives losing its node: a standby copy of the
   volume on a second node and failover with a stated data-loss window
@@ -747,10 +748,59 @@ promises more, each with its issue.
   power off the node running an unreplicated PostgreSQL, and it serves again
   from another node having lost no more than its stated interval. The
   standby reuses 0.4.1's volume transfer: it's a cold move's pre-sync that
-  never cuts over. On 7 December 2026 the maintainer swapped 0.4.2 and
-  0.4.3, so a dead node's volume app comes before plugging into a team's
-  tools. In progress, next after 0.4.1.
-- [ ] **0.4.3: "Plug into what you have"**
+  never cuts over. On 7 December 2026 the maintainer put it ahead
+  of plugging into a team's tools, now 0.4.7. On three Wyse 3040s, with the home's power lead pulled, the
+  PostgreSQL served again from its standby 159 s later having lost about
+  135 s of writes against a `max_loss` of 5 minutes, and a home cut off by
+  its network cable stopped its own apps 43 s later, with no second writer
+  ([exit test](qualification/2026-12-30-v0.4.2-exit-test.md)). The gate
+  passed on a nightly of the train and the candidate's own runs, with the
+  new soak lanes on probation
+  ([closure](qualification/2026-12-31-v0.4.2-release-closure.md)). It ships
+  with a restore shortly after a failover that can pick a cut-off home's
+  stale archive as a known issue
+  ([#3367](https://github.com/reliaburger/reliaburger/issues/3367), fixed
+  in 0.4.3). 0.4.2 moves the protocol from 65 to 66 and the state format
+  from 81 to 82, so a 0.4.1 cluster starts afresh
+  ([upgrading from 0.4.1](releasing.md#upgrading-from-041)).
+- [ ] **0.4.3: "Verdicts in a second"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/41),
+  [plan](plans/2026-12-29-plan-after-0.4.2.md)). Next after 0.4.2. On 29
+  December 2026 the maintainer reordered what follows it around coding agents:
+  they diagnose as well on k3s as on Reliaburger, and fail at trying a fix and
+  confirming it. 0.4.3 shortens the wait. A deploy answers when the cluster
+  knows, not at the next poll; `apply --wait` names a failing health check
+  while it fails; `relish build` builds for the architectures the cluster has;
+  and `relish apply --build --wait` gives one verdict. The loop is measured
+  first, and that sets the target. Alongside: the open bugs and flakes, the
+  failover address on the Wyses ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)) and ACME renewal against Let's
+  Encrypt staging ([#2979](https://github.com/reliaburger/reliaburger/issues/2979)). Exit test: on a three-node quickstart, a
+  one-line change to a small app gets its verdict in under 1 s at the median
+  and 2 s at p95, unless the measurement changes the target.
+- [ ] **0.4.4: "Changes that prove themselves"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/42),
+  [plan](plans/2026-12-29-plan-after-0.4.2.md#044-changes-that-prove-themselves)).
+  A change carries a check: the cluster measures the app before and after,
+  answers `held`, `failed` or `inconclusive`, and undoes a change that fails.
+  It's designed only after three people outside the project have been watched
+  using what exists.
+- [ ] **0.4.5: "Your own copy"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/43),
+  [plan](plans/2026-12-29-plan-after-0.4.2.md#045-your-own-copy)).
+  `relish fork` makes a private copy of a namespace with an expiry, started
+  from seed data and stand-in secrets, which an agent may change freely once
+  that has passed a security review. Everywhere else an agent still only
+  proposes. Copies of production's data come later.
+- [ ] **0.4.6: "Stronger walls"**
+  ([milestone](https://github.com/reliaburger/reliaburger/milestone/20),
+  [research](plans/2026-10-19-research-vm-runtime.md)). A `vm` runtime: change
+  an app to `runtime = "vm"` and it runs as a Linux VM on Cloud Hypervisor,
+  from the same OCI image, scheduled on the same hosts as containers, with
+  service discovery, logs, exec, secrets, volumes and egress rules
+  ([#1176](https://github.com/reliaburger/reliaburger/issues/1176)) working as they do for runc. Its spikes come first and can
+  start during 0.4.3. Exit test: one Redis config switches from runc to vm on
+  the quickstart and keeps its data, discovery, logs, exec and health checks.
+- [ ] **0.4.7: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
   [research](plans/2026-10-18-research-ai-sre.md)). What 0.2.7 and 0.2.8 left
   of the AI SRE milestone, which turned out to be about connecting to the
@@ -759,28 +809,7 @@ promises more, each with its issue.
   ([#1773](https://github.com/reliaburger/reliaburger/issues/1773)), a Prometheus endpoint and remote-write ([#2113](https://github.com/reliaburger/reliaburger/issues/2113)), log
   patterns in Ketchup ([#1087](https://github.com/reliaburger/reliaburger/issues/1087)), the timeline's second half ([#1084](https://github.com/reliaburger/reliaburger/issues/1084)), a
   remote MCP endpoint ([#1092](https://github.com/reliaburger/reliaburger/issues/1092)), agent token limits ([#1082](https://github.com/reliaburger/reliaburger/issues/1082)), and OIDC login for people ([#2112](https://github.com/reliaburger/reliaburger/issues/2112)). No LLM
-  inside `bun`.
-- [ ] **0.4.4 and 0.4.5: "Stronger walls"**
-  ([0.4.4](https://github.com/reliaburger/reliaburger/milestone/20),
-  [0.4.5](https://github.com/reliaburger/reliaburger/milestone/21),
-  [research](plans/2026-10-19-research-vm-runtime.md)). A `vm` runtime: change
-  an app to `runtime = "vm"` and it runs as a Linux VM on Cloud Hypervisor,
-  from the same OCI image, scheduled on the same hosts as containers. 0.4.4
-  ships VM apps, with service discovery, logs, exec, secrets and volumes
-  working as they do for runc. 0.4.5 moves VMs through the 0.4.1 move plan,
-  cold and by snapshot, which is how an app keeps its memory across a move,
-  and enforces egress policy for them. Five spikes come first. Exit test for
-  0.4.4: one Redis config switches from runc to vm on the quickstart and
-  keeps its data, discovery, logs, exec and health checks.
-- [ ] **0.4.6: "Live moves"**
-  ([milestone](https://github.com/reliaburger/reliaburger/milestone/14),
-  [plan](plans/2026-10-09-plan-container-migration.md#050-live-moves)). Moves
-  that keep established connections within a stated pause, for VM apps:
-  workload-owned addresses ([#662](https://github.com/reliaburger/reliaburger/issues/662)), the VMM's pre-copy ([#1185](https://github.com/reliaburger/reliaburger/issues/1185)), and
-  PostgreSQL keeping an open transaction across a move with the source
-  switched off afterwards ([#664](https://github.com/reliaburger/reliaburger/issues/664)). It happens only if the
-  network-ownership spike (S11) passes; otherwise it comes off this page.
-  The last of the 0.4.x series.
+  inside `bun`. The last of the 0.4.x series.
 - [ ] **After 0.4.0: book v2 and the full CLI tour.** Book v2: a distilled
   rewrite alongside v1; v1 keeps collecting until then. The rewrite reads
   properly from beginning to end: it cuts the fluff, keeps the design
@@ -795,7 +824,21 @@ promises more, each with its issue.
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/32),
   [criteria](1.0.md)). The first release that promises compatibility, so a
   cluster no longer starts afresh across releases. Next after the 0.4.x
-  series (maintainer, 7 December 2026). GPUs, LLMs and groups follow it.
+  series (maintainer, 7 December 2026). VMs that move, live moves, GPUs, LLMs
+  and groups follow it.
+- [ ] **VMs that move** (after 1.0.0, no version yet;
+  [milestone](https://github.com/reliaburger/reliaburger/milestone/21),
+  [research](plans/2026-10-19-research-vm-runtime.md)). VM apps go through the
+  0.4.1 move plan, cold and by snapshot, which is how an app keeps its memory
+  across a move. Until then a cold move covers planned maintenance.
+- [ ] **Live moves** (after 1.0.0, no version yet;
+  [milestone](https://github.com/reliaburger/reliaburger/milestone/14),
+  [plan](plans/2026-10-09-plan-container-migration.md#050-live-moves)). Moves
+  that keep established connections within a stated pause, for VM apps:
+  workload-owned addresses ([#662](https://github.com/reliaburger/reliaburger/issues/662)), the VMM's pre-copy ([#1185](https://github.com/reliaburger/reliaburger/issues/1185)), and
+  PostgreSQL keeping an open transaction across a move with the source
+  switched off afterwards ([#664](https://github.com/reliaburger/reliaburger/issues/664)). It happens only if the
+  network-ownership spike (S11) passes; otherwise it comes off this page.
 - [ ] **1.1.0: "GPUs"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/23),
   [research](plans/2026-10-11-research-llm-workloads.md#060-gpus)). GPUs as
@@ -872,15 +915,6 @@ What's still missing, with its issue where one exists. The
 [whitepaper](whitepaper.md) describes the full vision; this page tracks only
 what's shipped and what's scheduled.
 
-- **Agent-loop turns that wait on the disk (0.4.0).** The kernel's memory
-  compaction can split the page-cache folios Bun locked its code into and
-  drop their mappings, so a runtime worker can still fault on code and
-  hold one agent-loop turn past its 1 s budget under heavy write load
-  ([#3012](https://github.com/reliaburger/reliaburger/issues/3012)).
-  0.4.1 stops the compaction from splitting Bun's code on the appliance and
-  the quickstart guest, and no 0.4.1 soak stalled on an instruction fetch;
-  #3012 stays open for 0.4.2 until more soaks show the stall is gone.
-
 - **Acceptance gates 0.1.0 didn't close.** V01, the live catalogue on three
   independent runc nodes
   ([#286](https://github.com/reliaburger/reliaburger/issues/286)), missed
@@ -932,7 +966,7 @@ what's shipped and what's scheduled.
   ([#1774](https://github.com/reliaburger/reliaburger/issues/1774)) and Raft
   snapshot encryption ([#1775](https://github.com/reliaburger/reliaburger/issues/1775)).
 - **Custom alert rules.** Each node evaluates four built-in rules; you can't
-  define your own yet ([#1773](https://github.com/reliaburger/reliaburger/issues/1773), planned for 0.4.3).
+  define your own yet ([#1773](https://github.com/reliaburger/reliaburger/issues/1773), planned for 0.4.7).
 - **Scale beyond three nodes.** Every release is soaked on three nodes. The
   [hollow-node record](qualification/2026-10-28-hollow-nodes.md) found limits
   at 500 and 1,000 nodes
