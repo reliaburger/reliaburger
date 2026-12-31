@@ -18,10 +18,11 @@ in `$RELIABURGER_SHARED_TMPDIR`, which the guard sets to the caller's own
 temporary directory.
 
 Exit status: the command's own when it failed, else 1 on a leak, else 0.
-SIGTERM, SIGHUP and SIGINT stop the command and still remove the directory
-(exit 128 + the signal). A guard killed outright can't: beside its
-directory it holds a lock on `<directory>.guard`, and the next guard in the
-same parent removes any directory whose lock nobody holds. It never touches
+SIGTERM, SIGHUP and SIGINT stop the command and every process below it,
+and still remove the directory (exit 128 + the signal). A guard killed
+outright can't: beside its directory it holds a lock on
+`<directory>.guard`, which the command inherits, and the next guard in the
+same parent removes any directory whose lock nobody holds, guard or suite. It never touches
 a directory without that lock file, so nothing else in a shared /tmp.
 
 macOS never cleans $TMPDIR short of a reboot, and leaks from a few weeks of
@@ -106,6 +107,48 @@ class Stopped(Exception):
 
 def stop(signum, _frame):
     raise Stopped(signum)
+
+
+def descendants(pid):
+    """Every process below `pid`, from `ps`, on Linux and macOS alike."""
+    listing = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+    children = collections.defaultdict(list)
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2:
+            children[int(fields[1])].append(int(fields[0]))
+    found, waiting = [], [pid]
+    while waiting:
+        for child in children[waiting.pop()]:
+            found.append(child)
+            waiting.append(child)
+    return found
+
+
+def signal_all(pids, signum):
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def stop_tree(child, grace=5):
+    """Stop the command and everything it started, then reap it.
+
+    Killing the command alone orphaned nextest's test processes, which kept
+    writing into the directory while the guard removed it. A process that
+    left the tree (a daemon re-parented to PID 1) is the leftover-process
+    check's to find.
+    """
+    tree = [child.pid, *descendants(child.pid)]
+    signal_all(tree, signal.SIGTERM)
+    try:
+        child.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    signal_all(tree + descendants(child.pid), signal.SIGKILL)
+    child.wait()
 
 
 def hold_lock(root):
@@ -198,16 +241,22 @@ def main(argv):
     shared = os.environ.get("RELIABURGER_SHARED_TMPDIR") or tempfile.gettempdir()
     env = {**os.environ, "TMPDIR": root, "TMP": root, "TEMP": root,
            "RELIABURGER_SHARED_TMPDIR": shared}
+    child = None
     try:
-        status = subprocess.run(command, env=env).returncode
+        # The command inherits the lock: if this guard alone is killed, the
+        # lock stays held while anything from the run still runs in the
+        # directory, and no other guard's sweep removes it from under it.
+        child = subprocess.Popen(command, env=env, pass_fds=(lock.fileno(),))
+        status = child.wait()
     except FileNotFoundError as error:
         print(f"tmp_leaks: {error}", file=sys.stderr)
         status = 127
     except KeyboardInterrupt:
         status = 130
     except Stopped as stopped:
-        # subprocess.run has killed the command and waited for it.
         status = 128 + stopped.signum
+    if child is not None and child.returncode is None:
+        stop_tree(child)
     # A second signal mustn't cut the clean-up short.
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, signal.SIG_IGN)
@@ -230,7 +279,10 @@ def main(argv):
     # the removal, because something wrote into it as it went, keeps its
     # lock file, so the next guard's sweep tries again.
     if keep or not os.path.exists(root):
-        os.unlink(root + LOCK_SUFFIX)
+        try:
+            os.unlink(root + LOCK_SUFFIX)
+        except FileNotFoundError:
+            pass
     lock.close()
 
     if status != 0:

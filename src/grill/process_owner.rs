@@ -1129,6 +1129,12 @@ fn remove_finished_helper(directory: &Path) -> io::Result<()> {
 /// nobody, and a test's launch directory, gone with its `TempDir`, left no
 /// record for recovery to tidy from (#3039). Only a SIGKILL skips it, and
 /// Bun's recovery removes that one when it retires the launch.
+///
+/// A client that connects as the owner exits now sees `NotFound` where it
+/// saw `ConnectionRefused` for the moment between the owner's exit and
+/// this removal. Both say the owner is gone; `NotFound` is the answer
+/// retirement always gave, and the only difference is that a request
+/// doesn't ask a dead owner again (`dropped_connection` retries refusals).
 struct BoundSocket {
     path: PathBuf,
 }
