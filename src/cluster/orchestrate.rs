@@ -760,6 +760,10 @@ pub fn spawn_leader_scheduler(
                             voters,
                             stale,
                             now_unix_ms: unix_now_ms(),
+                            fencing: crate::standby::failover::fencing_map(
+                                &reports,
+                                tokio::time::Instant::now(),
+                            ),
                         };
                         super::resilience::answer(&assessing, request.response, inputs).await;
                         continue 'tick;
@@ -9238,6 +9242,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9286,6 +9291,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9332,6 +9338,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("guarded"), guarded)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("guarded"), capability)]),
             readiness: HashMap::new(),
         };
@@ -9386,6 +9393,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("unsafe"), unsafe_report)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("unsafe"), capability)]),
             readiness: HashMap::new(),
         };
@@ -9414,6 +9422,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9597,6 +9606,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9713,6 +9723,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9949,6 +9960,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -10403,6 +10415,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -14119,6 +14132,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -15496,6 +15510,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -15534,6 +15549,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };

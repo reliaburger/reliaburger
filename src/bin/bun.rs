@@ -3804,6 +3804,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         if restored > 0 {
             reliaburger::diag_stdout!("bun: {restored} firing alert(s) restored");
         }
+        // A restored standby alert whose series this node no longer writes
+        // ends on a 0 at the first collection tick (review of #3364).
+        reliaburger::standby::gauge::remember_written(&node_name, evaluator.firing_series());
         Some(Arc::new(RwLock::new(evaluator)))
     } else {
         None

@@ -61,6 +61,9 @@ pub struct ClusterView<'a> {
     /// Now, in milliseconds since the Unix epoch, on the leader's clock: a
     /// standby copy's age is counted to here, as if the home died now.
     pub now_unix_ms: u64,
+    /// What the leader's reports say of each node's fencing, as its
+    /// failover loop reads them ([`failover::fencing_map`]).
+    pub fencing: &'a failover::FencingMap,
 }
 
 /// The answer to "what happens if a node dies?", for every app the
@@ -677,6 +680,7 @@ pub(crate) struct Inputs {
     pub voters: BTreeSet<String>,
     pub stale: Vec<String>,
     pub now_unix_ms: u64,
+    pub fencing: failover::FencingMap,
 }
 
 /// One assessment at a time (#631): everyone who asks while one runs gets
@@ -755,6 +759,7 @@ pub(crate) async fn answer(
             stale: inputs.stale,
             abandoned: &abandoned,
             now_unix_ms: inputs.now_unix_ms,
+            fencing: &inputs.fencing,
         });
         run.finish(assessment);
     }))
@@ -1140,17 +1145,16 @@ impl Exposure<'_> {
                 None,
             );
         }
-        let fences = view
-            .cache
-            .get_node(&change.to)
-            .map(|node| node.capabilities.writer_lease);
+        // The leader's own reading, so a standby whose capability report is
+        // overdue is named as one, as the failover loop names it.
+        let fences = failover::TargetFencing::of(view.fencing, &change.to);
         // As if the home died this moment: the copy's age is counted to
         // now, where the leader counts it to the home's last renewal.
-        let mut no_failover: Vec<String> =
-            failover::withheld_all(view.desired, &change, view.now_unix_ms, fences)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
+        let reasons = failover::withheld_all(view.desired, &change, view.now_unix_ms, fences);
+        // `relish volumes failover` refuses a standby that can't fence or
+        // hasn't said, so it isn't offered then (review of #3363).
+        let by_hand_possible = reasons.iter().all(failover::Withheld::by_hand_possible);
+        let mut no_failover: Vec<String> = reasons.iter().map(ToString::to_string).collect();
         if lost.contains(&change.to) || !view.members.alive.contains(&change.to) {
             no_failover.push(format!("{}, its standby, isn't alive in gossip", change.to));
         }
@@ -1167,7 +1171,7 @@ impl Exposure<'_> {
                 max_loss_secs: standby.max_loss.as_millis() / 1000,
             };
         }
-        let by_hand = committable.then(|| HandFailover {
+        let by_hand = (committable && by_hand_possible).then(|| HandFailover {
             onto: change.to.0.clone(),
             command: if self.app.namespace == "default" {
                 format!("relish volumes failover {}", self.app.name)
