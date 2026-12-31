@@ -162,9 +162,16 @@ pub(crate) fn write_exec_process(bundle: &Path, process: &[u8]) -> io::Result<Ex
 }
 
 /// Delete the exec process specs a Bun that died mid-session left in
-/// `bundle`.
-fn remove_exec_processes(bundle: &Path) -> io::Result<()> {
-    for entry in std::fs::read_dir(bundle)? {
+/// `bundle`. Its sessions died with it, so none is still needed: a Bun
+/// calls this when it adopts a running container, and retirement does
+/// too. A missing bundle is fine.
+pub(crate) fn remove_exec_processes(bundle: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(bundle) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
         let entry = entry?;
         let is_exec_process = entry
             .file_name()
@@ -389,6 +396,23 @@ mod tests {
         drop(file);
         assert!(!path.exists());
         assert!(second.path().exists());
+    }
+
+    #[test]
+    fn sweeping_exec_processes_takes_only_them() {
+        let root = tempfile::tempdir().unwrap();
+        write_spec(root.path(), b"{}").unwrap();
+        let file = write_exec_process(root.path(), b"DB_PASSWORD=hunter2").unwrap();
+        let path = file.path().to_path_buf();
+        std::mem::forget(file);
+        let upper = root.path().join("rootfs-upper");
+        std::fs::create_dir(&upper).unwrap();
+        remove_exec_processes(root.path()).unwrap();
+        assert!(!path.exists());
+        assert!(root.path().join(SPEC_FILE).exists(), "the spec stays");
+        assert!(upper.is_dir());
+        // A bundle that's gone has nothing to sweep.
+        remove_exec_processes(&root.path().join("never-created")).unwrap();
     }
 
     #[test]

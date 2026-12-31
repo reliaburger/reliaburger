@@ -15281,7 +15281,8 @@ environment, as `config.json` does, so it's an owner-only file in the
 bundle, and it lives as long as the session: `ExecSession`'s guard owns an
 `ExecProcessFile` whose `Drop` deletes it, wrapped in `DropOffRuntime` so the
 unlink runs on the blocking pool, and a Bun that dies mid-session leaves one
-that the container's retirement sweeps. Rust drops a struct's fields in the
+that the next Bun sweeps when it adopts the container, or the container's
+retirement does. Rust drops a struct's fields in the
 order they're declared, so the guard's cancellation (which kills the
 command) runs before the file goes. ProcessGrill never had the problem: Bun
 opens the terminal at the asked size before the owner starts the command.

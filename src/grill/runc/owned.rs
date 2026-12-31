@@ -1524,6 +1524,24 @@ impl RuncGrill {
             runtime
                 .remember_launcher(&id, &context, launcher_pid)
                 .await?;
+            // Exec sessions died with the Bun before this one (their owner
+            // ends them when Bun's socket closes), so a terminal exec's
+            // process spec left in the bundle is only a stale copy of the
+            // decrypted environment (#3334).
+            let bundle = runtime.bundle_base.join(&id.0);
+            match tokio::task::spawn_blocking(move || {
+                super::super::bundle::remove_exec_processes(&bundle)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    crate::diag!("runc: {id}: sweeping stale exec process specs failed: {error}")
+                }
+                Err(error) => {
+                    crate::diag!("runc: {id}: sweeping stale exec process specs stopped: {error}")
+                }
+            }
             let pid = runtime
                 .owned_running_pid(&id, &context)
                 .await?

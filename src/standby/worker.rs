@@ -1097,6 +1097,51 @@ mod tests {
         );
     }
 
+    /// #3368 through `pass` itself: a node with no orders since it started
+    /// (a restarted former standby) still asks its agent where its volumes
+    /// are, finds the copy it received, and starts the copy's grace.
+    #[tokio::test]
+    async fn a_pass_with_no_orders_finds_a_restarted_standby_s_copy() {
+        let volumes = tempfile::tempdir().unwrap();
+        held_cut_of_db(volumes.path());
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(4);
+        let answer = volumes.path().to_path_buf();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = cmd_rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumesDir { response } = command {
+                    let _ = response.send(answer.clone());
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "b",
+            policy: Default::default(),
+        };
+        let mut worker = StandbyWorker::default();
+        worker
+            .pass(
+                &links,
+                &[],
+                &StandbyStanding::default(),
+                "http://127.0.0.1:9",
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(
+            worker.orphaned_since.contains_key(&db_on(Side::Held)),
+            "the sweep ran and started the copy's grace: {:?}",
+            worker.orphaned_since
+        );
+        agent.abort();
+    }
+
     /// A node that never held a cut doesn't wake for the standby, and a
     /// node whose agent hasn't named its volumes yet looks again.
     #[tokio::test]
