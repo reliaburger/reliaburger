@@ -1861,6 +1861,114 @@ never answers, and the lapse still arrives within a second), and
 `runc_lease_revoked_as_the_container_started_stops_it`, which clears the
 book under a running container and checks the second read stops it.
 
+### What the second read mustn't mistake for a revoke
+
+The review of that fix (#3359) found the second read too eager. It asked
+the book the same question the start did, `start_lease`, and that refuses a
+replica the last placement poll didn't place. A poll can leave a replica out
+for one pass while the leader still grants it: the move guard strips a
+replica from the poll's answer when it can't switch a moved volume in, and
+it checked a moved volume again on every pass, even one it had made live an
+hour earlier. One failed check, and a fresh start the leader still granted
+was killed, waited out its retry, and started again on the next pass.
+
+There were two fixes, one at each end. At the source, the guard no longer
+strips a replica whose moved copy it has already made live in this Bun's
+life: the copy is live, and a check that fails later doesn't make it less
+so. Leaving the replica out did more harm than the lease: with the app's
+only replica gone from the answer, the reconciler retired it. A fresh Bun
+has made nothing live yet, so it still checks before it starts anything.
+
+At the other end, the second read asks a different question. `start_lease`
+asks "may this replica start here now?", and needs the replica placed.
+The new `confirm_lease` asks "has anything ended the lease this start is
+running under?":
+
+```rust
+pub fn confirm_lease(&self, replica: &Replica, now_ns: u64)
+    -> Result<WriterLease, StartRefusal> {
+    let entries = self.entries();
+    let entry = entries
+        .get(replica)
+        .ok_or_else(|| StartRefusal::NotPlaced(replica.clone()))?;
+    Self::lease_of(replica, entry, now_ns)
+}
+```
+
+It differs from `start_lease` by one missing `.filter(|entry|
+entry.placed)`. The reason that's sound is in how the book treats an
+unplaced entry. Any refusal drops the entry's lease, and any answer that
+names a replica while it's unplaced removes the entry. So an unplaced entry
+that still holds a lease has heard nothing from the leader since its last
+grant: no revoke has passed it by. And the lease still runs out on its own
+clock, enforced by the owner, as every lease does.
+
+The process runtime had no second read at all. `ProcessControl::start_leased`
+read its lease from the book, launched the owner, and returned. Now it does
+what the runc start does, with `confirm_book_lease`: if the book no longer
+holds the lease, it asks the owner to revoke it, and the start fails with
+`its writer lease ended as it started`. The launch runs in a blocking
+closure through `spawn_blocking`, which returns the record. It now returns a
+tuple, `(record, from_book)`, because only a start that took its lease from
+the book has anything to check: a caller that passes a lease in, as runc's
+launcher does, makes its own check. A tuple is the simplest way to bring
+two values out of a closure in Rust, and the `let (record, from_book) = ...`
+pattern unpacks it in one line, as a Go function's two return values would.
+
+The test for the race holds the owner at its launch. The grill's owner
+executable is a shell script that touches a file and waits for a second
+file before it `exec`s `bun`. By the time the first file appears, the start
+has read its lease. The test revokes the lease in the book, then releases
+the script: `a_lease_revoked_while_its_owner_launches_stops_the_workload_and_fails_the_start`
+checks the start fails and the workload stops within seconds, and
+`a_pass_that_leaves_the_replica_out_while_its_owner_launches_ends_nothing`
+takes the replica out of the placement in the same gap and checks the start
+goes on. Without the second read, the first test's start succeeded.
+
+The review's third point we kept as it is, with a test to pin why. A grant
+that arrives past its own stop moment, more than 50 seconds after its
+renewal was sent, records a lapse, and the next such grant records another.
+A slow leader can't cause that, because a renewal request gives up after
+2 seconds. Only a Bun that stalled between send and answer (a frozen process
+or VM) sees one, and then the note is true: that lease had run out before it
+arrived. `a_renewal_gives_up_long_before_its_grant_could_arrive_lapsed`
+fails if anyone lengthens the request's timeout towards the lease.
+
+### A wait that renews itself
+
+A restore on the operator's word that the home is off waits out the home's
+writer lease, and notes the wait's end on the move record
+(`MoveChange::WriterLeaseWait`) for `relish move status`. The leader noted
+it again whenever the end moved more than 5 seconds. A home that's only cut
+off from the operator, not from the council, keeps renewing, and each
+renewal pushes the end out by 10 seconds. That was one Raft entry per
+renewal, about 60 before the ten-minute deadline cancelled the restore
+(#3335).
+
+The fix uses a fact the plan already had: `LeaseCount::renewed`, which says
+this leader has granted the home a lease since it took over. For a renewing
+home, the wait is noted again only once the noted end has passed:
+
+```rust
+noted.is_none_or(|noted| {
+    until_unix_ms > noted.saturating_add(LEASE_NOTE_SLACK_MS)
+        && (!count.renewed || context.now_unix_ms >= noted)
+})
+```
+
+That's about one entry per 80 seconds, seven or eight before the cancel.
+The cost is a status that can show an end up to a minute early, for a wait
+that has no real end anyway while the home keeps renewing. A wait that
+lengthens for another reason, a new leader counting from its own takeover,
+is still noted at once. Raising the slack to one renewal period, the
+issue's first suggestion, wouldn't have done it: the end moves on with
+every renewal, so any fixed slack only divides the 60 entries by a
+constant. `a_renewing_homes_wait_is_noted_about_once_a_lease_not_once_a_renewal`
+replays ten minutes of leader rounds against a home renewing every 10
+seconds and counts the notes; before the fix it counted 60. The slow
+cluster test that drives a real leader through the same ten minutes counts
+them too.
+
 ### By hand
 
 `relish volumes failover db --yes` is the same `commit`, with the

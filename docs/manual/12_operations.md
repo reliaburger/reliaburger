@@ -1179,6 +1179,15 @@ What you'll notice:
   doesn't count them and `relish wtf` doesn't call them a crash loop
   ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)). If the
   app failed over meanwhile, the node retires it once it hears.
+- Every start of a protected app, on `runc` and `process` alike, reads its
+  lease again once the workload's owner runs: a failover's revoke that
+  lands while the start is launching would otherwise reach no owner. If the
+  lease has gone, the owner kills the app at once and the start fails with
+  `its writer lease ended as it started`. A placement poll that leaves the
+  replica out for one pass while the leader still grants it isn't a
+  revoke, and the start goes on. A moved volume that's already live here
+  keeps its replica placed even if checking it again fails
+  ([#3359](https://github.com/reliaburger/reliaburger/issues/3359)).
 - An app with a standby needs a runtime whose workload owner can enforce the
   lease, and that stops the app if the owner itself dies: rootful `runc`,
   or `process` on a node where Bun runs as root on cgroup v2, so each host

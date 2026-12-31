@@ -92,12 +92,13 @@ fn failure(instance: &InstanceId, error: impl std::fmt::Display) -> GrillError {
 /// a failover's revoke that cleared the book in between found the launcher
 /// not yet running, and so reached no owner. Reading again after the start
 /// catches it: the launcher's owner kills the container, and the start
-/// fails, saying why.
+/// fails, saying why. A placement poll that left the replica out for one
+/// pass, with its lease still in the book, ends nothing (#3359).
 async fn confirm_writer_lease(
     instance: &InstanceId,
     context: &ClaimedCommandExecutor,
 ) -> io::Result<()> {
-    let Err(refusal) = crate::grill::process_control::book_lease(instance) else {
+    let Err(refusal) = crate::grill::process_control::confirm_book_lease(instance) else {
         return Ok(());
     };
     context

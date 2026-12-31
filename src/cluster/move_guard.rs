@@ -643,7 +643,12 @@ impl MoveGuard {
                         not_live.remove(&app_of(order));
                         self.made_live.insert(order.id);
                     }
-                    if let Err(reason) = activated {
+                    // Made live by an earlier pass of this Bun: as for a
+                    // switched-in copy below, a later failed check keeps
+                    // the replica (#3359).
+                    if let Err(reason) = activated
+                        && !self.made_live.contains(&order.id)
+                    {
                         crate::diag!(
                             "moves: {} can't start here yet: the standby's cut it failed over \
                              to isn't live ({reason})",
@@ -655,6 +660,18 @@ impl MoveGuard {
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order, owes(order)).await;
                     match switched {
+                        // Made live by an earlier pass of this Bun: the
+                        // replica may run on it, and a check that fails
+                        // later doesn't undo that (#3359). Leaving it out
+                        // would retire it, and take it out of the writer
+                        // lease book for the pass.
+                        Err(reason) if self.made_live.contains(&order.id) => {
+                            crate::diag!(
+                                "moves: {}'s moved volume is live here, but checking it again \
+                                 failed ({reason}); it keeps running",
+                                order.replica
+                            );
+                        }
                         Err(reason) => {
                             crate::diag!(
                                 "moves: {} can't start here yet: its moved volume isn't in place ({reason})",
@@ -2811,6 +2828,47 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains("owed"))
             .collect();
         assert!(owed.is_empty(), "{owed:?}");
+    }
+
+    /// #3359: once a pass has made a moved copy live, the replica may run
+    /// on it. A later pass whose check of the same copy fails (here, an
+    /// unreadable receipt) doesn't leave the replica out: that took it out
+    /// of the writer lease book for a pass, which killed a fresh start the
+    /// leader still granted, and out of the assignment, which retired it.
+    #[tokio::test]
+    async fn a_copy_made_live_keeps_its_replica_through_a_pass_whose_check_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("default/web/data");
+        let paths = crate::moves::volume::MovePaths::of(&live, MoveId(4));
+        std::fs::create_dir_all(&paths.staged).unwrap();
+        std::fs::write(paths.staged.join("ledger"), b"moved\n").unwrap();
+        let receipt = crate::moves::volume::Receipt {
+            move_id: MoveId(4),
+            epoch: 2,
+            manifest_digest: "sha256:test".into(),
+            size_bytes: None,
+            owner: None,
+        };
+        std::fs::write(&paths.receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let mut guard = MoveGuard::default();
+        let mut first = assigned(vec![0], None);
+        first.moves.incoming = vec![order(4, MovePhase::ActivationAuthorised)];
+        pass_on(dir.path(), &mut guard, &mut first).await;
+        assert_eq!(first.apps[0].ordinals, vec![0], "made live");
+
+        std::fs::write(&paths.receipt, b"{").unwrap();
+        let mut later = assigned(vec![0], None);
+        later.moves.incoming = vec![order(4, MovePhase::Active)];
+        pass_on(dir.path(), &mut guard, &mut later).await;
+        assert_eq!(later.apps[0].ordinals, vec![0], "still placed");
+
+        // A fresh Bun has made nothing live yet: it checks before it
+        // starts anything, and leaves the replica out until it can.
+        let mut fresh = MoveGuard::default();
+        let mut after_restart = assigned(vec![0], None);
+        after_restart.moves.incoming = vec![order(4, MovePhase::Active)];
+        pass_on(dir.path(), &mut fresh, &mut after_restart).await;
+        assert!(after_restart.apps.is_empty(), "left out");
     }
 
     /// One pass of `carry_volumes` on node "b" over `assignments`, with an
