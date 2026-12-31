@@ -578,6 +578,12 @@ means through the nodes that run a replica. `inspect` adds a `Council:` line
 when the app runs on such a node. A council of three voters keeps its
 majority without any one of them.
 
+A daemon set's line ends `and a daemon set needs no replacement`, and its
+JSON `replacement` is `not_needed`. A daemon set runs one copy on each node
+that passes its filter, so the dead node's copy goes with it and nothing
+starts in its place: on three nodes, losing one leaves it at 2 of 3 until
+the node comes back. That's the app as you declared it, not a shortfall.
+
 A volume app with a `[standby]` is judged by the leader's own failover
 rules. Its standby takes over when it holds a whole copy within the app's
 `max_loss`, the app doesn't say `failover = "manual"`, the standby isn't
