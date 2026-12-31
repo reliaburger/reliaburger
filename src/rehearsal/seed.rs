@@ -243,7 +243,7 @@ mod tests {
             7,
             Some(&uploader),
             std::time::SystemTime::UNIX_EPOCH,
-            &crate::bun::snapshot_scope::SnapshotScope::Everything,
+            &crate::bun::snapshot_scope::SettledScope::Everything,
             &tokio_util::sync::CancellationToken::new(),
         )
         .await;

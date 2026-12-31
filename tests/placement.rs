@@ -1685,7 +1685,7 @@ async fn export_archive_of(
         7,
         Some(&uploader),
         std::time::SystemTime::UNIX_EPOCH,
-        &reliaburger::bun::snapshot_scope::SnapshotScope::Everything,
+        &reliaburger::bun::snapshot_scope::SettledScope::Everything,
         &CancellationToken::new(),
     )
     .await;
@@ -1706,15 +1706,20 @@ async fn export_archive_of(
 /// restore, with no `--archive`, picks the archive of the volume the app
 /// declares, through `relish`'s own path. #3367: a second restore, with
 /// a newer archive the old home took after it had handed the app on in
-/// the store, takes the new home's.
+/// the store, takes the new home's, even asked through the node that has no
+/// council seat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     let shutdown = CancellationToken::new();
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
-    let n1 = start_node("r1", base, vec![], &shutdown).await;
-    let n2 = start_node("r2", base + 4, vec![local(base)], &shutdown).await;
+    let setup = || NodeSetup {
+        council_size_cap: Some(1),
+        ..NodeSetup::default()
+    };
+    let n1 = start_node_with("r1", base, vec![], &shutdown, None, setup()).await;
+    let n2 = start_node_with("r2", base + 4, vec![local(base)], &shutdown, None, setup()).await;
     let nodes = [&n1, &n2];
     let ready = wait_until(Duration::from_secs(30), || {
         nodes.iter().any(|n| *n.thinks_leader.borrow())
@@ -1904,7 +1909,13 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         to: Some(home.as_str()),
         ..request
     };
-    let record = reliaburger::relish::commands::restore_from_store(&n1.client, &back)
+    // Asked through the node with no council seat, which knows of no move
+    // itself (#3367 review).
+    let seatless = nodes
+        .iter()
+        .find(|node| !*node.thinks_leader.borrow())
+        .expect("one of the two has no seat");
+    let record = reliaburger::relish::commands::restore_from_store(&seatless.client, &back)
         .await
         .expect("second restore accepted");
     let restored: Vec<_> = record

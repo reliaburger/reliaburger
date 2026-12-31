@@ -15,9 +15,10 @@
 //! cut, before the leader may fail the app over. A Bun with no council has
 //! no one to ask, and snapshots every volume it holds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use crate::bun::diagnostics::DesiredAppEvidence;
 use crate::meat::types::AppId;
 use crate::moves::writer_lease::LeaseBook;
 
@@ -66,6 +67,18 @@ pub fn note_placed(node: &str, placed: PlacedApps) {
         .insert(node.to_string(), placed);
 }
 
+/// Take out of `node`'s placement every app `fresh`, a newer answer, no
+/// longer places there. The reconciler calls it with an answer it reads
+/// while a deploy runs, which can take minutes. It adds nothing: an app a
+/// move brings here isn't to be snapshotted until its copy is switched in,
+/// which the reconciler sees to only between deploys.
+pub fn note_withdrawn(node: &str, fresh: &PlacedApps) {
+    let mut nodes = PLACED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(placed) = nodes.get_mut(node) {
+        placed.apps.retain(|app, _| fresh.apps.contains_key(app));
+    }
+}
+
 /// What the leader's latest answer placed on `node`; `None` before this
 /// Bun process has had one.
 pub fn placed_on(node: &str) -> Option<PlacedApps> {
@@ -74,6 +87,28 @@ pub fn placed_on(node: &str) -> Option<PlacedApps> {
         .unwrap_or_else(PoisonError::into_inner)
         .get(node)
         .cloned()
+}
+
+/// Whether `app`, which has just left `node`'s placement, left because it
+/// was stopped, with `node` still the home of its volumes: then nothing has
+/// written to them since, here or elsewhere, and the node takes one last
+/// snapshot (#3367). `apps` must be the leader's answer after the replica
+/// stopped. That's what stands in for the writer lease, which a stopped app
+/// no longer has: a cut-off home can't get the answer, and one that is back
+/// after a move, a failover or a restore isn't among the homes in it.
+///
+/// A deleted app isn't in the answer, and neither is where it last lived,
+/// so its copy here could be an old one: no. Nor is a daemon set's or an
+/// app's whose last home was decommissioned, which have no home to compare.
+pub fn stopped_at_home(apps: &[DesiredAppEvidence], node: &str, app: &AppId) -> bool {
+    apps.iter()
+        .find(|row| row.app == app.name && row.namespace == app.namespace)
+        .is_some_and(|row| {
+            row.stopped
+                && row.volume_homes.iter().any(|home| home == node)
+                && !row.moving_copies.iter().any(|copy| copy == node)
+                && !row.placements.contains_key(node)
+        })
 }
 
 /// Which apps a sweep may snapshot.
@@ -107,6 +142,17 @@ pub enum SkipReason {
     /// It has a standby, and this node holds no writer lease for it.
     #[error("it has a standby, and this node holds no writer lease for it")]
     NoWriterLease,
+}
+
+impl SkipReason {
+    /// Whether it can pass while the node is still the app's home: the
+    /// leader was out of reach, so the sweep is worth another try soon.
+    pub fn may_pass(&self) -> bool {
+        match self {
+            SkipReason::NoPlacementYet | SkipReason::NoWriterLease => true,
+            SkipReason::NotPlacedHere => false,
+        }
+    }
 }
 
 impl SnapshotScope<'_> {
@@ -169,6 +215,15 @@ impl SettledScope {
                 .unwrap_or(Err(SkipReason::NotPlacedHere)),
         }
     }
+
+    /// This scope's verdicts for `apps` alone; every other app is left out.
+    pub fn only(&self, apps: &BTreeSet<AppId>) -> SettledScope {
+        SettledScope::Placed(
+            apps.iter()
+                .map(|app| (app.clone(), self.check(app)))
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +253,37 @@ mod tests {
         book.place(&BTreeMap::from([(replica.clone(), 0)]), 0);
         assert!(book.grant(&replica, 0, 0).is_some());
         book
+    }
+
+    /// The leader's row for `db`, stopped with its volumes on n1, changed by
+    /// `change`.
+    fn db_row(change: impl FnOnce(&mut DesiredAppEvidence)) -> Vec<DesiredAppEvidence> {
+        let mut row = crate::bun::snapshot_worker::tests::stopped_app("db", "n1");
+        change(&mut row);
+        vec![row]
+    }
+
+    /// #3367: only a stop at home leaves a last snapshot. After anything
+    /// else the copy here may be stale, or is about to be.
+    #[test]
+    fn only_an_app_stopped_at_home_leaves_a_last_snapshot() {
+        let at_n1 = |rows: &[DesiredAppEvidence]| stopped_at_home(rows, "n1", &db());
+        assert!(at_n1(&db_row(|_| {})));
+        // It moved, failed over or was restored elsewhere, and was stopped
+        // there: a home that was cut off meanwhile learns of both at once.
+        assert!(!at_n1(&db_row(|row| row.volume_homes = vec!["n2".into()])));
+        // It moved and runs, or is being applied again.
+        assert!(!at_n1(&db_row(|row| row.stopped = false)));
+        // A restore of the stopped app is under way.
+        assert!(!at_n1(&db_row(|row| row.moving_copies = vec!["n1".into()])));
+        assert!(!at_n1(&db_row(|row| {
+            row.placements.insert("n1".into(), 1);
+        })));
+        // Its last home, not this node, was decommissioned.
+        assert!(!at_n1(&db_row(|row| row.volume_homes.clear())));
+        // It was deleted, or it's another namespace's.
+        assert!(!at_n1(&[]));
+        assert!(!at_n1(&db_row(|row| row.namespace = "shop".into())));
     }
 
     #[test]
@@ -264,6 +350,24 @@ mod tests {
         assert_eq!(
             placed_on("snapshot-scope-test-n2"),
             Some(PlacedApps::default())
+        );
+    }
+
+    /// #3367 review: an answer read during a deploy only takes apps away.
+    #[test]
+    fn an_answer_read_mid_deploy_withdraws_apps_and_adds_none() {
+        let web = AppId::new("web", "default");
+        let mut before = placed(Protection::Standby);
+        before.insert(AppId::new("gone", "default"), Protection::Plain);
+        let mut fresh = placed(Protection::Standby);
+        fresh.insert(web, Protection::Plain);
+        note_withdrawn("snapshot-scope-test-n3", &fresh);
+        assert_eq!(placed_on("snapshot-scope-test-n3"), None);
+        note_placed("snapshot-scope-test-n3", before);
+        note_withdrawn("snapshot-scope-test-n3", &fresh);
+        assert_eq!(
+            placed_on("snapshot-scope-test-n3"),
+            Some(placed(Protection::Standby))
         );
     }
 }
