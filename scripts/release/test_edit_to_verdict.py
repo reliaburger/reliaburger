@@ -2,6 +2,7 @@
 import http.server
 import json
 import threading
+import time
 import tomllib
 import unittest
 
@@ -52,6 +53,13 @@ class Readers(unittest.TestCase):
         self.assertEqual(read([{"id": "verdict-0", "app_name": "verdict", "state": "ready"},
                                {"id": "web-0", "app_name": "web", "state": "ready"}]),
                          [{"verdict-0": "ready"}])
+
+    def test_an_instance_still_stopping_with_no_process_has_exited(self):
+        # The state says "stopping" until the whole deploy ends.
+        read = verdict.read_status("verdict")
+        row = {"id": "verdict-0", "app_name": "verdict", "state": "stopping"}
+        self.assertEqual(read([{**row, "pid": 7}]), [{"verdict-0": "stopping"}])
+        self.assertEqual(read([{**row, "pid": None}]), [{"verdict-0": "exited"}])
 
     def test_operations_are_active_or_finished_for_this_app(self):
         def operation(name, app):
@@ -137,6 +145,21 @@ class Watching(unittest.TestCase):
         watcher.stop()
         self.assertEqual([row[1:] for row in watcher.rows], [[{"verdict-0": "ready"}], [{}]])
         self.assertLess(watcher.rows[0][0], watcher.rows[1][0])
+
+
+class LogFollowers(unittest.TestCase):
+    def test_a_follower_stops_when_its_command_left_a_child_behind(self):
+        # limactl shell runs ssh, which outlives it and holds the pipe open.
+        follower = verdict.LogFollower(
+            ["sh", "-c", "sleep 60 & echo 'scheduler: rollout 1 started'; wait"])
+        follower.start()
+        deadline = time.monotonic() + 5
+        while not follower.lines and time.monotonic() < deadline:
+            time.sleep(0.01)
+        begun = time.monotonic()
+        follower.stop()
+        self.assertLess(time.monotonic() - begun, 5)
+        self.assertEqual(len(follower.lines), 1)
 
 
 class Records(unittest.TestCase):

@@ -22,7 +22,7 @@ WAITS = {
     2: "the leader's reconcile tick (every 2 s)",
     3: "the node's placement poll (every 2 s)",
     4: "the replacement routed before the old instance goes (waits 1, 2 and 3 again)",
-    5: "every other node dropping the old instance (asked every 500 ms)",
+    5: "every node confirming it dropped the old instance (asked every 500 ms)",
     6: "the old instance draining and stopping",
     7: "the leader releasing the old address (asked every 1 s, up to 5 s)",
     8: "one more report before the leader calls the step finished (part of wait 1)",
@@ -55,13 +55,18 @@ STAGES = {
         Stage("accept", "accepted", (), "sending the edit, and the council's commit"),
         Stage("grant", "granted", (2,), "the leader's next tick starts the rollout"),
         Stage("pick-up", "picked_up", (3,), "the node's next poll finds its placement"),
-        Stage("new-starts", "new_ready", (), "the new instance starts and passes its check"),
-        Stage("routed-report", "first_report", (1, 4), "the report that names the new instance"),
+        Stage("new-starts", "new_started", (), "the new instance starts"),
+        # While its rollout waits for the route, the status keeps saying
+        # "starting", so the moment the check passes can't be seen.
+        Stage("routed-report", "first_report", (1, 4),
+              "it passes its check, and the next report names it"),
         Stage("routed-rest", "old_retiring", (2, 3, 4),
               "the leader's tick and the node's poll that route to it"),
         Stage("withdrawal", "others_dropped", (5,), "every other node drops the old instance"),
-        Stage("old-stops", "old_gone", (6,),
-              "the last ask of wait 5 (up to 500 ms), then the old instance drains and stops"),
+        # A node confirms on its next placement poll, so wait 5 goes on after
+        # the drop, and nothing shows when the drain takes over from it.
+        Stage("old-stops", "old_gone", (5, 6),
+              "every node confirms the drop, then the old instance drains and stops"),
         Stage("address-release", "deploy_done", (7,),
               "the leader releases the old address, and the node finishes its deploy"),
         Stage("report", "reported", (1, 8), "the node's next report reaches the leader"),
@@ -72,6 +77,10 @@ STAGES = {
 }
 
 ROLLOUT_STARTED = re.compile(r"scheduler: .*\brollout \d+ started\b")
+ROLLOUT_ENDED = re.compile(r"scheduler: .*; completed$")
+# `journalctl -o short-unix` puts the time a line was logged in front of it.
+STAMP = re.compile(r"^(\d+\.\d+) ")
+GONE = ("stopped", "failed", "exited")
 # A report's arrival and the end of a deploy are read by two requests, so
 # one can seem to beat the other by about a poll.
 SAMPLE_SLACK = 0.05
@@ -95,6 +104,24 @@ def _latest(times):
     return None if any(at is None for at in times) else max(times, default=None)
 
 
+def _granted(samples, released):
+    """When the leader logged the rollout's start, by the caller's clock.
+
+    A log followed from a file arrives as it's written, so the arrival will
+    do. journald is up to 250 ms late and its machine has its own clock, so
+    there the time between the rollout's two lines is counted back from the
+    moment the end was seen.
+    """
+    started = next((row for row in samples["log"] if ROLLOUT_STARTED.search(row[1])), None)
+    if started is None:
+        return None
+    ended = next((row for row in samples["log"] if ROLLOUT_ENDED.search(row[1])), None)
+    stamps = [STAMP.match(row[1]) for row in (started, ended) if row]
+    if released is None or len(stamps) < 2 or None in stamps:
+        return started[0]
+    return released - (float(stamps[1][1]) - float(stamps[0][1]))
+
+
 def marks_from(samples):
     """Each boundary's time, or None when it wasn't seen.
 
@@ -116,7 +143,6 @@ def marks_from(samples):
 
     marks = {"start": start}
     marks["accepted"] = _first(samples["rollouts"], lambda fp, _: fp != old_fingerprint, start)
-    marks["granted"] = _first(samples["log"], lambda line: bool(ROLLOUT_STARTED.search(line)), start)
     marks["picked_up"] = _first(operations, lambda ops: bool(set(ops) - earlier), start)
     marks["old_retiring"] = _first(
         status, lambda states: any(states.get(name) != "ready" for name in old), start)
@@ -125,20 +151,29 @@ def marks_from(samples):
         _first(rows, lambda backends: not any(backends.get(name) for name in old), start)
         for rows in others) if others else marks["old_retiring"]
     marks["old_gone"] = _first(
-        status, lambda states: not any(states.get(name, "stopped") not in ("stopped", "failed")
+        status, lambda states: not any(states.get(name, "stopped") not in GONE
                                        for name in old), start)
     marks["new_seen"] = _first(status, is_new, start)
-    marks["new_probed"] = _first(status, lambda states: is_new(states, "starting"), start)
+    marks["new_started"] = _first(status, lambda states: is_new(states, "starting"), start)
     marks["new_ready"] = _first(status, lambda states: is_new(states, "ready"), start)
     marks["deploy_done"] = _first(
         operations, lambda ops: any(done for name, done in ops.items() if name not in earlier),
         start)
     marks["released"] = _first(
         samples["rollouts"], lambda fp, done: done and fp != old_fingerprint, start)
+    marks["granted"] = _granted(samples, marks["released"])
     arrivals = sorted(samples["reports"].get(node, []))
-    ready, done, released = marks["new_ready"], marks["deploy_done"], marks["released"]
-    marks["first_report"] = next(
-        (at for at in arrivals if ready is not None and at >= ready), None)
+    began, done, released = marks["new_started"], marks["deploy_done"], marks["released"]
+    # Reports are 5 s apart and a tick and a poll take at most 4 s, so the
+    # last report before the app's own node routed to it is the one that
+    # named it healthy.
+    own_route = _first(samples["resolve"].get(node, []),
+                       lambda backends: any(up for name, up in backends.items() if name not in old),
+                       start)
+    marks["first_report"] = max(
+        (at for at in arrivals
+         if began is not None and own_route is not None and began <= at <= own_route),
+        default=None)
     marks["reported"] = max(
         (at for at in arrivals
          if done is not None and released is not None and done - SAMPLE_SLACK <= at <= released),
@@ -260,9 +295,16 @@ def render_cell(title, cell):
         lines.append(_row(f"{name}: {described}" + (f" (wait {waits})" if waits else ""), summary))
     lines += ["", "| Wait | Edits | Median (s) | p95 (s) | Range (s) | Share |",
               "|---|---|---|---|---|---|"]
+    shared = {}
+    for summary in cell["stages"].values():
+        together = set(summary["waits"]) - COMPOSED
+        for wait in together:
+            shared.setdefault(wait, set()).update(together - {wait})
     for wait, described in WAITS.items():
         summary = cell["waits"].get(wait)
         label = f"{wait}. {described}"
+        if shared.get(wait):
+            label += "; at most: part shared with wait " + " and ".join(map(str, sorted(shared[wait])))
         lines.append(_row(label, summary) if summary else f"| {label} | n/a | | | | |")
     if cell["longest_wait"]:
         lines += ["", f"Longest wait: {cell['longest_wait']}, {WAITS[cell['longest_wait']]}."]

@@ -29,6 +29,7 @@ arrived, except k3s's, which come from the VM's clock around kubectl. Three
 local nodes share one machine and one disk: not a cluster's numbers.
 """
 import argparse
+import contextlib
 import http.client
 import json
 import os
@@ -36,6 +37,7 @@ import platform
 import random
 import re
 import shlex
+import signal
 import ssl
 import subprocess
 import sys
@@ -55,13 +57,16 @@ APP = "verdict"
 NAMESPACE = "default"
 IMAGE = "docker.io/library/busybox:1.37.0"
 CONTAINER_PORT = 8080
-# Exits on SIGTERM and serves at once: BusyBox's httpd ignores neither, but
-# as PID 1 it has no default handler, so the shell traps the signal.
+# Serves at once and exits on SIGTERM. The kernel gives PID 1 no default
+# handler for that signal, so a bare httpd would sit out the whole grace
+# period: the shell traps it.
 CONTAINER_COMMAND = ["sh", "-c", "echo ok >/tmp/index.html; trap 'exit 0' TERM; "
                                  "httpd -f -p 8080 -h /tmp & wait"]
 # One second on both platforms. Their defaults are 10 s, but a rollout's own
 # check asks at least every 500 ms on Reliaburger and at once on Kubernetes.
 CHECK_INTERVAL = 1
+# How long after the verdict a log line about the rollout may still arrive.
+LOG_GRACE = 0.6
 POLL = 0.02
 VERDICT_TIMEOUT = 300
 STALE_AFTER = 30.0
@@ -250,7 +255,8 @@ class LogFollower(threading.Thread):
         super().__init__(daemon=True)
         self.lines = []
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        text=True, errors="replace", bufsize=1)
+                                        text=True, errors="replace", bufsize=1,
+                                        start_new_session=True)
 
     def run(self):
         for line in self.process.stdout:
@@ -258,7 +264,10 @@ class LogFollower(threading.Thread):
                 self.lines.append([time.monotonic(), line.rstrip("\n")])
 
     def stop(self):
-        self.process.terminate()
+        # The whole group: `limactl shell` leaves its ssh behind, holding the
+        # pipe this thread reads.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.process.pid, signal.SIGTERM)
         self.process.wait()
         self.join()
 
@@ -275,7 +284,12 @@ def read_rollouts(app):
 
 
 def read_status(app):
-    return lambda answer: [{row["id"]: row["state"] for row in _mine(answer, app, "app_name")}]
+    def state(row):
+        # The state says "stopping" until the whole deploy ends; the process
+        # id goes when the process does.
+        exited = row["state"] == "stopping" and row.get("pid", 0) is None
+        return "exited" if exited else row["state"]
+    return lambda answer: [{row["id"]: state(row) for row in _mine(answer, app, "app_name")}]
 
 
 def read_operations(app):
@@ -447,6 +461,7 @@ class Edits:
         watch = Watch(self.target, self.target.home())
         try:
             started, begun, ended = self.good()
+            time.sleep(LOG_GRACE)
         finally:
             watch.stop()
         samples = watch.samples(begun, ended)
@@ -471,7 +486,7 @@ class Edits:
         # The node's status doesn't show a rollout's own probes, but the
         # rollout probes the new instance as soon as it runs, which is within
         # 100 ms of the status saying "starting".
-        failed, told = timeline.marks_from(samples)["new_probed"], told_why(lines)
+        failed, told = timeline.marks_from(samples)["new_started"], told_why(lines)
         self.write()
         self.good()
         return {"exit": code, "seconds": ended - started,
@@ -480,8 +495,15 @@ class Edits:
                 "samples": relative(samples), "lines": [[round(at - started, 3), line] for at, line in lines]}
 
 
-def measure(target, work, title, manifest, options, build=None):
-    """One cell of the matrix."""
+def measure(target, *cell):
+    """One cell of the matrix; see `_measure`. The log followers go with it."""
+    try:
+        return _measure(target, *cell)
+    finally:
+        target.close()
+
+
+def _measure(target, work, title, manifest, options, build=None):
     edits = Edits(target, work, manifest, random.Random(options.seed), build)
     edits.write()
     edits.good()
@@ -506,7 +528,6 @@ def measure(target, work, title, manifest, options, build=None):
     for _ in range(options.wrong_health):
         cell["wrong_health"].append(edits.wrong_health())
     cell["load"] = [min(loads), max(loads)]
-    target.close()
     return cell
 
 
@@ -574,7 +595,7 @@ def run_runc(options, work):
             target = Target(cluster.binaries["relish"], cluster.base_env(), cluster.endpoint,
                             cluster.admin_token, cluster.ca_cert, {},
                             [["limactl", "shell", machine, "sudo", "journalctl", "-fu",
-                              "reliaburger.service", "-n0", "-o", "cat"] for machine in machines])
+                              "reliaburger.service", "-n0", "-o", "short-unix"] for machine in machines])
         count = len(target.nodes)
         build = build_context(directory) if options.build else None
         image = f"{APP}:dev" if build else IMAGE
@@ -739,7 +760,8 @@ def parse(argv):
     runc.add_argument("--token-file")
     runc.add_argument("--ca-cert")
     runc.add_argument("--node-log", action="append", default=[],
-                      help="a command that follows one node's Bun log; repeat for each node")
+                      help="a command that follows one node's Bun log, with `-o short-unix` if "
+                           "it's journalctl; repeat for each node")
     k3s = common("k3s", wrong_health=1)
     k3s.add_argument("--guest", required=False, default="limactl shell gymk8s-1 sudo",
                      help="the command that runs another as root on the server VM")
@@ -756,12 +778,12 @@ def main(argv):
     if options.command == "runc" and options.endpoint and not options.token_file:
         raise VerdictError("--endpoint needs --token-file")
     options.out.mkdir(parents=True, exist_ok=True)
-    started = datetime.now(timezone.utc)
+    started, script_commit = datetime.now(timezone.utc), commit()
     runner = {"process": run_process, "runc": run_runc, "k3s": run_k3s}[options.command]
     with tempfile.TemporaryDirectory(prefix="rb-verdict-") as work:
         cells, settings = runner(options, work)
     run = {"schema": 1, "kind": options.command, "started": started.isoformat(timespec="seconds"),
-           "provisional": options.provisional, "commit": commit(), "host": host(),
+           "provisional": options.provisional, "commit": script_commit, "host": host(),
            "settings": settings, "poll_seconds": POLL, "seed": options.seed, "cells": cells}
     name = f"{options.command}-{started:%Y%m%dT%H%M%SZ}"
     (options.out / f"{name}.json").write_text(json.dumps(run, indent=1) + "\n")

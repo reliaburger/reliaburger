@@ -41,14 +41,14 @@ def surge_first_samples():
         "status": [
             [-0.1, {"web-0": "ready"}],
             [3.0, {"web-0": "ready", "web-g1-0": "starting"}],
-            [3.5, {"web-0": "ready", "web-g1-0": "ready"}],
-            [10.0, {"web-0": "stopping", "web-g1-0": "ready"}],
-            [12.0, {"web-g1-0": "ready"}],
+            [10.0, {"web-0": "stopping", "web-g1-0": "starting"}],
+            [12.0, {"web-0": "exited", "web-g1-0": "starting"}],
+            [13.1, {"web-g1-0": "ready"}],
         ],
         "operations": [[-0.1, {}], [2.5, {"deploy-1": False}], [13.0, {"deploy-1": True}]],
         "reports": {"node-1": [1.0, 6.0, 11.0, 16.5]},
         "resolve": {
-            "node-1": [[-0.1, {"web-0": True}], [3.5, {"web-0": True, "web-g1-0": True}],
+            "node-1": [[-0.1, {"web-0": True}], [8.5, {"web-0": True, "web-g1-0": True}],
                        [10.0, {"web-g1-0": True}]],
             "node-2": [[-0.1, {"web-0": True}], [9.0, {"web-0": True, "web-g1-0": True}],
                        [11.0, {"web-g1-0": True}]],
@@ -64,8 +64,8 @@ class Marks(unittest.TestCase):
         self.assertEqual(marks, {
             "start": 100.0, "accepted": 100.1, "granted": 101.5, "picked_up": 102.9,
             "old_retiring": 103.0, "others_dropped": 109.0, "old_gone": 103.2, "new_seen": 103.3,
-            "new_probed": 103.3,
-            "new_ready": 103.4, "deploy_done": 103.5, "first_report": 107.0, "reported": 107.0,
+            "new_started": 103.3,
+            "new_ready": 103.4, "deploy_done": 103.5, "first_report": None, "reported": 107.0,
             "released": 108.0, "routed": 109.0, "verdict": 110.0,
         })
         self.assertEqual(timeline.style_of(marks), "stop-first")
@@ -83,9 +83,28 @@ class Marks(unittest.TestCase):
     def test_a_surge_first_edit_is_recognised(self):
         marks = timeline.marks_from(surge_first_samples())
         self.assertEqual(timeline.style_of(marks), "surge-first")
+        self.assertEqual(marks["new_started"], 3.0)
         self.assertEqual(marks["first_report"], 6.0)
+        self.assertEqual(marks["old_gone"], 12.0)
         self.assertEqual(marks["others_dropped"], 11.0)
         self.assertEqual(marks["reported"], 16.5)
+
+    def test_the_report_that_routed_the_new_instance_is_the_last_one_before_it(self):
+        samples = surge_first_samples()
+        # It started, but hadn't passed its check, when this report left.
+        samples["reports"]["node-1"] = [3.1, 8.1, 13.1, 16.5]
+        self.assertEqual(timeline.marks_from(samples)["first_report"], 8.1)
+
+    def test_a_log_that_stamps_its_lines_is_read_by_its_own_clock(self):
+        # journald passes lines on up to 250 ms late, and its machine's clock
+        # isn't ours, so only the time between two of its lines counts. The
+        # rollouts poll saw the second of them happen.
+        samples = surge_first_samples()
+        samples["log"] = [
+            [1.9, "5000.0 node-1 bun[1]: scheduler: rollout of default/web: rollout 2 started (...)"],
+            [18.3, "5016.6 node-1 bun[1]: scheduler: rollout of default/web: finished node-1; completed"],
+        ]
+        self.assertAlmostEqual(timeline.marks_from(samples)["granted"], 1.4)
 
     def test_what_was_never_seen_is_none_not_a_guess(self):
         samples = stop_first_samples()
@@ -110,8 +129,8 @@ class Stages(unittest.TestCase):
 
     def test_the_stages_of_a_surge_first_edit_add_up_to_the_whole(self):
         self.assertEqual(self.check_whole(surge_first_samples()), {
-            "accept": 0.1, "grant": 1.4, "pick-up": 1.0, "new-starts": 1.0,
-            "routed-report": 2.5, "routed-rest": 4.0, "withdrawal": 1.0, "old-stops": 1.0,
+            "accept": 0.1, "grant": 1.4, "pick-up": 1.0, "new-starts": 0.5,
+            "routed-report": 3.0, "routed-rest": 4.0, "withdrawal": 1.0, "old-stops": 1.0,
             "address-release": 1.0, "report": 3.5, "release": 1.5, "routes": 0.0, "client": 2.0,
         })
 
@@ -191,6 +210,13 @@ class Rendering(unittest.TestCase):
                                     timeline.summarise_cell([{"seconds": 10.0, "stages": stages}]))
         self.assertIn("| Whole loop | 1 | 10.00 | 10.00 | 10.00 to 10.00 |", text)
         self.assertRegex(text, r"\| 5\. .* \| n/a \|")
+
+    def test_waits_that_share_a_stage_are_marked_as_upper_bounds(self):
+        stages = timeline.stages_of(timeline.marks_from(surge_first_samples()))
+        text = timeline.render_cell("runc", timeline.summarise_cell(
+            [{"seconds": 20.0, "style": "surge-first", "stages": stages}]))
+        self.assertRegex(text, r"\| 6\. [^|]*; at most: part shared with wait 5 \|")
+        self.assertNotRegex(text, r"\| 1\. [^|]*at most")
 
     def test_a_stage_is_described_as_its_own_kind_of_rollout_runs_it(self):
         stages = timeline.stages_of(timeline.marks_from(stop_first_samples()))
