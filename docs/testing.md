@@ -2647,7 +2647,8 @@ The usual causes, and their fixes:
   SIGKILL leaves one, and Bun's recovery removes that when it retires the
   launch; a test that kills an owner outright and drops the launch's
   directory removes the socket directory itself, as `Owner`'s `Drop` in
-  `tests/suite/process_owner.rs` does. Before that, `make test` left about
+  `tests/suite/process_owner.rs` and `remove_dead_owner_sockets` in
+  `tests/runc_roles.rs` do. Before that, `make test` left about
   five a run, and the Studio's `/tmp` held 1,683 of them.
 
 A guard stopped by SIGTERM, SIGHUP or Ctrl-C (an agent's tool timing out,
