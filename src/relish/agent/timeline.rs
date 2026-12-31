@@ -147,7 +147,8 @@ pub enum EntrySource {
     Audit,
     /// An app's deploy history.
     Deploy,
-    /// The steps of the OS rollouts the council keeps (#3212).
+    // #3212.
+    /// The steps of the OS rollouts the council keeps.
     OsRollout,
 }
 
@@ -208,8 +209,9 @@ pub struct TimelineEntry {
     /// <node>#<sequence>`, `deploy <node>#<id>` or `os-rollout
     /// <rollout>#<step>`.
     pub reference: String,
+    // #3170.
     /// The node that recorded it and its place in that node's record. One
-    /// node's entries within a second sort by these (#3170): timestamps are
+    /// node's entries within a second sort by these: timestamps are
     /// whole seconds, and the position says which came first.
     #[serde(skip)]
     recorded: (Option<String>, u64),
@@ -361,7 +363,8 @@ pub struct TimelineData {
     pub entries: Vec<TimelineEntry>,
     /// Entries in the window beyond `--limit`, the oldest ones.
     pub omitted: usize,
-    /// What was redacted (#2810); absent in `relish timeline`.
+    // #2810.
+    /// What was redacted; absent in `relish timeline`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redactions: Option<RedactionSummary>,
 }

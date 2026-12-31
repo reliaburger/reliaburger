@@ -405,7 +405,7 @@ class SelectJobsTests(unittest.TestCase):
         # installers and the demo scripts.
         paths = ["src/grill/apple.rs", "src/grill/process.rs", "docs/website/install.sh",
                  "scripts/release/install.sh.in", "scripts/demo/tour.sh"]
-        for base_ref in ["main", "release-1-1-4", "fix/base"]:
+        for base_ref in ["main", "fix/base"]:
             for path in paths:
                 with self.subTest(base=base_ref, path=path):
                     repo = Repository(tempfile.mkdtemp(dir=self.tmp.name))
@@ -422,11 +422,24 @@ class SelectJobsTests(unittest.TestCase):
         self.repo.commit("drop the cfg")
         self.assertTrue(self.repo.select(base_sha=self.main)["macos"])
 
-    def test_a_train_pull_request_touching_macos_code_keeps_the_light_set_otherwise(self):
+    def test_a_train_pull_request_touching_macos_code_skips_macos(self):
+        # Hosted macOS runners went unavailable for days in December 2026 and
+        # the job blocked every train PR's required check. Like the merge
+        # queue (24 November 2026), a PR into a train leaves portable macOS
+        # to macos-nightly.yml and the gate's recorded macOS run; the gate PR
+        # into main keeps it.
         base = self.stacked_base()
         self.pull_request("src/grill/apple.rs")
+        for full_ci in (False, True):
+            with self.subTest(full_ci=full_ci):
+                self.assertFalse(self.repo.select(base_ref="release-1-1-4", base_sha=base,
+                                                  full_ci=full_ci)["macos"])
         self.assertEqual(self.repo.select(base_ref="release-1-1-4", base_sha=base),
-                         {"code": True, "gossip": False, "heavy": False, "task_arrays": False, "macos": True, "s3": False})
+                         {"code": True, "gossip": False, "heavy": False, "task_arrays": False, "macos": False, "s3": False})
+
+    def test_a_pull_request_touching_macos_code_into_main_still_runs_macos(self):
+        self.pull_request("src/grill/apple.rs")
+        self.assertTrue(self.repo.select(base_ref="main", base_sha=self.main)["macos"])
 
     def test_the_macos_label_runs_macos_on_any_code_pull_request(self):
         base = self.stacked_base()

@@ -5,7 +5,7 @@ The first run of `make test-gym-user` (`gym.py user`) for
 `0-2-8/gym-run` off `release-0-2-8` at `1fa3ca80`, debug build, on an Apple
 silicon MacBook (macOS, process runtime, a one-node local cluster on
 loopback ports 29400–29405). The scripted baseline is the solver; there's no
-API spend. Plan: [2026-11-08-plan-gym-for-users.md](../plans/2026-11-08-plan-gym-for-users.md).
+API spend. Plan: [2026-11-08-plan-gym-for-users.md](../plans/archive/2026-11-08-plan-gym-for-users.md).
 
 ## Phase 1: the baseline over every scenario
 

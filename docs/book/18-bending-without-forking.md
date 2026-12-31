@@ -18,7 +18,7 @@ to its rules, without forking it and without turning it into Kubernetes?
 This chapter is unusual for the book: we wrote it before the code. The design
 needs more context than any of the issues can carry, and the context is mostly
 other people's mistakes. The research behind it is in the
-[extension points note](../plans/2026-10-19-research-extension-points.md), and
+[extension points note](../plans/archive/2026-10-19-research-extension-points.md), and
 the order of the work is in the [0.2.4 plan](../plans/archive/2026-10-23-plan-0.2.4.md).
 The sections near the end that show the Rust and the tests were
 placeholders when we started. Each issue on the 0.2.4 train filled in its
@@ -5029,17 +5029,52 @@ test's loop in the background of a script, every run failed the same way:
 from the original failure, though, had its SIGINT *caught*, not ignored (on
 macOS, `sysctl` with `KERN_PROC_PID` reads a process's dispositions), so its
 trap had been installed, and a SIGINT sent to it by hand the next day ended
-it at once. The stop had sent its own SIGINT to that same pid. Under six parallel loops beside the whole library
-suite, 3 of 6,000 runs hung the same way, and a pure-shell copy of the stop
-never did. Why is still open
-([#3328](https://github.com/reliaburger/reliaburger/issues/3328)), so the
-test now asks the question itself: if the workload is still running 30 s
-into the stop, it sends a second SIGINT straight to the shell and says in
-its failure message whether that one reached the trap. Its grace is now
-45 s, so a recurrence fails the test's own assertion, with the workload
-killed, instead of a nextest timeout that leaves the shell behind.
+it at once. The stop had sent its own SIGINT to that same pid. Under six
+parallel loops beside the whole library suite, 3 of 6,000 runs hung the same way, and a pure-shell copy of the stop
+didn't, at first. So the test learned to ask the question itself: if the
+workload is still running 30 s into the stop, it sends a second SIGINT
+straight to the shell and says in its failure message whether that one
+reached the trap. Its grace went down to 45 s, so a recurrence fails the
+test's own assertion, with the workload killed, instead of a nextest timeout
+that leaves the shell behind.
 
-That's not only a test's problem. A Bun started as `bun ... &` from a script,
+The answer was in bash's source (Apple ships 3.2 as `/bin/sh`), in
+`jobs.c` ([`wait_for`](https://github.com/apple-oss-distributions/bash/blob/main/bash-3.2/jobs.c)).
+While a script waits for a foreground command, bash swaps its SIGINT trap
+for a handler of its own, `wait_sigint_handler`, which only sets a flag.
+bash reads that flag once, as it reaps the command: if it's set, the trap
+runs. Then bash tidies up its job table and puts the trap back. A SIGINT that lands in that tidy-up still
+finds the private handler, which sets the flag, and nothing reads it again:
+the next command's wait starts by clearing it. The trap never runs, and a
+later SIGINT, with the trap back in place, works. That's both clues at once.
+
+The window is a few system calls wide, so a loop of `sleep 0.05` hardly ever
+hits it. A loop of `/usr/bin/true`, which ends as soon as it starts, spends
+far more of its time there. With the test's script changed to that loop,
+and six `yes` spinners beside six lanes of the test, 5 of 6,000 runs failed, every one with the second
+SIGINT reaching the trap. dash, which is `/bin/sh` on Debian and Ubuntu,
+lost none of 3,000 in a pure-shell copy, and bash lost no SIGTERM: only
+SIGINT gets the private handler.
+
+Our first fix idled in `sleep 0.05 & wait $!`, since the `wait` builtin
+hands a SIGINT straight to the trap. It still failed 2 of 12,000 runs, and
+that pointed at the test itself. The script said it was ready with
+`touch ready`, which is a foreground command too, and the test sent its
+signal the moment the file appeared: just as `touch` ended, right in the
+window. Worse, a pure-shell copy of the `wait` version once died of SIGSEGV
+on its SIGINT. So the script now marks itself ready with `: > ready`, a
+redirection that runs no command, and idles in `sleep 1`, which the stop's
+group signal kills; a SIGINT has to land within microseconds of a
+one-second sleep ending to be lost. The test then passed 12,000 of 12,000
+runs under the same load
+([#3328](https://github.com/reliaburger/reliaburger/issues/3328)).
+
+Bun couldn't have fixed this: the signal was delivered, and the shell
+forgot it. A real script that traps SIGINT can lose its stop the same way,
+so the manual says so. The stop still ends, with the grace and a SIGKILL,
+slower but certain.
+
+The ignored signals weren't only a test's problem either. A Bun started as `bun ... &` from a script,
 or under `nohup`, hands the same ignored signals to every process workload,
 and an app whose `stop_signal` is one of them never sees its stop. So each
 runtime now gives the workload a clean slate before it runs it:

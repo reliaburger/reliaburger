@@ -495,6 +495,7 @@ record goes in [`qualification/`](qualification):
 | `qualify-operations.sh` (council recovery from a backup and from a voter's data, retiring a dead node, the CRL fence and a fresh enrolment) | Lima on the host: three disposable VMs, built as `qualify-by-hand.sh` builds them, with council backups to `file://`. It cuts node 3 off and reboots it from inside the guest (Lima loses a VM on its shared network that is stopped and started). About 10 minutes | The maintainer, on every candidate from 0.4.1 ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its readers of `council status`, `decommission-node` and `nodes`, and the mTLS probe's verdicts ([`test_operations.py`](../scripts/release/test_operations.py)) |
 | `qualify-agent-patch.sh` ("Proving a fix": `relish agent patch` `init`, `apply`, `test`, `build`, `try`, `diff` and `destroy` with the candidate's `relish`) | A quiet host with Lima and Rust: `patch build` is a full build, in a Lima build VM on macOS, which the lane keeps in a `LIMA_HOME` of its own because the VM is named `reliaburger-test`, like the shared one. `--quiet-host` says the host is quiet; `--stop-after apply` tries it without building | The maintainer, on every candidate from 0.4.1, in a quiet window outside the soaks ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its canned change (it must apply to `src/bin/bun.rs` with `git apply`) and how each answer is judged ([`test_agent_patch.py`](../scripts/release/test_agent_patch.py)) |
 | `qualify-clean-restore.sh` (losing every machine: the clean-machine restore of [#2115](https://github.com/reliaburger/reliaburger/issues/2115)) | An Apple-silicon Mac with Lima. It starts SeaweedFS on loopback (the build `make test-s3` pins), builds a three-node quickstart cluster in a `RELIABURGER_HOME` of its own with sealed council backups and volume archives to it, writes known data into a PostgreSQL, a Redis, a BusyBox tree of files and an app on node 1, powers off and deletes the three VMs, and rebuilds on three new ones from the bucket, the master key and node 1's identity: `relish council recover --from`, join tokens, `relish snapshot restore`. It fails on any byte, row or key that differs, and on any late write or late app that survives. About 20 minutes; it deletes everything it made unless a check failed | The maintainer, on every candidate from 0.4.2, with `--base-url` ([release step 3](releasing.md#staging-a-candidate)), and before any release that touches archives, restore or council recovery. `make test-ci-scripts` tests its tree listing and comparison, its readers of `snapshot list --from` and `move status`, and the replacement node.toml ([`test_clean_restore.py`](../scripts/release/test_clean_restore.py)). The first record is [`2026-12-27-clean-machine-restore.md`](qualification/2026-12-27-clean-machine-restore.md) |
+| `qualify-failover-recovery.sh` (the `failover-recovery` profile of [#2114](https://github.com/reliaburger/reliaburger/issues/2114)) | A Mac with Lima, or a Linux host with `/dev/kvm`. It builds a three-node quickstart cluster in a `RELIABURGER_HOME` of its own, puts nodes 1 and 3 on Btrfs volumes, runs `failover-ledger` (a ledger line a second, with a standby) and breaks its failover twelve ways with real faults: `kill -9` of Bun at each phase on the standby, the leader, the new home and the old home, the home back before `failover_after` and back mid-failover, the home cut off by nftables with its Bun running and hung, and a Bun frozen with a renewal in flight until the failover commits. It fails on two writers' runs overlapping in any copy of the ledger on either labelled node, a write in a copy set aside after the decision, a loss past `max_loss`, an app on more or fewer than one node, a second failover for one loss, an old home that never rejoins, and a fault that missed its phase. About 40 minutes; it deletes everything it made unless a scenario failed | The maintainer, on every candidate from 0.4.2, with `--base-url`, once on a Mac and once on a Linux host ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its scenarios' judgements, the lease constants against the product's and the script's scenario list ([`test_failover_recovery.py`](../scripts/release/test_failover_recovery.py)). The first records are [`2026-12-29-failover-recovery-profile.md`](qualification/2026-12-29-failover-recovery-profile.md) |
 | `qualify-drain.sh` (`relish drain` on a quickstart cluster, the exit test of [#656](https://github.com/reliaburger/reliaburger/issues/656)) | A three-node laptop cluster that `relish setup --quickstart --nodes 3` already built, with `RELIABURGER_HOME` naming it; a throwaway one, because the run restarts one node's Bun to allow a host path there and drains all three nodes, one at a time. It pins a managed-volume app, a host-path app, a single-replica app and two jobs to one node by cordoning the other two, adds a three-replica app and a daemon set, then drains that node three times: with a 45 s timeout, with `--force`, and with only blocked work left. It checks the status's JSON, where each replica runs, the data a forced stop leaves, the ingress five times a second throughout, a second node that drains to exit 0, and that a read-only token is refused. It also submits a bulk task array and checks its chunks are named while the node stops their tasks, that `relish wtf` warns about the blocked and the timed-out drain and names the forced drain as the cause of what it stopped, that `relish timeline` tells each drain once, that a name which isn't a node's is refused with the live names, and that `drain --no-wait` with an admin token returns at once with that token's name as who set it, on a third node. Last, it drains that node again with `--move-volumes`: a volume app with a journal written before the drain is listed as moving cold, never as blocked, its move is the drain's and completes, the journal's checksum is the same on the new node, no two copies ever run, `relish wtf` counts the replica moving cold, and `relish timeline` tells the move before the node is drained. It leaves the cluster running and writes a record | The maintainer, before any release that touches cordon or drain (`src/cluster/drain.rs`, `src/cluster/cordon.rs`, the drain rules in `src/cluster/orchestrate.rs`, `src/relish/drain_cmd.rs`), from 0.4.1. The first record is [`2026-12-19-drain-exit-test.md`](qualification/2026-12-19-drain-exit-test.md) |
 | `qualify-cold-install.sh` (V04: the published release's `curl \| bash -s -- --laptop --timings` on a clean Linux host, then a check, teardown and a before-and-after diff of the host) | A fresh Linux host with KVM that it may change: a new Lima VM with `nestedVirtualization: true` for arm64, a new GitHub-hosted runner for x86_64 (the `Cold install` workflow, `cold-install.yml`, runs it three times) | The maintainer, after the promote of every minor release, for the Linux rows of V04 ([#288](https://github.com/reliaburger/reliaburger/issues/288), [record](qualification/2026-11-12-v04-cold-installs-linux.md)). Before promotion, the candidate's `build.yml` starts each Linux release `bun` and runs one app ([`smoke-release-bun.sh`](../scripts/release/smoke-release-bun.sh), [#2486](https://github.com/reliaburger/reliaburger/issues/2486)). `make test-ci-scripts` tests its arguments and the workflow's shape ([`test_cold_install.py`](../scripts/release/test_cold_install.py)) |
 | `nightly-qualify.sh` (the power-cut runs and the soak tiers, one after another on a train's tip) | The quiet host with Lima, a staged build of the tip for the soaks, and the signed soak bun for the job final | The quiet host, the night before a planned freeze, armed with `nightly-qualify.sh --once` ([arming a nightly](releasing.md#arming-a-nightly), [#1721](https://github.com/reliaburger/reliaburger/issues/1721)); `nightly.py freeze-check` compares the candidate with the latest green night. `make test-ci-scripts` tests its plan, record, freeze rule, the one-night launchd job and the evening's build and staging, with fakes for `gh` and `launchctl` ([`test_nightly.py`](../scripts/release/test_nightly.py)) |
@@ -675,8 +676,8 @@ jobs. What else runs depends on where the change is going:
 
 | Run | Jobs | Typical wall time |
 |---|---|---|
-| Pull request into a merge train (`release-*`, e.g. `release-0-2-4`) | The light set: CI policy (with the dependency audit and the demo app's Go tests), lint and format, minimum Rust, the source bundle build, portable Linux (with coverage), the doctests and the nightly-signing key test, and the optimised contract boundaries | about 19 minutes of running, set by portable Linux, down from 30 (#1723, [measured](qualification/2026-11-09-v0.2.8-train-pr-timings.md)), then about 35 once the coverage build went to one job at a time (#2102; median 22.7 minutes in 13 green train PRs before, 34.8 in 14 after). From 18 to 20 November, with the train's dependency cache saved by its pushes, 22 green train PRs without macOS took a median of 31.3 minutes of running and 43.9 of wall time: portable Linux builds the crate for 13 of its 25 to 31 minutes, one compile at a time. Since 0.3.2 `make coverage` builds the lib tests alone and then the rest, both at full parallelism (#1723): over 80 train runs from 21 to 24 November portable Linux took a median of 23.7 minutes (20.4 to 30.2), about 2 of setup, 7.5 of build, 8.5 running the suite and 3 writing the coverage report, and 21 green train PRs without macOS took a median of 23.8 minutes of running and 40.0 of wall time |
-| The same, labelled `full-ci` | The light set plus privileged Linux, the cluster, acceptance and upgrade suites, and the benchmarks the change touches | about 45 minutes |
+| Pull request into a merge train (`release-*`, e.g. `release-0-2-4`) | Never portable macOS without the `macos` label. The light set: CI policy (with the dependency audit and the demo app's Go tests), lint and format, minimum Rust, the source bundle build, portable Linux (with coverage), the doctests and the nightly-signing key test, and the optimised contract boundaries | about 19 minutes of running, set by portable Linux, down from 30 (#1723, [measured](qualification/2026-11-09-v0.2.8-train-pr-timings.md)), then about 35 once the coverage build went to one job at a time (#2102; median 22.7 minutes in 13 green train PRs before, 34.8 in 14 after). From 18 to 20 November, with the train's dependency cache saved by its pushes, 22 green train PRs without macOS took a median of 31.3 minutes of running and 43.9 of wall time: portable Linux builds the crate for 13 of its 25 to 31 minutes, one compile at a time. Since 0.3.2 `make coverage` builds the lib tests alone and then the rest, both at full parallelism (#1723): over 80 train runs from 21 to 24 November portable Linux took a median of 23.7 minutes (20.4 to 30.2), about 2 of setup, 7.5 of build, 8.5 running the suite and 3 writing the coverage report, and 21 green train PRs without macOS took a median of 23.8 minutes of running and 40.0 of wall time |
+| The same, labelled `full-ci` | The light set plus privileged Linux, the cluster, acceptance and upgrade suites, and the benchmarks the change touches; still no portable macOS without the `macos` label | about 45 minutes |
 | The gate PR (a train into `main`) | The light set on each push; with `full-ci`, the heavy suites too | as above |
 | The gate PR labelled `release-gate` | Everything, portable macOS included; the evidence gate refuses less | about 45 minutes, plus any wait for macOS runners |
 | Any other pull request into `main` | The light set plus the heavy suites and the benchmarks the change touches | about 45 minutes |
@@ -685,7 +686,7 @@ jobs. What else runs depends on where the change is going:
 | Merge-queue group | Everything but portable macOS; only CI policy and the gate when the group changes nothing but documentation | set by acceptance and the privileged Linux jobs instead of portable macOS, plus any wait for runners |
 | Push to a train | Nothing but CI policy and the gate when the merge queue's run on that commit passed every job at its first attempt; portable Linux too when the train's `Cargo.lock`, `Cargo.toml` or `.cargo/config.toml` differs from `main`'s, to save its cache; everything otherwise | a few minutes; about 25 with portable Linux |
 | Push to `main`, nightly, manual, `build.yml`'s candidate build | Everything | about 45 minutes, plus any wait for macOS runners |
-| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` or a train that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `scripts/test-images/mirror.py`, the burger's `Dockerfile`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the PR's bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, the failover trio (a failover address moved, power-cut and kept, [#2109](https://github.com/reliaburger/reliaburger/issues/2109)), OS update and fallback. Not in the merge queue. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
+| [`appliance.yml`](../.github/workflows/appliance.yml), a ready pull request into `main` (in practice a train's gate PR), or a push to a `release-*` train (one run per train at a time: a newer push cancels the older run), that changes `image/`, anything in `src/`, `ebpf/`, `build.rs`, `scripts/demo/netboot.sh`, `scripts/release/os_release.py`, `scripts/test-images/mirror.py`, the burger's `Dockerfile`, `Cargo.toml`, `Cargo.lock` or the workflow, since the image carries the PR's own bun, built from all of `src/`, `ebpf/` and `build.rs` ([#2484](https://github.com/reliaburger/reliaburger/issues/2484)); and the weekly publish on `main`, Mondays 04:00 UTC | Builds both appliance images with the commit's own bun and relish, runs `image/tests`' unit tests (which `make test-ci-scripts` also runs), then the QEMU tests: boot, netboot install, `relish netboot` install, seeded and claimed pairs, the failover trio (a failover address moved, power-cut and kept, [#2109](https://github.com/reliaburger/reliaburger/issues/2109)), OS update and fallback. Not in the merge queue, and not on pull requests into a train: each run holds a runner for 60 to 90 minutes, and one per train PR starved the merge queue for hours (27 December 2026), so the train's push builds it instead and catches a break within one merge. A train's gate PR into `main` that touches those paths waits for it: `ci.yml`'s `appliance` job ([`appliance_gate.py`](../scripts/ci/appliance_gate.py)) fails unless the run on the PR's head passed, and the final gate needs that job | 60 to 90 minutes |
 | [`macos-nightly.yml`](../.github/workflows/macos-nightly.yml), nightly and by hand | Portable macOS alone (`make lint-macos`, `make test-macos`, relish's doctests) on the newest `release-*` train with work `main` doesn't have, else `main` | about an hour, plus any wait for a macOS runner |
 
 **macOS only where it adds something**
@@ -700,11 +701,25 @@ portable macOS only when
   `target_os = "macos"` cfg before or after the change, the installers
   (`docs/website/install.sh`, `scripts/release/install.sh.in`) or
   `scripts/demo/`; a gate PR's diff holds the whole train, so this rule
-  doesn't apply to it;
+  doesn't apply to it, and neither does it to a pull request into a train
+  (below);
 - it carries the `macos` label (any code PR, Dependabot's included); or
 - it's the gate PR labelled `release-gate`.
 
 Dependabot's PRs never get macOS otherwise; the nightly covers them.
+
+**macOS out of pull requests into a train** (December 2026). GitHub's hosted
+macOS arm64 runners went unavailable for days ("not acquired by Runner of type
+hosted even after multiple attempts"), and a train PR that touched macOS code
+waited on the job with its required `ignored-test evidence` check. So a pull
+request into a `release-*` train gets portable macOS only with the `macos`
+label, as the merge queue (below) never does. Its evidence gate takes the
+`light` or `train-full` selection, which leaves out `portable-darwin`. The
+gate PR into `main` keeps its rules. The train's macOS coverage is
+`macos-nightly.yml` and the macOS run the release gate records: the nightly's
+latest green run on the train, or a local `make ci` on the Studio's macOS
+with its log under `docs/qualification/`
+([code freeze](releasing.md#code-freeze), step 4).
 
 **macOS out of the merge queue** (maintainer decision of 24 November 2026).
 Portable macOS took 50 minutes to over 2 hours in merge-group runs and set
@@ -739,6 +754,9 @@ policy and lint (when it changes code) and nothing else, whatever its labels;
 `appliance.yml` builds no image for it and `build.yml` builds nothing.
 `ready_for_review` starts a run with the full set for its base, and
 `converted_to_draft` starts a cheap run that cancels the one still going.
+(`appliance.yml` builds for ready pull requests into `main` only; a train's
+PRs get no image whatever their state, and the push after the merge builds
+it.)
 `select-jobs.sh` treats a `0-3-4/` branch the same way: 0.3.4's batch
 branches reach the train through integration PRs, so a PR of their own is a
 mistake and pays for nothing heavy (`appliance.yml` and `build.yml` still
@@ -930,10 +948,15 @@ price is portable Linux on every book or design-doc PR.
 
 What's left is mostly the queue's own settings, which only the maintainer can
 change: building eight groups at once (`max_entries_to_build` in the "release
-trains merge queue" ruleset) meant up to 144 jobs; it builds three since 24
+trains merge queue" ruleset) meant up to 144 jobs; it built three from 24
 November 2026, after a group's jobs waited a median 633 job-minutes for runners
 against 276 running
-([merge queue experiments](qualification/2026-11-24-merge-queue-experiments.md)).
+([merge queue experiments](qualification/2026-11-24-merge-queue-experiments.md)),
+and builds five, grouped by `HEADGREEN`, since 27 December 2026
+(`open_train.py` sets both). The same day the appliance image left the
+train's pull requests: its 60-to-90-minute runs, one per train PR, had held
+runners the queue was waiting for, for hours that day. A train now
+builds it once per pushed state, a newer push cancelling the older run.
 Portable macOS (52 to 57 minutes with a warm cache, 35 to 47 once its lib tests
 built alone, and over 2 hours when its runners ran short) set every group's
 length until it left the queue the same day ([above](#which-jobs-a-pull-request-runs)),
@@ -2038,7 +2061,7 @@ GYM_INSTANCE=N python3 scripts/gym/shop_calibrate.py --platform k8s --variant v3
 
 [#1683](https://github.com/reliaburger/reliaburger/issues/1683) brings the
 gym to a user's own cluster, from the binary they already have
-([plan](plans/2026-11-08-plan-gym-for-users.md), manual chapter `chaos`). Six
+([plan](plans/archive/2026-11-08-plan-gym-for-users.md), manual chapter `chaos`). Six
 scenarios ship in `relish` (`scripts/gym/relish-scenarios.rs`, which
 `src/relish/gym/catalogue.rs` includes; it stays out of the source bundle so
 a solver can't grep the answers): ports of
@@ -2616,6 +2639,28 @@ The usual causes, and their fixes:
   [`scripts/gym/module_tmp.py`](../scripts/gym/module_tmp.py), which points
   `tempfile` and `$TMPDIR` at one directory per test module and removes it,
   because the code they drive makes its own scratch directories too.
+- **A process owner's control socket.** Each owner listens on
+  `/tmp/rbp-<uid>-<nonce>/control.sock`, a short fixed path whatever
+  `$TMPDIR` says, so the guard never sees it. An owner removes the
+  directory when it retires, and since #3039 whenever else it exits, on an
+  error too (`BoundSocket` in `src/grill/process_owner.rs`). Only a
+  SIGKILL leaves one, and Bun's recovery removes that when it retires the
+  launch; a test that kills an owner outright and drops the launch's
+  directory removes the socket directory itself, as `Owner`'s `Drop` in
+  `tests/suite/process_owner.rs` and `remove_dead_owner_sockets` in
+  `tests/runc_roles.rs` do. Before that, `make test` left about
+  five a run, and the Studio's `/tmp` held 1,683 of them.
+
+A guard stopped by SIGTERM, SIGHUP or Ctrl-C (an agent's tool timing out,
+a closed terminal) stops the suite and every process below it, still
+removes its directory, and exits with 128 plus the signal. One killed
+outright can't, so each guard holds a lock on `<directory>.guard` beside
+its directory, which the suite inherits, and every guard starts by
+removing the directories whose lock nobody holds: neither a guard nor
+anything its suite started. It touches
+nothing without such a lock file, so it never removes another tool's files
+in a shared `/tmp`. Before this, every interrupted `make test-cluster` left
+its whole directory in `/tmp`.
 
 A few things must be shared with other runs, at the same time or later, and
 so can't live in a private directory. The fixture scripts and installer
@@ -2743,12 +2788,17 @@ Homebrew's Python 3.13 on the Studio took 35 seconds over every lookup of
 has `HTTPServer` and `ThreadingHTTPServer` subclasses that name the server
 after its address instead, and runs as a drop-in for `python3 -m http.server`
 with the same arguments. `job_soak.py` and `soak_alert_receiver.py` are
-copied alone into the soak's guests, so each overrides `server_bind` itself.
+copied alone into the soak's guests, and the hardware lab's
+[`stall-server.py`](../image/lab/hardware/stall-server.py) runs under
+`python3 -I`, which can't import a sibling directory's module, so each of
+those three overrides `server_bind` itself.
 
 [`test_no_lookup_http.py`](../scripts/release/test_no_lookup_http.py), in
 `make test-ci-scripts`, makes `socket.getfqdn` raise while each server binds
-and serves, and fails when anything under `scripts/`, `image/tests/`, the
-`Makefile` or the workflows starts a standard-library server.
+and serves, and fails when anything under `scripts/`, `image/tests/`,
+`image/lab/`, the `Makefile` or the workflows starts a standard-library
+server. The one exception is the lab VM's cloud-init, which serves files
+from the Ubuntu guest's own `python3`.
 [`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py) fails
 in about a second when the `python3` running it takes longer than that to
 name 127.0.0.1 or ::1; the process-runtime lane runs it first

@@ -659,18 +659,31 @@ scaling up again may use one. `relish wtf` reports each one as a
 its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
 says nothing, but you may remove it, and the app then starts on an empty
 volume next time. A volume named like `/data.move-tombstone-m4-e2` is a
-`tombstone`: the old copy a move left on its source node (see "Moving a
-replica" in [Operations](12_operations.md)). The node removes it a day after
-the move completed, and keeps it while the move didn't complete, since it may
-be the only good copy; its line names the move, for `relish move status m4`.
-It isn't orphaned, so `--orphaned` leaves it out, and `relish wtf` says
-nothing while its move completed or is still finishing. Once the move was
-released or needs recovery, nothing removes the tombstone but you, and
-`relish wtf` warns with `move-tombstone-kept`, naming the move: keep it until
-the replica runs healthy. A tombstone whose move completed you may remove
-sooner than its day. A volume named
-like `/data.move-orphan-m4` is the other thing a move can leave: a copy it
-was bringing to this node and never switched in. It's `orphaned`, its line
+`tombstone`: the old copy a move or a failover left on its source node (see
+"Moving a replica" in [Operations](12_operations.md)). Its line says which.
+After a cold move or a restore, the node removes it a day after the move
+completed, and keeps it while the move didn't complete, since it may be the
+only good copy. After a failover it's kept until you remove it, since it may
+hold the writes the failover lost. To get those writes back, read the
+tombstone on its node: it's a directory under the node's volumes directory,
+`/var/lib/reliaburger/volumes/<namespace>/<app>/data.move-tombstone-m4-e2` by
+default (`relish volumes` names the node). Copy the files you need out by
+hand, or copy the whole directory and start a throwaway app on the copy
+through a host-path `source` (the node's allowlist must name it), then remove
+the tombstone. Either way its line names the move, for
+`relish move status m4`. It isn't orphaned, so `--orphaned` leaves it out,
+and `relish wtf` says nothing while its move completed or is still
+finishing. Once the move was released or needs recovery, nothing removes the
+tombstone but you, and `relish wtf` warns with `move-tombstone-kept`, naming
+the move: keep it until the replica runs healthy. A tombstone whose move
+completed you may remove sooner. A tombstone isn't one of the
+app's volumes: the snapshot schedule and `relish snapshot create` leave it
+out, and so do the copies named `.move-orphan-` and `.move-displaced-` that
+a move sets aside. A restore from archives (`relish snapshot restore --from`)
+never writes to a tombstone either: it restores the volumes the app declares,
+and a mount path named like one of these copies can't be declared. A volume
+named like `/data.move-orphan-m4` is the other thing a move can leave: a copy
+it was bringing to this node and never switched in. It's `orphaned`, its line
 names the move, and it may be incomplete, so check it before you rely on it.
 A volume shown as `owed a moved copy`, with no disk, is one a
 move or a failover handed to the node whose copy isn't live there yet: its app
@@ -994,10 +1007,24 @@ restores onto a loop-ext4 or plain-directory node, and back.
 
 Without `--to`, the leader picks a live node the app fits on, preferring the
 one with the fewest placements. Without `--archive`, the restore takes the
-newest snapshot that has a readable archive for every volume the store holds
-for the app, so the volumes come back from one moment; if no snapshot covers
+newest snapshot that has a readable archive for every volume the app's spec
+declares, so the volumes come back from one moment; if no snapshot covers
 them all, name archives with `--archive`, once per volume, using the manifest
-keys `relish snapshot list --from` prints.
+keys `relish snapshot list --from` prints. Archives of any other volume, such
+as one the app no longer declares, are ignored, and naming one is refused.
+
+Shortly after a failover, "newest" can be the wrong archive. A home cut off
+from the cluster (as opposed to powered off) goes on taking scheduled
+snapshots of a volume it no longer owns, and uploads them once it's back, so
+the newest archive in the store can be the old home's stale copy rather than
+the new home's
+([#3367](https://github.com/reliaburger/reliaburger/issues/3367), fixed in
+0.4.3). Until the new home has taken and uploaded its first snapshot, name
+its archive with `--archive`, or wait for that snapshot. `relish snapshot
+list db --from s3://backups/volumes` shows when each archive was taken and on
+which node, so pick the newest one from the node the app runs on now
+(`relish inspect db` names it). `relish snapshot rehearse` picks the newest
+archive the same way, and takes `--archive` too.
 
 `relish` lists the store with the credentials in its own environment, and
 the target opens it with the credentials in the target's environment, as the
@@ -1032,7 +1059,12 @@ from the leader's takeover if it has changed since), and refuses the home's
 renewals from then on. `relish move status` says how long is left ("waiting
 42s for node-1's writer lease to run out"), and the timeline records the
 wait. A home that keeps renewing isn't powered off: the restore never
-activates, and is cancelled after ten minutes saying so. If leaders keep
+activates, and is cancelled after ten minutes saying so. Meanwhile the
+leader notes the wait's new end only once the noted one has passed, about
+once a minute, so `relish move status` can show an end up to a minute
+early, and the wait costs the council a handful of log entries, not one
+per renewal
+([#3335](https://github.com/reliaburger/reliaburger/issues/3335)). If leaders keep
 changing (each counts from its own takeover) or a recovered council holds
 its grants for that long, the restore is cancelled with a reason that says
 so: run it again. The target of such
@@ -1106,8 +1138,9 @@ relish snapshot rehearse db --from s3://backups/volumes --validate pg_isready -U
 relish snapshot rehearsals db
 ```
 
-It takes the newest readable archive of each volume from the store (or the
-ones you name with `--archive`, as for a restore), never the live volume. The
+It takes the newest snapshot with a readable archive of each volume the
+app's spec declares (or the archives you name with `--archive`, as for a
+restore), never the live volume. The
 store URL follows a restore's rules (`file://`, `s3://` or `gs://`, with no
 user, password, query or fragment), and the copy's node checks, before it
 downloads anything, that each archive fits the volume and its free space, as
@@ -1387,6 +1420,14 @@ held for a minute: `standby_stale` (the age ratio above 1),
 `standby_seeding_slow` (the seeding ratio above 1), `standby_lost` and
 `standby_new_volume` (see `observability`).
 
+A series the node stops writing ends with one sample of 0: after a failover
+the old home, back on the network, is no longer the app's home, and its
+`standby_stale` (it went on counting the age while it was cut off) resolves
+at its next evaluation, within 30 seconds, rather than firing on for minutes
+(and showing in `relish wtf` as `alerts-firing`) while `relish inspect` shows
+a fresh copy
+([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
+
 `relish wtf` also warns, as `volume-unprotected`, about every app that runs
 one replica with a managed volume, has no `[standby]`, and whose node's
 snapshot schedule uploads no archives (`[storage.snapshots] interval_secs`
@@ -1398,7 +1439,9 @@ node holds a recorded complete copy: while the new node seeds, those copies
 may be the only ones there are. It deletes them 10 minutes after the leader
 releases them: another node now holds a complete copy, or the app or its
 `[standby]` is gone. The app's node deletes the snapshots it took for its
-standby 10 minutes after it stops being the app's node.
+standby 10 minutes after it stops being the app's node. A node that
+restarts (a power cut, say) counts those 10 minutes again from its start,
+and looks for such copies even when it no longer takes part in any standby.
 
 If the app's node is written off (decommissioned, or the app's labels
 changed so it no longer matches) and the scheduler starts the app afresh on
@@ -1431,8 +1474,8 @@ refuses a copy that leaves out a volume the last complete one has, unless
 the app no longer declares it.
 
 Before you drop `[standby]` from such an app, decide whether you need the
-old data. Reliaburger has no command to restore from a standby copy until
-failover lands (0.4.2's next part). With root on the node holding it, the
+old data. Reliaburger uses a standby copy only to fail the app over onto
+it; there's no command to restore from one. With root on the node holding it, the
 copy is a read-only Btrfs subvolume under
 `<volumes>/.standby/<namespace>/<app>/`, one directory per volume and cut,
 beside each whole cut's `<cut>.receipt.json`; the receipt with the highest

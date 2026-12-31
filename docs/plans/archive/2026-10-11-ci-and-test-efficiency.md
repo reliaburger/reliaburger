@@ -39,7 +39,7 @@ The review read the [testing guide](../../testing.md),
 [harness design](../../design/test-harness.md), [release runbook](../../releasing.md),
 critical test bodies, workflows, soak drivers and checkers, and completed CI
 reports. It did not run a new qualification campaign. It builds on the
-[September CI plan](../2026-09-23-ci-feedback-loop.md); shared archives, the
+[September CI plan](2026-09-23-ci-feedback-loop.md); shared archives, the
 single portable integration binary, and removal of repeated no-default test
 runs have already shipped and are not new tasks here.
 

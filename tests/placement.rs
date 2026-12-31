@@ -1643,14 +1643,26 @@ async fn export_archive(
     seal: &std::sync::Arc<reliaburger::grill::archive::ArchiveSeal>,
     files: &[(&str, &[u8])],
 ) -> String {
+    export_archive_of(store, node, seal, "/data", 1000, files).await
+}
+
+/// [`export_archive`] for any volume path, taken at `secs`.
+async fn export_archive_of(
+    store: &std::path::Path,
+    node: &str,
+    seal: &std::sync::Arc<reliaburger::grill::archive::ArchiveSeal>,
+    volume_path: &str,
+    secs: u64,
+    files: &[(&str, &[u8])],
+) -> String {
     let source = tempfile::tempdir().unwrap();
     let meta = reliaburger::grill::snapshot::SnapshotMeta {
         schema: reliaburger::grill::snapshot::SNAPSHOT_META_SCHEMA,
         namespace: "default".into(),
         app: "db".into(),
-        volume_path: "/data".into(),
-        name: "1000".into(),
-        created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1000),
+        volume_path: volume_path.into(),
+        name: secs.to_string(),
+        created_at: std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
         size_bytes: 0,
         exports: Vec::new(),
     };
@@ -1688,7 +1700,10 @@ async fn export_archive(
 /// move's staging, activation switches it in and makes the target the
 /// app's home, the app stays stopped until it's applied again and then
 /// starts there on the archive's data, and the old home keeps its copy as
-/// a tombstone.
+/// a tombstone. #3350: the store also holds a newer archive of a tombstone
+/// (as an older build's schedule uploaded after a failover), and the
+/// restore, with no `--archive`, picks the archive of the volume the app
+/// declares, through `relish`'s own path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
 async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
@@ -1733,18 +1748,25 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
     )
     .await;
     let target = if home == "r1" { "r2" } else { "r1" };
-    let command = reliaburger::moves::RestoreCommand {
-        app: "db".into(),
-        namespace: "default".into(),
-        from: format!("file://{}", store.path().display()),
-        archives: vec![reliaburger::moves::RestoreChoice {
-            volume: "/data".into(),
-            manifest,
-        }],
-        to: Some(target.into()),
+    export_archive_of(
+        store.path(),
+        target,
+        &seal,
+        "/data.move-tombstone-m1-e0",
+        2000,
+        &[("rows", b"the tombstone\n")],
+    )
+    .await;
+    let from = format!("file://{}", store.path().display());
+    let request = reliaburger::relish::commands::RestoreFromStore {
+        app: "db",
+        namespace: "default",
+        from: &from,
+        archives: &[],
+        to: Some(target),
         node_is_off: None,
     };
-    let refused = n1.client.restore_request(&command).await;
+    let refused = reliaburger::relish::commands::restore_from_store(&n1.client, &request).await;
     assert!(
         refused
             .as_ref()
@@ -1765,12 +1787,17 @@ async fn a_restore_puts_an_archive_back_on_the_other_node_of_two() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(stopped, "db never stopped");
-    let record = n1
-        .client
-        .restore_request(&command)
+    let record = reliaburger::relish::commands::restore_from_store(&n1.client, &request)
         .await
         .expect("restore accepted");
     assert!(record.is_restore(), "{record:?}");
+    let restored: Vec<_> = record
+        .restore
+        .iter()
+        .flat_map(|source| &source.archives)
+        .map(|archive| (archive.volume.as_str(), archive.manifest.as_str()))
+        .collect();
+    assert_eq!(restored, [("/data", manifest.as_str())]);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         let live = nodes_with_live(&nodes, "db").await;
@@ -2678,6 +2705,9 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
     let started = tokio::time::Instant::now();
     let deadline = Duration::from_millis(reliaburger::moves::plan::PREPARE_DEADLINE_MS);
     let mut last_renewal = None::<tokio::time::Instant>;
+    // Each change of the noted end is one Raft entry (#3335).
+    let mut noted = None;
+    let mut notes = 0u64;
     let record = loop {
         // Every ten seconds, as Bun renews.
         if last_renewal.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
@@ -2686,6 +2716,14 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
         }
         reliaburger::bun::moves::leader_round(&restore.council, &alive, &mut watch).await;
         let record = restore.record().await;
+        let until = record
+            .restore
+            .as_ref()
+            .and_then(|restore| restore.writer_lease_until_unix_ms);
+        if until != noted {
+            notes += 1;
+            noted = until;
+        }
         assert!(
             !record.phase.activated(),
             "activated while the home renews: {record:?}"
@@ -2699,6 +2737,13 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
+    // About one note a lease, not one a renewal (about 60).
+    let leases = reliaburger::moves::plan::PREPARE_DEADLINE_MS
+        / reliaburger::moves::writer_lease::SILENCE_BEFORE_FAILOVER.as_millis() as u64;
+    assert!(
+        notes <= leases + 2,
+        "the wait was noted {notes} times, for {leases} leases"
+    );
     let reason = record.reason.unwrap_or_default();
     assert!(reason.contains("isn't powered off"), "{reason}");
     assert!(reason.contains("a's writer lease"), "{reason}");
@@ -6840,15 +6885,6 @@ async fn a_joining_node_answers_503_not_404_until_its_routes_arrive() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut arrived = false;
     while tokio::time::Instant::now() < deadline {
-        // Read the table before asking, so an answer given while the route
-        // was there is never mistaken for one given before it arrived.
-        let had_route = n3
-            ._wired
-            .routing_table
-            .read()
-            .await
-            .lookup("joined.local", "/")
-            .is_some();
         let Ok(response) = client
             .get(format!("http://127.0.0.1:{http_port}/"))
             .header("host", "joined.local")
@@ -6862,6 +6898,17 @@ async fn a_joining_node_answers_503_not_404_until_its_routes_arrive() {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        // Read the table after the answer: if the route still isn't there,
+        // the answer was certainly given before it arrived. Read before
+        // asking, a route landing mid-request was counted as "before" and
+        // its 502 failed the test (29 Dec 2026).
+        let had_route = n3
+            ._wired
+            .routing_table
+            .read()
+            .await
+            .lookup("joined.local", "/")
+            .is_some();
         answers.push((response.status().as_u16(), retry_after));
         if had_route {
             arrived = true;

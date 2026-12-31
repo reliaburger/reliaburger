@@ -36,7 +36,10 @@ pub struct MoveGuard {
     stops: std::collections::HashMap<crate::moves::MoveId, Arc<AtomicBool>>,
     /// Moves whose volumes this node has made live (switched in, or a
     /// failover's cut activated) since it started: until then, the standby
-    /// cut handler takes no cut of their apps.
+    /// cut handler takes no cut of their apps. A later pass whose check of
+    /// such a copy fails keeps its replica (#3359). In memory only, so a
+    /// restarted Bun checks afresh and a failing check leaves the replica
+    /// out again (#3398).
     made_live: std::collections::BTreeSet<crate::moves::MoveId>,
     /// Moves this node can't carry the volumes of, and why, found before
     /// the source stops the replica ([`MoveGuard::vet`]).
@@ -105,6 +108,7 @@ impl MoveGuard {
     /// diagnostics `relish wtf` reads.
     pub fn reporting_as(mut self, node: &str) -> Self {
         self.node = Some(node.to_string());
+        crate::moves::tombstones::record_held(node, &self.tombstones);
         self
     }
 
@@ -576,6 +580,7 @@ impl MoveGuard {
             .outgoing
             .iter()
             .filter(|order| order.phase.past_activation())
+            .filter(|order| !came_back(order, &assignments.moves.incoming))
             .map(|order| order.replica.clone())
             .collect();
         let owes = |order: &MoveOrder| !handed_on.contains(&order.replica);
@@ -631,14 +636,22 @@ impl MoveGuard {
                 // standby keeps the old copy aside, and refusing an empty
                 // volume wherever a whole cut is held would block that start.
                 phase if phase.past_activation() && order.failover_cut.is_some() => {
-                    let sizes = volume_sizes(assignments, order);
-                    let activated =
-                        activate_failover(&volumes_dir, order, sizes, owes(order)).await;
+                    let activated = match volume_sizes(assignments, order) {
+                        Some(sizes) => {
+                            activate_failover(&volumes_dir, order, sizes, owes(order)).await
+                        }
+                        None => Err("this pass doesn't carry the app's spec".to_string()),
+                    };
                     if activated.is_ok() {
                         not_live.remove(&app_of(order));
                         self.made_live.insert(order.id);
                     }
-                    if let Err(reason) = activated {
+                    // Made live by an earlier pass of this Bun: as for a
+                    // switched-in copy below, a later failed check keeps
+                    // the replica (#3359).
+                    if let Err(reason) = activated
+                        && !self.made_live.contains(&order.id)
+                    {
                         crate::diag!(
                             "moves: {} can't start here yet: the standby's cut it failed over \
                              to isn't live ({reason})",
@@ -650,6 +663,18 @@ impl MoveGuard {
                 phase if phase.past_activation() => {
                     let switched = switch_in(&volumes_dir, order, owes(order)).await;
                     match switched {
+                        // Made live by an earlier pass of this Bun: the
+                        // replica may run on it, and a check that fails
+                        // later doesn't undo that (#3359). Leaving it out
+                        // would retire it, and take it out of the writer
+                        // lease book for the pass.
+                        Err(reason) if self.made_live.contains(&order.id) => {
+                            crate::diag!(
+                                "moves: {}'s moved volume is live here, but checking it again \
+                                 failed ({reason}); it keeps running",
+                                order.replica
+                            );
+                        }
                         Err(reason) => {
                             crate::diag!(
                                 "moves: {} can't start here yet: its moved volume isn't in place ({reason})",
@@ -687,6 +712,11 @@ impl MoveGuard {
             .outgoing
             .iter()
             .filter(|order| !order.volumes.is_empty() && order.phase.past_activation())
+            // The replica came back here by a later move: the copy at the
+            // live path is that move's, not this one's to set aside (review
+            // of #3344). The leader no longer lists such a move; this holds
+            // against one whose state lags.
+            .filter(|order| !came_back(order, &assignments.moves.incoming))
             // A restore in place has its source as its target: the copy at
             // the live path is the restored one (#2115).
             .filter(|order| {
@@ -712,14 +742,16 @@ impl MoveGuard {
     async fn note_tombstones(&mut self, order: &MoveOrder) {
         let mut changed = false;
         for volume in &order.volumes {
-            changed |= self
-                .tombstones
-                .note(crate::moves::tombstones::Tombstone::set_aside(
-                    order.replica.clone(),
-                    order.id,
-                    order.epoch,
-                    volume.clone(),
-                ));
+            let mut tombstone = crate::moves::tombstones::Tombstone::set_aside(
+                order.replica.clone(),
+                order.id,
+                order.epoch,
+                volume.clone(),
+            );
+            // `relish volumes` says when a tombstone goes, which depends on
+            // what set it aside (#3353).
+            tombstone.failover = order.failover_cut.is_some();
+            changed |= self.tombstones.note(tombstone);
         }
         // A failover's old copy may hold the writes the failover lost: it's
         // kept until an operator removes it (#2114, decided question 8).
@@ -766,6 +798,9 @@ impl MoveGuard {
     }
 
     async fn save_tombstones(&self) {
+        if let Some(node) = &self.node {
+            crate::moves::tombstones::record_held(node, &self.tombstones);
+        }
         let Some(path) = self.tombstones_path.clone() else {
             return;
         };
@@ -1346,32 +1381,49 @@ async fn switch_in(volumes_dir: &Path, order: &MoveOrder, owe: bool) -> Result<(
     .map_err(|error| error.to_string())?
 }
 
+/// Whether a later move, not cancelled, brought `outgoing`'s replica back
+/// to this node: then the move away is superseded here.
+fn came_back(outgoing: &MoveOrder, incoming: &[MoveOrder]) -> bool {
+    incoming.iter().any(|order| {
+        order.replica == outgoing.replica
+            && order.id > outgoing.id
+            && order.phase != MovePhase::Cancelled
+    })
+}
+
 /// Each of `order`'s volumes with its size limit, from the app's spec in
-/// this pass's assignment.
-fn volume_sizes(assignments: &NodeAssignments, order: &MoveOrder) -> Vec<(String, Option<u64>)> {
-    let spec = assignments
+/// this pass's assignment; `None` when this pass doesn't carry the app's
+/// spec. A copy made live without it would be recorded with no size, and
+/// every deploy of the app would then refuse it ("volume /data already
+/// exists with size none"), so the caller waits for a pass that does.
+fn volume_sizes(
+    assignments: &NodeAssignments,
+    order: &MoveOrder,
+) -> Option<Vec<(String, Option<u64>)>> {
+    let spec = &assignments
         .apps
         .iter()
         .find(|app| {
             app.name == order.replica.app.name && app.namespace == order.replica.app.namespace
-        })
-        .map(|app| &app.spec);
-    order
-        .volumes
-        .iter()
-        .map(|volume| {
-            let size = spec.and_then(|spec| {
-                spec.volumes
+        })?
+        .spec;
+    Some(
+        order
+            .volumes
+            .iter()
+            .map(|volume| {
+                let size = spec
+                    .volumes
                     .iter()
                     .find(|declared| {
                         crate::bun::volume_retirement::mount_path_name(&declared.path) == *volume
                     })
                     .and_then(|declared| declared.size.as_deref())
-                    .and_then(|size| crate::grill::volume::parse_volume_size(size).ok())
-            });
-            (volume.clone(), size)
-        })
-        .collect()
+                    .and_then(|size| crate::grill::volume::parse_volume_size(size).ok());
+                (volume.clone(), size)
+            })
+            .collect(),
+    )
 }
 
 /// Make the standby's cut a failover started from the live volumes here,
@@ -2549,6 +2601,53 @@ mod tests {
         }
     }
 
+    /// #3353: the ledger notes which tombstones a failover set aside, and
+    /// the node's volume listing hears of it: a failover's is kept until an
+    /// operator removes it, a cold move's goes a day after the move.
+    #[tokio::test]
+    async fn a_failovers_tombstone_is_noted_as_the_failovers() {
+        let node = "failover-tombstone-node";
+        let mut guard = MoveGuard::default().reporting_as(node);
+        let moved = order(4, MovePhase::Completed);
+        let mut failed_over = order(5, MovePhase::Completed);
+        failed_over.failover_cut = Some(crate::standby::StandbyCut {
+            name: "g1-2".into(),
+            sequence: 2,
+            taken_at_unix_ms: 1_000,
+            recorded_at_unix_ms: 1_000,
+            epoch: 2,
+            bytes: 1,
+            volume_ids: [("/data".to_string(), "vol-a".to_string())].into(),
+        });
+        guard.note_tombstones(&moved).await;
+        guard.note_tombstones(&failed_over).await;
+        let origins: Vec<_> = guard
+            .tombstones
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry.completed,
+                    crate::moves::tombstones::origin_of(
+                        node,
+                        "default",
+                        "web",
+                        &entry.mount_path(),
+                    ),
+                )
+            })
+            .collect();
+        use crate::moves::tombstones::TombstoneOrigin;
+        assert_eq!(
+            origins,
+            [
+                (MoveId(4), true, Some(TombstoneOrigin::Move)),
+                (MoveId(5), false, Some(TombstoneOrigin::Failover)),
+            ]
+        );
+    }
+
     /// The day starts when the leader lists the move as completed, and is
     /// counted in monotonic time, not read off the wall clock (review T2).
     #[tokio::test]
@@ -2734,6 +2833,48 @@ mod tests {
         assert!(owed.is_empty(), "{owed:?}");
     }
 
+    /// #3359: once a pass has made a moved copy live, the replica may run
+    /// on it. A later pass whose check of the same copy fails (here, an
+    /// unreadable receipt) doesn't leave the replica out: that took it out
+    /// of the writer lease book for a pass, which killed a fresh start the
+    /// leader still granted, and out of the assignment, which retired it.
+    #[tokio::test]
+    async fn a_copy_made_live_keeps_its_replica_through_a_pass_whose_check_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("default/web/data");
+        let paths = crate::moves::volume::MovePaths::of(&live, MoveId(4));
+        std::fs::create_dir_all(&paths.staged).unwrap();
+        std::fs::write(paths.staged.join("ledger"), b"moved\n").unwrap();
+        let receipt = crate::moves::volume::Receipt {
+            move_id: MoveId(4),
+            epoch: 2,
+            manifest_digest: "sha256:test".into(),
+            size_bytes: None,
+            owner: None,
+        };
+        std::fs::write(&paths.receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let mut guard = MoveGuard::default();
+        let mut first = assigned(vec![0], None);
+        first.moves.incoming = vec![order(4, MovePhase::ActivationAuthorised)];
+        pass_on(dir.path(), &mut guard, &mut first).await;
+        assert_eq!(first.apps[0].ordinals, vec![0], "made live");
+
+        std::fs::write(&paths.receipt, b"{").unwrap();
+        let mut later = assigned(vec![0], None);
+        later.moves.incoming = vec![order(4, MovePhase::Active)];
+        pass_on(dir.path(), &mut guard, &mut later).await;
+        assert_eq!(later.apps[0].ordinals, vec![0], "still placed");
+
+        // A fresh Bun has made nothing live yet (`made_live` is in memory
+        // only): a check that fails there still leaves the replica out, and
+        // the reconciler retires it. #3398 tracks that limit.
+        let mut fresh = MoveGuard::default();
+        let mut after_restart = assigned(vec![0], None);
+        after_restart.moves.incoming = vec![order(4, MovePhase::Active)];
+        pass_on(dir.path(), &mut fresh, &mut after_restart).await;
+        assert!(after_restart.apps.is_empty(), "left out");
+    }
+
     /// One pass of `carry_volumes` on node "b" over `assignments`, with an
     /// agent that knows only `volumes_dir`.
     async fn pass_on(volumes_dir: &Path, guard: &mut MoveGuard, assignments: &mut NodeAssignments) {
@@ -2806,6 +2947,251 @@ mod tests {
         pass_on(dir.path(), &mut guard, &mut source).await;
         assert!(!live.exists(), "the source set its copy aside");
         assert!(!crate::grill::volume::owed_copy_path(&live).exists());
+    }
+
+    /// Review of #3344: a replica that moved a → b, b → a and a → b again
+    /// is live on b from the third move, and b also hears of the second
+    /// (b was its source). If that move's tombstone is gone (an operator
+    /// removed it, or a cold move's expired after a day), labelling the
+    /// source's old copy must not take the live one: the replica came back
+    /// since. Cold moves and failovers alike.
+    #[tokio::test]
+    async fn a_replica_that_came_back_keeps_its_live_copy_from_an_older_move_away() {
+        let cut = |name: &str| crate::standby::StandbyCut {
+            name: name.into(),
+            sequence: 1,
+            taken_at_unix_ms: 1_000,
+            recorded_at_unix_ms: 1_000,
+            epoch: 3,
+            bytes: 1,
+            volume_ids: Default::default(),
+        };
+        for failover in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let live = dir.path().join("default/web/data");
+            std::fs::create_dir_all(&live).unwrap();
+            std::fs::write(live.join("ledger"), b"written after the third move\n").unwrap();
+            // The third move's copy is already live here: its receipt says so.
+            let receipt = crate::moves::volume::Receipt {
+                move_id: MoveId(6),
+                epoch: if failover { 5 } else { 4 },
+                manifest_digest: if failover {
+                    crate::standby::activate::receipt_source("g6-1")
+                } else {
+                    "sha256:test".into()
+                },
+                size_bytes: None,
+                owner: None,
+            };
+            let paths = crate::moves::volume::MovePaths::of(&live, MoveId(6));
+            std::fs::write(&paths.receipt, serde_json::to_vec(&receipt).unwrap()).unwrap();
+
+            let mut away = order(5, MovePhase::Completed);
+            away.replica = web(1);
+            away.epoch = 3;
+            let mut back = order(6, MovePhase::Completed);
+            back.replica = web(1);
+            back.epoch = 4;
+            if failover {
+                away.failover_cut = Some(cut("g5-1"));
+                back.failover_cut = Some(cut("g6-1"));
+            }
+            let mut assignments = assigned(vec![0, 1], None);
+            assignments.moves.outgoing = vec![away];
+            assignments.moves.incoming = vec![back];
+            let mut guard = MoveGuard::default();
+            pass_on(dir.path(), &mut guard, &mut assignments).await;
+
+            assert_eq!(
+                std::fs::read(live.join("ledger")).unwrap(),
+                b"written after the third move\n",
+                "failover {failover}: the live copy stays live"
+            );
+            let set_aside: Vec<_> = std::fs::read_dir(live.parent().unwrap())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains("move-tombstone"))
+                .collect();
+            assert!(set_aside.is_empty(), "failover {failover}: {set_aside:?}");
+        }
+    }
+
+    /// Review of #3344: the caller waits for a pass that carries the app's
+    /// spec. In a pass without it the failover isn't made live (it isn't
+    /// counted as done, and nothing is switched in); the next pass with the
+    /// spec makes the copy live with its size.
+    #[tokio::test]
+    async fn a_failover_waits_for_a_pass_with_the_apps_spec_before_making_its_copy_live() {
+        use crate::standby::copy::{HeldCuts, HeldReceipt, RECEIPT_SCHEMA, ReceivedVolume};
+        let dir = tempfile::tempdir().unwrap();
+        let cuts = HeldCuts::new(dir.path());
+        let held = cuts.path("default", "web", "/data", "g4-2").unwrap();
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("ledger"), b"up to the cut\n").unwrap();
+        cuts.write_receipt(
+            "default",
+            "web",
+            &HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: "g4-2".into(),
+                generation: 4,
+                sequence: 2,
+                taken_at_unix_ms: 2_000,
+                epoch: 2,
+                home: "a".into(),
+                volumes: vec![ReceivedVolume {
+                    volume: "/data".into(),
+                    sha256: String::new(),
+                    bytes: 1,
+                    parent: None,
+                    identity: "vol-a".into(),
+                    owner: None,
+                }],
+            },
+        )
+        .unwrap();
+        let mut failover = order(7, MovePhase::ActivationAuthorised);
+        failover.replica = web(1);
+        failover.peer = Some(crate::meat::NodeId("a".into()));
+        failover.failover_cut = Some(crate::standby::StandbyCut {
+            name: "g4-2".into(),
+            sequence: 2,
+            taken_at_unix_ms: 2_000,
+            recorded_at_unix_ms: 2_000,
+            epoch: 2,
+            bytes: 1,
+            volume_ids: [("/data".to_string(), "vol-a".to_string())].into(),
+        });
+        let live = dir.path().join("default/web/data");
+        let mut guard = MoveGuard::default();
+
+        let mut without = assigned(vec![], None);
+        without.apps.clear();
+        without.moves.incoming = vec![failover.clone()];
+        pass_on(dir.path(), &mut guard, &mut without).await;
+        assert!(!guard.made_live.contains(&MoveId(7)), "it waits");
+        assert!(!live.exists());
+
+        let mut with = assigned(vec![0, 1], None);
+        with.apps[0].spec =
+            toml::from_str("image = \"web:v1\"\n[[volumes]]\npath = \"/data\"\nsize = \"128Mi\"\n")
+                .unwrap();
+        with.moves.incoming = vec![failover];
+        pass_on(dir.path(), &mut guard, &mut with).await;
+        assert!(guard.made_live.contains(&MoveId(7)));
+        assert_eq!(
+            std::fs::read(live.join("ledger")).unwrap(),
+            b"up to the cut\n"
+        );
+        let receipt = crate::moves::volume::read_receipt(
+            &crate::moves::volume::MovePaths::of(&live, MoveId(7)).receipt,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(receipt.size_bytes, Some(128 * 1024 * 1024));
+    }
+
+    /// #3359, review of #3397: as for a switched-in copy, a failover's
+    /// copy made live by an earlier pass keeps its replica through a pass
+    /// whose activation check fails (here, an unreadable receipt and no
+    /// cut left to activate from).
+    #[tokio::test]
+    async fn a_failover_made_live_keeps_its_replica_through_a_pass_whose_check_fails() {
+        use crate::standby::copy::{HeldCuts, HeldReceipt, RECEIPT_SCHEMA, ReceivedVolume};
+        let dir = tempfile::tempdir().unwrap();
+        let cuts = HeldCuts::new(dir.path());
+        let held = cuts.path("default", "web", "/data", "g4-2").unwrap();
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("ledger"), b"up to the cut\n").unwrap();
+        cuts.write_receipt(
+            "default",
+            "web",
+            &HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: "g4-2".into(),
+                generation: 4,
+                sequence: 2,
+                taken_at_unix_ms: 2_000,
+                epoch: 2,
+                home: "a".into(),
+                volumes: vec![ReceivedVolume {
+                    volume: "/data".into(),
+                    sha256: String::new(),
+                    bytes: 1,
+                    parent: None,
+                    identity: "vol-a".into(),
+                    owner: None,
+                }],
+            },
+        )
+        .unwrap();
+        let mut failover = order(7, MovePhase::ActivationAuthorised);
+        failover.replica = web(1);
+        failover.peer = Some(crate::meat::NodeId("a".into()));
+        failover.failover_cut = Some(crate::standby::StandbyCut {
+            name: "g4-2".into(),
+            sequence: 2,
+            taken_at_unix_ms: 2_000,
+            recorded_at_unix_ms: 2_000,
+            epoch: 2,
+            bytes: 1,
+            volume_ids: [("/data".to_string(), "vol-a".to_string())].into(),
+        });
+        let pass = |phase: MovePhase| {
+            let mut assignments = assigned(vec![0, 1], None);
+            assignments.apps[0].spec =
+                toml::from_str("image = \"web:v1\"\n[[volumes]]\npath = \"/data\"\n").unwrap();
+            let mut order = failover.clone();
+            order.phase = phase;
+            assignments.moves.incoming = vec![order];
+            assignments
+        };
+        let live = dir.path().join("default/web/data");
+        let mut guard = MoveGuard::default();
+        let mut first = pass(MovePhase::ActivationAuthorised);
+        pass_on(dir.path(), &mut guard, &mut first).await;
+        assert!(guard.made_live.contains(&MoveId(7)));
+        assert_eq!(first.apps[0].ordinals, vec![0, 1]);
+
+        // The receipt is unreadable and the cut is gone (the standby's
+        // copy pruned): the check can't tell the copy is the cut's.
+        std::fs::write(
+            crate::moves::volume::MovePaths::of(&live, MoveId(7)).receipt,
+            b"{",
+        )
+        .unwrap();
+        std::fs::remove_dir_all(held.parent().unwrap().parent().unwrap()).unwrap();
+        let mut later = pass(MovePhase::Active);
+        pass_on(dir.path(), &mut guard, &mut later).await;
+        assert_eq!(later.apps[0].ordinals, vec![0, 1], "still placed");
+
+        // A fresh Bun made nothing live: the failing check still leaves it
+        // out (#3398).
+        let mut fresh = MoveGuard::default();
+        let mut after_restart = pass(MovePhase::Active);
+        pass_on(dir.path(), &mut fresh, &mut after_restart).await;
+        assert_eq!(after_restart.apps[0].ordinals, vec![0], "left out");
+    }
+
+    /// Found by the `failover-recovery` profile (#2114): a failover's copy
+    /// made live in a pass that didn't carry the app's spec was recorded
+    /// with no size, and every deploy then refused it. The sizes come only
+    /// from a pass that carries the spec; without it the activation waits.
+    #[test]
+    fn a_failover_copy_takes_its_size_only_from_a_pass_that_carries_the_spec() {
+        let mut order = order(7, MovePhase::ActivationAuthorised);
+        order.replica = web(1);
+        let mut assignments = assigned(vec![0, 1], None);
+        assignments.apps[0].spec =
+            toml::from_str("image = \"web:v1\"\n[[volumes]]\npath = \"/data\"\nsize = \"128Mi\"\n")
+                .unwrap();
+        assert_eq!(
+            volume_sizes(&assignments, &order),
+            Some(vec![("/data".to_string(), Some(128 * 1024 * 1024))])
+        );
+        assignments.apps.clear();
+        assert_eq!(volume_sizes(&assignments, &order), None);
     }
 
     fn assigned(ordinals: Vec<u32>, phase: Option<MovePhase>) -> NodeAssignments {

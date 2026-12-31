@@ -35,9 +35,10 @@ pub enum VolumeState {
     Orphaned,
     /// A removal started and didn't finish: run it again.
     Removing,
-    /// The old copy a move set aside on its source (#657): the node removes
-    /// it a day after the move completes, and keeps it while the move didn't
-    /// complete. It may be removed sooner.
+    /// The old copy a move set aside on its source (#657): after a cold
+    /// move the node removes it a day after the move completes, and keeps it
+    /// while the move didn't complete; a failover's is kept until an
+    /// operator removes it (#3353). It may be removed sooner.
     Tombstone,
     /// A cold move or a failover handed the volume to its node and the copy
     /// isn't live yet (#3320): nothing is on disk, and the app doesn't start
@@ -120,7 +121,10 @@ pub fn classify(nodes: Vec<NodeVolumes>, desired: &[DesiredAppEvidence]) -> Vec<
                     ),
                     // Its name is never declared, so it would read as
                     // orphaned; it's the move's safety copy instead.
-                    (_, Some(tombstone)) => (VolumeState::Tombstone, tombstone_note(&tombstone)),
+                    (_, Some(tombstone)) => (
+                        VolumeState::Tombstone,
+                        tombstone_note(&tombstone, volume.tombstone),
+                    ),
                     (VolumeOwnership::Claimed(claim), None) => (
                         VolumeState::InUse,
                         claim.refusal(&volume.namespace, &volume.app, &volume.path),
@@ -180,16 +184,33 @@ fn owed_note(volume: &ManagedVolumeRecord, by: &str) -> String {
     )
 }
 
-/// Why a tombstone is kept and when it goes. Only the node's ledger knows
-/// whether its move completed, so this says both outcomes.
-fn tombstone_note(tombstone: &crate::moves::tombstones::TombstoneName) -> String {
-    format!(
-        "the old copy of {volume} that move {id} set aside on this node; the node removes it \
-         a day after the move completed, and keeps it until you remove it if the move didn't \
-         complete, since it may be the only good copy (`relish move status {id}`)",
-        volume = tombstone.volume,
-        id = tombstone.id
-    )
+/// Why a tombstone is kept and when it goes, by what set it aside
+/// (#3353). `origin` comes from the node's ledger; without it (the node
+/// hasn't read its ledger yet, or lost it) this says every outcome.
+fn tombstone_note(
+    tombstone: &crate::moves::tombstones::TombstoneName,
+    origin: Option<crate::moves::tombstones::TombstoneOrigin>,
+) -> String {
+    use crate::moves::tombstones::TombstoneOrigin;
+    let (volume, id) = (&tombstone.volume, tombstone.id);
+    match origin {
+        Some(TombstoneOrigin::Failover) => format!(
+            "the old copy of {volume} that failover {id} set aside on this node; it's kept until \
+             you remove it with `relish volumes delete`, since it may hold the writes the \
+             failover lost (`relish move status {id}`)"
+        ),
+        Some(TombstoneOrigin::Move) => format!(
+            "the old copy of {volume} that move {id} set aside on this node; the node removes it \
+             a day after the move completed, and keeps it until you remove it if the move didn't \
+             complete, since it may be the only good copy (`relish move status {id}`)"
+        ),
+        None => format!(
+            "the old copy of {volume} that move {id} set aside on this node; after a cold move \
+             the node removes it a day after the move completed, and it keeps it until you \
+             remove it if the move didn't complete or was a failover, since it may be the only \
+             good copy or hold the writes a failover lost (`relish move status {id}`)"
+        ),
+    }
 }
 
 /// Why a copy a move left on its target is there (#3189). Its name is one
@@ -673,6 +694,7 @@ mod tests {
             disk_bytes,
             retiring: false,
             owed_copy: None,
+            tombstone: None,
         }
     }
 
@@ -937,6 +959,47 @@ mod tests {
             &[],
         );
         assert_eq!(rows[0].state, VolumeState::Tombstone);
+    }
+
+    /// #3353: the note says what set the tombstone aside. A failover's is
+    /// kept until someone removes it, since it may hold the writes the
+    /// failover lost; a cold move's goes a day after the move completed;
+    /// one the node's ledger doesn't hold says both.
+    #[test]
+    fn a_tombstone_says_which_kind_of_move_set_it_aside() {
+        use crate::moves::tombstones::TombstoneOrigin;
+        let tombstone = |path: &str, origin| ManagedVolumeRecord {
+            tombstone: origin,
+            ..volume("prod", "db", path, 3 << 30)
+        };
+        let rows = classify(
+            vec![NodeVolumes {
+                node: "node-1".into(),
+                volumes: vec![
+                    volume("prod", "db", "/data", 3 << 30),
+                    tombstone(
+                        "/data.move-tombstone-m4-e1",
+                        Some(TombstoneOrigin::Failover),
+                    ),
+                    tombstone("/data.move-tombstone-m5-e2", Some(TombstoneOrigin::Move)),
+                    tombstone("/data.move-tombstone-m6-e3", None),
+                ],
+            }],
+            &[desired("db", &["/data"], "node-1")],
+        );
+        let failover = &rows[1].reason;
+        assert!(
+            failover.contains("failover m4")
+                && failover.contains("until you remove it")
+                && failover.contains("the writes the failover lost")
+                && !failover.contains("a day after"),
+            "{failover}"
+        );
+        assert!(rows[2].reason.contains("a day after the move completed"));
+        insta::assert_snapshot!(render_volumes(&VolumeListing {
+            volumes: rows,
+            unanswered: Vec::new(),
+        }));
     }
 
     const ACTION: &str = "remove volume /data of prod/web";

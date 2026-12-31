@@ -31,10 +31,10 @@
 # After each release, update the statuses, `since` versions and `release`
 # below (docs/releasing.md, step 10).
 
-release = "0.4.1"
-released = "25 December 2026"
-reviewed = "25 December 2026"
-review = "docs/qualification/2026-12-25-features-review.md"
+release = "0.4.2"
+released = "31 December 2026"
+reviewed = "31 December 2026"
+review = "docs/qualification/2026-12-31-features-review.md"
 
 # GitHub milestone numbers, for the links on planned rows.
 [milestones]
@@ -43,14 +43,15 @@ review = "docs/qualification/2026-12-25-features-review.md"
 "0.4.0" = 13
 "0.4.1" = 7
 "0.4.2" = 22
-"0.4.3" = 18
-"0.4.4" = 20
-"0.4.5" = 21
-"0.5.0" = 14
-"0.6.0" = 23
-"0.7.0" = 24
-"0.7.1" = 25
-"0.8.0" = 26
+"0.4.3" = 41
+"0.4.4" = 42
+"0.4.5" = 43
+"0.4.6" = 20
+"0.4.7" = 18
+"1.1.0" = 23
+"1.2.0" = 24
+"1.2.1" = 25
+"1.3.0" = 26
 "Later" = 9
 
 # --- Getting a cluster -------------------------------------------------------
@@ -330,30 +331,30 @@ name = "Cordon, drain and moving workloads"
 status = "beta"
 since = "0.4.1"
 summary = "`relish cordon`, `drain` and `uncordon` take a node out for maintenance: a drain starts each restartable replica's replacement elsewhere before it stops the old one, and with `--move-volumes` moves apps with a managed volume cold. `relish move` moves one replica to a node you name."
-restrictions = "A drain moves a volume app only with `--move-volumes`, and cold: the replica is stopped for the length of its copy, with nothing copied ahead (#3149). A replica no other node can take (it needs labels only its node has, the others have no room, or they're cordoned) keeps running and holds the drain until its timeout, and `relish drain status` lists it as moving; `relish uncordon` or a placement change ends it (#3218, fixed in 0.4.2). An OS rollout drains each node before its reboot but doesn't move volumes: it reboots them in place (#661). A drain by policy, without the flag, is not built (#659). Daemon copies and host-path apps stay on the node. Keeping memory across a move is planned for VM apps only (0.4.5); container checkpoints by CRIU are in Later (#658). A drain restarted by a new leader logs its node's cordon again (#3206)."
-issues = [658, 659, 661, 3149, 3206, 3218]
+restrictions = "A drain moves a volume app only with `--move-volumes`, and cold: the replica is stopped for the length of its copy, with nothing copied ahead (#3149). A replica no other node can take (it needs labels only its node has, the others have no room, or they're cordoned) keeps running, and `relish drain status` lists it as waiting, with the scheduler's reason, until another node can take it; `relish uncordon` or `relish drain --force` ends the drain. An OS rollout drains each node before its reboot but doesn't move volumes: it reboots them in place (#661). A drain by policy, without the flag, is not built (#659). Daemon copies and host-path apps stay on the node. Keeping memory across a move is planned for VM apps only, after 1.0.0; container checkpoints by CRIU are in Later (#658)."
+issues = [658, 659, 661, 3149]
 docs = ["docs/manual/12_operations.md#taking-a-node-out-of-service"]
-evidence = "Shipped in 0.4.1 (#2106, #656, #657). Unit and property tests of the fencing, three-node cluster tests, and the drain and cold-move exit tests in `make test-cluster` and `make test-linux`. `scripts/release/qualify-drain.sh` on a three-node quickstart cluster (qualification/2026-12-19-drain-exit-test.md). On three Wyse 3040s, on a train build on 24 December 2026, an OS rollout drained each node before its reboot with the replicated app never below its six replicas in any poll, and three cold moves of volume apps lost no acknowledged write (qualification/2026-12-24-wyse-3040-os-rollout-drain.md, 2026-12-24-wyse-3040-cold-moves.md; that run didn't measure \"never two copies\" directly). The release soak has a drain lane from 0.4.1 (scripts/release/soak_features/, drain), on probation: it drains a node of restartable apps, never volume apps. It failed in every soak of the 0.4.1 gate: 1 of 3 drains in the V02 fast tier, 1 of 3 in the jobs fast tier and 2 of 6 in the 8-hour jobs final, each one \"work still moving after 600 s\" with no app below its ready count, which is #3218; the slowest drain that finished took 37, 41 and 46 s (qualification/2026-12-25-v0.4.1-release-closure.md, 'Probation'). The candidate's own fast tiers matched: 3 drains, 1 failed, slowest 40 s, in the V02 fast tier, and 3 drains, 1 failed, slowest 49 s, in the jobs fast tier (qualification/2026-12-25-v0.4.1-sustained-v02-fast.md, 2026-12-25-v0.4.1-jobs-fast.md). Beta, not Ready: the lane failed on probation, #3218 is open, and the feature is new in this release."
+evidence = "Shipped in 0.4.1 (#2106, #656, #657). Unit and property tests of the fencing, three-node cluster tests, and the drain and cold-move exit tests in `make test-cluster` and `make test-linux`. `scripts/release/qualify-drain.sh` on a three-node quickstart cluster (qualification/2026-12-19-drain-exit-test.md). On three Wyse 3040s, on a train build on 24 December 2026, an OS rollout drained each node before its reboot with the replicated app never below its six replicas in any poll, and three cold moves of volume apps lost no acknowledged write (qualification/2026-12-24-wyse-3040-os-rollout-drain.md, 2026-12-24-wyse-3040-cold-moves.md; that run didn't measure \"never two copies\" directly). The release soak has a drain lane from 0.4.1 (scripts/release/soak_features/, drain), on probation: it drains a node of restartable apps, never volume apps. It failed in every soak of the 0.4.1 gate: 1 of 3 drains in the V02 fast tier, 1 of 3 in the jobs fast tier and 2 of 6 in the 8-hour jobs final, each one \"work still moving after 600 s\" with no app below its ready count, which is #3218; the slowest drain that finished took 37, 41 and 46 s (qualification/2026-12-25-v0.4.1-release-closure.md, 'Probation'). The candidate's own fast tiers matched: 3 drains, 1 failed, slowest 40 s, in the V02 fast tier, and 3 drains, 1 failed, slowest 49 s, in the jobs fast tier (qualification/2026-12-25-v0.4.1-sustained-v02-fast.md, 2026-12-25-v0.4.1-jobs-fast.md). In 0.4.2's nightly, with #3218 fixed, the lane failed no drain: 4 of 4 in each fast tier and 8 of 8 in the 8-hour final, slowest 55 s, no app below its ready count (qualification/2026-12-31-v0.4.2-release-closure.md, 'Probation'). Beta: the lane is still on probation, and a drain by policy isn't built."
 
 [[group.feature]]
 name = "What losing a node does to each app"
-status = "planned"
-milestone = "0.4.2"
+status = "beta"
+since = "0.4.2"
 summary = "`relish inspect APP` says what losing each node the app runs on would do: whether it keeps serving, whether the survivors take its replacements, whether its volume was only there, and whether the council keeps its majority. The leader works it out with its own placement pass, the node taken out. `[app.NAME.placement]` takes two goals `relish wtf` checks: `survive_node_loss` and `spread_across` a node label."
-restrictions = "A forecast, not a drill: it counts placed replicas, not healthy ones, and doesn't check where the app's image can be pulled from. Volume apps always wait for their node until standby copies land (#2114). Any member without a fresh report makes the whole answer unknown. No dashboard view yet, and no link to a Smoker drill (#631)."
-issues = [631, 2114]
+restrictions = "A forecast, not a drill: it counts placed replicas, not healthy ones, and doesn't check where the app's image can be pulled from. A volume app with a standby counts on its automatic failover; one without waits for its node. A member without a fresh report makes the answer unknown for the apps it holds. No dashboard view yet, and no link to a Smoker drill (#3342)."
+issues = [3342]
 docs = ["docs/manual/07_diagnostics.md#if-a-node-dies"]
-evidence = "Built on the 0.4.2 train (#631), not released yet. Unit tests of #631's scenarios, a property test against a placement pass rebuilt without the lost node, and a three-node test in `make test-cluster`. No release gate touches it yet."
+evidence = "Shipped in 0.4.2 (#631). Unit tests of #631's scenarios, a property test against a placement pass rebuilt without the lost node, and a three-node test in `make test-cluster`. The soak's `resilience` lane (scripts/release/soak_features/, on probation) loses a node and compares what happened with what the assessment said. In 0.4.2's nightly it was dropped at setup by a fixture asking for less memory than a container needs (#3366); rerun with the fixed harness it judged one node loss in each fast tier: all 32 apps as predicted in the jobs fast tier, and in the V02 fast tier 12 judgements the checker called optimistic, all daemon sets, whose 2 of 3 is their full count with a node down: the checker's error, fixed in the harness, and 0 optimistic on replay (qualification/2026-12-31-v0.4.2-sustained-v02-fast-rerun.md, 2026-12-31-v0.4.2-sustained-jobs-fast-rerun.md, 2026-12-31-v0.4.2-release-closure.md). Beta: new, and the lane is on probation with one rerun's worth of evidence."
 
 [[group.feature]]
 name = "Apps as virtual machines"
 status = "planned"
-milestone = "0.4.4"
+milestone = "0.4.6"
 summary = "`runtime = \"vm\"` runs an app as a Linux VM on Cloud Hypervisor, from the same OCI image."
 restrictions = "Needs KVM on the host."
 issues = [1156, 1158]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.4.4 and 0.4.5; milestone 0.4.4."
+evidence = "Roadmap 0.4.6; milestone 0.4.6."
 
 # --- Batch jobs --------------------------------------------------------------
 
@@ -425,42 +426,42 @@ evidence = "#641 in Later; manual 14 says resident inference workers are a separ
 [[group.feature]]
 name = "GPUs"
 status = "planned"
-milestone = "0.6.0"
+milestone = "1.1.0"
 summary = "Per-device GPU placement for apps and jobs, CDI injection, GPU health and `relish gpus`."
 restrictions = "Today a GPU request above zero is refused."
 issues = [359, 1204, 1205]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.6.0; milestone 0.6.0."
+evidence = "Roadmap 1.1.0; milestone 1.1.0."
 
 [[group.feature]]
 name = "Serving LLMs"
 status = "planned"
-milestone = "0.7.0"
+milestone = "1.2.0"
 summary = "From a model name to an OpenAI-compatible endpoint, with weights in Pickle and inference-aware routing."
 restrictions = ""
 issues = [1221, 1216]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.7.0; milestone 0.7.0."
+evidence = "Roadmap 1.2.0; milestone 1.2.0."
 
 [[group.feature]]
 name = "Multi-node groups"
 status = "planned"
-milestone = "0.8.0"
+milestone = "1.3.0"
 summary = "Multi-node work placed all-or-nothing, with ranks, roles, hot spares and checkpoint-aware restarts."
 restrictions = ""
 issues = [1223]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.8.0; milestone 0.8.0."
+evidence = "Roadmap 1.3.0; milestone 1.3.0."
 
 [[group.feature]]
 name = "Job dependencies, queues and fair share"
 status = "planned"
 milestone = "Later"
-summary = "Jobs that wait for jobs (0.9.0 on the roadmap), and weighted fair-share queues with preemption (0.10.0)."
-restrictions = "Neither has a milestone yet: the maintainer revisits both after 0.8.0 ships. Arbitrary task dependency graphs aren't supported today."
+summary = "Jobs that wait for jobs (Pipelines on the roadmap), and weighted fair-share queues with preemption (Fair share)."
+restrictions = "Neither has a milestone yet: the maintainer revisits both after 1.3.0 ships. Arbitrary task dependency graphs aren't supported today."
 issues = [1238]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "Roadmap 0.9.0 and 0.10.0 ('no milestone yet'); #1238 in Later."
+evidence = "Roadmap 'Pipelines' and 'Fair share' (no milestone yet); #1238 in Later."
 
 # --- Networking and service discovery ----------------------------------------
 
@@ -519,8 +520,8 @@ name = "Host-based HTTP and HTTPS routing"
 status = "ready"
 since = "0.1.0"
 summary = "The built-in ingress routes by host name to an app's instances, and drains connections before an instance stops."
-restrictions = "A node that comes back can answer 404 for a moment, before it has its routes (#3213, seen on the Wyse lab in 0.4.1)."
-issues = [3213]
+restrictions = ""
+issues = []
 docs = ["docs/manual/03_networking.md#ingress", "docs/design/ingress-wrapper.md"]
 evidence = "Every staged install checks the demo app through the ingress (2026-11-07 records); the soak's apps serve through it."
 
@@ -539,20 +540,20 @@ name = "WebSockets and streaming"
 status = "ready"
 since = "0.1.0"
 summary = "WebSocket and streaming responses pass through the ingress."
-restrictions = "Since 0.3.0 a drained WebSocket is closed with code 1001, and its proxy headers match plain HTTP's. In 0.4.1's soaks a few WebSockets dropped with no fault or roll to explain it, 1 to 3 in thousands of echoes per soak (#3221)."
-issues = [3221]
+restrictions = "Since 0.3.0 a drained WebSocket is closed with code 1001, and its proxy headers match plain HTTP's."
+issues = []
 docs = ["docs/manual/03_networking.md#ingress"]
-evidence = "Gate from 0.3.6: scripts/release/soak_features/ingress.py echoes over a WebSocket through the ingress while its backend rolls, and reads podinfo's chunked stream, and a FAIL fails the run. It passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.3.6's candidate (qualification/2026-12-11-v0.3.6-sustained-v02-fast.md, qualification/2026-12-11-v0.3.6-jobs-fast.md and qualification/2026-12-11-v0.3.6-jobs-final.md, 'Feature coverage (gated)'), and the earlier final on 0f2d947a8. In the 0.3.6 final: 39,994 echoes with 0 wrong, 8 of 8 rolls drained with Close 1001 and no slow reconnect, and 319 whole streams with 0 broken. Ready from the 0.3.6 review. In 0.4.1's gate the echo check ran on probation and failed in all five soaks: 0 wrong echoes, but 1 to 3 unexplained drops in each (3 in 44,044 in the 8-hour final), and one rehearsal roll didn't drain cleanly; the stream check and, in the final and the candidate's tiers, every roll passed (#3221, 0.4.2; qualification/2026-12-25-v0.4.1-jobs-final.md). The row stays Ready from the 0.4.1 review, pending the maintainer's call on #3221."
+evidence = "Gate from 0.3.6: scripts/release/soak_features/ingress.py echoes over a WebSocket through the ingress while its backend rolls, and reads podinfo's chunked stream, and a FAIL fails the run. It passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.3.6's candidate (qualification/2026-12-11-v0.3.6-sustained-v02-fast.md, qualification/2026-12-11-v0.3.6-jobs-fast.md and qualification/2026-12-11-v0.3.6-jobs-final.md, 'Feature coverage (gated)'), and the earlier final on 0f2d947a8. In the 0.3.6 final: 39,994 echoes with 0 wrong, 8 of 8 rolls drained with Close 1001 and no slow reconnect, and 319 whole streams with 0 broken. Ready from the 0.3.6 review. In 0.4.1's gate the echo check ran on probation and failed in all five soaks: 0 wrong echoes, but 1 to 3 unexplained drops in each (3 in 44,044 in the 8-hour final), and one rehearsal roll didn't drain cleanly; the stream check and, in the final and the candidate's tiers, every roll passed (qualification/2026-12-25-v0.4.1-jobs-final.md). In 0.4.2's nightly the check passed in all three soaks with no unexplained drop and every roll drained cleanly: 43,853 echoes in the 8-hour final, 0 wrong, 0 unexplained drops, 8 of 8 rolls; the two fast-tier reruns agreed (qualification/2026-12-31-v0.4.2-release-closure.md, the WebSocket drops). Ready."
 
 [[group.feature]]
 name = "ACME certificates"
 status = "planned"
-milestone = "0.4.2"
+milestone = "0.4.3"
 summary = "Certificates obtained and renewed automatically for ingress hosts."
 restrictions = "Shipped in 0.4.0 and tested against Pebble only; the row stays Planned until it renews against Let's Encrypt staging and on the Wyses (#2979)."
 issues = [2979]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "`make test-acme` issues and renews against Pebble in CI (tests/acme_pebble.rs). The maintainer decided (15 December 2026) that #1667 closes with 0.4.0 and the row leaves Planned after #2979, now in milestone 0.4.2."
+evidence = "`make test-acme` issues and renews against Pebble in CI (tests/acme_pebble.rs). The maintainer decided (15 December 2026) that #1667 closes with 0.4.0 and the row leaves Planned after #2979, now in milestone 0.4.3."
 
 [[group.feature]]
 name = "Failover ingress address"
@@ -656,7 +657,7 @@ name = "Agent tokens labelled in audit"
 status = "ready"
 since = "0.2.8"
 summary = "Tokens for AI agents that are read-only by default, short-lived and labelled as agents in the audit log."
-restrictions = "`relish token create --agent` makes one: never admin, a deployer one only proposes and takes leases, and it lives 8 h unless `--ttl` (up to 168 h). From 0.4.1 a person can add `--faults` to a deployer agent token scoped to namespaces: it may then inject and clear workload faults there, under a lease, as the agent, and nothing else. Every audit record carries the principal's kind. A per-token read rate limit and a session id in audit are still to come (#1082, 0.4.2)."
+restrictions = "`relish token create --agent` makes one: never admin, a deployer one only proposes and takes leases, and it lives 8 h unless `--ttl` (up to 168 h). From 0.4.1 a person can add `--faults` to a deployer agent token scoped to namespaces: it may then inject and clear workload faults there, under a lease, as the agent, and nothing else. Every audit record carries the principal's kind. A per-token read rate limit and a session id in audit are still to come (#1082, 0.4.7)."
 issues = [1082]
 docs = ["docs/manual/16_working-with-an-ai-agent.md#a-read-only-token"]
 evidence = "Gate from 0.3.6: the staged install's agent steps (scripts/release/staged/20-agent.sh) make a read-only and a deployer agent token and check their lifetimes, that a write is refused and nothing written, and that the audit log names each refusal as an agent's, and a FAIL fails the install. Every check passed in both of the gate's staged installs (qualification/2026-12-11-v0.3.6-staged-install-apple-silicon.md and -2.md, 'Feature steps') and both of the release build's (qualification/2026-12-12-v0.3.6-release-staged-install-apple-silicon.md and -2.md): 8 checks in each. Ready from the 0.3.6 review."
@@ -728,30 +729,30 @@ name = "Snapshots and scheduled backups"
 status = "ready"
 since = "0.1.0"
 summary = "Instant copy-on-write snapshots of managed volumes, on a schedule, uploaded off the node."
-restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. From 0.4.2 `relish snapshot restore --from` puts an archive back onto any node, Btrfs or not, for an app with one replica that's stopped or whose home is dead. From 0.4.2 `relish snapshot rehearse` restores an app's archives into an isolated scratch copy in a test lease, checks it and removes it, with crash-consistent evidence only (no snapshot hooks, no council-state rehearsals); its copy runs without the app's secrets and with its egress denied, which also keeps it from the cluster's other apps, unless `--allow-egress` on a node without eBPF; host-process apps can't be rehearsed, and no gate lane rehearses yet."
-issues = []
+restrictions = "Btrfs only; other filesystems refuse snapshot commands. Test volumes have no snapshots. From 0.4.2 uploaded archives are sealed with the cluster master key, so a node without one uploads nothing; they leave out extended attributes, ACLs, sockets, FIFOs and device nodes. From 0.4.2 `relish snapshot restore --from` puts an archive back onto any node, Btrfs or not, for an app with one replica that's stopped or whose home is dead. From 0.4.2 `relish snapshot rehearse` restores an app's archives into an isolated scratch copy in a test lease, checks it and removes it, with crash-consistent evidence only (no snapshot hooks, no council-state rehearsals); its copy runs without the app's secrets and with its egress denied, which also keeps it from the cluster's other apps, unless `--allow-egress` on a node without eBPF; host-process apps can't be rehearsed. Shortly after a failover, a restore or rehearsal without `--archive` can pick a cut-off home's stale archive: name the archive (#3367)."
+issues = [3367]
 docs = ["docs/manual/11_images-and-volumes.md#snapshots", "docs/manual/11_images-and-volumes.md#sealed-archives", "docs/manual/11_images-and-volumes.md#restoring-onto-any-node", "docs/manual/11_images-and-volumes.md#rehearsing-a-recovery"]
-evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations), but its guests kept volumes on ext4, which refuses snapshots, so no soak before 0.4.2 made an archive. From 0.4.2 nodes 1 and 3 keep volumes on Btrfs (scripts/release/sustained/node-loss.sh), and the rehearsal lane (scripts/release/soak_features/rehearsal.py, on probation) restores the newest sealed archive of soak-vault from S3 into a leased namespace every fourth cycle and checks it passes, cleans up and starts from a recovery point at most two intervals and five minutes old; no gate has run it yet. Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
+evidence = "The soak schedules snapshots and uploads them to a directory (V02 fast tier, Configuration deviations), but its guests kept volumes on ext4, which refuses snapshots, so no soak before 0.4.2 made an archive. From 0.4.2 nodes 1 and 3 keep volumes on Btrfs (scripts/release/sustained/node-loss.sh), and the rehearsal lane (scripts/release/soak_features/rehearsal.py, on probation) restores the newest sealed archive of soak-vault from S3 into a leased namespace every fourth cycle and checks it passes, cleans up and starts from a recovery point at most two intervals and five minutes old. In 0.4.2's nightly it passed in every soak, 1, 1 and 2 rehearsals, the oldest recovery point 808 s in the 8-hour final (qualification/2026-12-31-v0.4.2-release-closure.md, 'Probation'). The gate's clean-machine restore (scripts/release/qualify-clean-restore.sh) destroyed every VM of a three-node cluster and restored all four apps' volumes from their archives on new ones, each byte for byte, in 12 to 25 s each (qualification/2026-12-31-v0.4.2-clean-restore.md), and on three Wyse 3040s a restore onto another node and a rehearsal passed (qualification/2026-12-30-v0.4.2-exit-test.md). Power cuts: the uploader passed 20 of 20 on Btrfs (23 November 2026); since 0.3.4 an archive at its key that isn't the archive is replaced, never counted."
 
 [[group.feature]]
 name = "Moving volumes between nodes"
 status = "beta"
 since = "0.4.1"
 summary = "A cold move carries an app's managed volume to another node with its replica: `relish move`, or `relish drain --move-volumes`. The target checks every file by SHA-256 before it takes over, and the source keeps its old copy for a day."
-restrictions = "A move is cold: the replica is stopped while its whole volume is copied, with no copy ahead (#3149), so a large volume means a long outage for that replica. It needs node certificates. It carries file contents and modes, not setuid or setgid bits, extended attributes, ACLs or modification times. A target that runs Bun without root can't take a sized volume. A retried import can be cancelled as stalled (#3175), a volume of many tiny files can read as stalled (#3176), and `relish move status` shows no progress while the source hashes (#3178). OS rollouts don't move volumes: they reboot them in place (#661). The image is pulled only after the replica stops (#3142), the manifest's \"still hashing\" loop over mTLS has no cluster test (#3181), and `relish wtf` warns about a moving app's stop without naming the move (#3214)."
-issues = [661, 3142, 3149, 3175, 3176, 3178, 3181, 3214]
+restrictions = "A move is cold: the replica is stopped while its whole volume is copied, with no copy ahead (#3149), so a large volume means a long outage for that replica. It needs node certificates. It carries file contents and modes, not setuid or setgid bits, extended attributes, ACLs or modification times. A target that runs Bun without root can't take a sized volume. OS rollouts don't move volumes: they reboot them in place (#661). The image is pulled only after the replica stops (#3142)."
+issues = [661, 3142, 3149]
 docs = ["docs/manual/11_images-and-volumes.md#volumes", "docs/manual/12_operations.md#moving-a-replica-to-another-node", "docs/manual/08_five-minute-tour.md#move-a-database"]
 evidence = "Shipped in 0.4.1 (#657). A volume of any backend (plain directory, loop-ext4 or a Btrfs quota) travels with its replica, verified per file and crash-tested at every step; the target refuses what it can't enforce before anything stops; the source keeps a tombstone for a day, which `relish volumes delete` removes sooner (#2121); a copy slower than 64 KiB a second is cancelled before the target takes over (#3138). The exit test drains a node with `--move-volumes` under a writer and finds every acknowledged write on the target, on plain directories in `make test-cluster` and on loop-ext4 and Btrfs in `make test-linux`. On three Wyse 3040s, on a train build on 24 December 2026, a 100 MiB-quota Btrfs volume and an unsized one moved in 16 s and 17 s and a drain moved one in 14 s, every ledger intact, the quota checked on the first target (qualification/2026-12-24-wyse-3040-cold-moves.md). Small volumes only: nothing larger than a few hundred kilobytes has moved on hardware, and no gate lane moves a volume: the soak's drain lane leaves volume apps alone, and the cases of `relish test --profile move` run in 0.4.2 (#661). Beta."
 
 [[group.feature]]
 name = "Standby copies of a volume"
-status = "planned"
-milestone = "0.4.2"
+status = "beta"
+since = "0.4.2"
 summary = "`[app.x.standby] max_loss = \"5m\"`: a second node keeps a copy of a one-replica app's managed volumes, no older than the window the app states, and the app fails over onto it when its node dies."
-restrictions = "In progress on the 0.4.2 train: the copy, its visibility and the failover (automatic after two minutes dead, or by an operator's command) are built; the exit test on powered-off hardware and the soak's failover lane are still to come. Btrfs volumes only, one replica, no host paths; asynchronous copies, so a failover loses the writes since the last copy, up to `max_loss`. A failover by hand skips the writer lease's wait, so it's only safe for a home that's powered off. The failure-domain preference waits for #631."
-issues = [2114, 631]
+restrictions = "Btrfs volumes only, one replica, no host paths, no init containers or sidecars; the app runs under a writer lease, so only on a node that kills it if its workload owner dies (rootful runc, or host processes with Bun as root on cgroup v2). Asynchronous copies, so a failover loses the writes since the last copy, up to `max_loss`; it starts at least about two minutes after the node dies. A failover by hand (`relish volumes failover`) skips the writer lease's wait, so it's only safe for a home that's powered off. Every council recovery stops every app with a standby for about 80 s. It doesn't yet prefer a node in another failure domain. Known issues: a placement poll gap can restart a fresh start (#3359), a new leader can advise a manual failover it then does itself (#3363), `relish wtf` can report `standby_stale` for minutes after a failover (#3364), and two journal lines end with an issue number (#3362)."
+issues = [3359, 3362, 3363, 3364]
 docs = ["docs/manual/11_images-and-volumes.md#standby-copies", "docs/manual/12_operations.md#failing-over-onto-a-standby"]
-evidence = "Not shipped. On the 0.4.2 train the spec, the council record, the leader's placement, the copy and the failover entry are unit- and property-tested; spike F1's writer-lease model runs the product's failover pieces, including writes whose outcome the leader never learns and leaders lost mid-commit, and holds one writer throughout; the activation of a received cut runs on real Btrfs in `make test-linux`. No hardware has failed over yet."
+evidence = "Shipped in 0.4.2 (#2114). The spec, the council record, the leader's placement, the copy and the failover are unit- and property-tested; spike F1's writer-lease model holds one writer through writes whose outcome the leader never learns and leaders lost mid-commit; the activation of a received cut runs on real Btrfs in `make test-linux`. The failover-recovery profile (scripts/release/qualify-failover-recovery.sh: twelve scenarios of crashed Buns, a leader change, the home back mid-failover, zombie homes and a late grant) passed 12 of 12 on the release build on the Mac and on Linux, never two writers (qualification/2026-12-31-v0.4.2-failover-recovery-mac.md, 2026-12-31-v0.4.2-failover-recovery-linux.md). The exit test on three Wyse 3040s passed: with the home's power lead pulled, a PostgreSQL served again from its standby 159 s later, having lost about 135 s of writes against a `max_loss` of 5 minutes, and a home cut off by its network cable stopped its own apps 43 s later, with no overlap (qualification/2026-12-30-v0.4.2-exit-test.md). In the soak, on probation, `standby_stale` fired and cleared in every soak, and six failovers across the three nightly soaks never had a second writer; one in the V02 fast tier served again after 301 s against its 300 s bound (qualification/2026-12-31-v0.4.2-release-closure.md, 'Probation'). Beta: new in this release, its soak lanes are on probation, and four known issues ship with it."
 
 # --- Registry and images -----------------------------------------------------
 
@@ -850,7 +851,7 @@ name = "Alerts and webhooks"
 status = "beta"
 since = "0.1.0"
 summary = "Four built-in rules on CPU, memory and disk, plus a critical alert for every failed job run, delivered to webhooks, optionally HMAC-signed."
-restrictions = "You can't define your own alert rules yet (#1773, planned for 0.4.2)."
+restrictions = "You can't define your own alert rules yet (#1773, planned for 0.4.7)."
 issues = [1773]
 docs = ["docs/manual/04_observability.md#alerts"]
 evidence = "Manual 04 'Alerts': 'You can't define your own rules yet.' Job failure alerts since 0.2.0. Gate from 0.3.6, on probation: scripts/release/soak_features/observe.py. In 0.3.6's 8-hour final 1,355 deliveries were all signed and verified and 112 metric alerts all resolved, but 1 of 45 failed runs of soak-observe-fail was never alerted (qualification/2026-12-11-v0.3.6-jobs-final.md), so the row stayed Beta. Every 0.4.0 soak passed it (in the 8-hour final 1,423 deliveries all verified, 46 of 46 failed runs alerted, slowest 2 s, and 116 firings all resolved; qualification/2026-12-17-v0.4.0-jobs-final.md). It stays Beta from the 0.4.0 review, which needs one clean release before moving a row that failed, and you still can't define your own rules. The README's 'Alert rules evaluate in the agent' and the 'Prometheus, Alertmanager' row of 'What you don't install' read as if you could define your own."
@@ -879,12 +880,12 @@ evidence = "F06 #364 in Later."
 [[group.feature]]
 name = "OpenTelemetry export"
 status = "planned"
-milestone = "0.4.2"
+milestone = "0.4.7"
 summary = "Metrics, logs and agent actions exported over OpenTelemetry."
 restrictions = ""
 issues = [1091]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "#1091 in 0.4.2."
+evidence = "#1091 in 0.4.7."
 
 # --- GitOps ------------------------------------------------------------------
 
@@ -943,8 +944,8 @@ name = "OS updates"
 status = "beta"
 since = "0.3.0"
 summary = "Signed A/B updates of the appliance OS, rolled across the cluster by `relish os`, workers first and the leader last."
-restrictions = "It updates the appliance OS, and the appliance is itself Alpha (see Bare metal in an hour). Up to 0.4.0 the rollout moves a node's workloads itself, break before make, so an app can run short of replicas while a node reboots. From 0.4.1 it drains each node through `relish drain`'s planner first, surge before stop, and pauses naming what's left if a drain takes over 30 minutes (#661). A volume app still waits on its node through the reboot: an OS rollout doesn't move volumes. A stalled download fails a node's staging, but that hasn't been shown on the hardware yet (#2625). From 0.4.2 the timeline reads a rollout's steps from its record in the council, so its reboots no longer lose them. Known in 0.4.1: `relish nodes` can show a node the rollout still holds as uncordoned for a few seconds (#3215), and `relish os resume --skip-drain` outlives the drain it was for (#3197)."
-issues = [661, 2625, 3197, 3215]
+restrictions = "It updates the appliance OS, and the appliance is itself Alpha (see Bare metal in an hour). Up to 0.4.0 the rollout moves a node's workloads itself, break before make, so an app can run short of replicas while a node reboots. From 0.4.1 it drains each node through `relish drain`'s planner first, surge before stop, and pauses naming what's left if a drain takes over 30 minutes (#661). A volume app still waits on its node through the reboot: an OS rollout doesn't move volumes. A stalled download fails a node's staging, but that hasn't been shown on the hardware yet (#2625). From 0.4.2 the timeline reads a rollout's steps from its record in the council, so its reboots no longer lose them."
+issues = [661, 2625]
 docs = ["docs/manual/17_appliance.md#updating-the-os"]
 evidence = "Shipped in 0.3.0 (#406). Since 0.3.1 node shutdown runs each app's `pre_stop` and stop grace (#2118), and a rollout keeps host-path apps with their data and shows its cordons (#2119, #2120). CI updates a QEMU appliance cluster and falls back from a broken update on every image change, and a train's gate PR into main waits for it (#2484); the release soaks don't cover it. On three Wyse 3040s a cluster OS update finished on 0.3.2 (Phase 3) and on 0.3.5's wave 8a build (Phase 5: 2026.49.395 to .396 in about 10 minutes, quorum 3 of 3 throughout), after #2602 let a node be offered a version whose tries ran out (qualification/2026-11-20-wyse-3040.md). Since 0.3.5 `relish os upgrade` refuses an image with other cluster formats (#2566). On a 0.4.1 train build, on 24 December 2026, a rollout drained three Wyse 3040s before each reboot (2026.52.859 to .860 in 628 s, the six-replica app never below six ready in any poll, the volume app not ready for about 147 s while its node rebooted; qualification/2026-12-24-wyse-3040-os-rollout-drain.md). Beta from the 0.3.5 review."
 
@@ -989,10 +990,10 @@ name = "Recovering a lost council"
 status = "beta"
 since = "0.1.0"
 summary = "`relish council recover` rebuilds the council from a stopped voter's data or a sealed backup, and fences the old voters if they return. From 0.4.2 a recovery identity, signed offline with the root CA backup (`relish council recovery-identity`), lets it start the cluster on a new machine when every machine was lost."
-restrictions = "Writes after the last backup are lost. The gate loses quorum and turns every node off, but never runs `council recover`."
+restrictions = "Writes after the last backup are lost. A recovered council grants no writer lease for 80 s, so every app with a standby stops for about that long. The soak loses quorum and turns every node off, but never runs `council recover`."
 issues = []
 docs = ["docs/manual/12_operations.md#backing-up-the-council"]
-evidence = "Hardened in 0.1.3 and 0.1.5 (roadmap). Gate specials are quorum-loss, all-off and graceful-stop (V02 fast tier), not recovery."
+evidence = "Hardened in 0.1.3 and 0.1.5 (roadmap). Gate specials are quorum-loss, all-off and graceful-stop (V02 fast tier), not recovery. From 0.4.2 the gate's clean-machine restore rebuilds a three-node cluster on new VMs with `relish council recover --from` its newest backup in the object store, and it passed on the release build (qualification/2026-12-31-v0.4.2-clean-restore.md)."
 
 [[group.feature]]
 name = "Retiring a dead node"
@@ -1161,7 +1162,7 @@ name = "Agent changes as proposals you can undo"
 status = "beta"
 since = "0.2.8"
 summary = "An agent's change becomes a reviewable proposal with guardrails and undo, and agents take leases so they don't collide."
-restrictions = "An agent token proposes apply, scale, rollback, stop, delete, restart, cancel-deploy and clear-fault; a person approves on the CLI or the dashboard, or a policy does for a change that can be undone exactly. New in 0.2.8, so its shape may still change. The exit test for agent mutations is still to come (#2116, 0.4.2)."
+restrictions = "An agent token proposes apply, scale, rollback, stop, delete, restart, cancel-deploy and clear-fault; a person approves on the CLI or the dashboard, or a policy does for a change that can be undone exactly. New in 0.2.8, so its shape may still change. The exit test for agent mutations is still to come (#2116, in Later)."
 issues = [2116]
 docs = ["docs/manual/16_working-with-an-ai-agent.md#proposing-a-change", "docs/manual/16_working-with-an-ai-agent.md#taking-turns-leases"]
 evidence = "Tested by `an_agent_proposes_a_person_approves_and_undo_puts_it_back` (src/bun/api/proposal_tests.rs) and `a_proposal_applied_before_a_leader_change_is_undone_on_the_new_leader` (tests/cluster_failover.rs), the gym's proposal scenarios (local-model record of 10 November 2026) and the five-minute tour's propose, approve and undo step (scripts/demo/tour.sh). From 0.3.6 the staged install proposes, approves and undoes a scale and checks the audit (scripts/release/staged/20-agent.sh): 11 checks passed in all four of 0.3.6's installs (qualification/2026-12-12-v0.3.6-release-staged-install-apple-silicon.md). Ready still needs the agent-mutation exit test (#2116)."
@@ -1171,7 +1172,7 @@ name = "Incident timeline and decision provenance"
 status = "ready"
 since = "0.2.8"
 summary = "Ask the cluster why it did something, with one merged timeline of an incident."
-restrictions = "The `/v1/timeline` endpoint, GitOps and log events are #1084 in 0.4.2."
+restrictions = "The `/v1/timeline` endpoint, GitOps and log events are #1084 in 0.4.7."
 issues = [1084]
 docs = ["docs/manual/07_diagnostics.md#relish-timeline-what-changed-and-why-did-it-do-that"]
 evidence = "Gate from 0.3.6: the staged install's agent steps (scripts/release/staged/20-agent.sh) check that a proposal, its approval, a kill, the restart and its rule are in the timeline's window, and a FAIL fails the install. Every check passed in both of the gate's staged installs (qualification/2026-12-11-v0.3.6-staged-install-apple-silicon.md and -2.md, 'Feature steps') and both of the release build's (qualification/2026-12-12-v0.3.6-release-staged-install-apple-silicon.md and -2.md): 1 check in each. Ready from the 0.3.6 review."
@@ -1179,12 +1180,12 @@ evidence = "Gate from 0.3.6: the staged install's agent steps (scripts/release/s
 [[group.feature]]
 name = "Remote MCP endpoint in bun"
 status = "planned"
-milestone = "0.4.2"
+milestone = "0.4.7"
 summary = "MCP over streamable HTTP, served by the cluster itself."
 restrictions = ""
 issues = [1092]
 docs = ["docs/roadmap.md#releases-after-010"]
-evidence = "#1092 in 0.4.2."
+evidence = "#1092 in 0.4.7."
 
 # --- Extension points --------------------------------------------------------
 
@@ -1218,9 +1219,9 @@ status = "beta"
 since = "0.2.4"
 summary = "A controller is an ordinary app with a namespace-scoped token that reads the API and event stream and claims the apps it manages with an `owner`."
 restrictions = "Before 1.0, any release may change the JSON shapes it reads and writes."
-issues = [3220]
+issues = []
 docs = ["docs/manual/15_writing-a-controller.md", "docs/manual/15_writing-a-controller.md#how-stable-is-this"]
-evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster (#1322). From 0.4.1 the soak runs a host `script` controller with a scoped token (scripts/release/soak_controller.py, soak_features/controller.py, on probation): soak-owned must follow its count within 120 s, an apply without the owner must be skipped, and its event stream must be open again within 120 s of every leader kill. In the 0.4.1 gate the first two passed in every soak (in the 8-hour final, 8 of 8 count changes, slowest 10 s, and 3 of 3 applies skipped); the event stream check passed in the final, 16 of 16 leader kills, and failed on probation in all four fast tiers, open in time after 4, 5, 7 and 5 of 8 kills (#3220; qualification/2026-12-25-v0.4.1-jobs-final.md and qualification/2026-12-25-v0.4.1-release-closure.md). Beta from the 0.4.1 review."
+evidence = "Shapes pinned by snapshot tests (manual 15 'How stable is this?'); 0.2.4 exit test #1126. Since 0.3.3 a controller reads one app's spec back, redacted (`GET /v1/apps/{app}/{namespace}/spec`), and a scoped token sees its own events on a busy cluster (#1322). From 0.4.1 the soak runs a host `script` controller with a scoped token (scripts/release/soak_controller.py, soak_features/controller.py, on probation): soak-owned must follow its count within 120 s, an apply without the owner must be skipped, and its event stream must be open again within 120 s of every leader kill. In the 0.4.1 gate the first two passed in every soak (in the 8-hour final, 8 of 8 count changes, slowest 10 s, and 3 of 3 applies skipped); the event stream check passed in the final, 16 of 16 leader kills, and failed on probation in all four fast tiers, open in time after 4, 5, 7 and 5 of 8 kills (qualification/2026-12-25-v0.4.1-jobs-final.md and qualification/2026-12-25-v0.4.1-release-closure.md). 0.4.2 ends a node's feed after 45 s of silence and opens it again, and in its nightly the stream was back within 120 s after every leader kill, 4 of 4 in each fast tier and 8 of 8 in the final (qualification/2026-12-31-v0.4.2-release-closure.md, 'Probation'). Beta: the lane is on probation."
 
 [[group.feature]]
 name = "Wasm extension modules"

@@ -244,6 +244,16 @@ impl BunProcess {
 impl Drop for BunProcess {
     fn drop(&mut self) {
         self.stop();
+        // A test that failed against a running Bun (a 503 from a command,
+        // say) leaves the reason in Bun's log, and the log lives in the
+        // test's temporary directory, which goes with it (#3296).
+        if std::thread::panicking() {
+            eprintln!(
+                "bun log ({}):\n{}",
+                self.log_path.display(),
+                bun_log_diagnostic(&self.log_path)
+            );
+        }
         // A Bun that stopped cleanly retired its owners, and this finds
         // nothing. One the test killed, or that crashed, left them running
         // for good, each in a process group of its own beyond any group

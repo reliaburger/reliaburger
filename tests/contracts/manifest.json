@@ -4625,6 +4625,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_snapshot_of_an_app_leaves_its_tombstones_out",
+          "binary": "reliaburger",
+          "test": "grill::snapshot::tests::btrfs_snapshot_of_an_app_leaves_its_tombstones_out",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/snapshot.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-grill-snapshot-tests-btrfs_restore_recovers_from_a_crash_at_every_step",
           "binary": "reliaburger",
           "test": "grill::snapshot::tests::btrfs_restore_recovers_from_a_crash_at_every_step",
@@ -4661,6 +4672,17 @@
           "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_archive_round_trip_keeps_modes",
           "binary": "reliaburger",
           "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
           "requires": [
             "linux-root-storage"
           ],
@@ -6334,6 +6356,50 @@
           "id": "issue-3269-reliaburger-grill-runc-tests-runc_container_under_a_writer_lease_dies_with_its_owner",
           "binary": "reliaburger",
           "test": "grill::runc::tests::runc_container_under_a_writer_lease_dies_with_its_owner",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3347-reliaburger-grill-runc-tests-runc_exec_into_a_leased_container_runs",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_exec_into_a_leased_container_runs",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3347-reliaburger-grill-runc-tests-runc_exec_into_a_leased_container_dies_with_its_owner",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_exec_into_a_leased_container_dies_with_its_owner",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3352-reliaburger-grill-runc-tests-runc_lease_revoked_as_the_container_started_stops_it",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_lease_revoked_as_the_container_started_stops_it",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/grill/runc.rs"
+          ]
+        },
+        {
+          "id": "issue-3352-reliaburger-grill-runc-tests-runc_lease_push_with_no_running_launcher_is_no_lease_holder",
+          "binary": "reliaburger",
+          "test": "grill::runc::tests::runc_lease_push_with_no_running_launcher_is_no_lease_holder",
           "requires": [
             "linux-root-storage"
           ],
@@ -10786,6 +10852,21 @@
             "src/grill/exec_stream.rs",
             "src/grill/process_owner/exec.rs",
             "src/grill/runc/owned.rs"
+          ]
+        },
+        {
+          "id": "interactive-exec-runc_exec_with_tty_starts_at_the_asked_size",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_with_tty_starts_at_the_asked_size",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs",
+            "src/grill/bundle.rs"
           ]
         },
         {

@@ -181,9 +181,13 @@ class FastLookupPreflight(unittest.TestCase):
 OWN_FILES = {"no_lookup_http.py", "test_no_lookup_http.py"}
 
 # Where the repository starts HTTP servers: scripts, the image's tests, the
-# Makefile and the workflows. no_lookup_http.py is the one place that makes
-# them from the standard library's.
-SCANNED = ["scripts", "image/tests", "Makefile", ".github/workflows"]
+# lab's scripts, the Makefile and the workflows. no_lookup_http.py is the one
+# place that makes them from the standard library's (the lab's stall server,
+# run with `python3 -I`, binds as it does).
+SCANNED = ["scripts", "image/tests", "image/lab", "Makefile", ".github/workflows"]
+# The lab VM's cloud-init serves files from the Ubuntu guest's own python3,
+# not the Mac's, and has no copy of the repository to import from.
+EXEMPT = {"image/lab/seed/user-data.in"}
 FORBIDDEN = [
     (re.compile(r"-m\s+http\.server|\"-m\",\s*\"http\.server\""), "`python3 -m http.server`"),
     (re.compile(r"(?<!no_lookup_http\.)\b(?:http\.server\.)?(?:Threading)?HTTPServer\s*\("),
@@ -198,7 +202,8 @@ class NoServerLooksUpItsName(unittest.TestCase):
             path = ROOT / name
             files = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
             for file in files:
-                if file.suffix not in {"", ".py", ".sh", ".yml", ".yaml", ".in"} or file.name in OWN_FILES:
+                if file.suffix not in {"", ".py", ".sh", ".yml", ".yaml", ".in"} or file.name in OWN_FILES \
+                        or str(file.relative_to(ROOT)) in EXEMPT:
                     continue
                 try:
                     text = file.read_text()

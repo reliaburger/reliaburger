@@ -208,6 +208,16 @@ class WorkflowAdapter(unittest.TestCase):
         verified = self.aggregate()
         self.assertEqual(set(verified), {('portable-linux', 'linux'), ('optimized-cron', 'linux')})
 
+    def test_a_train_pull_request_qualifies_without_its_skipped_macos_job(self):
+        # select-jobs.sh never gives a PR into a train portable macOS without
+        # the macos label, so its skipped job and missing envelope must pass.
+        self.needs['changes']['outputs']['macos'] = 'false'
+        self.needs['macos']['result'] = 'skipped'
+        for shard in (1, 2, 3):
+            shutil.rmtree(self.incoming / ('contract-darwin-portable-darwin-' + str(shard)))
+        verified = self.aggregate(head_ref='0-4-2/feature', base_ref='release-0-4-2')
+        self.assertEqual(set(verified), {('portable-linux', 'linux'), ('optimized-cron', 'linux')})
+
     def test_a_light_run_still_refuses_a_failed_selected_owner(self):
         self.needs['changes']['outputs']['macos'] = 'false'
         self.needs['contract-boundaries']['result'] = 'failure'

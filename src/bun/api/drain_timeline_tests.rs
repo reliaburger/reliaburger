@@ -232,6 +232,7 @@ impl Leader {
             reports: Default::default(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: Default::default(),
             readiness: Default::default(),
         };

@@ -1032,8 +1032,9 @@ enum Command {
         /// Start the drain and return without following it.
         #[arg(long)]
         no_wait: bool,
+        // Cold volume moves are #657.
         /// Move apps with a managed volume cold: each stops, its volume
-        /// travels to another node, and it starts there (#657). Without it
+        /// travels to another node, and it starts there. Without it
         /// they block the drain. A host path still blocks it.
         #[arg(long)]
         move_volumes: bool,
@@ -2914,7 +2915,8 @@ enum SnapshotAction {
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
         /// Snapshot one volume (container mount path, e.g. /data);
-        /// omitted = every provisioned volume.
+        /// omitted = every volume of the app (never a copy a move kept
+        /// aside, such as a tombstone).
         #[arg(long)]
         volume: Option<String>,
         /// Custom snapshot name (default: unix-seconds timestamp).
@@ -3081,7 +3083,8 @@ enum FaultAction {
         #[command(flatten)]
         targeting: reliaburger::relish::fault::FaultTargeting,
     },
-    /// Throttle bandwidth to a service (not implemented yet: Bun refuses it, #366).
+    // Bandwidth faults are #366.
+    /// Throttle bandwidth to a service (not implemented yet: Bun refuses it).
     Bandwidth {
         /// Target service name.
         target: String,
@@ -9699,6 +9702,13 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn no_help_text_cites_an_issue() {
+        use clap::CommandFactory;
+        let found = reliaburger::relish::command_reference::issue_citations(&mut Cli::command());
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
     #[test]

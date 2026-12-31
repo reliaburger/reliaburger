@@ -148,22 +148,27 @@ pub struct ContextData {
     pub warnings: Vec<FindingLine>,
     /// Checks whose evidence couldn't be read. Unknown is never OK.
     pub unknown: Vec<UnknownLine>,
-    /// Request rate beside p50 and p99 per app, busiest first (#2849).
+    // #2849.
+    /// Request rate beside p50 and p99 per app, busiest first.
     pub latency: Section<LatencyLine>,
     /// Smoker faults injected now, with who injected them: what you see
     /// may be a drill.
     pub faults: FaultList,
-    /// Leases held now (#1686).
+    // #1686.
+    /// Leases held now.
     pub leases: Section<LeaseLine>,
-    /// Open proposals (#1682), newest first.
+    // #1682.
+    /// Open proposals, newest first.
     pub proposals: Section<ProposalLine>,
     /// The newest cluster events, newest first.
     pub timeline: Section<TimelineEntry>,
-    /// What was redacted in the events (#2810).
+    // #2810.
+    /// What was redacted in the events.
     pub redactions: RedactionSummary,
 }
 
-/// What a context adds up to, so a model knows when it has enough (#2828).
+// #2828.
+/// What a context adds up to, so a model knows when it has enough.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Brief {
     /// Every app that isn't running, and why, then how many others run: an
@@ -177,10 +182,11 @@ pub struct Brief {
     pub causes: Option<String>,
 }
 
+// #2828.
 /// `relish status`'s screen: the verdict, one line per section of the
 /// cluster summary (with `wtf`'s counts as the last), and the apps section
 /// the worst apps come from. The rest of the summary says what the lines
-/// say, so it stays in `relish status -o json` (#2828).
+/// say, so it stays in `relish status -o json`.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct StatusView {
     /// `healthy`, `degraded` or `down`, as `relish status` says it.
@@ -270,8 +276,8 @@ pub struct FaultLine {
     pub kind: String,
     /// What it targets, and the nodes it's on.
     pub target: String,
-    /// Every node the fault is on; `relish fault clear ID` clears them all
-    /// (#2876).
+    // #2876.
+    /// Every node the fault is on; `relish fault clear ID` clears them all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<String>,
     /// The target app's namespace; left out for a node fault.
@@ -385,7 +391,8 @@ pub struct FindingLine {
     pub title: String,
     /// What it's about.
     pub resource: String,
-    /// The finding causing this one; start there (#2809).
+    // #2809.
+    /// The finding causing this one; start there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<WtfCause>,
     /// The nodes it's on: the node itself, or where the app's replicas are
@@ -404,7 +411,8 @@ pub struct FindingLine {
     pub detail: Option<String>,
 }
 
-/// An app's last complete minute, from its latency histogram (#2849).
+// #2849.
+/// An app's last complete minute, from its latency histogram.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LatencyLine {
     /// The app.

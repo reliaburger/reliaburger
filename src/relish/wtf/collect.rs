@@ -2619,6 +2619,7 @@ mod tests {
             disk_bytes: 4096,
             retiring: false,
             owed_copy: None,
+            tombstone: None,
         };
         let node = |name: &str, volumes| NodeCollection {
             node_id: name.to_string(),

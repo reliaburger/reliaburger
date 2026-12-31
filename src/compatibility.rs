@@ -716,6 +716,11 @@ pub struct Compatibility {
 /// meanwhile (node state). `ManagedVolumeRecord::owed_copy`, left out when
 /// unset, in `GET /v1/volumes`. An older node doesn't know the file; the
 /// release's bumps keep it out.
+/// What set a tombstone aside (#3353): the tombstone ledger's entries gain
+/// `failover`, defaulted and left out when false (node state, schema 1
+/// still), and `ManagedVolumeRecord` gains `tombstone` (`move` or
+/// `failover`), left out when unset, in `GET /v1/volumes`. The release's
+/// bumps cover both.
 ///
 /// Sealed volume archives (#2115): archive manifest schema 2 and the
 /// sealed archive envelope live in the object store, not in the wire or

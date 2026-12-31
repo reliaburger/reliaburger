@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The hardware lab's file server, which can stall mid-file (#2625).
 
-Serves a directory like `python3 -m http.server`. While the file STALL_FLAG
+Serves a directory as http.server's file handler does. While the file STALL_FLAG
 exists, a GET for an OS update payload (`*.usr.*.raw.zst`) sends the full
 Content-Length header and the first STALL_AFTER bytes, then holds the
 connection open sending nothing for STALL_SECS. That is the case #2418's
@@ -21,6 +21,7 @@ import functools
 import http.server
 import os
 import re
+import socketserver
 import sys
 import time
 
@@ -64,6 +65,26 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.close_connection = True
 
 
+class Server(http.server.ThreadingHTTPServer):
+    """`ThreadingHTTPServer` without the reverse lookup of its own address.
+
+    HTTPServer's own server_bind asks socket.getfqdn for that name before it
+    listens, and one Python on the Studio took 35 s over the lookup (#3051).
+    run-lab.sh starts this file with `python3 -I`, so it can't import
+    scripts/release/no_lookup_http.py, and binds as that module does."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+def make_server(directory, bind, port):
+    """A server for DIRECTORY on BIND:PORT, bound and listening."""
+    return Server((bind, port), functools.partial(Handler, directory=directory))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
@@ -76,7 +97,7 @@ def main():
     d = os.path.abspath(a.dir)
     Handler.stall_after, Handler.stall_secs = a.stall_after, a.stall_secs
     Handler.flag = a.flag or os.path.join(os.path.dirname(d), "stall.on")
-    srv = http.server.ThreadingHTTPServer((a.bind, a.port), functools.partial(Handler, directory=d))
+    srv = make_server(d, a.bind, a.port)
     print(f"serving {d} on {a.bind}:{a.port}; stalls after {a.stall_after} bytes while {Handler.flag} exists", flush=True)
     srv.serve_forever()
 

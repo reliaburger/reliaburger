@@ -110,8 +110,25 @@ impl Cluster {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: self.now_unix_ms,
+            fencing: &fencing_of(&self.cache),
         })
     }
+}
+
+/// What the leader's reports would say of the fencing of each node in
+/// `cache`: what its capabilities say. A node not in it hasn't reported.
+fn fencing_of(cache: &ClusterStateCache) -> crate::standby::failover::FencingMap {
+    cache
+        .nodes()
+        .map(|node| {
+            (
+                node.node_id.clone(),
+                crate::standby::failover::TargetFencing::from_report(Some(
+                    node.capabilities.writer_lease,
+                )),
+            )
+        })
+        .collect()
 }
 
 fn app<'a>(assessment: &'a Assessment, name: &str) -> &'a AppAssessment {
@@ -449,6 +466,7 @@ fn stale_evidence_makes_the_whole_assessment_unknown() {
         stale: vec!["n3 is suspect".into()],
         abandoned: &|| false,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     let unknown = assessment.unknown.unwrap();
     assert!(unknown.contains("n3 is suspect"), "{unknown}");
@@ -504,19 +522,54 @@ fn an_assessment_reads_back_from_json() {
 
 /// The review of #3254: gossip reaps a dead node after a minute while the
 /// council can still place a replica there. Such a replica may not run, so
-/// "if n1 dies" can't count n2's as serving: the assessment is unknown, and
-/// names n2.
+/// "if n1 dies" can't count n2's as serving: web is unknown, and names n2.
+/// That says nothing about an app with no replica there (#3258): api still
+/// gets a definite answer.
 #[test]
-fn a_replica_on_a_reaped_node_makes_the_assessment_unknown() {
+fn a_replica_on_a_reaped_node_makes_only_its_app_unknown() {
     let mut cluster = Cluster::new(vec![node("n1", 4000, &[]), node("n3", 4000, &[])]);
     cluster.run("web", with_goals(spec(500, 2), true, None), &["n1", "n2"]);
+    cluster.run("api", with_goals(spec(500, 2), true, None), &["n1", "n3"]);
     let assessment = cluster.assess();
-    let unknown = assessment.unknown.expect("unknown, not a guess");
+    assert_eq!(assessment.unknown, None);
+
+    let web = app(&assessment, "web");
+    let unknown = web.unknown.as_deref().expect("unknown, not a guess");
     assert!(
-        unknown.contains("n2 holds a replica of web but sent no fresh report"),
+        unknown.contains("n2 holds a replica but sent no fresh report"),
         "{unknown}"
     );
-    assert!(assessment.apps.is_empty());
+    assert!(web.losses.is_empty(), "{web:#?}");
+    assert!(!web.keeps_serving_after_any_node());
+    assert_eq!(
+        web.goals[0].verdict,
+        Verdict::Unknown {
+            reason: unknown.to_string()
+        }
+    );
+
+    let api = app(&assessment, "api");
+    assert_eq!(api.unknown, None);
+    assert_eq!(api.goals[0].verdict, Verdict::Met);
+    assert_eq!(
+        on_node(api, "n1").replacement,
+        Replacement::Restored {
+            onto: vec!["n3".into()]
+        }
+    );
+}
+
+/// Two reaped nodes under one app are named together.
+#[test]
+fn an_app_on_two_reaped_nodes_names_both() {
+    let mut cluster = Cluster::new(vec![node("n1", 4000, &[])]);
+    cluster.run("web", spec(500, 3), &["n1", "n2", "n4"]);
+    let assessment = cluster.assess();
+    let unknown = app(&assessment, "web").unknown.clone().unwrap();
+    assert!(
+        unknown.contains("n2, n4 hold replicas but sent no fresh report"),
+        "{unknown}"
+    );
 }
 
 /// A replica a move in flight holds stays where the move has it (#657), so
@@ -839,6 +892,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
             voters: BTreeSet::new(),
             stale: Vec::new(),
             now_unix_ms: NOW_MS,
+            fencing: fencing_of(&cluster.cache),
         },
     )
     .await;
@@ -864,6 +918,7 @@ async fn an_assessment_nobody_waits_for_stops_early() {
         stale: Vec::new(),
         abandoned: &|| true,
         now_unix_ms: NOW_MS,
+        fencing: &fencing_of(&cluster.cache),
     });
     assert!(stopped.apps.is_empty());
     assert_eq!(
@@ -1051,6 +1106,37 @@ fn a_settled_standby_brings_the_app_back_when_its_home_dies() {
     );
 }
 
+/// #3258 with #3305: a standby-protected app whose home gossip has reaped
+/// is unknown on its own, like any app stranded there. Whether it still
+/// runs is what nobody knows, so the assessment promises no failover and
+/// doesn't count it as one its standby brings back; the app beside it is
+/// judged as usual.
+#[test]
+fn a_standby_app_whose_home_was_reaped_is_unknown_and_promises_no_failover() {
+    // n1, the home, is gone from the cache; three voters stay so `api`
+    // keeps its council majority whichever node dies.
+    let mut cluster =
+        Cluster::new(vec![fencing("n2"), fencing("n3"), fencing("n4")]).voters(&["n2", "n3", "n4"]);
+    cluster.settled_db(STANDBY_DB, "n1", "n2");
+    cluster.run("api", with_goals(spec(500, 2), true, None), &["n2", "n3"]);
+    let assessment = cluster.assess();
+    assert_eq!(assessment.unknown, None);
+
+    let db = app(&assessment, "db");
+    let unknown = db.unknown.as_deref().expect("unknown, not a failover");
+    assert!(
+        unknown.contains("n1 holds a replica but sent no fresh report"),
+        "{unknown}"
+    );
+    assert!(db.losses.is_empty(), "{db:#?}");
+    assert!(!db.keeps_serving_after_any_node());
+    assert!(!db.back_on_its_standby_after_any_node());
+
+    let api = app(&assessment, "api");
+    assert_eq!(api.unknown, None);
+    assert_eq!(api.goals[0].verdict, Verdict::Met);
+}
+
 /// #3305: a standby still seeding its first copy holds nothing to start
 /// from, so the app waits for its home, which holds the only copy.
 #[test]
@@ -1213,9 +1299,76 @@ fn a_standby_that_cant_fence_leaves_the_app_waiting() {
     cluster.settled_db(STANDBY_DB, "n1", "n2");
     let reasons = waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1"));
     assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("n2 can't stop the app"), "{reasons:?}");
+}
+
+/// Review of #3363: a standby that can't fence, or hasn't reported, is
+/// refused by `relish volumes failover` too, so the assessment doesn't
+/// offer the command.
+#[test]
+fn a_standby_that_cant_fence_or_hasnt_reported_isnt_offered_by_hand() {
+    for unheard in [false, true] {
+        let mut cluster = standby_nodes();
+        if unheard {
+            cluster.cache.remove_node(&NodeId::new("n2"));
+        } else {
+            let mut rootless = fencing("n2");
+            rootless.capabilities.writer_lease = false;
+            cluster.cache.set_node(rootless);
+        }
+        cluster.settled_db(STANDBY_DB, "n1", "n2");
+        let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
+        let reasons = waiting_reasons(&outcome);
+        assert!(
+            reasons.iter().any(|reason| reason.contains("n2")),
+            "{reasons:?}"
+        );
+        assert!(
+            matches!(
+                outcome.replacement,
+                Replacement::WaitsForVolume { by_hand: None, .. }
+            ),
+            "{outcome:?}"
+        );
+    }
+}
+
+/// Review of #3363: the assessment reads fencing as the leader's failover
+/// loop does, so a standby whose capability report is overdue is named as
+/// one, and isn't offered by hand.
+#[test]
+fn a_standby_whose_capability_report_is_overdue_is_named_by_the_assessment() {
+    let mut cluster = standby_nodes();
+    cluster.settled_db(STANDBY_DB, "n1", "n2");
+    let mut fencing = fencing_of(&cluster.cache);
+    fencing.insert(
+        NodeId::new("n2"),
+        crate::standby::failover::TargetFencing::Overdue { overdue_secs: 40 },
+    );
+    let assessment = assess(&ClusterView {
+        cache: &cluster.cache,
+        desired: &cluster.desired,
+        members: &cluster.members,
+        dns_required: false,
+        voters: &cluster.voters,
+        stale: Vec::new(),
+        abandoned: &|| false,
+        now_unix_ms: cluster.now_unix_ms,
+        fencing: &fencing,
+    });
+    let outcome = on_node(app(&assessment, "db"), "n1").clone();
+    let reasons = waiting_reasons(&outcome);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert!(
-        reasons[0].contains("n2 hasn't said it can stop the app"),
+        reasons[0].contains("n2 hasn't sent the leader its capability report (40s"),
         "{reasons:?}"
+    );
+    assert!(
+        matches!(
+            outcome.replacement,
+            Replacement::WaitsForVolume { by_hand: None, .. }
+        ),
+        "{outcome:?}"
     );
 }
 
@@ -1356,10 +1509,7 @@ fn every_reason_the_standby_doesnt_take_over_is_named() {
     assert_eq!(reasons.len(), 3, "{reasons:?}");
     assert!(reasons[0].contains("failover = \"manual\""), "{reasons:?}");
     assert!(reasons[1].contains("past its max_loss"), "{reasons:?}");
-    assert!(
-        reasons[2].contains("hasn't said it can stop the app"),
-        "{reasons:?}"
-    );
+    assert!(reasons[2].contains("can't stop the app"), "{reasons:?}");
 }
 
 /// #3305: a volume app with no standby still waits for its home, and says
@@ -1392,6 +1542,8 @@ fn a_volume_app_without_a_standby_names_no_failover_reason() {
 struct Generated {
     nodes: Vec<(u64, bool, bool)>,
     apps: Vec<(u64, u32)>,
+    /// Whether one more app has its replica on a node gossip has reaped.
+    stranded: bool,
     standbys: Vec<StandbyCase>,
 }
 
@@ -1445,9 +1597,10 @@ fn generated() -> impl Strategy<Value = Generated> {
     (
         prop::collection::vec((1u64..=8, any::<bool>(), prop::bool::weighted(0.8)), 2..=5),
         prop::collection::vec((1u64..=8, 1u32..=3), 1..=4),
+        any::<bool>(),
         prop::collection::vec(standby_case(), 0..=2),
     )
-        .prop_map(|(nodes, apps, standbys)| {
+        .prop_map(|(nodes, apps, stranded, standbys)| {
             let count = nodes.len();
             Generated {
                 nodes: nodes
@@ -1458,6 +1611,7 @@ fn generated() -> impl Strategy<Value = Generated> {
                     .into_iter()
                     .map(|(cpu, replicas)| (cpu * 250, replicas))
                     .collect(),
+                stranded,
                 // The standby is any node but the home.
                 standbys: standbys
                     .into_iter()
@@ -1529,11 +1683,31 @@ fn placed(generated: &Generated) -> DesiredState {
             .insert(decision.app_id, decision.placements);
     }
     desired.unschedulable = plan.unschedulable.into_iter().collect();
+    if generated.stranded {
+        let stranded = AppId::new(STRANDED_APP, "default");
+        desired.apps.insert(
+            stranded.clone(),
+            with_goals(spec(250, 1), true, Some("zone")),
+        );
+        desired.scheduling.insert(
+            stranded,
+            vec![Placement {
+                node_id: NodeId::new(REAPED_NODE),
+                resources: Resources::new(250, 0, 0),
+                ordinal: 0,
+            }],
+        );
+    }
     for (index, case) in generated.standbys.iter().enumerate() {
         add_standby(&mut desired, generated.nodes.len(), index, case);
     }
     desired
 }
+
+/// The generated app placed on a node the scheduler's cache doesn't hold.
+const STRANDED_APP: &str = "stranded";
+/// The node gossip has reaped.
+const REAPED_NODE: &str = "reaped";
 
 /// Run `db{index}` on its home with a standby, as `case` says. It's added
 /// after the first pass, as one placed long ago: these nodes all report
@@ -1626,6 +1800,7 @@ fn leader_fails_over(
     let fences = cache
         .get_node(&change.to)
         .map(|node| node.capabilities.writer_lease);
+    let fences = crate::standby::failover::TargetFencing::from_report(fences);
     if withheld(desired, &change, NOW_MS, fences).is_some() {
         return None;
     }
@@ -1679,9 +1854,11 @@ proptest! {
     /// least as many of its replicas off them as it ran before; where it
     /// says short, fewer. It keeps serving exactly when replicas are left
     /// off the lost nodes. Where it says a goal holds, every loss the goal
-    /// covers is restored. A standby-protected app (#3305) fails over onto
-    /// its standby exactly when the leader's own failover rules would, and
-    /// otherwise waits for its home with every reason named.
+    /// covers is restored. An app stranded on a reaped node is unknown,
+    /// naming it, and changes none of that for the rest (#3258). A
+    /// standby-protected app (#3305) fails over onto its standby exactly
+    /// when the leader's own failover rules would, and otherwise waits for
+    /// its home with every reason named.
     #[test]
     fn the_assessment_agrees_with_a_placement_pass_without_the_node(generated in generated()) {
         let desired = placed(&generated);
@@ -1699,12 +1876,25 @@ proptest! {
             stale: Vec::new(),
             abandoned: &|| false,
             now_unix_ms: NOW_MS,
+            fencing: &fencing_of(&cache),
         });
+        prop_assert_eq!(assessment.unknown, None);
         prop_assert_eq!(
             assessment.apps.len(),
-            generated.apps.len() + generated.standbys.len()
+            generated.apps.len() + usize::from(generated.stranded) + generated.standbys.len()
         );
         for assessed in &assessment.apps {
+            if assessed.app.name == STRANDED_APP {
+                let reason = assessed.unknown.as_deref().unwrap_or_default();
+                prop_assert!(reason.contains(REAPED_NODE), "{:?}", assessed);
+                prop_assert!(assessed.losses.is_empty(), "{:?}", assessed);
+                prop_assert!(
+                    assessed.goals.iter().all(|goal| matches!(goal.verdict, Verdict::Unknown { .. })),
+                    "{:?}", assessed
+                );
+                continue;
+            }
+            prop_assert_eq!(&assessed.unknown, &None);
             let before = desired.scheduling.get(&assessed.app).cloned().unwrap_or_default();
             if desired.apps.get(&assessed.app).is_some_and(|spec| spec.standby.is_some()) {
                 prop_assert_eq!(assessed.losses.len(), 1);

@@ -217,6 +217,30 @@
   },
   {
     "source": "src/grill/runc.rs",
+    "function": "runc_exec_into_a_leased_container_runs",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_exec_into_a_leased_container_runs"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_exec_into_a_leased_container_dies_with_its_owner",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_exec_into_a_leased_container_dies_with_its_owner"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_lease_revoked_as_the_container_started_stops_it",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_lease_revoked_as_the_container_started_stops_it"
+  },
+  {
+    "source": "src/grill/runc.rs",
+    "function": "runc_lease_push_with_no_running_launcher_is_no_lease_holder",
+    "binary": "reliaburger",
+    "test": "grill::runc::tests::runc_lease_push_with_no_running_launcher_is_no_lease_holder"
+  },
+  {
+    "source": "src/grill/runc.rs",
     "function": "runc_container_keeps_its_fence_when_its_guardian_dies",
     "binary": "reliaburger",
     "test": "grill::runc::tests::runc_container_keeps_its_fence_when_its_guardian_dies"
@@ -241,6 +265,12 @@
   },
   {
     "source": "src/grill/snapshot.rs",
+    "function": "btrfs_snapshot_of_an_app_leaves_its_tombstones_out",
+    "binary": "reliaburger",
+    "test": "grill::snapshot::tests::btrfs_snapshot_of_an_app_leaves_its_tombstones_out"
+  },
+  {
+    "source": "src/grill/snapshot.rs",
     "function": "btrfs_restore_recovers_from_a_crash_at_every_step",
     "binary": "reliaburger",
     "test": "grill::snapshot::tests::btrfs_restore_recovers_from_a_crash_at_every_step"
@@ -262,6 +292,12 @@
     "function": "btrfs_archive_round_trip_keeps_modes",
     "binary": "reliaburger",
     "test": "bun::snapshot_worker::tests::btrfs_archive_round_trip_keeps_modes"
+  },
+  {
+    "source": "src/bun/snapshot_worker.rs",
+    "function": "btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
+    "binary": "reliaburger",
+    "test": "bun::snapshot_worker::tests::btrfs_sweep_uploads_the_volume_and_not_its_tombstone"
   },
   {
     "source": "src/bun/snapshot_worker.rs",
@@ -2740,6 +2776,12 @@
     "function": "runc_exec_with_tty_reports_a_terminal",
     "binary": "reliaburger::runc_exec",
     "test": "runc_exec_with_tty_reports_a_terminal"
+  },
+  {
+    "source": "tests/runc_exec.rs",
+    "function": "runc_exec_with_tty_starts_at_the_asked_size",
+    "binary": "reliaburger::runc_exec",
+    "test": "runc_exec_with_tty_starts_at_the_asked_size"
   },
   {
     "source": "tests/runc_exec.rs",

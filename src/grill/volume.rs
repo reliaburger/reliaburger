@@ -49,6 +49,15 @@ pub(crate) fn validate_managed_volume_layout(
         if volume.path.file_name().is_none() {
             return Err("managed volume cannot use the filesystem root as its mount path".into());
         }
+        // The snapshot schedule and a restore leave such a path out, so the
+        // volume would never be backed up or restored (review of #3357).
+        if kept_aside_copy(&volume.path.to_string_lossy()) {
+            return Err(format!(
+                "managed volume {:?} is named like a copy a move keeps aside \
+                 (.move-tombstone-, .move-orphan- or .move-displaced-); pick another mount path",
+                volume.path
+            ));
+        }
         let artifacts = volume_artifact_paths(&volume.path);
         for (path, previous_artifacts) in &previous {
             if artifacts.iter().any(|left| {
@@ -438,6 +447,17 @@ impl VolumeManager {
         let mut volumes = Vec::new();
         Self::walk_sidecars(&root, &root, &mut volumes);
         volumes.sort();
+        volumes
+    }
+
+    /// The app's own volumes on this node: [`Self::provisioned_volumes`]
+    /// less the copies a move or a failover kept aside beside them (a
+    /// tombstone, a leftover staging, a restore's displaced copy), which
+    /// `relish volumes` lists but which no app mounts (#3350). The snapshot
+    /// schedule takes these.
+    pub fn own_volumes(&self, namespace: &str, app_name: &str) -> Vec<String> {
+        let mut volumes = self.provisioned_volumes(namespace, app_name);
+        volumes.retain(|volume| !kept_aside_copy(volume));
         volumes
     }
 
@@ -1390,6 +1410,22 @@ fn owed_copy(live: &Path) -> Option<String> {
     }
 }
 
+/// Whether a volume's mount path names a copy a move or a failover kept
+/// aside beside the volume, rather than a volume of its own: a tombstone
+/// (`<volume>.move-tombstone-<id>-e<epoch>`), a leftover staging
+/// (`<volume>.move-orphan-<id>`) or a restore's displaced copy
+/// (`<volume>.move-displaced-<id>`), as `relish volumes` lists them (#3350).
+pub fn kept_aside_copy(mount_path: &str) -> bool {
+    if crate::moves::tombstones::TombstoneName::parse(mount_path).is_some() {
+        return true;
+    }
+    [".move-orphan-", ".move-displaced-"].iter().any(|marker| {
+        mount_path.rsplit_once(marker).is_some_and(|(volume, id)| {
+            volume.len() > 1 && id.starts_with('m') && id.parse::<crate::moves::MoveId>().is_ok()
+        })
+    })
+}
+
 /// Rename each `<volume>.move-staged-<id>` beside `host_path` to
 /// `<volume>.move-orphan-<id>` with a plain-directory record, so `relish
 /// volumes` lists it and `relish volumes delete` can remove it, and drop
@@ -1951,6 +1987,56 @@ pub fn parse_volume_size(s: &str) -> Result<u64, VolumeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3350: the copies a move or a failover kept aside (a tombstone, a
+    /// leftover staging, a restore's displaced copy) are listed as volumes,
+    /// so `relish volumes` shows them, but they aren't the app's own: the
+    /// snapshot schedule takes only the app's.
+    #[test]
+    fn copies_kept_aside_by_a_move_are_not_the_apps_own_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = VolumeManager::new(dir.path().to_path_buf());
+        let live = manager
+            .create_managed_volume("default", "db", Path::new("/data"), None)
+            .unwrap();
+        crate::moves::volume::tombstone(&live, crate::moves::MoveId(1), 0).unwrap();
+        for path in [
+            "/data",
+            "/logs",
+            "/data.move-orphan-m4",
+            "/data.move-displaced-m3",
+        ] {
+            manager
+                .create_managed_volume("default", "db", Path::new(path), None)
+                .unwrap();
+        }
+        assert_eq!(
+            manager.provisioned_volumes("default", "db"),
+            [
+                "/data",
+                "/data.move-displaced-m3",
+                "/data.move-orphan-m4",
+                "/data.move-tombstone-m1-e0",
+                "/logs",
+            ]
+        );
+        assert_eq!(manager.own_volumes("default", "db"), ["/data", "/logs"]);
+        for path in [
+            "/data.move-tombstone-m1-e0",
+            "/data.move-orphan-m4",
+            "/data.move-displaced-m3",
+        ] {
+            assert!(kept_aside_copy(path), "{path}");
+        }
+        for path in [
+            "/data",
+            "/data.move-orphan",
+            "/data.move-orphan-x",
+            "/a.move-owed",
+        ] {
+            assert!(!kept_aside_copy(path), "{path}");
+        }
+    }
 
     /// Review of #3288: a volume keeps its identity for its life, and one
     /// made again at the same path (a wiped volumes directory) has another.

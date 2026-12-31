@@ -471,7 +471,7 @@ holds the `bun-<platform>` binaries for the signature check and
 `--release-url` points at a mirror of the release downloads instead.
 
 ```sh
-gh release download v0.4.1 --repo reliaburger/reliaburger --pattern metadata.json --pattern cli-metadata.json --pattern 'bun-*' --dir release
+gh release download v0.4.2 --repo reliaburger/reliaburger --pattern metadata.json --pattern cli-metadata.json --pattern 'bun-*' --dir release
 relish verify --metadata release/metadata.json --cli-metadata release/cli-metadata.json --artefacts release
 ```
 
@@ -1067,14 +1067,16 @@ rename) also stays until you remove it, and so does one whose move the node
 never saw complete (it was down while 50 later moves finished, so the
 council no longer lists it), or a released move's tombstone after a later
 move of the replica completed. `relish volumes` lists them all, as
-`tombstone`, naming the move; `relish wtf` doesn't count them as orphaned
-volumes. It warns about one whose move the cluster still lists as released
-or waiting for recovery (`move-tombstone-kept`), with the move, the volume
-and the command that removes it once the replica runs healthy; when the
-node is draining, its drain's warning names the tombstone and this one
-stays quiet. It can't tell about a tombstone whose move the cluster no
-longer lists, or one the node never recorded, so look at `relish volumes`
-before you wipe a node that was ever a move's source. Every kind of
+`tombstone`, naming the move and saying whether a cold move or a failover set
+it aside; `relish wtf` doesn't count them as orphaned volumes, and the
+snapshot schedule doesn't archive them. `relish wtf` warns about one whose
+move the cluster still lists as released or waiting for recovery
+(`move-tombstone-kept`), with the move, the volume and the command that
+removes it once the replica runs healthy; when the node is draining, its
+drain's warning names the tombstone and this one stays quiet. It can't tell
+about a tombstone whose move the cluster no longer lists, or one the node
+never recorded, so look at `relish volumes` before you wipe a node that was
+ever a move's source. Every kind of
 managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes
@@ -1172,8 +1174,29 @@ What you'll notice:
   leader answers, normally within a second.
 - If the council loses quorum for more than about 40 seconds, every app with
   a standby stops. The home can't tell "I'm cut off" from "nobody can
-  answer", so it stops; it starts again once a leader answers. The owner's
-  journal says `the writer lease runs out in ... ms; stopping the workload`.
+  answer", so it stops; it starts again once a leader answers. Bun's
+  journal says so when it happens: `writer lease: writer lease on
+  default__db-0 runs out in 10 s and no leader has renewed it, so its owner
+  stops it now`, and `relish events` has the same line as a `stop` event.
+  The owner's own log (`owner.log` beside the workload) says `the writer
+  lease runs out in ... ms; stopping the workload`.
+- While it has no lease, the node doesn't try to start the app again: it
+  waits, stopped, and starts it as soon as a leader grants the lease. Its
+  journal says `waits for a writer lease to start again`, once, and the
+  timeline has one `stop` event with the decision
+  `restart.awaits_writer_lease`. Those waits aren't restarts: `relish apps`
+  doesn't count them and `relish wtf` doesn't call them a crash loop
+  ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)). If the
+  app failed over meanwhile, the node retires it once it hears.
+- Every start of a protected app, on `runc` and `process` alike, reads its
+  lease again once the workload's owner runs: a failover's revoke that
+  lands while the start is launching would otherwise reach no owner. If the
+  lease has gone, the owner kills the app at once and the start fails with
+  `its writer lease ended as it started`. A placement poll that leaves the
+  replica out for one pass while the leader still grants it isn't a
+  revoke, and the start goes on. A moved volume that's already live here
+  keeps its replica placed even if checking it again fails
+  ([#3359](https://github.com/reliaburger/reliaburger/issues/3359)).
 - An app with a standby needs a runtime whose workload owner can enforce the
   lease, and that stops the app if the owner itself dies: rootful `runc`,
   or `process` on a node where Bun runs as root on cgroup v2, so each host
@@ -1198,6 +1221,9 @@ What you'll notice:
   doesn't take it too, and if the guardian dies, its owner starts another.
   It needs cgroup v2 on Linux 5.14 or later: Bun refuses to start an app
   with a standby, saying why, on a node without `cgroup.kill`.
+- `relish exec` into a protected app runs inside its container, so it lives
+  and dies with the app: when the lease runs out, or the owner dies, the
+  exec'd command goes too.
 - Declaring a standby on a running app restarts each of its replicas once,
   so that the replica runs under a lease from its start.
 - The lease fences the app's own container only, so `relish apply` refuses
@@ -1265,6 +1291,28 @@ is down, in `relish wtf` (`failover-withheld`), when:
   know what leases the lost council granted, so it fails nothing over for
   the lease and its margin.
 
+A leader that has just taken over hears each node's capability report
+afresh, within a few seconds. Until the standby's node has reported, the
+leader waits and says so in its log (`failover: default/db waits to fail
+over: node-2 hasn't reported yet whether it can stop the app ...`), with no
+command in the line: that's not a failover left to you, and the leader fails
+the app over by itself once the report arrives
+([#3363](https://github.com/reliaburger/reliaburger/issues/3363)). A
+failover by hand onto that node is refused until then, with "try again
+shortly".
+
+The wait has a limit: the report deadline (`[reporting_tree]
+stale_report_timeout_secs`, 30 seconds by default), counted from the
+leader's takeover or the node's joining. A standby node alive in gossip
+whose capability report still hasn't arrived by then (its Bun is stuck,
+or its path to the leader is blocked), or stopped arriving for that long,
+is a fault, and the leader says so: `node-2 hasn't sent the leader its
+capability report (1m 35s past its deadline) ...; check its Bun`. The failover is still held back, automatic and by hand alike, since
+nobody knows whether node-2 could stop the app; `relish wtf` reports it as
+`failover-withheld` once the app is down, as it does a standby node that
+says it can't fence. Neither offers `relish volumes failover` then, since
+it would be refused.
+
 The failover is one council entry: the app moves to the standby at a new
 ownership epoch, a move record in `failover` mode records it (`relish move
 status` lists it, and it ends `completed` once the app runs healthy there),
@@ -1297,13 +1345,26 @@ critical when the bound was more than `max_loss`. Its details carry the same num
 `cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
 them under `failover` (`loss_bound_ms`).
 
+**While the old home is cut off but running**, it stops the app when its
+lease runs out and logs it then, and it doesn't start it again without a
+lease ([the writer lease](#the-writer-lease)). `relish wtf` run once the
+link is back finds no crash loop there: the waits aren't restarts.
+
 **When the old home comes back** it never starts the app: the leader answers
 its lease renewal with "failed over", which kills the app at once if it's
 somehow still running, and the node fences the app at its old epoch, on
 disk. Its own copy, which may hold the writes the failover lost, is renamed
 aside and kept: `relish volumes` lists it as
-`/data.move-tombstone-m7-e0` (the failover's move and epoch), and it stays
-until you remove it with `relish volumes delete`. The node then becomes the
+`/data.move-tombstone-m7-e0` (the failover's move and epoch), says a failover
+set it aside, and it stays until you remove it with `relish volumes delete`.
+It isn't one of the app's volumes, so the snapshot schedule doesn't archive
+it, and a later `relish snapshot restore --from` neither looks for its archive
+nor writes to it. To recover the lost writes, read it on that node, under the
+volumes directory
+(`/var/lib/reliaburger/volumes/<namespace>/<app>/data.move-tombstone-m7-e0` by
+default): copy the rows out by hand, or copy the directory and start a
+throwaway app on the copy through a host-path `source`, then remove the
+tombstone. The node then becomes the
 standby again, brought up to date by an incremental send against the copy
 both nodes share, not a full one. If it doesn't come back within two minutes
 of the failover, the leader gives the standby to another node, which starts
@@ -1361,6 +1422,40 @@ even after the failover stops being listed for it: as for a cold move, it
 records the copy it owes and refuses to make the volume until the copy is
 live, or until you stop the app and remove the volume there ([moving a
 replica](#moving-a-replica-to-another-node)).
+
+**Breaking a failover on purpose.** Every release is checked by the
+`failover-recovery` profile, and you can run it yourself from a source
+checkout, on a Mac or on a Linux machine with `/dev/kvm`. It builds a
+throwaway three-node quickstart cluster of its own (it never touches
+yours), puts two nodes' volumes on Btrfs, runs a standby-protected app that
+writes a numbered line a second to its volume, and breaks its failover in
+twelve ways: the home losing power; Bun killed on the standby while the
+leader waits, and again the moment the failover commits; the leader's Bun
+killed just before it decides, and again just after; the new home's Bun
+killed once the app serves there; the old home's Bun killed while it
+becomes the standby again; the home back before two minutes, and back the
+moment the failover commits; the home cut off from both peers with its Bun
+running, and again with its Bun hung; and a home whose Bun freezes with a
+lease renewal in flight and wakes up after the failover. After each, it
+reads the app's own ledger in every copy on the two nodes that can run it
+and checks that no two writers' runs overlapped, that nothing reached a
+copy set aside after the failover was decided, that the loss was within
+`max_loss`, that the app ended up on exactly one node, and that the old home
+became the standby again.
+
+```sh
+scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \
+  --development-binaries /path/to/linux-binaries   # or nothing, for the release relish installs
+scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
+  --only zombie-partitioned,zombie-hung-bun
+```
+
+All twelve take about 40 minutes, and the record says what each
+one proves and what it saw. These are real faults, a `kill -9`, a power
+cut, an nftables partition, a `SIGSTOP`, which is why it's a script with a
+shell on each VM and not part of `relish test --chaos`: the chaos suite
+works through Bun's API, under the cluster's own test policy, and its
+node-kill fault leaves Bun running.
 
 ## Sizing a node's disk
 

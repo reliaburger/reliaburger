@@ -1149,6 +1149,11 @@ pub struct BunAgent<G: Grill> {
     /// Where the last budget-bounded restart tick stopped, so the next one
     /// carries on from there instead of retrying the same few.
     restart_rotation: RestartRotation,
+    /// Instances whose restart waits for a writer lease (#3351), with when
+    /// each was created, so the wait is recorded once, not every tick. A
+    /// note is the instance's own: a later instance under the same name
+    /// records its wait too.
+    writer_lease_waits: std::collections::HashMap<InstanceId, Instant>,
     /// Workload identity signings in flight, by the task running each.
     identity_signings: identity_signing::IdentitySignings,
     /// Those tasks. A follower's CSR waits on the leader for up to ten
@@ -1393,6 +1398,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
             restart_rotation: RestartRotation::default(),
+            writer_lease_waits: std::collections::HashMap::new(),
             identity_signings: identity_signing::IdentitySignings::new(),
             identity_signing_tasks: tokio::task::JoinSet::new(),
             status_tx: watch::Sender::new(Arc::new(status_snapshot::StatusSnapshot::unpublished())),
@@ -1578,6 +1584,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             pending_stops: PendingStops::new(),
             stop_waits: tokio::task::JoinSet::new(),
             restart_rotation: RestartRotation::default(),
+            writer_lease_waits: std::collections::HashMap::new(),
             identity_signings: identity_signing::IdentitySignings::new(),
             identity_signing_tasks: tokio::task::JoinSet::new(),
             status_tx: watch::Sender::new(Arc::new(status_snapshot::StatusSnapshot::unpublished())),
