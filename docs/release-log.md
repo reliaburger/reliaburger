@@ -37,9 +37,8 @@ recorded failure in each soak was the new `resilience` lane, dropped at
 setup by a fixture asking for less memory than a container needs
 ([#3366](https://github.com/reliaburger/reliaburger/issues/3366)); the
 fast tiers ran again with the fixed harness, clean, and the lane's one
-finding, an assessment that said three apps needed no replacement when
-they did, ships as a known issue
-([#3388](https://github.com/reliaburger/reliaburger/issues/3388)). The
+finding turned out to be the checker misreading daemon sets, fixed in
+the harness ([#3388](https://github.com/reliaburger/reliaburger/issues/3388)). The
 soak's failover check, on probation, ran six failovers across the three
 soaks, never with a second writer; one served again after 301 s against
 its 300 s bound in the compressed fast schedule. No WebSocket dropped unexplained

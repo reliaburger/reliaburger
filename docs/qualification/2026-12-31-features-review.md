@@ -38,8 +38,9 @@ Every gated feature check passed in all three nightly soaks and both
 reruns, and both installs passed every check. On probation, the standby
 failover in the V02 fast tier served again after 301 s against its 300 s
 bound, the `resilience` lane was dropped at setup in the nightly (#3366, a
-harness fixture) and in the V02 fast rerun made 12 optimistic judgements
-(#3388), and the Node CA rotation didn't finalise before any fast tier ended,
+harness fixture) and in the V02 fast rerun flagged 12 judgements as
+optimistic, all daemon sets the checker misread (#3388, fixed in the
+harness; 0 on replay), and the Node CA rotation didn't finalise before any fast tier ended,
 which a fast tier's compressed schedule doesn't reach. 0.4.1's probation
 failures are gone: no drain failed (#3218), the controllers' event stream
 was back after every leader kill (#3220), and no WebSocket dropped
@@ -50,7 +51,7 @@ unexplained (#3221).
 | Row | From | To | Why |
 |---|---|---|---|
 | Standby copies of a volume | Planned (0.4.2) | Beta, since 0.4.2 | Shipped in 0.4.2 (#2114): the failover-recovery profile 12 of 12 on the release build on both platforms, the Wyse exit test passed (159 s to serve again, about 135 s of writes lost against 5 minutes), and six soak failovers with never a second writer. Beta: new, its soak lanes are on probation, one failover was 1 s over its bound, and four known issues ship with it (#3359, #3362, #3363, #3364) |
-| What losing a node does to each app | Planned (0.4.2) | Beta, since 0.4.2 | Shipped in 0.4.2 (#631). Beta: the `resilience` lane is on probation, ran only in the reruns, and found #3388, now listed |
+| What losing a node does to each app | Planned (0.4.2) | Beta, since 0.4.2 | Shipped in 0.4.2 (#631). Beta: new, and the `resilience` lane is on probation and ran only in the reruns; its one finding there was the checker's (#3388) |
 | ACME certificates | Planned (0.4.2) | Planned (0.4.3) | #2979, the condition for leaving Planned, is in milestone 0.4.3 |
 | OpenTelemetry export | Planned (0.4.2) | Planned (0.4.7) | #1091 is in milestone 0.4.7, plugging into what you have, in the new release order |
 | Remote MCP endpoint in bun | Planned (0.4.2) | Planned (0.4.7) | #1092 is in milestone 0.4.7 |
