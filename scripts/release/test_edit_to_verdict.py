@@ -12,6 +12,7 @@ import unittest.mock
 from pathlib import Path
 
 import edit_to_verdict as verdict
+import no_lookup_http  # binds without a reverse lookup (#3051)
 
 
 class Manifests(unittest.TestCase):
@@ -138,7 +139,7 @@ class Watching(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = no_lookup_http.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever)
         thread.start()

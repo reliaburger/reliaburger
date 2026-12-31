@@ -1,6 +1,6 @@
 # From one edit to a verdict: first, provisional numbers
 
-31 December 2026, 23:04 to 23:41 UTC. How long it takes from changing one
+31 December 2026, 23:04 to 23:35 UTC. How long it takes from changing one
 environment variable to knowing whether it worked, and where the time goes.
 Part of [#3373](https://github.com/reliaburger/reliaburger/issues/3373).
 
