@@ -96,7 +96,7 @@ def container_manifest(image, edit, wrong_health=False, build=None):
             f'port = {CONTAINER_PORT}\nreplicas = 1\nenv = {{ EDIT = "{edit}" }}\n\n'
             f'[app.{APP}.health]\npath = "{path}"\ninterval = {CHECK_INTERVAL}\n')
     if build:
-        text = (f'[build.{APP}]\ncontext = {json.dumps(str(build))}\n'
+        text = (f'[build.{APP}]\ncontext = {json.dumps("./" + Path(build).name)}\n'
                 f'destination = "pickle://{image}"\n\n') + text
     return text
 
@@ -177,6 +177,20 @@ class Client:
 
     def another(self):
         return Client(self.base, self.token, self.ca_cert)
+
+
+def must(client, path):
+    """An answer, or an error once three asks have failed.
+
+    A server closes a connection that sat idle, which the next ask on it
+    finds out.
+    """
+    for _ in range(3):
+        answer, _at = client.get(path)
+        if answer is not None:
+            return answer
+        time.sleep(0.2)
+    raise VerdictError(f"{client.base}{path} didn't answer")
 
 
 class Watcher(threading.Thread):
@@ -270,6 +284,7 @@ class LogFollower(threading.Thread):
             os.killpg(self.process.pid, signal.SIGTERM)
         self.process.wait()
         self.join()
+        self.process.stdout.close()
 
 
 def _mine(rows, app, key):
@@ -328,10 +343,7 @@ class Target:
         self.version = self.must("/v1/version")
 
     def must(self, path):
-        answer, _ = self.entry.get(path)
-        if answer is None:
-            raise VerdictError(f"{self.entry.base}{path} didn't answer")
-        return answer
+        return must(self.entry, path)
 
     def close(self):
         for follower in self.logs:
@@ -495,21 +507,28 @@ class Edits:
                 "samples": relative(samples), "lines": [[round(at - started, 3), line] for at, line in lines]}
 
 
-def measure(target, *cell):
-    """One cell of the matrix; see `_measure`. The log followers go with it."""
+def note_load(cell, load):
+    low, high = cell.get("load", (load, load))
+    cell["load"] = [min(low, load), max(high, load)]
+
+
+def measure(target, cells, *cell):
+    """Add one cell of the matrix to `cells`. It's added before it's filled,
+    so a run that fails keeps what it had."""
     try:
-        return _measure(target, *cell)
+        _measure(target, cells, *cell)
     finally:
         target.close()
 
 
-def _measure(target, work, title, manifest, options, build=None):
+def _measure(target, cells, work, title, manifest, options, build=None):
     edits = Edits(target, work, manifest, random.Random(options.seed), build)
     edits.write()
     edits.good()
     cell = {"title": title, "nodes": len(target.nodes), "version": target.version,
             "edits": [], "refused": [], "unobserved": [], "wrong_health": []}
-    loads = [os.getloadavg()[0]]
+    cells.append(cell)
+    note_load(cell, os.getloadavg()[0])
     for number in range(options.edits):
         try:
             edit = edits.one(watched=True)
@@ -517,27 +536,24 @@ def _measure(target, work, title, manifest, options, build=None):
             # Kept and counted: a dropped edit would flatter the numbers.
             cell["refused"].append(f"edit {number + 1}: {error}")
             continue
-        loads.append(edit["load"])
+        note_load(cell, edit["load"])
         cell["edits"].append(edit)
         print(f"{title}: edit {number + 1}/{options.edits} {edit['seconds']:.2f} s "
               f"(load {edit['load']:.1f})", file=sys.stderr, flush=True)
     for _ in range(options.unobserved):
         edit = edits.one(watched=False)
-        loads.append(edit["load"])
+        note_load(cell, edit["load"])
         cell["unobserved"].append(edit["seconds"])
     for _ in range(options.wrong_health):
         cell["wrong_health"].append(edits.wrong_health())
-    cell["load"] = [min(loads), max(loads)]
-    return cell
 
 
 # --- the runs ---------------------------------------------------------------
 
-def run_process(options, work):
+def run_process(options, work, cells):
     from cluster import LocalCluster
 
     binaries = {name: Path(getattr(options, name)).resolve() for name in ("bun", "relish", "testapp")}
-    cells = []
     for nodes in options.nodes:
         directory = Path(work) / f"process-{nodes}"
         directory.mkdir()
@@ -549,13 +565,13 @@ def run_process(options, work):
                 cluster.admin_token, None, {name: cluster.api(name) for name in cluster.names},
                 [["tail", "-n", "0", "-F", str(directory / name / "bun.log")] for name in cluster.names])
             port = cluster.substitutions["@APP_PORT@"]
-            cells.append(measure(
-                target, directory, f"process runtime, {nodes} node{'s' if nodes > 1 else ''}",
+            measure(
+                target, cells, directory, f"process runtime, {nodes} node{'s' if nodes > 1 else ''}",
                 lambda edit, **changes: process_manifest(binaries["testapp"], port, edit, **changes),
-                options))
+                options)
         finally:
             cluster.stop()
-    return cells, [
+    return [
         "`[security] require_mtls = false`: plaintext loopback nodes with no node certificates",
         "`[process_workloads] mount_isolation = false` and an `allowed_binaries` list",
         "`[images] registry_port = 0`",
@@ -571,8 +587,7 @@ def build_context(work):
     return context
 
 
-def run_runc(options, work):
-    cells = []
+def run_runc(options, work, cells):
     for nodes in options.nodes if not options.endpoint else [None]:
         directory = Path(work) / f"runc-{nodes or 'attached'}"
         directory.mkdir()
@@ -599,12 +614,13 @@ def run_runc(options, work):
         count = len(target.nodes)
         build = build_context(directory) if options.build else None
         image = f"{APP}:dev" if build else IMAGE
-        cells.append(measure(
-            target, directory,
+        measure(
+            target, cells, directory,
             f"runc, {count} node{'s' if count > 1 else ''}{', with relish build' if build else ''}",
             lambda edit, **changes: container_manifest(image, edit, build=build, **changes),
-            options, build))
-    return cells, ["`[testing]` allows workload faults on the lab's nodes (none is injected)"]
+            options, build)
+    return ["whatever the attached cluster's own configuration sets" if options.endpoint else
+            "`[testing]` allows workload faults on the lab's nodes (none is injected)"]
 
 
 K3S_EDIT = r"""
@@ -637,7 +653,7 @@ def read_k3s_times(output):
             "exit": marks["done"][1]}
 
 
-def run_k3s(options, _work):
+def run_k3s(options, _work, cells):
     pauses = random.Random(options.seed)
     guest = shlex.split(options.guest)
 
@@ -654,15 +670,17 @@ def run_k3s(options, _work):
             "version": subprocess.run([*guest, "k3s", "--version"], capture_output=True, text=True,
                                       check=False).stdout.splitlines()[:1],
             "edits": [], "refused": [], "unobserved": [], "wrong_health": []}
+    cells.append(cell)
+    note_load(cell, os.getloadavg()[0])
     edit(0)
-    loads = [os.getloadavg()[0]]
     for number in range(1, options.edits + 1):
         time.sleep(pauses.uniform(0, MAX_PAUSE))
         timed = edit(number)
         if timed["exit"] != 0:
             raise VerdictError(f"kubectl rollout status exited {timed['exit']}: {timed['lines']}")
-        loads.append(os.getloadavg()[0])
-        cell["edits"].append({"seconds": timed["seconds"], "load": loads[-1], "stages": [
+        load = os.getloadavg()[0]
+        note_load(cell, load)
+        cell["edits"].append({"seconds": timed["seconds"], "load": load, "stages": [
             {"name": "kubectl apply", "seconds": timed["apply"], "waits": []},
             {"name": "kubectl rollout status", "seconds": timed["seconds"] - timed["apply"],
              "waits": []}]})
@@ -676,8 +694,10 @@ def run_k3s(options, _work):
             "exit": timed["exit"], "seconds": timed["seconds"], "first_failed_probe": None,
             "told_after": None, "lines": [[None, line] for line in timed["lines"]]})
         edit(f"right-{number}")
-    cell["load"] = [min(loads), max(loads)]
-    return [cell], []
+    return []
+
+
+RUNNERS = {"process": run_process, "runc": run_runc, "k3s": run_k3s}
 
 
 # --- the record --------------------------------------------------------------
@@ -698,6 +718,8 @@ def render(runs):
         lines = []
         if run["provisional"]:
             lines += ["**Provisional: other work was running on the host.**", ""]
+        if run.get("stopped_early"):
+            lines += [f"**Stopped early: {run['stopped_early']}**", ""]
         lines += [f"Script at `{run['commit']}`, on {run['host']['model']} with {run['host']['cpus']} "
                   "cores. Settings changed from their defaults: "
                   + ("; ".join(run["settings"]) or "none") + ".", ""]
@@ -779,18 +801,28 @@ def main(argv):
         raise VerdictError("--endpoint needs --token-file")
     options.out.mkdir(parents=True, exist_ok=True)
     started, script_commit = datetime.now(timezone.utc), commit()
-    runner = {"process": run_process, "runc": run_runc, "k3s": run_k3s}[options.command]
-    with tempfile.TemporaryDirectory(prefix="rb-verdict-") as work:
-        cells, settings = runner(options, work)
+    cells, settings, stopped = [], [], None
+    try:
+        with tempfile.TemporaryDirectory(prefix="rb-verdict-") as work:
+            settings = RUNNERS[options.command](options, work, cells)
+    except (Exception, KeyboardInterrupt) as error:
+        stopped = str(error) or type(error).__name__
+        raise
+    finally:
+        record(options, started, script_commit, settings, cells, stopped)
+    return 0
+
+
+def record(options, started, script_commit, settings, cells, stopped):
     run = {"schema": 1, "kind": options.command, "started": started.isoformat(timespec="seconds"),
            "provisional": options.provisional, "commit": script_commit, "host": host(),
-           "settings": settings, "poll_seconds": POLL, "seed": options.seed, "cells": cells}
+           "settings": settings, "poll_seconds": POLL, "seed": options.seed,
+           "stopped_early": stopped, "cells": cells}
     name = f"{options.command}-{started:%Y%m%dT%H%M%SZ}"
     (options.out / f"{name}.json").write_text(json.dumps(run, indent=1) + "\n")
     text = render([run])
     (options.out / f"{name}.md").write_text(text)
     print(text)
-    return 0
 
 
 if __name__ == "__main__":

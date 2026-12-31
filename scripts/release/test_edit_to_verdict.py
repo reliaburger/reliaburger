@@ -1,10 +1,15 @@
 """Tests for edit_to_verdict.py: what it sends, watches and records (#3373)."""
+import contextlib
 import http.server
+import io
 import json
+import tempfile
 import threading
 import time
 import tomllib
 import unittest
+import unittest.mock
+from pathlib import Path
 
 import edit_to_verdict as verdict
 
@@ -35,7 +40,9 @@ class Manifests(unittest.TestCase):
         self.assertIn('{name: EDIT, value: "7"}', text)
 
     def test_the_built_app_runs_the_image_the_build_pushes(self):
-        document = tomllib.loads(verdict.container_manifest("verdict:dev", "7", build="/b"))
+        document = tomllib.loads(verdict.container_manifest("verdict:dev", "7", build="/work/b"))
+        # Relative: the node checks an absolute path on its own disk.
+        self.assertEqual(document["build"]["verdict"]["context"], "./b")
         self.assertEqual(document["build"]["verdict"]["destination"], "pickle://verdict:dev")
         self.assertEqual(document["app"]["verdict"]["image"], "verdict:dev")
 
@@ -147,6 +154,19 @@ class Watching(unittest.TestCase):
         self.assertLess(watcher.rows[0][0], watcher.rows[1][0])
 
 
+class Clients(unittest.TestCase):
+    def test_a_connection_the_server_closed_while_idle_is_opened_again(self):
+        client = verdict.Client("http://127.0.0.1:1", "token")
+        answers = [(None, 1.0), ({"up": True}, 2.0)]
+        client.get = lambda path: answers.pop(0)
+        self.assertEqual(verdict.must(client, "/v1/version"), {"up": True})
+
+    def test_a_server_that_never_answers_is_an_error(self):
+        client = verdict.Client("http://127.0.0.1:1", "token")
+        with self.assertRaisesRegex(verdict.VerdictError, "didn't answer"):
+            verdict.must(client, "/v1/version")
+
+
 class LogFollowers(unittest.TestCase):
     def test_a_follower_stops_when_its_command_left_a_child_behind(self):
         # limactl shell runs ssh, which outlives it and holds the pipe open.
@@ -163,6 +183,22 @@ class LogFollowers(unittest.TestCase):
 
 
 class Records(unittest.TestCase):
+    def test_a_run_that_fails_half_way_keeps_what_it_measured(self):
+        def runner(_options, _work, cells):
+            cells.append({"title": "runc, 1 node", "load": [1.0, 2.0], "refused": [], "edits": [
+                {"seconds": 6.0, "stages": []}], "unobserved": [], "wrong_health": []})
+            raise verdict.VerdictError("it didn't answer")
+
+        with tempfile.TemporaryDirectory() as out, \
+                unittest.mock.patch.dict(verdict.RUNNERS, {"runc": runner}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(verdict.VerdictError):
+                verdict.main(["runc", "--out", out])
+            run = json.loads(next(Path(out).glob("*.json")).read_text())
+        self.assertEqual(len(run["cells"]), 1)
+        self.assertEqual(run["stopped_early"], "it didn't answer")
+        self.assertIn("Stopped early", verdict.render([run]))
+
     def test_the_pause_covers_whole_periods_of_every_timer(self):
         for period in (5, 2, 1):
             self.assertEqual(verdict.MAX_PAUSE % period, 0)
