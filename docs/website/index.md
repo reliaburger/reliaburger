@@ -603,7 +603,7 @@ What that line installs, released on 31 December 2026. A volume app survives los
 
 **0.4.3: Verdicts in a second**
 
-Next. A deploy says whether it worked as soon as the cluster knows, not at the next poll, and names a failing health check while it’s failing; `relish apply --build --wait` gives one verdict.
+Next. A deploy says whether it worked as soon as the cluster knows, not at the next poll, and names a failing health check while it’s failing, so a build and a deploy end in one verdict.
 
 [Milestone](https://github.com/reliaburger/reliaburger/milestone/41)
 
