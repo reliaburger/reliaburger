@@ -29,7 +29,7 @@ ratchets.
 
 ## Where the budget lives
 
-[`docs/testing/concept-budget.json`](../testing/concept-budget.json), one
+[`docs/testing/concept-budget.json`](../../testing/concept-budget.json), one
 entry per count, each with its `budget` and the `reason` for that value. It
 sits beside `manual-owner-policy.json`, the other checked-in file a test
 holds the code to.
@@ -55,7 +55,7 @@ holds the code to.
 2. The binary test `the_concept_counts_match_their_budget` in
    `src/bin/relish.rs`, wiring the real `Cli` and `Config` to the file.
 3. The budget file with today's counts.
-4. Docs: a section in [docs/testing.md](../testing.md) and one in chapter 19
+4. Docs: a section in [docs/testing.md](../../testing.md) and one in chapter 19
    of the book. The manual's agent chapter is compiled into
    `relish agent guide`, so it stays as it is.
 

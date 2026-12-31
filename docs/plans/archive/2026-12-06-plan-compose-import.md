@@ -2,8 +2,8 @@
 
 6 December 2026. Issue [#2110](https://github.com/reliaburger/reliaburger/issues/2110),
 milestone 0.3.6. Background: item 6 of the
-[0.4.x review](2026-11-19-review-0.4.x.md) and recommendation 4 of the
-[competitor review](../research/2026-10-15-competitor-review.md), which asks
+[0.4.x review](../2026-11-19-review-0.4.x.md) and recommendation 4 of the
+[competitor review](../../research/2026-10-15-competitor-review.md), which asks
 that a conversion "report every unsupported semantic, especially networks,
 dependencies, mounts and restart policy".
 

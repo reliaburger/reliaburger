@@ -601,7 +601,7 @@ implicit TLS default.
 
 ### 5.3 ACME Certificates (#1667, being built)
 
-> The plan is [`docs/plans/2026-11-06-plan-f08-acme.md`](../plans/2026-11-06-plan-f08-acme.md). It's built in four steps: (1) the account and the challenge route, with Pebble in CI; (2) issuance and serving on every node; (3) renewal, ARI and the `relish wtf` checks; (4) a run against Let's Encrypt staging on the appliance lab. Steps 1 to 3 are on the `0-4-0/acme` branch; step 4 is a lab run, not code.
+> The plan is [`docs/plans/archive/2026-11-06-plan-f08-acme.md`](../plans/archive/2026-11-06-plan-f08-acme.md). It's built in four steps: (1) the account and the challenge route, with Pebble in CI; (2) issuance and serving on every node; (3) renewal, ARI and the `relish wtf` checks; (4) a run against Let's Encrypt staging on the appliance lab. Steps 1 to 3 are on the `0-4-0/acme` branch; step 4 is a lab run, not code.
 
 **Who does what.** The leader is the cluster's one ACME client (`bun::acme::AcmeLeader`, a loop every node runs and only the leader acts in). It holds one account per cluster, places one order per host at a time, and writes each HTTP-01 challenge into council state. Every node answers the challenge on port 80 from its own replica, so the CA can validate against whichever node the host's DNS points at. HTTP-01 only: every node already listens on 80, and TLS-ALPN-01 or DNS-01 would add code to the TLS hot path or a DNS provider API per provider.
 

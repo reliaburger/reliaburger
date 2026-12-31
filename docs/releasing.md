@@ -589,7 +589,7 @@ has to exist on the cluster you leave, so the first crossing it helps is
 0.3.6 to the next format bump. That crossing is also the first that can test
 it across a real bump: from 0.4.0's gate, export a cluster on the previous
 release, import it into the candidate and check every app comes up healthy
-([plan](plans/2026-12-06-plan-config-export.md)). The pre-1.0 rule for known harness artefacts in
+([plan](plans/archive/2026-12-06-plan-config-export.md)). The pre-1.0 rule for known harness artefacts in
 the V02 soak (step 4 of [staging a candidate](#staging-a-candidate))
 stays as it is.
 
@@ -3109,7 +3109,7 @@ the real `curl … | sh` install against it on every host we advertise.
 
    0.4.1's gate adds three features (soak coverage plan chunks M, N and O),
    all on probation in their first gate (question 11 of the
-   [0.4.1 plan](plans/2026-12-06-plan-0.4.1.md)). Two of them run a server
+   [0.4.1 plan](plans/archive/2026-12-06-plan-0.4.1.md)). Two of them run a server
    on the Mac that the guests reach as `host.lima.internal`, Lima's name for
    the host. Each runs under
    [`soak_host_service.py`](../scripts/release/soak_host_service.py), which

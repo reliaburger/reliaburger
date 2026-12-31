@@ -7,7 +7,7 @@ undo and guardrails), built together with
 agents) and touching
 [#1730](https://github.com/reliaburger/reliaburger/issues/1730) (the MCP
 client's own token). The release plan is
-[2026-11-07-plan-0.2.8.md](archive/2026-11-07-plan-0.2.8.md); status lives in the
+[2026-11-07-plan-0.2.8.md](2026-11-07-plan-0.2.8.md); status lives in the
 [0.2.8 milestone](https://github.com/reliaburger/reliaburger/milestone/30).
 
 This document decides. The maintainer reviews the finished feature, so every
@@ -23,7 +23,7 @@ lifetime and `principal_kind` in audit. Its per-token read rate limit and
 session id stay in #1082 for 0.4.3 (numbered 0.4.2 when this was
 written).
 
-Background: the [AI SRE research](2026-10-18-research-ai-sre.md), ideas 2 and
+Background: the [AI SRE research](../2026-10-18-research-ai-sre.md), ideas 2 and
 5, and chapter 19, whose "What we chose not to build" said mutations would
 wait for 0.4.2. They don't any more.
 
@@ -478,7 +478,7 @@ work.
    0.4.1, #2845: an agent never changes desired state; a token a person
    made for it with `--faults` may inject and clear self-expiring workload
    faults in its namespaces, under the agent rails in
-   [chaos-smoker §8.1](../design/chaos-smoker.md#81-permission-model).)
+   [chaos-smoker §8.1](../../design/chaos-smoker.md#81-permission-model).)
 2. Nobody approves their own proposal, and no agent token approves, rejects
    or undoes anything directly.
 3. A policy never approves a `lossy` or `none`-reversibility proposal,
