@@ -109,6 +109,13 @@ guest_memory=$repository/scripts/release/sustained/guest-memory.sh
 # power_off, power_on and settle, shared with qualify-power-cut-endurance.sh.
 # shellcheck source=sustained/power.sh
 . "$repository/scripts/release/sustained/power.sh"
+# The torture history's live log (#3413), for a checker that knows nothing of
+# this harness: docs/design/torture-history.md.
+history_tool=$repository/scripts/release/torture_history.py
+history_converter=$repository/scripts/release/torture_history_convert.py
+history_log=
+# shellcheck source=sustained/history.sh
+. "$repository/scripts/release/sustained/history.sh"
 bun_memory_awk=$repository/scripts/release/sustained/bun-memory.awk
 # Smoker's node and disk faults, and faults on the job campaign's runs (the
 # soak coverage plan's chunk E).
@@ -554,9 +561,15 @@ api_node() {
 # rel_budget for the call.
 rel_budget=330
 rel_on() {
-    local node=$1; shift
+    local node=$1 asked='' result=0
+    shift
+    # The torture history notes what changes the cluster. slo_rollout notes
+    # its own, outside the time it measures.
+    [ -n "${history_off:-}" ] || asked=$(history_ask "$node" "$@")
     RELIABURGER_TOKEN=$(cat "$evidence/.token") with_timeout "$rel_budget" "$relish" \
-        --endpoint "https://127.0.0.1:$(( api_port + node - 1 ))" --ca-cert "$ca" "$@"
+        --endpoint "https://127.0.0.1:$(( api_port + node - 1 ))" --ca-cert "$ca" "$@" || result=$?
+    history_answer "$asked" "$result"
+    return "$result"
 }
 rel() { rel_on "$(api_node)" "$@"; }
 api_get() {
@@ -587,7 +600,11 @@ kill_bun() {
     local node=$1
     job_mark_fault "$node" "${current_slot:-agent-kill}" wait
     check expect "$evidence" restart "${vm[node]}"
-    gsh "$node" 'kill -9 "$(systemctl show -p MainPID --value reliaburger.service)"'
+    local fault result=0
+    fault=$(history_fault_start control_kill "$node")
+    gsh "$node" 'kill -9 "$(systemctl show -p MainPID --value reliaburger.service)"' || result=$?
+    history_fault_active "$fault" "$result"
+    return "$result"
 }
 
 # --- the soak CA and operator ingress certificates ------------------------------
@@ -1803,6 +1820,7 @@ slot_deploy_kill() {
 # power_off and power_on (sustained/power.sh) cut a node's VM and bring it
 # back; these hooks are the soak's bookkeeping around them.
 power_offs=0
+history_power=('' '' '' '')
 power_before_off() {
     local node=$1
     # The wait comes after resume_cut_mark, so it can loosen that mark by as
@@ -1816,9 +1834,13 @@ power_before_off() {
     [ "$node" != 2 ] || restarts+=(--restarts writer)
     [ "$node" != 1 ] || [ "$tier" != day ] || restarts+=(--restarts redis)
     check power-cut "$evidence" ${restarts[@]+"${restarts[@]}"}
+    history_power[node]=$(history_fault_start power_off "$node")
 }
+power_after_off() { history_fault_active "${history_power[$1]}" "$2"; }
+power_before_on() { history_fault_clear "${history_power[$1]}"; }
 power_after_on() {
     local node=$1
+    [ "$2" -ne 0 ] || history_fault_end "${history_power[node]}"
     push_current_pair "$node"
 }
 
@@ -1878,7 +1900,10 @@ slot_node_fault() {
     open_window "node-$kind" 0 "${vm[node]}"
     avoid=$node
     job_mark_fault "$node" "${current_slot%%:*}:$kind" wait
+    local fault_kinds=(link_delay disk_full slow_disk) fault
+    fault=$(history_fault_start "${fault_kinds[$(( (node_fault_index - 1) % 3 ))]}" "$node")
     gsh "$node" "PEER=${address[peer]}; $(node_fault_script "$kind" start)" > "$log" 2>&1 || result=$?
+    history_fault_active "$fault" "$result"
     event --phase "fault:node-$kind" --target "${vm[node]}" --exit "$result" --command "$kind" --detail "held $hold s"
     [ "$result" -eq 0 ] || record_failure "node-$kind" "could not inject $kind on ${vm[node]}; see ${log##*/}"
     event --phase "effect:node-$kind" --target "${vm[node]}" \
@@ -1891,8 +1916,12 @@ slot_node_fault() {
         wait_until $(( next < until ? next : until ))
         job_mark_fault "$node" "${current_slot%%:*}:$kind"
     done
-    gsh "$node" "$(node_fault_script "$kind" stop)" >> "$log" 2>&1 \
-        || record_failure "node-$kind" "could not remove $kind from ${vm[node]}; see ${log##*/}"
+    history_fault_clear "$fault"
+    if gsh "$node" "$(node_fault_script "$kind" stop)" >> "$log" 2>&1; then
+        history_fault_end "$fault"
+    else
+        record_failure "node-$kind" "could not remove $kind from ${vm[node]}; see ${log##*/}"
+    fi
     # Before the settle's checks judge the node's RSS (#2946).
     [ "$kind" != slow-fsync ] || malloc_point_after "$node" "node-$kind-$node_fault_index"
     settle "fault:node-$kind" 300 || true
@@ -2008,10 +2037,15 @@ special_graceful() {
     open_window graceful-stop 3
     keep_host_logs graceful-stop 1 2 3
     down=(0 1 1 1)
-    "$relish" local stop > "$evidence/snapshots/graceful-stop.log" 2>&1 || true
+    local result=0 fault
+    fault=$(history_fault_start stop_cluster 1 2 3)
+    "$relish" local stop > "$evidence/snapshots/graceful-stop.log" 2>&1 || result=$?
+    history_fault_active "$fault" "$result"
     event --phase special:graceful-stop
-    local result=0
+    result=0
+    history_fault_clear "$fault"
     "$relish" local start > "$evidence/snapshots/graceful-start.log" 2>&1 || result=$?
+    [ "$result" -ne 0 ] || history_fault_end "$fault"
     down=(0 0 0 0)
     [ "$result" -eq 0 ] || record_failure graceful-start "relish local start exited $result"
     settle special:graceful-stop 600 || true
@@ -2046,11 +2080,12 @@ special_all_off() {
     power_off 3
     event --phase special:all-off
     wait_until $(( $(date +%s) + hold_min ))
-    local result=0
+    local result=0 node
+    for node in 1 2 3; do history_fault_clear "${history_power[node]}"; done
     "$relish" local start > "$evidence/snapshots/all-off-start.log" 2>&1 || result=$?
     down=(0 0 0 0)
-    local node
     for node in 1 2 3; do
+        [ "$result" -ne 0 ] || history_fault_end "${history_power[node]}"
         push_current_pair "$node"
     done
     [ "$result" -eq 0 ] || record_failure all-off-start "relish local start exited $result"
@@ -2065,7 +2100,7 @@ upgrade_walks=0
 release_version=
 slot_upgrade() {
     upgrade_walks=$(( upgrade_walks + 1 ))
-    local target name inject started
+    local target name inject started asked result=0
     name=${soak_bun##*/}
     target=${name#bun-v}
     inject=$(( upgrade_walks % 2 ))
@@ -2077,9 +2112,12 @@ slot_upgrade() {
     # The countersigned envelope, under the name upgrade start looks for.
     with_timeout 300 "$limactl" copy "$soak_bun" "$soak_sig" "${vm[1]}:/var/tmp/" > /dev/null
     gsh 1 "install -m 600 /dev/null /root/.soak-token && cat > /root/.soak-token" < "$evidence/.token"
+    asked=$(history_call 1 upgrade "to=$target")
     started=$(date +%s)
     gsh 1 "RELIABURGER_TOKEN=\$(cat /root/.soak-token) relish --endpoint https://127.0.0.1:9117 --ca-cert /etc/reliaburger/identity/root-ca.crt upgrade start --binary /var/tmp/$name --registry ${address[1]}:5050 --allow-downgrade" \
-        > "$evidence/snapshots/upgrade-$upgrade_walks-start.log" 2>&1 || record_failure upgrade "upgrade start failed; see upgrade-$upgrade_walks-start.log"
+        > "$evidence/snapshots/upgrade-$upgrade_walks-start.log" 2>&1 || result=$?
+    history_answer "$asked" "$result"
+    [ "$result" -eq 0 ] || record_failure upgrade "upgrade start failed; see upgrade-$upgrade_walks-start.log"
     if [ "$inject" -eq 1 ]; then
         sleep "$(random_between walk-fault-delay 10 60)"
         if [ $(( upgrade_walks % 4 )) -eq 1 ]; then kill_bun "$(current_leader || echo 1)"; else
@@ -2091,9 +2129,13 @@ slot_upgrade() {
     # refused as "already in progress". A paused run needs no wait, since
     # rollback replaces it.
     if wait_versions "$target" 600 "$started" upgrade; then wait_upgrade_idle 120 || true; fi
+    asked=$(history_call 1 upgrade "to=$release_version")
+    result=0
     started=$(date +%s)
     gsh 1 "RELIABURGER_TOKEN=\$(cat /root/.soak-token) relish --endpoint https://127.0.0.1:9117 --ca-cert /etc/reliaburger/identity/root-ca.crt upgrade rollback v$release_version" \
-        > "$evidence/snapshots/upgrade-$upgrade_walks-rollback.log" 2>&1 || record_failure upgrade "upgrade rollback failed"
+        > "$evidence/snapshots/upgrade-$upgrade_walks-rollback.log" 2>&1 || result=$?
+    history_answer "$asked" "$result"
+    [ "$result" -eq 0 ] || record_failure upgrade "upgrade rollback failed"
     wait_versions "$release_version" 600 "$started" rollback || true
     settle upgrade:settle 600 || true
     return 0
@@ -2161,16 +2203,21 @@ wait_versions() {
 slo_rollout() {
     [ -z "$window_label" ] || return 0
     local before=$evidence/.slo-before.json after=$evidence/.slo-after.json node expected=0 started applied
-    local deadline starts code ms args=()
+    local deadline starts code ms args=() asked
     for node in 1 2 3; do [ "${down[node]}" = 1 ] || expected=$(( expected + 1 )); done
     node=$(api_node)
     api_get "$node" /v1/deploys/history/soak-slo > "$before" 2>/dev/null || return 0
     slo_generation=$(( slo_generation + 1 ))
     meta slo_generation "$slo_generation"
     slo_workloads > "$evidence/workloads-slo.toml"
+    asked=$(history_ask "$node" apply -f "$evidence/workloads-slo.toml")
     started=$(now_ms)
-    if ! rel apply -f "$evidence/workloads-slo.toml" > "$evidence/snapshots/slo-apply-$slo_generation.log" 2>&1; then
-        slo rollout "$evidence" --apply-ms $(( $(now_ms) - started )) --failed "generation $slo_generation: relish apply failed"
+    code=0
+    history_off=1 rel apply -f "$evidence/workloads-slo.toml" > "$evidence/snapshots/slo-apply-$slo_generation.log" 2>&1 || code=$?
+    if [ "$code" -ne 0 ]; then
+        applied=$(now_ms)
+        history_answer "$asked" "$code" "$applied"
+        slo rollout "$evidence" --apply-ms $(( applied - started )) --failed "generation $slo_generation: relish apply failed"
         event --phase slo:rollout --verdict fail --detail "generation $slo_generation: relish apply failed"
         return 0
     fi
@@ -2184,6 +2231,7 @@ slo_rollout() {
         fi
         [ "$code" -ne 0 ] || break
         if [ "$code" -eq 2 ] || [ "$(date +%s)" -ge "$deadline" ]; then
+            history_answer "$asked" 0 "$applied"
             [ "$code" -eq 2 ] || starts="not ready within $slo_rollout_budget s"
             slo rollout "$evidence" --apply-ms $(( applied - started )) --failed "generation $slo_generation: $starts"
             event --phase slo:rollout --verdict fail --detail "generation $slo_generation: $starts"
@@ -2192,6 +2240,7 @@ slo_rollout() {
         sleep 1
     done
     ms=$(( $(now_ms) - applied ))
+    history_answer "$asked" 0 "$applied"
     for code in $starts; do args+=(--start-ms "$code"); done
     slo rollout "$evidence" --apply-ms $(( applied - started )) --ready-ms "$ms" ${args[@]+"${args[@]}"}
     event --phase slo:rollout --verdict ok --detail "generation $slo_generation: apply $(( applied - started )) ms, ready $ms ms, starts $starts"
@@ -2520,6 +2569,7 @@ finish() {
         meta notes+ "The harness stopped early (exit $result) during ${current_slot:-setup}"
         meta result FAIL
     fi
+    history_write
     local rendered=0
     check render "$evidence" "$record" || rendered=$?
     printf '\nrecord: %s\n' "$record"
@@ -2621,6 +2671,7 @@ if [ "$plan" = true ]; then
 fi
 
 features_ready=false
+history_log=$evidence/history-live.jsonl
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP

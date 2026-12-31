@@ -11,7 +11,11 @@
 # and defines with_timeout SECONDS COMMAND... (each harness has its own) and
 # these hooks:
 #   power_before_off N        just before node N's power is cut
-#   power_after_on N          just after `relish local start N` returns
+#   power_after_on N STATUS   just after `relish local start N` returns STATUS
+# It may define these too, for the torture history (sustained/history.sh):
+#   power_after_off N STATUS  just after the cut; STATUS is limactl's
+#   power_before_on N         just before power_on powers node N back on
+# and it defines:
 #   settle_probe              one settle check; status 0 when the cluster is clean
 #   settle_between            after each check, whatever its result
 #   settle_succeeded LABEL S  settled after S seconds
@@ -25,10 +29,11 @@
 # Cut node N's power: `limactl stop --force` kills the VM process, with no
 # shutdown in the guest.
 power_off() {
-    local node=$1
+    local node=$1 result=0
     power_before_off "$node"
     down[node]=1
-    with_timeout 120 "$limactl" stop --force "${vm[node]}" > "$power_log_dir/power-off-$node-$(date +%s).log" 2>&1 || true
+    with_timeout 120 "$limactl" stop --force "${vm[node]}" > "$power_log_dir/power-off-$node-$(date +%s).log" 2>&1 || result=$?
+    ! declare -F power_after_off > /dev/null || power_after_off "$node" "$result"
 }
 
 # Power node N back on and wait for its API (`relish local start N`). The
@@ -37,10 +42,11 @@ power_off() {
 # cut again.
 power_on() {
     local node=$1 result=0
+    ! declare -F power_before_on > /dev/null || power_before_on "$node"
     with_timeout 600 "$relish" local start "$node" > "$power_log_dir/power-on-$node-$(date +%s).log" 2>&1 \
         || result=$?
     down[node]=0
-    power_after_on "$node"
+    power_after_on "$node" "$result"
     return "$result"
 }
 

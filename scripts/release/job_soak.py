@@ -1335,6 +1335,12 @@ def run(options):
             return json.loads(result.stdout)
         with ThreadPoolExecutor(max_workers=3) as workers: samples=list(workers.map(read,nodes))
         return match_activity([s for s in samples if s],int(time.time()))
+    # The torture history's record of what this controller asks for. Imported
+    # here because the guests get a copy of this file alone.
+    import torture_history
+    log=torture_history.JobLog(evidence/"history-live.jsonl")
+    api.request=log.wrap(api.request)
+    receipts=log.effects(receipts)
     target_rate={"target":options.target_rate or DEFAULT_TARGET_RATE,
                  "day":options.target_rate or DAY_DEFAULT_RATE}.get(options.load)
     campaign=Campaign(evidence/"jobs",api,urls,evidence.joinpath("jobs/.token").read_text().strip(),receipts,activity,
