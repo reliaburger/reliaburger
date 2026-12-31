@@ -1171,29 +1171,20 @@ impl ProcessControl {
         if request_line.len() > process_owner::exec::REQUEST_LIMIT {
             return Err(io::Error::other("exec request exceeds size limit"));
         }
-        // BLOCKING-OK: opens /dev/null, a character device with no disk behind it
-        let (local, child) = super::exec_stream::command_stdio(request)?;
-        let socket = tokio::time::timeout(
-            OWNER_ATTACH_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                // `child` drops when this returns: once the owner has its
-                // copies, Bun must hold none.
-                send_attach_request(&path, &request_line, child)
-            }),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process attach timed out"))?
-        .map_err(io::Error::other)??;
-        let mut reader = tokio::io::BufReader::new(socket);
-        let started = tokio::time::timeout(OWNER_ATTACH_TIMEOUT, read_owner_line(&mut reader))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "process attach timed out"))??;
-        if let Some(error) = started.get("error") {
-            return Err(io::Error::other(format!("process exec refused: {error}")));
-        }
-        if started.get("started") != Some(&serde_json::Value::Bool(true)) {
-            return Err(io::Error::other("invalid process attach answer"));
-        }
+        // One deadline for every attempt, so asking again never stretches
+        // what a caller waits to hear that its command started.
+        let deadline = tokio::time::Instant::now() + OWNER_ATTACH_TIMEOUT;
+        let mut attempt = 1;
+        let (local, mut reader) = loop {
+            match start_attach(&path, &request_line, request, deadline).await {
+                Err(AttachStart::Unread(_)) if attempt < OWNER_REQUEST_ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(AttachStart::Unread(error) | AttachStart::Failed(error)) => return Err(error),
+                Ok(started) => break started,
+            }
+        };
         // The owner's second line is the command's exit. The reader holds the
         // socket, so dropping this future (the session ending) closes it.
         let instance = id.clone();
@@ -1645,9 +1636,101 @@ async fn read_owner_line(
     serde_json::from_slice(&bytes).map_err(io::Error::from)
 }
 
+/// Why one attempt to start a streaming exec failed.
+enum AttachStart {
+    /// The owner hung up before it read the request, so no command
+    /// started and asking again is safe.
+    Unread(io::Error),
+    /// Anything else. The command may be running, so this is the answer.
+    Failed(io::Error),
+}
+
+/// One attempt to start a streaming exec through the owner at `path`:
+/// fresh stdio for the command, the request with that stdio beside it, and
+/// the owner's first answer, all by `deadline`. Returns Bun's side of the
+/// stdio and the socket, positioned after the owner's "started" line.
+///
+/// A live owner hangs up on a client whose request hasn't arrived within
+/// its read timeout (#3401). A Bun starved between `connect` and `sendmsg`
+/// then hears "Broken pipe" as it sends, or, when the request lands just as
+/// the owner hangs up, "Connection reset by peer" as it reads: Linux resets
+/// the connection only when the owner closed it with the request still
+/// unread. Either way the owner never read the request, so no command
+/// started. On macOS that reset reads as an end of file, which is also
+/// what an owner that died after starting the command leaves, so it is
+/// never asked again.
+async fn start_attach(
+    path: &Path,
+    request_line: &str,
+    request: &super::exec_stream::AttachRequest,
+    deadline: tokio::time::Instant,
+) -> Result<
+    (
+        super::exec_stream::LocalStdio,
+        tokio::io::BufReader<tokio::net::UnixStream>,
+    ),
+    AttachStart,
+> {
+    let timed_out = || {
+        AttachStart::Failed(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "process attach timed out",
+        ))
+    };
+    // BLOCKING-OK: opens /dev/null, a character device with no disk behind it
+    let (local, child) = super::exec_stream::command_stdio(request).map_err(AttachStart::Failed)?;
+    let path = path.to_path_buf();
+    let line = request_line.to_string();
+    let socket = tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            // `child` drops when this returns: once the owner has its
+            // copies, Bun must hold none.
+            send_attach_request(&path, &line, child)
+        }),
+    )
+    .await
+    .map_err(|_| timed_out())?
+    .map_err(|error| AttachStart::Failed(io::Error::other(error)))?
+    .map_err(|error| {
+        if dropped_connection(&error) {
+            AttachStart::Unread(error)
+        } else {
+            AttachStart::Failed(error)
+        }
+    })?;
+    let mut reader = tokio::io::BufReader::new(socket);
+    let started = tokio::time::timeout_at(deadline, read_owner_line(&mut reader))
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| {
+            // Only a reset proves the request went unread. An end of file
+            // is never asked again: the owner may have read the request and
+            // died after starting the command, and running it twice is
+            // worse than a failed attach.
+            if error.kind() == io::ErrorKind::ConnectionReset {
+                AttachStart::Unread(error)
+            } else {
+                AttachStart::Failed(error)
+            }
+        })?;
+    if let Some(error) = started.get("error") {
+        return Err(AttachStart::Failed(io::Error::other(format!(
+            "process exec refused: {error}"
+        ))));
+    }
+    if started.get("started") != Some(&serde_json::Value::Bool(true)) {
+        return Err(AttachStart::Failed(io::Error::other(
+            "invalid process attach answer",
+        )));
+    }
+    Ok((local, reader))
+}
+
 /// Connect to the owner at `path` and send it `request`, with the
-/// command's stdio as SCM_RIGHTS beside it. Blocking: run it off the
-/// runtime. Returns the connected socket, non-blocking, for Tokio.
+/// command's stdio as SCM_RIGHTS beside it, once: [`start_attach`]'s caller
+/// asks again. Blocking: run it off the runtime. Returns the connected
+/// socket, non-blocking, for Tokio.
 fn send_attach_request(
     path: &Path,
     request: &str,
@@ -1656,16 +1739,7 @@ fn send_attach_request(
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
     use std::io::Write;
     use std::os::fd::AsRawFd;
-    let mut attempt = 1;
-    let mut socket = loop {
-        match connect_owner(path) {
-            Err(error) if dropped_connection(&error) && attempt < OWNER_REQUEST_ATTEMPTS => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            connected => break connected?,
-        }
-    };
+    let mut socket = connect_owner(path)?;
     let descriptors = stdio.each_ref().map(|fd| fd.as_raw_fd());
     let bytes = request.as_bytes();
     let sent = sendmsg::<()>(
@@ -2806,6 +2880,27 @@ mod tests {
 
     impl ImpatientOwner {
         async fn start(control: &ProcessControl, id: &InstanceId, dropped: usize) -> Self {
+            Self::serving(control, id, dropped, false, |connection, pid| {
+                let mut line = String::new();
+                std::io::BufReader::new(&*connection)
+                    .read_line(&mut line)
+                    .unwrap();
+                let response = serde_json::json!({"phase": {"state": "running", "pid": pid}});
+                writeln!(connection, "{response}").unwrap();
+            })
+            .await
+        }
+
+        /// An owner that drops its first `dropped` connections, each once
+        /// its request has arrived when `unread` (so the client may hear a
+        /// reset, not a broken pipe), and answers the rest with `answer`.
+        async fn serving(
+            control: &ProcessControl,
+            id: &InstanceId,
+            dropped: usize,
+            unread: bool,
+            answer: impl Fn(&mut std::os::unix::net::UnixStream, u32) + Send + 'static,
+        ) -> Self {
             control.prepare(id, &spec()).await.unwrap();
             let directory = control.directory(id).unwrap();
             let mut record = control.load(id).unwrap();
@@ -2825,14 +2920,19 @@ mod tests {
                 for (index, connection) in listener.incoming().enumerate() {
                     let mut connection = connection.unwrap();
                     if index < dropped {
+                        if unread {
+                            use std::os::fd::AsRawFd;
+                            let mut byte = [0_u8; 1];
+                            // Blocks until the request is there, and leaves it.
+                            let _ = nix::sys::socket::recv(
+                                connection.as_raw_fd(),
+                                &mut byte,
+                                nix::sys::socket::MsgFlags::MSG_PEEK,
+                            );
+                        }
                         continue;
                     }
-                    let mut line = String::new();
-                    std::io::BufReader::new(&connection)
-                        .read_line(&mut line)
-                        .unwrap();
-                    let response = serde_json::json!({"phase": {"state": "running", "pid": pid}});
-                    writeln!(connection, "{response}").unwrap();
+                    answer(&mut connection, pid);
                 }
             });
             Self {
@@ -3083,6 +3183,87 @@ mod tests {
         drop(UnixListener::bind(&socket).unwrap());
         let error = deliver_exec_request(&socket, "exec\n").await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// The owner's answer to a streaming exec: the command started, and
+    /// exited 0. Reading the request with a plain read drops the stdio sent
+    /// beside it, so the session's output ends.
+    fn answer_attach(connection: &mut std::os::unix::net::UnixStream, _pid: u32) {
+        let mut line = String::new();
+        std::io::BufReader::new(&*connection)
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.contains("\"action\":\"attach\""), "{line}");
+        connection
+            .write_all(b"{\"started\":true}\n{\"exit_code\":0}\n")
+            .unwrap();
+    }
+
+    fn attach_request() -> super::super::exec_stream::AttachRequest {
+        super::super::exec_stream::AttachRequest {
+            command: vec!["true".into()],
+            terminal: None,
+            stdin: false,
+        }
+    }
+
+    /// #3401: a live owner hangs up on a client whose request hasn't
+    /// arrived within its read timeout, and a starved Bun's streaming exec
+    /// then failed with "Broken pipe", or with "Connection reset by peer"
+    /// when the request landed just as the owner hung up. The owner never
+    /// read it, so no command started: the attach sends it again, with
+    /// fresh stdio. Linux only: macOS reports the unread hang-up as an end
+    /// of file, which can't be told from an owner that died after starting
+    /// the command.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_request_is_sent_again_when_the_owner_drops_it_unread() {
+        use super::super::exec_stream::{ExecEvent, ExecExit};
+        let root = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), PathBuf::from("/bin/false"));
+        let id = InstanceId("default__impatient-attach-0".into());
+        let _owner = ImpatientOwner::serving(&control, &id, 3, true, answer_attach).await;
+        let mut session = control
+            .attach(&id, &["true".into()], &attach_request())
+            .await
+            .unwrap();
+        let last = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match session.events.recv().await {
+                    Some(ExecEvent::Output { .. }) => {}
+                    last => return last,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(last, Some(ExecEvent::Exit(ExecExit::exited(Some(0)))));
+    }
+
+    /// An attach to an owner that drops every request unread fails, soon,
+    /// instead of asking forever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_gives_up_on_an_owner_that_drops_every_request() {
+        let root = tempfile::tempdir().unwrap();
+        let control = ProcessControl::new(root.path().join("owners"), PathBuf::from("/bin/false"));
+        let id = InstanceId("default__silent-attach-0".into());
+        let _owner = ImpatientOwner::serving(&control, &id, usize::MAX, true, answer_attach).await;
+        let started = Instant::now();
+        let Err(error) = control
+            .attach(&id, &["true".into()], &attach_request())
+            .await
+        else {
+            panic!("an owner that never reads must fail the attach");
+        };
+        #[cfg(target_os = "linux")]
+        assert!(dropped_connection(&error), "{error:?}");
+        #[cfg(not(target_os = "linux"))]
+        let _ = error;
+        assert!(
+            started.elapsed() < OWNER_ATTACH_TIMEOUT,
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
