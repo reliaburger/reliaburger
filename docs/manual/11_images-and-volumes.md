@@ -895,6 +895,18 @@ keeping) and ship once the store is back. Change `upload_url` and the new
 destination receives every retained snapshot. `relish snapshot list` shows
 which destinations hold each one.
 
+On a node in a cluster, a sweep snapshots only the apps the leader places on
+that node, and an app with a standby only while the node holds the app's
+writer lease ([Standby copies](#standby-copies)). A home cut
+off from the cluster stops snapshotting when its lease runs out, at most a
+minute after the cut and before the leader may fail the app over, so it
+never archives a copy that someone else has since taken over. Bun logs each
+app it leaves out and why (`not snapshotting default/db: it has a standby,
+and this node holds no writer lease for it`). A Bun that has just started
+snapshots nothing until the leader has answered it. Snapshots taken before
+any of that still upload. A Bun that isn't in a cluster snapshots every
+volume it holds.
+
 Archives are streamed to a spool file in `<volumes>/.snapshot-spool` and
 uploaded in 8 MiB parts, so a large volume doesn't need its size in memory.
 The spool always leaves 5% of the volumes filesystem free, or 10 GiB on a
@@ -1004,6 +1016,13 @@ declares, so the volumes come back from one moment; if no snapshot covers
 them all, name archives with `--archive`, once per volume, using the manifest
 keys `relish snapshot list --from` prints. Archives of any other volume, such
 as one the app no longer declares, are ignored, and naming one is refused.
+It also skips any archive a node took after the app had moved off that node,
+by a move, a failover or an earlier restore that the council still keeps a
+record of: that copy stopped being the app's when the move was asked for.
+So after a failover, a restore takes the new home's newest archive, or, if
+the new home hasn't taken one yet, the newest one the old home took while it
+was still the home. You can still name a skipped archive with `--archive`.
+`relish snapshot rehearse` picks its archives the same way.
 
 `relish` lists the store with the credentials in its own environment, and
 the target opens it with the credentials in the target's environment, as the

@@ -6217,11 +6217,14 @@ pub async fn snapshot_list_from(
 /// is no volume of the app's (a tombstone an older build uploaded, or a
 /// volume the app no longer declares, #3350): it's ignored, and naming one
 /// is refused. A named manifest that can't be read fails with the reader's
-/// code.
+/// code. With none named, an archive a node took after it had handed the
+/// app on (`handovers`, #3367) is never chosen: it holds a copy nobody
+/// writes to any more. Naming one is the operator's call, and is allowed.
 pub fn choose_archives(
     listed: Vec<crate::grill::archive::ListedArchive>,
     named: &[String],
     declared: &[String],
+    handovers: &[Handover],
 ) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
     if declared.is_empty() {
         return Err(RelishError::SnapshotRestore(
@@ -6229,7 +6232,7 @@ pub fn choose_archives(
         ));
     }
     if named.is_empty() {
-        return newest_whole_snapshot(listed, declared);
+        return newest_whole_snapshot(listed, declared, handovers);
     }
     let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
     let mut listed = listed;
@@ -6285,19 +6288,28 @@ pub fn choose_archives(
 /// `declared`, so the volumes come back from one moment (#3265 review). A
 /// snapshot is one node's name for one sweep: every volume's archive from
 /// that node under that name. `listed` is newest first; archives of any
-/// other volume are left out (#3350).
+/// other volume are left out (#3350), and so are archives a node took after
+/// it had handed the app on (#3367).
 fn newest_whole_snapshot(
     listed: Vec<crate::grill::archive::ListedArchive>,
     declared: &[String],
+    handovers: &[Handover],
 ) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
-    let readable: Vec<_> = listed
+    let (readable, stale): (Vec<_>, Vec<_>) = listed
         .into_iter()
         .filter_map(|archive| archive.manifest.ok().map(|m| (archive.manifest_key, m)))
         .filter(|(_, manifest)| declared.contains(&manifest.volume_path))
-        .collect();
+        .partition(|(_, manifest)| !taken_after_handing_on(handovers, manifest));
     let mut volumes: Vec<&str> = declared.iter().map(String::as_str).collect();
     volumes.sort_unstable();
     volumes.dedup();
+    if readable.is_empty() && !stale.is_empty() {
+        return Err(RelishError::SnapshotRestore(format!(
+            "every readable archive of the app's volumes ({}) was taken by a node after the \
+             app had moved off it; name one with --archive if you mean to restore it",
+            volumes.join(", ")
+        )));
+    }
     if readable.is_empty() {
         return Err(RelishError::SnapshotRestore(format!(
             "the store holds no readable archive of the app's volumes ({}); `relish snapshot \
@@ -6333,6 +6345,63 @@ fn newest_whole_snapshot(
          archive per volume with --archive",
         volumes.join(", ")
     )))
+}
+
+/// One handover of an app between nodes, as the council recorded it: a
+/// move, a failover or a restore that got past activation (#3367).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handover {
+    /// The node the app left.
+    pub from: String,
+    /// The node it went to.
+    pub to: String,
+    /// When it was asked for, in milliseconds since the Unix epoch: the
+    /// failover's decision, or the request of a move or a restore. The
+    /// node it left may still snapshot until activation, so this errs
+    /// towards leaving out an archive that was still current.
+    pub at_unix_ms: u64,
+}
+
+/// `namespace/app`'s handovers among the moves the cluster keeps.
+pub fn handovers_of(
+    moves: &[crate::moves::MoveRecord],
+    namespace: &str,
+    app: &str,
+) -> Vec<Handover> {
+    moves
+        .iter()
+        .filter(|record| {
+            record.replica.app.namespace == namespace
+                && record.replica.app.name == app
+                && record.phase.past_activation()
+        })
+        .map(|record| Handover {
+            from: record.source.0.clone(),
+            to: record.target.0.clone(),
+            at_unix_ms: record.requested_at_unix_ms,
+        })
+        .collect()
+}
+
+/// Whether the node that took `manifest`'s snapshot had handed the app on
+/// by then: the last handover before it that involves the node took the
+/// app away from it. A node that never handed the app on, or got it back,
+/// took a snapshot of the app's current data.
+fn taken_after_handing_on(
+    handovers: &[Handover],
+    manifest: &crate::grill::archive::manifest::ArchiveManifest,
+) -> bool {
+    let taken_ms = manifest
+        .created_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|taken| u64::try_from(taken.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    handovers
+        .iter()
+        .filter(|handover| handover.at_unix_ms <= taken_ms)
+        .filter(|handover| handover.from == manifest.node || handover.to == manifest.node)
+        .max_by_key(|handover| handover.at_unix_ms)
+        .is_some_and(|last| last.from == manifest.node && last.to != manifest.node)
 }
 
 /// The archive key a listed manifest names, so `--archive` takes either.
@@ -6429,11 +6498,12 @@ pub async fn restore_from_store(
         .map_err(|e| RelishError::SnapshotRestore(format!("{}: {e}", e.code())))?;
     require_a_readable_archive(&listed)?;
     let declared = declared_volumes(client, request.app, request.namespace).await?;
+    let handovers = handovers_of(&client.moves().await?.moves, request.namespace, request.app);
     let command = crate::moves::RestoreCommand {
         app: request.app.to_string(),
         namespace: request.namespace.to_string(),
         from: request.from.to_string(),
-        archives: choose_archives(listed, request.archives, &declared)?,
+        archives: choose_archives(listed, request.archives, &declared, &handovers)?,
         to: request.to.map(str::to_string),
         node_is_off: request.node_is_off.map(str::to_string),
     };
@@ -6583,6 +6653,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
+            &[],
         )
         .unwrap();
         let picked: Vec<_> = chosen
@@ -6590,7 +6661,7 @@ mod tests {
             .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
             .collect();
         assert_eq!(picked, [("/data", "m2"), ("/logs", "m3")]);
-        assert!(super::choose_archives(Vec::new(), &[], &declared(&["/data"])).is_err());
+        assert!(super::choose_archives(Vec::new(), &[], &declared(&["/data"]), &[]).is_err());
         let torn = super::choose_archives(
             vec![
                 taken("m1", "/data", "a", "300"),
@@ -6598,6 +6669,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
+            &[],
         )
         .unwrap_err()
         .to_string();
@@ -6612,6 +6684,7 @@ mod tests {
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m3".into()],
             &declared(&["/data"]),
+            &[],
         )
         .unwrap();
         assert_eq!(chosen[0].manifest, "m3");
@@ -6619,6 +6692,7 @@ mod tests {
             vec![listed("m1", "/data")],
             &["nope".into()],
             &declared(&["/data"]),
+            &[],
         )
         .unwrap_err()
         .to_string();
@@ -6627,6 +6701,7 @@ mod tests {
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m1".into(), "m3".into()],
             &declared(&["/data"]),
+            &[],
         )
         .unwrap_err()
         .to_string();
@@ -6638,9 +6713,10 @@ mod tests {
                 problem: crate::grill::archive::ManifestProblem::BeforeSealing,
             }),
         };
-        let error = super::choose_archives(vec![unreadable], &["m9".into()], &declared(&["/data"]))
-            .unwrap_err()
-            .to_string();
+        let error =
+            super::choose_archives(vec![unreadable], &["m9".into()], &declared(&["/data"]), &[])
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("manifest_unreadable"), "{error}");
     }
 
@@ -6698,6 +6774,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data"]),
+            &[],
         )
         .unwrap();
         let picked: Vec<_> = chosen
@@ -6715,6 +6792,7 @@ mod tests {
             ],
             &["t1".into()],
             &declared(&["/data"]),
+            &[],
         )
         .unwrap_err()
         .to_string();
@@ -6729,6 +6807,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
+            &[],
         )
         .unwrap_err()
         .to_string();
@@ -6738,10 +6817,140 @@ mod tests {
                 && !missing.contains("tombstone"),
             "{missing}"
         );
-        let none = super::choose_archives(vec![taken("m2", "/data", "a", "1")], &[], &[])
+        let none = super::choose_archives(vec![taken("m2", "/data", "a", "1")], &[], &[], &[])
             .unwrap_err()
             .to_string();
         assert!(none.contains("declares no managed volume"), "{none}");
+    }
+
+    /// A snapshot `node` took at `secs` past the epoch, of `/data`.
+    fn taken_at(key: &str, node: &str, secs: u64) -> crate::grill::archive::ListedArchive {
+        let mut archive = taken(key, "/data", node, &secs.to_string());
+        if let Ok(manifest) = archive.manifest.as_mut() {
+            manifest.created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        }
+        archive
+    }
+
+    fn handover(from: &str, to: &str, secs: u64) -> super::Handover {
+        super::Handover {
+            from: from.into(),
+            to: to.into(),
+            at_unix_ms: secs * 1000,
+        }
+    }
+
+    fn picked(chosen: &[crate::moves::RestoreChoice]) -> Vec<&str> {
+        chosen
+            .iter()
+            .map(|choice| choice.manifest.as_str())
+            .collect()
+    }
+
+    /// #3367: a home cut off from the cluster kept snapshotting after the
+    /// leader failed its app over to `b` at 1000 s, and uploaded those
+    /// archives once its link was back. With no `--archive`, a restore
+    /// skips them, even when one is newer than the new home's: `a` took it
+    /// after it had handed the app on.
+    #[test]
+    fn a_restore_skips_a_stale_home_archive_newer_than_the_current_homes() {
+        let failover = [handover("a", "b", 1000)];
+        let data = declared(&["/data"]);
+        let store = || {
+            vec![
+                taken_at("stale", "a", 1100),
+                taken_at("new-home", "b", 1050),
+                taken_at("before", "a", 900),
+            ]
+        };
+        let chosen = super::choose_archives(store(), &[], &data, &failover).unwrap();
+        assert_eq!(picked(&chosen), ["new-home"]);
+
+        // Before the new home's first snapshot, the newest archive taken
+        // while `a` was the home.
+        let early = vec![taken_at("stale", "a", 1100), taken_at("before", "a", 900)];
+        let chosen = super::choose_archives(early, &[], &data, &failover).unwrap();
+        assert_eq!(picked(&chosen), ["before"]);
+
+        // Once the app has moved back to `a`, its archives are current again.
+        let back = [handover("a", "b", 1000), handover("b", "a", 1080)];
+        let chosen = super::choose_archives(store(), &[], &data, &back).unwrap();
+        assert_eq!(picked(&chosen), ["stale"]);
+
+        // With no handover on record, the newest wins, as before.
+        let chosen = super::choose_archives(store(), &[], &data, &[]).unwrap();
+        assert_eq!(picked(&chosen), ["stale"]);
+
+        // Naming the stale archive is the operator's call.
+        let chosen = super::choose_archives(store(), &["stale".into()], &data, &failover).unwrap();
+        assert_eq!(picked(&chosen), ["stale"]);
+
+        // Only stale archives: the restore says so, and how to take one.
+        let only_stale = vec![taken_at("stale", "a", 1100)];
+        let error = super::choose_archives(only_stale, &[], &data, &failover)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("after the app had moved off it") && error.contains("--archive"),
+            "{error}"
+        );
+    }
+
+    /// #3367: the handovers are the app's own moves, failovers and
+    /// restores that got past activation; a cancelled one handed nothing
+    /// on.
+    #[test]
+    fn handovers_are_the_apps_moves_past_activation() {
+        use crate::meat::NodeId;
+        use crate::meat::types::AppId;
+        use crate::moves::{MoveCause, MoveId, MoveMode, MovePhase, MoveRecord, Replica};
+        let record = |id: u64, app: &str, phase: MovePhase, at: u64| MoveRecord {
+            id: MoveId(id),
+            replica: Replica {
+                app: AppId::new(app, "default"),
+                ordinal: 0,
+            },
+            source: NodeId("a".into()),
+            target: NodeId("b".into()),
+            mode: MoveMode::Cold,
+            epoch: 0,
+            spec_fingerprint: String::new(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            sized_volumes: false,
+            requested_by: "test".into(),
+            cause: MoveCause::default(),
+            requested_at_unix_ms: at,
+            changed_at_unix_ms: at,
+            imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
+            reason: None,
+            stopped_in: None,
+            failover: None,
+            restore: None,
+        };
+        let moves = [
+            record(1, "db", MovePhase::Completed, 10),
+            record(2, "db", MovePhase::Cancelled, 20),
+            record(3, "web", MovePhase::Completed, 30),
+            record(4, "db", MovePhase::Released, 40),
+        ];
+        let handovers = super::handovers_of(&moves, "default", "db");
+        assert_eq!(
+            handovers,
+            [handover_ms("a", "b", 10), handover_ms("a", "b", 40)]
+        );
+        assert!(super::handovers_of(&moves, "other", "db").is_empty());
+    }
+
+    fn handover_ms(from: &str, to: &str, at_unix_ms: u64) -> super::Handover {
+        super::Handover {
+            from: from.into(),
+            to: to.into(),
+            at_unix_ms,
+        }
     }
 
     /// #1667: what `relish acme` prints, without keys or roots.

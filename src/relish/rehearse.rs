@@ -189,13 +189,17 @@ pub async fn rehearse(
             RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
             other => other,
         })?;
+    let handovers = super::commands::handovers_of(
+        &client.moves().await?.moves,
+        &options.namespace,
+        &options.app,
+    );
     // `choose_archives` speaks for a restore; say it's the rehearsal.
-    let chosen = super::commands::choose_archives(listed, &options.archives, &declared).map_err(
-        |error| match error {
+    let chosen = super::commands::choose_archives(listed, &options.archives, &declared, &handovers)
+        .map_err(|error| match error {
             RelishError::SnapshotRestore(reason) => RelishError::Rehearsal(reason),
             other => other,
-        },
-    )?;
+        })?;
     let archives: Vec<RehearsedArchive> = chosen
         .into_iter()
         .map(|choice| RehearsedArchive {

@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::bun::snapshot_scope::SnapshotScope;
 use crate::config::node::SnapshotsSection;
 use crate::grill::archive::ArchiveSeal;
 use crate::grill::archive::manifest::{
@@ -34,6 +35,7 @@ use crate::grill::archive::manifest::{
 };
 use crate::grill::snapshot::{ExportReceipt, SnapshotManager, SnapshotMeta};
 use crate::grill::volume::VolumeManager;
+use crate::meat::types::AppId;
 
 /// Size of each uploaded part, and so the most archive data held in memory.
 /// S3 needs every part but the last to be at least 5 MiB.
@@ -198,6 +200,10 @@ pub struct TickReport {
     pub held: usize,
     /// Half-made snapshots of interrupted creates that the sweep deleted.
     pub interrupted_removed: usize,
+    /// The apps whose volumes the sweep left alone, and why: on a cluster
+    /// node, apps the leader doesn't place here, and apps with a standby
+    /// this node holds no writer lease for (#3367).
+    pub skipped: Vec<String>,
     /// Snapshot subvolumes with no metadata and no intent: never listed,
     /// uploaded or pruned, so reported every sweep until someone looks.
     pub unexplained: Vec<String>,
@@ -205,7 +211,10 @@ pub struct TickReport {
 }
 
 /// One sweep: snapshot, export, prune. `now` is injected so tests are
-/// deterministic; the loop passes the wall clock. `cancel` stops an export
+/// deterministic; the loop passes the wall clock. `scope` says which apps'
+/// volumes it may snapshot (#3367); what's already snapshotted still
+/// uploads and prunes, since it was taken while the scope allowed it.
+/// `cancel` stops an export
 /// in flight without writing its receipt, even one waiting on a stalled
 /// store or disk, and a cancelled sweep leaves pruning to the next one.
 pub async fn snapshot_tick(
@@ -213,8 +222,10 @@ pub async fn snapshot_tick(
     retain: usize,
     uploader: Option<&SnapshotUploader>,
     now: SystemTime,
+    scope: &SnapshotScope<'_>,
     cancel: &CancellationToken,
 ) -> TickReport {
+    let scope = scope.settle();
     // The create/list/prune work is synchronous btrfs subprocess + fs walks;
     // run it off the runtime (M7). A panic in the task degrades to a
     // reported error.
@@ -240,7 +251,12 @@ pub async fn snapshot_tick(
         // Phase 1: snapshot every volume of every app, but no copy a move
         // or a failover kept aside beside one (#3350): a tombstone isn't
         // the app's, and a restore would take its archive for one.
+        // Only the app's home may say what its data was (#3367).
         for (namespace, app) in volumes.provisioned_apps() {
+            if let Err(reason) = scope.check(&AppId::new(&app, &namespace)) {
+                report.skipped.push(format!("{namespace}/{app}: {reason}"));
+                continue;
+            }
             for volume_path in volumes.own_volumes(&namespace, &app) {
                 match snapshots.create(&namespace, &app, &volume_path, None, now) {
                     Ok(_) => report.created += 1,
@@ -821,16 +837,29 @@ async fn send_parts(
     }
 }
 
+/// Whether a node's snapshot sweeps answer to a council (#3367).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// A Bun with no council: its apps are its own, and it snapshots every
+    /// volume it holds.
+    Standalone,
+    /// A cluster node: it snapshots what the leader places on it.
+    Cluster,
+}
+
 /// The long-lived loop. Spawned by the binary when
 /// `[storage.snapshots] interval_secs > 0`; `node` names this node in
 /// every archive key. `seal` is `None` on a node with no master key or no
 /// cluster identity: it still snapshots, but uploads nothing, since an
 /// archive it can't seal would leave the volume readable by anyone who
-/// can read the bucket.
+/// can read the bucket. On a node in a cluster (`membership`), each sweep
+/// snapshots only what the leader places here, and an app with a standby
+/// only under its writer lease (#3367).
 pub async fn run_snapshot_loop(
     volumes_dir: PathBuf,
     config: SnapshotsSection,
     node: String,
+    membership: Membership,
     seal: Option<Arc<ArchiveSeal>>,
     shutdown: CancellationToken,
 ) {
@@ -865,14 +894,27 @@ pub async fn run_snapshot_loop(
             _ = shutdown.cancelled() => break,
             _ = ticker.tick() => {}
         }
+        let placed = crate::bun::snapshot_scope::placed_on(&node);
+        let scope = match membership {
+            Membership::Standalone => SnapshotScope::Everything,
+            Membership::Cluster => SnapshotScope::Placed {
+                placed: placed.as_ref(),
+                leases: crate::moves::writer_lease::book(),
+                now_ns: crate::onion::lease::boot_clock_ns(),
+            },
+        };
         let report = snapshot_tick(
             &volumes_dir,
             config.retain,
             uploader.as_ref(),
             SystemTime::now(),
+            &scope,
             &shutdown,
         )
         .await;
+        for skipped in &report.skipped {
+            crate::diag!("bun: snapshot sweep: not snapshotting {skipped}");
+        }
         for error in &report.errors {
             crate::diag!("bun: snapshot sweep: {error}");
         }
@@ -1087,6 +1129,7 @@ mod tests {
             retain,
             uploader,
             SystemTime::UNIX_EPOCH,
+            &SnapshotScope::Everything,
             &CancellationToken::new(),
         )
         .await
@@ -1395,6 +1438,111 @@ mod tests {
             "{:?}",
             report.errors
         );
+    }
+
+    /// Sweep `volumes_dir` within `scope`, with no uploader.
+    async fn scoped_tick(volumes_dir: &Path, scope: &SnapshotScope<'_>) -> TickReport {
+        snapshot_tick(
+            volumes_dir,
+            5,
+            None,
+            SystemTime::UNIX_EPOCH,
+            scope,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// #3367: a home cut off from the cluster after a failover kept its
+    /// schedule, and its archives of a volume nobody wrote to any more
+    /// looked newer than the new home's. A cluster node snapshots an app
+    /// with a standby only while it holds the app's writer lease, and any
+    /// app only while the leader places it here. (These are plain
+    /// directories, which can't be snapshotted, so each volume the sweep
+    /// tries shows as an error.)
+    #[tokio::test]
+    async fn a_cut_off_home_without_a_writer_lease_takes_no_snapshot() {
+        use crate::bun::snapshot_scope::{PlacedApps, Protection};
+        const SECOND: u64 = 1_000_000_000;
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let volumes = VolumeManager::new(volumes_dir.path());
+        for app in ["db", "web", "gone"] {
+            volumes
+                .create_managed_volume("default", app, Path::new("/data"), None)
+                .unwrap();
+        }
+        let mut placed = PlacedApps::default();
+        placed.insert(AppId::new("db", "default"), Protection::Standby);
+        placed.insert(AppId::new("web", "default"), Protection::Plain);
+        let leases = crate::moves::writer_lease::LeaseBook::default();
+        let replica = crate::moves::Replica {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+        };
+        leases.place(&std::collections::BTreeMap::from([(replica.clone(), 0)]), 0);
+        assert!(leases.grant(&replica, 0, 0).is_some());
+        let tried = |report: &TickReport| report.created + report.errors.len();
+
+        // Under its lease, the home snapshots db and web, never an app the
+        // leader places elsewhere.
+        let leased = scoped_tick(
+            volumes_dir.path(),
+            &SnapshotScope::Placed {
+                placed: Some(&placed),
+                leases: &leases,
+                now_ns: 10 * SECOND,
+            },
+        )
+        .await;
+        assert_eq!(tried(&leased), 2, "{leased:?}");
+        assert_eq!(
+            leased.skipped,
+            ["default/gone: the leader doesn't place it on this node"]
+        );
+
+        // Cut off, it still thinks db is placed here, but its lease has run
+        // out: db's volume is left alone.
+        let cut_off = scoped_tick(
+            volumes_dir.path(),
+            &SnapshotScope::Placed {
+                placed: Some(&placed),
+                leases: &leases,
+                now_ns: 120 * SECOND,
+            },
+        )
+        .await;
+        assert_eq!(tried(&cut_off), 1, "{cut_off:?}");
+        assert!(
+            cut_off
+                .errors
+                .iter()
+                .all(|error| error.contains("default/web")),
+            "{cut_off:?}"
+        );
+        assert!(
+            cut_off.skipped.contains(
+                &"default/db: it has a standby, and this node holds no writer lease for it"
+                    .to_string()
+            ),
+            "{cut_off:?}"
+        );
+
+        // A Bun that hasn't heard from the leader since it started
+        // snapshots nothing; one with no council, everything.
+        let fresh = scoped_tick(
+            volumes_dir.path(),
+            &SnapshotScope::Placed {
+                placed: None,
+                leases: &leases,
+                now_ns: 10 * SECOND,
+            },
+        )
+        .await;
+        assert_eq!(tried(&fresh), 0, "{fresh:?}");
+        assert_eq!(fresh.skipped.len(), 3);
+        let standalone = scoped_tick(volumes_dir.path(), &SnapshotScope::Everything).await;
+        assert_eq!(tried(&standalone), 3, "{standalone:?}");
+        assert!(standalone.skipped.is_empty());
     }
 
     #[tokio::test]
@@ -1713,6 +1861,7 @@ mod tests {
                 7,
                 Some(uploader),
                 SystemTime::UNIX_EPOCH,
+                &SnapshotScope::Everything,
                 &cancel,
             ),
         )
@@ -3211,6 +3360,7 @@ mod tests {
             7,
             Some(&uploader),
             SystemTime::now(),
+            &SnapshotScope::Everything,
             &CancellationToken::new(),
         )
         .await;
@@ -3263,6 +3413,7 @@ mod tests {
             7,
             Some(&uploader),
             SystemTime::now(),
+            &SnapshotScope::Everything,
             &CancellationToken::new(),
         )
         .await;

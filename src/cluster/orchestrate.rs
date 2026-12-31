@@ -4749,6 +4749,13 @@ fn spawn_placement_reconciler_with_io_timeout(
                 ),
                 crate::onion::lease::boot_clock_ns(),
             );
+            // What the snapshot sweep may take: what's placed here, and
+            // what has a standby, which it takes only under the writer
+            // lease (#3367).
+            crate::bun::snapshot_scope::note_placed(
+                &node_name,
+                snapshot_placements(&assignments, crate::moves::writer_lease::standby_protected),
+            );
             // Pull the standby cuts that are due, report the whole ones and
             // prune what the record no longer needs (#2114).
             standby_worker
@@ -5347,6 +5354,28 @@ fn writer_lease_placements(
             let epoch = crate::moves::node::granted_epoch(&assignments.epochs, &replica);
             placed.insert(replica, epoch);
         }
+    }
+    placed
+}
+
+/// The apps `assignments` places on this node, each marked with whether
+/// it has a standby (`protected`), for the snapshot sweep (#3367).
+fn snapshot_placements(
+    assignments: &NodeAssignments,
+    protected: impl Fn(&AppSpec) -> bool,
+) -> crate::bun::snapshot_scope::PlacedApps {
+    use crate::bun::snapshot_scope::{PlacedApps, Protection};
+    let mut placed = PlacedApps::default();
+    for assignment in &assignments.apps {
+        let protection = if protected(&assignment.spec) {
+            Protection::Standby
+        } else {
+            Protection::Plain
+        };
+        placed.insert(
+            crate::meat::types::AppId::new(&assignment.name, &assignment.namespace),
+            protection,
+        );
     }
     placed
 }
@@ -6479,6 +6508,32 @@ mod tests {
             std::collections::BTreeMap::from([(replica(0), 0), (replica(2), 5)])
         );
         assert!(writer_lease_placements(&assignments, |_| false).is_empty());
+    }
+
+    /// #3367: the snapshot sweep takes what the leader places here, and
+    /// knows which of it has a standby, so it takes those only under the
+    /// writer lease.
+    #[test]
+    fn the_snapshot_sweep_sees_every_app_placed_here_and_which_has_a_standby() {
+        use crate::bun::snapshot_scope::Protection;
+        let db = assigned("db", "default", "[app.db]\nimage = 'postgres:17'");
+        let web = assigned("web", "shop", "[app.web]\nimage = 'nginx'");
+        let assignments = NodeAssignments {
+            apps: vec![db, web],
+            ..Default::default()
+        };
+        let only_db = |spec: &AppSpec| spec.image.as_deref() == Some("postgres:17");
+        let placed = snapshot_placements(&assignments, only_db);
+        let app = crate::meat::types::AppId::new;
+        assert_eq!(
+            placed.protection(&app("db", "default")),
+            Some(Protection::Standby)
+        );
+        assert_eq!(
+            placed.protection(&app("web", "shop")),
+            Some(Protection::Plain)
+        );
+        assert_eq!(placed.protection(&app("web", "default")), None);
     }
 
     /// #2114: a protected app deploys only once every replica placed here

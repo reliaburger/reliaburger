@@ -2326,6 +2326,98 @@ command you ran. And because `relish` now reads the spec first, an app that
 isn't applied answers 404 there; `relish` says what the cluster's own refusal
 says, "apply it first, stopped if you like", rather than the bare 404.
 
+### An archive from a home that had moved on
+
+The Wyse exit test found the next hole (#3367). We pulled the cable on
+`wyse-2`, and the leader failed `ex-db` over to `wyse-3` within the minute.
+`wyse-2` didn't know. Its snapshot schedule kept going, every five minutes,
+of a volume nobody wrote to any more, and when the cable went back in it
+uploaded the lot. `relish snapshot list` showed `wyse-2` archives taken at
+20:51:52 and 20:56:52, after the failover. A restore picks the newest
+snapshot, so a restore run in the 40 seconds before `wyse-3`'s first sweep
+would have put the stale copy back and thrown away every write the new home
+had taken. That run got lucky: the new home's archive was already there when
+the stale ones arrived. A cut shorter than the snapshot interval wouldn't be.
+
+A scheduled snapshot is a claim: this was the app's data at this moment.
+Only the app's home can make it. Again there are two fixes, one at each end.
+
+The node now asks before it snapshots. The placement reconciler, after every
+poll it acts on, records which apps the leader places on the node and which
+of them has a standby, and the sweep checks each app against that before it
+touches its volumes:
+
+```rust
+pub enum SnapshotScope<'a> {
+    Everything,
+    Placed {
+        placed: Option<&'a PlacedApps>,
+        leases: &'a LeaseBook,
+        now_ns: u64,
+    },
+}
+```
+
+`'a` is a lifetime parameter: the enum holds references, and the compiler
+needs to know they outlive it. Bun builds one for each sweep from the
+reconciler's latest record and the process's lease book. A Bun with no
+cluster gets `Everything`. A cluster node gets `Placed`, and snapshots an app
+only if the leader placed it there and, for an app with a standby, only while
+`LeaseBook::leases_app` says a replica of it holds a lease that would still
+let it run. That last check is the one that matters for a cut-off home. Cut
+off, it hears nothing from the leader, so its record of the placement goes
+stale and still says the app is its own. But its lease runs out 40 to 60
+seconds after the cut, before the leader may fail the app over, and the
+snapshots stop when the writes do. A Bun that has just started has no record
+at all (`None`), and snapshots nothing until the leader has answered.
+
+The sweep does its disk work inside `spawn_blocking`, whose closure must be
+`'static`: it may outlive the function that spawned it, so it can't borrow
+anything from it. A `SnapshotScope<'a>` borrows, so it can't go in. Instead
+`settle()` turns it into an owned `SettledScope` first, a verdict for every
+app placed here, taken at one instant, and that moves into the closure. It
+also means a sweep that takes a while judges every app by the same moment.
+
+The other end is the restore. Even with the node fixed, a store can hold an
+archive a node took after it had handed the app on: one a node of an older
+build uploaded, one from a node whose clock ran fast, or from an app with no
+standby, cut off and restored elsewhere on the operator's word that the node
+was off. So `relish` now asks the cluster for its move records too, and
+turns the app's moves, failovers and restores past activation into
+`Handover`s: from, to, and when it was asked for. An archive is left out if
+the last handover before it that involves its node took the app away from
+that node:
+
+```rust
+handovers
+    .iter()
+    .filter(|handover| handover.at_unix_ms <= taken_ms)
+    .filter(|handover| handover.from == manifest.node || handover.to == manifest.node)
+    .max_by_key(|handover| handover.at_unix_ms)
+    .is_some_and(|last| last.from == manifest.node && last.to != manifest.node)
+```
+
+`max_by_key` gives an `Option`, empty when the node took part in no handover
+before the snapshot, and `is_some_and` answers `false` then: a node that
+never handed the app on took a current copy. `newest_whole_snapshot` splits
+the listing in two with `Iterator::partition`, the archives it may choose and
+the stale ones, and picks from the first as before. If only stale archives
+are left, the error says so and points at `--archive`, which still takes any
+archive you name: an operator who wants the old home's copy back can have
+it.
+
+We counted from the request, not from activation, because the record keeps
+only the request time and the time of the last phase change. That errs one
+way: a cold move's source still snapshots for a few seconds after the
+request, and those archives are left out though they were current. It never
+errs the other way. We also didn't put the placement epoch in the archive
+manifest, which would have ordered archives without asking the cluster: the
+manifest is authenticated over its exact fields, so a new field is a format
+change, and a council recovered from a backup can hand out epochs it has
+already used. The cluster's move records are already there, and keep the
+last 50 moves. An archive from before the oldest one kept is judged by its
+time alone, as before.
+
 ### Picking a node
 
 `--to` is optional. Without it, the API handler asks the leader's scheduler,

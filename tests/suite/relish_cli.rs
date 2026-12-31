@@ -2190,6 +2190,7 @@ async fn snapshot_list_from_reads_archives_without_a_cluster_or_key() {
             7,
             Some(&uploader),
             SystemTime::now(),
+            &reliaburger::bun::snapshot_scope::SnapshotScope::Everything,
             &tokio_util::sync::CancellationToken::new(),
         )
         .await;
