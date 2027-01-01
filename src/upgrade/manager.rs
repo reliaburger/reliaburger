@@ -3334,6 +3334,82 @@ mod tests {
         );
     }
 
+    // -- Failing-test probes: upgrade state this binary can't read (#3408) --
+    //
+    // TODO: these two fail today. They get their `#[ignore = "#<issue>"]`
+    // reason once the issue is filed, or the fix lands with them.
+
+    /// An upgrade is in flight and its marker doesn't decode: here a phase
+    /// name this binary doesn't have, as a later release would write it.
+    /// Startup recovery must not answer "boot, nothing to verify". Of the
+    /// outcomes it has, only the error can be right: `ExecPrevious` needs
+    /// the previous binary's name and verification needs the inventory,
+    /// and both are in the marker that can't be read. The marker and the
+    /// boot pointer stay where they are, so the next boot (or the binary
+    /// that can read them) still knows an upgrade is in flight.
+    #[tokio::test]
+    async fn startup_recovery_refuses_a_marker_it_cannot_decode_and_leaves_it_in_place() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let mut later: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+        later["schema"] = serde_json::json!(2);
+        later["phase"] = serde_json::json!("Draining");
+        let bytes = serde_json::to_vec_pretty(&later).unwrap();
+        std::fs::write(&marker_path, &bytes).unwrap();
+        assert!(UpgradeMarker::load(&marker_path).is_err());
+
+        // The new binary's boot: the early count, then startup recovery.
+        let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0")).unwrap();
+        let mut manager = fixture.manager.clone();
+        manager.running_version = v("0.2.0");
+        let action = manager.startup_action(&early);
+
+        assert_ne!(
+            action.as_ref().ok(),
+            Some(&StartupAction::Continue { verify: None }),
+            "an upgrade in flight with an unreadable marker booted as if none was"
+        );
+        assert!(
+            matches!(
+                &action,
+                Err(UpgradeError::InvalidMarker { path, .. }) if *path == marker_path
+            ),
+            "expected a refusal naming the marker, got {action:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_path).ok(),
+            String::from_utf8(bytes).ok(),
+            "the marker was moved or rewritten"
+        );
+        assert!(pointer_exists(&fixture), "the boot pointer was removed");
+    }
+
+    /// The boot pointer is the same promise one step earlier: a pointer
+    /// that doesn't decode is not deleted, which would drop the count of
+    /// the boots taken before the config is read.
+    #[tokio::test]
+    async fn a_boot_pointer_that_cannot_be_decoded_is_not_deleted() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let pointer = fixture.binary_dir.join(".bun.upgrade-pending");
+        let mut later: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
+        later["max_boot_attempts"] = serde_json::json!({ "before_config": 2 });
+        let bytes = serde_json::to_vec_pretty(&later).unwrap();
+        std::fs::write(&pointer, &bytes).unwrap();
+
+        // Refusing the boot is as good as leaving it uncounted: only the
+        // file is checked.
+        let _ = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0"));
+        assert_eq!(
+            std::fs::read_to_string(&pointer).ok(),
+            String::from_utf8(bytes).ok(),
+            "the boot pointer was deleted or rewritten"
+        );
+    }
+
     /// A fixture whose upgrade crash-looped and was pointed back at 0.1.0:
     /// the previous binary is about to boot.
     async fn fixture_reverted() -> Fixture {
