@@ -1265,7 +1265,7 @@ The fix is a refusal, and the hard part is knowing what to compare. The cluster'
 {"protocol":62,"state":77,"version":"0.3.5"}
 ```
 
-Why a file in `SHA256SUMS` rather than a field in the signed `os-channel.json`? Three reasons. The nodes never read the channel; they read `SHA256SUMS`, so that's the one place both sides look. A named version, such as a downgrade or the lab's broken build, isn't in the channel at all. And `OsChannel` denies unknown fields, so a new field would make every 0.3.4 relish refuse the new channel. An extra line in `SHA256SUMS` costs nothing: a node takes only the three files it needs (`slot::wanted`) and ignores the rest. The signature over `SHA256SUMS` vouches for the new file like any other, so it needs no signature of its own.
+Why a file in `SHA256SUMS` rather than a field in the signed `os-channel.json`? Three reasons. The nodes never read the channel; they read `SHA256SUMS`, so that's the one place both sides look. A named version, such as a downgrade or the lab's broken build, isn't in the channel at all. And `OsChannel` denied unknown fields then, so a new field would have made every 0.3.4 relish refuse the new channel. (It ignores them now, and reads a later schema too: see "Numbers of their own" in the upgrades chapter.) An extra line in `SHA256SUMS` costs nothing: a node takes only the three files it needs (`slot::wanted`) and ignores the rest. The signature over `SHA256SUMS` vouches for the new file like any other, so it needs no signature of its own.
 
 Both sides then make the same decision, in `crate::os::format_refusal`:
 

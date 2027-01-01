@@ -76,10 +76,18 @@ impl fmt::Display for OsVersion {
     }
 }
 
+/// The oldest `os-channel.json` this binary reads. There has only ever
+/// been schema 1, so anything below it is no channel file we wrote.
+const OLDEST_READABLE_CHANNEL_SCHEMA: u32 = 1;
+
 /// One architecture's entry in the channel: its GitHub release, the
 /// release's `SHA256SUMS` and that file's digest.
+///
+/// Unknown fields are ignored, here and in [`OsChannel`]: the file is
+/// written by the newest release's tooling and read by every node still
+/// running, so a later release may add to it. The signature is checked
+/// before a byte is parsed, so only a release key can add anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChannelArch {
     /// `os-<version>-<arch>`: one release per architecture, because both
     /// builds name their files the same.
@@ -90,8 +98,11 @@ pub struct ChannelArch {
 
 /// The newest OS release, as `os-channel.json` names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OsChannel {
+    /// The schema the writer used. Never compared for equality: a node on
+    /// an older release has to read the channel a later one publishes, or
+    /// it could never be offered the OS that upgrades it (#3404). Any file
+    /// that decodes is read, from [`OLDEST_READABLE_CHANNEL_SCHEMA`] up.
     pub schema: u32,
     pub version: String,
     pub architectures: BTreeMap<String, ChannelArch>,
@@ -113,9 +124,10 @@ impl OsChannel {
         }
         let channel: OsChannel =
             serde_json::from_slice(bytes).map_err(|e| OsError::ChannelFormat(e.to_string()))?;
-        if channel.schema != 1 {
+        if channel.schema < OLDEST_READABLE_CHANNEL_SCHEMA {
             return Err(OsError::ChannelFormat(format!(
-                "unsupported schema {}",
+                "schema {} is older than {OLDEST_READABLE_CHANNEL_SCHEMA}, the oldest this \
+                 binary reads",
                 channel.schema
             )));
         }
@@ -401,6 +413,61 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *reliaburger-os
             OsChannel::verified(bytes, signature, &release_keys),
             Err(OsError::ChannelSignature)
         );
+    }
+
+    /// A channel file as a later release's tooling might write it: a
+    /// raised number, and a field this binary has never heard of at each
+    /// level.
+    fn later_channel_bytes(schema: u32, version: &str) -> Vec<u8> {
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&channel_bytes(version, SUMS)).unwrap();
+        document["schema"] = schema.into();
+        document["added_by_a_later_release"] = serde_json::json!({ "anything": true });
+        document["architectures"]["aarch64"]["added_later"] = "too".into();
+        serde_json::to_vec(&document).unwrap()
+    }
+
+    /// A 1.0 node has to read the channel a later release publishes, or it
+    /// could never be offered the OS that would upgrade it (#3404).
+    #[test]
+    fn a_channel_with_a_later_schema_and_fields_this_binary_doesnt_know_is_read() {
+        for schema in [OLDEST_READABLE_CHANNEL_SCHEMA + 1, u32::MAX] {
+            let bytes = later_channel_bytes(schema, "2026.41.0");
+            let (signature, key) = signed(&bytes);
+            let channel = OsChannel::verified(&bytes, &signature, &[key]).unwrap();
+            assert_eq!(channel.schema, schema);
+            assert_eq!(channel.os_version().unwrap(), "2026.41.0".parse().unwrap());
+            assert_eq!(channel.architectures["aarch64"].tag, "os-2026.41.0-aarch64");
+            assert!(channel.verified_sums("aarch64", SUMS).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_channel_below_the_oldest_schema_is_refused_by_name() {
+        let bytes = later_channel_bytes(OLDEST_READABLE_CHANNEL_SCHEMA - 1, "2026.41.0");
+        let (signature, key) = signed(&bytes);
+        assert_eq!(
+            OsChannel::verified(&bytes, &signature, &[key]),
+            Err(OsError::ChannelFormat(
+                "schema 0 is older than 1, the oldest this binary reads".to_string()
+            ))
+        );
+    }
+
+    /// A later schema still has to carry what this binary needs.
+    #[test]
+    fn a_later_channel_that_lacks_a_field_this_binary_needs_is_refused() {
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&later_channel_bytes(2, "2026.41.0")).unwrap();
+        document.as_object_mut().unwrap().remove("version");
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let (signature, key) = signed(&bytes);
+        match OsChannel::verified(&bytes, &signature, &[key]) {
+            Err(OsError::ChannelFormat(reason)) => {
+                assert!(reason.contains("missing field `version`"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

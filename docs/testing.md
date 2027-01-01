@@ -2672,6 +2672,14 @@ peer wrote and on replicated state have to be gone before 1.0.0;
 `the_checks_that_must_go_before_1_0_are_counted` pins how many are left, so
 the number only goes down.
 
+A check that's gone for good was replaced by one of two things. A number
+both sides must write the same way goes through `level`. A number on
+something an older binary reads and a newer one writes (an API answer, a
+file the release tooling publishes) becomes a floor: `schema <
+OLDEST_READABLE_...`, and anything at or above it that decodes is read.
+That's how the capability report, `os-channel.json` and the quickstart's
+release metadata left the list. The scanner doesn't count `<`.
+
 The check reads names, not types. It doesn't see two pairs compared under
 names that say nothing (`format_jump` in `src/upgrade/compatibility.rs`),
 or a strict decode that fails on a shape it doesn't know.

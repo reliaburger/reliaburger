@@ -47,7 +47,11 @@ enum Concerns {
     /// Compares the `protocol` and `state` pair. #3404 replaces each with
     /// a rule from [`super::level`] and removes the row.
     Pair,
-    /// Another running node wrote the number. Has to go before 1.0.
+    /// Another running node wrote the number. Has to go before 1.0. No
+    /// row holds it now that a capability report is read by "anything that
+    /// decodes, from the oldest readable schema up"; it stays so a new
+    /// check of this kind has a name to be listed under, and counts.
+    #[allow(dead_code)]
     Peers,
     /// The number is in replicated council state. Has to go before 1.0.
     Replicated,
@@ -101,8 +105,6 @@ const KNOWN: &[Known] = &[
     known("src/sesame/renewal.rs", 2, Concerns::Pair),
     known("src/sesame/security_view.rs", 1, Concerns::Pair),
     known("src/upgrade/compatibility.rs", 1, Concerns::Pair),
-    // A peer's capability report is dropped unless its number is ours.
-    known("src/bun/capabilities.rs", 1, Concerns::Peers),
     // The state machine validates a test lease against the binary's own
     // number when it applies the entry, so two releases could apply one
     // entry differently.
@@ -132,17 +134,12 @@ const KNOWN: &[Known] = &[
     known("src/grill/archive/seal.rs", 1, Concerns::CrossesReleases),
     known("src/relish/cluster_export.rs", 1, Concerns::CrossesReleases),
     known("src/sesame/root_backup.rs", 1, Concerns::CrossesReleases),
-    // The OS channel file and the quickstart's release metadata. The
-    // second count in `artifacts.rs` is the Lima version, which is no format.
-    known("src/os/channel.rs", 1, Concerns::ReleaseFiles),
+    // The quickstart's guest image metadata. The second count is the Lima
+    // version, which is no format. The OS channel file and the release
+    // metadata were here too, until they learnt to read a later schema.
     known(
         "src/relish/quickstart/artifacts.rs",
         2,
-        Concerns::ReleaseFiles,
-    ),
-    known(
-        "src/relish/quickstart/download.rs",
-        1,
         Concerns::ReleaseFiles,
     ),
     // OCI manifests, EDNS, the secret provider protocol, and tools' own files.
@@ -427,7 +424,7 @@ fn the_checks_that_must_go_before_1_0_are_counted() {
 }
 
 /// How many listed checks concern the pair, peers or replicated state.
-const MUST_GO_BEFORE_1_0: usize = 25;
+const MUST_GO_BEFORE_1_0: usize = 24;
 
 #[test]
 fn a_comparison_with_the_pair_or_a_format_constant_is_counted() {

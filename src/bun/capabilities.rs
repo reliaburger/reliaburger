@@ -23,12 +23,25 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
-/// Current wire schema for `GET /v1/capabilities`.
+/// The wire schema this binary writes at `GET /v1/capabilities`.
 ///
 /// Version three adds explicit Available/Unavailable/Unknown evidence,
 /// reproducibility fingerprints and server policy without removing the
 /// version-two summary fields.
+///
+/// It says which shape the writer produced. A reader never asks for this
+/// exact number: two releases sit side by side for the whole of a rolling
+/// upgrade, and a release that adds a field raises it (#3404). A reader
+/// takes any report it can decode, from
+/// [`OLDEST_READABLE_CAPABILITY_SCHEMA`] up.
 pub const CAPABILITY_SCHEMA_VERSION: u32 = 3;
+/// The oldest report a collector can use.
+///
+/// Schemas one and two had no evidence list, fingerprints or policy, and
+/// the evidence list is all [`ClusterCapabilities::state`] reads. Such a
+/// report fails to decode anyway (those fields are required); the floor is
+/// here so the refusal names the schema, not a missing field.
+pub const OLDEST_READABLE_CAPABILITY_SCHEMA: u32 = 3;
 /// Maximum age a Phase 15 caller may trust one live snapshot.
 pub const CAPABILITY_TTL_MILLIS: u64 = 15_000;
 /// Shared ceiling for an authenticated cluster-wide collection.
@@ -349,31 +362,65 @@ pub async fn collect_peer_capability(
         bytes.extend_from_slice(&chunk);
     }
 
-    let report: ClusterCapabilities = match serde_json::from_slice(&bytes) {
-        Ok(report) => report,
-        Err(error) => return unknown(format!("peer returned invalid capability JSON: {error}")),
-    };
-    if report.schema_version != CAPABILITY_SCHEMA_VERSION {
-        return unknown(format!(
-            "peer schema {} is incompatible with {}",
-            report.schema_version, CAPABILITY_SCHEMA_VERSION
+    match read_peer_report(&bytes, node_id, unix_millis(std::time::SystemTime::now())) {
+        Ok(report) => CollectedNodeCapability::Evidence {
+            node_id: node_id.to_string(),
+            address: address.to_string(),
+            report: Box::new(report),
+        },
+        Err(reason) => unknown(reason),
+    }
+}
+
+/// Only the number, read before the whole report, so a refusal can name it
+/// even when the rest doesn't decode.
+#[derive(Deserialize)]
+struct StatedSchema {
+    schema_version: u32,
+}
+
+/// Decide whether `bytes` is a report from `node_id` this binary can use,
+/// or say why not.
+///
+/// The peer may run another release, so its `schema_version` is never
+/// compared with ours for equality: any report that decodes is used,
+/// unknown fields and all. What's refused is a schema older than
+/// [`OLDEST_READABLE_CAPABILITY_SCHEMA`], a shape that doesn't decode, a
+/// report from another node, and stale evidence.
+fn read_peer_report(
+    bytes: &[u8],
+    node_id: &str,
+    now_unix_ms: u64,
+) -> Result<ClusterCapabilities, String> {
+    let stated = serde_json::from_slice::<StatedSchema>(bytes)
+        .ok()
+        .map(|stated| stated.schema_version);
+    if let Some(stated) = stated
+        && stated < OLDEST_READABLE_CAPABILITY_SCHEMA
+    {
+        return Err(format!(
+            "peer capability report has schema {stated}, older than \
+             {OLDEST_READABLE_CAPABILITY_SCHEMA}, the oldest this binary reads: upgrade that node"
         ));
     }
+    let report: ClusterCapabilities =
+        serde_json::from_slice(bytes).map_err(|error| match stated {
+            Some(stated) => format!(
+                "peer capability report (schema {stated}; this binary writes \
+             {CAPABILITY_SCHEMA_VERSION}) can't be read: {error}"
+            ),
+            None => format!("peer capability report can't be read: {error}"),
+        })?;
     if report.node_id != node_id {
-        return unknown(format!(
+        return Err(format!(
             "peer identity mismatch: expected {node_id}, received {}",
             report.node_id
         ));
     }
-    if report.expires_at_unix_ms <= unix_millis(std::time::SystemTime::now()) {
-        return unknown("peer capability evidence is stale".to_string());
+    if report.expires_at_unix_ms <= now_unix_ms {
+        return Err("peer capability evidence is stale".to_string());
     }
-
-    CollectedNodeCapability::Evidence {
-        node_id: node_id.to_string(),
-        address: address.to_string(),
-        report: Box::new(report),
-    }
+    Ok(report)
 }
 
 impl ClusterCapabilities {
@@ -1397,6 +1444,177 @@ mod tests {
             CollectedNodeCapability::Evidence { ref node_id, .. } if node_id == "node-1"
         ));
         server.abort();
+    }
+
+    async fn authenticated_document(
+        State(document): State<serde_json::Value>,
+        headers: HeaderMap,
+    ) -> Response {
+        if headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            != Some("Bearer cluster-secret")
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        Json(document).into_response()
+    }
+
+    /// What `node-1` answers, as JSON a test can bend into another
+    /// release's shape.
+    fn peer_document() -> serde_json::Value {
+        let report = ClusterCapabilities::derive(
+            &StaticCapabilities {
+                node_id: "node-1".to_string(),
+                ..statics()
+            },
+            &WiredSubsystems {
+                metrics: true,
+                ..WiredSubsystems::default()
+            },
+        );
+        serde_json::to_value(report).unwrap()
+    }
+
+    /// Collect `node-1`'s report from a peer that answers `document`.
+    async fn collect_document(document: serde_json::Value) -> CollectedNodeCapability {
+        let app = Router::new()
+            .route("/v1/capabilities", get(authenticated_document))
+            .with_state(document);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let collected = collect_peer_capability(
+            &crate::cluster::ClusterHttp::plaintext(),
+            Some("cluster-secret"),
+            "node-1",
+            address,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await;
+        server.abort();
+        collected
+    }
+
+    fn refusal(collected: CollectedNodeCapability) -> String {
+        match collected {
+            CollectedNodeCapability::Unknown { reason, .. } => reason,
+            CollectedNodeCapability::Evidence { .. } => panic!("the report was accepted"),
+        }
+    }
+
+    /// A rolling upgrade: the peer runs the next release, which added a
+    /// field and raised the number. Its report still says everything this
+    /// binary asks of one (#3404).
+    #[tokio::test]
+    async fn a_report_from_a_later_schema_with_a_field_this_binary_doesnt_know_is_used() {
+        let mut document = peer_document();
+        document["schema_version"] = (CAPABILITY_SCHEMA_VERSION + 1).into();
+        document["added_by_a_later_release"] = serde_json::json!({ "anything": [1, 2, 3] });
+
+        match collect_document(document).await {
+            CollectedNodeCapability::Evidence {
+                node_id, report, ..
+            } => {
+                assert_eq!(node_id, "node-1");
+                assert_eq!(report.schema_version, CAPABILITY_SCHEMA_VERSION + 1);
+                assert!(report.metrics);
+                assert_eq!(
+                    report.state(Capability::Metrics),
+                    CapabilityState::Available
+                );
+                assert!(!report.build.version.is_empty());
+            }
+            CollectedNodeCapability::Unknown { reason, .. } => {
+                panic!("a later release's report was dropped: {reason}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_report_far_ahead_of_this_binary_is_used_too() {
+        let mut document = peer_document();
+        document["schema_version"] = u32::MAX.into();
+        assert!(matches!(
+            collect_document(document).await,
+            CollectedNodeCapability::Evidence { .. }
+        ));
+    }
+
+    /// Schemas 1 and 2 had no evidence list, fingerprints or policy, which
+    /// is everything `state()` reads. The refusal says so, before a decode
+    /// error can say "missing field" instead.
+    #[tokio::test]
+    async fn a_report_older_than_the_oldest_readable_schema_is_refused_by_name() {
+        let mut document = peer_document();
+        document["schema_version"] = (OLDEST_READABLE_CAPABILITY_SCHEMA - 1).into();
+        document.as_object_mut().unwrap().remove("capabilities");
+        assert_eq!(
+            refusal(collect_document(document).await),
+            format!(
+                "peer capability report has schema {}, older than {}, the oldest this binary \
+                 reads: upgrade that node",
+                OLDEST_READABLE_CAPABILITY_SCHEMA - 1,
+                OLDEST_READABLE_CAPABILITY_SCHEMA
+            )
+        );
+    }
+
+    /// A readable number doesn't excuse a shape this binary can't decode.
+    /// The reason names the peer's number beside ours, so a reader can tell
+    /// a newer release from a broken one.
+    #[tokio::test]
+    async fn a_report_that_doesnt_decode_is_refused_naming_both_schemas() {
+        let mut document = peer_document();
+        document["schema_version"] = (CAPABILITY_SCHEMA_VERSION + 1).into();
+        document.as_object_mut().unwrap().remove("node_id");
+        let reason = refusal(collect_document(document).await);
+        assert!(
+            reason.starts_with(&format!(
+                "peer capability report (schema {}; this binary writes {}) can't be read: ",
+                CAPABILITY_SCHEMA_VERSION + 1,
+                CAPABILITY_SCHEMA_VERSION
+            )),
+            "{reason}"
+        );
+        assert!(reason.contains("missing field `node_id`"), "{reason}");
+
+        let reason = refusal(collect_document(serde_json::json!(["not", "a", "report"])).await);
+        assert!(
+            reason.starts_with("peer capability report can't be read: "),
+            "{reason}"
+        );
+    }
+
+    /// The known limit of "accept what decodes": a capability *name* this
+    /// binary doesn't know is a decode failure, and so is a new key in
+    /// `service_endpoints` or `test_policy`. A later release that adds one
+    /// needs this binary taught first (#3408's fixtures pin that).
+    #[tokio::test]
+    async fn a_report_with_a_capability_this_binary_cannot_name_is_refused_with_the_reason() {
+        let mut document = peer_document();
+        document["schema_version"] = (CAPABILITY_SCHEMA_VERSION + 1).into();
+        document["capabilities"][0]["capability"] = "teleportation".into();
+        let reason = refusal(collect_document(document).await);
+        assert!(reason.contains("can't be read"), "{reason}");
+        assert!(reason.contains("teleportation"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_report_from_another_node_or_a_stale_one_is_refused() {
+        let mut document = peer_document();
+        document["node_id"] = "node-9".into();
+        assert_eq!(
+            refusal(collect_document(document).await),
+            "peer identity mismatch: expected node-1, received node-9"
+        );
+
+        let mut document = peer_document();
+        document["expires_at_unix_ms"] = 1.into();
+        assert_eq!(
+            refusal(collect_document(document).await),
+            "peer capability evidence is stale"
+        );
     }
 
     #[tokio::test]

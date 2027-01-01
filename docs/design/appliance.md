@@ -559,8 +559,11 @@ publishes a channel,
   canonical JSON (sorted keys, no spaces). The `sign` job signs it with the
   release key, as a raw 64-byte Ed25519 signature in `os-channel.json.sig`.
   The script refuses a key whose public half isn't in `src/upgrade/keys.rs`.
-- **Verification** (`src/os/channel.rs`). The parser denies unknown fields.
-  Each tag and sums name must match the version, and `sums_sha256` must be the
+- **Verification** (`src/os/channel.rs`). The signature is checked before
+  the bytes are parsed. The parser reads any `schema` from 1 up and ignores
+  fields it doesn't know, so a node on an older release can read the channel
+  a later one publishes (#3404); a later file must still carry every field
+  shown here. Each tag and sums name must match the version, and `sums_sha256` must be the
   digest of the `SHA256SUMS` it names.
 - **The image bun's formats** (#2566). Each build's `SHA256SUMS` also lists
   `reliaburger-os_<version>.compatibility.json`: what the image's bun

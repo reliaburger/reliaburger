@@ -16,6 +16,10 @@ use crate::upgrade::metadata::ReleaseMetadata;
 /// Attempts in a row that may fail without receiving a new byte before a
 /// download gives up. Any attempt that gets further than the last one
 /// refills the budget, so a flaky but working link always finishes.
+/// The oldest release metadata this `relish` reads. There has only ever
+/// been schema 1.
+const OLDEST_READABLE_METADATA_SCHEMA: u32 = 1;
+
 const ATTEMPTS: u32 = 10;
 
 /// Wait before the first retry; it doubles with each fruitless attempt.
@@ -239,11 +243,21 @@ impl Downloader {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    /// Fetch a release manifest, refusing unsupported schemas and oversized bodies.
+    /// Fetch a release manifest, refusing oversized bodies and a schema
+    /// older than any this `relish` reads.
+    ///
+    /// A later schema is read, unknown fields and all: the newest release's
+    /// tooling writes this file, and an older `relish` finds the release to
+    /// move to in it (#3404). A later file still has to carry every field
+    /// this `relish` needs, or it fails to decode.
     pub async fn metadata(&self, url: &str) -> Result<ReleaseMetadata> {
         let metadata: ReleaseMetadata = self.json(url).await?;
-        if metadata.schema != 1 {
-            bail!("unsupported release metadata schema {}", metadata.schema);
+        if metadata.schema < OLDEST_READABLE_METADATA_SCHEMA {
+            bail!(
+                "release metadata schema {} is older than {OLDEST_READABLE_METADATA_SCHEMA}, \
+                 the oldest this relish reads",
+                metadata.schema
+            );
         }
         Ok(metadata)
     }
@@ -1308,12 +1322,46 @@ mod tests {
         assert_eq!(metadata.schema, 1);
     }
 
+    /// `relish` 1.0 has to read the metadata a later release publishes: it
+    /// is how it finds the release to move to (#3404).
     #[tokio::test]
-    async fn unknown_metadata_schema_is_refused() {
-        let (url, _, server) = server(br#"{"schema":2,"latest":"v0.1.0","releases":[]}"#).await;
+    async fn metadata_with_a_later_schema_and_unknown_fields_is_read() {
+        let (url, _, server) = server(
+            br#"{"schema":2,"latest":"v0.1.0","added_by_a_later_release":{"anything":true},
+                "releases":[{"version":"v0.1.0","added_later":"too","platforms":{}}]}"#,
+        )
+        .await;
         let downloader = Downloader::new(NO_STALL).unwrap();
-        assert!(downloader.metadata(&url).await.is_err());
+        let metadata = downloader.metadata(&url).await.unwrap();
         server.abort();
+        assert_eq!(metadata.schema, 2);
+        assert_eq!(metadata.latest, "v0.1.0".parse().unwrap());
+        assert_eq!(metadata.releases.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn metadata_below_the_oldest_schema_is_refused_by_name() {
+        let (url, _, server) = server(br#"{"schema":0,"latest":"v0.1.0","releases":[]}"#).await;
+        let downloader = Downloader::new(NO_STALL).unwrap();
+        let error = downloader.metadata(&url).await.unwrap_err();
+        server.abort();
+        assert_eq!(
+            error.to_string(),
+            "release metadata schema 0 is older than 1, the oldest this relish reads"
+        );
+    }
+
+    /// A later schema still has to carry what this `relish` needs.
+    #[tokio::test]
+    async fn later_metadata_that_lacks_a_field_this_relish_needs_is_refused() {
+        let (url, _, server) = server(br#"{"schema":2,"releases":[]}"#).await;
+        let downloader = Downloader::new(NO_STALL).unwrap();
+        let error = downloader.metadata(&url).await.unwrap_err();
+        server.abort();
+        assert!(
+            format!("{error:#}").contains("missing field `latest`"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]

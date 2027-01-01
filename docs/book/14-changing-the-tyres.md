@@ -2786,7 +2786,47 @@ The issue's finish line reads: "`rg` finds no equality check on formats outside 
 
 So the search is a test. `src/compatibility/checks.rs` parses `src/` with `syn`, the way the format list above does, and counts every `==` or `!=` that names a format number, every `require_current`, every `match` arm on a format constant, and the one `strip_prefix` that compares a report's header. Each file that has one today is in a list, with its count and whom the check concerns: the pair, peers, replicated state, a node's own files, files that cross releases on purpose, or not a cluster format at all. A new check fails the test. So does a listed one that's gone, and that's what makes the list shrink as each channel moves over to the range.
 
-The list also holds two checks that a search for the pair never finds, because they compare numbers of their own. A reviewer asked for the wider search: any number another node wrote. A node throws away a peer's capability report unless its `schema_version` is exactly 3. And the state machine validates a test lease's `schema_version` against the *binary's* constant when it applies the entry, so two releases would apply the same log entry differently, which is the thing a Raft state machine must never do. Both are in the list under "has to go before 1.0", next to the pair's, and a second test pins how many of those are left.
+The first list also held two checks that a search for the pair never finds, because they compare numbers of their own. A reviewer asked for the wider search: any number another node wrote. A node threw away a peer's capability report unless its `schema_version` was exactly 3. And the state machine validated a test lease's `schema_version` against the *binary's* constant when it applied the entry, so two releases would apply the same log entry differently, which is the thing a Raft state machine must never do. Both went into the list under "has to go before 1.0", next to the pair's, and a second test pins how many of those are left. It said 25 on the first day.
+
+### Numbers of their own
+
+Those two didn't need the format level to be wired in. They needed a different rule, and the first is the simpler one.
+
+`GET /v1/capabilities` answers JSON, and JSON read by serde ignores fields it doesn't know unless you tell it not to. So a report from the next release, with a field added, decodes fine on this one. The collector then threw it away:
+
+```rust
+if report.schema_version != CAPABILITY_SCHEMA_VERSION {
+    return unknown(format!("peer schema {} is incompatible with {}", ...));
+}
+```
+
+During a rolling upgrade that's every peer on the other release reported `unknown`, in both directions, until the last node is done. `relish status` reads node versions from this very report, so the one screen you'd watch an upgrade on would go blank for it.
+
+A range isn't the tool here. The format level guards things both sides must write the same way: Raft entries, gossip, files on disk. An API answer is different. Within 1.x it only ever *gains* fields, so a reader that ignores what it doesn't know can read every later version by rule. The number stops being a gate and becomes a label:
+
+```rust
+let stated = serde_json::from_slice::<StatedSchema>(bytes)
+    .ok()
+    .map(|stated| stated.schema_version);
+if let Some(stated) = stated
+    && stated < OLDEST_READABLE_CAPABILITY_SCHEMA
+{
+    return Err(format!("peer capability report has schema {stated}, older than ..."));
+}
+let report: ClusterCapabilities = serde_json::from_slice(bytes).map_err(|error| ...)?;
+```
+
+`StatedSchema` is a struct with one field, `schema_version`. Decoding the same bytes into it first is cheap, and it means a refusal can name the peer's number even when the full decode fails. The `if let ... && ...` is a *let chain*: the pattern has to match and the condition has to hold, with no nesting. Rust's 2024 edition allows it.
+
+Is there a floor at all? Only if there's an older shape this binary can't use, and here there is: schemas 1 and 2 had no evidence list, and the evidence list is all that `state()` reads. Such a report wouldn't decode anyway, because the field is required. The floor exists for the message. "Schema 2, older than 3, upgrade that node" tells you what to do. "Missing field `capabilities` at line 1 column 2171" doesn't.
+
+What's still refused, each with its reason in the `Unknown` entry: a schema below 3, a report that doesn't decode, a report from another node than the one asked, and stale evidence.
+
+"Doesn't decode" hides a limit worth saying out loud. A capability is an enum, so a *name* this binary doesn't know is a decode failure, and so is a new key inside `service_endpoints` or `test_policy`, which deny unknown fields. A later release can add a top-level field freely. It can't add a capability name without the previous release being taught to skip it first. A test pins that refusal so nobody mistakes it for covered, and the stored examples of every format ([#3408](https://github.com/reliaburger/reliaburger/issues/3408)) are where it gets caught.
+
+Two files got the same rule in the same change, because they have the same readers: old binaries reading what new tooling wrote. `os-channel.json` names the newest OS release, and a node checked `schema != 1`. The quickstart's release metadata did the same. Both also had a second lock on the same door. `OsChannel` carried `#[serde(deny_unknown_fields)]`, so a new field was refused whatever the number said. That attribute is the right call for a request body, where a misspelt field should be an error. It's the wrong one for a file that a later release writes and an earlier one must read. The channel's signature is checked before a byte is parsed, so only a release key can add a field anyway. Now both read any schema from 1 up that decodes, and refuse a lower one by name.
+
+A `<` against a floor isn't an equality check, so the scanner doesn't count it. The three rows left the list.
 
 ### What we decided not to do
 

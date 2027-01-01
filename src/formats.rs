@@ -143,7 +143,7 @@ pub(crate) const FAMILIES: &[Family] = &[
             ("src/bun/api/snapshots.rs", 2),
             ("src/bun/api/test_leases.rs", 2),
             ("src/bun/build_runner.rs", 6),
-            ("src/bun/capabilities.rs", 2),
+            ("src/bun/capabilities.rs", 3),
             ("src/bun/task_array_api.rs", 2),
             ("src/bun/task_array_leader.rs", 2),
             ("src/cluster/consumer.rs", 1),
