@@ -2676,9 +2676,43 @@ impl FormatRange {
 }
 ```
 
-The fields have no `pub`, so code outside the module can't write `FormatRange { oldest, newest }`. The only ways in are `new`, which refuses a backwards range and one wider than two levels, and `only`, for a single level. So every `FormatRange` that exists is a valid one, and the functions that take one never check again. In Go you'd write a constructor and hope nobody builds the struct literal; in Python you'd validate in `__init__` and hope nobody assigns to the attribute afterwards. Here the compiler does the hoping.
+The fields have no `pub`, so code outside the module can't write `FormatRange { oldest, newest }`. The only ways in are `new`, which refuses a backwards range and one wider than two levels, and `only`, for a single level. So every `FormatRange` that exists is one this binary may claim, and the functions that take one never check again. In Go you'd write a constructor and hope nobody builds the struct literal; in Python you'd validate in `__init__` and hope nobody assigns to the attribute afterwards. Here the compiler does the hoping.
 
 Why two levels and never three? Because an upgrade goes one release at a time. A binary reads what the release before it wrote, and nothing older. Every extra level is another copy of every format to keep, test and carry.
+
+### Our range, and the one somebody else states
+
+That limit is a promise about *this* binary. The first version of this module used `FormatRange` for the other side's range too, and a reviewer caught what that meant. Say a later release decides to read three levels back, and tells a 1.0 node "I speak 1 to 3". The 1.0 node tries to build a `FormatRange` from that, gets `TooWide`, and refuses a peer that speaks the cluster's level perfectly well. Nothing in the later release can fix it, because the refusing is done by the old binary. It's the same trap as asking for equality, one step along.
+
+So what another side says it speaks is a type of its own:
+
+```rust
+pub struct StatedRange {
+    oldest: FormatLevel,
+    newest: FormatLevel,
+}
+
+impl StatedRange {
+    pub fn new(oldest: FormatLevel, newest: FormatLevel) -> Result<Self, FormatRangeError> {
+        if oldest > newest {
+            return Err(FormatRangeError::Backwards { oldest, newest });
+        }
+        Ok(Self { oldest, newest })
+    }
+}
+
+impl From<FormatRange> for StatedRange {
+    fn from(range: FormatRange) -> Self {
+        Self { oldest: range.oldest, newest: range.newest }
+    }
+}
+```
+
+`StatedRange::new` refuses one thing: a range that runs backwards, which no honest binary sends. Any width is fine. The rule only ever asks whether a level is *in* the range, never how many levels there are.
+
+Why two types, and not one type with two constructors? Because a constructor's name is gone once the value exists. A `FormatRange` built by `new_stated` looks exactly like one built by `new`, and the next function to take one can't tell which promise it carries. With two types, the compiler keeps them apart. `accept_peer` takes a `FormatRange` for us and a `StatedRange` for them, and swapping the arguments doesn't compile.
+
+`From` is the standard library's trait for a conversion that can't fail. Implementing it gives us `StatedRange::from(ours)` and `ours.into()`, which is how a node states its own range to somebody else. There's no `From` the other way, on purpose: a stated range might be wider than two levels, so it can't become ours without a check.
 
 The order of the two `if`s matters. The subtraction can't go below zero, because the line before it has returned for `oldest > newest`. Get it the other way round and `1 - 2` on a `u32` panics in a debug build and wraps to four billion in a release build. A property test feeds `new` any two `u32`s to hold us to that.
 
@@ -2687,7 +2721,7 @@ The order of the two `if`s matters. The subtraction can't go below zero, because
 ```rust
 pub fn accept_peer(
     ours: FormatRange,
-    theirs: FormatRange,
+    theirs: StatedRange,
     active: Option<FormatLevel>,
 ) -> Result<(), FormatRefusal> {
     match active {
@@ -2701,7 +2735,9 @@ pub fn accept_peer(
 
 **Both ranges contain the active level.** That's the level both sides write, so both have to read it. A node that speaks 1 and 2 and a node that speaks only 1 work together while the cluster is at 1. Once it's at 2, the second one is out.
 
-**Before the active level is known, a level in common is enough.** A joining node hasn't seen the council's state yet, so it can't know the active level. That's the `Option`: `None` means "not known yet", and the compiler makes every caller say which case it's in. A sentinel like level 0 would work until somebody forgot to check for it.
+Width doesn't come into it. A node that speaks only 1 accepts a peer that states 1 to 3 while the cluster is at 1, and refuses it at 3, when the one that's out is itself.
+
+**Before the active level is known, a level in common is enough.** A wide stated range just has more levels to share. A joining node hasn't seen the council's state yet, so it can't know the active level. That's the `Option`: `None` means "not known yet", and the compiler makes every caller say which case it's in. A sentinel like level 0 would work until somebody forgot to check for it.
 
 The `if` after a pattern is a *match guard*: the arm is taken only when the pattern matches and the condition holds. Otherwise `match` tries the next arm, which is how the second `Some(active)` catches what the first let through.
 
@@ -2719,15 +2755,15 @@ The old refusals said `found protocol 26, state 43; this binary (...) needs prot
 incompatible format levels: the other side speaks level 1, this binary speaks levels 1 to 2, and the cluster is at level 2: upgrade the other side to a release that speaks level 2. See https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100
 ```
 
-The order is the one "A refusal you can act on" settled on: what was found, what this binary speaks, then what to do, then the link. `FormatRange` prints itself as `level 1` or `levels 1 to 2`, through `fmt::Display`, so every message says it the same way. A side that's behind is told to upgrade. A side that's ahead of the active level skipped a release, and is told to go one release at a time. With no level in common, the message says which side is too far behind.
+The order is the one "A refusal you can act on" settled on: what was found, what this binary speaks, then what to do, then the link. Both range types print themselves as `level 1` or `levels 1 to 2`, through `fmt::Display`, so every message says it the same way. A side that's behind is told to upgrade. A side that's ahead of the active level skipped a release, and is told to go one release at a time. With no level in common, the message says which side is too far behind.
 
 ### Tests
 
-The unit tests are the issue's cases, by name: `a_node_that_speaks_1_to_2_and_one_that_speaks_1_accept_each_other_at_active_1`, `at_active_2_a_node_that_speaks_only_1_is_refused`, a stamp inside the range and one outside, and each message word for word.
+The unit tests are the issue's cases, by name: `a_node_that_speaks_1_to_2_and_one_that_speaks_1_accept_each_other_at_active_1`, `at_active_2_a_node_that_speaks_only_1_is_refused`, a stamp inside the range and one outside, and each message word for word. The reviewer's case is there too: `a_peer_that_states_three_levels_is_accepted_at_an_active_level_both_speak`.
 
-The rules are small enough to state as laws, so `proptest` checks them over any ranges:
+The rules are small enough to state as laws, so `proptest` checks them. Our side is any range of one or two levels. The other side, in every law but the first two, is a stated range of up to six:
 
-- **Acceptance is symmetric.** Both sides run the same rule on the same facts. If they could disagree, one node would keep sending to a peer that drops everything it says.
+- **Acceptance is symmetric,** between two binaries that each keep to two levels. Both sides run the same rule on the same facts. If they could disagree, one node would keep sending to a peer that drops everything it says.
 - **A range accepts itself.** Two nodes on one release always work together.
 - **An active level outside either range refuses.** Always.
 - **Knowing the active level never admits more.** A pair accepted at some active level was accepted at first contact too. So a node can't be let in by what it learns later.
@@ -2754,7 +2790,7 @@ The list also holds two checks that a search for the pair never finds, because t
 
 ### What we decided not to do
 
-We didn't reach for `std::ops::RangeInclusive<u32>`. It's the standard library's range, and `1..=2` reads well. But anyone can build `5..=1` or `1..=900` with it, and then every function that takes one has to check.
+We didn't reach for `std::ops::RangeInclusive<u32>`. It's the standard library's range, and `1..=2` reads well. But anyone can build `5..=1` with it, or claim `1..=900` for this binary, and then every function that takes one has to check.
 
 We didn't give the types `Serialize` yet. What the range looks like on the wire, and under which key, is decided when the first channel carries it. A derive now would be a wire format by accident.
 
