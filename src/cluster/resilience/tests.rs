@@ -366,6 +366,23 @@ fn replicas_in_two_zones_survive_losing_either_zone() {
     assert!(zone_a.describe().starts_with("if zone=a (a1, a2) dies"));
 }
 
+/// #3454: a node that hasn't said which labels it has may well have the one,
+/// so nobody is told to add it.
+#[test]
+fn a_node_whose_labels_are_unheard_is_not_called_unlabelled() {
+    let mut silent = node("silent", 4000, &[]);
+    silent.labels = crate::meat::NodeLabels::Unheard;
+    let mut cluster = Cluster::new(vec![node("a1", 4000, &[("zone", "a")]), silent]);
+    let spec = with_goals(spec(500, 2), false, Some("zone"));
+    cluster.run("web", spec, &["a1", "silent"]);
+    let web = app(&cluster.assess(), "web").clone();
+    let Verdict::Unknown { reason } = &web.goals[0].verdict else {
+        panic!("expected unknown, got {:?}", web.goals[0].verdict);
+    };
+    assert!(reason.contains("silent hasn't said yet"), "{reason}");
+    assert!(!reason.contains("has no `zone` label"), "{reason}");
+}
+
 /// A node without the label gives "unknown", never a zone of its own.
 #[test]
 fn a_node_without_the_label_makes_a_zone_goal_unknown() {

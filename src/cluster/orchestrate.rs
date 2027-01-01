@@ -3302,6 +3302,37 @@ pub(crate) fn volume_home_away(
         .find(|node| !live.contains(&node.0))
 }
 
+/// The node holding `app_id`'s managed volume while the leader waits to hear
+/// that node's labels, because the app requires some (#3454): the first of the
+/// nodes it last ran on that is in `unheard`, which maps a live node to how
+/// many seconds its labels have been missing. `None` while the app has its
+/// placements, which stay where they are, and for a stopped app.
+pub(crate) fn volume_home_unheard(
+    desired: &crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+    spec: &AppSpec,
+    unheard: &HashMap<NodeId, u64>,
+) -> Option<crate::bun::diagnostics::UnheardVolumeHome> {
+    let requires_a_label = spec.placement.as_ref().is_some_and(|placement| {
+        !crate::meat::scheduler::parse_label_list(&placement.required).is_empty()
+    });
+    let placed = desired
+        .scheduling
+        .get(app_id)
+        .is_some_and(|placements| !placements.is_empty());
+    if !requires_a_label || placed || desired.stopped_apps.contains(app_id) {
+        return None;
+    }
+    volume_homes(desired, app_id, spec)
+        .into_iter()
+        .find_map(|node| {
+            Some(crate::bun::diagnostics::UnheardVolumeHome {
+                for_secs: *unheard.get(&node)?,
+                node: node.0,
+            })
+        })
+}
+
 /// Every node that holds `app_id`'s managed volumes, live or not: its
 /// placements, or with none (a stopped app), the nodes it last ran on, less
 /// any decommissioned node, in placement order without repeats. Empty for an
@@ -12436,6 +12467,7 @@ image = "web:v1"
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -13711,25 +13743,78 @@ image = "web:v1"
         assert_eq!(nodes_of(&decisions[0]), ["busy"]);
     }
 
-    /// An ordinary app and a daemon set keep their copy on a node whose
-    /// labels haven't been heard (#3454): stopping a healthy one for a late
-    /// datagram helps nobody.
-    #[tokio::test]
-    async fn nothing_is_stopped_on_a_node_whose_labels_are_unheard() {
+    /// What a pass decides for one app placed on `nodes`, while `home` is
+    /// back and its labels are unheard.
+    async fn pass_over_placed(
+        spec: AppSpec,
+        nodes: &[&str],
+    ) -> Vec<crate::meat::SchedulingDecision> {
         let (members, reports, _) = home_is_back_before_its_labels().await;
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), spec);
+        desired.scheduling.insert(app, placed_on(nodes));
+        pass_over(&members, &reports, &desired)
+    }
+
+    /// An ordinary app keeps its replica on a node whose labels haven't been
+    /// heard (#3454): stopping a healthy one for a late datagram helps
+    /// nobody.
+    #[tokio::test]
+    async fn an_ordinary_app_stays_on_a_node_whose_labels_are_unheard() {
+        let decisions = pass_over_placed(requiring_ssd(app_spec(100, 1)), &["home"]).await;
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// The same for a daemon set's copy.
+    #[tokio::test]
+    async fn a_daemon_set_keeps_its_copy_on_a_node_whose_labels_are_unheard() {
         let mut daemon = requiring_ssd(app_spec(100, 1));
         daemon.replicas = Replicas::DaemonSet;
-        for (name, spec, nodes) in [
-            ("web", requiring_ssd(app_spec(100, 1)), vec!["home"]),
-            ("agent", daemon, vec!["busy", "home"]),
-        ] {
-            let app = AppId::new(name, "default");
-            let mut desired = DesiredState::default();
-            desired.apps.insert(app.clone(), spec);
-            desired.scheduling.insert(app, placed_on(&nodes));
-            let decisions = pass_over(&members, &reports, &desired);
-            assert!(decisions.is_empty(), "{name}: {decisions:?}");
-        }
+        let decisions = pass_over_placed(daemon, &["busy", "home"]).await;
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// A volume app that requires no label takes no notice of unheard ones,
+    /// placed or not (#3454).
+    #[tokio::test]
+    async fn a_volume_app_without_required_labels_never_waits_for_them() {
+        let (members, reports, _) = home_is_back_before_its_labels().await;
+        let (mut desired, _) = stopped_and_applied_again(app_with_volume(100));
+        let db = AppId::new("db", "default");
+        let decisions = pass_over(&members, &reports, &desired);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["home"]);
+
+        desired.scheduling.insert(db, placed_on(&["home"]));
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// The reason an app that waits for its home's labels gives (#3454): only
+    /// while it has no placement, requires a label and isn't stopped.
+    #[test]
+    fn an_app_waiting_for_its_homes_labels_names_the_home() {
+        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+        let db = AppId::new("db", "default");
+        let unheard = HashMap::from([(NodeId::new("home"), 75), (NodeId::new("other"), 3)]);
+        let waits = |desired: &DesiredState, spec: &AppSpec| {
+            volume_home_unheard(desired, &db, spec, &unheard).map(|home| (home.node, home.for_secs))
+        };
+        let spec = desired.apps[&db].clone();
+        assert_eq!(waits(&desired, &spec), Some(("home".to_string(), 75)));
+        assert_eq!(
+            volume_home_unheard(&desired, &db, &spec, &HashMap::new()),
+            None
+        );
+        assert_eq!(waits(&desired, &app_with_volume(100)), None);
+        assert_eq!(waits(&desired, &requiring_ssd(app_spec(100, 1))), None);
+
+        let mut stopped = desired.clone();
+        stopped.stopped_apps.insert(db.clone());
+        assert_eq!(waits(&stopped, &spec), None);
+        desired.scheduling.insert(db.clone(), placed_on(&["home"]));
+        assert_eq!(waits(&desired, &spec), None);
     }
 
     /// A new replica isn't placed on a node whose labels are unheard when

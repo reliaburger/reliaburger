@@ -35,6 +35,10 @@ pub const DISK_CRITICAL_PERCENT: u64 = 95;
 /// `acme-expiring`: critical with this little left before an ACME
 /// certificate expires.
 pub const ACME_CRITICAL_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// `volume-home-unheard`: critical once a home's labels have been missing for
+/// this long (#3454). A node says what labels it has on its own first
+/// datagram, within seconds of the first news of it.
+pub const UNHEARD_LABELS_SECONDS: u64 = 60;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
 /// `cpu-throttling`: how far back the stored throttling counters are read:
@@ -723,6 +727,17 @@ pub const FINDINGS: &[FindingKind] = &[
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
         thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-unheard",
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "a managed-volume app waits because the node holding its volume is back, but hasn't said yet whether it has the labels the app requires",
+        thresholds: &[Threshold {
+            constant: "UNHEARD_LABELS_SECONDS",
+            value: UNHEARD_LABELS_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "how long the labels may be missing before it's critical",
+        }],
     },
     FindingKind {
         id: "replicas-unknown",

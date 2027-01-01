@@ -693,6 +693,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             volume_held_on: Vec::new(),
                             blocked: None,
                             volume_home_away: None,
+                            volume_home_unheard: None,
                             unschedulable: None,
                             rollout_failed: None,
                             rollout_waiting_on: Vec::new(),

@@ -31,7 +31,15 @@ while the app writes, waits for it to settle, and writes one JSON line:
    (LEDGER_SUMMARY of the serving copy at the end), "copies" ({path:
    summary} of every copy of the volume on the old home at the end: what it
    kept aside, and its live copy if it still has one), "standby_copies" (the
-   same on the other labelled node), or "error"}
+   same on the other labelled node), "ledger_before" (LEDGER_SUMMARY of the
+   home's live copy before the fault), or "error"}
+
+Every scenario, failover or not, must end on a ledger that continues the
+earlier one (#3454): the same runs from the same first lines, back no further
+than the cut the failover's record names, or not at all where nothing failed
+over. An app started on a new, empty volume serves and writes too, so "it
+serves again" proves nothing about its data. Where nothing fails over, the app
+must also end on the home it had.
 
 Every scenario that fails over is judged as the soak's failover lane judges
 one (soak_features/failover.py's slot_problems: served within its bound,
@@ -98,8 +106,11 @@ SCENARIOS = [
          proves="A leader change mid-failover: the leader's Bun crashes just before it would decide. The next "
                 "leader trusts no silence it didn't see: it counts failover_after again from its own "
                 "takeover (spike F1's m4), then fails over once."),
+    # Three times in a full run: a home back after gossip forgot it once lost
+    # its app to the other labelled node, in a race that isn't lost every time
+    # (#3454).
     dict(name="leader-lost-waiting", fault="bun-kill", target="leader", phase="waiting", fails_over=False,
-         withheld=True,
+         withheld=True, times=3,
          proves="The same leader change at the shortest window, where it can't fit: the next leader can't know "
                 "when the home went quiet, so the loss it must allow for is past max_loss. It leaves the app "
                 "to a person, `relish wtf` and `relish inspect` say why with the sum, and the app runs again "
@@ -192,6 +203,46 @@ def writer_overlaps(record):
     return found
 
 
+def continuity_problems(record):
+    """Whether the ledger that serves at the end continues the one the home
+    wrote before the fault, as sentences. It may have gone back to the cut the
+    failover started from, and no further; without a failover it must hold
+    every line (#3454)."""
+    before = node_loss.parse_summary(record.get("ledger_before"))
+    after = node_loss.parse_summary(record.get("ledger"))
+    if after is None:
+        return ["the serving copy's ledger couldn't be read, so nothing shows it continues the earlier one"]
+    if before is None or not before["runs"]:
+        return ["the ledger before the fault couldn't be read, so nothing shows the app kept its data"]
+    first, now_first = before["runs"][0], after["runs"][0] if after["runs"] else None
+    if now_first is None or any(now_first[key] != first[key] for key in ("run", "first", "first_t")):
+        began = "is empty" if now_first is None else \
+            f"starts at line {now_first['first']}, written at {now_first['first_t']} by run {now_first['run']}"
+        return [f"the app lost its data: its ledger {began}, and the one it had before the fault starts at line "
+                f"{first['first']}, written at {first['first_t']} by run {first['run']}"]
+    # The newest line both hold.
+    kept, kept_t = 0, 0
+    for had, has in zip(before["runs"], after["runs"]):
+        if any(has[key] != had[key] for key in ("run", "first", "first_t")):
+            break
+        kept = min(had["last"], has["last"])
+        kept_t = has["last_t"] if has["last"] <= had["last"] else had["last_t"]
+        if has["last"] != had["last"]:
+            break
+    newest = before["runs"][-1]
+    if kept >= newest["last"]:
+        return []
+    move = record.get("move")
+    facts = (move.get("failover") or {}) if isinstance(move, dict) else {}
+    taken = int((facts.get("cut") or {}).get("taken_at_unix_ms") or 0) // 1000
+    back = f"the ledger goes back to line {kept}, written at {kept_t}; it had reached line {newest['last']} before the fault"
+    if not int(record.get("failovers") or 0) or not taken:
+        return [f"{back}, and no failover explains that"]
+    if kept_t < taken - node_loss.LINE_EVERY - node_loss.CLOCK_SKEW:
+        return [f"{back}, and the failover's cut, taken at {taken}, holds later writes than that"]
+    return []
+
+
 def phase_problem(scenario, record):
     """Whether the fault landed where its scenario says, as a sentence, or None."""
     rule = scenario["phase"]
@@ -267,7 +318,7 @@ def problems(record):
         return [f"unknown scenario {name!r}"]
     if record.get("error"):
         return [f"the scenario couldn't run: {record['error']}"]
-    found = writer_overlaps(record)
+    found = writer_overlaps(record) + continuity_problems(record)
     serving = record.get("serving_end") or []
     if len(serving) != 1:
         found.append(f"{APP} served from {len(serving)} nodes once the scenario settled ({', '.join(serving)}), "
@@ -284,6 +335,9 @@ def problems(record):
             found.append("the serving copy's ledger couldn't be read")
         else:
             found += node_loss.ledger_problems(summary)
+        if serving and serving != [record.get("home")]:
+            found.append(f"{APP} came back on {', '.join(serving)}, not on {record.get('home')}, where its data is, "
+                         f"though nothing failed it over")
         if scenario.get("withheld"):
             found += withheld_problems(record)
         problem = phase_problem(scenario, record)
@@ -372,8 +426,11 @@ def notes(record):
 
 
 def judge_lines(text):
-    """One verdict per scenario line."""
+    """One verdict per scenario line. A line from before the script read the
+    ledger ahead of each fault has no "ledger_before": the scenario before it
+    left that ledger, so its "ledger" stands in."""
     verdicts = []
+    earlier = None
     for line in (text or "").splitlines():
         try:
             record = json.loads(line)
@@ -381,6 +438,9 @@ def judge_lines(text):
             continue
         if not isinstance(record, dict):
             continue
+        if "ledger_before" not in record and earlier is not None:
+            record["ledger_before"] = earlier
+        earlier = record.get("ledger") or earlier
         found = problems(record)
         verdicts.append(dict(scenario=record.get("scenario"), verdict="FAIL" if found else "PASS",
                              detail="; ".join(found), notes="; ".join(notes(record))))
@@ -461,6 +521,9 @@ def main(arguments):
         for scenario in SCENARIOS:
             print(scenario["name"])
         return 0
+    if command == "times" and len(arguments) == 2 and arguments[1] in BY_NAME:
+        print(BY_NAME[arguments[1]].get("times", 1))
+        return 0
     if command == "window" and len(arguments) == 2 and arguments[1] in BY_NAME:
         print(BY_NAME[arguments[1]].get("max_loss", MAX_LOSS))
         return 0
@@ -481,7 +544,7 @@ def main(arguments):
         for verdict in verdicts:
             print(json.dumps(verdict, sort_keys=True))
         return 1 if not verdicts or any(verdict["verdict"] == "FAIL" for verdict in verdicts) else 0
-    print("usage: failover_recovery.py scenarios | proves NAME | window NAME | copies (sections on stdin) | judge FILE | "
+    print("usage: failover_recovery.py scenarios | proves NAME | times NAME | window NAME | copies (sections on stdin) | judge FILE | "
           "leader NODES.json | term COUNCIL.json | leads-after COUNCIL.json TERM | withheld WTF.json | standby APPS.json | serving INSTANCES.json [EXCLUDE...] | "
           "failover|failovers MOVES.json SINCE_MS",
           file=sys.stderr)

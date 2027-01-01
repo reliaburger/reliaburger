@@ -501,6 +501,7 @@ pub(super) async fn desired_apps_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<KnownMembers>>,
     headers: HeaderMap,
 ) -> Response {
     // Either marker means another node forwarded this read here; it is
@@ -512,7 +513,7 @@ pub(super) async fn desired_apps_handler(
     } else {
         DesiredAppsSource::Caller(directory.as_deref())
     };
-    match gather_desired_apps(&state, source).await {
+    match gather_desired_apps(&state, source, known.as_deref()).await {
         Ok(apps) => Json(filter_desired_apps_for_scope(apps, auth.as_deref())).into_response(),
         Err(error) => unavailable_response(error),
     }
@@ -583,6 +584,12 @@ pub(crate) fn council_app_evidence(
                     crate::cluster::orchestrate::volume_home_away(desired, app_id, spec, live)
                         .map(|node| node.0)
                 }),
+                volume_home_unheard: crate::cluster::orchestrate::volume_home_unheard(
+                    desired,
+                    app_id,
+                    spec,
+                    &known.labels_unheard_secs,
+                ),
                 unschedulable: desired.unschedulable.get(app_id).copied(),
                 volume_homes: crate::cluster::orchestrate::volume_homes(desired, app_id, spec)
                     .into_iter()
@@ -676,6 +683,7 @@ pub(super) enum DesiredAppsSource<'a> {
 pub(super) async fn gather_desired_apps(
     state: &ApiState,
     source: DesiredAppsSource<'_>,
+    members: Option<&KnownMembers>,
 ) -> Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String> {
     let apps = if let Some(council) = &state.council {
         if !confirmed_lease_leader(council).await {
@@ -707,7 +715,7 @@ pub(super) async fn gather_desired_apps(
             }
             None => None,
         };
-        let known = leader_knowledge(state, council, &desired).await;
+        let known = leader_knowledge(state, council, &desired, members).await;
         council_app_evidence(&desired, live.as_ref(), &known)
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -737,6 +745,9 @@ pub(crate) struct LeaderKnowledge {
     /// clock: its home's last lease renewal, or this leader's takeover. An
     /// app that isn't here is judged as heard from now.
     home_heard_unix_ms: HashMap<crate::meat::types::AppId, u64>,
+    /// The live nodes whose labels this node hasn't heard, each with how many
+    /// seconds ago it learned they're in the cluster.
+    pub(crate) labels_unheard_secs: HashMap<crate::meat::NodeId, u64>,
 }
 
 /// [`LeaderKnowledge`] now. Only a node that has just confirmed it leads may
@@ -748,8 +759,13 @@ pub(super) async fn leader_knowledge(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     desired: &crate::council::types::DesiredState,
+    members: Option<&KnownMembers>,
 ) -> LeaderKnowledge {
     let fencing = fencing_now(state);
+    let labels_unheard_secs = match members {
+        Some(members) => members.labels_unheard_secs(std::time::Instant::now()).await,
+        None => HashMap::new(),
+    };
     let contacts = council.writer_contacts().lock().await;
     let term = council.current_term();
     let now = std::time::Instant::now();
@@ -767,6 +783,7 @@ pub(super) async fn leader_knowledge(
     LeaderKnowledge {
         fencing,
         home_heard_unix_ms,
+        labels_unheard_secs,
     }
 }
 

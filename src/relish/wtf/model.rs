@@ -271,6 +271,10 @@ pub struct ReplicaObservation {
     /// the cluster and the app waits for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The node holding the app's managed volume, when the leader hasn't
+    /// heard that node's labels yet and the app waits for them (#3454).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_home_unheard: Option<crate::bun::diagnostics::UnheardVolumeHome>,
     /// The nodes a council recovery holds the app on, each starting it
     /// only on a volume it already has (#3309).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

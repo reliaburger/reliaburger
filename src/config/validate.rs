@@ -2006,6 +2006,71 @@ mod tests {
         crate::config::NodeConfig::default().validate().unwrap();
     }
 
+    fn labels_error(labels: &[(&str, String)]) -> Option<String> {
+        let mut node = crate::config::NodeConfig::default();
+        node.node.labels = labels
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect();
+        node.validate().err().map(|error| error.to_string())
+    }
+
+    /// #3454: gossip carries at most 16 labels, of 64 bytes a part and 512
+    /// bytes together, and used to drop the rest in silence. An app that
+    /// requires a dropped label could never run on the node.
+    #[test]
+    fn node_labels_over_what_gossip_carries_are_refused() {
+        let keys: Vec<String> = (0..17).map(|index| format!("key-{index:02}")).collect();
+        let many: Vec<(&str, String)> = keys.iter().map(|key| (key.as_str(), "v".into())).collect();
+        assert_eq!(labels_error(&many[..16]), None);
+        let error = labels_error(&many).unwrap();
+        assert!(
+            error.contains("17 labels") && error.contains("at most 16"),
+            "{error}"
+        );
+
+        assert_eq!(labels_error(&[("zone", "v".repeat(64))]), None);
+        let error = labels_error(&[("rack", "r1".into()), ("zone", "v".repeat(65))]).unwrap();
+        assert!(
+            error.contains("\"zone\"")
+                && error.contains("65 bytes")
+                && error.contains("at most 64"),
+            "{error}"
+        );
+        let (fits, long) = ("k".repeat(64), "k".repeat(65));
+        assert_eq!(labels_error(&[(&fits, "v".into())]), None);
+        let error = labels_error(&[(&long, "v".into())]).unwrap();
+        assert!(
+            error.contains(&long) && error.contains("65 bytes"),
+            "{error}"
+        );
+
+        // Eight labels of 6 and 58 bytes are 512 bytes together.
+        let mut full: Vec<(&str, String)> = keys[..8]
+            .iter()
+            .map(|key| (key.as_str(), "v".repeat(58)))
+            .collect();
+        assert_eq!(labels_error(&full), None);
+        full[7].1.push('v');
+        let error = labels_error(&full).unwrap();
+        assert!(
+            error.contains("513 bytes") && error.contains("at most 512"),
+            "{error}"
+        );
+    }
+
+    /// Every label a node may have, beside the longest node name, still fits
+    /// every probe with the largest leader hint, recovery id and job summary.
+    #[test]
+    fn the_longest_node_name_with_the_most_labels_is_accepted() {
+        let mut node = crate::config::NodeConfig::default();
+        node.node.name = Some("n".repeat(crate::config::node::MAX_NODE_NAME_BYTES));
+        node.node.labels = (0..16)
+            .map(|index| (format!("{index:0>16}"), "v".repeat(16)))
+            .collect();
+        node.validate().unwrap();
+    }
+
     #[test]
     fn node_config_rejects_a_zero_metric_interval() {
         let mut node = crate::config::NodeConfig::default();

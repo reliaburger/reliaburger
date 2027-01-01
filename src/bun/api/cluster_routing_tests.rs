@@ -200,6 +200,7 @@ fn spawn_fake_agent(
                         .iter()
                         .map(|member| crate::bun::agent::NodeStatus {
                             unreachable_since_unix_ms: None,
+                            labels_unheard: false,
                             node_id: member.clone(),
                             address: String::new(),
                             api_address: None,
@@ -1364,7 +1365,7 @@ fn roster_of(
             gossip_address: info.address,
             state,
             incarnation: 1,
-            labels: Default::default(),
+            labels: crate::meat::NodeLabels::Heard(Default::default()),
         })
         .collect()
 }
@@ -1432,6 +1433,41 @@ async fn known_members_keep_a_dead_member_after_gossip_reaps_it() {
     assert_eq!(down.len(), 1);
     assert_eq!(down[0].info.node_id.0, "node-2");
     assert_eq!(down[0].state, Dead);
+}
+
+// A member gossip passed on before it spoke for itself counts from when this
+// node first listed it so, and stops once its labels arrive or it goes down
+// (#3454).
+#[tokio::test]
+async fn known_members_time_how_long_a_members_labels_have_been_unheard() {
+    use crate::mustard::state::NodeState::{Alive, Dead};
+    let known = KnownMembers::default();
+    let none = Default::default();
+    let start = std::time::Instant::now();
+    let at = |secs| start + std::time::Duration::from_secs(secs);
+    let members = [known_member("node-1", 1001), known_member("node-2", 1002)];
+    let heard = roster_of(&members, Alive);
+    let mut unheard = heard.clone();
+    unheard[1].labels = crate::meat::NodeLabels::Unheard;
+
+    known.refresh(unheard.clone(), &none, start).await;
+    known.refresh(unheard.clone(), &none, at(70)).await;
+    assert_eq!(
+        known.labels_unheard_secs(at(75)).await,
+        std::collections::HashMap::from([(crate::meat::NodeId::new("node-2"), 75)])
+    );
+    known.refresh(heard, &none, at(80)).await;
+    assert!(known.labels_unheard_secs(at(81)).await.is_empty());
+
+    // Unheard again after a return: the count starts again.
+    known.refresh(unheard.clone(), &none, at(100)).await;
+    assert_eq!(
+        known.labels_unheard_secs(at(101)).await,
+        std::collections::HashMap::from([(crate::meat::NodeId::new("node-2"), 1)])
+    );
+    unheard[1].state = Dead;
+    known.refresh(unheard, &none, at(110)).await;
+    assert!(known.labels_unheard_secs(at(111)).await.is_empty());
 }
 
 // A clean shutdown announces a graceful leave, but a rebooting council
@@ -1832,6 +1868,7 @@ fn volume_app(homes: &[&str]) -> crate::bun::diagnostics::DesiredAppEvidence {
         volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
+        volume_home_unheard: None,
         unschedulable: None,
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),

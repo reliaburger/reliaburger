@@ -18,7 +18,7 @@ use super::findings::{
     DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, LATENCY_KNEE_FLOOR_MILLISECONDS,
     LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT, LATENCY_KNEE_MIN_MINUTES,
     LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO, LATENCY_KNEE_WINDOW_SECONDS,
-    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
+    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS, UNHEARD_LABELS_SECONDS,
 };
 use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
@@ -1407,6 +1407,17 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 .push(volume_home_away_finding(app, home, running));
             continue;
         }
+        // #3454: held back on purpose as well, until the node says whether it
+        // still has the labels the app requires.
+        if let Some(home) = &app.volume_home_unheard {
+            let finding = volume_home_unheard_finding(app, home, running);
+            if home.for_secs < UNHEARD_LABELS_SECONDS {
+                report.warnings.push(finding);
+            } else {
+                report.critical.push(finding);
+            }
+            continue;
+        }
         // #2826: replicas on a node gossip calls suspect or dead may still
         // run; nobody can see them. When they make up the shortfall, that's
         // the finding, ahead of the scheduler's: a pinned app it can't move
@@ -1924,6 +1935,45 @@ fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) 
              --workloads-stopped --reason <why>` writes its volume off and lets the app start \
              on another node with an empty volume"
         ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// #3454: the node holding an app's volume is in the cluster, but the leader
+/// hasn't heard its labels. That normally takes seconds; longer means the
+/// node's own gossip doesn't get through, which only the operator can mend.
+fn volume_home_unheard_finding(
+    app: &ReplicaObservation,
+    home: &crate::bun::diagnostics::UnheardVolumeHome,
+    running: u32,
+) -> WtfFinding {
+    let node = &home.node;
+    WtfFinding {
+        id: "volume-home-unheard".to_string(),
+        title: format!(
+            "app {}/{} waits for {node}, which holds its volume, to say which labels it has \
+             ({running} of {} replicas running)",
+            app.app, app.namespace, app.desired_replicas
+        ),
+        details: vec![format!(
+            "{node} has been in the cluster for {} s, but the leader hasn't heard from it \
+             directly; the app requires a label, and the scheduler won't start it on another \
+             node, where its volume would be empty",
+            home.for_secs
+        )],
+        suggestion: if home.for_secs < UNHEARD_LABELS_SECONDS {
+            "wait: it normally takes a few seconds after a node comes back".to_string()
+        } else {
+            format!(
+                "check that {node} and the leader reach each other over UDP on the gossip port \
+                 (9443 unless `[cluster] gossip_port` says otherwise), then look for lines \
+                 starting `mustard:` in the Bun log on {node}; don't decommission {node}, which \
+                 would write the app's volume off"
+            )
+        },
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
@@ -5390,6 +5440,7 @@ pub(super) mod tests {
                     unanswered: Vec::new(),
                     blocked: None,
                     volume_home_away: None,
+                    volume_home_unheard: None,
                     volume_held_on: Vec::new(),
                     unschedulable: None,
                     rollout_failed: None,
@@ -5699,6 +5750,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8370,6 +8422,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8815,6 +8868,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8878,6 +8932,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8933,6 +8988,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8985,6 +9041,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9050,6 +9107,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9093,6 +9151,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9134,6 +9193,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9192,6 +9252,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
@@ -9301,6 +9362,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: 1,
@@ -9356,6 +9418,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 1,
@@ -9433,6 +9496,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable,
             rollout_failed: None,
@@ -9585,6 +9649,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9944,6 +10009,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: Some(reason.to_string()),
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9999,6 +10065,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: Some(crate::meat::deploy_types::RolloutFailure {
@@ -10050,6 +10117,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -10135,6 +10203,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10190,6 +10259,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10242,6 +10312,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: vec!["node-01".to_string()],
             standby: None,
             unprotected_volume: false,
@@ -10303,6 +10374,62 @@ pub(super) mod tests {
         );
     }
 
+    /// #3454: a volume app waiting to hear its home's labels says so. For the
+    /// first minute that's gossip settling, a warning; after it, something
+    /// stops the node's gossip, and the app is down until it's mended.
+    #[test]
+    fn a_volume_app_waiting_for_its_homes_labels_says_why() {
+        let report_after = |for_secs, running: u32| {
+            let mut inputs = healthy_inputs();
+            let mut app = inputs.applications.replicas.value().unwrap()[0].clone();
+            app.app = "db".to_string();
+            app.namespace = "prod".to_string();
+            app.desired_replicas = 1;
+            app.placed = BTreeMap::new();
+            app.running = BTreeMap::from([("node-2".to_string(), running)]);
+            app.volume_home_unheard = Some(crate::bun::diagnostics::UnheardVolumeHome {
+                node: "node-2".to_string(),
+                for_secs,
+            });
+            inputs.applications.replicas = available(vec![app]);
+            diagnose(&inputs)
+        };
+        let is_it = |finding: &&WtfFinding| finding.id == "volume-home-unheard";
+
+        let report = report_after(5, 0);
+        let finding = report.warnings.iter().find(is_it).expect("a warning");
+        assert_eq!(
+            finding.title,
+            "app db/prod waits for node-2, which holds its volume, to say which labels it has \
+             (0 of 1 replicas running)"
+        );
+        assert!(
+            finding.suggestion.contains("wait"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "under-replicated")
+        );
+
+        let report = report_after(60, 0);
+        let finding = report.critical.iter().find(is_it).expect("critical");
+        assert!(finding.details[0].contains("60 s"), "{:?}", finding.details);
+        assert!(finding.suggestion.contains("UDP"), "{}", finding.suggestion);
+
+        let report = report_after(300, 1);
+        assert!(
+            !report
+                .critical
+                .iter()
+                .chain(&report.warnings)
+                .any(|f| is_it(&f))
+        );
+    }
+
     /// #423: a volume app waiting for its home node is an outage, so it is
     /// critical, and it names the node and both ways out.
     #[test]
@@ -10317,6 +10444,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: Some("node-2".to_string()),
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10373,6 +10501,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10406,6 +10535,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11129,6 +11259,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
