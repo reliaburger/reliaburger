@@ -1075,9 +1075,9 @@ move the cluster still lists as released or waiting for recovery
 (`move-tombstone-kept`), with the move, the volume and the command that
 removes it, for once you've checked the replica has its data. A replica can
 run healthy on an empty volume, so its health isn't the test. A failover's
-tombstone says so, since it may hold writes the failover lost. When the node
-is draining, its
-drain's warning names the tombstone and this one stays quiet. It can't tell
+or a restore's tombstone says so, since it may hold writes the new copy
+doesn't have: the ones the failover lost, or any newer than the archive. When
+the node is draining, its drain's warning names the tombstone and this one stays quiet. It can't tell
 about a tombstone whose move the cluster no longer lists, or one the node
 never recorded, so look at `relish volumes` before you wipe a node that was
 ever a move's source. Every kind of

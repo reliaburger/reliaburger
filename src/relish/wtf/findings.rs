@@ -367,7 +367,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "move-tombstone-kept",
         severities: WARNING,
-        meaning: "a node holds the tombstone of a move that didn't complete: the move was `released` after it activated or is `recovery-required`, so the node keeps the old copy until someone removes it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the `relish volumes delete` command, for once you've checked the replica has its data: it can run healthy on an empty volume, so its health isn't the test. A failover's tombstone says so, since it may hold writes the failover lost. A tombstone its node's drain already names (`drain-move-released`, `drain-move-unfinished`) isn't reported again",
+        meaning: "a node holds the tombstone of a move that didn't complete: the move was `released` after it activated or is `recovery-required`, so the node keeps the old copy until someone removes it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the `relish volumes delete` command, for once you've checked the replica has its data: it can run healthy on an empty volume, so its health isn't the test. A failover's or a restore's tombstone says so, since it may hold writes the new copy doesn't have. A tombstone its node's drain already names (`drain-move-released`, `drain-move-unfinished`) isn't reported again",
         thresholds: &[],
     },
     FindingKind {
@@ -925,5 +925,10 @@ mod tests {
             assert!(meaning.contains("you've checked"), "{id}: {meaning}");
             assert!(meaning.contains("has its data"), "{id}: {meaning}");
         }
+        let kept = finding("move-tombstone-kept").expect("listed").meaning;
+        assert!(
+            kept.contains("A failover's or a restore's tombstone says so"),
+            "{kept}"
+        );
     }
 }

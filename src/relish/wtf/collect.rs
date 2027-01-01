@@ -595,8 +595,8 @@ fn collect_orphan_volumes(
 
 /// Every node's move tombstones whose move didn't complete (#3189): the
 /// council's record of the move says it was released or needs recovery.
-/// Each says what kind of move set it aside, since a failover's may hold
-/// writes the failover lost.
+/// Each says what kind of move set it aside, since a failover's or a
+/// restore's may hold writes the new copy doesn't have.
 ///
 /// A tombstone whose move the council no longer lists can't be judged from
 /// here (only its node's ledger knows), so it isn't evidence. Nor is one

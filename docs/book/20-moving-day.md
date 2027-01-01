@@ -4549,8 +4549,9 @@ replica can run healthy on an empty volume, and asks you to look. The drain's
 same words.
 
 Not every tombstone comes from a cold move, either. A failover sets the
-source's old copy aside, and a restore sets aside the volume's old home. The observation carries the move's `mode`, and the details
-line says which it was. How do we know? Two sources, and neither is enough
+source's old copy aside, and a restore sets aside the volume's old home. The
+observation carries the move's `mode`, and the details line says which it
+was. How do we know? Two sources, and neither is enough
 alone. The node's ledger marks a failover's tombstone (that's what makes the
 node keep it), and `GET /v1/volumes` serves the mark, but it's `None` until
 the node has read its ledger. The council's record has the mode, and only it
@@ -4568,6 +4569,16 @@ let mode = match volume.tombstone {
 says `Move` and one that says nothing. A failover's tombstone may hold writes
 the standby never received, so its finding adds a line about them, and its
 suggestion asks you to copy them out before you remove anything.
+
+We gave a restore the cold move's words at first, and the review caught that
+too. A cold move carries the data itself, so its old copy holds nothing the
+new one lacks. A restore starts the replica from an archive, and whatever was
+written after the archive was taken is only in the old copy. That's the
+failover's problem with a different cause, so a restore gets the same extra
+line and the same extra condition, worded for an archive: "writes newer than
+the archive". One `match` on the mode picks the words, and a cold move's arm
+is `None`, so `a_cold_moves_tombstone_asks_for_no_writes_to_be_copied_out`
+can check it says neither.
 
 Now, a draining node with a released move would get two warnings about one
 tombstone. Which should win? The drain's. `drain-move-released` says "don't

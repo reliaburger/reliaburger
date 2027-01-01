@@ -2456,7 +2456,6 @@ fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFindi
     } = tombstone;
     let size = crate::units::format_bytes(tombstone.disk_bytes);
     let needs_recovery = tombstone.phase == crate::moves::MovePhase::RecoveryRequired;
-    let failover = tombstone.mode == MoveMode::Failover;
     let (ended, way_on) = if needs_recovery {
         (
             "needs recovery",
@@ -2497,16 +2496,22 @@ fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFindi
     if let Some(reason) = &tombstone.reason {
         details.push(format!("why: {reason}"));
     }
-    if failover {
-        details.push(
-            "it may hold writes the failover lost: copy out what you need before you remove it"
-                .to_string(),
-        );
-    }
-    let lost_writes = if failover {
-        " and you've copied out any writes the failover lost"
-    } else {
-        ""
+    // A cold move carried the data itself. A failover started the replica
+    // from its standby's last cut and a restore from an archive, so the
+    // old copy may hold writes the new one never had.
+    let newer_writes = match tombstone.mode {
+        MoveMode::Cold => None,
+        MoveMode::Failover => Some("the failover lost"),
+        MoveMode::Restore => Some("newer than the archive"),
+    };
+    let lost_writes = match newer_writes {
+        Some(writes) => {
+            details.push(format!(
+                "it may hold writes {writes}: copy out what you need before you remove it"
+            ));
+            format!(" and you've copied out any writes {writes}")
+        }
+        None => String::new(),
     };
     details.push(format!(
         "it holds {} bytes on {node}, which nothing frees until it's removed",
@@ -12358,37 +12363,106 @@ pub(super) mod tests {
     }
 
     /// #3189 review: a restore's tombstone is the volume's old home, set
-    /// aside when an archive was unpacked elsewhere. The details say so;
-    /// the rule for removing it is the cold move's.
+    /// aside when an archive was unpacked elsewhere. The replica starts
+    /// from the archive, so the old copy may hold everything written since
+    /// it was taken: the details say so, and the removal waits for those
+    /// writes too, whether the move was released or needs recovery.
     #[test]
     fn a_restores_tombstone_says_the_replica_was_restored_from_an_archive() {
         use crate::moves::{MoveMode, MovePhase};
         let mut inputs = healthy_inputs();
-        let mut tombstone = kept_tombstone(4, MovePhase::Released);
-        tombstone.mode = MoveMode::Restore;
-        inputs.cluster.move_tombstones = available(vec![tombstone]);
+        let mut released = kept_tombstone(4, MovePhase::Released);
+        released.mode = MoveMode::Restore;
+        let mut recovering = kept_tombstone(5, MovePhase::RecoveryRequired);
+        recovering.mode = MoveMode::Restore;
+        recovering.reason = None;
+        inputs.cluster.move_tombstones = available(vec![released, recovering]);
 
         let report = diagnose(&inputs);
 
-        let finding = finding_on(&report, "move-tombstone-kept", "node.node-3").expect("a warning");
+        let kept: Vec<&WtfFinding> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .collect();
+        assert_eq!(kept.len(), 2);
         assert_eq!(
-            finding.details,
+            kept[0].details,
             [
                 "move m4 set it aside on node-3 when it restored default/db replica 0 onto \
                  node-b from an archive, and was released before it completed, so node-3 \
                  keeps it until you remove it",
                 "why: target node-b was lost",
+                "it may hold writes newer than the archive: copy out what you need before you \
+                 remove it",
                 "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
             ]
         );
         assert_eq!(
-            finding.suggestion,
+            kept[0].suggestion,
             "`relish move status m4` shows why it was released. A replica can run healthy on \
              an empty volume, so don't go by `relish status`: keep node-3's disk as it is \
-             until you've checked the replica has its data. After that, if nothing needs the \
-             old copy, remove it with `relish volumes delete db /data.move-tombstone-m4-e1 \
-             -n default --node node-3`, which can't be undone"
+             until you've checked the replica has its data and you've copied out any writes \
+             newer than the archive. After that, if nothing needs the old copy, remove it \
+             with `relish volumes delete db /data.move-tombstone-m4-e1 -n default --node \
+             node-3`, which can't be undone"
         );
+        assert_eq!(
+            kept[1].details,
+            [
+                "move m5 set it aside on node-3 when it restored default/db replica 0 onto \
+                 node-b from an archive, and needs recovery, so node-3 keeps it until you \
+                 remove it",
+                "it may hold writes newer than the archive: copy out what you need before you \
+                 remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            kept[1].suggestion,
+            "`relish move status m5` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m5` releases it to ordinary scheduling. A \
+             replica can run healthy on an empty volume, so don't go by its health: keep \
+             node-3's disk as it is until you've checked the replica has its data and \
+             you've copied out any writes newer than the archive. After that, if nothing \
+             needs the old copy, remove it with `relish volumes delete db \
+             /data.move-tombstone-m5-e1 -n default --node node-3`, which can't be undone"
+        );
+    }
+
+    /// #3189 review: a cold move carried the data itself, so its tombstone
+    /// holds no writes the replica lacks by design: neither the failover's
+    /// nor the restore's extra words appear, released or needing recovery.
+    #[test]
+    fn a_cold_moves_tombstone_asks_for_no_writes_to_be_copied_out() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        inputs.cluster.move_tombstones = available(vec![
+            kept_tombstone(4, MovePhase::Released),
+            kept_tombstone(5, MovePhase::RecoveryRequired),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        let kept: Vec<&WtfFinding> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .collect();
+        assert_eq!(kept.len(), 2);
+        for finding in kept {
+            let text = format!("{} {}", finding.details.join(" "), finding.suggestion);
+            assert!(!text.contains("copied out"), "{text}");
+            assert!(!text.contains("copy out"), "{text}");
+            assert!(!text.contains("it may hold writes"), "{text}");
+            assert!(
+                finding
+                    .suggestion
+                    .contains("until you've checked the replica has its data. After that"),
+                "{}",
+                finding.suggestion
+            );
+        }
     }
 
     /// #3189: a draining node's drain already names a released move's
