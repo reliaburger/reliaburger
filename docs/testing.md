@@ -1519,7 +1519,9 @@ fails or is stopped; the next run clears up after one killed with `-9`.
 | `missed` | It passed with the bug in |
 | `error` | Nothing was learnt: the patch didn't apply or compile, or the test didn't run or fails without the bug |
 
-A miss is a result, not a failure, so `run` exits 0 on one. The
+A test that times out never counts as caught, even if it printed the reason
+before it hung. A miss is a result, not a failure, so `run` exits 0 on one; an
+error in any named test exits 1, even when another test caught the bug. The
 [README](../scripts/torture/planted/README.md#results) keeps every result,
 misses included, with the reason for each. There's no pass mark: a
 percentage would only say which bugs we picked. A miss that shows a blind

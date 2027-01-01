@@ -78,8 +78,10 @@ name = args[-1]
 if "HANG" in source:
     pathlib.Path({log!r} + ".pid").write_text(str(os.getpid()))
     print("running 1 test", flush=True)
+    if "REASON" in source:
+        print("  left: -1", flush=True)
     time.sleep(600)
-if "MISSING" in source:
+if "MISSING" in source or "it_vanishes" in name:
     print("running 0 tests")
     sys.exit(0)
 print("running 1 test")
@@ -266,6 +268,13 @@ class RunTests(Repository):
             os.kill(pid, 0)
         self.assert_nothing_left()
 
+    def test_a_test_that_prints_the_reason_and_then_hangs_isnt_caught(self):
+        patch = self.patch(diff=DIFF.replace("one - two", "HANG_AFTER_REASON"))
+        result, = self.runner(test_timeout=1).run([patch])
+        self.assertIn("left: -1", result["tests"][0]["detail"])
+        self.assertIn("timed out", result["tests"][0]["detail"])
+        self.assertEqual(result["verdict"], "caught for the wrong reason")
+
     def test_each_patch_starts_from_the_clean_commit(self):
         first = self.patch("01-sum")
         second = self.patch("02-other", diff=DIFF.replace("one - two", "one + two + 0"))
@@ -328,6 +337,18 @@ class RunTests(Repository):
         self.assertEqual(status, 0)
         self.assertIn("| 01-sum | 1, 2 | `sums::tests::it_sleeps` | missed |", out.getvalue())
         self.assertEqual(json.loads(results.read_text())["verdict"], "missed")
+
+
+    def test_an_error_in_one_test_exits_nonzero_even_when_another_caught_the_bug(self):
+        self.patch(header=HEADER + "Test: lib sums::tests::it_vanishes\nReason: x\n")
+        results = self.base / "results.jsonl"
+        with redirect_stdout(io.StringIO()):
+            status = planted.main(["--root", str(self.root), "run", "--all", "--work-dir", str(self.work),
+                                   "--cargo", str(self.cargo), "--results", str(results)])
+        result = json.loads(results.read_text())
+        self.assertEqual([test["verdict"] for test in result["tests"]], ["caught", "error"])
+        self.assertEqual(result["verdict"], "caught")
+        self.assertEqual(status, 1)
 
 
 class CompileTests(Repository):

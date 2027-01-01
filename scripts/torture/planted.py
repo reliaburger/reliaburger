@@ -12,7 +12,8 @@ its own target directory, never in this checkout and never on a branch.
 
 A verdict is `caught`, `caught for the wrong reason` (the test failed, but
 not the way the header says), `missed`, or `error` (nothing was learnt). A
-miss is a result, so `run` exits 0 on one and 1 only on an error.
+miss is a result, so `run` exits 0 on one. It exits 1 on any error, even in one
+test of a patch another test caught.
 """
 import argparse
 from contextlib import contextmanager
@@ -287,20 +288,24 @@ class Runner:
         return [flag for binary in sorted(binaries) for flag in (["--lib"] if binary == "lib" else ["--test", binary])]
 
     def run_test(self, test):
-        """(ran, passed, output) for one named test."""
+        """(ran, passed, timed out, output) for one named test."""
         status, output = self.command(
             ["test", "--locked", *self.target_flags([test.binary]), "--", "--exact", test.name], self.test_timeout)
         if status is None:
             output += f"\ntimed out after {self.test_timeout} s"
-        return "running 1 test\n" in output, status == 0, output
+        return "running 1 test\n" in output, status == 0, status is None, output
 
     def judge(self, test, baseline):
         """The verdict of one test on the bug now in the worktree."""
-        ran, passed, output = self.run_test(test)
+        ran, passed, timed_out, output = self.run_test(test)
         if baseline != "passed":
             verdict, detail = ERROR, f"the test {baseline} without the bug, so it proves nothing"
         elif not ran:
             verdict, detail = ERROR, f"the test didn't run:\n{tail(output)}"
+        elif timed_out:
+            # Before the reason: a test can print it and then hang, and a hang
+            # isn't the failure the header predicts.
+            verdict, detail = WRONG_REASON, tail(output)
         elif passed:
             verdict, detail = MISSED, "the test passed with the bug in"
         elif re.search(test.reason, output):
@@ -318,7 +323,7 @@ class Runner:
             raise PlantedError(f"the tree without any bug {problem}")
         outcome = {}
         for test in sorted(tests, key=lambda test: test.name):
-            ran, passed, _ = self.run_test(test)
+            ran, passed, _, _ = self.run_test(test)
             outcome[test.name] = "passed" if ran and passed else "fails" if ran else "doesn't run"
         return outcome
 
@@ -461,7 +466,9 @@ def run_command(parser, options, root, runner):
 
     results = runner.run(chosen, record)
     print(table(results))
-    return 1 if any(result["verdict"] == ERROR for result in results) else 0
+    # A caught patch can still name a test that told us nothing.
+    return 1 if any(ERROR in (result["verdict"], *(test["verdict"] for test in result["tests"]))
+                    for result in results) else 0
 
 
 if __name__ == "__main__":
