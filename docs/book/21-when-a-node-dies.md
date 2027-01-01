@@ -4157,8 +4157,10 @@ each, on each node that has a part in it:
   says how long each one really took. Then the leader is lost during the wait,
   at the same window, and the app must *not* fail over. It waits for a
   person, and `relish wtf` has to say so with the sum. No command hands the
-  lead to a node, so the script crashes whoever else leads until the home
-  wins an election.
+  lead to a node, so the script stops whoever else leads, until the home wins
+  an election. At first it only killed the leader's Bun. systemd had that Bun
+  back in about eight seconds, and it went on leading in the same term:
+  fifteen kills made one election, and the home never got its turn.
 - **`leader-crash-committing`.** The leader dies the moment its entry is in
   the log, before it learns the outcome. The next leader reads the entry and
   writes no second one: the scenario counts the app's failover records.
