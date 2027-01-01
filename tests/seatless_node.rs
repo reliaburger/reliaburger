@@ -91,11 +91,15 @@ impl Node {
 
 /// Three nodes, the first of which holds the council's only seat.
 struct Cluster {
-    root: tempfile::TempDir,
     nodes: Vec<Node>,
     ca: String,
     token: String,
     _leases: Vec<PortBlockReservation>,
+    // Last, so it is dropped last: Rust drops a struct's fields in the
+    // order they're declared, and a Bun that is still running when its
+    // directory goes writes its metrics back into it on the way out, which
+    // leaves the directory behind (#3039).
+    root: tempfile::TempDir,
 }
 
 /// Poll `check` every half second until it returns true or `timeout` passes.
