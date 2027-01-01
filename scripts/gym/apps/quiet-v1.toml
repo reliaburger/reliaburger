@@ -1,11 +1,12 @@
 # An app that writes a few lines when it starts and nothing after, so a
-# `relish logs --since` window a little later should be empty.
+# `relish logs --since` window a little later should be empty. testapp logs a
+# line for every probe of the implicit TCP check, so its output goes nowhere.
 
 [app.quiet]
 script = """
 echo "quiet: starting up"
 echo "quiet: loaded configuration"
 echo "quiet: ready"
-exec @TESTAPP@ --mode healthy --port @APP_PORT@
+exec @TESTAPP@ --mode healthy --port @APP_PORT@ >/dev/null 2>&1
 """
 port = @APP_PORT@
