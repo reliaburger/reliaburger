@@ -9293,9 +9293,8 @@ async fn answer_only_the_root(
     }
 }
 
-/// #3375: a wrong health path is named, with the node, the answer and the
-/// app's own lines, while `relish apply --wait` still waits: on a first
-/// deploy, and on a replacement while the old version serves. With `[deploy]
+/// #3375: a wrong health path is named, with the node and the answer, while
+/// `relish apply --wait` still waits: on a first deploy, and on a replacement while the old version serves. With `[deploy]
 /// max_failed_probes` the rollout ends long before its `health_timeout`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
@@ -9332,7 +9331,8 @@ async fn apply_wait_names_a_wrong_health_path_while_it_waits() {
         manifest(&format!(
             r#"
             [app.web]
-            script = "echo serving version {version}; exec sleep 600"
+            script = "exec sleep 600"
+            env = {{ VERSION = "{version}" }}
             [app.web.health]
             port = {port}
             path = "{path}"
@@ -9348,11 +9348,11 @@ async fn apply_wait_names_a_wrong_health_path_while_it_waits() {
         listener,
         std::sync::Arc::clone(&first_miss),
     ));
-    let named = |check: &FailingCheck, version: u32| {
+    // These nodes keep no log store, so the log lines are tested elsewhere
+    // (`a_failing_checks_log_lines_come_from_its_own_node_through_the_relay`).
+    let named = |check: &FailingCheck| {
         assert_eq!(check.check, format!("http port {port} path /healthz"));
         assert_eq!(check.reason, "404");
-        let logs = check.logs.as_ref().map(|logs| logs.lines().to_vec());
-        assert_eq!(logs, Some(vec![format!("serving version {version}")]));
     };
 
     // A first deploy: timed out, still starting, and named. How soon it was
@@ -9383,7 +9383,7 @@ async fn apply_wait_names_a_wrong_health_path_while_it_waits() {
     assert_eq!(data.apps[0].failing_count, 1, "{data:#?}");
     let check = &data.apps[0].failing[0];
     assert!(check.current, "{data:#?}");
-    named(check, 1);
+    named(check);
     assert!(!data.apps[0].phase.contains("failed"), "{data:#?}");
 
     // The right path: ready, and nothing is failing any more.
@@ -9406,7 +9406,7 @@ async fn apply_wait_names_a_wrong_health_path_while_it_waits() {
     assert!(!data.ready && data.gave_up, "{data:#?}");
     let check = data.apps[0].failing.first().expect("the last check seen");
     assert!(!check.current, "{data:#?}");
-    named(check, 3);
+    named(check);
     assert_eq!(check.max_failed_probes, Some(5));
     let reason = data.apps[0].reason.as_deref().unwrap_or_default();
     assert!(reason.contains("5 times in a row"), "{reason}");
