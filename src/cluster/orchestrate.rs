@@ -2232,7 +2232,7 @@ pub fn plan_pass(
         let override_replicas = if desired.stopped_apps.contains(app_id) {
             Some(0)
         } else {
-            overrides.get(app_id.to_string().as_str()).copied()
+            overrides.get(app_id).copied()
         };
         // A daemon set targets every *eligible* node, so its convergence count
         // is the eligible-node count, not every alive node (M25), plus the
@@ -3453,15 +3453,16 @@ fn scheduler_resources(spec: &AppSpec) -> Resources {
     crate::meat::admission::app_requests(spec)
 }
 
-/// Each autoscaled app's override, keyed by its `name/namespace` string as
-/// desired state stores it. Built once per pass, so finding an app's
-/// override is one lookup, not a scan of the list with an allocation per
-/// entry (#2458).
-fn autoscale_overrides(desired: &crate::council::types::DesiredState) -> HashMap<&str, u32> {
+/// Each autoscaled app's override, keyed by its app. Built once per pass,
+/// so finding an app's override is one lookup, not a scan of the list
+/// (#2458).
+fn autoscale_overrides(
+    desired: &crate::council::types::DesiredState,
+) -> HashMap<&crate::meat::types::AppId, u32> {
     desired
         .autoscale_overrides
         .iter()
-        .map(|(app, replicas)| (app.as_str(), *replicas))
+        .map(|scaled| (&scaled.app, scaled.replicas))
         .collect()
 }
 
@@ -3540,7 +3541,7 @@ pub fn spawn_autoscaler(
                 // Baseline the tracker at the current effective replica
                 // count (override if one exists, else the spec's).
                 let baseline = overrides
-                    .get(app_id.to_string().as_str())
+                    .get(app_id)
                     .copied()
                     .unwrap_or(match spec.replicas {
                         Replicas::Fixed(n) => n,

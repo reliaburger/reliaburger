@@ -1763,7 +1763,7 @@ impl StateMachineInner {
             RaftRequest::AutoscaleOverride {
                 app_id,
                 replicas,
-                reason: _,
+                reason,
             } => {
                 // The autoscaler read a spec, decided, then wrote: a deploy
                 // that removed `[autoscale]` or narrowed it may have
@@ -1779,16 +1779,22 @@ impl StateMachineInner {
                     });
                 };
                 let replicas = clamp_to_bounds(*replicas, autoscale);
-                let key = app_id.to_string();
-                if let Some((_, existing)) = self
+                if let Some(existing) = self
                     .state
                     .autoscale_overrides
                     .iter_mut()
-                    .find(|(k, _)| k == &key)
+                    .find(|existing| &existing.app == app_id)
                 {
-                    *existing = replicas;
+                    existing.replicas = replicas;
+                    existing.reason.clone_from(reason);
                 } else {
-                    self.state.autoscale_overrides.push((key, replicas));
+                    self.state
+                        .autoscale_overrides
+                        .push(super::types::AutoscaleOverride {
+                            app: app_id.clone(),
+                            replicas,
+                            reason: reason.clone(),
+                        });
                 }
             }
             RaftRequest::GitOpsSyncUpdate(sync_state) => {
@@ -4469,8 +4475,9 @@ impl StateMachineInner {
         // A deleted app leaves no baseline for an override to sit
         // above; drop it so a re-created app of the same name starts
         // from its own spec, not a ghost override (DEP8).
-        let key = app_id.to_string();
-        self.state.autoscale_overrides.retain(|(k, _)| k != &key);
+        self.state
+            .autoscale_overrides
+            .retain(|scaled| &scaled.app != app_id);
         let prefix = format!("{app_id}/");
         self.state
             .security_state
@@ -4513,23 +4520,27 @@ impl StateMachineInner {
             .apps
             .get(app_id)
             .is_some_and(|old| old.replicas != spec.replicas);
-        let key = app_id.to_string();
         if baseline_changed {
-            self.state.autoscale_overrides.retain(|(k, _)| k != &key);
+            self.state
+                .autoscale_overrides
+                .retain(|scaled| &scaled.app != app_id);
         }
         // An override lives inside the `[autoscale]` bounds. Removing the
         // block leaves nothing that could ever move it again, so it goes;
         // narrowing the bounds clamps it (#701).
         match &spec.autoscale {
-            None => self.state.autoscale_overrides.retain(|(k, _)| k != &key),
+            None => self
+                .state
+                .autoscale_overrides
+                .retain(|scaled| &scaled.app != app_id),
             Some(autoscale) => {
-                for (_, replicas) in self
+                for scaled in self
                     .state
                     .autoscale_overrides
                     .iter_mut()
-                    .filter(|(k, _)| k == &key)
+                    .filter(|scaled| &scaled.app == app_id)
                 {
-                    *replicas = clamp_to_bounds(*replicas, autoscale);
+                    scaled.replicas = clamp_to_bounds(scaled.replicas, autoscale);
                 }
             }
         }
@@ -6845,7 +6856,7 @@ mod tests {
 
         let state = sm.desired_state().await;
         assert_eq!(
-            state.autoscale_overrides,
+            override_counts(&state.autoscale_overrides),
             vec![("prod/web".to_string(), 5)],
             "an image-only redeploy must keep the override"
         );
@@ -6899,7 +6910,20 @@ mod tests {
             ));
         }
         let responses = sm.apply_fixture(entries).await.unwrap();
-        (responses, sm.desired_state().await.autoscale_overrides)
+        (
+            responses,
+            override_counts(&sm.desired_state().await.autoscale_overrides),
+        )
+    }
+
+    /// Each override as its app (`namespace/name`) and replica count.
+    fn override_counts(
+        overrides: &[crate::council::types::AutoscaleOverride],
+    ) -> Vec<(String, u32)> {
+        overrides
+            .iter()
+            .map(|scaled| (scaled.app.to_string(), scaled.replicas))
+            .collect()
     }
 
     #[tokio::test]

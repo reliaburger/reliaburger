@@ -77,7 +77,7 @@ pub fn execute_sync(
     repo: &GitRepo,
     config: &GitOpsConfig,
     current: &CurrentState<'_>,
-    autoscale_overrides: &[(String, u32)],
+    autoscale_overrides: &[crate::council::types::AutoscaleOverride],
     last_applied_sha: Option<&str>,
 ) -> SyncOutcome {
     // Step 1: Fetch, then settle on the commit to reconcile: the new one,

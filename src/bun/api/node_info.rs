@@ -539,8 +539,8 @@ pub(super) fn council_app_evidence(
             let override_replicas = desired
                 .autoscale_overrides
                 .iter()
-                .find(|(app, _)| *app == app_id.to_string())
-                .map(|(_, replicas)| *replicas);
+                .find(|scaled| &scaled.app == app_id)
+                .map(|scaled| scaled.replicas);
             crate::bun::diagnostics::DesiredAppEvidence {
                 moving_copies: crate::moves::moving_copies(&desired.moves, app_id),
                 app: app_id.name.clone(),

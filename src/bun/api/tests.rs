@@ -9855,7 +9855,13 @@ fn council_app_evidence_carries_the_cpu_autoscaler() {
     assert_eq!(evidence[1].cpu_autoscale, None);
     assert_eq!(evidence[2].cpu_autoscale, None);
 
-    desired.autoscale_overrides.push((cpu.to_string(), 2));
+    desired
+        .autoscale_overrides
+        .push(crate::council::types::AutoscaleOverride {
+            app: cpu.clone(),
+            replicas: 2,
+            reason: "test".into(),
+        });
     assert_eq!(
         council_app_evidence(&desired, None, &Default::default())[0].cpu_autoscale,
         Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
@@ -9884,7 +9890,13 @@ fn council_app_evidence_desires_the_autoscalers_count() {
         1
     );
 
-    desired.autoscale_overrides.push((web.to_string(), 3));
+    desired
+        .autoscale_overrides
+        .push(crate::council::types::AutoscaleOverride {
+            app: web.clone(),
+            replicas: 3,
+            reason: "test".into(),
+        });
     assert_eq!(
         council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
         3
@@ -9904,7 +9916,13 @@ fn council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app() {
     )
     .unwrap();
     desired.apps.insert(web.clone(), spec);
-    desired.autoscale_overrides.push((web.to_string(), 3));
+    desired
+        .autoscale_overrides
+        .push(crate::council::types::AutoscaleOverride {
+            app: web.clone(),
+            replicas: 3,
+            reason: "test".into(),
+        });
     desired.stopped_apps.insert(web);
 
     assert_eq!(

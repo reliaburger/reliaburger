@@ -701,12 +701,11 @@ pub(crate) fn wanted_replicas(
     if desired.stopped_apps.contains(app) {
         return Some(0);
     }
-    let key = app.to_string();
     let scaled = desired
         .autoscale_overrides
         .iter()
-        .find(|(name, _)| *name == key)
-        .map(|(_, replicas)| *replicas);
+        .find(|scaled| &scaled.app == app)
+        .map(|scaled| scaled.replicas);
     let replicas = match (scaled, spec.replicas) {
         (Some(replicas), _) => replicas,
         (None, Replicas::Fixed(replicas)) => replicas,

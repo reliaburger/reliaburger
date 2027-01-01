@@ -242,7 +242,7 @@ pub fn export_from<'a>(
     let autoscaled: Vec<String> = desired
         .autoscale_overrides
         .iter()
-        .map(|(key, replicas)| format!("app {key} at {replicas} replicas"))
+        .map(|scaled| format!("app {} at {} replicas", scaled.app, scaled.replicas))
         .collect();
 
     let mut left_out = Vec::new();
@@ -562,7 +562,11 @@ mod tests {
         desired.stopped_apps.insert(AppId::new("web", "default"));
         desired
             .autoscale_overrides
-            .push(("default/web".to_string(), 5));
+            .push(crate::council::types::AutoscaleOverride {
+                app: AppId::new("web", "default"),
+                replicas: 5,
+                reason: "cpu above target".into(),
+            });
         let export = export(&desired, &[]);
         assert_eq!(items(&export, LeftOutKind::StoppedApp), ["app default/web"]);
         assert_eq!(

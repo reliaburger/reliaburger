@@ -758,6 +758,11 @@ const SAMPLES: &[Sample] = &[
     ),
     sample!(
         "src/council/types.rs",
+        crate::council::types::AutoscaleOverride,
+        r#"{"surprise":1}"#
+    ),
+    sample!(
+        "src/council/types.rs",
         crate::council::types::CouncilNodeInfo,
         r#"{"surprise":1}"#
     ),

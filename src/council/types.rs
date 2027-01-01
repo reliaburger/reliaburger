@@ -848,6 +848,21 @@ pub struct UnschedulableApp {
     pub why: crate::meat::types::Unschedulable,
 }
 
+/// The autoscaler's replica count for one app, in
+/// [`DesiredState::autoscale_overrides`]: what
+/// [`RaftRequest::AutoscaleOverride`] last set, clamped to the app's
+/// `[autoscale]` bounds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoscaleOverride {
+    /// The autoscaled app.
+    pub app: AppId,
+    /// How many replicas the scheduler targets in place of the spec's count.
+    pub replicas: u32,
+    /// Why the autoscaler last moved it, in its words.
+    pub reason: String,
+}
+
 /// What a start does with the paused run it replaces, named by id so a
 /// start can't replace a run it never saw: one that ended, or another
 /// that took its place, is refused instead.
@@ -1069,8 +1084,10 @@ pub struct DesiredState {
     pub manifest_catalog: Shared<ManifestCatalog>,
     /// Monotonic per-node fencing generations for registry blob collection.
     pub registry_gc_generations: std::collections::BTreeMap<u64, u64>,
-    /// Autoscale replica overrides (runtime adjustments above/below baseline).
-    pub autoscale_overrides: Vec<(String, u32)>,
+    /// Autoscale replica overrides (runtime adjustments above/below
+    /// baseline), one per app at most, in the order the autoscaler first
+    /// set them.
+    pub autoscale_overrides: Vec<AutoscaleOverride>,
     /// Apps stopped with `relish stop`: scheduled at zero replicas until the
     /// next apply of the app clears them.
     #[serde(default)]
@@ -2573,6 +2590,25 @@ mod tests {
         reversed["volume_holds"] = serde_json::json!([holds[1], holds[0]]);
         let state: DesiredState = serde_json::from_value(reversed).unwrap();
         assert_eq!(serde_json::to_value(&state).unwrap()["volume_holds"], holds);
+    }
+
+    /// An override names its app as an `AppId` and keeps the autoscaler's
+    /// reason.
+    #[test]
+    fn a_snapshot_names_each_autoscale_override() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        let overrides = serde_json::json!([{
+            "app": AppId::new("web", "default"),
+            "replicas": 5,
+            "reason": "cpu above target",
+        }]);
+        snapshot["autoscale_overrides"] = overrides.clone();
+        let state: DesiredState = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(state.autoscale_overrides.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["autoscale_overrides"],
+            overrides
+        );
     }
 
     /// Helper to create a minimal AppSpec for tests.

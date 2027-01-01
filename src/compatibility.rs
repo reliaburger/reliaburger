@@ -823,6 +823,10 @@ pub struct Compatibility {
 /// can't decode the removed and renamed ones: it needs both numbers bumped.
 /// `DesiredState::volume_holds` is a list of `{app, node}` objects, sorted
 /// by app then node, where it was a list of pairs (state).
+/// `DesiredState::autoscale_overrides` is a list of `{app, replicas,
+/// reason}` objects, with the app as an `AppId` and the autoscaler's
+/// reason kept, where it was a list of `["namespace/name", replicas]`
+/// pairs (state).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
