@@ -372,11 +372,27 @@ pub(crate) fn reason(
                 .unwrap_or_else(|| format!("unschedulable: {short}")),
         );
     }
-    instances.iter().find_map(|row| {
-        row.instance
-            .reason
-            .as_ref()
-            .map(|why| format!("{} failed on {}: {why}", row.instance.id, row.node))
+    // One that can't launch needs somebody; one that exited is being
+    // restarted.
+    let row = instances
+        .iter()
+        .filter(|row| row.instance.reason.is_some())
+        .min_by_key(|row| row.instance.state != FAILED)?;
+    Some(format!("{} {}", row.instance.id, trouble(row)?))
+}
+
+/// The state of an instance the runtime couldn't launch.
+const FAILED: &str = "failed";
+
+/// What's wrong with an instance that gives a reason: it `failed on node-1:
+/// binary not found: ...` (#881), or it `exited with code 1 on node-1 and is
+/// starting again` (#3444).
+fn trouble(row: &ClusterInstanceStatus) -> Option<String> {
+    let why = row.instance.reason.as_ref()?;
+    Some(if row.instance.state == FAILED {
+        format!("failed on {}: {why}", row.node)
+    } else {
+        format!("{why} on {} and is starting again", row.node)
     })
 }
 
@@ -614,9 +630,9 @@ pub fn render_instances(
             None => short.push((app, shortfall)),
         }
     }
-    let refused: Vec<_> = statuses
+    let troubled: Vec<_> = statuses
         .iter()
-        .filter_map(|row| row.instance.reason.as_ref().map(|reason| (row, reason)))
+        .filter_map(|row| trouble(row).map(|trouble| (row, trouble)))
         .collect();
     // #2114: a standby copy older than its window, or none at all.
     let standbys: Vec<_> = desired
@@ -630,16 +646,16 @@ pub fn render_instances(
         || !failed.is_empty()
         || !short.is_empty()
         || !unknown.is_empty()
-        || !refused.is_empty()
+        || !troubled.is_empty()
     {
         output.push('\n');
     }
-    // #881: the runtime refused the launch, so waiting won't start it.
-    for (row, reason) in refused {
+    // #881: a refused launch won't start by waiting; an exited one may.
+    for (row, trouble) in troubled {
         let _ = writeln!(
             output,
-            "{} ({}, namespace {}) failed on {}: {reason}",
-            row.instance.id, row.instance.app_name, row.instance.namespace, row.node
+            "{} ({}, namespace {}) {trouble}",
+            row.instance.id, row.instance.app_name, row.instance.namespace
         );
     }
     for (app, reason) in blocked {
@@ -1437,6 +1453,55 @@ mod tests {
         assert_eq!(
             rows[0].reason.as_deref(),
             Some("default__ghost-0 failed on node-1: binary not found: /opt/ghost/server")
+        );
+    }
+
+    /// #3444: an instance whose process exited is starting again. It launched,
+    /// so the instance table doesn't say that it failed.
+    #[test]
+    fn instances_say_that_one_that_exited_is_starting_again() {
+        let mut row = instance("node-1", "web", 0, "starting");
+        row.instance.id = "default__web-0".to_string();
+        row.instance.namespace = "default".to_string();
+        row.instance.reason = Some("exited with code 1".to_string());
+        let output = render_instances(&[row], &[], &Instances::default());
+        assert!(
+            output.ends_with(
+                "\ndefault__web-0 (web, namespace default) exited with code 1 on node-1 \
+                 and is starting again\n"
+            ),
+            "{output}"
+        );
+    }
+
+    /// #3444: so does the app's row. One that can't launch needs somebody,
+    /// so it's named before one that's starting again.
+    #[test]
+    fn an_apps_row_says_that_an_exited_instance_is_starting_again() {
+        let mut exited = instance("node-1", "web", 0, "stopped");
+        exited.instance.reason = Some("exited with code 1".to_string());
+        let mut failed = instance("node-2", "web", 1, "failed");
+        failed.instance.reason = Some("binary not found: /opt/web".to_string());
+        let why = |rows: Vec<ClusterInstanceStatus>| {
+            let instances = Instances {
+                rows,
+                ..Instances::default()
+            };
+            rollup(&[evidence("web", 2)], &instances)[0].reason.clone()
+        };
+        assert_eq!(
+            why(vec![exited.clone()]),
+            Some(format!(
+                "{} exited with code 1 on node-1 and is starting again",
+                exited.instance.id
+            ))
+        );
+        assert_eq!(
+            why(vec![exited, failed.clone()]),
+            Some(format!(
+                "{} failed on node-2: binary not found: /opt/web",
+                failed.instance.id
+            ))
         );
     }
 

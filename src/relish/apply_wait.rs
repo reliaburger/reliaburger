@@ -1742,7 +1742,7 @@ mod tests {
     fn a_crash_loop_counts_its_restarts_and_names_the_failure() {
         let mut crashing = instance("node-1", "web", "web-0", "starting");
         crashing.instance.restart_count = 4;
-        crashing.instance.reason = Some("exited with status 1".to_string());
+        crashing.instance.reason = Some("exited with code 1".to_string());
         let seen = assessed(
             &[target("web")],
             &[evidence("web", 1, Some(false))],
@@ -1754,7 +1754,7 @@ mod tests {
         );
         assert_eq!(
             seen[0].reason.as_deref(),
-            Some("web-0 failed on node-1: exited with status 1")
+            Some("web-0 exited with code 1 on node-1 and is starting again")
         );
     }
 

@@ -314,8 +314,9 @@ An instance that exits isn't a slow starter, whatever its exit code. One of
 an app's own instances that exits before its first passing probe is restarted
 at once, with the usual backoff, and records a `restart` event that says what
 it exited with, so `relish wtf` sees a crash loop. So is one that exits while
-it's not ready. While it starts again, `relish apps` and `relish apply --wait`
-say `exited with code 1`. A rollout's new instance isn't restarted: [the
+it's not ready. While it starts again, `relish apps` says `default__web-0
+exited with code 1 on node-1 and is starting again`, and `relish apply --wait`
+gives the exit code too. A rollout's new instance isn't restarted: [the
 deploy fails at once](#a-new-version-that-exits) and rolls back. An instance whose
 process stays up but never passes (a wrong `path` or `port`, say) is given
 up when its `startup_timeout` runs out, however many probes that took. The
