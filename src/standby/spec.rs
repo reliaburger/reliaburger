@@ -63,17 +63,26 @@ pub fn oldest_usable_copy_ms(max_loss_ms: u64) -> u64 {
 
 /// The age past which a copy is late: the next one should have replaced it,
 /// and it will soon be too old for the leader to fail over onto
-/// ([`oldest_usable_copy_ms`]). Always before that age, by at least
-/// [`LATE_WARNING`] where the window has room, so an alert is out before
-/// the app loses its automatic failover; never before a healthy copy's own
-/// age (its interval, [`COPY_POLLS`] and [`COPY_SEND`]).
+/// ([`oldest_usable_copy_ms`]). [`LATE_WARNING`] before that age at least,
+/// so an alert is out before the app loses its automatic failover.
+///
+/// A window under five minutes has no room for that: so long before it's too
+/// old, a healthy copy (its interval, [`COPY_POLLS`] and [`COPY_SEND`]) isn't
+/// due to be replaced yet. There a copy is late only once it's too old. A
+/// threshold in between would come too late to warn, and a send a second over
+/// [`COPY_SEND`] would cross it each time, for a copy that's still good.
 pub fn late_copy_ms(max_loss_ms: u64) -> u64 {
     let interval_ms = max_loss_ms / 2;
     let too_old_ms = oldest_usable_copy_ms(max_loss_ms);
     // A long window warns once half the time between the two has gone.
     let warning_ms = millis(LATE_WARNING).max(too_old_ms.saturating_sub(interval_ms) / 2);
     let healthy_ms = interval_ms.saturating_add(millis(COPY_POLLS) + millis(COPY_SEND));
-    too_old_ms.saturating_sub(warning_ms).max(healthy_ms)
+    let warned_ms = too_old_ms.saturating_sub(warning_ms);
+    if warned_ms < healthy_ms {
+        too_old_ms
+    } else {
+        warned_ms
+    }
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -350,21 +359,24 @@ mod tests {
         assert_eq!(MIN_MAX_LOSS, Duration::from_secs(180));
     }
 
-    /// #3385: a copy is called late before it's too old to fail over onto,
-    /// at every window, and never while it's as young as a healthy one gets.
+    /// #3385: from five minutes up a copy is called late well before it's
+    /// too old to fail over onto, and never while it's as young as a healthy
+    /// one gets. Under five minutes late means too old, so a send a little
+    /// over its time doesn't turn the warning on and off.
     #[test]
     fn a_copy_is_late_before_it_is_too_old_and_after_a_healthy_one() {
         for secs in (180..=1200).chain([3600, 7200, 86_400]) {
             let window = secs * 1000;
             let (late, too_old) = (late_copy_ms(window), oldest_usable_copy_ms(window));
-            assert!(late < too_old, "{secs}s: {late} against {too_old}");
             let healthy = window / 2 + millis(COPY_POLLS + COPY_SEND);
             assert!(late >= healthy, "{secs}s: {late} against {healthy}");
             if secs >= 300 {
                 assert!(too_old - late >= millis(LATE_WARNING), "{secs}s");
+            } else {
+                assert_eq!(late, too_old, "{secs}s");
             }
         }
-        assert_eq!(late_copy_ms(180_000), 110_000);
+        assert_eq!(late_copy_ms(180_000), 120_000);
         assert_eq!(late_copy_ms(300_000), 170_000);
         assert_eq!(late_copy_ms(600_000), 420_000);
         assert_eq!(late_copy_ms(3_600_000), 2_670_000);

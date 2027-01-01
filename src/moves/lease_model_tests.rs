@@ -56,8 +56,10 @@
 //! For I4 the standby copies the home's volume as the product's worker does:
 //! a cut every half of `max_loss`, counted from when the last was asked for,
 //! a send that takes up to `send_max`, a retry of the same cut after a
-//! failure. The nodes' wall clocks differ by up to `wall_skew` in total, and
-//! the leader judges the copy with the product's rule
+//! failure. It reports each cut as taken no later than it first asked for it
+//! ([`crate::standby::worker::reported_taken_ms`]). The nodes' wall clocks
+//! differ by up to `wall_skew` in total, one of them by minutes more in some
+//! runs (`fast_clock`), and the leader judges the copy with the product's rule
 //! ([`crate::standby::failover::within_window`]).
 //!
 //! I3 is the lease's own property, and the one whose margin bound is tight:
@@ -160,6 +162,9 @@ struct Params {
     election_max_us: u64,
     /// How far past `max_loss` the leader lets a loss go: 0.4.2's slack.
     loss_slack_us: u64,
+    /// One node whose wall clock is this far ahead of the others, past
+    /// `wall_skew_us`: NTP broken there.
+    fast_clock: Option<(usize, u64)>,
 }
 
 impl Params {
@@ -190,6 +195,7 @@ impl Params {
             wall_skew_us: 3 * SECOND,
             election_max_us: 10 * SECOND,
             loss_slack_us: 0,
+            fast_clock: None,
         }
     }
 }
@@ -447,9 +453,14 @@ struct Proposal {
 struct Cut {
     /// When it was taken, in true time.
     taken_at: u64,
-    /// The same, as recorded: on the home's wall clock, clamped to the
-    /// leader's, in milliseconds.
+    /// The same, as recorded: the home's stamp, no later than the standby's
+    /// first ask for it nor than the leader's clock, in milliseconds.
     taken_unix_ms: u64,
+    /// The home's own stamp, which a retry gets again.
+    home_unix_ms: u64,
+    /// The standby's Bun restarted after it asked for the cut, and then got
+    /// it again: nobody knows any more when it was first asked for.
+    first_ask_lost: bool,
 }
 
 /// A copy on its way from the home to the standby.
@@ -628,6 +639,9 @@ impl Simulation {
         for node in 0..NODES {
             simulation.wall_ahead_us[node] = simulation.copy_rng.below(params.wall_skew_us + 1);
         }
+        if let Some((node, ahead_us)) = params.fast_clock {
+            simulation.wall_ahead_us[node] += ahead_us;
+        }
         if params.max_loss_us.is_some() {
             simulation.seeded = false;
         }
@@ -738,6 +752,19 @@ impl Simulation {
 
     // ---------------------------------------------------------------- faults
 
+    /// `node`'s Bun is gone, and if it's the standby, all it knew of its
+    /// copies with it.
+    fn forget_copies(&mut self, node: usize) {
+        if node != self.standby {
+            return;
+        }
+        self.copies.copying = None;
+        self.copies.last_asked_at = None;
+        if let Some((_, cut)) = &mut self.copies.asked {
+            cut.first_ask_lost = true;
+        }
+    }
+
     fn crash_bun(&mut self, index: usize, back_after_us: u64) {
         let node = &mut self.nodes[index];
         if !node.powered {
@@ -747,11 +774,13 @@ impl Simulation {
         node.assignment = None;
         node.bun_back_at = Some(self.now + back_after_us);
         self.memory[index] = None;
+        self.forget_copies(index);
     }
 
     fn power_off(&mut self, node: usize, on_after_us: Option<u64>) {
         self.stats.power_cuts += 1;
         self.memory[node] = None;
+        self.forget_copies(node);
         let now = self.now;
         let node = &mut self.nodes[node];
         node.powered = false;
@@ -1185,11 +1214,16 @@ impl Simulation {
         }
     }
 
-    /// Take a cut of the home's volume now.
+    /// Take a cut of the home's volume now, for the standby's first ask for
+    /// it. Its time is what the standby will report.
     fn cut(&self) -> Cut {
+        let stamp = self.wall_ms(self.placement.home);
+        let asked = self.wall_ms(self.standby);
         Cut {
             taken_at: self.now,
-            taken_unix_ms: self.wall_ms(self.placement.home),
+            taken_unix_ms: crate::standby::worker::reported_taken_ms(stamp, Some(asked)),
+            home_unix_ms: stamp,
+            first_ask_lost: false,
         }
     }
 
@@ -1236,7 +1270,22 @@ impl Simulation {
             .is_none_or(|at| self.now - at >= max_loss_us / 2);
         if self.copies.copying.is_none() && due && reachable && self.now >= self.copies.retry_at {
             let fresh = self.cut();
-            let (_, cut) = *self.copies.asked.get_or_insert((self.now, fresh));
+            // The home hands a cut out again while it's within an interval,
+            // then takes another.
+            let (at, cut) = self
+                .copies
+                .asked
+                .filter(|(_, cut)| self.now - cut.taken_at <= max_loss_us / 2)
+                .map_or((self.now, fresh), |(at, mut cut)| {
+                    if !cut.first_ask_lost {
+                        return (at, cut);
+                    }
+                    let asked = self.wall_ms(self.standby);
+                    cut.taken_unix_ms =
+                        crate::standby::worker::reported_taken_ms(cut.home_unix_ms, Some(asked));
+                    (self.now, cut)
+                });
+            self.copies.asked = Some((at, cut));
             let send = self.copy_rng.below(self.params.send_max_us + 1);
             self.copies.copying = Some(Copying {
                 cut,
@@ -1532,7 +1581,14 @@ impl Simulation {
                 lost_us / MS
             ));
         }
-        if lost_us > bound_ms * MS {
+        // A Bun that forgot its first ask can't correct a fast clock for a
+        // cut it gets again, which is at most an interval old.
+        let unknown_us = if cut.first_ask_lost && self.params.fast_clock.is_some() {
+            max_loss_us / 2
+        } else {
+            0
+        };
+        if lost_us > bound_ms * MS + unknown_us {
             return Err(format!(
                 "I4: a failover lost {} ms, more than the {bound_ms} ms its record says",
                 lost_us / MS
@@ -1710,8 +1766,17 @@ fn windowed(max_loss_us: u64) -> Params {
 /// end the run with nobody serving: [`Simulation::heal`] powers every node
 /// back on, the home included.
 fn run_windowed(seed: u64, params: Params, fault_us: u64) -> Result<Stats, String> {
+    run_led(seed, params, fault_us, false)
+}
+
+/// [`run_windowed`], with the home leading at first when `home_leads`.
+fn run_led(seed: u64, params: Params, fault_us: u64, home_leads: bool) -> Result<Stats, String> {
     let mut simulation = Simulation::new(seed, params);
     simulation.faults = false;
+    if home_leads {
+        let leader = simulation.new_leader(HOME);
+        simulation.leader = Some(leader);
+    }
     // The standby's first copies, before anything fails.
     simulation.run_for(60 * SECOND)?;
     simulation.faults = true;
@@ -1790,12 +1855,67 @@ fn dies_healthy(seed: u64, home_leads: bool, dies_after_us: u64) -> Result<Stats
     Ok(simulation.stats)
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Review of #3385: one node's wall clock minutes ahead, whichever node
+    /// it is and whether or not the home leads, never lets a failover lose
+    /// more than its record says, or its record say more than `max_loss`.
+    /// Only a standby whose Bun restarted in the middle of a copy can be out,
+    /// and by no more than an interval ([`Simulation::check_loss`]).
+    #[test]
+    fn one_clock_minutes_ahead_never_hides_a_loss(
+        seed in any::<u64>(),
+        fast in 0usize..NODES,
+        ahead_s in 60u64..=1200,
+        home_leads in any::<bool>(),
+        max_loss_s in 180u64..=600,
+        send_max_s in 1u64..=200,
+        failover_after in prop::sample::select(vec![0u64, 120 * SECOND]),
+    ) {
+        let params = Params {
+            send_max_us: send_max_s * SECOND,
+            failover_after_us: failover_after,
+            detect_us: failover_after.min(10 * SECOND),
+            fast_clock: Some((fast, ahead_s * SECOND)),
+            ..windowed(max_loss_s * SECOND)
+        };
+        let outcome = run_led(seed, params, 600 * SECOND, home_leads);
+        prop_assert!(outcome.is_ok(), "{}", outcome.unwrap_err());
+    }
+}
+
+/// Review of #3385: the home leads, its clock is ten minutes ahead, its
+/// copies have failed for nine minutes and then it dies. Both stamps of its
+/// last cut came from that one clock, so nothing but the standby's own first
+/// ask says how old the copy is. The app must wait for a person.
+#[test]
+fn a_leading_home_with_a_fast_clock_cant_pass_off_an_old_copy_as_fresh() {
+    let params = Params {
+        fast_clock: Some((HOME, 600 * SECOND)),
+        ..windowed(300 * SECOND)
+    };
+    let mut simulation = Simulation::new(7, params);
+    simulation.faults = false;
+    let leader = simulation.new_leader(HOME);
+    simulation.leader = Some(leader);
+    simulation.run_for(60 * SECOND).unwrap();
+    assert!(simulation.copies.held.is_some());
+    simulation.copies.copying = None;
+    simulation.copies.retry_at = u64::MAX;
+    simulation.run_for(540 * SECOND).unwrap();
+    simulation.power_off(HOME, None);
+    simulation.run_for(300 * SECOND).unwrap();
+    assert_eq!(simulation.placement.home, HOME);
+    assert!(simulation.stats.withheld > 0);
+}
+
 /// The window's test isn't vacuous: over these runs, failovers happen, some
 /// are left to a person, and some use most of their window.
 #[test]
 fn the_window_is_reached_and_held() {
     let mut total = Stats::default();
-    for seed in 0..200 {
+    for seed in 0..600 {
         let params = Params {
             failover_after_us: 0,
             detect_us: 0,

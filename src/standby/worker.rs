@@ -129,7 +129,38 @@ pub struct CutReport {
     pub cut: StandbyCut,
 }
 
-/// When this node asked for each app's copies, on its own monotonic clock.
+/// When this node asked for a cut, on its monotonic clock and its wall
+/// clock.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    at: Instant,
+    unix_ms: u64,
+}
+
+impl Asked {
+    fn now() -> Self {
+        Asked {
+            at: Instant::now(),
+            unix_ms: crate::mustard::stats::now_unix_ms(),
+        }
+    }
+}
+
+/// One app's asks, for one generation of its standby.
+#[derive(Debug)]
+struct AppAsks {
+    generation: u64,
+    /// The first ask no answer has come to since the last answer: the home
+    /// may have taken a cut for it all the same.
+    unanswered: Option<Asked>,
+    /// The cut the home last answered with, and the first ask it can have
+    /// taken it for.
+    answered: Option<(String, Asked)>,
+    /// When the last cut received whole had been first asked for.
+    last_received: Option<Instant>,
+}
+
+/// When this node asked for each app's copies.
 ///
 /// The next copy counts from when the last whole one was *asked for*, not
 /// from when it arrived (#3385): the home takes the cut as it's asked, so
@@ -138,38 +169,87 @@ pub struct CutReport {
 /// first try, because the home hands a retry the cut it already took.
 #[derive(Debug, Default)]
 struct CopySchedule {
-    /// When the copy now wanted was first asked for.
-    asked_at: HashMap<AppId, Instant>,
-    /// When the last copy received whole had been first asked for.
-    last_asked_at: HashMap<AppId, Instant>,
+    apps: HashMap<AppId, AppAsks>,
 }
 
 impl CopySchedule {
-    /// `app`'s copy is asked for at `now`, for the first time or again.
-    fn ask(&mut self, app: &AppId, now: Instant) {
-        self.asked_at.entry(app.clone()).or_insert(now);
+    /// A cut of `app` is asked for, for the first time or again.
+    fn ask(&mut self, app: &AppId, generation: u64, asked: Asked) {
+        self.apps
+            .entry(app.clone())
+            .or_insert_with(|| AppAsks {
+                generation,
+                unanswered: None,
+                answered: None,
+                last_received: None,
+            })
+            .unanswered
+            .get_or_insert(asked);
     }
 
-    /// The copy of `app` asked for arrived whole.
-    fn received(&mut self, app: &AppId) {
-        if let Some(asked_at) = self.asked_at.remove(app) {
-            self.last_asked_at.insert(app.clone(), asked_at);
+    /// The home answered with `cut`: the one it answered with before, or a
+    /// newer one, which it took after that answer.
+    fn answered(&mut self, app: &AppId, cut: &str) {
+        let Some(asks) = self.apps.get_mut(app) else {
+            return;
+        };
+        let asked = asks.unanswered.take();
+        if asks.answered.as_ref().is_none_or(|(name, _)| name != cut) {
+            asks.answered = asked.map(|asked| (cut.to_string(), asked));
         }
+    }
+
+    /// `cut` of `app` arrived whole. Returns when it was first asked for, on
+    /// this node's wall clock, if this Bun knows.
+    fn received(&mut self, app: &AppId, cut: &str) -> Option<u64> {
+        let asks = self.apps.get_mut(app)?;
+        let (_, asked) = asks.answered.take().filter(|(name, _)| name == cut)?;
+        asks.last_received = Some(asked.at);
+        Some(asked.unix_ms)
+    }
+
+    /// Forget every app that `node` is no longer the standby of, or is at
+    /// another generation: its old asks say nothing of the next copy.
+    fn keep(&mut self, node: &str, orders: &[StandbyOrder]) {
+        self.apps.retain(|app, asks| {
+            orders.iter().any(|order| {
+                &order.app == app && order.node.0 == node && order.generation == asks.generation
+            })
+        });
     }
 
     /// How long before `now` the last whole copy of `app` was asked for, or
     /// `None` when none arrived since this Bun started.
     fn since_asked(&self, app: &AppId, now: Instant) -> Option<Duration> {
-        self.last_asked_at
-            .get(app)
-            .map(|at| now.saturating_duration_since(*at))
+        self.apps
+            .get(app)?
+            .last_received
+            .map(|at| now.saturating_duration_since(at))
     }
+}
+
+/// When the standby says a cut was taken: the earlier of the home's stamp
+/// and the standby's own clock when it first asked for that cut. The ask
+/// comes before the cut, so this never makes a copy look fresher than it
+/// is, however far ahead the home's clock runs (review of #3385). When the
+/// home also leads, the leader's clock can't catch that: it's the same one.
+/// `first_asked_unix_ms` is `None` when a restart of this Bun lost it.
+pub fn reported_taken_ms(home_unix_ms: u64, first_asked_unix_ms: Option<u64>) -> u64 {
+    first_asked_unix_ms.map_or(home_unix_ms, |asked| asked.min(home_unix_ms))
+}
+
+/// A copy that failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CopyFailed {
+    /// The cut the home had answered with, if it had.
+    cut: Option<String>,
+    reason: String,
 }
 
 /// A node's standby work across passes.
 #[derive(Debug, Default)]
 pub struct StandbyWorker {
-    copies: HashMap<AppId, JoinHandle<Result<HeldReceipt, String>>>,
+    copies: HashMap<AppId, JoinHandle<Result<HeldReceipt, CopyFailed>>>,
     /// Whole cuts this node holds that the leader hasn't recorded yet.
     unreported: HashMap<AppId, (u64, StandbyCut)>,
     retry_at: HashMap<AppId, Instant>,
@@ -267,6 +347,7 @@ impl StandbyWorker {
             return;
         };
         self.reap().await;
+        self.schedule.keep(links.node_name, orders);
         self.report(links, orders, leader_url, io_timeout).await;
         self.start_due(links, orders, &volumes_dir);
         if self.pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
@@ -400,11 +481,18 @@ impl StandbyWorker {
                         receipt.name,
                         receipt.bytes()
                     );
-                    self.schedule.received(&app);
-                    self.unreported
-                        .insert(app, (receipt.generation, cut_of(&receipt)));
+                    self.schedule.answered(&app, &receipt.name);
+                    let asked = self.schedule.received(&app, &receipt.name);
+                    // Only in the report: the receipt keeps the home's own
+                    // stamp, as the home recorded it.
+                    let mut cut = cut_of(&receipt);
+                    cut.taken_at_unix_ms = reported_taken_ms(cut.taken_at_unix_ms, asked);
+                    self.unreported.insert(app, (receipt.generation, cut));
                 }
-                Ok(Err(reason)) => {
+                Ok(Err(CopyFailed { cut, reason })) => {
+                    if let Some(cut) = cut {
+                        self.schedule.answered(&app, &cut);
+                    }
                     crate::diag!("standby: copying {app}'s cut failed: {reason}; trying again");
                     self.retry_at.insert(app, Instant::now() + RETRY_AFTER);
                 }
@@ -517,12 +605,12 @@ impl StandbyWorker {
             };
             let token = links.service_token.clone();
             let volumes_dir = volumes_dir.to_path_buf();
-            let app = order.app.clone();
+            let (app, generation) = (order.app.clone(), order.generation);
+            self.schedule.ask(&app, generation, Asked::now());
             let task =
                 tokio::spawn(
                     async move { copy_cut(client, token, base, volumes_dir, order).await },
                 );
-            self.schedule.ask(&app, now);
             self.copies.insert(app, task);
         }
     }
@@ -681,15 +769,35 @@ pub(crate) async fn copy_cut(
     base: String,
     volumes_dir: PathBuf,
     order: StandbyOrder,
-) -> Result<HeldReceipt, String> {
-    let (namespace, app) = (order.app.namespace.clone(), order.app.name.clone());
+) -> Result<HeldReceipt, CopyFailed> {
     let authed = |request: reqwest::RequestBuilder| match &token {
         Some(token) => request.bearer_auth(token),
         None => request,
     };
+    let taken = ask_for_cut(&client, &authed, &base, &volumes_dir, &order)
+        .await
+        .map_err(|reason| CopyFailed { cut: None, reason })?;
+    let cut = taken.name.clone();
+    receive_cut(&client, &authed, &base, &volumes_dir, &order, taken)
+        .await
+        .map_err(|reason| CopyFailed {
+            cut: Some(cut),
+            reason,
+        })
+}
+
+/// Ask the home for a cut: a new one, or the one this node failed to
+/// receive.
+async fn ask_for_cut(
+    client: &reqwest::Client,
+    authed: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    base: &str,
+    volumes_dir: &std::path::Path,
+    order: &StandbyOrder,
+) -> Result<CutTaken, String> {
     // A standby that would fill its disk receives nothing; it tries again
     // after the usual wait.
-    let floor_dir = volumes_dir.clone();
+    let floor_dir = volumes_dir.to_path_buf();
     if let Some(full) =
         tokio::task::spawn_blocking(move || super::copy::floor_refusal_at(&floor_dir))
             .await
@@ -724,13 +832,26 @@ pub(crate) async fn copy_cut(
     if super::copy::parse_cut_name(&taken.name) != Some((order.generation, taken.sequence)) {
         return Err(format!("{} answered with cut {:?}", order.home, taken.name));
     }
+    Ok(taken)
+}
+
+/// Receive every volume of `taken` and write its receipt.
+async fn receive_cut(
+    client: &reqwest::Client,
+    authed: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    base: &str,
+    volumes_dir: &std::path::Path,
+    order: &StandbyOrder,
+    taken: CutTaken,
+) -> Result<HeldReceipt, String> {
+    let (namespace, app) = (order.app.namespace.clone(), order.app.name.clone());
     // The parent both sides hold: the cut the leader recorded, if this node
     // still holds it whole; or, before the first of this generation, the
     // base a failover left, if this node (the old home) still holds the cut
     // it took itself.
     let parent = {
         let (namespace, app, order) = (namespace.clone(), app.clone(), order.clone());
-        let volumes_dir = volumes_dir.clone();
+        let volumes_dir = volumes_dir.to_path_buf();
         tokio::task::spawn_blocking(move || parent_held(&volumes_dir, &namespace, &app, &order))
             .await
             .map_err(|error| error.to_string())?
@@ -747,11 +868,11 @@ pub(crate) async fn copy_cut(
             ));
         };
         let received = receive_volume(
-            &client,
-            &authed,
-            &base,
-            &volumes_dir,
-            &order,
+            client,
+            authed,
+            base,
+            volumes_dir,
+            order,
             volume,
             &taken.name,
             parent.as_deref(),
@@ -767,11 +888,11 @@ pub(crate) async fn copy_cut(
                     order.app
                 );
                 let checked = receive_volume(
-                    &client,
-                    &authed,
-                    &base,
-                    &volumes_dir,
-                    &order,
+                    client,
+                    authed,
+                    base,
+                    volumes_dir,
+                    order,
                     volume,
                     &taken.name,
                     None,
@@ -801,7 +922,7 @@ pub(crate) async fn copy_cut(
         home: order.home.0.clone(),
         volumes,
     };
-    let held = HeldCuts::new(&volumes_dir);
+    let held = HeldCuts::new(volumes_dir);
     let written = receipt.clone();
     tokio::task::spawn_blocking(move || held.write_receipt(&namespace, &app, &written))
         .await
@@ -993,6 +1114,13 @@ mod tests {
         }
     }
 
+    fn asked(start: Instant, secs: u64) -> Asked {
+        Asked {
+            at: start + Duration::from_secs(secs),
+            unix_ms: 1_000_000 + secs * 1000,
+        }
+    }
+
     /// #3385: the copies start an interval apart, however long each takes to
     /// send, so a copy's age never counts a sending time twice. A failed
     /// try counts from the first, since the home hands the retry the same
@@ -1004,21 +1132,102 @@ mod tests {
         let at = |secs| start + Duration::from_secs(secs);
         let mut schedule = CopySchedule::default();
         assert_eq!(schedule.since_asked(&app, at(0)), None);
-        schedule.ask(&app, at(0));
+        schedule.ask(&app, 1, asked(start, 0));
         assert_eq!(schedule.since_asked(&app, at(5)), None);
-        schedule.received(&app);
+        schedule.answered(&app, "g1-1");
+        assert_eq!(schedule.received(&app, "g1-1"), Some(1_000_000));
         assert_eq!(
             schedule.since_asked(&app, at(90)),
             Some(Duration::from_secs(90))
         );
-        schedule.ask(&app, at(90));
-        // The first try failed; the second arrives.
-        schedule.ask(&app, at(120));
-        schedule.received(&app);
+        schedule.ask(&app, 1, asked(start, 90));
+        // The first try's send failed; the second arrives.
+        schedule.answered(&app, "g1-2");
+        schedule.ask(&app, 1, asked(start, 120));
+        schedule.answered(&app, "g1-2");
+        assert_eq!(schedule.received(&app, "g1-2"), Some(1_090_000));
         assert_eq!(
             schedule.since_asked(&app, at(180)),
             Some(Duration::from_secs(90))
         );
+    }
+
+    /// Review of #3385: a home that took a newer cut, because the one it
+    /// answered with grew too old to hand out again, took it after that
+    /// answer. So the newer cut counts from the first ask since, not from
+    /// the old cut's. An ask nobody answered may still have been the one it
+    /// was taken for.
+    #[test]
+    fn a_newer_cut_counts_from_the_first_ask_since_the_older_ones_answer() {
+        let app = AppId::new("db", "default");
+        let start = Instant::now();
+        let mut schedule = CopySchedule::default();
+        schedule.ask(&app, 1, asked(start, 0));
+        schedule.answered(&app, "g1-1");
+        schedule.ask(&app, 1, asked(start, 200));
+        schedule.ask(&app, 1, asked(start, 230));
+        schedule.answered(&app, "g1-2");
+        assert_eq!(schedule.received(&app, "g1-2"), Some(1_200_000));
+    }
+
+    /// Review of #3385: once the order goes, or its generation changes, the
+    /// old asks say nothing of the next copy.
+    #[test]
+    fn the_asks_go_with_the_order() {
+        let app = AppId::new("db", "default");
+        let start = Instant::now();
+        let current = order("b", "a", None);
+        let mut next = current.clone();
+        next.generation = 2;
+        for orders in [vec![], vec![next], vec![order("a", "b", None)]] {
+            let mut schedule = CopySchedule::default();
+            schedule.ask(&app, 1, asked(start, 0));
+            schedule.keep("b", std::slice::from_ref(&current));
+            assert!(schedule.apps.contains_key(&app));
+            schedule.keep("b", &orders);
+            schedule.ask(&app, 2, asked(start, 500));
+            schedule.answered(&app, "g2-1");
+            assert_eq!(schedule.received(&app, "g2-1"), Some(1_500_000));
+        }
+    }
+
+    /// Review of #3385: a home whose clock is ten minutes ahead stamps its
+    /// cut ten minutes late. The standby reports the time it first asked
+    /// instead, and keeps the home's stamp in its own receipt. A home whose
+    /// clock is behind, or a Bun that lost its first ask, leaves the stamp.
+    #[tokio::test]
+    async fn a_cut_is_reported_no_later_than_it_was_first_asked_for() {
+        let app = AppId::new("db", "default");
+        let now = Asked::now();
+        let ahead = now.unix_ms + 600_000;
+        let behind = now.unix_ms - 600_000;
+        for (stamp, first_ask, reported) in [
+            (ahead, Some(now), now.unix_ms),
+            (behind, Some(now), behind),
+            (ahead, None, ahead),
+        ] {
+            let mut worker = StandbyWorker::default();
+            if let Some(first_ask) = first_ask {
+                worker.schedule.ask(&app, 1, first_ask);
+            }
+            let receipt = HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: "g1-1".into(),
+                generation: 1,
+                sequence: 1,
+                taken_at_unix_ms: stamp,
+                epoch: 0,
+                home: "a".into(),
+                volumes: Vec::new(),
+            };
+            let copy = tokio::spawn(async move { Ok(receipt) });
+            while !copy.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            worker.copies.insert(app.clone(), copy);
+            worker.reap().await;
+            assert_eq!(worker.unreported[&app].1.taken_at_unix_ms, reported);
+        }
     }
 
     /// Follow-up to #3288: a held-back order copies nothing, however due.
