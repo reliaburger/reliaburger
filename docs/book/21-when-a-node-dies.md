@@ -2885,7 +2885,7 @@ to bump the epoch, fills it from `volume_homes`, the same function the
 scheduler uses to send a stopped app back to its data:
 
 ```rust
-pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<(AppId, NodeId)> {
+pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<VolumeHold> {
     desired
         .apps
         .iter()
@@ -2893,15 +2893,29 @@ pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<(AppId, NodeId)
         .flat_map(|(app, spec)| {
             crate::cluster::orchestrate::volume_homes(desired, app, spec)
                 .into_iter()
-                .map(|node| (app.clone(), node))
+                .map(|node| VolumeHold {
+                    app: app.clone(),
+                    node,
+                })
         })
         .collect()
 }
 ```
 
-`flat_map` turns each app into zero or more pairs (none for an app without a
+`flat_map` turns each app into zero or more holds (none for an app without a
 managed volume, one per home for the rest), and `collect` builds whatever
-collection the return type names, here the set. Doing this inside the state
+collection the return type names, here the set.
+
+A hold is a small struct, `VolumeHold { app, node }`. It started as a tuple,
+`(AppId, NodeId)`, which is the natural thing to reach for in Rust and the
+wrong thing to store. JSON writes a tuple as a two-element array, and an
+array has nowhere to put a third thing: the day a hold needs to say when it
+was taken, every snapshot ever written is in the way. An object can grow.
+We changed it before 1.0
+([#3403](https://github.com/reliaburger/reliaburger/issues/3403)), and kept
+the `BTreeSet`: the struct derives `Ord`, which compares fields in the order
+they're declared, so the set still sorts by app, then node, and a snapshot
+lists the holds the same way on every replica. Doing this inside the state
 machine, rather than as a later write from the leader, means every replica
 of the recovered council holds the same apps from the first entry on.
 
@@ -2937,32 +2951,33 @@ of it, and the restore needs the app stopped anyway (it refuses to replace
 the volume of an app placed on a live node). After the stop, `relish
 snapshot restore --from ... --to node-01` and an apply bring the data back,
 or the apply alone starts the app on an empty volume, for the cache that
-never needed one. The state machine drops the app's pairs on `AppStop` and
+never needed one. The state machine drops the app's holds on `AppStop` and
 on delete, with `retain`, which keeps the elements its closure returns
-`true` for; `|(held, _)|` takes each tuple apart in the closure's argument,
-ignoring the node.
+`true` for: `|hold| &hold.app != app_id` keeps every hold that belongs to
+another app.
 
 A hold that never ended would be a trap. Picture the home that kept its
 disk: the app runs there, and months later someone adds a second
 `[[volumes]]` to it. The node, still told to start the app only on volumes
 it has, never makes the new one, so the new spec never deploys, and nothing
 says why, because the app is running. So the leader ends holds on its own.
-Each pass it proposes `VolumeHoldsReleased` for every pair whose node now
+Each pass it proposes `VolumeHoldsReleased` for every hold whose node now
 reports the app running (proof it had the volume) or that is no longer one
 of the app's homes, because a restore, a move or a failover took the app
 somewhere else:
 
 ```rust
-.filter(|(app, node)| match desired.apps.get(app) {
+.filter(|hold| match desired.apps.get(&hold.app) {
     None => true,
     Some(spec) => {
-        runs_there(app, node)
-            || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
+        runs_there(&hold.app, &hold.node)
+            || !crate::cluster::orchestrate::volume_homes(desired, &hold.app, spec)
+                .contains(&hold.node)
     }
 })
 ```
 
-The state machine only removes the pairs it's given, so a release planned
+The state machine only removes the holds it's given, so a release planned
 from a slightly old view can't hold anything new. On the empty machine the
 app never runs, so its hold stays until the operator acts.
 
