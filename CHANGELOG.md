@@ -90,6 +90,7 @@ Not released yet: this is what the train carries.
 
 - Taking a label out of a node's own `[node] labels` still releases the home of a volume app that requires it: the app starts on another matching node with a new, empty volume, and the old one stays on the node. Move the app to another node that has the label first, then change the label ([#3457](https://github.com/reliaburger/reliaburger/issues/3457)).
 - If a stopped app was restored onto another node, that node was then written off, and the app starts again on its old node, its standby's copy of the old volume isn't held and can be deleted. After you write such a node off, and before you start the app, copy the files out of the standby's copy and out of the old node's tombstone, which goes a day after the restore completed ([#3477](https://github.com/reliaburger/reliaburger/issues/3477)).
+- After a move or a failover, a restart of the new node's Bun makes it check the moved volume again. If that check keeps failing, because the move's receipt can't be read, say, Bun stops the healthy copy and doesn't start it again until the check passes. The data stays on the node. Seen by reading the code, never on a cluster ([#3398](https://github.com/reliaburger/reliaburger/issues/3398)).
 
 ## [0.4.2] - 2026-12-31
 
