@@ -1215,7 +1215,7 @@ It takes a few seconds.
 
 `every_route_refuses_every_wrong_caller_and_changes_nothing` walks
 `ROUTE_MATRIX` in `src/bun/authz.rs`. For each row it builds one request, with
-the body the row's own caller would send, and sends it as fourteen callers who
+the body the row's own caller would send, and sends it as sixteen callers who
 must not get their way:
 
 | Caller | What it presents | What must happen |
@@ -1224,6 +1224,7 @@ must not get their way:
 | `Expired`, `Revoked`, `RotatedOut` | an Admin token past its expiry, one revoked through the API, and a rotated token's old secret after its grace period | 401 |
 | `OtherNamespace` | an Admin token scoped to another namespace | 403 on every row that changes something (404 where a proposal is hidden from it); on a read, what `SCOPED_READS` says |
 | `WorkloadScoped` | a read-only token scoped to one app in another namespace, as a workload's own identity token is | 403 on every row above `AnyToken`; on a read, what `SCOPED_READS` says |
+| `NeighbourApp`, `NeighbourAppOnly` | a Deployer's token scoped to one other app in the same namespace, with and without a namespace scope; every request is about somebody else's app | 403 on every row that changes something; on a read, what `SCOPED_READS` says |
 | `TooLowRole` | a Deployer's token on a row that needs an Admin | 403 |
 | `ReadOnly` | a read-only token | 403 on every row above `AnyToken` |
 | `Agent` | an agent's token granted Deployer | 403 on every row that changes something, except the ones it proposes and takes leases through |
@@ -1289,7 +1290,9 @@ elsewhere gets:
 An answer that doesn't end within a second fails, unless the row is in
 `STREAMS`: a body that wasn't read whole can't be called clean.
 
-Both scoped callers are held to it. A row with no entry fails, which is how a
+All four scoped callers are held to it: the two from another namespace and
+the two neighbours, whose scope names an app and so catches a check that
+looks at namespaces alone. A row with no entry fails, which is how a
 new read is made to choose.
 
 ### What it doesn't show
@@ -1321,7 +1324,7 @@ cargo nextest run --lib -E 'test(refusal_tests)' --success-output immediate
 ```
 
 - `routes` is the number of rows in the matrix, and `caller kinds` the
-  fourteen above.
+  sixteen above.
 - `combinations run` counts the calls made, with one line per caller.
 - `a refusal with an exact status` counts the calls that had to be a 401, a
   403 or a hidden 404.
