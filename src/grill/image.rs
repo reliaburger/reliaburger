@@ -977,15 +977,18 @@ impl ImageStore {
 
             // Not a cluster image — try the pull-through cache. A failure
             // falls through to the direct pull: the upstream identity is
-            // the same either way, so degrading is safe (and logged). An
-            // index without this node isn't a failure, and upstream's own
-            // copy would say the same.
+            // the same either way, so degrading is safe (and logged). A
+            // cached index without this node's platform isn't a failure: by
+            // digest, upstream's copy is the same one. A tag may have gained
+            // the platform since it was cached, so that one asks upstream.
             match source.fetch_pull_through(&image_ref).await {
                 Ok(Some(blobs)) => {
                     return self.unpack_local(image, &image_ref, blobs, rootfs).await;
                 }
                 Ok(None) => {}
-                Err(ClusterFetchError::NoBuild { platform, offered }) => {
+                Err(ClusterFetchError::NoBuild { platform, offered })
+                    if image_ref.tag.starts_with("sha256:") =>
+                {
                     return Err(no_build(platform, offered));
                 }
                 Err(reason) => {
@@ -5230,11 +5233,22 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = ImageStore::new(tmp.path().to_path_buf());
         store.set_cluster_source(std::sync::Arc::new(NothingForThisNode));
-        let error = store
-            .pull_and_unpack("127.0.0.1:1/web:v1")
-            .await
-            .unwrap_err();
+        let pinned = format!("127.0.0.1:1/web@sha256:{}", "0".repeat(64));
+        let error = store.pull_and_unpack(&pinned).await.unwrap_err();
         assert!(matches!(error, ImageError::NoBuild(_)), "{error}");
+
+        // A tag may have gained this platform upstream since it was cached.
+        let fixture = start_registry_fixture().await;
+        let tagged = fixture.reference.split('@').next().unwrap();
+        let tagged = store.pull_and_unpack(tagged).await;
+        assert!(
+            !matches!(tagged, Err(ImageError::NoBuild(_))),
+            "the cached answer stood in for upstream's"
+        );
+        assert!(
+            fixture.requests.load(Ordering::SeqCst) > 0,
+            "upstream was never asked"
+        );
 
         let fixture =
             start_registry_fixture_with_options(None, Some(RegistryIntegrityCase::ForeignIndex))
