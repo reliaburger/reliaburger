@@ -3607,16 +3607,18 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
         let spent = rollouts.unavailable_in_flight();
         // One rollout step may go past the budget, alone, on a node whose
         // replica is down already: here the drain's replacement, which
-        // can't pass its check. It stops nothing that serves, and `running`
-        // above would catch one that did.
-        let rolling = rollouts
+        // can't pass its check. Never on a node that was serving.
+        let rolling: Vec<&str> = rollouts
             .active
             .iter()
             .flat_map(|active| active.in_flight())
-            .count();
+            .map(|step| step.node.as_str())
+            .collect();
         let relocating: u32 = rollouts.relocating.iter().map(|s| s.unavailable).sum();
+        let only_what_is_down =
+            rolling.len() == 1 && !serving.iter().any(|node| node.as_str() == rolling[0]);
         assert!(
-            spent <= 1 || (rolling == 1 && relocating <= 1),
+            spent <= 1 || (relocating <= 1 && only_what_is_down),
             "the steps spend {spent} of 1: {rollouts:#?}"
         );
         spent
