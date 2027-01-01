@@ -105,6 +105,9 @@ mirror, `mirrors` now covers every image you apply.
 
 - **Apply again to move.** Applying the same file re-resolves the tag, which
   is how you pick up a new `nginx:1.27` on purpose. The binding line shows it.
+- **Rebuilt under the same tag?** Applying again binds the new digest, so the
+  app rolls out, even if nothing in the image changed: the build's time is part
+  of it. `relish apply --build` builds and applies in one go.
 - **Already pinned?** An image you write as `name@sha256:…` or
   `name:tag@sha256:…` is stored as written.
 - **Registry down?** The apply fails with the registry's error and stores
@@ -355,6 +358,15 @@ port = 8080
 relish build app.toml
 relish apply app.toml
 ```
+
+Or do both, and wait for the verdict, with one command:
+
+```sh
+relish apply app.toml --build --wait
+```
+
+It applies only if every image built
+([trying a code change](01_deploy-an-app.md#trying-a-code-change---build)).
 
 Relish uploads the context to the registry: through the quickstart's registry
 forward (`127.0.0.1:15050`) on a laptop cluster, otherwise at `localhost:5050`,

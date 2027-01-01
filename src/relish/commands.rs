@@ -94,7 +94,7 @@ pub async fn rerun_jobs(
 /// The last line of `relish apply`. A single node starts the instances
 /// before it answers and names them; a cluster commits the apps and lets
 /// the scheduler place them, so there are no instances to name yet.
-fn apply_summary(created: usize, instances: &[String]) -> String {
+pub(crate) fn apply_summary(created: usize, instances: &[String]) -> String {
     if instances.is_empty() {
         format!(
             "applied {created} app(s); the scheduler places them now (watch with `relish apps`)"
@@ -126,6 +126,32 @@ pub(crate) fn plan_policies(
     }
 }
 
+/// What applying `config` would change, for `--dry-run`.
+///
+/// Diffs against the live agent's current state when one answers, so
+/// updates and unchanged resources render as such instead of every
+/// resource claiming to be a create. No agent → the all-create plan.
+pub(crate) async fn live_plan(
+    config: &Config,
+    client: &BunClient,
+) -> Result<super::plan::ApplyPlan, RelishError> {
+    let (current, committed_policies) = match client.health().await {
+        Ok(()) => (
+            Some(client.current_resources().await?),
+            // A standalone node has no council and so no policies.
+            client
+                .policies()
+                .await
+                .map(|listing| listing.policies)
+                .unwrap_or_default(),
+        ),
+        Err(_) => (None, Default::default()),
+    };
+    let mut plan = generate_plan(config, current.as_deref());
+    plan.policy = plan_policies(&committed_policies, config);
+    Ok(plan)
+}
+
 async fn apply_with_client(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
@@ -135,23 +161,7 @@ async fn apply_with_client(
     let config = load_manifest(source).await?;
 
     if dry_run {
-        // Diff against the live agent's current state when one answers, so
-        // updates and unchanged resources render as such instead of every
-        // resource claiming to be a create. No agent → the all-create plan.
-        let (current, committed_policies) = match client.health().await {
-            Ok(()) => (
-                Some(client.current_resources().await?),
-                // A standalone node has no council and so no policies.
-                client
-                    .policies()
-                    .await
-                    .map(|listing| listing.policies)
-                    .unwrap_or_default(),
-            ),
-            Err(_) => (None, Default::default()),
-        };
-        let mut plan = generate_plan(&config, current.as_deref());
-        plan.policy = plan_policies(&committed_policies, &config);
+        let plan = live_plan(&config, client).await?;
         let formatted = format_output(&plan, output)?;
         println!("{formatted}");
         // Human-only trailer: appending it to --output json|yaml would
@@ -4253,12 +4263,8 @@ pub async fn wait_for_build(
                 return Ok(status["image"].as_str().unwrap_or("?").to_string());
             }
             Some("failed") => {
-                return Err(RelishError::ApiError {
-                    status: 0,
-                    body: format!(
-                        "build failed: {}",
-                        status["reason"].as_str().unwrap_or("unknown")
-                    ),
+                return Err(RelishError::BuildFailed {
+                    reason: status["reason"].as_str().unwrap_or("unknown").to_string(),
                 });
             }
             other => last_state = other.unwrap_or("unknown").to_string(),
@@ -4331,6 +4337,10 @@ fn build_plan_lines(
     ]
 }
 
+/// How long a build is waited for when `relish build --timeout` isn't given.
+/// The server gives up after 900 s; the margin covers queueing.
+pub const BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(960);
+
 /// Build OCI images and push to Pickle.
 ///
 /// Reads `[build.*]` sections from the config, tars each context,
@@ -4344,81 +4354,84 @@ pub async fn build(
     timeout_secs: u64,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
-    use super::output::progress;
-    use crate::config::Config;
-    use crate::pickle::build::{
-        cli_context_upload_url, digest_of, execute_build, tar_context, validate_build,
-    };
-
     let config = Config::from_file(path)?;
     let mut report = BuildReport { images: Vec::new() };
     if config.build.is_empty() {
         eprintln!("no [build.*] sections found in {}", path.display());
-        if output != OutputFormat::Human {
-            print_output(&report, output)?;
+    } else {
+        let run = BuildRun {
+            client: &BunClient::default_local(),
+            builds: &config.build,
+            directory: path.parent().unwrap_or(Path::new(".")),
+            registry_port,
+            timeout: std::time::Duration::from_secs(timeout_secs),
+        };
+        run.build_all(&mut report, |line| super::output::progress(output, line))
+            .await?;
+    }
+    if output != OutputFormat::Human {
+        print_output(&report, output)?;
+    }
+    Ok(())
+}
+
+/// The `[build.*]` sections of one manifest, and where to build them.
+/// `relish build` and `relish apply --build` share it; it prints nothing.
+pub(crate) struct BuildRun<'a> {
+    pub client: &'a BunClient,
+    pub builds: &'a std::collections::BTreeMap<String, crate::config::build::BuildSpec>,
+    /// The manifest's directory, which a relative `context` starts from.
+    pub directory: &'a Path,
+    /// The registry's port on this host, when it isn't the context's own.
+    pub registry_port: Option<u16>,
+    /// How long each build may take.
+    pub timeout: std::time::Duration,
+}
+
+/// Where `spec`'s build context is for a manifest in `directory`.
+pub(crate) fn context_path(directory: &Path, spec: &crate::config::build::BuildSpec) -> PathBuf {
+    // Joining an absolute path replaces the directory.
+    directory.join(&spec.context)
+}
+
+impl BuildRun<'_> {
+    /// Build each section in turn and stop at the first that fails. Each
+    /// image goes into `report` as it's pushed, so after an error the report
+    /// holds the ones that made it. `narrate` hears each step.
+    pub async fn build_all(
+        &self,
+        report: &mut BuildReport,
+        mut narrate: impl FnMut(&str),
+    ) -> Result<(), RelishError> {
+        for (name, spec) in self.builds {
+            narrate(&format!("Building {name}..."));
+            let image = self.build_one(name, spec, &mut narrate).await?;
+            report.images.push(image);
         }
-        return Ok(());
+        Ok(())
     }
 
-    let client = BunClient::default_local();
+    async fn build_one(
+        &self,
+        name: &str,
+        spec: &crate::config::build::BuildSpec,
+        narrate: &mut impl FnMut(&str),
+    ) -> Result<BuiltImage, RelishError> {
+        use crate::pickle::build::{digest_of, execute_build, tar_context, validate_build};
 
-    for (name, spec) in &config.build {
-        progress(output, format_args!("Building {name}..."));
-
-        // Tar the context
-        let context_path = if spec.context.is_relative() {
-            path.parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join(&spec.context)
-        } else {
-            spec.context.clone()
-        };
+        let context_path = context_path(self.directory, spec);
         let tar_bytes = tar_context(&context_path).map_err(|e| RelishError::ApiError {
             status: 0,
             body: format!("failed to tar context: {e}"),
         })?;
         let digest = digest_of(&tar_bytes);
-        progress(
-            output,
-            format_args!(
-                "  context: {} ({} bytes, {digest})",
-                context_path.display(),
-                tar_bytes.len()
-            ),
-        );
-
-        // Upload context blob to the Pickle registry (X1: this used to
-        // target the Bun API port, which has no /v2 routes). Route through the
-        // authenticated client (M21): a bare client carried no bearer/CA, so it
-        // 401'd or failed TLS against a secured registry.
-        // O2: address the registry the way it actually serves. Hardcoding
-        // `http://` failed outright against a TLS registry, and where it
-        // worked it pushed the context — the caller's source tree — in clear.
-        let upload_url = cli_context_upload_url(
-            client.scheme(),
-            registry_port,
-            client.declared_registry(),
-            &digest,
-        );
-        let resp = client
-            .http()?
-            .post(&upload_url)
-            .body(tar_bytes)
-            .send()
-            .await
-            .map_err(|e| RelishError::ApiError {
-                status: 0,
-                body: format!("failed to upload context: {e}"),
-            })?;
-        let upload_status = resp.status();
-        if !upload_status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(RelishError::ApiError {
-                status: upload_status.as_u16(),
-                body: format!("context upload failed: {body}"),
-            });
-        }
-        progress(output, "  context uploaded to Pickle");
+        narrate(&format!(
+            "  context: {} ({} bytes, {digest})",
+            context_path.display(),
+            tar_bytes.len()
+        ));
+        self.upload_context(&digest, tar_bytes).await?;
+        narrate("  context uploaded to Pickle");
 
         let unprepared = |e| RelishError::ApiError {
             status: 0,
@@ -4430,7 +4443,7 @@ pub async fn build(
         // minutes-long buildah runs must not hold an HTTP request open.
         // The wait is bounded (JOB6): a stuck build ends with a
         // non-zero exit and the last known state, not an infinite loop.
-        let accepted = client.submit_build(name, &digest, spec).await?;
+        let accepted = self.client.submit_build(name, &digest, spec).await?;
         let (build_id, platforms) = (accepted.build_id, accepted.platforms);
 
         // The job the node runs, for display: the agent derives it with its
@@ -4439,32 +4452,58 @@ pub async fn build(
         submitted.platform.clone_from(&platforms.platforms);
         let job = execute_build(&submitted, &digest, None).map_err(unprepared)?;
         for line in build_plan_lines(&platforms, &job) {
-            progress(output, line);
+            narrate(&line);
         }
-        progress(
-            output,
-            format_args!("  build {build_id} accepted; waiting (up to {timeout_secs}s)..."),
-        );
-        let image = wait_for_build(
-            &client,
-            build_id,
-            std::time::Duration::from_secs(timeout_secs),
-        )
-        .await?;
-        progress(output, format_args!("  built and pushed {image}"));
-        report.images.push(BuiltImage {
-            name: name.clone(),
+        narrate(&format!(
+            "  build {build_id} accepted; waiting (up to {}s)...",
+            self.timeout.as_secs()
+        ));
+        let image = wait_for_build(self.client, build_id, self.timeout).await?;
+        narrate(&format!("  built and pushed {image}"));
+        Ok(BuiltImage {
+            name: name.to_string(),
             context_digest: digest,
             build_id,
             image,
             platforms,
-        });
+        })
     }
 
-    if output != OutputFormat::Human {
-        print_output(&report, output)?;
+    /// Upload a context blob to the Pickle registry (X1: this used to
+    /// target the Bun API port, which has no /v2 routes). Route through the
+    /// authenticated client (M21): a bare client carried no bearer/CA, so it
+    /// 401'd or failed TLS against a secured registry.
+    /// O2: address the registry the way it actually serves. Hardcoding
+    /// `http://` failed outright against a TLS registry, and where it
+    /// worked it pushed the context — the caller's source tree — in clear.
+    async fn upload_context(&self, digest: &str, tar_bytes: Vec<u8>) -> Result<(), RelishError> {
+        let upload_url = crate::pickle::build::cli_context_upload_url(
+            self.client.scheme(),
+            self.registry_port,
+            self.client.declared_registry(),
+            digest,
+        );
+        let resp = self
+            .client
+            .http()?
+            .post(&upload_url)
+            .body(tar_bytes)
+            .send()
+            .await
+            .map_err(|e| RelishError::ApiError {
+                status: 0,
+                body: format!("failed to upload context: {e}"),
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(RelishError::ApiError {
+                status: status.as_u16(),
+                body: format!("context upload failed: {body}"),
+            });
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// What `relish build -o json` built.
@@ -4474,12 +4513,13 @@ pub struct BuildReport {
 }
 
 /// One `[build.*]` section that built and pushed.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct BuiltImage {
     /// The `[build.NAME]` section.
     pub name: String,
     /// The uploaded context's digest.
     pub context_digest: String,
+    /// The build's id.
     pub build_id: u64,
     /// The image reference it pushed.
     pub image: String,

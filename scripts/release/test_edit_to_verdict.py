@@ -50,6 +50,36 @@ class Manifests(unittest.TestCase):
         self.assertEqual(document["app"]["verdict"]["image"], "verdict:dev")
 
 
+class WithABuild(unittest.TestCase):
+    def edits(self, work, stages, build):
+        """One edit's times, and what relish was asked to do."""
+        answer = json.dumps({"data": {"stages": stages}}, indent=2).split("\n")
+        lines = [[0, line] for line in ["building linux/arm64", *answer, "a late note"]]
+        target = unittest.mock.Mock()
+        target.run.return_value = (100.0, 130.0, 0, lines)
+        edits = verdict.Edits(target, work, None, None, build)
+        return edits.apply(), target.run.call_args_list
+
+    def test_a_built_edit_is_one_command_split_by_what_it_says_it_took(self):
+        took = [{"stage": "build", "took_ms": 20000}, {"stage": "apply", "took_ms": 500},
+                {"stage": "wait", "took_ms": 7500}]
+        with tempfile.TemporaryDirectory() as work:
+            (started, begun, ended, _, _), calls = self.edits(work, {"took": took}, "/work/b")
+            file = str(Path(work) / "app.toml")
+            self.assertEqual((started, begun, ended), (100.0, 122.0, 130.0))
+            self.assertEqual(calls, [unittest.mock.call("apply", file, "--build", "--wait", "-o", "json")])
+
+    def test_an_edit_without_a_build_starts_at_its_apply(self):
+        with tempfile.TemporaryDirectory() as work:
+            (started, begun, _, _, _), calls = self.edits(work, {}, None)
+            self.assertEqual(started, begun)
+            self.assertNotIn("--build", calls[0].args)
+
+    def test_an_answer_without_stages_is_an_error(self):
+        with tempfile.TemporaryDirectory() as work, self.assertRaises(verdict.VerdictError):
+            self.edits(work, {}, "/work/b")
+
+
 class Readers(unittest.TestCase):
     def test_a_rollout_row_is_its_fingerprint_and_whether_it_is_done(self):
         read = verdict.read_rollouts("verdict")

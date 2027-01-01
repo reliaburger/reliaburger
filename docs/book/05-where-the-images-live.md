@@ -2000,6 +2000,34 @@ A build is held to the same rule. `check_exported_platforms` used to skip a buil
 
 `a_buildah_build_for_one_architecture_lands_as_one_signed_image` does the whole thing with a real Buildah, on Linux. It builds one tag for both platforms, then again without naming any, and checks that the second is a plain image with a signature that verifies, that nothing of the first is left in Buildah's storage, and it prints how long each took. The decisions themselves need no Buildah. `tests/build.rs` runs mock nodes of each architecture, one that won't say and one that's down, and reads what the builder was asked for.
 
+### One command from an edit to a verdict
+
+Change a line of Go, and finding out whether it worked took two commands: `relish build app.toml`, then `relish apply --wait app.toml`. Forget the first and you wait patiently for the old code. An agent does worse. It has to remember the order, parse two answers and decide whose failure it's looking at. `relish apply --build --wait` is both commands in one, with one answer ([#3377](https://github.com/reliaburger/reliaburger/issues/3377)).
+
+It's a flag and not a `relish dev` or a `relish try`. The verb is still "apply this file", and a new command is one more thing to know.
+
+The code for both halves existed, but it was tangled up with printing. So `commands::build` became a `BuildRun`, and each line for people goes out through a parameter:
+
+```rust
+pub async fn build_all(
+    &self,
+    report: &mut BuildReport,
+    mut narrate: impl FnMut(&str),
+) -> Result<(), RelishError>
+```
+
+`impl FnMut(&str)` accepts any closure that takes a string and may change what it captured, much like passing a `func(string)` in Go, except that the compiler generates a copy of `build_all` for each closure and calls it directly. `&mut BuildReport` is there for the failure case. A `Result` is either a value or an error, never both, and when the third image fails we still want to say the first two were pushed. Writing them into the caller's report as we go keeps them.
+
+The order matters more than the code. What if the token can't apply? An agent's token can't: it proposes changes, and a person approves them. Without a check, the command would upload the context and fail at the registry, in the registry's words, which say nothing about `relish agent propose`. So before building, `relish` asks. There's no "may I?" route, and we didn't want to grow the API for one flag, so it sends the apply route a manifest that can't be valid. The route checks who you are before it reads what you sent. A 403 is therefore exactly the refusal the real apply would give, and a 400 means you'd have got through. Nothing is stored and nothing is audited. It's a slightly cheeky use of an error, so `an_agent_token_gets_applys_refusal_before_anything_is_built` runs it against the real router: if someone ever swaps those two checks, the test fails.
+
+A build that fails ends the command, and the cluster's desired state is untouched because the apply was never sent. The answer has a `stages` object: the stage reached, how long each took, and what went wrong first. The text a failed build prints comes from a Dockerfile, which can print anything, so it goes in an `untrusted` wrapper ([Chapter 19](19-built-for-agents.md)), cut to 20 lines, and never into the error's message.
+
+Do you need a new tag for every try? No. An apply binds the tag to the digest the registry holds for it right now, so `api:dev` with new content is a new spec, and a new spec rolls out. `a_rebuilt_tag_changes_the_desired_spec_only_when_its_digest_changed` pins that down without Buildah, and `apply_build_rolls_a_changed_image_out_under_the_same_tag` in `tests/build.rs` does it with a real one.
+
+We also expected the opposite to hold: build the same content again and nothing happens. It doesn't. We built one context twice with Buildah, and got the same layer and two different manifests, because the image's config records when it was created. A new digest is a new spec, so the app rolls out again. Buildah's [`--timestamp`](https://github.com/containers/buildah/blob/v1.33.7/docs/buildah-build.1.md) can pin that time, but it pins every file's modification time too, and a web server that derives `Last-Modified` from it would tell browsers that nothing ever changes. So every `--build` that succeeds is a rollout.
+
+Surprising is fine as long as it isn't silent. `relish` reads each app's digest before and after the apply, and when one moved it says so: `web: web:dev has a new digest, so the app rolls out`. It claims nothing for an app that's new, or whose digest stayed. `an_unchanged_page_built_again_still_ends_ready` runs the whole thing under runc: build, apply, wait, then again with nothing changed, and the app is ready both times.
+
 ### Cleaning up after Buildah
 
 A cold build of the burger left about 900 MB in `/var/lib/containers`, on a quickstart disk of 10 GiB. Buildah keeps everything it touched: the Go base image, a working container per stage, an image per platform, the manifest list. Nothing removed any of it.

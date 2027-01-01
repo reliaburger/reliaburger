@@ -862,6 +862,7 @@ see `images-and-volumes`.
 ```sh
 relish apply app.toml            # deploy (or converge) everything in the file
 relish apply app.toml --wait     # ...and return once its apps run and pass their health checks
+relish apply app.toml --build --wait # try a code change: build its images, apply, wait
 relish apply app.toml --dry-run  # preview; no-agent output states its offline assumption
 cat app.toml | relish apply -f - # the manifest from standard input, for a pipe or an agent with no files
 relish lint app.toml             # validate only
@@ -1130,6 +1131,55 @@ lines in an `untrusted` object. `failing_count` counts them all. After a
 rollback `failing` keeps the last ones seen, with `current: false`. A failed apply is
 `ok: false` with an `error.code`. Without `--wait`, `apply -o json` prints
 the node's answer as before.
+
+### Trying a code change: `--build`
+
+When the file has `[build.*]` sections, `--build` builds them first, as
+[`relish build`](11_images-and-volumes.md#building-images) does, then applies
+the file. With `--wait`, one command takes you from an edit to a verdict:
+
+```text
+$ relish apply app.toml --build --wait
+building image "api" → pickle://api:dev
+  building linux/arm64 (all 3 nodes)
+...
+api: api:dev has a new digest, so the app rolls out: sha256:44d0c286573e... (was sha256:46fed023fe1a...)
+applied 1 app(s); waiting up to 5m for them to run
+[   9s] api: ready, 1/1 running on node-2
+1 app(s) ready in 9s
+took build 21s, apply 0s, wait 9s
+```
+
+You don't need a new tag for each try. The apply binds the tag to the digest
+the build just pushed, so a changed image rolls out under the same name.
+
+Every `--build` that succeeds makes a new image and rolls the app out, even if
+nothing changed: Buildah writes the time of the build into the image, so each
+build has a digest of its own. The output says when an app's digest changed.
+If you haven't changed the code, apply without `--build`.
+
+- **A build that fails stops there.** Nothing is applied, the cluster runs
+  what it ran before, and the end of the build's output says why.
+- **A token that can't apply is refused first**, before anything is uploaded
+  or built, with the refusal `relish apply` gives.
+- **The file must be a local one** with at least one `[build.*]` section,
+  because the contexts are directories beside it. A URL or standard input is a
+  usage error, and so is a file with nothing to build.
+- **`--build --dry-run`** lists what it would build, then what the apply would
+  change, and builds nothing. It compares the file as written, so it can't
+  know the digest a build would give.
+
+The exit codes are the ones [above](#waiting-until-it-runs), with or without
+`--wait`: a failed build exits 5, and 1 still means applied but not ready.
+`--timeout` bounds only the wait. A build has the time `relish build` gives
+it. `--build` can't be combined with `--rerun-jobs`.
+
+With `-o json` the answer is one envelope. `stages` says how far it got:
+`reached` (`build`, `apply` or `wait`), how long each stage `took`, the
+`images` it built with their platforms and why, the apps `rolling_out` onto a
+new digest (`was` and `now`), and the `first_failure`. It's under `data` once
+the file was applied, and under `error` when it wasn't. What a failed build
+printed is in `first_failure.output`, an `untrusted` object.
 
 ### Scaling without editing the file
 

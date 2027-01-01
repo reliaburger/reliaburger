@@ -1564,6 +1564,30 @@ impl BunClient {
         self.apply_request(config, None, false, false).await
     }
 
+    /// Whether this client's token may apply at all: `Ok`, or the refusal
+    /// `apply` itself gives.
+    ///
+    /// There's no "who am I" route, so this sends `/v1/apply` a manifest no
+    /// node accepts. The route checks the caller before it reads the
+    /// manifest, so a 401 or 403 is the caller's, and a 400 says the caller
+    /// got past that check, with nothing applied or audited.
+    pub async fn check_may_apply(&self) -> Result<(), RelishError> {
+        let response = self
+            .http()?
+            .post(format!("{}/v1/apply", self.base_url))
+            .body("only_checking_access = true")
+            .send()
+            .await
+            .map_err(classify_error)?;
+        match response.status().as_u16() {
+            200..=299 | 400 => Ok(()),
+            status => Err(RelishError::ApiError {
+                status,
+                body: response.text().await.unwrap_or_default(),
+            }),
+        }
+    }
+
     /// Deploy apps under a server-owned Phase 15 resource lease.
     pub async fn apply_with_lease(
         &self,
