@@ -614,10 +614,11 @@ pub struct DiffSummary {
 // ---------------------------------------------------------------------------
 
 /// Which node drives GitOps syncs, and why it changed. The runner derives
-/// it from Raft leadership and keeps it in memory. No log entry carries
-/// one: the `GitOpsCoordinatorElection` kind, which nothing proposed, is
-/// gone (#3403).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// it from Raft leadership and keeps it in memory. Nothing stores or sends
+/// one, so it has no serde derives: the `GitOpsCoordinatorElection` log
+/// entry, which nothing proposed, and the `DesiredState` field that entry
+/// wrote are gone (#3403).
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoordinatorElection {
     /// Node ID of the elected coordinator.
     pub node_id: String,
@@ -628,7 +629,7 @@ pub struct CoordinatorElection {
 }
 
 /// Why a coordinator election happened.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinatorElectionReason {
     /// First election when GitOps is enabled.
     Initial,
@@ -899,18 +900,5 @@ mod tests {
             check_local_config(Some(&local), None),
             LocalConfigCheck::NoClusterConfig
         );
-    }
-
-    #[test]
-    fn coordinator_election_serde() {
-        let election = CoordinatorElection {
-            node_id: "node-02".to_string(),
-            reason: CoordinatorElectionReason::Failover,
-            timestamp: 1700000000000,
-        };
-        let json = serde_json::to_string(&election).unwrap();
-        let decoded: CoordinatorElection = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.node_id, "node-02");
-        assert_eq!(decoded.reason, CoordinatorElectionReason::Failover);
     }
 }

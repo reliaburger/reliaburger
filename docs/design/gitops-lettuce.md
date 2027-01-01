@@ -504,11 +504,11 @@ impl SigningKeySet {
 
 ### 4.7 CoordinatorElection
 
-The runner builds one in memory when it stamps the coordinator into the sync state, to tell a first election from a failover. It's never written to the Raft log.
+The runner builds one in memory when it stamps the coordinator into the sync state, to tell a first election from a failover. It's never stored or sent: the Raft log entry and the `DesiredState::gitops_coordinator` field that once held one were removed in #3403, and the types have no serde derives.
 
 ```rust
 /// Records which node is the GitOps coordinator (always the Raft leader).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoordinatorElection {
     /// Node ID of the coordinator.
     pub node_id: String,
@@ -518,7 +518,7 @@ pub struct CoordinatorElection {
     pub timestamp: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinatorElectionReason {
     /// First election when GitOps is enabled.
     Initial,

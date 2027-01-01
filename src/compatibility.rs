@@ -811,6 +811,8 @@ pub struct Compatibility {
 /// `RaftRequest`, `ReplacesPaused`, the three list entries and
 /// `CouncilNodeInfo` deny unknown fields in the log, and `DesiredState` in
 /// snapshots and council backups (state); `RecoveryClaim` denies them too.
+/// `DesiredState::gitops_coordinator`, which nothing wrote, is gone, so a
+/// snapshot or backup that still has the key doesn't decode (state).
 /// Raft messages carry the same entries and snapshots between members
 /// (protocol). An older node can't decode the new entries, and a newer one
 /// can't decode the removed and renamed ones: it needs both numbers bumped.

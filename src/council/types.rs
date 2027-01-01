@@ -1115,10 +1115,6 @@ pub struct DesiredState {
     pub rollouts: Shared<HashMap<AppId, crate::meat::deploy_types::AppRollouts>>,
     /// GitOps sync state.
     pub gitops_sync_state: Option<crate::lettuce::types::SyncState>,
-    /// Always `None`: nothing writes it since the log entry that did was
-    /// removed (#3403). The coordinator is the Raft leader, and the sync
-    /// state records its name.
-    pub gitops_coordinator: Option<crate::lettuce::types::CoordinatorElection>,
     /// The cluster's GitOps configuration, credentials sealed (#693). Every
     /// leader syncs from this, never from its own `node.toml`.
     #[serde(default)]
@@ -2321,10 +2317,10 @@ mod tests {
                 placements: vec![],
             }}),
             serde_json::json!({"UpdateLayerLocations": {"updates": []}}),
-            serde_json::json!({"GitOpsCoordinatorElection": crate::lettuce::types::CoordinatorElection {
-                node_id: "node-1".into(),
-                reason: crate::lettuce::types::CoordinatorElectionReason::Initial,
-                timestamp: 1,
+            serde_json::json!({"GitOpsCoordinatorElection": {
+                "node_id": "node-1",
+                "reason": "Initial",
+                "timestamp": 1,
             }}),
             serde_json::json!({"RevokeCertificate": crate::sesame::types::CrlEntry {
                 serial: crate::sesame::types::SerialNumber(10),
@@ -2536,6 +2532,22 @@ mod tests {
         assert!(serde_json::from_value::<ReplacesPaused>(replaces).is_ok());
         let replaces = serde_json::json!({"Resume": {"id": "u-0", "surprise": 1}});
         assert!(serde_json::from_value::<ReplacesPaused>(replaces).is_err());
+    }
+
+    /// Nothing wrote `gitops_coordinator`, so a snapshot no longer has it.
+    #[test]
+    fn a_snapshot_has_no_gitops_coordinator() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        let fields = snapshot.as_object_mut().unwrap();
+        assert!(!fields.contains_key("gitops_coordinator"));
+        fields.insert("gitops_coordinator".into(), serde_json::Value::Null);
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `gitops_coordinator`"),
+            "{error}"
+        );
     }
 
     /// Helper to create a minimal AppSpec for tests.
