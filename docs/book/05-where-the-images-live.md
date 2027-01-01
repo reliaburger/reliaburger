@@ -2000,6 +2000,60 @@ A build is held to the same rule. `check_exported_platforms` used to skip a buil
 
 `a_buildah_build_for_one_architecture_lands_as_one_signed_image` does the whole thing with a real Buildah, on Linux. It builds one tag for both platforms, then again without naming any, and checks that the second is a plain image with a signature that verifies, that nothing of the first is left in Buildah's storage, and it prints how long each took. The decisions themselves need no Buildah. `tests/build.rs` runs mock nodes of each architecture, one that won't say and one that's down, and reads what the builder was asked for.
 
+### Whose path is it?
+
+A build's `context` is a path, and for a long time two machines read it. `relish` packed the directory and uploaded it. Then the node checked the request with `validate_build`, and for an absolute path that check asked whether the directory existed. On whose disk? The node's. Send the same build to a cluster on another machine and it was refused, with "build context does not exist", after the context had already arrived ([#3439](https://github.com/reliaburger/reliaburger/issues/3439)).
+
+We never noticed, because a relative path skipped the check and our laptop examples all use one. The bug had a second edge, too. Anyone allowed to build could send a path and learn from the answer whether the node had it.
+
+The type didn't help. `PathBuf` says "this is a path" and nothing about which machine it belongs to, so `spec.context.exists()` compiles happily in either program. So we split the function by who can answer the question. `validate_build` looks only at what a node uses: the destination and the Dockerfile's path inside the context. `check_context` touches the disk, and only `relish` calls it, for every section before it uploads the first:
+
+```rust
+pub fn check_context(context_dir: &Path, dockerfile: &str) -> Result<(), BuildError> {
+    if !context_dir.is_dir() {
+        return Err(BuildError::ContextNotFound { path: context_dir.to_path_buf() });
+    }
+    if !context_dir.join(dockerfile).is_file() {
+        return Err(BuildError::DockerfileNotFound { path: dockerfile.to_string() });
+    }
+    Ok(())
+}
+```
+
+Then the second test failed, in words we hadn't written: `context path ... does not exist`. The config parser's validation had a copy of the same check. That one is worse than it looks, because when a file has jobs as well, every council member validates it for itself, and they all have to reach the same answer. A check that reads the local disk can say yes on one machine and no on the next. A replicated decision may depend on the request and on the replicated state, and on nothing else. We know this one from reading the code: we never made two members disagree. So that copy is gone, and a plain `relish apply` no longer cares whether the context is there.
+
+`a_node_accepts_a_context_that_only_the_client_has` gives the node's check a path that isn't there. `a_missing_context_or_dockerfile_is_refused_before_anything_uploads` gives `relish` a good section followed by a bad one, and checks that the stub registry never heard from it.
+
+### Who can build?
+
+Three nodes, Buildah on one. You send a build to a node that hasn't got it, and it should pass the work on. Chapter 12 does that: each node says in its state reports whether it has Buildah, and the node you asked picks one that does.
+
+Can you see the problem? State reports go to the leader. Ask the leader and the build runs. Ask the third node, and it looks through the reports it has received, which is none, and tells you that no node in this cluster has Buildah. One cluster, one question, two answers ([#3442](https://github.com/reliaburger/reliaburger/issues/3442)).
+
+We found it by reading, so the first job was to see it happen. `a_follower_without_buildah_hands_the_build_to_a_peer_that_has_it` starts a node with two peers, one of which can build. Given the leader's reports it passed. Given a follower's it got the 503.
+
+The cure was already in the building. To pick the platforms, the node asks every other node for its capabilities. So each node now answers one more question there, and `ask_nodes` reads both answers from one collection:
+
+```rust
+#[serde(default)]
+pub buildah: Option<bool>,
+```
+
+Why not a plain `bool`? Because there are three answers. `Some(true)` and `Some(false)` come from a Buildah that replied or wasn't there. `None` means `buildah --version` was still running after three seconds. In Go you'd reach for a `*bool` and hope nobody forgets the nil check. With an `Option` the compiler doesn't let you forget. The probe is two lines:
+
+```rust
+let answer = tokio::time::timeout(deadline, output).await.ok()?;
+Some(answer.is_ok_and(|out| out.status.success()))
+```
+
+`timeout` returns a `Result`, and `.ok()` turns it into an `Option`, with an expired timer as `None`. We've used `?` to hand an error back to the caller. It works on an `Option` too: on `None`, the function returns `None` there and then. `a_hanging_buildah_is_given_up_on` runs it on a script that sleeps for 30 seconds.
+
+Anyone with a token can ask for a node's capabilities, and each request now started a process. So the node keeps its last answer for 15 seconds, which is how long a capability report is valid anyway. The answer sits behind a `tokio::sync::Mutex`, and a request holds the lock while it probes. Ten requests at once therefore start one `buildah`, and nine of them wait for its answer.
+
+The same distinction decides what the error may claim. "No node in this cluster has Buildah" is only true if every node said so. When `node-3` is down or silent, it may be the builder, so the error says that no node *that answered* has Buildah, and names `node-3`.
+
+`find_peer_builders` used to take the whole table of reports to look up one flag. Now it takes the question: `can_build: impl Fn(&str) -> bool`, any function from a node's name to yes or no. The handler passes a closure over the answers, and the unit test passes `|node| node == "builder"`.
+
 ### One command from an edit to a verdict
 
 Change a line of Go, and finding out whether it worked took two commands: `relish build app.toml`, then `relish apply --wait app.toml`. Forget the first and you wait patiently for the old code. An agent does worse. It has to remember the order, parse two answers and decide whose failure it's looking at. `relish apply --build --wait` is both commands in one, with one answer ([#3377](https://github.com/reliaburger/reliaburger/issues/3377)).

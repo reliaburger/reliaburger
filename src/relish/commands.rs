@@ -4398,15 +4398,32 @@ pub(crate) fn context_path(directory: &Path, spec: &crate::config::build::BuildS
     directory.join(&spec.context)
 }
 
+/// Check a build section of a manifest in `directory` on this machine: its
+/// spec, its context and its Dockerfile. The node never sees the last two.
+pub(crate) fn check_section(
+    directory: &Path,
+    spec: &crate::config::build::BuildSpec,
+) -> Result<(), crate::pickle::build::BuildError> {
+    crate::pickle::build::validate_build(spec)?;
+    crate::pickle::build::check_context(&context_path(directory, spec), &spec.dockerfile)
+}
+
 impl BuildRun<'_> {
-    /// Build each section in turn and stop at the first that fails. Each
-    /// image goes into `report` as it's pushed, so after an error the report
-    /// holds the ones that made it. `narrate` hears each step.
+    /// Check every section on this machine, then build each in turn and stop
+    /// at the first that fails. Each image goes into `report` as it's pushed,
+    /// so after an error the report holds the ones that made it. `narrate`
+    /// hears each step.
     pub async fn build_all(
         &self,
         report: &mut BuildReport,
         mut narrate: impl FnMut(&str),
     ) -> Result<(), RelishError> {
+        for (name, spec) in self.builds {
+            check_section(self.directory, spec).map_err(|error| RelishError::InvalidArgument {
+                argument: format!("[build.{name}]"),
+                reason: error.to_string(),
+            })?;
+        }
         for (name, spec) in self.builds {
             narrate(&format!("Building {name}..."));
             let image = self.build_one(name, spec, &mut narrate).await?;
@@ -4421,7 +4438,7 @@ impl BuildRun<'_> {
         spec: &crate::config::build::BuildSpec,
         narrate: &mut impl FnMut(&str),
     ) -> Result<BuiltImage, RelishError> {
-        use crate::pickle::build::{digest_of, execute_build, tar_context, validate_build};
+        use crate::pickle::build::{digest_of, execute_build, tar_context};
 
         let context_path = context_path(self.directory, spec);
         let tar_bytes = tar_context(&context_path).map_err(|e| RelishError::ApiError {
@@ -4437,12 +4454,6 @@ impl BuildRun<'_> {
         self.upload_context(&digest, tar_bytes).await?;
         narrate("  context uploaded to Pickle");
 
-        let unprepared = |e| RelishError::ApiError {
-            status: 0,
-            body: format!("build preparation failed: {e}"),
-        };
-        validate_build(spec).map_err(unprepared)?;
-
         // Submit and poll: builds run async on the builder node —
         // minutes-long buildah runs must not hold an HTTP request open.
         // The wait is bounded (JOB6): a stuck build ends with a
@@ -4454,7 +4465,10 @@ impl BuildRun<'_> {
         // own registry port, which a host forward doesn't change.
         let mut submitted = spec.clone();
         submitted.platform.clone_from(&platforms.platforms);
-        let job = execute_build(&submitted, &digest, None).map_err(unprepared)?;
+        let job = execute_build(&submitted, &digest, None).map_err(|e| RelishError::ApiError {
+            status: 0,
+            body: format!("build preparation failed: {e}"),
+        })?;
         for line in build_plan_lines(&platforms, &job) {
             narrate(&line);
         }

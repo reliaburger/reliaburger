@@ -25,7 +25,7 @@ use super::agent::lease::lease_error;
 use super::agent::untrusted::{DEFAULT_LINE_BYTES_MAX, Origin, Untrusted, carries_untrusted};
 use super::apply_wait::{self, Applied, ApplyWaitData, JobLine, default_namespace};
 use super::client::BunClient;
-use super::commands::{BUILD_WAIT, BuildReport, BuildRun, BuiltImage, context_path};
+use super::commands::{BUILD_WAIT, BuildReport, BuildRun, BuiltImage, check_section, context_path};
 use super::manifest::ManifestSource;
 use super::output::progress;
 use super::{CommandOutcome, OutputFormat, RelishError};
@@ -245,15 +245,8 @@ async fn load(source: &ManifestSource) -> Result<(Config, &Path), RelishError> {
     }
     let directory = path.parent().unwrap_or(Path::new("."));
     for (name, spec) in &config.build {
-        crate::pickle::build::validate_build(spec)
+        check_section(directory, spec)
             .map_err(|error| refused(format!("[build.{name}]: {error}")))?;
-        let context = context_path(directory, spec);
-        if !context.is_dir() {
-            return Err(refused(format!(
-                "[build.{name}]: the context {} isn't a directory",
-                context.display()
-            )));
-        }
     }
     Ok((config, directory))
 }

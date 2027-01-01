@@ -113,7 +113,7 @@ pub struct BuildResult {
 /// Errors from build job execution.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("build context {path:?} does not exist")]
+    #[error("build context {path:?} does not exist or isn't a directory")]
     ContextNotFound { path: PathBuf },
 
     #[error("dockerfile {path:?} not found in context")]
@@ -161,27 +161,32 @@ crate::error_chain::cause_from!(
     BuildError::Io(std::io::Error),
 );
 
-/// Validate a build spec before execution.
+/// Validate what a node uses of a build spec: the destination and the
+/// Dockerfile's path inside the context.
+///
+/// `spec.context` is a path on the client's disk. A node builds from the
+/// uploaded archive, so it mustn't look for that path on its own (#3439);
+/// the client checks it with [`check_context`].
 pub fn validate_build(spec: &BuildSpec) -> Result<PickleDestination, BuildError> {
     let dest = parse_pickle_destination(&spec.destination)?;
     validate_dockerfile_path(&spec.dockerfile)?;
+    Ok(dest)
+}
 
-    if spec.context.is_absolute() && !spec.context.exists() {
+/// Check that `context_dir`, on this machine, is a directory that holds
+/// `dockerfile`. The client calls this before it uploads the context.
+pub fn check_context(context_dir: &Path, dockerfile: &str) -> Result<(), BuildError> {
+    if !context_dir.is_dir() {
         return Err(BuildError::ContextNotFound {
-            path: spec.context.clone(),
+            path: context_dir.to_path_buf(),
         });
     }
-
-    if spec.context.is_absolute() && spec.context.exists() {
-        let dockerfile_path = spec.context.join(&spec.dockerfile);
-        if !dockerfile_path.exists() {
-            return Err(BuildError::DockerfileNotFound {
-                path: spec.dockerfile.clone(),
-            });
-        }
+    if !context_dir.join(dockerfile).is_file() {
+        return Err(BuildError::DockerfileNotFound {
+            path: dockerfile.to_string(),
+        });
     }
-
-    Ok(dest)
+    Ok(())
 }
 
 /// Tar a build context directory into bytes.
@@ -1206,6 +1211,20 @@ mod tests {
         assert!(validate_build(&spec).is_err());
     }
 
+    /// The path is the client's, and a node that looked would fail a build it
+    /// can do, and tell the caller what's on its disk (#3439).
+    #[test]
+    fn a_node_accepts_a_context_that_only_the_client_has() {
+        let node = tempfile::tempdir().unwrap();
+        let mut spec = spec_with_destination("pickle://myapp:v1");
+        // One that isn't on this disk, and one that is but has no Dockerfile.
+        for context in [node.path().join("gone"), node.path().to_path_buf()] {
+            spec.context = context;
+            assert_eq!(validate_build(&spec).unwrap().name, "myapp");
+            execute_build(&spec, "sha256:abc", None).unwrap();
+        }
+    }
+
     // --- tar_context ---
 
     #[test]
@@ -1277,20 +1296,6 @@ mod tests {
         // Defaults to the Pickle registry port (5050), not the Bun API
         // port — see the X1 regression note on DEFAULT_PICKLE_PORT.
         assert!(job.local_tag.contains("5050"));
-    }
-
-    #[test]
-    fn execute_build_rejects_missing_context() {
-        let spec = BuildSpec {
-            context: PathBuf::from("/nonexistent/path/that/does/not/exist"),
-            dockerfile: "Dockerfile".into(),
-            destination: "pickle://app:v1".into(),
-            args: BTreeMap::new(),
-            namespace: None,
-            platform: vec!["linux/amd64".into()],
-        };
-        let err = execute_build(&spec, "sha256:abc", None).unwrap_err();
-        assert!(matches!(err, BuildError::ContextNotFound { .. }));
     }
 
     // --- buildah_build_args ---

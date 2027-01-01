@@ -344,7 +344,7 @@ loopback registry and needs none of this.
 
 ```toml
 [build.api]
-context = "./api"               # relative to this file
+context = "./api"               # relative to this file, or absolute
 dockerfile = "Dockerfile"       # default
 destination = "pickle://api:v1.2.3"
 args = { RUST_VERSION = "1.97" }
@@ -368,13 +368,33 @@ relish apply app.toml --build --wait
 It applies only if every image built
 ([trying a code change](01_deploy-an-app.md#trying-a-code-change---build)).
 
+`context` is a directory on the machine you run `relish` on: relative to the
+file, or an absolute path. Before it uploads anything, `relish` checks that
+every `[build.*]` section's context is a directory and holds its Dockerfile.
+If one doesn't, nothing is built, and the error names the section:
+
+```text
+invalid [build.api]: dockerfile "Dockerfile" not found in context
+```
+
+`relish apply app.toml --build` checks the same things. `relish lint` and a
+plain `relish apply` don't, since they don't need the context. The node builds
+from what was uploaded and never looks at your path, so it can be on another
+machine.
+
 Relish uploads the context to the registry: through the quickstart's registry
 forward (`127.0.0.1:15050`) on a laptop cluster, otherwise at `localhost:5050`,
 so run it on a node or through a forward to one (`--registry-port` names the
 port on this host). A node then builds it with Buildah, which must be installed
-there (the quickstart's VMs and the bare-metal appliance have it). A node without
-Buildah hands the build to one that has it, and with none the build stops
-with `no builder available` and these two ways out. The five-minute tour builds
+there (the quickstart's VMs and the bare-metal appliance have it). It doesn't
+matter which node you ask: one without Buildah asks the others, for up to five
+seconds, and hands the build to one that has it. With none, the build stops
+with `no builder available` and two ways out: build the image elsewhere and
+[push it](#pushing-with-docker-podman-skopeo-or-crane), or add a node with
+Buildah. If a node is down or didn't answer, the error names it, because it may
+be the one that can build; try again once it's back. The API gives the same
+errors, as a 503 from `POST /v1/build`. To see who can build, look at `buildah`
+under each node in `GET /v1/capabilities/cluster`. The five-minute tour builds
 `examples/demo/burger` this way. A build has 15 minutes per stage
 (`[images] build_timeout_secs`) and a 256 MiB context. Refer to the result by
 its bare name, as `api:v1.2.3`, and nodes find it in Pickle. Built images are
