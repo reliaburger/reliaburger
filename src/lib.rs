@@ -22,6 +22,7 @@ pub mod address;
 pub mod appliance;
 pub mod brioche;
 pub mod bun;
+pub mod check;
 pub mod cluster;
 pub mod compatibility;
 pub mod config;
