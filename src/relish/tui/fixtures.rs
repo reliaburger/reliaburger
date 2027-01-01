@@ -78,6 +78,7 @@ impl TestScenario {
             };
             data.desired_apps.push(DesiredAppEvidence {
                 drain_waiting: Vec::new(),
+                force_stopped_on: Vec::new(),
                 moving_copies: Vec::new(),
                 app: name.clone(),
                 namespace: "default".to_string(),

@@ -556,6 +556,12 @@ pub struct DesiredAppEvidence {
     /// one that needs recovery. Neither copy may be removed while it does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moving_copies: Vec<String>,
+    /// The nodes where a forced drain (`relish drain --force`) holds one of
+    /// the app's replicas stopped on the data in its managed volumes. Such
+    /// a node takes one last snapshot of them, as after a `relish stop`
+    /// (#3367); with another replica left, `volume_homes` doesn't name it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_stopped_on: Vec<String>,
     /// The app's current spec failed to roll out on a node (#692): the
     /// leader holds every other node on the previous spec until a different
     /// spec is applied. `None` otherwise.

@@ -4680,6 +4680,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_a_restore_takes_a_stopped_apps_last_snapshot",
+          "binary": "reliaburger",
+          "test": "bun::snapshot_worker::tests::btrfs_a_restore_takes_a_stopped_apps_last_snapshot",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "src/bun/snapshot_worker.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-bun-snapshot_worker-tests-btrfs_sweep_uploads_the_volume_and_not_its_tombstone",
           "binary": "reliaburger",
           "test": "bun::snapshot_worker::tests::btrfs_sweep_uploads_the_volume_and_not_its_tombstone",

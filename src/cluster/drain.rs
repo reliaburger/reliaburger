@@ -159,6 +159,17 @@ pub enum Blocker {
     HostPath,
 }
 
+impl Blocker {
+    /// Whether a replica stopped for this reason leaves data behind on the
+    /// node, so its volumes there deserve a last snapshot (#3367). No
+    /// wildcard arm: a new blocker has to say which it is.
+    pub fn leaves_data(self) -> bool {
+        match self {
+            Blocker::ManagedVolume | Blocker::HostPath => true,
+        }
+    }
+}
+
 impl fmt::Display for Blocker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -1871,6 +1882,49 @@ pub fn forced_stop_count(desired: &crate::council::types::DesiredState, app: &Ap
         .flat_map(|record| &record.forced_stops)
         .filter(|stop| &stop.app == app)
         .count()
+}
+
+/// The nodes where a forced drain holds one of `app`'s replicas stopped on
+/// the data in its managed volumes (#3367), sorted. Neither the app's
+/// placements nor its homes say so while it has a replica elsewhere.
+///
+/// A node whose copy a later move or restore took over isn't one, although
+/// the drain's record still names it: its copy is an old one. A replica that
+/// left and came back without a move (its other home was decommissioned)
+/// looks the same unless the node is still a home of the app, so then the
+/// answer errs towards no.
+pub fn force_stopped_on(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    spec: &AppSpec,
+) -> Vec<String> {
+    if !crate::cluster::orchestrate::has_managed_volume(spec) {
+        return Vec::new();
+    }
+    let homes = crate::cluster::orchestrate::volume_homes(desired, app, spec);
+    let retired = &desired.security_state.crl.retired_nodes;
+    let mut nodes: Vec<String> = desired
+        .drains
+        .iter()
+        .filter(|(node, _)| !retired.contains_key(*node))
+        .filter(|(node, record)| {
+            record
+                .forced_stops
+                .iter()
+                .filter(|stop| &stop.app == app && stop.blocker.leaves_data())
+                .any(|stop| {
+                    let replica = crate::moves::Replica {
+                        app: app.clone(),
+                        ordinal: stop.ordinal,
+                    };
+                    homes.iter().any(|home| &home.0 == *node)
+                        || !crate::moves::handed_on_from(&desired.moves, &replica, node)
+                })
+        })
+        .map(|(node, _)| node.clone())
+        .collect();
+    nodes.sort();
+    nodes
 }
 
 #[cfg(test)]

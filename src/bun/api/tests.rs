@@ -53,6 +53,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
     };
     let evidence = |app: &str, namespace: &str| crate::bun::diagnostics::DesiredAppEvidence {
         drain_waiting: Vec::new(),
+        force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: app.to_string(),
@@ -9967,6 +9968,95 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     assert_eq!(homes(&retired)[0].1, ["node-1".to_string()]);
 }
 
+/// #3367 review: the leader names every node where a forced drain stopped a
+/// replica that keeps its data in a managed volume there. Nothing else in
+/// the row does: with another replica left, its homes are the others'.
+#[test]
+fn council_app_evidence_names_where_a_forced_drain_stopped_a_volume_app() {
+    use crate::cluster::drain::{DrainOptions, DrainOwner, DrainRecord, forced_stops};
+    let stopped_on = |spec: &str,
+                      nodes: &[&str],
+                      change: &dyn Fn(&mut crate::council::types::DesiredState)|
+     -> Vec<String> {
+        let mut desired = crate::council::types::DesiredState::default();
+        let db = crate::meat::types::AppId::new("db", "prod");
+        desired
+            .apps
+            .insert(db.clone(), toml::from_str(spec).unwrap());
+        let mut placed: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(ordinal, node)| crate::meat::types::Placement {
+                node_id: crate::meat::NodeId::new(*node),
+                resources: crate::meat::Resources::new(100, 0, 0),
+                ordinal: ordinal as u32,
+            })
+            .collect();
+        desired.scheduling.insert(db.clone(), placed.clone());
+        let stops = forced_stops(&desired, "node-1", DrainOptions::default());
+        desired.drains.insert(
+            "node-1".into(),
+            DrainRecord {
+                set_by: "alice".into(),
+                owner: DrainOwner::Operator,
+                started_at_unix_secs: 1,
+                timeout_secs: 600,
+                force: true,
+                forced_stops: stops,
+                move_volumes: false,
+            },
+        );
+        placed.retain(|placement| placement.node_id.0 != "node-1");
+        let last = if placed.is_empty() {
+            vec![crate::meat::NodeId::new("node-1")]
+        } else {
+            placed.iter().map(|p| p.node_id.clone()).collect()
+        };
+        desired.last_placed_nodes.insert(db.clone(), last);
+        desired.scheduling.insert(db, placed);
+        change(&mut desired);
+        let row = serde_json::to_value(&council_app_evidence(&desired, None)[0]).unwrap();
+        serde_json::from_value(row["force_stopped_on"].clone()).unwrap_or_default()
+    };
+    let one = "image = \"x:1\"\n[[volumes]]\npath = \"/data\"\n";
+    let two = "image = \"x:1\"\nreplicas = 2\n[[volumes]]\npath = \"/data\"\n";
+    let nothing = |_: &mut crate::council::types::DesiredState| {};
+    assert_eq!(stopped_on(one, &["node-1"], &nothing), ["node-1"]);
+    assert_eq!(stopped_on(two, &["node-1", "node-2"], &nothing), ["node-1"]);
+
+    // A host path is the operator's own directory, which no snapshot takes.
+    let host = "image = \"x:1\"\n[[volumes]]\npath = \"/data\"\nsource = \"/srv/db\"\n";
+    assert!(stopped_on(host, &["node-1"], &nothing).is_empty());
+    // Uncordoned.
+    assert!(stopped_on(one, &["node-1"], &|desired| desired.drains.clear()).is_empty());
+    // Restored onto node-2 while node-1 held it stopped: node-1's copy is an
+    // old one, whatever the drain's record still says.
+    let restored = |desired: &mut crate::council::types::DesiredState| {
+        let db = crate::meat::types::AppId::new("db", "prod");
+        desired
+            .last_placed_nodes
+            .insert(db.clone(), vec![crate::meat::NodeId::new("node-2")]);
+        let record: crate::moves::MoveRecord = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "replica": {"app": db, "ordinal": 0},
+            "source": "node-1",
+            "target": "node-2",
+            "mode": "restore",
+            "epoch": 0,
+            "spec_fingerprint": "",
+            "phase": "completed",
+            "carries_volumes": true,
+            "requested_by": "alice",
+            "cause": {"kind": "operator"},
+            "requested_at_unix_ms": 1,
+            "changed_at_unix_ms": 2,
+        }))
+        .unwrap();
+        desired.moves.records.insert(record.id, record);
+    };
+    assert!(stopped_on(one, &["node-1"], &restored).is_empty());
+}
+
 /// #2835: `ledger` is pinned to node-3, which gossip calls dead. Its
 /// replica may still run there, so the dashboard calls it unknown and
 /// names the node it was last on, as the summary does, not down.
@@ -9974,6 +10064,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
 fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
     let ledger = crate::bun::diagnostics::DesiredAppEvidence {
         drain_waiting: Vec::new(),
+        force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: "ledger".into(),
@@ -10031,6 +10122,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     let desired = vec![
         crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "web".into(),
@@ -10054,6 +10146,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "pending".into(),
@@ -14261,6 +14354,181 @@ async fn a_node_without_a_council_reports_no_rollouts() {
     assert!(rollouts.is_empty());
 }
 
+/// A node whose council member was never initialised or added, as on every
+/// node past the council's size: its state machine is empty for ever, and
+/// only the gossip `directory` knows the leader. Its router takes `token`.
+async fn worker_outside_the_council(
+    token: crate::sesame::types::ApiToken,
+    leader_api: Option<std::net::SocketAddr>,
+) -> (Router, Arc<crate::council::CouncilNode>) {
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    let worker = Arc::new(
+        crate::council::CouncilNode::new(
+            9,
+            crate::council::types::CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(9, InMemoryRaftRouter::new()),
+            MemLogStore::new(),
+            crate::council::state_machine::CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let (commands, _receiver) = mpsc::channel(4);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = vec![token];
+    let app = router(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(worker.clone()),
+        Some(store),
+        Some("internal".into()),
+        None,
+        None,
+        None,
+        1,
+        None,
+    );
+    let leader = leader_api.map(|api| crate::mustard::message::LeaderHint {
+        node_id: crate::meat::NodeId::new("node-1"),
+        term: 1,
+        recovery_epoch: 0,
+        api_address: api,
+        reporting_address: api,
+    });
+    let (_directory, directory) =
+        tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory {
+            leader,
+            ..Default::default()
+        });
+    let app = app.layer(axum::Extension(LeaderDirectory(directory)));
+    (app, worker)
+}
+
+/// A failover of `default/db` from node-1 to node-2, completed.
+fn a_completed_failover() -> crate::moves::MoveRecord {
+    crate::moves::MoveRecord {
+        id: crate::moves::MoveId(7),
+        replica: crate::moves::Replica {
+            app: crate::meat::AppId::new("db", "default"),
+            ordinal: 0,
+        },
+        source: crate::meat::NodeId::new("node-1"),
+        target: crate::meat::NodeId::new("node-2"),
+        mode: crate::moves::MoveMode::Failover,
+        epoch: 1,
+        spec_fingerprint: String::new(),
+        phase: crate::moves::MovePhase::Completed,
+        carries_volumes: true,
+        volumes: vec!["/data".into()],
+        sized_volumes: false,
+        requested_by: "leader".into(),
+        cause: crate::moves::MoveCause::default(),
+        requested_at_unix_ms: 1_000,
+        changed_at_unix_ms: 2_000,
+        imported_bytes: 0,
+        imported_entries: 0,
+        transfer: None,
+        reason: None,
+        stopped_in: None,
+        failover: None,
+        restore: None,
+    }
+}
+
+/// #3367 review: a node outside the council has no moves of its own, so it
+/// answered an empty list, and a restore asked through it saw no failover
+/// and took the old home's stale archive. The listing is the leader's,
+/// whichever node is asked.
+#[tokio::test]
+async fn a_node_outside_the_council_answers_the_leaders_moves() {
+    let marked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&marked);
+    let leader = Router::new().route(
+        "/v1/moves",
+        axum::routing::get(move |headers: HeaderMap| {
+            seen.store(
+                headers.contains_key(DESIRED_APPS_FORWARDED_HEADER)
+                    && headers.contains_key(LEADER_FORWARDED_HEADER),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            async {
+                Json(crate::moves::MoveListing {
+                    moves: vec![a_completed_failover()],
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, leader).await.unwrap() });
+    let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (app, worker) = worker_outside_the_council(reader, Some(address)).await;
+
+    let (status, reply) = send_bounded(app, "GET", "/v1/moves", &key, "", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let listing: crate::moves::MoveListing = serde_json::from_str(&reply).unwrap();
+    assert_eq!(listing.moves, [a_completed_failover()]);
+    assert!(
+        marked.load(std::sync::atomic::Ordering::SeqCst),
+        "the forward carries both forwarded marks"
+    );
+    worker.shutdown().await.unwrap();
+}
+
+/// #3367 review: with no leader to ask, the moves are unknown, which is not
+/// the same as none. Nor does a node answer from its own state a read that
+/// another node sent it as the leader.
+#[tokio::test]
+async fn the_moves_are_a_503_when_no_leader_can_answer() {
+    let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (app, worker) = worker_outside_the_council(reader, None).await;
+    let (status, reply) = send_bounded(app.clone(), "GET", "/v1/moves", &key, "", &[]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    let (status, reply) = send_bounded(
+        app,
+        "GET",
+        "/v1/moves",
+        &key,
+        "",
+        &[(DESIRED_APPS_FORWARDED_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(reply.contains("named the leader but isn't"), "{reply}");
+    worker.shutdown().await.unwrap();
+}
+
+/// A leader answers its moves itself, and a node with no council has none.
+#[tokio::test]
+async fn a_leader_and_a_standalone_node_answer_the_moves_themselves() {
+    let council = seeded_council("moves-listing").await;
+    for council in [Some(council.clone()), None] {
+        let (reader, key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+        let (app, shutdown) = setup_with_auth_leases_events_and_council(
+            vec![reader],
+            None,
+            crate::bun::readiness::ReadinessTracker::new(),
+            crate::bun::capabilities::StaticCapabilities::default(),
+            None,
+            None,
+            council,
+        )
+        .await;
+        let (status, reply) = send_bounded(app, "GET", "/v1/moves", &key, "", &[]).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let listing: crate::moves::MoveListing = serde_json::from_str(&reply).unwrap();
+        assert!(listing.moves.is_empty(), "{reply}");
+        shutdown.cancel();
+    }
+    council.shutdown().await.unwrap();
+}
+
 /// A follower of a stub leader whose API is `leader`, and an admin's key.
 async fn follower_of_a_stub_leader(
     leader: Router,
@@ -15376,6 +15644,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
                         drain_waiting: Vec::new(),
+                        force_stopped_on: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),
@@ -15442,6 +15711,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
                         drain_waiting: Vec::new(),
+                        force_stopped_on: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),

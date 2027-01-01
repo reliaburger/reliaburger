@@ -4534,6 +4534,8 @@ pub fn spawn_placement_reconciler(
     // The agent's `[runtime] stop_confirmation_timeout_secs`, which bounds
     // how long a retirement may take.
     stop_confirmation_timeout: Duration,
+    // Where it records a last snapshot it gave up on (#3367).
+    events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) -> tokio::task::JoinHandle<()> {
     spawn_placement_reconciler_with_io_timeout(
         node_name,
@@ -4549,6 +4551,7 @@ pub fn spawn_placement_reconciler(
         retire_timeout(RECONCILE_IO_TIMEOUT, stop_confirmation_timeout),
         super::deploy_backoff::DeployBackoff::default(),
         stop_confirmation_timeout,
+        events,
     )
 }
 
@@ -4575,6 +4578,7 @@ fn spawn_placement_reconciler_with_io_timeout(
     // being redeployed on every poll.
     mut backoff: super::deploy_backoff::DeployBackoff,
     stop_confirmation_timeout: Duration,
+    events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
@@ -4660,7 +4664,9 @@ fn spawn_placement_reconciler_with_io_timeout(
             io_timeout,
             retire_timeout,
             stop_confirmation_timeout,
+            events: events.as_ref(),
         };
+        let mut last_snapshots = crate::bun::last_snapshot::LastSnapshots::default();
 
         loop {
             tokio::select! {
@@ -4749,6 +4755,13 @@ fn spawn_placement_reconciler_with_io_timeout(
                 ),
                 crate::onion::lease::boot_clock_ns(),
             );
+            // What the snapshot sweep may take: what's placed here, and
+            // what has a standby, which it takes only under the writer
+            // lease (#3367).
+            crate::bun::snapshot_scope::note_placed(
+                &node_name,
+                snapshot_placements(&assignments, crate::moves::writer_lease::standby_protected),
+            );
             // Pull the standby cuts that are due, report the whole ones and
             // prune what the record no longer needs (#2114).
             standby_worker
@@ -4765,7 +4778,13 @@ fn spawn_placement_reconciler_with_io_timeout(
             // deploys: that costs no availability, and a deploy may take
             // minutes (a lease's cleanup bound can't include them).
             if retirer
-                .retire_departed(&mut applied, &leader_url, &assignments, None)
+                .retire_departed(
+                    &mut applied,
+                    &mut last_snapshots,
+                    &leader_url,
+                    &assignments,
+                    None,
+                )
                 .await
                 .is_none()
             {
@@ -4980,6 +4999,16 @@ fn spawn_placement_reconciler_with_io_timeout(
                             if move_guard.admit(&mut fresh).await.is_err() {
                                 continue;
                             }
+                            // An app the leader has moved on isn't this
+                            // node's to snapshot, however long the deploy
+                            // runs (#3367).
+                            crate::bun::snapshot_scope::note_withdrawn(
+                                &node_name,
+                                &snapshot_placements(
+                                    &fresh,
+                                    crate::moves::writer_lease::standby_protected,
+                                ),
+                            );
                             withdrawn.extend(seen.difference(&assigned_keys(&fresh)).cloned());
                             for app in &fresh.apps {
                                 let spec = node_share_spec(app);
@@ -4990,7 +5019,13 @@ fn spawn_placement_reconciler_with_io_timeout(
                             }
                             // A retirement must not wait out a deploy of some other app.
                             let retired = retirer
-                                .retire_departed(&mut applied, &fresh_url, &fresh, Some(&key))
+                                .retire_departed(
+                                    &mut applied,
+                                    &mut last_snapshots,
+                                    &fresh_url,
+                                    &fresh,
+                                    Some(&key),
+                                )
                                 .await;
                             if retired.is_none() {
                                 terminal.abort();
@@ -5351,6 +5386,28 @@ fn writer_lease_placements(
     placed
 }
 
+/// The apps `assignments` places on this node, each marked with whether
+/// it has a standby (`protected`), for the snapshot sweep (#3367).
+fn snapshot_placements(
+    assignments: &NodeAssignments,
+    protected: impl Fn(&AppSpec) -> bool,
+) -> crate::bun::snapshot_scope::PlacedApps {
+    use crate::bun::snapshot_scope::{PlacedApps, Protection};
+    let mut placed = PlacedApps::default();
+    for assignment in &assignments.apps {
+        let protection = if protected(&assignment.spec) {
+            Protection::Standby
+        } else {
+            Protection::Plain
+        };
+        placed.insert(
+            crate::meat::types::AppId::new(&assignment.name, &assignment.namespace),
+            protection,
+        );
+    }
+    placed
+}
+
 /// Why `assignment` can't deploy yet, if it's standby-protected and a
 /// replica of it has no writer lease to start under (#2114).
 fn awaits_writer_lease(
@@ -5383,6 +5440,21 @@ fn assigned_keys(assignments: &NodeAssignments) -> HashSet<(String, String)> {
         .collect()
 }
 
+/// How long the reconciler waits for a stopped app's last snapshot (#3367).
+/// A Btrfs snapshot takes milliseconds once the volume's dirty pages are
+/// written out; a disk that needs longer than this mustn't hold up every
+/// other app's retirement.
+const FINAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Where a stopped app's last snapshot stands after one look at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastSnapshotStep {
+    /// Taken, given up on, or not owed: the node may forget the app.
+    Settled,
+    /// The node keeps the app and looks again later.
+    Unsettled,
+}
+
 /// What one node's placement reconciler needs to retire the placements that
 /// have left the node. It only borrows the reconciler's own values.
 struct Retirer<'a> {
@@ -5398,6 +5470,8 @@ struct Retirer<'a> {
     /// The runtime's stop confirmation timeout, which a sidecar's stop
     /// adds to the deadline.
     stop_confirmation_timeout: Duration,
+    /// Where it records a last snapshot it gave up on (#3367).
+    events: Option<&'a Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 }
 
 impl Retirer<'_> {
@@ -5411,6 +5485,7 @@ impl Retirer<'_> {
     async fn retire_departed(
         &self,
         applied: &mut AppliedMap,
+        last_snapshots: &mut crate::bun::last_snapshot::LastSnapshots,
         leader_url: &str,
         assignments: &NodeAssignments,
         busy: Option<&(String, String)>,
@@ -5418,9 +5493,16 @@ impl Retirer<'_> {
         let seen = assigned_keys(assignments);
         // The leader retains owners across rescheduling and local journal
         // loss. Its instructions therefore supplement our local inventory.
+        let id = |key: &(String, String)| crate::meat::types::AppId::new(&key.0, &key.1);
+        for key in &seen {
+            last_snapshots.forget(&id(key));
+        }
+        // One that has stopped and waits to be snapshotted isn't stopped
+        // again meanwhile.
         let mut removed: BTreeMap<_, Vec<LeaseRetirement>> = applied
             .keys()
             .filter(|key| !seen.contains(*key) && Some(*key) != busy)
+            .filter(|key| !last_snapshots.waits(&id(key)))
             .map(|key| (key.clone(), Vec::new()))
             .collect();
         for retirement in &assignments.retirements {
@@ -5497,6 +5579,19 @@ impl Retirer<'_> {
             let key = (name, namespace);
             match retired {
                 Ok(Ok(Ok(()))) => {
+                    // Before the checkpoint forgets the app: a Bun that
+                    // restarts here still owns it, retires it again and
+                    // comes back to this. A test lease's resources go with
+                    // the lease, so they leave nothing to keep.
+                    if confirmations.is_empty()
+                        && self
+                            .final_snapshot(leader_url, &id(&key), last_snapshots)
+                            .await?
+                            == LastSnapshotStep::Unsettled
+                    {
+                        forget_convergence(applied, key, self.checkpoint_path).await;
+                        continue;
+                    }
                     let mut next = applied.clone();
                     next.remove(&key);
                     if let Err(error) = persist_placements(self.checkpoint_path, &next).await {
@@ -5534,6 +5629,140 @@ impl Retirer<'_> {
                 }
             }
         }
+    }
+
+    /// Take the last snapshot of an app whose replica has just stopped here,
+    /// if it was stopped in place (#3367): what it wrote since the sweep
+    /// before is on no other disk. The leader's own record says why it left
+    /// ([`last_snapshot`](crate::bun::snapshot_scope::last_snapshot)), and is
+    /// asked before every try. Nothing to do on a node with no snapshot
+    /// schedule, or for an app with no volume here. Returns `None` if
+    /// shutdown interrupted it.
+    async fn final_snapshot(
+        &self,
+        leader_url: &str,
+        app: &crate::meat::types::AppId,
+        last_snapshots: &mut crate::bun::last_snapshot::LastSnapshots,
+    ) -> Option<LastSnapshotStep> {
+        use crate::bun::last_snapshot::Attempt;
+        use crate::bun::snapshot_scope::LastSnapshot;
+        let Some(snapshots) = crate::bun::last_snapshot::final_snapshots(self.node_name) else {
+            return Some(LastSnapshotStep::Settled);
+        };
+        if !snapshots.has_volumes(app).await {
+            last_snapshots.forget(app);
+            return Some(LastSnapshotStep::Settled);
+        }
+        let apps = match self.desired_apps(leader_url).await? {
+            Ok(apps) => apps,
+            Err(error) => {
+                crate::diag!(
+                    "orchestrator: {app} has stopped, but the leader can't say yet whether it \
+                     needs a last snapshot; will ask again: {error}"
+                );
+                return Some(LastSnapshotStep::Unsettled);
+            }
+        };
+        match crate::bun::snapshot_scope::last_snapshot(&apps, self.node_name, app) {
+            LastSnapshot::NotDue => {
+                last_snapshots.forget(app);
+                return Some(LastSnapshotStep::Settled);
+            }
+            LastSnapshot::AfterMove => {
+                if last_snapshots.hold(&snapshots, app) {
+                    crate::diag!(
+                        "orchestrator: {app} has stopped here for a move; it leaves a last \
+                         snapshot only if the move is cancelled and the app stays stopped"
+                    );
+                }
+                return Some(LastSnapshotStep::Unsettled);
+            }
+            LastSnapshot::Due => {}
+        }
+        let attempt = tokio::select! {
+            _ = self.shutdown.cancelled() => return None,
+            attempt = last_snapshots.attempt(&snapshots, app, FINAL_SNAPSHOT_TIMEOUT) => attempt,
+        };
+        match attempt {
+            Attempt::Done => Some(LastSnapshotStep::Settled),
+            Attempt::Again(error) => {
+                crate::diag!(
+                    "orchestrator: the last snapshot of {app} failed, will retry: {error}"
+                );
+                Some(LastSnapshotStep::Unsettled)
+            }
+            Attempt::GaveUp(error) => {
+                self.record_failed_last_snapshot(app, &error).await;
+                Some(LastSnapshotStep::Settled)
+            }
+        }
+    }
+
+    /// The leader's desired apps, or why there's no answer. Returns `None`
+    /// if shutdown interrupted it.
+    async fn desired_apps(
+        &self,
+        leader_url: &str,
+    ) -> Option<Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String>> {
+        let mut request = self
+            .cluster_http
+            .client()
+            .get(format!("{leader_url}/v1/diagnostics/apps"));
+        if let Some(token) = self.service_token {
+            request = request.bearer_auth(token);
+        }
+        let answer = async {
+            request
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Vec<crate::bun::diagnostics::DesiredAppEvidence>>()
+                .await
+        };
+        let answered = tokio::select! {
+            _ = self.shutdown.cancelled() => return None,
+            answered = tokio::time::timeout(self.io_timeout, answer) => answered,
+        };
+        Some(match answered {
+            Ok(Ok(apps)) => Ok(apps),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("the leader didn't answer in time".to_string()),
+        })
+    }
+
+    /// Say that `app` stopped here and its last snapshot can't be taken: an
+    /// event, which `relish wtf` turns into a warning.
+    async fn record_failed_last_snapshot(&self, app: &crate::meat::types::AppId, error: &str) {
+        let tries = crate::bun::last_snapshot::LAST_SNAPSHOT_TRIES;
+        let message = format!(
+            "{app} stopped on {}, and its last snapshot failed {tries} times: {error}",
+            self.node_name
+        );
+        crate::diag!("orchestrator: {message}");
+        let Some(events) = self.events else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        events.write().await.record_with_details(
+            now,
+            crate::bun::events::EventKind::Stop,
+            crate::bun::events::EventSeverity::Warning,
+            Some(app.name.clone()),
+            Some(app.namespace.clone()),
+            Some(self.node_name.to_string()),
+            message,
+            BTreeMap::from([
+                (
+                    crate::bun::last_snapshot::EVENT_DETAIL.to_string(),
+                    "failed".to_string(),
+                ),
+                ("error".to_string(), error.to_string()),
+                ("tries".to_string(), tries.to_string()),
+            ]),
+        );
     }
 
     /// Tell the leader this node has confirmed one lease retirement. A lost
@@ -5855,6 +6084,17 @@ mod tests {
         retire_timeout: Duration,
         backoff: crate::cluster::deploy_backoff::DeployBackoff,
     ) -> tokio::task::JoinHandle<()> {
+        reconciler_with_events(address, directory, commands, retire_timeout, backoff, None)
+    }
+
+    fn reconciler_with_events(
+        address: std::net::SocketAddr,
+        directory: &std::path::Path,
+        commands: mpsc::Sender<AgentCommand>,
+        retire_timeout: Duration,
+        backoff: crate::cluster::deploy_backoff::DeployBackoff,
+        events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+    ) -> tokio::task::JoinHandle<()> {
         let (_, metrics_rx) = watch::channel(openraft::RaftMetrics::new_initial(1));
         let (_, directory_rx) = watch::channel(crate::mustard::directory::NodeDirectory {
             leader: Some(crate::mustard::message::LeaderHint {
@@ -5884,6 +6124,7 @@ mod tests {
             retire_timeout,
             backoff,
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            events,
         )
     }
 
@@ -6299,6 +6540,9 @@ mod tests {
         rollout_failures: Arc<std::sync::atomic::AtomicUsize>,
         /// Every move report a node posted (#657).
         move_reports: Arc<std::sync::Mutex<Vec<crate::moves::node::MoveReport>>>,
+        /// The desired apps it answers; a 503 while `None`.
+        desired_apps:
+            Arc<std::sync::Mutex<Option<Vec<crate::bun::diagnostics::DesiredAppEvidence>>>>,
         address: std::net::SocketAddr,
         server: tokio::task::JoinHandle<()>,
     }
@@ -6315,7 +6559,19 @@ mod tests {
             let polled = polls.clone();
             let move_reports = Arc::new(std::sync::Mutex::new(Vec::new()));
             let moved = move_reports.clone();
+            let desired_apps = Arc::new(std::sync::Mutex::new(None));
+            let desired = desired_apps.clone();
             let router = axum::Router::new()
+                .route(
+                    "/v1/diagnostics/apps",
+                    axum::routing::get(move || {
+                        let rows: Option<Vec<_>> = desired.lock().unwrap().clone();
+                        async move {
+                            rows.map(axum::Json)
+                                .ok_or(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                        }
+                    }),
+                )
                 .route(
                     "/v1/moves/report",
                     axum::routing::post(
@@ -6356,6 +6612,7 @@ mod tests {
                 polls,
                 rollout_failures,
                 move_reports,
+                desired_apps,
                 address,
                 server,
             }
@@ -6479,6 +6736,621 @@ mod tests {
             std::collections::BTreeMap::from([(replica(0), 0), (replica(2), 5)])
         );
         assert!(writer_lease_placements(&assignments, |_| false).is_empty());
+    }
+
+    /// #3367: the snapshot sweep takes what the leader places here, and
+    /// knows which of it has a standby, so it takes those only under the
+    /// writer lease.
+    #[test]
+    fn the_snapshot_sweep_sees_every_app_placed_here_and_which_has_a_standby() {
+        use crate::bun::snapshot_scope::Protection;
+        let db = assigned("db", "default", "[app.db]\nimage = 'postgres:17'");
+        let web = assigned("web", "shop", "[app.web]\nimage = 'nginx'");
+        let assignments = NodeAssignments {
+            apps: vec![db, web],
+            ..Default::default()
+        };
+        let only_db = |spec: &AppSpec| spec.image.as_deref() == Some("postgres:17");
+        let placed = snapshot_placements(&assignments, only_db);
+        let app = crate::meat::types::AppId::new;
+        assert_eq!(
+            placed.protection(&app("db", "default")),
+            Some(Protection::Standby)
+        );
+        assert_eq!(
+            placed.protection(&app("web", "shop")),
+            Some(Protection::Plain)
+        );
+        assert_eq!(placed.protection(&app("web", "default")), None);
+    }
+
+    /// The snapshot scope's record for the test reconciler's node, once
+    /// `wanted` holds of it.
+    async fn snapshot_placement(
+        wanted: impl Fn(&crate::bun::snapshot_scope::PlacedApps) -> bool,
+    ) -> crate::bun::snapshot_scope::PlacedApps {
+        loop {
+            if let Some(placed) = crate::bun::snapshot_scope::placed_on("worker")
+                && wanted(&placed)
+            {
+                return placed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    const PROTECTED_DB: &str = "[app.db]\nimage = 'postgres:17'\n[[app.db.volumes]]\n\
+         path = '/data'\n[app.db.standby]\nmax_loss = '5m'";
+
+    /// #3367 review: the snapshot sweep reads what the reconciler records,
+    /// so a reconciler that stopped recording it would end every scheduled
+    /// snapshot in the cluster. One placement poll is enough to know what's
+    /// here, and which of it has a standby.
+    #[tokio::test]
+    async fn a_placement_poll_tells_the_snapshot_sweep_what_is_placed_here() {
+        use crate::bun::snapshot_scope::{PlacedApps, Protection};
+        use crate::meat::types::AppId;
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![
+                assigned("db", "default", PROTECTED_DB),
+                assigned("web", "shop", "[app.web]\nimage = 'nginx'"),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let root = crate::process_scratch::ScratchDir::new();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let mut wanted = PlacedApps::default();
+        wanted.insert(AppId::new("db", "default"), Protection::Standby);
+        wanted.insert(AppId::new("web", "shop"), Protection::Plain);
+        let recorded = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            tokio::select! {
+                placed = snapshot_placement(|placed| *placed == wanted) => placed,
+                () = async {
+                    let mut unanswered = Vec::new();
+                    while let Some(command) = received.recv().await {
+                        unanswered.extend(answer_housekeeping(command));
+                    }
+                    std::future::pending().await
+                } => unreachable!("the pending future never ends"),
+            }
+        })
+        .await;
+        reconciler.abort();
+        let _ = reconciler.await;
+        assert_eq!(recorded.expect("the poll was never recorded"), wanted);
+    }
+
+    /// What a node did about `db`, which its checkpoint says it owns and the
+    /// leader no longer places on it.
+    struct Departure {
+        /// The last snapshots it tried.
+        last_snapshots: usize,
+        /// Whether it tried one before the replica's stop was confirmed.
+        before_the_stop: bool,
+        /// Whether it still owned `db` while the leader couldn't say why.
+        owned_meanwhile: bool,
+        /// Whether it owned `db` at the end.
+        owned: bool,
+    }
+
+    /// Run a node that has just started and owns `db`, from a checkpoint a
+    /// Bun before it wrote, until the leader has answered `desired` for
+    /// several cycles. At first the leader answers 503.
+    async fn departure(desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>) -> Departure {
+        departure_after(None, desired).await
+    }
+
+    /// [`departure`], with what the leader answers at first.
+    async fn departure_after(
+        first: Option<Vec<crate::bun::diagnostics::DesiredAppEvidence>>,
+        desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
+    ) -> Departure {
+        use std::sync::atomic::Ordering::SeqCst;
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        *leader.desired_apps.lock().unwrap() = first;
+        let root = crate::process_scratch::ScratchDir::new();
+        let volumes = crate::process_scratch::ScratchDir::new();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+            .unwrap();
+        let mut taken = crate::bun::last_snapshot::FinalSnapshots::register_with(
+            "worker",
+            volumes.path().to_path_buf(),
+            Arc::new(|dir, app, volume, now| {
+                crate::grill::snapshot::SnapshotManager::new(dir)
+                    .create(&app.namespace, &app.name, volume, None, now)
+                    .map(|_| ())
+            }),
+            Duration::from_millis(50),
+        );
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("db".to_string(), "default".to_string());
+        crate::cluster::applied::save(
+            &checkpoint,
+            &[(key.clone(), AssignmentState::Pending)]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let owned = || {
+            crate::cluster::applied::load(&checkpoint)
+                .unwrap()
+                .contains_key(&key)
+        };
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let mut departure = Departure {
+            last_snapshots: 0,
+            before_the_stop: false,
+            owned_meanwhile: false,
+            owned: true,
+        };
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            let mut answered_at = None;
+            let mut stopped_at = None;
+            loop {
+                let polls = leader.polls.load(SeqCst);
+                if answered_at.is_some_and(|at| polls > at + 4) {
+                    return;
+                }
+                if answered_at.is_none() && stopped_at.is_some_and(|at| polls > at + 2) {
+                    departure.owned_meanwhile = owned();
+                    *leader.desired_apps.lock().unwrap() = Some(desired.clone());
+                    answered_at = Some(polls);
+                }
+                tokio::select! {
+                    command = received.recv() => match answer_housekeeping(command.unwrap()) {
+                        Some(AgentCommand::Retire { response, .. }) => {
+                            stopped_at.get_or_insert(polls);
+                            let _ = response.send(Ok(()));
+                        }
+                        Some(other) => drop(other),
+                        None => {}
+                    },
+                    Some(report) = taken.recv() => {
+                        // A plain directory can't be snapshotted, so the try
+                        // shows as an error.
+                        departure.last_snapshots += report.created + report.errors.len();
+                        departure.before_the_stop |= stopped_at.is_none();
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the reconciler stopped polling");
+        reconciler.abort();
+        let _ = reconciler.await;
+        departure.owned = owned();
+        departure
+    }
+
+    /// #3367: an app stopped at home leaves exactly one last snapshot, taken
+    /// after its replica has stopped. Bun restarted in between here, and the
+    /// leader was out of reach at first: the checkpoint keeps the app until
+    /// the snapshot has been taken, so neither loses it.
+    #[tokio::test]
+    async fn a_stopped_app_leaves_one_last_snapshot_after_its_replica_has_stopped() {
+        let stopped = crate::bun::snapshot_worker::tests::stopped_app("db", "worker");
+        let departure = departure(vec![stopped]).await;
+        assert!(departure.owned_meanwhile, "db was forgotten unsnapshotted");
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.before_the_stop);
+        assert!(!departure.owned, "db is settled once its snapshot is taken");
+    }
+
+    /// #3367: a home that was cut off comes back to find the app failed over
+    /// and then stopped on its new home. Its own copy is stale, so it
+    /// archives nothing.
+    #[tokio::test]
+    async fn an_app_stopped_on_another_home_leaves_no_last_snapshot_here() {
+        let stopped = crate::bun::snapshot_worker::tests::stopped_app("db", "elsewhere");
+        let departure = departure(vec![stopped]).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// #3367: nobody can say any more where a deleted app lived last, so it
+    /// leaves no last snapshot; and it doesn't stay owned for want of one.
+    #[tokio::test]
+    async fn a_deleted_app_leaves_no_last_snapshot() {
+        let departure = departure(Vec::new()).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// The council's state once `db`, a volume app with a replica on each of
+    /// `nodes`, has had `worker` drained by force and the pass after it has
+    /// been committed.
+    fn worker_drained_by_force(nodes: &[&str]) -> DesiredState {
+        let db = AppId::new("db", "default");
+        let mut desired = DesiredState::default();
+        let mut spec = app_with_volume(100);
+        spec.replicas = Replicas::Fixed(nodes.len() as u32);
+        desired.apps.insert(db.clone(), spec);
+        desired.scheduling.insert(db.clone(), placed_on(nodes));
+        desired.last_placed_nodes.insert(
+            db.clone(),
+            nodes.iter().map(|node| NodeId::new(*node)).collect(),
+        );
+        drain_node(&mut desired, "worker", true);
+        commit_pass(&mut desired);
+        let left: Vec<&str> = desired.scheduling[&db]
+            .iter()
+            .map(|placement| placement.node_id.0.as_str())
+            .collect();
+        let others: Vec<&str> = nodes.iter().copied().filter(|n| *n != "worker").collect();
+        assert_eq!(left, others, "the pass drops only the forced replica");
+        desired
+    }
+
+    /// Run the scheduler's pass over `desired` on two nodes and commit it as
+    /// the council does.
+    fn commit_pass(desired: &mut DesiredState) {
+        let mut cache = ClusterStateCache::new();
+        for node in ["worker", "n2"] {
+            cache.set_node(sched_node(node, 4000, BTreeMap::new()));
+        }
+        for decision in plan_with_cordons(&mut cache, desired, &["worker", "n2"]) {
+            if !decision.placements.is_empty() {
+                desired.last_placed_nodes.insert(
+                    decision.app_id.clone(),
+                    decision
+                        .placements
+                        .iter()
+                        .map(|placement| placement.node_id.clone())
+                        .collect(),
+                );
+            }
+            desired
+                .scheduling
+                .insert(decision.app_id, decision.placements);
+        }
+    }
+
+    fn leaders_rows(desired: &DesiredState) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
+        crate::bun::api::council_app_evidence(desired, None)
+    }
+
+    /// #3367 review: a forced drain stops a volume app where it is, as
+    /// `relish stop` does, so what it wrote since the last sweep needs a
+    /// last snapshot just as much. Bun restarted between the stop and the
+    /// snapshot here (see [`departure`]), and still takes exactly one.
+    #[tokio::test]
+    async fn a_forced_drain_of_a_one_replica_app_leaves_one_last_snapshot() {
+        let departure = departure(leaders_rows(&worker_drained_by_force(&["worker"]))).await;
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.before_the_stop);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: with a replica left on another node, the app's
+    /// placements and homes name only that node, so the leader has to say
+    /// that this one holds a replica the drain stopped.
+    #[tokio::test]
+    async fn a_forced_drain_of_one_of_two_replicas_leaves_one_last_snapshot() {
+        let desired = worker_drained_by_force(&["worker", "n2"]);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.before_the_stop);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: a cold move stops its source's replica, and then the
+    /// drain is forced, which cancels the move and leaves the data here. The
+    /// node waits for the move to end one way or the other before it decides.
+    #[tokio::test]
+    async fn a_replica_stopped_for_a_move_the_drain_then_cancelled_leaves_one_last_snapshot() {
+        let mut moving = leaders_rows(&worker_drained_by_force(&["worker"]));
+        let forced = moving.clone();
+        let mut moving_row = serde_json::to_value(&moving[0]).unwrap();
+        moving_row
+            .as_object_mut()
+            .unwrap()
+            .remove("force_stopped_on");
+        moving_row["moving_copies"] = serde_json::json!(["n2", "worker"]);
+        moving[0] = serde_json::from_value(moving_row).unwrap();
+        let departure = departure_after(Some(moving), forced).await;
+        assert!(departure.owned_meanwhile, "db was forgotten mid-move");
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: a completed `--move-volumes` move takes the app's data
+    /// with it, and the copy left here is an old one.
+    #[tokio::test]
+    async fn an_app_a_drain_moved_with_its_volumes_leaves_no_last_snapshot() {
+        let mut desired = worker_drained_by_force(&["worker"]);
+        drain_node(&mut desired, "worker", false);
+        let db = AppId::new("db", "default");
+        desired.scheduling.insert(db.clone(), placed_on(&["n2"]));
+        desired
+            .last_placed_nodes
+            .insert(db, vec![NodeId::new("n2")]);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: an app with no managed volume moves off by an ordinary
+    /// drain. A volume of its name still here is from an older spec.
+    #[tokio::test]
+    async fn an_app_an_ordinary_drain_moved_leaves_no_last_snapshot() {
+        let db = AppId::new("db", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), app_spec(100, 1));
+        desired.scheduling.insert(db.clone(), placed_on(&["n2"]));
+        desired
+            .last_placed_nodes
+            .insert(db, vec![NodeId::new("n2")]);
+        drain_node(&mut desired, "worker", false);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: the node is uncordoned before it has asked. The app is
+    /// coming back here, where the schedule takes it again, so there's no
+    /// last snapshot, and it's free to start.
+    #[tokio::test]
+    async fn an_uncordon_before_the_last_snapshot_leaves_none() {
+        let mut desired = worker_drained_by_force(&["worker"]);
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("worker", crate::cluster::cordon::CordonReason::Drain);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+        commit_pass(&mut desired);
+        assert_eq!(
+            desired.scheduling[&AppId::new("db", "default")],
+            placed_on(&["worker"])
+        );
+    }
+
+    /// What changes for `db` once its last snapshot has failed for the first
+    /// time.
+    #[derive(Clone, Copy, PartialEq)]
+    enum ThenDb {
+        StaysStopped,
+        StartsHereAgain,
+        IsRestoredElsewhere,
+    }
+
+    /// How a node got on with a last snapshot that fails.
+    struct FailedSnapshots {
+        /// How many times it tried.
+        tries: usize,
+        /// Whether it still owned `db` after the first failure.
+        owned_meanwhile: bool,
+        /// Whether it owned `db` at the end.
+        owned: bool,
+        /// The warnings it recorded.
+        warnings: Vec<crate::bun::events::ClusterEvent>,
+    }
+
+    /// Run a node that owns `db`, which `relish stop` has stopped, and whose
+    /// disk is full for the first `failures` last snapshots, until `db` is
+    /// settled and some cycles more.
+    async fn failed_last_snapshots(failures: usize, then: ThenDb) -> FailedSnapshots {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let row = crate::bun::snapshot_worker::tests::stopped_app;
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        *leader.desired_apps.lock().unwrap() = Some(vec![row("db", "worker")]);
+        let root = crate::process_scratch::ScratchDir::new();
+        let volumes = crate::process_scratch::ScratchDir::new();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+            .unwrap();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let _reports = crate::bun::last_snapshot::FinalSnapshots::register_with(
+            "worker",
+            volumes.path().to_path_buf(),
+            Arc::new(move |_, _, _, _| {
+                if counted.fetch_add(1, SeqCst) < failures {
+                    return Err(crate::grill::snapshot::SnapshotError::Btrfs(
+                        "No space left on device".into(),
+                    ));
+                }
+                Ok(())
+            }),
+            Duration::from_millis(50),
+        );
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("db".to_string(), "default".to_string());
+        let owns = AppliedMap::from([(key.clone(), AssignmentState::Pending)]);
+        crate::cluster::applied::save(&checkpoint, &owns).unwrap();
+        let owned = || {
+            crate::cluster::applied::load(&checkpoint)
+                .unwrap()
+                .contains_key(&key)
+        };
+        let events = Arc::new(tokio::sync::RwLock::new(
+            crate::bun::events::EventStore::new(),
+        ));
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_with_events(
+            leader.address,
+            root.path(),
+            commands,
+            Duration::from_secs(2),
+            crate::cluster::deploy_backoff::DeployBackoff::default(),
+            Some(events.clone()),
+        );
+        let mut owned_meanwhile = false;
+        let mut deploying = None;
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            let mut changed = false;
+            let mut settled_at = None;
+            loop {
+                let polls = leader.polls.load(SeqCst);
+                if tries.load(SeqCst) > 0 && !changed {
+                    changed = true;
+                    match then {
+                        ThenDb::StaysStopped => {}
+                        ThenDb::StartsHereAgain => leader.assign(NodeAssignments {
+                            apps: vec![assigned("db", "default", "[app.db]\nimage = 'db:v1'")],
+                            ..Default::default()
+                        }),
+                        ThenDb::IsRestoredElsewhere => {
+                            *leader.desired_apps.lock().unwrap() = Some(vec![row("db", "n2")]);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    owned_meanwhile = owned();
+                }
+                if settled_at.is_none() && changed && (!owned() || deploying.is_some()) {
+                    settled_at = Some(polls);
+                }
+                if settled_at.is_some_and(|at| polls > at + 3 || deploying.is_some()) {
+                    return;
+                }
+                tokio::select! {
+                    command = received.recv() => match answer_housekeeping(command.unwrap()) {
+                        Some(AgentCommand::Retire { response, .. }) => {
+                            let _ = response.send(Ok(()));
+                        }
+                        Some(AgentCommand::AdoptedPlacementMatches { response, .. }) => {
+                            let _ = response.send(false);
+                        }
+                        // Held open: the deploy doesn't end during the test.
+                        Some(AgentCommand::Deploy { events, .. }) => deploying = Some(events),
+                        _ => {}
+                    },
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await
+        .expect("db was never settled");
+        if deploying.is_some() {
+            // Long past the next try's time.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        reconciler.abort();
+        let _ = reconciler.await;
+        FailedSnapshots {
+            tries: tries.load(SeqCst),
+            owned_meanwhile,
+            owned: owned(),
+            warnings: events.read().await.recent(
+                100,
+                None,
+                Some(crate::bun::events::EventSeverity::Warning),
+            ),
+        }
+    }
+
+    /// #3367 review: a last snapshot that fails is tried again, since no
+    /// later sweep takes a stopped app. One that works ends it.
+    #[tokio::test]
+    async fn a_last_snapshot_that_failed_is_tried_again_until_it_works() {
+        let run = failed_last_snapshots(2, ThenDb::StaysStopped).await;
+        assert_eq!(run.tries, 3);
+        assert!(run.owned_meanwhile, "db was forgotten unsnapshotted");
+        assert!(!run.owned);
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+    }
+
+    /// #3367 review: a disk that stays full doesn't keep the node trying for
+    /// ever, and the operator hears of it.
+    #[tokio::test]
+    async fn a_last_snapshot_that_keeps_failing_is_given_up_with_an_event() {
+        let run = failed_last_snapshots(usize::MAX, ThenDb::StaysStopped).await;
+        assert_eq!(
+            run.tries,
+            crate::bun::last_snapshot::LAST_SNAPSHOT_TRIES as usize
+        );
+        assert!(!run.owned);
+        let [warning] = run.warnings.as_slice() else {
+            panic!("{:?}", run.warnings);
+        };
+        assert_eq!(warning.app.as_deref(), Some("db"));
+        assert_eq!(warning.namespace.as_deref(), Some("default"));
+        assert_eq!(warning.node.as_deref(), Some("worker"));
+        assert_eq!(warning.details["last_snapshot"], "failed");
+        assert!(warning.message.contains("No space left"), "{warning:?}");
+    }
+
+    /// #3367 review: once the app runs again its schedule takes it, and a
+    /// try would snapshot a running app as its last word.
+    #[tokio::test]
+    async fn a_failed_last_snapshot_is_not_tried_again_once_the_app_has_started() {
+        let run = failed_last_snapshots(usize::MAX, ThenDb::StartsHereAgain).await;
+        assert_eq!(run.tries, 1);
+        assert!(run.owned, "db is this node's to run");
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+    }
+
+    /// #3367 review: once the app's home has changed, the copy here is an
+    /// old one.
+    #[tokio::test]
+    async fn a_failed_last_snapshot_is_not_tried_again_once_the_home_has_changed() {
+        let run = failed_last_snapshots(usize::MAX, ThenDb::IsRestoredElsewhere).await;
+        assert_eq!(run.tries, 1);
+        assert!(!run.owned);
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+    }
+
+    /// #3367 review: while `api`'s deploy runs, the leader moves `db` on and
+    /// a move brings `cache` here. The sweep must stop taking `db` at once,
+    /// not when the deploy ends, and mustn't take `cache` yet: its copy
+    /// isn't switched in until the next cycle.
+    #[tokio::test]
+    async fn an_app_moved_on_during_a_long_deploy_is_no_longer_snapshotted_here() {
+        use crate::meat::types::AppId;
+        let api = || assigned("api", "default", "[app.api]\nimage = 'api:v1'");
+        let db = AppId::new("db", "default");
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![
+                api(),
+                assigned("db", "default", "[app.db]\nimage = 'db:v1'"),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let root = crate::process_scratch::ScratchDir::new();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let outcome = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            // Held open: api's deploy never ends during the test.
+            let mut deploying = None;
+            loop {
+                tokio::select! {
+                    command = received.recv() => match answer_housekeeping(command.unwrap()) {
+                        Some(AgentCommand::AdoptedPlacementMatches { response, .. }) => {
+                            let _ = response.send(false);
+                        }
+                        Some(AgentCommand::Deploy { config, events }) => {
+                            assert_eq!(deployed_app(&config), "api");
+                            let placed = crate::bun::snapshot_scope::placed_on("worker").unwrap();
+                            assert!(placed.protection(&db).is_some(), "{placed:?}");
+                            deploying = Some(events);
+                            leader.assign(NodeAssignments {
+                                apps: vec![
+                                    api(),
+                                    assigned("cache", "default", "[app.cache]\nimage = 'c:v1'"),
+                                ],
+                                ..Default::default()
+                            });
+                        }
+                        _ => {}
+                    },
+                    placed = snapshot_placement(|placed| placed.protection(&db).is_none()),
+                        if deploying.is_some() => return placed,
+                }
+            }
+        })
+        .await;
+        reconciler.abort();
+        let _ = reconciler.await;
+        let placed = outcome.expect("db was still snapshotted here during api's deploy");
+        assert!(placed.protection(&AppId::new("api", "default")).is_some());
+        assert!(placed.protection(&AppId::new("cache", "default")).is_none());
     }
 
     /// #2114: a protected app deploys only once every replica placed here
@@ -8151,6 +9023,7 @@ command = ["false"]
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         // Watch two more polls after the first deploy: the next poll of the
         // old code redeployed, and the backoff holds off for a minute. The
@@ -8267,6 +9140,7 @@ image = "busybox:latest"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         let running = crate::bun::agent::InstanceStatus {
             id: "default__writer-0".into(),
@@ -8415,6 +9289,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         let (observed, events) = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
@@ -8460,6 +9335,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         // Model a lost cleanup reply before allowing confirmed retirement.
         for attempt in 0..2 {
@@ -8530,6 +9406,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             let mut polls = 0;
@@ -8575,6 +9452,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(2100), received.recv())
@@ -11275,6 +12153,7 @@ image = "web:v1"
         let kept = homes[0].clone();
         let evidence = crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "default".into(),

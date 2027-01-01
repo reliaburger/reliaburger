@@ -792,6 +792,7 @@ means, the numbers that decide it and the line of code that does (see
 | `policy-audit` | warning | A committed app or job breaks an audit policy |
 | `crashloop` | critical | An app restarted 3 times in 15 minutes |
 | `orphaned-workload-refused` | critical | A host app's process owner died and Bun refused to stop its workload, which runs unsupervised; the finding names the node, the reason and the process group to kill by hand |
+| `last-snapshot-failed` | warning | An app stopped on a node, and the node couldn't take the last snapshot of its volumes: what it wrote since the scheduled snapshot before is on that disk alone |
 | `no-backends` | critical | A service has no healthy backend |
 | `never-ready` | warning | A node gave an instance up: it never passed its health check within its `startup_timeout` |
 | `health-flapping` | warning | An instance was withdrawn 4 times in an hour without a restart, so its traffic comes and goes |

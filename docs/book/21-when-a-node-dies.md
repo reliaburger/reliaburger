@@ -2320,6 +2320,297 @@ command you ran. And because `relish` now reads the spec first, an app that
 isn't applied answers 404 there; `relish` says what the cluster's own refusal
 says, "apply it first, stopped if you like", rather than the bare 404.
 
+### An archive from a home that had moved on
+
+The Wyse exit test found the next hole (#3367). We pulled the cable on
+`wyse-2`, and the leader failed `ex-db` over to `wyse-3` within the minute.
+`wyse-2` didn't know. Its snapshot schedule kept going, every five minutes,
+of a volume nobody wrote to any more, and when the cable went back in it
+uploaded the lot. `relish snapshot list` showed `wyse-2` archives taken at
+20:51:52 and 20:56:52, after the failover. A restore picks the newest
+snapshot, so a restore run in the 40 seconds before `wyse-3`'s first sweep
+would have put the stale copy back and thrown away every write the new home
+had taken. That run got lucky: the new home's archive was already there when
+the stale ones arrived. A cut shorter than the snapshot interval wouldn't be.
+
+A scheduled snapshot is a claim: this was the app's data at this moment.
+Only the app's home can make it. Again there are two fixes, one at each end.
+
+The node now asks before it snapshots. The placement reconciler, after every
+poll it acts on, records which apps the leader places on the node and which
+of them has a standby, and the sweep checks each app against that before it
+touches its volumes:
+
+```rust
+pub enum SnapshotScope<'a> {
+    Everything,
+    Placed {
+        placed: Option<&'a PlacedApps>,
+        leases: &'a LeaseBook,
+        now_ns: u64,
+    },
+}
+```
+
+`'a` is a lifetime parameter: the enum holds references, and the compiler
+needs to know they outlive it. Bun builds one for each sweep from the
+reconciler's latest record and the process's lease book. A Bun with no
+cluster gets `Everything`. A cluster node gets `Placed`, and snapshots an app
+only if the leader placed it there and, for an app with a standby, only while
+`LeaseBook::leases_app` says a replica of it holds a lease that would still
+let it run. That last check is the one that matters for a cut-off home. Cut
+off, it hears nothing from the leader, so its record of the placement goes
+stale and still says the app is its own. But its lease runs out 40 to 60
+seconds after the cut, before the leader may fail the app over, and the
+snapshots stop when the writes do. A Bun that has just started has no record
+at all (`None`), and snapshots nothing until the leader has answered.
+
+The sweep does its disk work inside `spawn_blocking`, whose closure must be
+`'static`: it may outlive the function that spawned it, so it can't borrow
+anything from it. A `SnapshotScope<'a>` borrows, so it can't go in. Instead
+`settle()` turns it into an owned `SettledScope` first, a verdict for every
+app placed here, taken at one instant. The sweep takes that, and a clone of it
+moves into the closure. It also means a sweep that takes a while judges every
+app by the same moment.
+
+Our first version left it there, and the review found what that cost. The
+example schedule is daily. If the leader happened to be unreachable for a
+minute when the sweep fell, the lease had run out, and the app had no archive
+that day although its node was healthy again seconds later. So each
+`SkipReason` now says whether it may pass (`may_pass()`: no lease, or no
+answer yet), and the loop keeps those apps in a set and looks again every
+minute:
+
+```rust
+let regular = tokio::select! {
+    biased;
+    _ = shutdown.cancelled() => break,
+    // ... a stopped app's last snapshot, below ...
+    _ = ticker.tick() => true,
+    _ = tokio::time::sleep(SWEEP_RETRY), if !waiting.is_empty() => false,
+};
+```
+
+`select!` normally polls its branches in a random order, so that a busy one
+can't starve the others. `biased` makes it go top to bottom. We need that
+here: when the regular sweep and a retry fall due together, the regular sweep
+must win, since it takes the waiting apps too, and the other order would
+snapshot them twice. The `if` after a branch is a precondition: with nothing
+waiting, that branch is off. A retry sweeps only the apps that waited, so no
+app gets a second snapshot.
+
+#### The last snapshot of a stopped app
+
+A stopped app isn't placed anywhere, so the same rule dropped it from the
+sweeps. We wrote that off as harmless, "since nothing writes to it". The
+review disagreed, and it was right: with a daily sweep, an app stopped 23
+hours after the last one has 23 hours of writes in no archive, and used to get
+them archived an hour later. Now its node takes one last snapshot.
+
+The hard part is knowing that it may. The node sees only that the app has left
+its placement, and it can leave for many reasons: a stop, a move, a failover
+while the node was cut off, a delete. The writer lease can't tell either,
+since a stopped app has none. So once the replica has stopped, the reconciler
+asks the leader for the app's row in `/v1/diagnostics/apps`, and takes the
+snapshot only if the app is stopped, this node is still the home of its
+volumes, and no move holds the copy. A cut-off home can't get that answer. A
+home that comes back after a failover gets one that names another node, even
+if the app has been stopped there since.
+
+It also had to survive a restart of Bun between the stop and the snapshot, and
+that came down to order. The reconciler keeps a checkpoint of the apps it
+owns, and forgets one only when its retirement is confirmed. We put the
+snapshot between the two:
+
+```rust
+if confirmations.is_empty()
+    && self
+        .final_snapshot(leader_url, &id(&key), last_snapshots)
+        .await?
+        == LastSnapshotStep::Unsettled
+{
+    forget_convergence(applied, key, self.checkpoint_path).await;
+    continue;
+}
+let mut next = applied.clone();
+next.remove(&key);
+```
+
+`final_snapshot` returns `Option<LastSnapshotStep>`. The `?` deals with the
+`Option`: `None` means Bun is shutting down, and the function returns. What's
+left is one of two values. `Unsettled` means the leader couldn't be asked, or
+the snapshot failed, so the app stays in the checkpoint and a later cycle
+retires it again, which does nothing to a stopped app and leads back here. A
+Bun that restarts finds the app still in its checkpoint and does the same. No
+new file, and no new field in an old one.
+
+#### The stop that wasn't called one
+
+`relish stop` isn't the only way to stop an app where it is. `relish drain
+--force` does it to every app whose data can't leave the node, and the second
+review found that those had lost their archive altogether. The scheduler drops
+the placement, so the sweep skips the app, and the council doesn't call it
+stopped, so there was no last snapshot either. Before our fix the sweep had
+still taken it.
+
+Dropping the `stopped` test wouldn't have been enough. Take an app with two
+replicas and drain one of their nodes by force. The app's placements and homes
+then name the other node only, and from the drained node that looks exactly
+like having been moved away. The council does know better: the drain's record
+lists each replica it stopped. So the leader's row for an app gained a field,
+`force_stopped_on`, and the node checks that as well.
+
+A drain can stop a replica for more than one reason, and only data left on the
+node deserves a snapshot. `Blocker`, the enum that names the reason, answers
+that itself:
+
+```rust
+pub fn leaves_data(self) -> bool {
+    match self {
+        Blocker::ManagedVolume | Blocker::HostPath => true,
+    }
+}
+```
+
+There's no `_ =>` arm, on purpose. Rust refuses a `match` that doesn't cover
+every variant, so whoever adds a third blocker can't build until they've said
+which kind it is. A wildcard would have answered for them.
+
+The drain's record has a blind spot of its own. It says what the drain did,
+and keeps saying it until the node is uncordoned, even if an operator has
+restored the app onto another node meanwhile. The copy here is then an old
+one, so the leader leaves out a node that a later move took the replica from.
+
+One more order of events needed care. `relish drain --move-volumes` stops a
+replica to carry its data away, and the operator may lose patience and add
+`--force`, which cancels the move. The node had looked once, seen a move, and
+forgotten the app. Now a move that holds the copy means "not settled": the
+node looks again each minute until the move has ended one way or the other.
+
+#### When the last snapshot fails
+
+A failed sweep is no great matter: the next one tries again. A stopped app has
+no next one. Our first version logged the error and forgot the app, so a disk
+that was full for a minute cost everything since the last sweep.
+
+`LastSnapshots` in `bun/last_snapshot.rs` now keeps the apps that wait, each
+with its count of failed tries, the volumes still to do and the time it's due.
+Five tries, a minute apart. Only the volumes that failed are tried again, as a
+second snapshot of the others would use the space the failed one needs. A
+volume that isn't on Btrfs is tried once, since no number of tries will help.
+
+What matters more is when *not* to try. Between two tries the operator may
+have started the app again, or restored it on another node. The first puts the
+app back in the node's assignments, which drops it from the list. For the
+second we ask the leader again before every try, not just the first.
+
+A snapshot can also hang, on a disk that has stopped answering. The work runs
+in `spawn_blocking`, which can't be cancelled, so timing out and starting
+another would leave two at once on a sick disk. Instead we keep the task:
+
+```rust
+let error = match tokio::time::timeout(patience, &mut running).await {
+    // ...
+    Err(_) => {
+        waiting.running = Some(running);
+        "it is still running".to_string()
+    }
+};
+```
+
+`timeout` takes ownership of the future you give it, and drops it when the
+time is up. Passing `&mut running` lends it instead: a mutable reference to a
+`JoinHandle` is a future too, so `timeout` drops only the reference, and we
+still hold the handle to look at next time.
+
+After the fifth failure the node gives up and records an event, which
+`relish wtf` turns into a warning that names the node and what to run. The
+count lives in memory, so a Bun that restarts starts again from five. We could
+have put it in the checkpoint, but a restart is often what an operator does
+after fixing the disk, and then five fresh tries are what they want.
+
+A deleted app leaves no last snapshot. The council forgets an app's homes and
+moves when it's deleted, so nobody can say whether this node's copy was the
+current one, and a stale archive is worse than a missing one. The manual says
+to stop an app before deleting it.
+
+#### Choosing past a stale archive
+
+The other end is the restore. Even with the node fixed, a store can hold an
+archive a node took after it had handed the app on: one a node of an older
+build uploaded, one from a node whose clock ran fast, or from an app with no
+standby, cut off and restored elsewhere on the operator's word that the node
+was off. So `relish` now asks the leader for the cluster's move records too, and
+turns the app's moves, failovers and restores past activation into
+`Handover`s: from, to, and when it was asked for. An archive is left out if
+the last handover before it that involves its node took the app away from
+that node:
+
+```rust
+handovers
+    .iter()
+    .filter(|handover| handover.at_unix_ms <= taken_ms)
+    .filter(|handover| handover.involves(&manifest.node))
+    .max_by_key(|handover| handover.at_unix_ms)
+    .filter(|last| last.took_it_off(&manifest.node))
+```
+
+`max_by_key` gives an `Option`, empty when the node took part in no handover
+before the snapshot. `Option::filter` keeps the value only if the closure says
+yes, so what comes out is the handover that took the app off the node, or
+`None`: a node that never handed the app on, or got it back, took a current
+copy. We return the handover rather than a `bool` because the operator needs
+to hear about it. `newest_whole_snapshot` picks from the archives with no such
+handover, and `relish` prints every newer one it skipped, with the move that
+made it stale. If only stale archives are left, the error lists them and
+points at `--archive`, which still takes any archive you name: an operator who
+wants the old home's copy back can have it.
+
+"Asks the leader" was the worst bug of the first version. `GET /v1/moves`
+answered from the state of whichever node you asked. That looks harmless, as
+every node runs the council's code, but only up to seven of them are members.
+On the others the state is empty, so a restore sent to a worker got an empty
+list, concluded that the app had never moved, and took the stale archive:
+the original bug, with nothing to warn you. The route is now a leader read
+like the app's spec. A node that isn't the leader forwards it, and when no
+leader can answer it's a 503. An empty list and "I don't know" are different
+answers, and an API that says the first when it means the second will
+eventually be believed.
+
+The records have a second limit: not every change of node is a move. When an
+app's home is decommissioned, the scheduler places the app afresh, and no
+`MoveRecord` is written. Say `db` failed over from `a` to `b`, `b` died for
+good, and the scheduler put `db` back on `a`. The last record still says `a`
+gave it away, so all of `a`'s new archives would be skipped and `b`'s old one
+restored. So `relish` also reads the app's present home, and when the last
+move on record didn't lead there, it refuses to choose and asks for
+`--archive`. We thought about guessing from the times instead, and didn't: a
+restore that stops and asks costs a minute, and one that picks wrong costs the
+data. The price is that a scheduled rehearsal of such an app needs its
+archives named by hand until the app next moves. Naming one in the schedule
+itself would be worse than the failure: it would rehearse the same archive for
+ever, and pass.
+
+A handover counts from its request, not from activation, because the record
+keeps only the request time and the time of the last phase change. That can
+err both ways. The source runs, and snapshots, until it's fenced, which waits
+for the target to pull the image, so archives it took in those seconds or
+minutes are skipped though they were current. And the new home counts as
+current from the request, so a stale archive that it took before it became the
+home again passes. After this change that takes an older build, or a cut-off
+home with no standby. The two times also come from two clocks, the archive's
+from its node and the move's from the leader, so a clock that's off by a
+minute can put an archive on the wrong side. Printing what was skipped is how
+an operator catches these.
+
+We didn't put the placement epoch in the archive manifest, which would have
+ordered archives without asking the cluster: the manifest is authenticated
+over its exact fields, so a new field is a format change, and a council
+recovered from a backup can hand out epochs it has already used. The records
+aren't complete either. The council keeps the last 50 finished moves, deleting
+an app drops its own, and a recovered council has only those in the backup.
+Where there's no record, an archive is judged by its time alone, as before.
+
 ### Picking a node
 
 `--to` is optional. Without it, the API handler asks the leader's scheduler,
@@ -3436,7 +3727,8 @@ while a restore that picks "the newest archive" can pick the old home's.
 On the Wyses the stale archives showed up in the listing but were never the
 newest. 0.4.2 ships with it as a known issue, and with the advice to name
 the archive shortly after a failover
-([#3367](https://github.com/reliaburger/reliaburger/issues/3367)).
+([#3367](https://github.com/reliaburger/reliaburger/issues/3367)). 0.4.3 fixes it,
+as "An archive from a home that had moved on" above describes.
 
 The release gate then ran the failover-recovery profile on the candidate's
 own build, 12 of 12 on the Mac and 12 of 12 on Linux, rebuilt a three-node

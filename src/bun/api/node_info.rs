@@ -502,7 +502,7 @@ pub(super) async fn desired_apps_handler(
 ///
 /// `live` names the cluster's live members; `None` when this node can't
 /// tell, and then no app is reported as waiting for its volume home.
-pub(super) fn council_app_evidence(
+pub(crate) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
@@ -562,6 +562,7 @@ pub(super) fn council_app_evidence(
                     .collect(),
                 managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(spec),
                 stopped: desired.stopped_apps.contains(app_id),
+                force_stopped_on: crate::cluster::drain::force_stopped_on(desired, app_id, spec),
                 rollout_failed: desired.rollouts.get(app_id).and_then(|rollouts| {
                     rollouts
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))
@@ -715,16 +716,16 @@ async fn desired_apps_from_leader(
 }
 
 /// How a leader read names itself in its errors.
-struct LeaderRead {
+pub(super) struct LeaderRead {
     /// `the leader did not answer the {read} read in time`.
-    read: &'static str,
+    pub(super) read: &'static str,
     /// `could not read {what} from the leader`.
-    what: &'static str,
+    pub(super) what: &'static str,
 }
 
 /// GET `path` from the leader's API, marked as forwarded so the leader
 /// never forwards it again, and decode the answer.
-async fn read_from_leader<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_from_leader<T: serde::de::DeserializeOwned>(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     directory: Option<&LeaderDirectory>,
