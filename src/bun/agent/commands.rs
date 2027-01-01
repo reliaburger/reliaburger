@@ -656,6 +656,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let _ = response.send(self.adopted_instances_match(&app_name, &namespace, &spec));
             }
             AgentCommand::RecordConvergedRollouts { rollouts } => {
+                self.report_news
+                    .note_converged(&self.converged_rollouts, &rollouts);
                 self.converged_rollouts = rollouts;
             }
             AgentCommand::PushWriterLeases { pushes } => {

@@ -302,6 +302,10 @@ pub struct LeaderSchedulerSettings {
     /// How long an alive node whose reports went stale keeps its placements
     /// before they move (`[reporting_tree] stale_node_grace_secs`, D28).
     pub stale_node_grace: Duration,
+    /// How often nodes report on their timers (`[reporting_tree]
+    /// report_interval_secs`): the spacing two reports need before they
+    /// count as evidence about a carried rollout step (#3374).
+    pub report_interval: Duration,
     /// The members and job chunks the loop judges a drain by (#659). `bun`
     /// passes a handle it fills once its API exists; a default one is never
     /// filled.
@@ -344,6 +348,7 @@ pub fn spawn_leader_scheduler(
         dns_required,
         reconstruction: reconstruction_config,
         stale_node_grace,
+        report_interval,
         drain_view,
         volume_transport,
     } = settings;
@@ -367,7 +372,8 @@ pub fn spawn_leader_scheduler(
         // Which reports each node with a carried rollout step has sent
         // since this leader first saw the step (#3081). Leader-local: a new
         // leader starts it empty.
-        let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
+        let mut carried_reports =
+            super::rollout::CarriedReports::for_report_interval(report_interval);
         // Why each replica a drain would move cold waits, as last logged.
         let mut cold_move_waits: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
@@ -398,7 +404,8 @@ pub fn spawn_leader_scheduler(
             }
             was_leader = is_leader;
             if !is_leader {
-                carried_reports = super::rollout::CarriedReports::default();
+                carried_reports =
+                    super::rollout::CarriedReports::for_report_interval(report_interval);
                 rollout_observer = super::rollout::RolloutObserver::default();
                 seen_cordons = None;
                 seen_drains.forget();

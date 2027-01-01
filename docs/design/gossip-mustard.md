@@ -503,9 +503,17 @@ To add a command, add a variant there and handle it in the state machine (`src/c
 
 The types below follow `src/reporting/types.rs`, which is the reference; the listing is abridged.
 
+**When a node reports.** Every `report_interval_secs` (5 s), at once when the leader changes, and early when it has news the leader acts on (#3374): an instance starts serving, an instance becomes unhealthy or fails, or the node finishes deploying a version. The agent notices at the end of a loop turn (`src/bun/agent/report_news.rs`) and wakes the report worker, which waits 50 ms for more of the same and sends one ordinary report with the state as it is then. Planned stops, starting instances, usage and capacity refusals wait for the timer.
+
+The timer keeps its cadence whatever happens to an early report. A lost or failed early report isn't retried: the next tick carries the news, and after a failure nothing goes early until a report has got through. An agent loop that can't answer an early request costs nothing, since its last state is re-sent only on the timer.
+
+**How many.** Each node has a token bucket sized by the members gossip shows it (`src/reporting/early.rs`). With N nodes it earns one early report every max(0.5 s, N × 5 ms), never slower than the report interval, and saves up min(4, 1000/N), at least one. So every node together earns at most 200 early reports a second up to 1,000 nodes, what 1,000 timers send, and beyond that at most as many as the timers.
+
+**Who may count them.** A report may have been collected at any moment, so acting on one is always safe. A rule that needs several reports, or time between them, has to check that itself: see the carried rollout step in [deployments.md](deployments.md).
+
 ```rust
-/// Sent by each node to the leader at the reporting interval (the shipped
-/// flat star, §3.5). Also sent as a full report during the leader
+/// Sent by each node to the leader at the reporting interval, or early with
+/// news (the shipped flat star, §3.5). Also sent as a full report during the leader
 /// learning period.
 #[derive(Serialize, Deserialize)]
 struct StateReport {
@@ -1166,16 +1174,16 @@ max_cpu_usage_fraction = 0.90
 max_memory_usage_fraction = 0.85
 ```
 
-The reporting-tree timings are likewise compile-time constants (not a TOML section):
+The reporting-tree timings are tunable, in the `[reporting_tree]` section of `node.toml` (`ReportingTreeSection` in `src/config/node.rs`), shown here with the defaults of the first three keys. The budget for early reports (§4.4) is compile-time:
 
-```text
-# reporting tree
-report_interval = "5s"          # how often a worker sends a StateReport
+```toml
+[reporting_tree]
+report_interval_secs = 5          # how often a node sends a StateReport with no news
 max_events_per_report = 100
-stale_report_timeout = "30s"
+stale_report_timeout_secs = 30
 ```
 
-The learning period, by contrast, *is* tunable: it's the `[reconstruction]` section of `node.toml` (`ReconstructionSection` in `src/config/node.rs`), shown here with its defaults:
+The learning period is tunable too: it's the `[reconstruction]` section of `node.toml` (`ReconstructionSection` in `src/config/node.rs`), shown here with its defaults:
 
 ```toml
 [reconstruction]
@@ -1339,7 +1347,7 @@ In the planned two-level tree at 10,000 nodes with a council of 7, each council 
 
 | Metric | Value |
 |--------|-------|
-| Per-worker bandwidth (sending) | ~2 KB every 5 seconds = ~400 B/s |
+| Per-worker bandwidth (sending) | ~2 KB every 5 seconds = ~400 B/s, and up to as much again for early reports at 1,000 nodes |
 | Per-council-member bandwidth (receiving, ~1,400 workers) *(planned tree)* | ~560 KB/s |
 | Leader aggregation bandwidth *(planned tree)* | council members forwarding summaries |
 | Report processing latency | < 1ms per report (deserialisation + state update) |

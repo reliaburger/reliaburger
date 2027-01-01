@@ -5554,6 +5554,7 @@ async fn test_cluster_fault_agent() -> (
         raft_metrics_rx: None,
         council: None,
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: None,
         partition_blocklists: PartitionBlocklists {
             node_gate: node_gate.clone(),
@@ -7040,6 +7041,7 @@ fn agent_with_council(council: Arc<CouncilNode>) -> BunAgent<MockGrill> {
         raft_metrics_rx: None,
         council: Some(council),
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: None,
         partition_blocklists: PartitionBlocklists::default(),
         crl_handle: Default::default(),
@@ -7623,6 +7625,7 @@ fn test_cluster_agent_with_snapshots() -> (
         raft_metrics_rx: None,
         council: None,
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: None,
         partition_blocklists: PartitionBlocklists::default(),
         crl_handle: Default::default(),
@@ -7708,6 +7711,49 @@ async fn snapshot_request_is_answered_before_a_backlog_of_slow_commands() {
             .unwrap()
             .unwrap();
     }
+    stop_agent_task(shutdown, task).await;
+}
+
+/// #3374: the running loop wakes the reporting worker once an instance it
+/// deployed serves, and a planned stop wakes nobody.
+#[tokio::test]
+async fn the_loop_wakes_the_report_worker_when_an_app_starts_serving() {
+    let (agent, tx, snapshot_tx, shutdown, _grill) = test_cluster_agent_with_snapshots();
+    let wake = Arc::clone(&agent.cluster.as_ref().unwrap().report_wake);
+    let mut agent = agent;
+    let task = tokio::spawn(async move { agent.run().await });
+    let config = Config::parse(&listening("[app.web]\nimage = 'web:v1'\nport = 8080\n")).unwrap();
+    let (events, mut received) = mpsc::channel(256);
+    tx.send(AgentCommand::Deploy { config, events })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), wake.notified())
+        .await
+        .expect("nothing woke the report worker");
+    let (response, snapshot) = oneshot::channel();
+    snapshot_tx
+        .send(CollectSnapshotRequest { response })
+        .await
+        .unwrap();
+    let snapshot = snapshot.await.unwrap();
+    assert_eq!(
+        snapshot.instances[0].container_state,
+        ContainerState::Running,
+        "the worker was woken before there was news"
+    );
+    while received.recv().await.is_some() {}
+
+    let (response, stopped) = oneshot::channel();
+    tx.send(AgentCommand::Stop {
+        app_name: "web".into(),
+        namespace: "default".into(),
+        response,
+    })
+    .await
+    .unwrap();
+    stopped.await.unwrap().unwrap();
+    let woken = tokio::time::timeout(std::time::Duration::from_millis(50), wake.notified()).await;
+    assert!(woken.is_err(), "a planned stop woke the report worker");
     stop_agent_task(shutdown, task).await;
 }
 

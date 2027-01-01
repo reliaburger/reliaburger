@@ -2030,7 +2030,7 @@ The council guards its own invariants too. Each app's record has a `generation`,
 
 The proptest is the one #1776 asked for, in the form the review led to. `rollouts_stay_in_budget_and_finish_through_supersedes` runs a model cluster of up to six nodes through forty rounds. Each round the operator may apply a new version with a different budget, roll back, or move a node out of the placement or back in; the leader records a release, plans an advance and has the council apply it; and every node acts on what it's handed: starts it, finishes it, fails and halts or rolls back, loses replicas or goes quiet. A deploy takes down what its own `[deploy]` table lets it, so a node mid-deploy really is down by that much. After every round the test checks that the council applied the leader's advance, that every node deploying anything but a first placement does it inside a step in flight that pays for what the deploy spends, and that the steps in flight stay within the budget, save what a superseded rollout carried over and one step alone. Then the failures stop, the operator applies one more version, and every node must end on it with the rollout closed. A planner that's safe because it never grants anything would pass the checks and fail the ending.
 
-A second review found the window the old 30-second grace had covered (#3081). A rollback re-targets a carried step at the version the node ran before, and the leader may still hold that node's report from *before* it picked up its old step: "v1, healthy". Ended on that report, the step frees its budget while the node deploys v2 with no step at all. The fix needs no clock. The leader keeps, in memory only, a note per carried step: the receive deadline of the node's report when it first saw the step, and how many newer reports have arrived since. Receive deadlines are monotonic instants on that leader, so the order is all it needs, and the second newer report was certainly sent after the leader saw the step. A carried step ends only after two. A new leader starts with an empty note, which costs two reports' wait and nothing else. `CarriedReports<K>` is generic over the report key for the test's sake: on a real leader `K` is a `tokio::time::Instant`, in the model a report counter. The model's nodes now report late, and on the code before the fix the proptest found the escape at once. The review of the fix found the count resting on an assumption the node didn't meet: a node mid-deploy reported nothing converged for the app. It did, in fact, until the deploy ended: the reconciler marked the app pending in its own checkpoint but told the agent only afterwards, so for minutes its reports went on saying "converged on v1, healthy", and the two newer reports the guard waited for said it too. One line closes it, a `publish_converged` right after the pending mark, with a reconciler test that reads what the node reports while a deploy runs. The model's nodes now report their old version until they publish, behind a switch the test sets to what the reconciler does; flipped, the proptest finds the escape again. It found a cousin too: a node whose report still shows nothing of the app, while it has in fact just started its first replica, was handed the new spec outright and rolled with no step. Such a node is now handed the current spec *held*, as a first placement only (`Release::FirstPlacement`), so a node that already runs something waits for its step.
+A second review found the window the old 30-second grace had covered (#3081). A rollback re-targets a carried step at the version the node ran before, and the leader may still hold that node's report from *before* it picked up its old step: "v1, healthy". Ended on that report, the step frees its budget while the node deploys v2 with no step at all. The fix compares no two machines' clocks. The leader keeps, in memory only, a note per carried step: the node's report when it first saw the step, and whether two newer ones have arrived since. Receive deadlines are monotonic instants on that leader, so the order is all it needs, and the second newer report was certainly sent after the leader saw the step. A carried step ends only after two. A new leader starts with an empty note, which costs two reports' wait and nothing else. (That the two were always a report interval apart turned out to matter too; see [the rule that was counting ticks](#the-rule-that-was-counting-ticks).) The model's nodes now report late, and on the code before the fix the proptest found the escape at once. The review of the fix found the count resting on an assumption the node didn't meet: a node mid-deploy reported nothing converged for the app. It did, in fact, until the deploy ended: the reconciler marked the app pending in its own checkpoint but told the agent only afterwards, so for minutes its reports went on saying "converged on v1, healthy", and the two newer reports the guard waited for said it too. One line closes it, a `publish_converged` right after the pending mark, with a reconciler test that reads what the node reports while a deploy runs. The model's nodes now report their old version until they publish, behind a switch the test sets to what the reconciler does; flipped, the proptest finds the escape again. It found a cousin too: a node whose report still shows nothing of the app, while it has in fact just started its first replica, was handed the new spec outright and rolled with no step. Such a node is now handed the current spec *held*, as a first placement only (`Release::FirstPlacement`), so a node that already runs something waits for its step.
 
 **The drain spends it too.** The ledger was built with a second spender in mind, and 0.4.1's drain is it ([#3098](https://github.com/reliaburger/reliaburger/issues/3098)). A drain moves replicas, not versions, so its steps are a second kind, `ReplicaStep`, kept beside the rollout in `AppRollouts::relocating` and committed in the same advance. `plan_advance` counts what they spend as replicas down before it looks at any node, and it grants no step to a node the drain is emptying: that node's replicas reach the new version by starting it on another node, as first placements. The two share the ledger, not the ceiling: the rollout checks it against the table the node rolls with, the drain against the app's own. Chapter 20, "Moving Day", walks through the drain's side.
 
@@ -2464,3 +2464,70 @@ Comparing with Kubernetes needs the same care. `kubectl rollout status` says the
 Here's one we didn't expect. On the process runtime an app with a port stops before it starts, because two processes can't share a host port ([one port, one listener](#one-port-one-listener)). Its rollout never waits for a replacement to be routed before the old instance goes, never asks other nodes to drop the old one and never releases an address. Three of the nine waits only exist when the replacement starts first, which is what happens on runc. So a number from a loopback cluster on a laptop, which is how we'd been timing this, can't stand in for the default runtime.
 
 The tests (`scripts/release/test_edit_timeline.py`) feed the arithmetic made-up timelines, one of each kind. They check that the stages add up to the whole, that a wait which can't happen prints `n/a` rather than a flattering zero, and that a boundary nobody saw joins the two stages around it, named as such, instead of being guessed. The numbers themselves are in the dated records in `docs/qualification/`.
+
+## Say it when it happens
+
+The stopwatch gave a clear answer. The longest wait of an edit was the node's state report: every five seconds, and an edit on runc waits for two of them. The first tells the leader the replacement is healthy. The second tells it the node has finished.
+
+So why not send the report when there's something to say ([#3374](https://github.com/reliaburger/reliaburger/issues/3374))? It sounds like a one-line change, and the sending nearly is. What took the thinking is everything that had come to rely on reports arriving every five seconds, without ever saying so.
+
+### A hint, with a timer behind it
+
+The agent knows when something happened. The report worker, a separate task, does the sending. Between them sits a `tokio::sync::Notify`:
+
+```rust
+if self.report_news.end_turn(instances) {
+    wake.notify_one();
+}
+```
+
+`Notify` carries no data, only "wake up". If the worker is waiting, it wakes. If it's busy sending, the `Notify` remembers one wake-up, and only one, however often `notify_one` is called meanwhile. In Go you'd write a channel of capacity one and a `select` with an empty `default`; here it's a type. That's the coalescing we want, and it comes from what the message means. The worker never learns *what* changed. It asks the agent for the whole current state, as it always did, so twenty changes need one report and not twenty.
+
+The timer stays, and it doesn't move when an early report goes out. That's the rule for every wake-up in this chapter: **the wake-up makes it fast, the timer makes it right**. Lose the wake-up, drop the early report on the network, forget to call `notify_one` in some corner of the agent, and the cost is five seconds. Without a timer behind it, each of those would be a node the leader has the wrong idea about for good.
+
+A failed early report isn't retried either. The worker goes quiet until the timer's next report gets through. Retrying sounds more helpful, but the sender backs off after a failure, up to four seconds, and an eager retry just before a tick would have the tick's own attempt refused. Fast paths mustn't make the slow path slower.
+
+### What counts as news?
+
+Our first list had everything in it: an app starting, stopping, its capacity, its restarts. Then we asked of each one who's waiting for it. An instance that starts serving, yes: the leader routes to it, and the rollout waits for that. An instance in trouble, yes. A version the node has finished deploying, yes. An old instance stopping? The leader ordered that, and it gains nothing by hearing it sooner. So one edit wakes the worker twice, and the steps between ride along.
+
+A capacity refusal ("I've no room for this") is the odd one out. Somebody *is* waiting for it. But a node forgets a refusal once the leader takes the placement away, so on a full cluster the leader tries one node after another, and the report interval is what paces it. We left that one on the timer.
+
+### An app that flaps
+
+An app whose health check passes and fails ten times a second has news twenty times a second. And what happens when a thousand nodes get news at once? `EarlyBudget` is a *token bucket*: a node may save up a few early reports, and earns new ones slowly. The size depends on the cluster. A node in a small one earns two a second. From 100 nodes up, each node earns less the more of them there are, so that the whole cluster never earns more than 200 a second, which is what the timers of 1,000 nodes send anyway.
+
+You don't need a counter, or a task that refills it. One instant will do, the moment the bucket would be full again:
+
+```rust
+pub(super) fn spend(&mut self, now: Instant, nodes: usize, report_interval: Duration) {
+    let from = self.full_at.map_or(now, |full_at| full_at.max(now));
+    self.full_at = Some(from + period(nodes, report_interval));
+}
+```
+
+Each report pushes that moment one period further away, and time brings it closer for free. A node that has run out doesn't drop its news: it waits for the next token or the timer, whichever is first. So the worst a flapping app can do to a deploy on its node is to make it as slow as it used to be.
+
+### The rule that was counting ticks
+
+Then the hard part. We went through every reader of the reports and asked what it takes from their *timing*. Most take nothing: they act on one report, and a tick could always have landed at any moment, so an early report only adds moments that were already possible.
+
+One reader counts. A rollout step carried over from a superseded rollout ends only after two reports newer than the one the leader held when it first saw the step ([#3081](https://github.com/reliaburger/reliaburger/issues/3081)). The argument was that the second one must have been sent after the leader saw the step. It still holds, but it isn't enough, and the code never said so. The node may have asked for its placement just before the step was carried, and the answer, with the old version in it, may still be on its way. With a timer, the second report came five seconds after the first, and five seconds is plenty for that answer to land. With early reports, both can come within a tenth of a second, both honest, both saying "v1, healthy", and a moment later the node starts on v2 with no step to pay for it.
+
+Nobody had written down that the rule needed the five seconds. Now the code asks for them: the second report must come nine tenths of a report interval after the first (not the full interval, because two ticks are never exactly five seconds apart).
+
+Measured by which clock? By both machines' clocks, without ever comparing one with the other. The leader compares two receipts on its own monotonic clock. And it compares the two collection times in the reports with each other, both of them the node's. The receipts alone would be fooled by a report that got stuck on the way for five seconds. The collection times alone would be fooled by a node whose clock jumped.
+
+### Would the model have caught it?
+
+The rollout's property test hadn't caught #3081 at first, because in its model reports arrived instantly. It wouldn't have caught this one either: reports were late by then, but placement answers weren't. So the model got the missing delays. A report is now up to two rounds on its way, an answer up to five, and a node reports on its timer every five rounds and early whenever it likes.
+
+The first attempt at that passed with the old rule, which was a surprise. The answers in it took three rounds at most, and the leader needs four to see a step and then count two reports, so the race we were after couldn't happen. A property test only checks the worlds its strategies can build! With slower answers, and half of them as slow as they get, the old counting rule has a node deploying outside its budget within a few hundred cases, and the new one doesn't.
+
+Look for the clock in your own model when you test something distributed. If everything arrives at once in there, you've tested the easy half.
+
+### What's left
+
+A node now reports its news at once, instead of at its next five-second report. But an edit doesn't get faster by everything the two reports used to cost, because the waits overlap. Get the report there early, and it waits for the leader's next tick, and after that for the node's next placement poll. Those two are what an edit waits for now. They need each other: a leader that acts at once has still to be asked.
+
+The stopwatch had something to learn too. It credits a stage to the last report before the leader acts. When the timer's own report happens to land just before a tick, that hides the early one that came well before it. So for the report's own delay we went back to the raw samples. Change what a tool measures, and it's worth checking that the tool still measures it.

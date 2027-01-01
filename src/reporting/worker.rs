@@ -1,20 +1,24 @@
 /// Worker-side report sender.
 ///
-/// Runs on each non-council node as a spawned task. Periodically
-/// collects state from the local agent and sends a `StateReport`
-/// to the assigned council member.
+/// Runs on every node as a spawned task. Periodically collects state from
+/// the local agent and sends a `StateReport` to the assigned council
+/// member, and sends one sooner when the agent has news (#3374). The timer
+/// is the safety net: it fires whatever happens to an early report.
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::node::ReportingTreeSection;
 use crate::grill::state::ContainerState;
 use crate::meat::NodeId;
+use crate::mustard::membership::MembershipSnapshot;
 
 use super::assignment::assign_parent;
+use super::early::EarlyBudget;
 use super::transport::ReportingTransport;
 use super::types::{
     AppResourceUsage, CapacityRefusal, EgressAffectedWorkload, EgressEnforcementEvidence,
@@ -96,6 +100,10 @@ const BUSY_LOOP_STALE_WINDOWS: u32 = 4;
 /// How long the worker waits for the agent loop to answer a snapshot request.
 const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(2);
 
+/// How long a wake-up waits for more of the same before the worker reports,
+/// so a burst of changes makes one report.
+const COALESCE_WINDOW: Duration = Duration::from_millis(50);
+
 /// How long the worker waits for `buildah --version` before reporting no
 /// buildah.
 const BUILDAH_PROBE_DEADLINE: Duration = Duration::from_secs(2);
@@ -170,6 +178,25 @@ pub struct ReportWorker<T: ReportingTransport> {
     readiness: Option<crate::bun::readiness::ReadinessTracker>,
     /// What the agent loop last reported, re-sent while the loop is busy.
     last_observed: Option<ObservedSnapshot>,
+    /// Notified by the agent when it has news the leader acts on.
+    wake: Arc<Notify>,
+    /// Gossip's members, whose number sizes the early-report budget.
+    /// `None` counts this node alone.
+    members: Option<watch::Receiver<Vec<MembershipSnapshot>>>,
+    /// How many early reports this node may send.
+    early: EarlyBudget,
+    /// Whether the last report got through. Until one has, and after one
+    /// fails, only the timer sends.
+    delivered: bool,
+}
+
+/// Why the worker sends a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// The timer fired, or the leader changed.
+    Due,
+    /// The agent had news.
+    Early,
 }
 
 impl<T: ReportingTransport> ReportWorker<T> {
@@ -197,7 +224,23 @@ impl<T: ReportingTransport> ReportWorker<T> {
             buildah_probe_deadline: BUILDAH_PROBE_DEADLINE,
             readiness: None,
             last_observed: None,
+            wake: Arc::default(),
+            members: None,
+            early: EarlyBudget::default(),
+            delivered: false,
         }
+    }
+
+    /// Report early when `wake` is notified, as often as a cluster of
+    /// `members` can take.
+    pub fn with_wake(
+        mut self,
+        wake: Arc<Notify>,
+        members: watch::Receiver<Vec<MembershipSnapshot>>,
+    ) -> Self {
+        self.wake = wake;
+        self.members = Some(members);
+        self
     }
 
     /// Read readiness evidence straight from the node's tracker instead of
@@ -224,11 +267,34 @@ impl<T: ReportingTransport> ReportWorker<T> {
         // target, and only the shutdown token ends this task.
         let mut watch_open = true;
 
+        // When to send the early report a wake-up asked for. It's a hint on
+        // top of the timer, which keeps its own cadence: whatever happens to
+        // a wake-up, the next tick reports the same state (#3374).
+        let mut early_at: Option<tokio::time::Instant> = None;
+        // Its own handle, so the `select!` can wait on it while another arm
+        // borrows the worker.
+        let wake = Arc::clone(&self.wake);
+
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
                 _ = interval.tick() => {
-                    self.send_report_until_shutdown().await;
+                    // Any report carries the news a wake-up announced.
+                    early_at = None;
+                    self.send_report_until_shutdown(Trigger::Due).await;
+                }
+                _ = wake.notified(), if early_at.is_none() => {
+                    early_at = self.early_report_time();
+                }
+                _ = tokio::time::sleep_until(early_at.unwrap_or_else(tokio::time::Instant::now)),
+                    if early_at.is_some() => {
+                    early_at = None;
+                    self.early.spend(
+                        tokio::time::Instant::now(),
+                        self.cluster_size(),
+                        interval_duration,
+                    );
+                    self.send_report_until_shutdown(Trigger::Early).await;
                 }
                 result = self.council_rx.changed(), if watch_open => {
                     match result {
@@ -237,7 +303,8 @@ impl<T: ReportingTransport> ReportWorker<T> {
                             // fresh leader's aggregator fills without waiting
                             // out the report interval.
                             if self.update_parent() {
-                                self.send_report_until_shutdown().await;
+                                early_at = None;
+                                self.send_report_until_shutdown(Trigger::Due).await;
                             }
                         }
                         Err(_) => {
@@ -253,6 +320,33 @@ impl<T: ReportingTransport> ReportWorker<T> {
                 }
             }
         }
+    }
+
+    /// When a report for a wake-up that came now may go, or `None` to leave
+    /// it to the timer.
+    ///
+    /// The timer has it until a report gets through: the first one, and the
+    /// next one after a failure. An early try during an outage would only
+    /// lengthen the sender's reconnect backoff, and could have the tick's
+    /// own attempt refused.
+    fn early_report_time(&self) -> Option<tokio::time::Instant> {
+        if !self.delivered {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        let interval = Duration::from_secs(self.config.report_interval_secs);
+        Some(
+            self.early
+                .earliest(now, self.cluster_size(), interval)
+                .max(now + COALESCE_WINDOW),
+        )
+    }
+
+    /// How many nodes gossip says the cluster has, this one included.
+    fn cluster_size(&self) -> usize {
+        self.members
+            .as_ref()
+            .map_or(1, |members| members.borrow().len())
     }
 
     /// Recompute the parent assignment from the current council membership.
@@ -275,11 +369,11 @@ impl<T: ReportingTransport> ReportWorker<T> {
             .map(|(_, addr)| *addr)
     }
 
-    async fn send_report_until_shutdown(&mut self) {
+    async fn send_report_until_shutdown(&mut self, trigger: Trigger) {
         let shutdown = self.shutdown.clone();
         tokio::select! {
             _ = shutdown.cancelled() => {},
-            _ = self.send_report() => {},
+            _ = self.send_report(trigger) => {},
         }
     }
 
@@ -292,11 +386,20 @@ impl<T: ReportingTransport> ReportWorker<T> {
     /// busy node for a dead one and move its apps away. A loop that stays
     /// silent for `BUSY_LOOP_STALE_WINDOWS` stale windows is treated as
     /// wedged, and the worker stops reporting.
-    async fn send_report(&mut self) {
+    ///
+    /// That's for the timer. An early report the loop can't answer isn't
+    /// sent: the old state is no news.
+    async fn send_report(&mut self, trigger: Trigger) {
         let parent = match self.parent_address {
             Some(addr) => addr,
             None => return, // no council — nothing to report to
         };
+        // What the agent announced up to here is in the state it's about to
+        // be asked for, so that wake-up is spent. One that comes later stays.
+        {
+            let mut pending = std::pin::pin!(self.wake.notified());
+            pending.as_mut().enable();
+        }
 
         let (snapshot, observed_wall) = match self.collect_snapshot().await {
             Some(snapshot) => {
@@ -308,6 +411,7 @@ impl<T: ReportingTransport> ReportWorker<T> {
                 });
                 (snapshot, observed_wall)
             }
+            None if trigger == Trigger::Early => return,
             None => match self.recent_observation() {
                 Some(observed) => {
                     crate::diag!(
@@ -346,11 +450,13 @@ impl<T: ReportingTransport> ReportWorker<T> {
         if let Some(report) = readiness_report {
             messages.push(ReportingMessage::NodeReadinessReport(report));
         }
+        self.delivered = true;
         for message in messages {
             if let Err(error) = self.transport.send(parent, &message).await {
                 crate::diag!(
                     "report worker: admission at {parent} failed; next tick collects fresh state: {error}"
                 );
+                self.delivered = false;
             }
         }
     }
@@ -743,13 +849,16 @@ mod tests {
         )
         .with_readiness(readiness);
 
-        tokio::join!(worker.send_report(), answer_one(&mut snapshot_rx));
+        tokio::join!(
+            worker.send_report(Trigger::Due),
+            answer_one(&mut snapshot_rx)
+        );
         assert_eq!(received_reports(&council).await.len(), 3);
 
         // The loop is now stuck: requests queue up and nobody answers.
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            worker.send_report().await;
+            worker.send_report(Trigger::Due).await;
             let messages = received_reports(&council).await;
             let Some(ReportingMessage::Report(report)) = messages.first() else {
                 panic!("a busy agent loop silenced the node: {messages:?}");
@@ -786,12 +895,15 @@ mod tests {
             council_rx,
             CancellationToken::new(),
         );
-        tokio::join!(worker.send_report(), answer_one(&mut snapshot_rx));
+        tokio::join!(
+            worker.send_report(Trigger::Due),
+            answer_one(&mut snapshot_rx)
+        );
         assert_eq!(received_reports(&council).await.len(), 3);
 
         // Four stale windows of 30 s: 120 s of grace.
         tokio::time::sleep(Duration::from_secs(121)).await;
-        worker.send_report().await;
+        worker.send_report(Trigger::Due).await;
         assert!(
             received_reports(&council).await.is_empty(),
             "a wedged loop kept the node looking alive"
@@ -815,11 +927,14 @@ mod tests {
             council_rx,
             CancellationToken::new(),
         );
-        tokio::join!(worker.send_report(), answer_one(&mut snapshot_rx));
+        tokio::join!(
+            worker.send_report(Trigger::Due),
+            answer_one(&mut snapshot_rx)
+        );
         assert_eq!(received_reports(&council).await.len(), 3);
         drop(snapshot_rx);
         tokio::time::sleep(Duration::from_secs(5)).await;
-        worker.send_report().await;
+        worker.send_report(Trigger::Due).await;
         assert!(received_reports(&council).await.is_empty());
     }
 
@@ -839,8 +954,313 @@ mod tests {
             council_rx,
             CancellationToken::new(),
         );
-        worker.send_report().await;
+        worker.send_report(Trigger::Due).await;
         assert!(received_reports(&council).await.is_empty());
+    }
+
+    /// The agent's side of an early-report test: a loop that answers every
+    /// snapshot request with the state as it is now, and the wake-up the
+    /// agent sends when it has news.
+    #[derive(Clone)]
+    struct TestAgent {
+        state: Arc<std::sync::Mutex<ContainerState>>,
+        wake: Arc<Notify>,
+    }
+
+    impl TestAgent {
+        fn new(state: ContainerState) -> Self {
+            Self {
+                state: Arc::new(std::sync::Mutex::new(state)),
+                wake: Arc::default(),
+            }
+        }
+
+        fn becomes(&self, state: ContainerState) {
+            *self.state.lock().unwrap() = state;
+            self.wake.notify_one();
+        }
+
+        async fn serve(self, mut requests: mpsc::Receiver<CollectSnapshotRequest>) {
+            while let Some(request) = requests.recv().await {
+                let mut snapshot = fake_snapshot();
+                snapshot.instances[0].container_state = *self.state.lock().unwrap();
+                let _ = request.response.send(snapshot);
+            }
+        }
+    }
+
+    /// Run a worker that reports every 5 s to the council member at
+    /// `addr(2)`, with `agent` answering it in a cluster of `nodes`, while
+    /// `script` plays. Everything runs in this one task, so the paused
+    /// clock moves only when they all wait.
+    async fn while_reporting<F: std::future::Future<Output = ()>>(
+        net: &InMemoryReportingNetwork,
+        agent: &TestAgent,
+        nodes: usize,
+        script: F,
+    ) {
+        let transport = net.register(addr(1)).await;
+        let (snapshot_tx, snapshot_rx) = mpsc::channel(16);
+        let (_council_tx, council_rx) = watch::channel(vec![(NodeId::new("c1"), addr(2))]);
+        let members = (0..nodes)
+            .map(|i| MembershipSnapshot {
+                node_id: NodeId::new(format!("n{i}")),
+                address: addr(9000),
+                state: crate::mustard::state::NodeState::Alive,
+                incarnation: 1,
+                is_council: false,
+                is_leader: false,
+                labels: Default::default(),
+                first_seen: std::time::Instant::now(),
+                resources: None,
+            })
+            .collect();
+        let (_members_tx, members_rx) = watch::channel(members);
+        let mut worker = ReportWorker::new(
+            NodeId::new("w1"),
+            transport,
+            stall_config(),
+            snapshot_tx,
+            council_rx,
+            CancellationToken::new(),
+        )
+        .with_wake(Arc::clone(&agent.wake), members_rx);
+        worker.buildah_program = PathBuf::from("/nonexistent/buildah");
+        tokio::select! {
+            _ = worker.run() => panic!("the worker stopped"),
+            _ = agent.clone().serve(snapshot_rx) => panic!("the agent stopped"),
+            _ = script => {}
+        }
+    }
+
+    /// The next state report the council member hears, and when.
+    async fn next_report(
+        council: &crate::reporting::transport::InMemoryReportingTransport,
+    ) -> (StateReport, tokio::time::Instant) {
+        loop {
+            let (_, _, message) = tokio::time::timeout(INTERVAL * 4, council.recv())
+                .await
+                .expect("the node went silent")
+                .unwrap();
+            if let ReportingMessage::Report(report) = message {
+                return (report, tokio::time::Instant::now());
+            }
+        }
+    }
+
+    /// The state reports the council member hears in the next `time`.
+    async fn reports_in(
+        council: &crate::reporting::transport::InMemoryReportingTransport,
+        time: Duration,
+    ) -> usize {
+        let until = tokio::time::Instant::now() + time;
+        let mut heard = 0;
+        while tokio::time::timeout_at(until, next_report(council))
+            .await
+            .is_ok()
+        {
+            heard += 1;
+        }
+        heard
+    }
+
+    const INTERVAL: Duration = Duration::from_secs(5);
+
+    /// #3374: the leader hears that a replacement is healthy when it turns
+    /// healthy, not up to five seconds later.
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_replacement_reaches_the_leader_without_waiting_for_a_tick() {
+        let net = InMemoryReportingNetwork::new();
+        let council = net.register(addr(2)).await;
+        let agent = TestAgent::new(ContainerState::Starting);
+        while_reporting(&net, &agent, 3, async {
+            let (first, tick) = next_report(&council).await;
+            assert_eq!(
+                first.running_apps[0].health_status,
+                ReportHealthStatus::Starting
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            agent.becomes(ContainerState::Running);
+            let (report, at) = next_report(&council).await;
+            assert_eq!(
+                report.running_apps[0].health_status,
+                ReportHealthStatus::Healthy
+            );
+            let waited = at - tick - Duration::from_secs(1);
+            assert!(
+                waited < Duration::from_millis(200),
+                "the news waited {waited:?}"
+            );
+            // The timer keeps its own cadence.
+            let (_, next) = next_report(&council).await;
+            assert_eq!((next - tick).as_secs(), 5);
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_changes_makes_one_report() {
+        let net = InMemoryReportingNetwork::new();
+        let council = net.register(addr(2)).await;
+        let agent = TestAgent::new(ContainerState::Starting);
+        while_reporting(&net, &agent, 3, async {
+            next_report(&council).await;
+            for _ in 0..20 {
+                agent.becomes(ContainerState::Unhealthy);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                agent.becomes(ContainerState::Running);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(
+                reports_in(&council, Duration::from_secs(4)).await,
+                1,
+                "forty changes in 40 ms make one early report"
+            );
+            // The timer's, with how it ended.
+            let (report, _) = next_report(&council).await;
+            assert_eq!(
+                report.running_apps[0].health_status,
+                ReportHealthStatus::Healthy
+            );
+        })
+        .await;
+    }
+
+    /// An app that flaps for a minute costs the leader what the budget
+    /// allows and no more, and the timer's reports still arrive.
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_app_reports_no_faster_than_the_budget() {
+        for (nodes, least, most) in [(3, 100, 4 + 120), (1_000, 5, 1 + 12)] {
+            let net = InMemoryReportingNetwork::new();
+            let council = net.register(addr(2)).await;
+            let agent = TestAgent::new(ContainerState::Running);
+            while_reporting(&net, &agent, nodes, async {
+                next_report(&council).await;
+                let flapping = async {
+                    loop {
+                        agent.becomes(ContainerState::Unhealthy);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        agent.becomes(ContainerState::Running);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
+                };
+                let heard = tokio::select! {
+                    _ = flapping => unreachable!(),
+                    heard = reports_in(&council, Duration::from_secs(60)) => heard,
+                };
+                // The timer's own, give or take the one on the boundary.
+                let timed = 12;
+                assert!(
+                    (least + timed..=most + timed + 1).contains(&heard),
+                    "{nodes} nodes: {heard} reports in a minute"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// The wake-up is a hint. News whose wake-up never came goes with the
+    /// next tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_wake_up_still_converges_on_the_timer() {
+        let net = InMemoryReportingNetwork::new();
+        let council = net.register(addr(2)).await;
+        let agent = TestAgent::new(ContainerState::Starting);
+        while_reporting(&net, &agent, 3, async {
+            let (_, tick) = next_report(&council).await;
+            *agent.state.lock().unwrap() = ContainerState::Running;
+            let (report, at) = next_report(&council).await;
+            assert_eq!(
+                report.running_apps[0].health_status,
+                ReportHealthStatus::Healthy
+            );
+            assert!(at - tick <= INTERVAL + Duration::from_millis(50));
+        })
+        .await;
+    }
+
+    /// An early report that can't be delivered isn't retried early. The
+    /// timer's next report carries the news, and until one gets through,
+    /// wake-ups send nothing that could hold the timer's own attempt up.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_early_report_goes_with_the_next_tick() {
+        let net = InMemoryReportingNetwork::new();
+        let council = net.register(addr(2)).await;
+        let agent = TestAgent::new(ContainerState::Starting);
+        while_reporting(&net, &agent, 3, async {
+            let (_, tick) = next_report(&council).await;
+            net.partition(addr(1), addr(2)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            agent.becomes(ContainerState::Running);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            net.heal().await;
+            agent.wake.notify_one();
+            let (report, at) = next_report(&council).await;
+            assert_eq!(
+                report.running_apps[0].health_status,
+                ReportHealthStatus::Healthy
+            );
+            assert_eq!((at - tick).as_secs(), 5);
+            // Reports get through again, so news goes early again.
+            agent.becomes(ContainerState::Unhealthy);
+            let (_, early) = next_report(&council).await;
+            assert!(early - at < Duration::from_millis(200));
+        })
+        .await;
+    }
+
+    /// #3436: a cut connection that heals under the same leader. Nothing
+    /// tells the worker it healed, so only its own timer brings the node
+    /// back, within one interval.
+    #[tokio::test(start_paused = true)]
+    async fn reports_resume_within_an_interval_after_a_cut_heals() {
+        let net = InMemoryReportingNetwork::new();
+        let council = net.register(addr(2)).await;
+        let agent = TestAgent::new(ContainerState::Running);
+        while_reporting(&net, &agent, 3, async {
+            next_report(&council).await;
+            net.partition(addr(1), addr(2)).await;
+            assert_eq!(reports_in(&council, INTERVAL * 3).await, 0);
+            net.heal().await;
+            let healed = tokio::time::Instant::now();
+            let (_, at) = tokio::time::timeout(INTERVAL * 4, next_report(&council))
+                .await
+                .expect("the node never reported again after the cut healed");
+            assert!(
+                at - healed <= INTERVAL + Duration::from_millis(50),
+                "the node stayed silent for {:?} after the heal",
+                at - healed
+            );
+        })
+        .await;
+    }
+
+    /// A busy agent loop is covered for on the timer only: re-sending its
+    /// last state is no news, so a wake-up it can't answer sends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_up_the_agent_cannot_answer_re_sends_nothing() {
+        let net = InMemoryReportingNetwork::new();
+        let transport = net.register(addr(1)).await;
+        let council = net.register(addr(2)).await;
+        let (snapshot_tx, mut snapshot_rx) = mpsc::channel(16);
+        let (_council_tx, council_rx) = watch::channel(vec![(NodeId::new("c1"), addr(2))]);
+        let mut worker = ReportWorker::new(
+            NodeId::new("w1"),
+            transport,
+            stall_config(),
+            snapshot_tx,
+            council_rx,
+            CancellationToken::new(),
+        );
+        tokio::join!(
+            worker.send_report(Trigger::Due),
+            answer_one(&mut snapshot_rx)
+        );
+        assert_eq!(received_reports(&council).await.len(), 3);
+        worker.send_report(Trigger::Early).await;
+        assert!(received_reports(&council).await.is_empty());
+        worker.send_report(Trigger::Due).await;
+        assert_eq!(received_reports(&council).await.len(), 3);
     }
 
     #[tokio::test]
@@ -1235,5 +1655,70 @@ mod tests {
 
         shutdown.cancel();
         let _ = handle.await;
+    }
+
+    /// #3374: a node that keeps reporting early keeps nothing else alive.
+    /// Its writer lease runs out when it would have, the leader counts it
+    /// as silent, and a failover waits its whole time for gossip's word.
+    #[tokio::test(start_paused = true)]
+    async fn an_early_report_renews_no_writer_lease_and_shortens_no_failover() {
+        use crate::bun::failover::HomeWatch;
+        use crate::meat::AppId;
+        use crate::moves::types::Replica;
+        use crate::moves::writer_lease::{
+            FailoverTimings, FailoverView, LEASE, WriterContacts, book, should_fail_over,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let replica = Replica {
+            app: AppId::new("early-report-lease", "default"),
+            ordinal: 0,
+        };
+        // The home's side: granted once, and never renewed.
+        book().place(&BTreeMap::from([(replica.clone(), 1)]), 0);
+        let lease = book().grant(&replica, 1, 0).expect("a lease");
+        // The leader's side: that one grant, and a home gossip calls dead.
+        let granted = std::time::Instant::now();
+        let mut contacts = WriterContacts::new();
+        contacts.observe_term(1, granted);
+        assert!(contacts.record(&replica, granted));
+        let home = NodeId::new("w1");
+        let homes = BTreeSet::from([home.clone()]);
+        let mut watch = HomeWatch::default();
+        watch.dead_for(&homes, &BTreeSet::new(), granted);
+
+        let net = InMemoryReportingNetwork::new();
+        let council = net.register(addr(2)).await;
+        let agent = TestAgent::new(ContainerState::Starting);
+        while_reporting(&net, &agent, 3, async {
+            next_report(&council).await;
+            for state in [ContainerState::Running, ContainerState::Unhealthy] {
+                agent.becomes(state);
+                let (_, at) = next_report(&council).await;
+                assert!(at.elapsed() < Duration::from_millis(1));
+            }
+        })
+        .await;
+
+        let now = u64::try_from(LEASE.as_nanos()).unwrap();
+        let held = book().start_lease(&replica, 0).expect("still the lease");
+        assert_eq!(held.expires_ns, lease.expires_ns);
+        assert!(!book().all_leased(now));
+
+        let timings = FailoverTimings::default();
+        let mut may_fail_over = |after: Duration| {
+            let now = granted + after;
+            let view = FailoverView {
+                home_dead_for: watch.dead_for(&homes, &BTreeSet::new(), now).remove(&home),
+                home_silence: contacts.silence(&replica, now),
+                quorum: true,
+                standby_ready: true,
+            };
+            should_fail_over(&view, &timings)
+        };
+        assert!(!may_fail_over(
+            timings.failover_after - Duration::from_secs(1)
+        ));
+        assert!(may_fail_over(timings.failover_after));
     }
 }

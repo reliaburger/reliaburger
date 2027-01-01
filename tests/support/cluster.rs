@@ -75,6 +75,9 @@ pub fn cluster_tests_enabled() -> bool {
     std::env::var("RELIABURGER_CLUSTER_TESTS").is_ok()
 }
 
+/// How often a wired node reports to the leader, rather than every 5 s.
+const REPORT_INTERVAL_SECS: u64 = 1;
+
 /// Poll `cond` every `poll` until it returns true or `timeout` elapses.
 ///
 /// Checks once more after the deadline, so a condition that became true
@@ -670,7 +673,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             reporting_port,
             api_port,
             reporting_config: ReportingTreeSection {
-                report_interval_secs: 1,
+                report_interval_secs: REPORT_INTERVAL_SECS,
                 max_events_per_report: 100,
                 stale_report_timeout_secs,
                 ..Default::default()
@@ -894,6 +897,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
                 stale_node_grace: stale_node_grace.unwrap_or(Duration::from_secs(
                     ReportingTreeSection::default().stale_node_grace_secs,
                 )),
+                report_interval: Duration::from_secs(REPORT_INTERVAL_SECS),
                 drain_view: {
                     // As `bun` fills it: the API's members and the node's
                     // task-array service. A test that passed none has only
