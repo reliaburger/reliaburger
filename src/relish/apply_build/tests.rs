@@ -62,13 +62,21 @@ impl Stub {
         let status = answers.build.clone();
         let images = answers.images.clone();
         let asked = Arc::clone(&seen);
-        let apps = move || async move {
+        // What the node runs: it hears of the new spec seconds after the
+        // apply, so it still says the old image.
+        let runs: Vec<_> = images[0]
+            .iter()
+            .map(|image| serde_json::json!({"resource": "app.web", "image": image}))
+            .collect();
+        // What the cluster holds.
+        let spec = move || async move {
             let applied = asked.lock().unwrap().contains(&"apply");
-            let rows: Vec<_> = images[usize::from(applied)]
-                .iter()
-                .map(|image| serde_json::json!({"resource": "app.web", "image": image}))
-                .collect();
-            axum::Json(rows)
+            match &images[usize::from(applied)] {
+                Some(image) => Ok(axum::Json(serde_json::json!({
+                    "app": "web", "namespace": "default", "spec": {"image": image},
+                }))),
+                None => Err(StatusCode::NOT_FOUND),
+            }
         };
         let empty = || async { axum::Json(serde_json::json!([])) };
         let app = axum::Router::new()
@@ -118,7 +126,8 @@ impl Stub {
                 }),
             )
             .route("/v1/cluster/nodes", get(empty))
-            .route("/v1/apps", get(apps))
+            .route("/v1/apps", get(|| async { axum::Json(runs) }))
+            .route("/v1/apps/web/default/spec", get(spec))
             .route("/v1/status", get(empty))
             .route("/v1/diagnostics/apps", get(empty))
             .route("/v1/diagnostics/rollouts", get(empty));
@@ -286,7 +295,9 @@ async fn without_wait_the_answer_ends_at_the_apply() {
 }
 
 /// A rebuilt image with a new digest rolls its app out, and the answer says
-/// so. It doesn't for an app that wasn't there, or whose digest stayed.
+/// so. It doesn't for an app that wasn't there, or whose digest stayed. The
+/// digest is the cluster's: on three nodes, the one `relish` asked still ran
+/// the old image right after the apply, so the answer never said it (#3377).
 #[tokio::test]
 async fn the_answer_says_an_app_rolls_out_only_when_its_digest_changed() {
     for (before, rolls_out) in [(Some('b'), 1), (Some('a'), 0), (None, 0)] {
