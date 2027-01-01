@@ -507,6 +507,7 @@ pub(super) async fn setup_with_auth_leases_events_and_council(
         None,
         None,
         None,
+        None,
     );
     (app, shutdown)
 }
@@ -560,6 +561,7 @@ pub(super) async fn setup_with_council_and_deploy_history(
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,
@@ -1364,6 +1366,7 @@ async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
         None,
         None,
         None,
+        None,
     );
     let started = tokio::time::Instant::now();
     let response = tokio::time::timeout(
@@ -1653,6 +1656,7 @@ async fn setup_with_leases_council_and_arrays(
         None,
         None,
         Some(Arc::clone(&arrays)),
+        None,
     );
     (app, arrays, shutdown)
 }
@@ -4136,6 +4140,7 @@ async fn lease_created_through_a_lagging_follower_is_in_its_replica_when_returne
             None,
             None,
             None,
+            None,
         );
         let stop = CancellationToken::new();
         routers.push(router.clone());
@@ -6547,6 +6552,7 @@ async fn workload_admission_fixture(
         None,
         None,
         Some(service),
+        None,
     );
     (app, council, rx)
 }
@@ -7339,6 +7345,7 @@ async fn setup_with_capabilities(
         false,
         statics,
         crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,
@@ -11554,6 +11561,7 @@ fn webhook_setup_for_council(
         None,
         None,
         None,
+        None,
     );
     (app, webhook_rx, shutdown)
 }
@@ -11874,6 +11882,7 @@ async fn webhook_fails_closed_without_a_configured_secret() {
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,
@@ -13179,6 +13188,7 @@ fn hung_write_router(
         None,
         None,
         task_arrays,
+        None,
     );
     (app, commands)
 }
@@ -13788,6 +13798,7 @@ fn webhook_boundary_setup(
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,
@@ -15220,6 +15231,7 @@ async fn a_strict_follower_hides_plain_config_its_lenient_leader_showed() {
         None,
         None,
         None,
+        None,
     );
 
     let (status, reply) = send_bounded(
@@ -15359,6 +15371,7 @@ async fn console_node_on(
         false,
         workload_fault_static_capabilities(),
         crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,
@@ -16656,6 +16669,7 @@ async fn setup_with_council_members_and_reports(
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,

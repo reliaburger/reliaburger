@@ -95,8 +95,7 @@ use addresses::{
 };
 pub(crate) use apply::{
     AuditedByLeader, FORWARDED_CLIENT_HEADER, LEADER_AUDITED_HEADER, LEADER_FORWARDED_HEADER,
-    NoLeaderRoute, bind_images, carry_leader_audit, leader_api_url, leader_to_forward_to,
-    mark_leader_forwarded,
+    NoLeaderRoute, bind_images, carry_leader_audit, leader_api_url, mark_leader_forwarded,
 };
 use apply::{apply_handler, cluster_apply};
 use apps::{delete_handler, exec_handler, release_handler, scale_handler, stop_handler};
@@ -589,6 +588,12 @@ pub struct ApiState {
     pub rollup_store: Option<Arc<RwLock<RollupStore>>>,
     /// Cluster membership for cross-node queries (populated from gossip).
     pub membership: Option<Arc<RwLock<Vec<NodeMembershipInfo>>>>,
+    /// The gossip control-plane directory, which names the leader and its
+    /// API address to every node — workers outside Raft included. Leader
+    /// forwarding (`leader_api_url`) resolves the leader through it, so a
+    /// node with no Raft seat still forwards rather than answering 503.
+    /// `None` on small embedded/test routers, which fall back to Raft.
+    pub directory: Option<tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>>,
     /// API token store, seeded from the council's `SecurityState` and refreshed
     /// live. Read by the auth middleware. Production Bun always supplies one;
     /// `None` remains available to small embedded/test routers.
@@ -728,6 +733,7 @@ pub fn router(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -769,6 +775,7 @@ pub fn router_with_upgrade(
     jwt_verifier: Option<crate::sesame::auth::WorkloadJwtVerifier>,
     status: Option<super::agent::StatusReader>,
     task_arrays: Option<Arc<super::task_array_leader::TaskArrayService>>,
+    directory: Option<tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>>,
 ) -> Router {
     let token_last_used = crate::sesame::auth::new_token_last_used();
     let state = ApiState {
@@ -787,6 +794,7 @@ pub fn router_with_upgrade(
         council,
         rollup_store,
         membership,
+        directory,
         token_store: token_store.clone(),
         token_last_used: token_last_used.clone(),
         service_token: service_token.clone(),

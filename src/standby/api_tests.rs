@@ -159,6 +159,7 @@ async fn node_api_reports(
         None,
         None,
         None,
+        None,
     )
     .layer(axum::Extension(VolumeTransferPolicy {
         allow_insecure: true,
@@ -1275,6 +1276,7 @@ async fn leader_api_with_capabilities(
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
+        None,
         None,
         None,
         None,

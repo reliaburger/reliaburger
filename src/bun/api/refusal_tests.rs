@@ -1502,6 +1502,7 @@ impl Cluster {
             None,
             None,
             None,
+            None,
         );
         let home_certificate = init.node_certificate.certificate_der.clone();
         let foreign_certificate = foreign.node_certificate.certificate_der.clone();
@@ -2418,6 +2419,7 @@ impl SecondNode {
             false,
             capabilities(),
             crate::bun::readiness::ReadinessTracker::new(),
+            None,
             None,
             None,
             None,
@@ -5076,6 +5078,7 @@ async fn a_scoped_token_is_not_shown_another_tenants_running_attempts() {
         None,
         None,
         Some(Arc::new(service)),
+        None,
     );
     let address = serve(app, &stop).await;
     let call = Call {

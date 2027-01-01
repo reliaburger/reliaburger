@@ -12,10 +12,9 @@
 //! third node has no seat, not even a learner's, and that it can already
 //! reach the leader, so a refusal isn't a node that is still starting.
 //!
-//! A probe: six of the seven tests fail today, so no gate runs them yet.
-//! #436 was the same fault on `GET /v1/diagnostics/apps`. When the issue
-//! for the rest is filed, these join `make test-cluster` with a case in
-//! `tests/contracts/manifest.json`. Until then, by hand:
+//! #436 was the same fault on `GET /v1/diagnostics/apps`; #3487 tracks the
+//! rest. These run under `make test-cluster` (a case each in
+//! `tests/contracts/manifest.json`), or by hand:
 //! `RELIABURGER_CLUSTER_TESTS=1 cargo nextest run --test seatless_node --run-ignored=only`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -290,7 +289,7 @@ impl Cluster {
     /// Wait until the leader sees three live nodes and each worker can
     /// already reach the leader: it refuses a token nobody issued, so it
     /// holds the leader's security view, and its `GET /v1/diagnostics/apps`,
-    /// which forwards through the gossip directory (#436), answers 200, so
+    /// which forwards through the gossip directory (#436, #3487), answers 200, so
     /// it knows who leads.
     async fn wait_until_settled(&self) {
         wait_until(
@@ -382,6 +381,53 @@ impl Cluster {
         )
     }
 
+    /// The leader's committed replica count for the probe app, or `None`
+    /// while the spec isn't readable.
+    async fn leader_spec_replicas(&self) -> Option<u64> {
+        self.nodes[LEADER]
+            .get_json("/v1/apps/seatless-probe/default/spec")
+            .await
+            .and_then(|view| view["spec"]["replicas"].as_u64())
+    }
+
+    /// The names in the leader's token list.
+    async fn leader_token_names(&self) -> Vec<String> {
+        self.nodes[LEADER]
+            .get_json("/v1/token/list")
+            .await
+            .map(|list| {
+                list["tokens"]
+                    .as_array()
+                    .map(|tokens| {
+                        tokens
+                            .iter()
+                            .filter_map(|token| token["name"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The node ids in the leader's join-token list.
+    async fn leader_join_token_nodes(&self) -> Vec<String> {
+        self.nodes[LEADER]
+            .get_json("/v1/join-token/list")
+            .await
+            .map(|list| {
+                list["join_tokens"]
+                    .as_array()
+                    .map(|tokens| {
+                        tokens
+                            .iter()
+                            .filter_map(|token| token["node_id"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
     /// A one-task job's manifest.
     fn job_manifest(&self) -> String {
         self.write(
@@ -419,7 +465,7 @@ impl Cluster {
 }
 
 #[tokio::test]
-#[ignore = "three real Bun processes; a probe with no issue yet, #436 was this bug on one route"]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
 async fn apply_through_a_node_with_no_council_seat_commits_the_app() {
     let cluster = Cluster::start().await;
     let app = cluster.app_manifest();
@@ -438,7 +484,7 @@ async fn apply_through_a_node_with_no_council_seat_commits_the_app() {
 }
 
 #[tokio::test]
-#[ignore = "three real Bun processes; a probe with no issue yet, #436 was this bug on one route"]
+#[ignore = "three real Bun processes; empty-state council reads/dry-run, #3487 step 2 (reads not yet forwarded)"]
 async fn a_dry_run_through_a_node_with_no_council_seat_finds_an_applied_app_unchanged() {
     let cluster = Cluster::start().await;
     let app = cluster.app_manifest();
@@ -467,7 +513,7 @@ async fn a_dry_run_through_a_node_with_no_council_seat_finds_an_applied_app_unch
 }
 
 #[tokio::test]
-#[ignore = "three real Bun processes; a probe with no issue yet, #436 was this bug on one route"]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
 async fn a_batch_submitted_through_a_node_with_no_council_seat_is_admitted() {
     let cluster = Cluster::start().await;
 
@@ -483,7 +529,7 @@ async fn a_batch_submitted_through_a_node_with_no_council_seat_is_admitted() {
 }
 
 #[tokio::test]
-#[ignore = "three real Bun processes; a probe with no issue yet, #436 was this bug on one route"]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
 async fn a_batch_reads_back_through_a_node_with_no_council_seat() {
     let cluster = Cluster::start().await;
     let batch = cluster
@@ -568,7 +614,7 @@ const COUNCIL_READS: &[CouncilRead] = &[
 ];
 
 #[tokio::test]
-#[ignore = "three real Bun processes; a probe with no issue yet, #436 was this bug on one route"]
+#[ignore = "three real Bun processes; empty-state council reads/dry-run, #3487 step 2 (reads not yet forwarded)"]
 async fn council_state_reads_through_a_node_with_no_council_seat_match_the_leaders() {
     let cluster = Cluster::start().await;
     // Give the leader something of each kind to show.
@@ -647,7 +693,7 @@ async fn council_state_reads_through_a_node_with_no_council_seat_match_the_leade
 }
 
 #[tokio::test]
-#[ignore = "three real Bun processes; a probe with no issue yet, #436 was this bug on one route"]
+#[ignore = "three real Bun processes; empty-state council reads/dry-run, #3487 step 2 (reads not yet forwarded)"]
 async fn the_node_list_through_a_node_with_no_council_seat_marks_the_council_and_the_leader() {
     let cluster = Cluster::start().await;
     let marks = |listed: Value| -> Vec<(String, bool, bool)> {
@@ -699,7 +745,7 @@ async fn the_node_list_through_a_node_with_no_council_seat_marks_the_council_and
 /// council. Each must be applied there, not only answered: a write a worker
 /// accepted and the council never saw would be lost.
 #[tokio::test]
-#[ignore = "three real Bun processes; a probe with no issue yet, #436 was this bug on one route"]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
 async fn writes_a_node_with_no_council_seat_accepts_are_applied_on_the_leader() {
     let cluster = Cluster::start().await;
     let leader = &cluster.nodes[LEADER];
@@ -789,4 +835,161 @@ async fn writes_a_node_with_no_council_seat_accepts_are_applied_on_the_leader() 
     );
     let capacity = leader.get_json("/v1/cluster/capacity").await.unwrap();
     assert_eq!(cordoned(&capacity), Some(false), "{capacity}");
+}
+
+/// `relish scale` through a node with no council seat reaches the leader and
+/// changes its committed replica count.
+#[tokio::test]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
+async fn scale_through_a_node_with_no_council_seat_reaches_the_leader() {
+    let cluster = Cluster::start().await;
+    let app = cluster.app_manifest();
+    assert_success(
+        &cluster.relish(LEADER, &["apply", &app]),
+        "apply on the leader",
+    );
+    wait_until("the leader to hold the app", WAIT, async || {
+        cluster.leader_holds("app.seatless-probe").await
+    })
+    .await;
+
+    assert_success(
+        &cluster.relish(SEATLESS, &["scale", "--replicas", "3", "seatless-probe"]),
+        "scale through the seatless node",
+    );
+
+    wait_until("the leader's spec to reach 3 replicas", WAIT, async || {
+        cluster.leader_spec_replicas().await == Some(3)
+    })
+    .await;
+}
+
+/// `relish stop` then `relish delete` through a node with no council seat
+/// reach the leader: the app stops, then leaves the council's state.
+#[tokio::test]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
+async fn stop_and_delete_through_a_node_with_no_council_seat_reach_the_leader() {
+    let cluster = Cluster::start().await;
+    let app = cluster.app_manifest();
+    assert_success(
+        &cluster.relish(LEADER, &["apply", &app]),
+        "apply on the leader",
+    );
+    wait_until("the leader to hold the app", WAIT, async || {
+        cluster.leader_holds("app.seatless-probe").await
+    })
+    .await;
+
+    // Stop forwards to the leader, which commits it before answering — a
+    // follower's 503 would fail `assert_success`. The leader still lists the
+    // app (a stopped app keeps its spec), so the delete below is the read-back
+    // that proves a forwarded write changed the leader's committed state.
+    assert_success(
+        &cluster.relish(SEATLESS, &["stop", "seatless-probe"]),
+        "stop through the seatless node",
+    );
+    assert!(
+        cluster.leader_holds("app.seatless-probe").await,
+        "the leader still lists a stopped app"
+    );
+
+    assert_success(
+        &cluster.relish(SEATLESS, &["delete", "seatless-probe"]),
+        "delete through the seatless node",
+    );
+    wait_until("the leader to drop the app", WAIT, async || {
+        !cluster.leader_holds("app.seatless-probe").await
+    })
+    .await;
+}
+
+/// `relish rollback` through a node with no council seat reaches the leader
+/// rather than answering 503: with no prior deploy it gives the leader's own
+/// 404, the same answer the leader gives, never a follower's "no leader".
+#[tokio::test]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
+async fn a_rollback_through_a_node_with_no_council_seat_reaches_the_leader() {
+    let cluster = Cluster::start().await;
+    let app = cluster.app_manifest();
+    assert_success(
+        &cluster.relish(LEADER, &["apply", &app]),
+        "apply on the leader",
+    );
+    wait_until("the leader to hold the app", WAIT, async || {
+        cluster.leader_holds("app.seatless-probe").await
+    })
+    .await;
+
+    // A forward reaches the leader, which answers from its own state. With
+    // no earlier deploy that is a 404; the point is the seatless node gives
+    // the leader's answer, not the 503 it used to (`no cluster leader known`).
+    let leader_rollback = cluster.relish(LEADER, &["-o", "json", "rollback", "seatless-probe"]);
+    let seatless_rollback = cluster.relish(SEATLESS, &["-o", "json", "rollback", "seatless-probe"]);
+    assert_eq!(
+        seatless_rollback.status.code(),
+        leader_rollback.status.code(),
+        "rollback through the seatless node differs from the leader's:\nleader:\n{}\nseatless:\n{}",
+        describe(&leader_rollback),
+        describe(&seatless_rollback)
+    );
+    let seatless_err = String::from_utf8_lossy(&seatless_rollback.stderr);
+    assert!(
+        !seatless_err.contains("no cluster leader known"),
+        "rollback through the seatless node answered 503 instead of forwarding:\n{}",
+        describe(&seatless_rollback)
+    );
+}
+
+/// `relish token create`, `token revoke` and `join-token create` through a
+/// node with no council seat reach the leader and change its security state.
+#[tokio::test]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
+async fn token_writes_through_a_node_with_no_council_seat_reach_the_leader() {
+    let cluster = Cluster::start().await;
+
+    assert_success(
+        &cluster.relish(
+            SEATLESS,
+            &[
+                "token",
+                "create",
+                "--name",
+                "via-seatless",
+                "--role",
+                "read-only",
+            ],
+        ),
+        "create a token through the seatless node",
+    );
+    wait_until("the leader to hold the new token", WAIT, async || {
+        cluster
+            .leader_token_names()
+            .await
+            .contains(&"via-seatless".to_string())
+    })
+    .await;
+
+    assert_success(
+        &cluster.relish(SEATLESS, &["token", "revoke", "via-seatless"]),
+        "revoke the token through the seatless node",
+    );
+    wait_until("the leader to drop the revoked token", WAIT, async || {
+        !cluster
+            .leader_token_names()
+            .await
+            .contains(&"via-seatless".to_string())
+    })
+    .await;
+
+    assert_success(
+        &cluster.relish(SEATLESS, &["join-token", "create", "--node-id", "node-09"]),
+        "mint a join token through the seatless node",
+    );
+    wait_until("the leader to hold the join token", WAIT, async || {
+        cluster
+            .leader_join_token_nodes()
+            .await
+            .contains(&"node-09".to_string())
+    })
+    .await;
 }

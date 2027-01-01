@@ -2133,18 +2133,45 @@ pub(crate) async fn leader_to_forward_to(
 /// [`leader_to_forward_to`]). `inbound` is the request being forwarded;
 /// a request this node starts itself passes an empty map.
 ///
-/// Preferred source is the gossip-fed membership table (it stores real
-/// per-node API addresses); the fallback derives from the leader's
-/// raft IP and this node's own API port, which is correct only when
-/// ports are uniform across the cluster.
+/// Resolves through the gossip directory in [`ApiState::directory`], the
+/// one source a node with no Raft seat has for the leader (a worker's Raft
+/// metrics name no leader, so without this it answered 503). This is the
+/// single resolver behind both it and [`super::upgrade::leader_base_url`].
 pub(crate) async fn leader_api_url(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     inbound: &HeaderMap,
 ) -> Result<String, NoLeaderRoute> {
-    let leader_id = leader_to_forward_to(council, inbound)
-        .await?
-        .ok_or(NoLeaderRoute::Unknown)?;
+    resolve_leader_url(state, council, inbound, state.directory.as_ref()).await
+}
+
+/// The shared leader-URL resolver. Tries `directory` (gossip) first, which
+/// works on every node including workers outside Raft, then falls back to
+/// the Raft membership table when no directory is attached (embedded and
+/// test routers).
+///
+/// The fallback derives the address from the leader's raft IP and this
+/// node's own API port, correct only when ports are uniform across the
+/// cluster; the gossip table stores real per-node API addresses.
+pub(crate) async fn resolve_leader_url(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    inbound: &HeaderMap,
+    directory: Option<&tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>>,
+) -> Result<String, NoLeaderRoute> {
+    // The guard rules this node out and refuses a re-forward; its leader id
+    // (from Raft) is `None` on a worker, which the gossip directory covers.
+    let leader_id = leader_to_forward_to(council, inbound).await?;
+
+    if let Some(directory) = directory
+        && let Some(address) =
+            crate::cluster::directory::leader_api_address(Some(&council.metrics()), directory)
+    {
+        return Ok(state.cluster_http.url(&address.to_string(), ""));
+    }
+
+    // No directory (embedded/test routers): resolve through Raft membership.
+    let leader_id = leader_id.ok_or(NoLeaderRoute::Unknown)?;
     let (leader_name, leader_ip) = {
         let metrics = council.metrics();
         let metrics = metrics.borrow();

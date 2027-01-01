@@ -1559,6 +1559,7 @@ async fn follower_router(
         None,
         None,
         None,
+        None,
     )
     .layer(axum::Extension(LeaderDirectory(directory_rx)));
     Follower {

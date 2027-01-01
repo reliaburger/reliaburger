@@ -299,7 +299,8 @@ revoke tokens, so neither counts as a replacement. Revoking a token, or letting 
 dashboard session that was logged in with it.
 
 `create`, `rotate`, `revoke` and `join-token create` work against any node: a
-follower forwards them to the leader, with your credential. A new token works
+node that isn't the leader — a council follower or a node with no council seat
+alike — forwards them to the leader, with your credential. A new token works
 at once on the node you asked and on the leader, and on the others within about
 five seconds, so point a script at one node until then.
 

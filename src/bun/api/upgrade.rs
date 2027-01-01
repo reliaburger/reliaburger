@@ -201,14 +201,13 @@ pub(super) async fn leader_base_url(
     directory: Option<&LeaderDirectory>,
     inbound: &HeaderMap,
 ) -> Result<String, NoLeaderRoute> {
-    leader_to_forward_to(council, inbound).await?;
-    let advertised = directory.and_then(|LeaderDirectory(directory)| {
-        crate::cluster::directory::leader_api_address(Some(&council.metrics()), directory)
-    });
-    match advertised {
-        Some(address) => Ok(state.cluster_http.url(&address.to_string(), "")),
-        None => leader_api_url(state, council, inbound).await,
-    }
+    // Prefer the directory the caller extracted from the request extension;
+    // fall back to the one on the state, the same gossip source. Both reach
+    // the shared resolver, so the two helpers agree.
+    let directory = directory
+        .map(|LeaderDirectory(directory)| directory)
+        .or(state.directory.as_ref());
+    super::apply::resolve_leader_url(state, council, inbound, directory).await
 }
 
 /// Send an upgrade control call on to the leader when this node isn't it.

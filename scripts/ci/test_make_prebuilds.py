@@ -355,7 +355,7 @@ class MakefileBuildScope(unittest.TestCase):
         "test-standard-clients": {"suite"},
         "test-cluster": {"cluster_failover", "cluster_gossip", "council_self_healing",
                          "council_disaster_recovery", "placement", "cluster_task_arrays",
-                         "registry_durability", "demos"},
+                         "registry_durability", "seatless_node", "demos"},
         "test-hollow": {"hollow_nodes", "reporting_tcp"},
     }
     # Targets whose filter selects library tests only.

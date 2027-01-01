@@ -173,6 +173,7 @@ impl TestHarness {
             None,
             Some(status_reader),
             Some(service),
+            None,
         );
         let server_shutdown = shutdown.clone();
 

@@ -41,7 +41,7 @@ OWNERS = {
 # archives them with the test binaries.
 ARCHIVED_BINARIES = (
     'cluster_failover', 'cluster_gossip', 'council_self_healing', 'council_disaster_recovery',
-    'placement', 'cluster_task_arrays', 'registry_durability', 'demos',
+    'placement', 'cluster_task_arrays', 'registry_durability', 'seatless_node', 'demos',
     'integration', 'self_upgrade', 'self_upgrade_cluster', 'suite',
 )
 ARCHIVE_COMMAND = (['cargo', 'nextest', 'archive', '--locked', '--archive-file', 'tests.tar.zst']

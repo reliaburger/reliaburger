@@ -103,6 +103,7 @@ fn router(fixture: Fixture, shutdown: &CancellationToken) -> (Router, Vec<tempfi
         None,
         None,
         None,
+        None,
     );
     let app = app.layer(axum::Extension(
         crate::mustard::stats::GossipStats::default(),

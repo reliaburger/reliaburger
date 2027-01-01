@@ -11664,6 +11664,110 @@
       "boundaries": [
         "A 12 GiB sparse file stands in for a volume whose hash is slow: its holes hash at memory speed, so the hash lasts seconds, not the hours a real large volume takes. The runtime runs the app as a host process."
       ]
+    },
+    {
+      "id": "issue-3487-seatless-node-forwarding",
+      "issue": 3487,
+      "promise": "A node with no council seat forwards writes to the leader and answers council reads as the leader does, exercised end to end on a real TLS cluster.",
+      "supported_paths": [
+        "Each seatless-node case runs under make test-cluster through its declared owner."
+      ],
+      "refused_paths": [
+        "A missing, skipped or wrong-owner case cannot qualify the promise."
+      ],
+      "boundaries": [
+        "Host/feature selection is checked by actual discovery; the source table has no CI authority."
+      ],
+      "cases": [
+        {
+          "id": "issue-3487-reliaburger-seatless_node-apply_through_a_node_with_no_council_seat_commits_the_app",
+          "binary": "reliaburger::seatless_node",
+          "test": "apply_through_a_node_with_no_council_seat_commits_the_app",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-a_batch_submitted_through_a_node_with_no_council_seat_is_admitted",
+          "binary": "reliaburger::seatless_node",
+          "test": "a_batch_submitted_through_a_node_with_no_council_seat_is_admitted",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-a_batch_reads_back_through_a_node_with_no_council_seat",
+          "binary": "reliaburger::seatless_node",
+          "test": "a_batch_reads_back_through_a_node_with_no_council_seat",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-writes_a_node_with_no_council_seat_accepts_are_applied_on_the_leader",
+          "binary": "reliaburger::seatless_node",
+          "test": "writes_a_node_with_no_council_seat_accepts_are_applied_on_the_leader",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-scale_through_a_node_with_no_council_seat_reaches_the_leader",
+          "binary": "reliaburger::seatless_node",
+          "test": "scale_through_a_node_with_no_council_seat_reaches_the_leader",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-stop_and_delete_through_a_node_with_no_council_seat_reach_the_leader",
+          "binary": "reliaburger::seatless_node",
+          "test": "stop_and_delete_through_a_node_with_no_council_seat_reach_the_leader",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-a_rollback_through_a_node_with_no_council_seat_reaches_the_leader",
+          "binary": "reliaburger::seatless_node",
+          "test": "a_rollback_through_a_node_with_no_council_seat_reaches_the_leader",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-token_writes_through_a_node_with_no_council_seat_reach_the_leader",
+          "binary": "reliaburger::seatless_node",
+          "test": "token_writes_through_a_node_with_no_council_seat_reach_the_leader",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        }
+      ]
     }
   ]
 }

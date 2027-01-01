@@ -4204,6 +4204,12 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         jwt_verifier,
         Some(status_reader),
         Some(Arc::clone(&task_arrays)),
+        // The gossip directory, so leader forwarding works on a node with no
+        // Raft seat (a worker). Same receiver the `LeaderDirectory` layer below
+        // uses; cloned here because `registry_directory` was moved above.
+        leader_directory
+            .as_ref()
+            .map(|api::LeaderDirectory(rx)| rx.clone()),
     );
     // Whether this node moves volumes without node certificates (#657, S2-4),
     // as source and leader (the reconciler reads the same value).

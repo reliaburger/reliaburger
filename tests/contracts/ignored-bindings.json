@@ -3130,5 +3130,53 @@
     "function": "btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes",
     "binary": "reliaburger",
     "test": "rehearsal::seed::tests::btrfs_a_copy_is_filled_on_btrfs_loop_and_plain_test_volumes"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "apply_through_a_node_with_no_council_seat_commits_the_app",
+    "binary": "reliaburger::seatless_node",
+    "test": "apply_through_a_node_with_no_council_seat_commits_the_app"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "a_batch_submitted_through_a_node_with_no_council_seat_is_admitted",
+    "binary": "reliaburger::seatless_node",
+    "test": "a_batch_submitted_through_a_node_with_no_council_seat_is_admitted"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "a_batch_reads_back_through_a_node_with_no_council_seat",
+    "binary": "reliaburger::seatless_node",
+    "test": "a_batch_reads_back_through_a_node_with_no_council_seat"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "writes_a_node_with_no_council_seat_accepts_are_applied_on_the_leader",
+    "binary": "reliaburger::seatless_node",
+    "test": "writes_a_node_with_no_council_seat_accepts_are_applied_on_the_leader"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "scale_through_a_node_with_no_council_seat_reaches_the_leader",
+    "binary": "reliaburger::seatless_node",
+    "test": "scale_through_a_node_with_no_council_seat_reaches_the_leader"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "stop_and_delete_through_a_node_with_no_council_seat_reach_the_leader",
+    "binary": "reliaburger::seatless_node",
+    "test": "stop_and_delete_through_a_node_with_no_council_seat_reach_the_leader"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "a_rollback_through_a_node_with_no_council_seat_reaches_the_leader",
+    "binary": "reliaburger::seatless_node",
+    "test": "a_rollback_through_a_node_with_no_council_seat_reaches_the_leader"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "token_writes_through_a_node_with_no_council_seat_reach_the_leader",
+    "binary": "reliaburger::seatless_node",
+    "test": "token_writes_through_a_node_with_no_council_seat_reach_the_leader"
   }
 ]

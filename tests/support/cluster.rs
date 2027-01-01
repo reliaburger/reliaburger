@@ -1016,6 +1016,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             Some(status_reader.clone()),
             Some(Arc::clone(&task_arrays)),
+            None,
         )
     } else if custom_task_arrays {
         api::router_with_upgrade(
@@ -1053,6 +1054,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             None,
             Some(Arc::clone(&task_arrays)),
+            None,
         )
     } else {
         api::router_with_upgrade(
@@ -1090,6 +1092,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
             None,
             Some(status_reader),
             Some(Arc::clone(&task_arrays)),
+            None,
         )
     };
     let app = match capacity_admission {

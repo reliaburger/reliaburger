@@ -180,6 +180,7 @@ async fn node_api(
         None,
         None,
         None,
+        None,
     );
     let router = match policy {
         Some(policy) => router.layer(axum::Extension(policy)),
