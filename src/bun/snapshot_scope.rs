@@ -89,26 +89,48 @@ pub fn placed_on(node: &str) -> Option<PlacedApps> {
         .cloned()
 }
 
-/// Whether `app`, which has just left `node`'s placement, left because it
-/// was stopped, with `node` still the home of its volumes: then nothing has
-/// written to them since, here or elsewhere, and the node takes one last
-/// snapshot (#3367). `apps` must be the leader's answer after the replica
-/// stopped. That's what stands in for the writer lease, which a stopped app
-/// no longer has: a cut-off home can't get the answer, and one that is back
-/// after a move, a failover or a restore isn't among the homes in it.
+/// What a node owes the volumes of an app whose replica has just stopped
+/// there and isn't placed there any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastSnapshot {
+    /// One last snapshot: the app was stopped with this node as its home,
+    /// by `relish stop` or by a forced drain, and nothing has written to its
+    /// volumes since, here or elsewhere.
+    Due,
+    /// Nothing: the app moved on, is coming back, or was deleted.
+    NotDue,
+    /// It isn't settled yet: a move, a failover or a restore holds this
+    /// node's copy. If it's cancelled the data stays here.
+    AfterMove,
+}
+
+/// Whether `node` takes one last snapshot of `app`'s volumes (#3367).
+/// `apps` must be the leader's answer after the replica stopped. That's what
+/// stands in for the writer lease, which a stopped app no longer has: a
+/// cut-off home can't get the answer, and one that is back after a move, a
+/// failover or a restore isn't among the homes in it.
 ///
 /// A deleted app isn't in the answer, and neither is where it last lived,
 /// so its copy here could be an old one: no. Nor is a daemon set's or an
 /// app's whose last home was decommissioned, which have no home to compare.
-pub fn stopped_at_home(apps: &[DesiredAppEvidence], node: &str, app: &AppId) -> bool {
-    apps.iter()
+pub fn last_snapshot(apps: &[DesiredAppEvidence], node: &str, app: &AppId) -> LastSnapshot {
+    let is_here = |nodes: &[String]| nodes.iter().any(|name| name == node);
+    let Some(row) = apps
+        .iter()
         .find(|row| row.app == app.name && row.namespace == app.namespace)
-        .is_some_and(|row| {
-            row.stopped
-                && row.volume_homes.iter().any(|home| home == node)
-                && !row.moving_copies.iter().any(|copy| copy == node)
-                && !row.placements.contains_key(node)
-        })
+    else {
+        return LastSnapshot::NotDue;
+    };
+    if is_here(&row.moving_copies) {
+        return LastSnapshot::AfterMove;
+    }
+    let stopped_here =
+        is_here(&row.force_stopped_on) || (row.stopped && is_here(&row.volume_homes));
+    if stopped_here && !row.placements.contains_key(node) {
+        LastSnapshot::Due
+    } else {
+        LastSnapshot::NotDue
+    }
 }
 
 /// Which apps a sweep may snapshot.
@@ -267,15 +289,30 @@ mod tests {
     /// else the copy here may be stale, or is about to be.
     #[test]
     fn only_an_app_stopped_at_home_leaves_a_last_snapshot() {
-        let at_n1 = |rows: &[DesiredAppEvidence]| stopped_at_home(rows, "n1", &db());
+        let judged = |rows: &[DesiredAppEvidence]| last_snapshot(rows, "n1", &db());
+        let at_n1 = |rows: &[DesiredAppEvidence]| judged(rows) == LastSnapshot::Due;
         assert!(at_n1(&db_row(|_| {})));
         // It moved, failed over or was restored elsewhere, and was stopped
         // there: a home that was cut off meanwhile learns of both at once.
         assert!(!at_n1(&db_row(|row| row.volume_homes = vec!["n2".into()])));
         // It moved and runs, or is being applied again.
         assert!(!at_n1(&db_row(|row| row.stopped = false)));
-        // A restore of the stopped app is under way.
-        assert!(!at_n1(&db_row(|row| row.moving_copies = vec!["n1".into()])));
+        // A restore of the stopped app is under way: ask again after it.
+        assert_eq!(
+            judged(&db_row(|row| row.moving_copies = vec!["n1".into()])),
+            LastSnapshot::AfterMove
+        );
+        // A forced drain stopped a replica here, and another runs on n2.
+        let forced = |node: &str| {
+            db_row(|row| {
+                row.stopped = false;
+                row.volume_homes = vec!["n2".into()];
+                row.placements.insert("n2".into(), 1);
+                row.force_stopped_on = vec![node.into()];
+            })
+        };
+        assert!(at_n1(&forced("n1")));
+        assert!(!at_n1(&forced("n3")));
         assert!(!at_n1(&db_row(|row| {
             row.placements.insert("n1".into(), 1);
         })));

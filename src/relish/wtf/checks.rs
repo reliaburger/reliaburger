@@ -381,6 +381,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "diagnostics",
     },
     CheckKind {
+        id: "last-snapshots",
+        findings: &["last-snapshot-failed"],
+        sources: &["last_snapshot_failures"],
+        tests: "Reads every node's `stop` events. An app that stopped on a node with a \
+                snapshot schedule, by `relish stop` or a forced drain, and whose last \
+                snapshot failed every time is a warning, until a later event on that node \
+                says the app deployed there again or somebody ran `relish snapshot \
+                create`. With no such app there's no row.",
+        docs: "11_images-and-volumes.md#snapshots",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "services",
         findings: &["no-backends"],
         sources: &["services"],

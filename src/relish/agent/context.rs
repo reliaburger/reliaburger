@@ -1645,6 +1645,7 @@ mod tests {
                     },
                 ]),
                 orphan_refusals: available(Vec::new()),
+                last_snapshot_failures: available(Vec::new()),
             },
         }
     }
@@ -3088,6 +3089,7 @@ mod tests {
                 line: "web: fatal: listener refused to bind".to_string(),
             }]),
             orphan_refusals: available(Vec::new()),
+            last_snapshot_failures: available(Vec::new()),
         };
         inputs
     }

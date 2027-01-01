@@ -1146,6 +1146,7 @@ mod tests {
     fn held(app: &str, wanted: u32, placed: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: app.to_string(),

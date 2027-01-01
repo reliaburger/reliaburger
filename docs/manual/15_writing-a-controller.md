@@ -194,6 +194,7 @@ token can see, sorted by namespace and name:
 | `unschedulable` | Present when only some replicas found a node |
 | `volume_home_away` | Present when the node holding its volume is out of the cluster |
 | `volume_homes` | The nodes holding its managed volumes; absent when it has none |
+| `force_stopped_on` | The draining nodes where `relish drain --force` holds a replica stopped on its managed volumes; absent when there are none |
 | `rollout_failed` | Present when the current spec failed to roll out |
 
 ### An app's spec

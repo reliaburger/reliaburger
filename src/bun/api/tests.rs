@@ -53,6 +53,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
     };
     let evidence = |app: &str, namespace: &str| crate::bun::diagnostics::DesiredAppEvidence {
         drain_waiting: Vec::new(),
+        force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: app.to_string(),
@@ -10036,6 +10037,95 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     assert_eq!(homes(&retired)[0].1, ["node-1".to_string()]);
 }
 
+/// #3367 review: the leader names every node where a forced drain stopped a
+/// replica that keeps its data in a managed volume there. Nothing else in
+/// the row does: with another replica left, its homes are the others'.
+#[test]
+fn council_app_evidence_names_where_a_forced_drain_stopped_a_volume_app() {
+    use crate::cluster::drain::{DrainOptions, DrainOwner, DrainRecord, forced_stops};
+    let stopped_on = |spec: &str,
+                      nodes: &[&str],
+                      change: &dyn Fn(&mut crate::council::types::DesiredState)|
+     -> Vec<String> {
+        let mut desired = crate::council::types::DesiredState::default();
+        let db = crate::meat::types::AppId::new("db", "prod");
+        desired
+            .apps
+            .insert(db.clone(), toml::from_str(spec).unwrap());
+        let mut placed: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(ordinal, node)| crate::meat::types::Placement {
+                node_id: crate::meat::NodeId::new(*node),
+                resources: crate::meat::Resources::new(100, 0, 0),
+                ordinal: ordinal as u32,
+            })
+            .collect();
+        desired.scheduling.insert(db.clone(), placed.clone());
+        let stops = forced_stops(&desired, "node-1", DrainOptions::default());
+        desired.drains.insert(
+            "node-1".into(),
+            DrainRecord {
+                set_by: "alice".into(),
+                owner: DrainOwner::Operator,
+                started_at_unix_secs: 1,
+                timeout_secs: 600,
+                force: true,
+                forced_stops: stops,
+                move_volumes: false,
+            },
+        );
+        placed.retain(|placement| placement.node_id.0 != "node-1");
+        let last = if placed.is_empty() {
+            vec![crate::meat::NodeId::new("node-1")]
+        } else {
+            placed.iter().map(|p| p.node_id.clone()).collect()
+        };
+        desired.last_placed_nodes.insert(db.clone(), last);
+        desired.scheduling.insert(db, placed);
+        change(&mut desired);
+        let row = serde_json::to_value(&council_app_evidence(&desired, None)[0]).unwrap();
+        serde_json::from_value(row["force_stopped_on"].clone()).unwrap_or_default()
+    };
+    let one = "image = \"x:1\"\n[[volumes]]\npath = \"/data\"\n";
+    let two = "image = \"x:1\"\nreplicas = 2\n[[volumes]]\npath = \"/data\"\n";
+    let nothing = |_: &mut crate::council::types::DesiredState| {};
+    assert_eq!(stopped_on(one, &["node-1"], &nothing), ["node-1"]);
+    assert_eq!(stopped_on(two, &["node-1", "node-2"], &nothing), ["node-1"]);
+
+    // A host path is the operator's own directory, which no snapshot takes.
+    let host = "image = \"x:1\"\n[[volumes]]\npath = \"/data\"\nsource = \"/srv/db\"\n";
+    assert!(stopped_on(host, &["node-1"], &nothing).is_empty());
+    // Uncordoned.
+    assert!(stopped_on(one, &["node-1"], &|desired| desired.drains.clear()).is_empty());
+    // Restored onto node-2 while node-1 held it stopped: node-1's copy is an
+    // old one, whatever the drain's record still says.
+    let restored = |desired: &mut crate::council::types::DesiredState| {
+        let db = crate::meat::types::AppId::new("db", "prod");
+        desired
+            .last_placed_nodes
+            .insert(db.clone(), vec![crate::meat::NodeId::new("node-2")]);
+        let record: crate::moves::MoveRecord = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "replica": {"app": db, "ordinal": 0},
+            "source": "node-1",
+            "target": "node-2",
+            "mode": "restore",
+            "epoch": 0,
+            "spec_fingerprint": "",
+            "phase": "completed",
+            "carries_volumes": true,
+            "requested_by": "alice",
+            "cause": {"kind": "operator"},
+            "requested_at_unix_ms": 1,
+            "changed_at_unix_ms": 2,
+        }))
+        .unwrap();
+        desired.moves.records.insert(record.id, record);
+    };
+    assert!(stopped_on(one, &["node-1"], &restored).is_empty());
+}
+
 /// #2835: `ledger` is pinned to node-3, which gossip calls dead. Its
 /// replica may still run there, so the dashboard calls it unknown and
 /// names the node it was last on, as the summary does, not down.
@@ -10043,6 +10133,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
 fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
     let ledger = crate::bun::diagnostics::DesiredAppEvidence {
         drain_waiting: Vec::new(),
+        force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
         owner: None,
         app: "ledger".into(),
@@ -10100,6 +10191,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     let desired = vec![
         crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "web".into(),
@@ -10123,6 +10215,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
         },
         crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "pending".into(),
@@ -15806,6 +15899,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
                         drain_waiting: Vec::new(),
+                        force_stopped_on: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),
@@ -15872,6 +15966,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(vec![crate::bun::diagnostics::DesiredAppEvidence {
                         drain_waiting: Vec::new(),
+                        force_stopped_on: Vec::new(),
                         moving_copies: Vec::new(),
                         app: "web".into(),
                         namespace: "prod".into(),

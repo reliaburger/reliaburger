@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::bun::last_snapshot::FinalSnapshots;
 use crate::bun::snapshot_scope::{SettledScope, SkipReason, SnapshotScope};
 use crate::config::node::SnapshotsSection;
 use crate::grill::archive::ArchiveSeal;
@@ -855,77 +856,6 @@ pub enum Membership {
     Standalone,
     /// A cluster node: it snapshots what the leader places on it.
     Cluster,
-}
-
-/// The last snapshot of a stopped app's volumes (#3367), for the placement
-/// reconciler, which knows when the app's replica has stopped. It takes the
-/// snapshot itself, since the schedule may be an hour into an upload, and
-/// hands it to the schedule to upload.
-#[derive(Debug, Clone)]
-pub struct FinalSnapshots {
-    volumes_dir: PathBuf,
-    taken: tokio::sync::mpsc::UnboundedSender<TickReport>,
-}
-
-/// Each cluster node's, by node name, once its schedule runs: a node with no
-/// schedule takes no last snapshot either.
-static FINAL_SNAPSHOTS: LazyLock<Mutex<BTreeMap<String, FinalSnapshots>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-/// `node`'s [`FinalSnapshots`], if it has a snapshot schedule.
-pub fn final_snapshots(node: &str) -> Option<FinalSnapshots> {
-    // One map operation under the lock, never across an `.await`.
-    FINAL_SNAPSHOTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(node)
-        .cloned()
-}
-
-impl FinalSnapshots {
-    /// Give `node` last snapshots of the volumes in `volumes_dir`; each
-    /// one's report comes out of the receiver.
-    pub fn register(
-        node: &str,
-        volumes_dir: PathBuf,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<TickReport> {
-        let (taken, reports) = tokio::sync::mpsc::unbounded_channel();
-        FINAL_SNAPSHOTS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(node.to_string(), FinalSnapshots { volumes_dir, taken });
-        reports
-    }
-
-    /// Whether this node holds a volume of `app`'s.
-    pub async fn has_volumes(&self, app: &AppId) -> bool {
-        let (dir, app) = (self.volumes_dir.clone(), app.clone());
-        tokio::task::spawn_blocking(move || {
-            !VolumeManager::new(&dir)
-                .own_volumes(&app.namespace, &app.name)
-                .is_empty()
-        })
-        .await
-        .unwrap_or(false)
-    }
-
-    /// Snapshot every volume of `app` now. A failure is in the report the
-    /// schedule logs; there's no second try, as in a sweep.
-    pub async fn take(&self, app: &AppId, now: SystemTime) {
-        let (dir, app) = (self.volumes_dir.clone(), app.clone());
-        let taken = tokio::task::spawn_blocking(move || {
-            let mut report = TickReport::default();
-            snapshot_app(&dir, &app, now, &mut report);
-            report
-        })
-        .await
-        .unwrap_or_else(|_| TickReport {
-            errors: vec!["last snapshot task panicked".to_string()],
-            ..TickReport::default()
-        });
-        // The schedule has ended only when Bun is shutting down.
-        let _ = self.taken.send(taken);
-    }
 }
 
 /// Snapshot each of `app`'s own volumes into `report`.
@@ -1913,7 +1843,8 @@ pub(crate) mod tests {
             uploader: Some(store_uploader(store.clone(), "memory:///shared", NODE)),
         };
         let finals = sweeps.register_final_snapshots();
-        let taker = final_snapshots(NODE).expect("a schedule takes last snapshots");
+        let taker = crate::bun::last_snapshot::final_snapshots(NODE)
+            .expect("a schedule takes last snapshots");
         let db = AppId::new("db", "default");
         assert!(!taker.has_volumes(&db).await, "a snapshot isn't a volume");
         VolumeManager::new(volumes_dir.path())
@@ -1921,7 +1852,10 @@ pub(crate) mod tests {
             .unwrap();
         assert!(taker.has_volumes(&db).await);
         // (A plain directory can't be snapshotted: the fake one stands in.)
-        taker.take(&db, SystemTime::UNIX_EPOCH).await;
+        let attempt = crate::bun::last_snapshot::LastSnapshots::default()
+            .attempt(&taker, &db, Duration::from_secs(60))
+            .await;
+        assert_eq!(attempt, crate::bun::last_snapshot::Attempt::Done);
 
         let (reports, mut received) = tokio::sync::mpsc::unbounded_channel();
         let started = tokio::time::Instant::now();
@@ -3842,10 +3776,11 @@ pub(crate) mod tests {
 
         std::fs::write(live.join("rows"), b"the last write").unwrap();
         let db = AppId::new("db", "default");
-        final_snapshots(NODE)
-            .unwrap()
-            .take(&db, SystemTime::UNIX_EPOCH + Duration::from_secs(2000))
+        let taker = crate::bun::last_snapshot::final_snapshots(NODE).unwrap();
+        let attempt = crate::bun::last_snapshot::LastSnapshots::default()
+            .attempt(&taker, &db, Duration::from_secs(60))
             .await;
+        assert_eq!(attempt, crate::bun::last_snapshot::Attempt::Done);
         let (reports, mut received) = tokio::sync::mpsc::unbounded_channel();
         tokio::select! {
             () = sweeps.run(finals, &shutdown, move |report| {
@@ -3860,8 +3795,9 @@ pub(crate) mod tests {
             .list("default", "db")
             .unwrap()
             .into_iter()
-            .find(|meta| meta.name == "2000")
+            .find(|meta| meta.name != "1000")
             .expect("the last snapshot");
+        let last_name = kept.name.clone();
         let kept = SnapshotManager::new(&volumes_dir).snapshot_path(&kept);
         assert_eq!(std::fs::read(kept.join("rows")).unwrap(), b"the last write");
 
@@ -3876,7 +3812,7 @@ pub(crate) mod tests {
                 archive
                     .manifest
                     .as_ref()
-                    .is_ok_and(|m| m.snapshot == "2000")
+                    .is_ok_and(|m| m.snapshot == last_name)
             })
             .map(|archive| archive.manifest_key.clone())
             .expect("its archive");

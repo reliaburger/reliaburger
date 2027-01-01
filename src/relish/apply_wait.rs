@@ -1247,6 +1247,7 @@ mod tests {
     fn evidence(app: &str, replicas: u32, rolled_out: Option<bool>) -> Evidence {
         let desired = DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "default".to_string(),
