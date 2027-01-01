@@ -1,8 +1,9 @@
 # Real containers: build an image on the cluster.
 #
-# A node with Buildah builds examples/demo/burger's Dockerfile (for
-# linux/amd64 and linux/arm64) and pushes it to Pickle, the cluster's own
-# registry, as production/burger:v1. `relish build` tars the context
+# A node with Buildah builds examples/demo/burger's Dockerfile (for the
+# architectures the cluster's nodes have; set `platform` to choose them
+# yourself) and pushes it to Pickle, the cluster's own registry, as
+# production/burger:v1. `relish build` tars the context
 # (relative to this file) and uploads it, so the source never has to be on
 # the node first.
 #

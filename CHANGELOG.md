@@ -25,7 +25,8 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- `relish build` builds for the architectures the cluster's nodes have, instead of always for `linux/amd64` and `linux/arm64`, and says which and why: `building linux/arm64 (all 3 nodes)`. A `platform` in the config still wins. While a node is down or doesn't answer, and the rest are all alike, it builds both and names the node. `-o json` and `POST /v1/build` gain `platforms`, `platforms_from` and `platforms_reason`. If you'll add a node of another architecture later, name both platforms, or build again once it has joined ([#3376](https://github.com/reliaburger/reliaburger/issues/3376)).
+- A node refuses a single-platform image whose config says it was built for the other architecture, naming both platforms and the fix, instead of unpacking it and restarting it until its budget runs out. An image index without the node's platform is refused the same way, where the deploy used to retry it as a failed pull. An image that only ran under emulation, or whose config names the wrong architecture, no longer starts ([#3376](https://github.com/reliaburger/reliaburger/issues/3376)).
 
 ### Fixed
 

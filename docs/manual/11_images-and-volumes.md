@@ -401,10 +401,43 @@ image under a bare name. That still takes a token that may push it: an
 unscoped one, since a token scoped with `--namespaces` can't push a bare name
 at all.
 
-A build targets `linux/amd64` and `linux/arm64` unless `platform` says
-otherwise (`platform = ["linux/arm64"]`). Pickle stores every platform under
-the one tag, and each node pulls the one that matches its own architecture. A
-build fails if a platform it asked for is missing from the result. Buildah
+A build targets the architectures your nodes have, and says which it chose
+and why:
+
+```
+  building linux/arm64 (all 3 nodes)
+```
+
+The node that takes the build asks every other node what it is, and waits up
+to five seconds for the answers. With `-o json`, each image has `platforms`,
+`platforms_from` and `platforms_reason`:
+
+| The cluster | What it builds | `platforms_from` |
+|---|---|---|
+| `platform` is set in `[build.*]` | exactly those | `config` |
+| every node is of one architecture | that one | `cluster` |
+| nodes of both | `linux/amd64` and `linux/arm64` | `cluster` |
+| a node is down, or didn't answer, and the rest are all alike | both, naming the node | `fallback` |
+
+A cordoned node counts like any other, since it comes back. A node that's down
+counts until you retire it with `relish decommission-node`. Without that, one
+that holds no council seat is forgotten after a day. An empty `platform = []`
+names nothing, so the cluster decides. If `relish` can't reach the cluster, nothing is built.
+
+Write `platform` yourself when the nodes you have now aren't the ones the
+image is for. The usual case is a node of another architecture that you'll
+add later: an image built before it joined has nothing for it, so either name
+both platforms from the start, or run `relish build` and `relish apply` again
+once it's in.
+
+```toml
+[build.api]
+context = "./api"
+destination = "pickle://api:v1.2.3"
+platform = ["linux/amd64", "linux/arm64"]
+```
+
+A build fails if a platform it asked for is missing from the result. Buildah
 runs a `RUN` step for a foreign platform under emulation, which is slow or
 missing, so a Dockerfile that cross-compiles (as the demo's does) builds both
 platforms quickly.
@@ -537,20 +570,26 @@ repositories, so a client offering a mount gets an ordinary upload instead.
 A multi-platform image (an OCI image index or Docker manifest list) in Pickle
 runs on every node whose platform it offers. The node reads the index, picks
 `linux/amd64` or `linux/arm64` to match its own architecture, and pulls only
-that platform's layers. A node whose platform the index doesn't list refuses
-the image and names the architecture it looked for, rather than running the
-wrong one.
+that platform's layers.
 
 That covers `docker buildx build --platform linux/amd64,linux/arm64 --push`
-and `relish build`, which builds both platforms by default and stores all of
-them under one tag. To build just one, name it:
+and a `relish build` for both platforms
+([what a build targets](#building-images)). Both store every platform under
+one tag.
 
-```toml
-[build.api]
-context = "./api"
-destination = "pickle://api:v1.2.3"
-platform = ["linux/arm64"]
+A node refuses an image that has nothing for it, whether that's an index
+without its platform or a single image built for the other architecture. The
+deploy fails, and `relish status` and `relish wtf` show why:
+
 ```
+image api:v1.2.3 has no build for linux/arm64, which this node runs (it has linux/amd64): build it for linux/arm64 too (`platform` in its [build.*] section, or `docker buildx build --platform`), or keep the app on other nodes with `placement.required`
+```
+
+The instance stops there rather than restarting over and over. A single image
+is judged by the `architecture` in its config, so one whose config names the
+wrong architecture is refused too, and has to be rebuilt with the right one. A
+batch task is retried instead, up to its `max_attempts`, because a node of the
+right architecture may take the next attempt.
 
 Multi-platform images from an upstream registry work the same way through the
 pull-through cache. The cache stores the upstream index under the tag, and

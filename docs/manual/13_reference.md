@@ -72,7 +72,7 @@ Changing it:
 | `snapshot restore --from` | the restore's move record, as `move status ID` prints it, with `mode: "restore"` and a `restore` object: `from`, each volume's `archives` (`volume`, `manifest`, `size_bytes`), `home_off` (the node `--node-is-off` named), `app_stopped`, `writer_lease_until_unix_ms` (while an app with a standby waits for its home's writer lease to run out, by the leader's clock), and, once it has failed, the reader's `failure` code |
 | `snapshot rehearse` | the finished rehearsal record, as `snapshot rehearsals` prints each; relish exits non-zero when its `outcome` is `failed` |
 | `images delete` | the `repository` and `tag` |
-| `build` | each image built: its `name`, `build_id`, `context_digest` and `image` |
+| `build` | each image built: its `name`, `build_id`, `context_digest` and `image`, and the `platforms` it was built for, with `platforms_from` (`config`, `cluster` or `fallback`) and `platforms_reason` |
 | `sign` | the `image`, the `digest` it signed and the cluster's `message` |
 | `gitops set`, `gitops disable` | whether GitOps is `enabled`, and the `config` file |
 | `policy delete` | the policy `deleted` |
