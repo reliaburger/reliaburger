@@ -214,10 +214,15 @@ fn job_filled_report(
 type AppOnTheDeadNode<'a> = (&'a str, &'a str, u64, u32);
 
 /// Run the leader's scheduler with node `dead` gone and node `survivor`
-/// (4000m, empty) left, until `settled` holds or 60 seconds pass, and return
-/// the council's state.
+/// (4000m, empty) left, until `settled` holds or the wait is over, and return
+/// the council's state. A control passes [`NodeState::Alive`] as `dead_is`,
+/// and `dead` is then a node like `survivor`.
+///
+/// The wait is ten passes of the scheduler or more, and well under the 60
+/// seconds at which nextest kills a test: one that fails has to say why.
 async fn schedule_after_a_death(
     port: u16,
+    dead_is: NodeState,
     apps: &[AppOnTheDeadNode<'_>],
     settled: impl Fn(&reliaburger::council::types::DesiredState) -> bool,
 ) -> reliaburger::council::types::DesiredState {
@@ -295,45 +300,51 @@ async fn schedule_after_a_death(
         first_seen: std::time::Instant::now(),
         resources: None,
     };
-    let node = NodeId::new("survivor");
     let mut reports = reliaburger::reporting::aggregator::AggregatedState {
         leadership_epoch: Some(council.current_term()),
         ..Default::default()
     };
-    reports
-        .reports
-        .insert(node.clone(), job_filled_report("survivor", 0));
-    reports.receive_deadlines.insert(
-        node.clone(),
-        tokio::time::Instant::now() + Duration::from_secs(300),
-    );
-    reports.capabilities.insert(
-        node.clone(),
-        reliaburger::reporting::types::NodeCapabilityReport {
-            node_id: node.clone(),
-            capabilities: reliaburger::meat::cluster_state::NodeCapabilities {
-                containers: true,
-                ..Default::default()
+    let reporting: &[&str] = match dead_is {
+        NodeState::Alive => &["survivor", "dead"],
+        _ => &["survivor"],
+    };
+    for name in reporting {
+        let node = NodeId::new(*name);
+        reports
+            .reports
+            .insert(node.clone(), job_filled_report(name, 0));
+        reports.receive_deadlines.insert(
+            node.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(300),
+        );
+        reports.capabilities.insert(
+            node.clone(),
+            reliaburger::reporting::types::NodeCapabilityReport {
+                node_id: node.clone(),
+                capabilities: reliaburger::meat::cluster_state::NodeCapabilities {
+                    containers: true,
+                    ..Default::default()
+                },
+                egress_enforcement: Vec::new(),
+                egress_degraded: false,
+                egress_affected_workloads: Vec::new(),
             },
-            egress_enforcement: Vec::new(),
-            egress_degraded: false,
-            egress_affected_workloads: Vec::new(),
-        },
-    );
-    reports.readiness.insert(
-        node.clone(),
-        reliaburger::reporting::types::NodeReadinessReport {
-            node_id: node.clone(),
-            evidence: reliaburger::bun::readiness::NodeReadinessEvidence {
-                ready: true,
-                observed_at_unix_ms: 1,
-                subsystems: Vec::new(),
+        );
+        reports.readiness.insert(
+            node.clone(),
+            reliaburger::reporting::types::NodeReadinessReport {
+                node_id: node.clone(),
+                evidence: reliaburger::bun::readiness::NodeReadinessEvidence {
+                    ready: true,
+                    observed_at_unix_ms: 1,
+                    subsystems: Vec::new(),
+                },
             },
-        },
-    );
+        );
+    }
     let (_members, membership_rx) = watch::channel(vec![
         member("survivor", 7001, NodeState::Alive),
-        member("dead", 7002, NodeState::Dead),
+        member("dead", 7002, dead_is),
     ]);
     let (_reports, reports_rx) = watch::channel(reports);
     let shutdown = CancellationToken::new();
@@ -354,7 +365,7 @@ async fn schedule_after_a_death(
         shutdown.clone(),
     );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let desired = loop {
         let desired = council.desired_state().await;
         if settled(&desired) || tokio::time::Instant::now() >= deadline {
@@ -386,6 +397,7 @@ fn nodes_of(desired: &reliaburger::council::types::DesiredState, name: &str) -> 
 async fn a_replica_left_on_a_dead_node_does_not_stop_the_others_moving() {
     let desired = schedule_after_a_death(
         9446,
+        NodeState::Dead,
         &[
             (
                 "pair",
@@ -426,6 +438,24 @@ async fn a_replica_left_on_a_dead_node_does_not_stop_the_others_moving() {
     );
 }
 
+/// A volume app with one replica on node `dead`, scaled to two since.
+const SCALED_DB: AppOnTheDeadNode<'_> = (
+    "db",
+    "image = 'example:v1'\nreplicas = 2\ncpu = '500m'\n\
+     [[volumes]]\npath = '/data'",
+    500,
+    1,
+);
+
+/// The same app with its one replica, raised from 500m to 1000m since.
+const RESIZED_DB: AppOnTheDeadNode<'_> = (
+    "db",
+    "image = 'example:v1'\ncpu = '1000m'\n\
+     [[volumes]]\npath = '/data'",
+    500,
+    1,
+);
+
 /// App `db` keeps its replica on the dead node on purpose: its volume is
 /// there. Someone scales it to two meanwhile. There's room for everything,
 /// and an unrelated app still has to be placed.
@@ -433,14 +463,9 @@ async fn a_replica_left_on_a_dead_node_does_not_stop_the_others_moving() {
 async fn scaling_a_volume_app_whose_node_is_down_does_not_stop_other_apps() {
     let desired = schedule_after_a_death(
         9447,
+        NodeState::Dead,
         &[
-            (
-                "db",
-                "image = 'example:v1'\nreplicas = 2\ncpu = '500m'\n\
-                 [[volumes]]\npath = '/data'",
-                500,
-                1,
-            ),
+            SCALED_DB,
             ("fresh", "image = 'example:v1'\ncpu = '500m'", 500, 0),
         ],
         |desired| nodes_of(desired, "fresh") == ["survivor"],
@@ -471,14 +496,9 @@ async fn scaling_a_volume_app_whose_node_is_down_does_not_stop_other_apps() {
 async fn resizing_a_volume_app_whose_node_is_down_does_not_stop_other_apps() {
     let desired = schedule_after_a_death(
         9448,
+        NodeState::Dead,
         &[
-            (
-                "db",
-                "image = 'example:v1'\ncpu = '1000m'\n\
-                 [[volumes]]\npath = '/data'",
-                500,
-                1,
-            ),
+            RESIZED_DB,
             ("fresh", "image = 'example:v1'\ncpu = '500m'", 500, 0),
         ],
         |desired| nodes_of(desired, "fresh") == ["survivor"],
@@ -497,6 +517,54 @@ async fn resizing_a_volume_app_whose_node_is_down_does_not_stop_other_apps() {
         db[0].resources.cpu_millicores, 1000,
         "the new size wasn't recorded, so the pass may never have named the dead node"
     );
+}
+
+/// A control for the two tests above: the same dead node and the same app,
+/// which nobody has changed. The new app is placed, so what stops it there
+/// is the change, and the scheduler does run with this setup.
+#[tokio::test]
+async fn an_unchanged_volume_app_whose_node_is_down_does_not_stop_other_apps() {
+    let unchanged = (
+        "db",
+        "image = 'example:v1'\ncpu = '500m'\n[[volumes]]\npath = '/data'",
+        500,
+        1,
+    );
+    let desired = schedule_after_a_death(
+        9451,
+        NodeState::Dead,
+        &[
+            unchanged,
+            ("fresh", "image = 'example:v1'\ncpu = '500m'", 500, 0),
+        ],
+        |desired| nodes_of(desired, "fresh") == ["survivor"],
+    )
+    .await;
+
+    assert_eq!(nodes_of(&desired, "fresh"), ["survivor"]);
+    assert_eq!(nodes_of(&desired, "db"), ["dead"]);
+}
+
+/// More controls for the two tests above: the same changes while `db`'s node
+/// is alive. The new app is placed, so what stops it there is the dead node
+/// and not the setup.
+#[tokio::test]
+async fn a_changed_volume_app_on_a_live_node_does_not_stop_other_apps() {
+    for (port, db, replicas, cpu) in [(9449, SCALED_DB, 2, 500), (9450, RESIZED_DB, 1, 1000)] {
+        let desired = schedule_after_a_death(
+            port,
+            NodeState::Alive,
+            &[db, ("fresh", "image = 'example:v1'\ncpu = '500m'", 500, 0)],
+            |desired| !nodes_of(desired, "fresh").is_empty(),
+        )
+        .await;
+
+        assert_eq!(nodes_of(&desired, "fresh").len(), 1, "cpu {cpu}");
+        let db = &desired.scheduling[&reliaburger::meat::AppId::new("db", "default")];
+        assert_eq!(db.len(), replicas);
+        assert!(db.iter().any(|p| p.node_id == NodeId::new("dead")));
+        assert!(db.iter().all(|p| p.resources.cpu_millicores == cpu));
+    }
 }
 
 /// Apps and jobs share each node's execution budget. With one node full of
