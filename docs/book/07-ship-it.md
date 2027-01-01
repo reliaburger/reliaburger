@@ -56,6 +56,7 @@ impl Default for DeployConfig {
             drain_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
             auto_rollback: true,
+            max_failed_probes: None,
         }
     }
 }
@@ -571,6 +572,58 @@ The bound moved too. `health_timeout` defaulted to 60 seconds, so a database who
 The first version answered `health_timeout`, else the check's `startup_timeout`, written or not. Review found what that cost. With no `[deploy]` table, every app with a check waited the default 300 s window per replica, so a broken image held each replica for five minutes before it rolled back, and `relish apply --wait`, whose own default is also 300 s, said "not ready in time" at the very moment the rollback began. A blue-green set waited that long for every green replica; the leader's terminal timeout grew to hours. The 300 s default is how long a *running* instance gets to start before the node gives up on it. It isn't a deploy's patience.
 
 So the wait now takes `startup_timeout` only when the app wrote one, which says "this thing really is slow". Without it the deploy keeps a bounded wait: the old minute, or the time the check needs to pass once (`initial_delay`, `threshold_healthy` intervals and one `timeout`) if that's longer. Two guards sit around it. Validation refuses a `health_timeout` too short for the deploy's gate to see `threshold_healthy` passes from `initial_delay` (it probes every half second, or every interval for exec), because every deploy would roll back before its check could pass. And `apply --wait` without `--timeout` now takes `DeployConfig::rollout_bound`, each replica's wait and drain one at a time (all at once for blue-green), plus a minute, so the waiting command always outlives the rollout it's waiting for.
+
+### Saying what's wrong before giving up
+
+Ship a version with a wrong health path and the gate works: the old version serves, and a minute later the deploy rolls back. During that minute `relish apply --wait` said this, sixty times:
+
+```text
+[   4s] web: 1/1 running; 1 starting on node-1; finishing the rollout
+```
+
+The node had known the answer since the first probe, half a second in. It just hadn't told anyone (#3375). The instance's status carries an `InstanceHealth`, built from the counters the steady-state checks keep, and those checks don't run on a replacement: the deploy worker probes it privately, so the counters are empty and the status says "starting" and nothing else. The gate we built above is the reason the caller couldn't see.
+
+So the gate now tells the agent loop what it sees. `wait_instance_healthy` keeps a small `RolloutCheck` (when the wait began, its limit, the failed probes in a row and why the last one failed) and sends a copy after each probe, as one more `DeployOp`. The loop stores it on the instance and the status shows it as an `InstanceHealth` in the `starting` phase:
+
+```rust
+health: match (&instance.rollout_check, &instance.health_config) {
+    (Some(check), _) if instance.state == ContainerState::Starting => {
+        Some(check.health(now))
+    }
+    (_, Some(config)) => crate::bun::health::instance_health(
+        instance.state,
+        &instance.health_counters,
+        config,
+        now,
+    ),
+    (_, None) => None,
+},
+```
+
+This `match` takes a pair, a *tuple*, so one arm can look at both values at once, and `_` stands for "whatever's there". The `if` after the first pattern is a *match guard*: the arm applies only when the pattern fits and the condition holds. A check left on an instance that's no longer starting can't show up, whatever order the messages arrive in.
+
+An HTTP check used to say only that it was "answered with an error". `failure_words` now gives the status, `404`. That's a number the node read. The reason phrase beside it (`Not Found`) is text the app chose, and it stays out, for the reason chapter 1 gives: our words go in the status, the app's only where they're labelled. The same minute now reads:
+
+```text
+[   4s] web: 1/1 running; 1 starting on node-1, failing http port 8080 path /healthz: 404 (0s of 1m)
+```
+
+[Chapter 19](19-built-for-agents.md) shows what the command does with it.
+
+Why wait the minute at all, then? Because a slow starter's first probes look exactly the same. A JVM that needs forty seconds to open its port fails eighty probes and is fine. We could have guessed (a 404 is surely final, a refused connection isn't), but plenty of apps answer 404 or 503 while they load their routes, and guessing wrong rolls back a good version. The person who wrote the app knows. `[deploy] max_failed_probes = 10` says "this starts fast, ten in a row is enough", and it's off unless somebody writes it. The gate compares it with the count it keeps already, so the feature is a few lines:
+
+```rust
+pub fn gives_up(&self) -> bool {
+    self.max_failed_probes
+        .is_some_and(|most| self.failed_probes >= most)
+}
+```
+
+`is_some_and` is `Option`'s "there's a value, and it passes this test". With no limit set the answer is `false`, and there's no sentinel such as `0` for "unlimited" to forget about. Validation refuses a written `0`, because "give up after no failures" can't be what anyone meant.
+
+It covers a rollout's new instances only. A first deploy has nothing to roll back to, so its instances keep their `startup_timeout`. A rollback's own restores never give up early either: `HealthGate::restore` drops the limit, since the previous version is the one that worked, and giving up on it would leave the app short.
+
+`a_replacement_failing_its_check_says_so_in_its_status` drives both strategies with a responder that answers 404 and reads the status while the deploy is still going. `max_failed_probes_rolls_a_deploy_back_early_and_only_when_set` times the rollback with the limit and without it, and `a_slow_starter_inside_max_failed_probes_deploys` answers 503 three times, then 200, under a limit of four.
 
 ### Stop must wait for the process to actually exit
 

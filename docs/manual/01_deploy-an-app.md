@@ -337,8 +337,11 @@ node-2                   default__db-1        db              default      not-r
 `-o json` says the phase in each instance's `state`, with the details under
 `health`, and the runtime's own word (`health-wait`, `running`,
 `unhealthy`) in `runtime_state`. `relish apply --wait`
-says how far into its window a slow starter is (`1 starting (2m10s of 10m) on
-node-1`), so a database replaying its log doesn't look stuck. The node records
+names the check an instance is failing, why, and how far into its window it is
+(`1 starting on node-1, failing exec pg_isready -q: exited 2 (2m10s of
+10m)`), so a database replaying its log doesn't look stuck and a wrong path
+shows at once ([a check that fails while you
+wait](#a-check-that-fails-while-you-wait)). The node records
 `health.not_ready` and `health.ready` decisions as an instance leaves and
 rejoins traffic. An instance that does that four times in an hour without a
 restart is flapping: the node stops recording each flip, and `relish wtf`
@@ -1037,6 +1040,39 @@ warns once that it does:
 warning: the cluster can't report rollouts (it may run an older release), so --wait counts running replicas only
 ```
 
+#### A check that fails while you wait
+
+An instance whose health check fails is named on the next look, about a
+second later, while `--wait` goes on waiting:
+
+```text
+$ relish apply --wait web.toml
+applied 1 app(s); waiting up to 5m for them to run
+[   0s] web: 1/1 running; finishing the rollout
+[   4s] web: 1/1 running; 1 starting on node-1, failing http port 8080 path /healthz: 404 (0s of 1m)
+    default__web-g2-0's last log lines:
+      | Serving HTTP on 0.0.0.0 port 8080
+      | "GET /healthz HTTP/1.1" 404
+[   5s] web: 1/1 running; 1 starting on node-1, failing http port 8080 path /healthz: 404 (1s of 1m)
+```
+
+That's the node, the check, how the last probe failed (`404`, `refused`,
+`timed out`, `exited 2`), and how long the instance has been starting out of
+how long it gets. A new instance in a rolling deploy gets the deploy's
+`health_timeout`; an app's first instances get their `startup_timeout`. Here
+the old version still serves (`1/1 running`), so there's time to look.
+
+The lines after a `|` are the app's own, its last five, shown once for each
+way an instance fails. Reliaburger takes out control characters and anything
+that looks like a secret.
+
+"Failing" isn't "failed". A slow starter fails its first probes too, so
+`--wait` doesn't stop early and the exit code doesn't change: if the check
+passes in time, the app is ready and the exit code is 0. If the deploy gives
+up instead, the closing lines name the check and show the last log lines
+again, though the instance is gone by then. To give up sooner, set
+[`max_failed_probes`](#giving-up-on-a-new-version-early).
+
 "As many replicas as it wants" is the file's `replicas`, with two
 exceptions. A daemon set (`replicas = "*"`) wants one on each node it can
 run on, so a node its `placement` rules out doesn't hold the wait up. An
@@ -1082,7 +1118,12 @@ agent` (see [working with an AI agent](16_working-with-an-ai-agent.md)):
 every app is ready, `data.apps` has each one's counts, phase and reason (and
 `routable`, whether every node routes to a service: `null` when it can't
 be told), and
-`next` points at `relish apps` for the ones that aren't. A failed apply is
+`next` points at `relish apps` for the ones that aren't, and at the logs of an
+instance that's failing its check. Each app's `failing` lists up to three such
+instances: the `check`, the `reason`, `failing_seconds`, `failed_probes`, the
+`phase_seconds` and `limit_seconds` the line shows, and `logs`, the app's
+lines in an `untrusted` object. `failing_count` counts them all. After a
+rollback `failing` keeps the last ones seen, with `current: false`. A failed apply is
 `ok: false` with an `error.code`. Without `--wait`, `apply -o json` prints
 the node's answer as before.
 
@@ -1393,6 +1434,7 @@ max_unavailable = 0       # default 0
 health_timeout = "60s"    # default: a written startup_timeout; 300s with a port and no [health]; else 60s
 drain_timeout = "30s"     # default 30s
 auto_rollback = true      # default true
+# max_failed_probes = 10  # default: not set, wait out health_timeout
 ```
 
 A changed `cpu` or `memory` request rolls in place too, on every node that
@@ -1485,6 +1527,46 @@ running. Each instance keeps the version it was started with: an old one that
 crashes or fails its health check restarts on the old version, and the next
 deploy rolls it, even when the two versions differ only in their environment,
 resources or command.
+
+#### Giving up on a new version early
+
+A new version with a wrong health path fails every probe, and the deploy
+still waits its whole `health_timeout` before it rolls back. It has to: a
+slow starter's first probes fail in the same way, and only you know which of
+the two your app is. If it starts fast, say how many failed probes in a row
+are enough:
+
+```toml
+[app.web]
+image = "nginx:alpine"
+port = 80
+
+[app.web.health]
+path = "/"
+
+[app.web.deploy]
+max_failed_probes = 10
+```
+
+The deploy probes a new HTTP, HTTPS or TCP instance twice a second, so 10 is
+about five seconds. An `exec` check runs once an `interval`. Counting starts
+with the first probe, after `initial_delay`, and a probe that passes starts
+it again. The deploy then fails as it would at `health_timeout`, and `auto_rollback` decides what
+happens next. Pick a number well above what your slowest start needs: too
+low, and a busy node rolls back a good version.
+
+It's off unless you set it, and it covers the new instances of a rolling or
+blue-green deploy. An app's first instances have no version to go back to,
+so they keep their `startup_timeout`. Instances a rollback brings back get
+the whole `health_timeout`. An app with nothing to probe ignores it. Like every `[deploy]` field, it
+can go in [`_defaults.toml`](#many-files).
+
+Neither importer sets it. Kubernetes' nearest setting is
+`progressDeadlineSeconds`, a time, not a count of probes, and `relish import`
+points you at `health_timeout` for it. Compose's `update_config` watches for
+failed tasks for a while after each update (`monitor`,
+`max_failure_ratio`), and a Compose `healthcheck`'s `retries` becomes the
+running app's `threshold_unhealthy`.
 
 Replicas that never became healthy (a first start that failed, or a version
 whose check never passed) have nothing to keep serving, so a deploy over them
@@ -1602,6 +1684,7 @@ containers and `strategy = "blue-green"`, for a cluster with runc.
 `health_timeout` that isn't a whole number of seconds, minutes or hours
 (`"90s"`, `"5m"`, `"1h"`; not `"1m30s"` or `"500ms"`). `health_timeout` is
 at most a day (`"24h"`) and `drain_timeout` at most an hour (`"1h"`).
+`max_failed_probes` is at least 1.
 
 ## Stopping gracefully
 

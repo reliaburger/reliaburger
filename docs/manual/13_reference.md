@@ -63,7 +63,7 @@ Changing it:
 | `stop`, `delete`, `release` | `action` (`stop_requested`, `delete_requested`, `released`), `app`, `namespace`, `forced` |
 | `rollback` | the `app`, its `namespace`, and whether it was `forced` |
 | `apply`, `apply --rerun-jobs`, `batch`, `run` | the node's answer: `created` and `instances`, or `batch_id` and its counts; `apply --dry-run` prints the plan |
-| `apply --wait` | the `relish.agent/v2` envelope with `command: "apply"`: `data.ready`, each app's counts, phase and `reason` under `data.apps`, and `next`; exit 1 when an app wasn't ready in time |
+| `apply --wait` | the `relish.agent/v2` envelope with `command: "apply"`: `data.ready`, each app's counts, phase, `reason` and `failing` health checks under `data.apps`, and `next`; exit 1 when an app wasn't ready in time |
 | `batch replay`, `batch cancel` | `run` and the `change` (`replay_acknowledged`, `cancelled`) |
 | `fault <type>` | the fault, with any it created on other nodes under `routed` |
 | `fault list`, `fault clear` | `faults` and `warnings`; the node's `message` |
@@ -348,7 +348,7 @@ is a field the node can't honour; nothing is silently dropped.
 | `[[config_file]]` | `path` and exactly one of `content` (a per-instance read-only copy) or `source` (a node file, allowlisted); not on `exec` or `script` apps |
 | `[[volumes]]` | `path`, and `source` (a node directory, allowlisted) or a managed volume with optional `size`; not on `exec` or `script` apps. A `size` needs root, and can't change once the volume exists |
 | `placement` | `required` and `preferred` node labels, `key=value`; `strategy`, `"spread"` (default: the emptiest node first) or `"pack"` (the fullest first); the resilience goals `relish wtf` checks, `survive_node_loss = true` and `spread_across = "LABEL"` ([if a node dies](07_diagnostics.md#if-a-node-dies)) |
-| `deploy` | `strategy` (`rolling` or `blue-green`), `max_surge`, `max_unavailable`, `drain_timeout` (at most `"1h"`), `health_timeout` (default: a written `[health] startup_timeout`; 300 s for an app with a `port` and no `[health]`; else 60 s or the time the check needs to pass once if longer; long enough for `threshold_healthy` passes from `initial_delay`; at most `"24h"`), `auto_rollback` |
+| `deploy` | `strategy` (`rolling` or `blue-green`), `max_surge`, `max_unavailable`, `drain_timeout` (at most `"1h"`), `health_timeout` (default: a written `[health] startup_timeout`; 300 s for an app with a `port` and no `[health]`; else 60 s or the time the check needs to pass once if longer; long enough for `threshold_healthy` passes from `initial_delay`; at most `"24h"`), `auto_rollback`, `max_failed_probes` (at least 1; default: not set; [give up on a new version early](01_deploy-an-app.md#giving-up-on-a-new-version-early)) |
 | `stop_signal` | The signal a stop sends: `SIGTERM`, `SIGINT`, `SIGQUIT`, `SIGHUP`, `SIGUSR1`, `SIGUSR2` or `SIGWINCH`. Default: the image's `STOPSIGNAL`, else `SIGTERM` |
 | `stop_grace` | Time to exit after that signal before the kill, `"1s"` to `"1h"`. Default: the deploy's `drain_timeout`, or 10 s for a plain stop. When Bun shuts down, every stop on the node shares 20 s |
 | `runtime` | A `[app.NAME.runtime]` table: `capabilities` to add, namespaced `sysctls` and `devices` (`path`, `permissions`). Each needs the node's `[runtime]` allowlist and, from a token with a `[permission]` block, `host-exec`; not on `exec` or `script` apps (see `security`) |

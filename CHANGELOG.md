@@ -21,11 +21,12 @@ Not released yet: this is what the train carries.
 
 ### Added
 
-- Nothing yet.
+- `[deploy] max_failed_probes`: a deploy gives up on a new instance after that many failed probes in a row, instead of waiting out `health_timeout`. Not set by default ([#3375](https://github.com/reliaburger/reliaburger/issues/3375)).
 
 ### Changed
 
-- Nothing yet.
+- `relish apply --wait` names a failing health check while it waits, on a first deploy and during a rollout: the check, the answer (`404`, `refused`), the node, how long the deploy still gives it, and the app's last log lines. With `-o json` they're under each app's `failing`. Exit codes are the same ([#3375](https://github.com/reliaburger/reliaburger/issues/3375)).
+- An HTTP health check that's answered with an error says the status, such as `404`, in `relish apps`, `relish apply --wait` and a failed rollout's reason, instead of "answered with an error" or `Unhealthy` ([#3375](https://github.com/reliaburger/reliaburger/issues/3375)).
 
 ### Fixed
 

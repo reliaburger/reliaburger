@@ -1027,6 +1027,9 @@ once its apps run and pass their health checks. `ok` is `true` whenever the
 apply went through; `data.ready` says whether every app got there before
 `--timeout` (5 minutes by default), and `data.apps` gives each one's
 replicas, what it's doing and, when the cluster knows, why it isn't ready.
+An instance failing its health check is under `failing`, with the check, the
+`reason` (`404`, `refused`) and its last log lines in an `untrusted` object.
+It may still pass, so only `gave_up: true` means the deploy failed.
 The process exits 1 when an app wasn't ready, and 3, 4 or 5, with `ok:
 false` and an `error.code`, when the apply itself failed. An apply changes
 the cluster, so ask your human first.
