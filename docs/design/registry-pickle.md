@@ -1102,7 +1102,7 @@ Builds reach Pickle through `relish build` (§5.8.1). One rule from the original
 
 The shipped path is `relish build` (`[build.*]` sections), not the socket in §5.8.2. The CLI uploads the context tarball to Pickle as a bare blob, and a node with Buildah builds it (`src/bun/build_runner.rs`).
 
-`spec.context` in `POST /v1/build` is the client's path, and no node reads it (#3439). The client checks that it's a directory holding the Dockerfile before it uploads (`pickle::build::check_context`, for every section first). The node checks the destination, that `spec.dockerfile` stays inside the context, and `context_digest`, and answers 400 if one is wrong (`pickle::build::validate_build`). Config validation doesn't look for the context either: every council member runs it on an applied config, and each would answer for its own disk. A Dockerfile missing from the archive fails the build once it's unpacked.
+`spec.context` in `POST /v1/build` is the client's path, and no node reads it (#3439). The client checks that it's a directory holding the Dockerfile before it uploads (`pickle::build::check_context`, for every section first). The node checks the destination, that `spec.dockerfile` stays inside the context, and `context_digest`, and answers 400 if one is wrong (`pickle::build::validate_build`). Config validation doesn't look for the context either: the node that takes an apply runs it, and so does every council member when the file also has jobs, and each would answer for its own disk. (It used to. That members could have disagreed about such a file is from reading the code; it was never reproduced.) A Dockerfile missing from the archive fails the build once it's unpacked.
 
 The steps:
 

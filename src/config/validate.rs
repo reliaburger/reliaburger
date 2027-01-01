@@ -3777,8 +3777,10 @@ exec = "/usr/bin/python3""#,
             .expect("validate_against sees the committed namespace");
     }
 
-    /// Every council member checks an applied config for itself, and none of
-    /// them has the client's disk (#3439).
+    /// The node that takes an apply checks the config, and so does every
+    /// council member when it carries jobs. None of them has the client's
+    /// disk (#3439). That members could have disagreed is from reading the
+    /// code; nobody has seen it.
     #[test]
     fn a_build_context_is_never_looked_up_on_this_machine() {
         let gone = tempfile::tempdir().unwrap().path().join("gone");

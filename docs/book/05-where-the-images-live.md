@@ -2020,7 +2020,7 @@ pub fn check_context(context_dir: &Path, dockerfile: &str) -> Result<(), BuildEr
 }
 ```
 
-Then the second test failed, in words we hadn't written: `context path ... does not exist`. The config parser's validation had a copy of the same check. That one is worse than it looks, because every council member validates an applied config for itself, and they all have to reach the same answer. A check that reads the local disk can say yes on one machine and no on the next. A replicated decision may depend on the request and on the replicated state, and on nothing else. So that copy is gone, and a plain `relish apply` no longer cares whether the context is there.
+Then the second test failed, in words we hadn't written: `context path ... does not exist`. The config parser's validation had a copy of the same check. That one is worse than it looks, because when a file has jobs as well, every council member validates it for itself, and they all have to reach the same answer. A check that reads the local disk can say yes on one machine and no on the next. A replicated decision may depend on the request and on the replicated state, and on nothing else. We know this one from reading the code: we never made two members disagree. So that copy is gone, and a plain `relish apply` no longer cares whether the context is there.
 
 `a_node_accepts_a_context_that_only_the_client_has` gives the node's check a path that isn't there. `a_missing_context_or_dockerfile_is_refused_before_anything_uploads` gives `relish` a good section followed by a bad one, and checks that the stub registry never heard from it.
 
