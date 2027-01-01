@@ -31,6 +31,9 @@ pub(crate) mod durable;
 pub mod error_chain;
 pub mod file_lock;
 pub mod firewall;
+// No API answer relish decodes is a replicated type, and its check (#3434).
+#[cfg(test)]
+mod answers;
 // Fuzz target bodies (#1398): the crate's own tests and the `fuzz/` crate only.
 #[cfg(test)]
 mod blocking_rule;

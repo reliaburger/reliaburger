@@ -2609,6 +2609,41 @@ compares the samples with what the walk found, so neither list goes stale.
 The attribute goes wherever the type goes. A replicated type that an API
 answer or a node's own file also holds is strict there too.
 
+### API answers aren't replicated types
+
+That last point is a problem for a client. An older `relish` that decodes an
+answer into a strict type fails the day the server adds a field to it. So an
+answer gets a type of its own, which ignores what it doesn't know
+([#3434](https://github.com/reliaburger/reliaburger/issues/3434)).
+
+`answers::no_answer_relish_decodes_is_a_replicated_type` in `src/answers.rs`
+holds the line while that work is done. It finds the types `relish` decodes
+answers into, walks their fields as the replicated check does, and fails
+when it reaches a type the replicated check holds to the attribute. The
+roots are, outside test code:
+
+- in `src/relish/client.rs`, the success type of every `async fn` that
+  returns a `Result`;
+- anywhere under `src/relish/`, the type in `.json::<T>()`, in a
+  `serde_json::from_…::<T>(..)` call or in one of the client's typed
+  helpers, and the type of a `let` whose value comes from such a call.
+
+It fails when:
+
+- an answer reaches a replicated type that isn't in `EXCEPTIONS`: give the
+  answer its own type. Don't add a row; the list holds the overlaps there
+  were when the check was written, and only shrinks;
+- a row of `EXCEPTIONS` no longer overlaps: take it out;
+- a function under `src/relish/` decodes a replicated type from a JSON
+  file, not an answer: add it to `NOT_ANSWERS` with what the file is;
+- a name is defined more than once and not in the file that mentions it:
+  say which in `SAME_NAME`.
+
+It can't see an answer read as `serde_json::Value`, a decode whose type is
+only inferred outside the client, a decode inside a macro's arguments, or a
+reader that isn't `relish`: the dashboard, another node, an outside
+controller.
+
 ## Temporary files
 
 A test cleans up what it creates in `$TMPDIR`. macOS never empties that

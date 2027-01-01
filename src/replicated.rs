@@ -143,7 +143,7 @@ impl<'ast> Visit<'ast> for Names {
 }
 
 /// The type names in `ty`.
-fn names_in(ty: &syn::Type) -> BTreeSet<String> {
+pub(crate) fn names_in(ty: &syn::Type) -> BTreeSet<String> {
     let mut names = Names::default();
     names.visit_type(ty);
     names.found
@@ -1584,7 +1584,7 @@ const SAMPLES: &[Sample] = &[
 ];
 
 /// Every source file's text, by its path from the crate root.
-fn crate_sources() -> Vec<(String, String)> {
+pub(crate) fn crate_sources() -> Vec<(String, String)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     crate::blocking_rule::source_files(root)
         .into_iter()
@@ -1596,7 +1596,7 @@ fn crate_sources() -> Vec<(String, String)> {
 }
 
 /// The walk over the crate as it is.
-fn crate_walk() -> Walk {
+pub(crate) fn crate_walk() -> Walk {
     walk(
         &definitions(&crate_sources()),
         Rules {
