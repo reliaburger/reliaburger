@@ -767,8 +767,11 @@ could clear it.
 Injecting took longer to catch up with that sentence. Listing and clearing a
 node fault both asked for an unscoped token, and `POST /v1/fault` didn't. Its
 node branch checked the role, the `[permission]` block, the server's grant and
-the acknowledgement, and never the scope, so an Admin token scoped to one
-namespace could kill or pressure a node that runs everyone's apps. The branch
+the acknowledgement, and never the scope. In a one-node test, an Admin token
+scoped to one namespace passed every one of those access checks and stopped
+only at the safety check behind them, which wanted council evidence the test
+router didn't have. A node runs everyone's apps, so a check that isn't about
+access shouldn't be what stands in the way. The branch
 now calls `require_unscoped` first. It sits after the two places the handler
 swaps in a wider context for one request (the console's kill and an agent
 token's grant), so neither can carry a scoped caller past it; in practice
