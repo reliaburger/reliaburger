@@ -955,6 +955,7 @@ mod tests {
             ordinal,
             blocker: Blocker::NoNode,
             reason: Some(crate::meat::types::UnplacedReason::NoLabelMatch),
+            replicas_at_stop: 1,
         }
     }
 
@@ -1045,6 +1046,7 @@ mod tests {
             ordinal: 0,
             blocker: Blocker::HostPath,
             reason: None,
+            replicas_at_stop: 1,
         }];
         let text = render_status(&status);
         insta::assert_snapshot!(text);
@@ -1065,6 +1067,7 @@ mod tests {
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
             reason: None,
+            replicas_at_stop: 1,
         }];
         status.stopping = vec![DrainWorkload {
             app: AppId::new("db", "default"),

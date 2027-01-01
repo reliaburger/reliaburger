@@ -10792,6 +10792,7 @@ pub(super) mod tests {
             ordinal: 0,
             blocker,
             reason: None,
+            replicas_at_stop: 1,
         }
     }
 
@@ -12490,6 +12491,7 @@ pub(super) mod tests {
             ordinal: 1,
             blocker: Blocker::ManagedVolume,
             reason: None,
+            replicas_at_stop: 1,
         }];
         let mut cordons = inputs.cluster.cordons.value().unwrap().clone();
         cordons.push(CordonObservation {

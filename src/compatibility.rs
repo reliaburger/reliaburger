@@ -800,8 +800,11 @@ pub struct Compatibility {
 /// A forced drain stops a replica no other node can take (#3227):
 /// `ForcedStop` gains a required `reason` and `Blocker` the `no_node`
 /// variant, in council state (`DrainRecord::forced_stops`) and in
-/// `DrainStatus::stopped`. A 0.4.2 council can't read a forced stop with
-/// a reason, and a 0.4.3 one can't read one without, so this makes the
+/// `DrainStatus::stopped`. It also gains a required `replicas_at_stop`,
+/// the app's count when the drain stopped the replica, which a scale-down
+/// is measured against (review of #3227). A 0.4.2 council can't read a
+/// forced stop with either, and a 0.4.3 one can't read one without, so
+/// this makes the
 /// release's state bump (82 -> 83). The protocol moves with it (66 -> 67)
 /// for the release's wire changes, listed below as they land.
 ///

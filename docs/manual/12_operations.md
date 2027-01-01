@@ -685,8 +685,15 @@ until you uncordon the node: an app that wants three runs two, and an app
 with one replica runs none. The app isn't reported as unschedulable
 meanwhile, since nothing is trying to place the replica. A replica that
 another node can take is never stopped this way: it still moves, its
-replacement first. The status lists the stopped replica with the scheduler's
-reason, and each app that runs short:
+replacement first. If you scale the app down while a replica is stopped
+(or its autoscaler does), the stopped replica is the one that goes: an app
+of two with one stopped, scaled to one, keeps its running replica, and the
+uncordon starts nothing. Scale it up and it still runs one short.
+`relish stop` isn't a scale-down: start the app again during the drain and
+its stopped replica stays stopped until you uncordon. Delete
+the app and its stopped replicas are forgotten, so an app you apply again
+under the same name starts at its full count. The status lists the stopped
+replica with the scheduler's reason, and each app that runs short:
 
 ```text
 node-3: drained (started by alice)

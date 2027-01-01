@@ -26,6 +26,7 @@ Not released yet: this is what the train carries.
 ### Changed
 
 - `relish drain NODE --force` also stops a replica that is waiting because no other node can take it. The replica starts nowhere else, so its app runs that many replicas short, on purpose, until `relish uncordon NODE`, and isn't reported as unschedulable meanwhile; a replica another node can take still moves, replacement first. `--force` stops what is waiting when it runs: on a drain that's already forced, `relish drain` stops following (exit 1) once only waiting replicas are left and says to run `--force` again. `relish drain status`, the timeline's `placement.drain_waiting` and `placement.drain_forced` decisions and `relish wtf`'s `drain-waiting`, `drain-timed-out` and `drain-forced-stops` say so, with the scheduler's reason and how many replicas short each app runs ([#3227](https://github.com/reliaburger/reliaburger/issues/3227)).
+- A scale-down while a forced drain holds a replica stopped retires the stopped replica, never a running one: an app of two with one stopped, scaled to one by an apply or its autoscaler, keeps its running replica, where the scheduler stopped it too and the app ran none. The same held for a volume replica `--force` stops with its data left in place. Deleting an app forgets its stopped replicas, so an app applied again under the same name starts at its full count. Each entry of `stopped` in `relish drain status -o json` gains `replicas_at_stop` ([#3227](https://github.com/reliaburger/reliaburger/issues/3227)).
 
 ### Fixed
 

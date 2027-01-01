@@ -2256,8 +2256,8 @@ pub fn plan_pass(
         } else {
             // A replica a forced drain stopped isn't started again
             // anywhere until the drain ends (#656).
-            effective_replicas(spec, override_replicas, alive.len())
-                .saturating_sub(crate::cluster::drain::forced_stop_count(desired, app_id))
+            let replicas = effective_replicas(spec, override_replicas, alive.len());
+            replicas - crate::cluster::drain::held_stop_count(desired, app_id, replicas)
         };
         let requested = scheduler_resources(spec);
         let converged = desired
@@ -14720,6 +14720,7 @@ image = "web:v1"
                 ordinal: 0,
                 blocker: crate::cluster::drain::Blocker::NoNode,
                 reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+                replicas_at_stop: 1,
             },
         );
 
@@ -14734,6 +14735,57 @@ image = "web:v1"
             .insert(web.clone(), decisions[0].placements.clone());
         let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
         assert!(decisions.is_empty(), "settled: {decisions:?}");
+    }
+
+    /// Review of #3227: an app of two, one replica stopped by a forced
+    /// drain and one serving, is scaled to one. The pass keeps the serving
+    /// replica (it wanted 1 - 1 = 0 and stopped it), and the uncordon
+    /// afterwards starts nothing: the stopped replica was the one retired.
+    #[test]
+    fn a_scale_down_during_a_forced_drain_keeps_the_serving_replica() {
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        let spec = app_spec(100, 2);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&spec, &[("n2", 1)]));
+        desired.apps.insert(web.clone(), spec);
+        drain_node(&mut desired, "n1", true);
+        desired.drains.get_mut("n1").unwrap().forced_stops.push(
+            crate::cluster::drain::ForcedStop {
+                app: web.clone(),
+                ordinal: 0,
+                blocker: crate::cluster::drain::Blocker::NoNode,
+                reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+                replicas_at_stop: 2,
+            },
+        );
+        let nodes = ["n1", "n2", "n3"];
+        assert!(plan_with_cordons(&mut three_nodes(), &desired, &nodes).is_empty());
+
+        // Scaled to one, by the spec and then by the autoscaler.
+        let one = app_spec(100, 1);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&one, &[("n2", 1)]));
+        desired.apps.insert(web.clone(), one);
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &nodes);
+        assert!(decisions.is_empty(), "web-1 stays: {decisions:?}");
+        desired.apps.insert(web.clone(), app_spec(100, 2));
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&app_spec(100, 2), &[("n2", 1)]));
+        desired.autoscale_overrides.push((web.to_string(), 1));
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &nodes);
+        assert!(decisions.is_empty(), "web-1 stays: {decisions:?}");
+
+        // The drain ends: the retired replica doesn't come back.
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &nodes);
+        assert!(decisions.is_empty(), "nothing starts: {decisions:?}");
     }
 
     /// The review of #3090 (H1): a leader that has no fresh report from the

@@ -1789,6 +1789,59 @@ that runs short, the timeline's `placement.drain_forced` decision says
 reason, and `relish wtf` names the drain as the cause of the app's
 `under-replicated` finding without mentioning data.
 
+The review found what we'd missed about the count. "Run one short" was
+written as the app's count minus the stops, on every pass. So take an app
+of two with `web-0` stopped and `web-1` serving, and scale it to one: the
+pass wanted one minus one, and stopped `web-1`. An autoscaler with a
+minimum of one could take its app to none. The same sum had been there for
+forced volume replicas since #656; nobody had scaled one down during a
+drain.
+
+What should a scale-down mean here? The operator asked for one replica,
+and one is running. So the stopped replica is the one to retire. Each stop
+now records the app's count when it was made, `replicas_at_stop`, and one
+function, `still_held`, answers how many stops still count:
+
+```rust
+fn still_held(stopped: usize, replicas_at_stop: usize, replicas: usize) -> usize {
+    let retired = replicas_at_stop.saturating_sub(replicas);
+    stopped.saturating_sub(retired).min(replicas)
+}
+```
+
+`saturating_sub` is subtraction that stops at zero instead of wrapping or
+panicking, which is what you want from a `usize` that mustn't go negative.
+A scale-down by one retires one stop. A scale-up retires none, so the app
+still runs short by every stop.
+
+The first version applied that sum when it read the state, against the
+largest count among the app's stops, and the reviewer broke it on paper in
+one message. Five wanted, one stopped, scaled to two, then another
+stopped: the big scale-down leaves credit of three, which cancels the new
+stop, so the replica we'd just stopped is wanted again. No single number
+over all the stops gets that right, because it depends on the order things
+happened in. So the order has to be in the state. After every entry it
+applies, the council calls `settle_forced_stops`: it drops the stops a
+scale-down has retired, the highest ordinals first, and stamps the rest
+with the count the app asks for now. A stop retired once stays retired,
+and when the next stop is recorded, all of an app's stops share one
+number. It runs on every entry so that no path to a new count is missed:
+an apply, the autoscaler, a rollback. With no forced stops, which is
+nearly always, it does nothing. The scheduler's pass and the drain's own
+planner both call it, through `held_stops`, and so does the status, so a
+retired stop isn't listed as stopped and no line says the app runs short
+of it. Two property tests cover it. One runs the sum over every count up to
+sixteen: an app that had a replica running at the stop, and still asks for
+one, never wants none. The other plays random sequences of stops and scale
+changes against the rule in words (a stop holds one more, a scale-down
+takes from the held stops first, a scale-up leaves them alone) and checks
+the count after every step.
+
+The second thing was smaller. Deleting an app left its stops in the
+drain's record, so an app applied again under the same name ran short
+until an uncordon nobody would connect with it. `remove_app` drops them
+now.
+
 An OS rollout's drain is never forced, so none of this applies to it. Its
 waiting replica stays on the node through the reboot, as before.
 

@@ -1755,6 +1755,7 @@ mod tests {
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
             reason: None,
+            replicas_at_stop: 1,
         }];
         let events = observer.observe(&one(forced.clone()), 2_901);
         assert_eq!(changes(&events), ["started", "placement.drain_forced"]);
@@ -1810,6 +1811,7 @@ mod tests {
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
             reason: None,
+            replicas_at_stop: 1,
         }];
         observer.observe(&one(forced.clone()), 1_001);
         forced.phase = DrainPhase::TimedOut;
@@ -1876,6 +1878,7 @@ mod tests {
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
             reason: None,
+            replicas_at_stop: 1,
         }];
         observer.observe(&one(drained), 1_060);
         let events = observer.observe(&BTreeMap::new(), 1_070);
@@ -2673,6 +2676,7 @@ mod tests {
                 ordinal,
                 blocker: Blocker::NoNode,
                 reason: Some(crate::meat::types::UnplacedReason::NoLabelMatch),
+                replicas_at_stop: 1,
             })
             .collect();
         let events = observer.observe(&one(forced.clone()), 1_101);
@@ -2712,6 +2716,7 @@ mod tests {
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
             reason: None,
+            replicas_at_stop: 1,
         });
         let events = observer.observe(&one(forced.clone()), 1_160);
         let drained = events
@@ -2743,6 +2748,7 @@ mod tests {
             ordinal: 0,
             blocker: Blocker::NoNode,
             reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+            replicas_at_stop: 1,
         }];
         let events = observer.observe(&one(drained), 1_060);
         let said = events
