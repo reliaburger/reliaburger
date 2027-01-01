@@ -35,6 +35,7 @@
 //! Everything here is pure, so each rule is a unit test.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -271,8 +272,9 @@ pub struct NodeProgress {
     /// another node as a first placement. A draining node whose replica
     /// has nowhere to go rolls like any other.
     pub leaving: bool,
-    /// The leader has had two reports from the node since it first saw the
-    /// node's step carried over from a superseded rollout (#3081). Until
+    /// The leader has had two reports from the node, a report interval apart,
+    /// since it first saw the node's step carried over from a superseded
+    /// rollout (#3081). Until
     /// then a carried step doesn't finish: a report sent before the node
     /// picked up its old step still shows the version it ran, which a
     /// rollback re-targets the step at. See [`CarriedReports`].
@@ -887,24 +889,28 @@ pub fn roll_unavailable_after(
 ///
 /// `carried` is the leader's own, in-memory note of the reports each node
 /// with a carried step has sent since the leader first saw that step
-/// (#3081). It is keyed by the receive deadline of each report, a monotonic
-/// instant on this leader, so no wall clock and no other leader's clock is
-/// involved. A new leader starts it empty, which only delays a carried
-/// step's finish by two reports.
+/// (#3081). It reads each report's receive deadline, a monotonic instant on
+/// this leader, and when its node collected it, which it compares only with
+/// that node's other reports. So no two machines' clocks are compared. A
+/// new leader starts it empty, which only delays a carried step's finish by
+/// two reports.
 pub fn rollout_advances(
     desired: &DesiredState,
     reports: &AggregatedState,
     now: Instant,
     now_unix_ms: u64,
-    carried: &mut CarriedReports<Instant>,
+    carried: &mut CarriedReports,
 ) -> Vec<RolloutAdvance> {
     let in_motion = crate::cluster::drain::apps_in_motion(desired);
     let report_of = |node: &str| {
         let node = NodeId::new(node);
-        reports
-            .report_is_fresh_at(&node, now)
-            .then(|| reports.receive_deadlines.get(&node).copied())
-            .flatten()
+        if !reports.report_is_fresh_at(&node, now) {
+            return None;
+        }
+        Some(Heard {
+            received: reports.receive_deadlines.get(&node).copied()?,
+            collected: reports.reports.get(&node)?.timestamp,
+        })
     };
     carried.retain_apps(|app_id| desired.rollouts.contains_key(app_id));
     let mut advances: Vec<RolloutAdvance> = desired
@@ -1056,46 +1062,81 @@ pub fn steps_waiting_on_absent_nodes(
         .collect()
 }
 
+/// One report as evidence: when it reached this leader, and when its node
+/// collected it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heard {
+    /// The report's receive deadline on this leader, a monotonic instant.
+    /// Every deadline is the same time after its receipt, so two of them
+    /// are as far apart as the receipts.
+    pub received: Instant,
+    /// When the node collected what the report says, by the node's own
+    /// clock. Only ever compared with another report of the same node.
+    pub collected: SystemTime,
+}
+
 /// The leader's note of the reports each node with a carried step has
-/// sent since the leader first saw that step (#3081), keyed by `K`: the
-/// receive deadline of a report on a real leader (later reports have later
-/// deadlines), a report counter in the tests' model.
+/// sent since the leader first saw that step (#3081).
 ///
 /// It lives only in the leader's memory. A step carried over from a
 /// superseded rollout counts as confirmed once two reports newer than the
-/// one the leader held when it first saw the step have arrived: the second
-/// of them was certainly sent after the leader saw the step, so it shows
-/// what the node did with its old step.
+/// one the leader held when it first saw the step have arrived, the second
+/// one `spacing` after the first. The first may have been on its way when
+/// the step began. The second was sent after the leader had the first, so
+/// after the leader saw the step; and the spacing gives an older placement
+/// answer, which may still have been on its way to the node, time to be
+/// acted on.
+///
+/// Reports used to come only on a timer, which spaced them by itself. Now
+/// that a node also reports when it has news (#3374), two can come within a
+/// moment of each other, so the leader checks. It asks for the spacing on
+/// both clocks: on its own between the receipts, and on the node's between
+/// the collections, so a report held up on the way isn't taken for a later
+/// one, and neither is an old state that a busy node sent again.
 #[derive(Debug, Clone)]
-pub struct CarriedReports<K> {
-    watched: HashMap<(AppId, String), CarriedWatch<K>>,
+pub struct CarriedReports {
+    spacing: Duration,
+    watched: HashMap<(AppId, String), CarriedWatch>,
 }
 
 #[derive(Debug, Clone)]
-struct CarriedWatch<K> {
+struct CarriedWatch {
     rollout: u64,
-    last: Option<K>,
-    newer: u8,
+    /// The report the leader held when it first saw the step.
+    held: Option<Heard>,
+    /// The first newer one.
+    first: Option<Heard>,
+    confirmed: bool,
 }
 
-impl<K> Default for CarriedReports<K> {
+impl Default for CarriedReports {
+    /// Spaced for nodes that report at the default interval.
     fn default() -> Self {
-        Self {
-            watched: HashMap::new(),
-        }
+        Self::for_report_interval(Duration::from_secs(
+            crate::config::node::ReportingTreeSection::default().report_interval_secs,
+        ))
     }
 }
 
-impl<K: Copy + Ord> CarriedReports<K> {
+impl CarriedReports {
+    /// For nodes whose timers fire every `report_interval`. The reports must
+    /// be nine tenths of that apart, so that two ticks count even when the
+    /// second fires a little early after a late first one.
+    pub fn for_report_interval(report_interval: Duration) -> Self {
+        Self {
+            spacing: report_interval * 9 / 10,
+            watched: HashMap::new(),
+        }
+    }
+
     /// Watch every carried step in flight in `active`, `app_id`'s rollout,
-    /// and count the reports `report_of` says each node has sent: its
-    /// latest report's key, `None` without a fresh one. Steps that ended
-    /// stop being watched.
+    /// and take note of the latest report `report_of` gives for each node,
+    /// `None` without a fresh one. Steps that ended stop being watched.
     pub fn observe(
         &mut self,
         app_id: &AppId,
         active: Option<&ClusterRollout>,
-        report_of: impl Fn(&str) -> Option<K>,
+        report_of: impl Fn(&str) -> Option<Heard>,
     ) {
         let carried: Vec<(u64, &str)> = active
             .into_iter()
@@ -1117,9 +1158,8 @@ impl<K: Copy + Ord> CarriedReports<K> {
             let latest = report_of(node);
             match self.watched.get_mut(&key) {
                 Some(watch) if watch.rollout == rollout => {
-                    if latest.is_some() && latest > watch.last {
-                        watch.last = latest;
-                        watch.newer = watch.newer.saturating_add(1);
+                    if let Some(latest) = latest {
+                        watch.note(latest, self.spacing);
                     }
                 }
                 _ => {
@@ -1127,8 +1167,9 @@ impl<K: Copy + Ord> CarriedReports<K> {
                         key,
                         CarriedWatch {
                             rollout,
-                            last: latest,
-                            newer: 0,
+                            held: latest,
+                            first: None,
+                            confirmed: false,
                         },
                     );
                 }
@@ -1137,16 +1178,38 @@ impl<K: Copy + Ord> CarriedReports<K> {
     }
 
     /// Whether `node`'s carried step in rollout `rollout` of `app_id` has
-    /// had two reports since the leader first saw it.
+    /// had the two reports it needs since the leader first saw it.
     pub fn confirmed(&self, app_id: &AppId, rollout: u64, node: &str) -> bool {
         self.watched
             .get(&(app_id.clone(), node.to_string()))
-            .is_some_and(|watch| watch.rollout == rollout && watch.newer >= 2)
+            .is_some_and(|watch| watch.rollout == rollout && watch.confirmed)
     }
 
     /// Forget the apps `keep` says no.
     pub fn retain_apps(&mut self, keep: impl Fn(&AppId) -> bool) {
         self.watched.retain(|(app, _), _| keep(app));
+    }
+}
+
+impl CarriedWatch {
+    fn note(&mut self, latest: Heard, spacing: Duration) {
+        if self
+            .held
+            .is_some_and(|held| latest.received <= held.received)
+        {
+            return;
+        }
+        match self.first {
+            None => self.first = Some(latest),
+            Some(first) => match latest.collected.duration_since(first.collected) {
+                // The node's clock was set back: count from here instead.
+                Err(_) => self.first = Some(latest),
+                Ok(collected_apart) => {
+                    let received_apart = latest.received.saturating_duration_since(first.received);
+                    self.confirmed |= received_apart >= spacing && collected_apart >= spacing;
+                }
+            },
+        }
     }
 }
 
@@ -2443,32 +2506,116 @@ mod tests {
         assert_eq!(advance.finish, ["node-1"]);
     }
 
+    /// A rollout with node-1's step carried over from the one before, and
+    /// the leader's note of its reports, for a 5 s report interval.
+    struct Carried {
+        active: ClusterRollout,
+        note: CarriedReports,
+        began: Instant,
+    }
+
+    impl Carried {
+        /// The step is carried while the leader holds a report received and
+        /// collected at 0 ms.
+        fn start() -> Self {
+            let mut rollouts = released(&["web:v1"]);
+            let all = [
+                ("node-1", on("web:v1", true)),
+                ("node-2", on("web:v1", true)),
+            ];
+            tick(&spec("web:v2"), &mut rollouts, &progress(&all), 1);
+            tick(&spec("web:v3"), &mut rollouts, &progress(&all), 2);
+            let mut carried = Self {
+                active: rollouts.active.clone().unwrap(),
+                note: CarriedReports::for_report_interval(Duration::from_secs(5)),
+                began: Instant::now(),
+            };
+            carried.hears(0, 0);
+            assert!(!carried.confirmed());
+            carried
+        }
+
+        /// The leader's tick sees a report received at `received` ms that
+        /// its node collected at `collected` ms.
+        fn hears(&mut self, received: u64, collected: i64) {
+            // Far enough from the epoch for a clock set back.
+            let clock = 1_000_000 + collected;
+            let heard = Heard {
+                received: self.began + Duration::from_millis(received),
+                collected: SystemTime::UNIX_EPOCH
+                    + Duration::from_millis(u64::try_from(clock).unwrap()),
+            };
+            self.note
+                .observe(&app(), Some(&self.active), |_| Some(heard));
+        }
+
+        fn confirmed(&self) -> bool {
+            self.note.confirmed(&app(), self.active.id, "node-1")
+        }
+    }
+
     #[test]
     fn carried_reports_count_reports_after_the_step_was_first_seen() {
-        let mut rollouts = released(&["web:v1"]);
-        let all = [
-            ("node-1", on("web:v1", true)),
-            ("node-2", on("web:v1", true)),
-        ];
-        tick(&spec("web:v2"), &mut rollouts, &progress(&all), 1);
-        tick(&spec("web:v3"), &mut rollouts, &progress(&all), 2);
-        let active = rollouts.active.clone().unwrap();
-        let mut carried = CarriedReports::<u64>::default();
-        let watch = |carried: &mut CarriedReports<u64>, report: u64| {
-            carried.observe(&app(), Some(&active), |_| Some(report));
-        };
-        watch(&mut carried, 10);
-        assert!(!carried.confirmed(&app(), active.id, "node-1"));
-        // The same report again doesn't count; two newer ones do.
-        watch(&mut carried, 10);
-        watch(&mut carried, 11);
-        assert!(!carried.confirmed(&app(), active.id, "node-1"));
-        watch(&mut carried, 12);
-        assert!(carried.confirmed(&app(), active.id, "node-1"));
+        let mut carried = Carried::start();
+        // The same report again doesn't count; two newer ticks do.
+        carried.hears(0, 0);
+        carried.hears(5_000, 5_000);
+        assert!(!carried.confirmed());
+        carried.hears(5_000, 5_000);
+        assert!(!carried.confirmed());
+        carried.hears(9_990, 9_990);
+        assert!(carried.confirmed());
         // Not for another rollout, nor once nothing is carried.
-        assert!(!carried.confirmed(&app(), active.id + 1, "node-1"));
-        carried.observe(&app(), None, |_| Some(13));
-        assert!(!carried.confirmed(&app(), active.id, "node-1"));
+        let id = carried.active.id;
+        assert!(!carried.note.confirmed(&app(), id + 1, "node-1"));
+        carried.note.observe(&app(), None, |_| None);
+        assert!(!carried.confirmed());
+    }
+
+    /// #3374: a node with news sends more than one report within a moment.
+    /// Any number of them is one piece of evidence until a report interval
+    /// has passed, whether or not the first was on its way when the step
+    /// began.
+    #[test]
+    fn early_reports_close_together_do_not_confirm_a_carried_step() {
+        let mut carried = Carried::start();
+        // On its way when the step began: collected before, heard after.
+        carried.hears(20, -30);
+        for early in [500, 1_000, 2_000, 4_000] {
+            carried.hears(early, i64::try_from(early).unwrap());
+            assert!(!carried.confirmed(), "confirmed at {early} ms");
+        }
+        carried.hears(5_000, 5_000);
+        assert!(carried.confirmed());
+    }
+
+    /// A report that took its time isn't a later one, and neither is an old
+    /// state a busy node sends again.
+    #[test]
+    fn a_report_collected_early_does_not_confirm_a_carried_step_late() {
+        let mut carried = Carried::start();
+        carried.hears(100, 90);
+        // Collected 200 ms after the first, held up for six seconds.
+        carried.hears(6_500, 300);
+        assert!(!carried.confirmed());
+        // The node's loop is busy: the same state again.
+        carried.hears(11_500, 300);
+        assert!(!carried.confirmed());
+        carried.hears(16_500, 16_500);
+        assert!(carried.confirmed());
+    }
+
+    /// A node whose clock is set back an hour confirms its step all the
+    /// same, two reports later.
+    #[test]
+    fn a_clock_set_back_only_delays_a_carried_step() {
+        const HOUR: i64 = 3_600_000;
+        let mut carried = Carried::start();
+        carried.hears(5_000, 5_000 + HOUR);
+        carried.hears(10_000, 10_000);
+        assert!(!carried.confirmed());
+        carried.hears(15_000, 15_000);
+        assert!(carried.confirmed());
     }
 
     /// #3082 (R2-3): v2's rollout completed but its release record was
@@ -2576,6 +2723,21 @@ mod tests {
             ]
         }
 
+        /// The model's time: rounds of a second, on both clocks.
+        pub struct Clock {
+            pub began: Instant,
+            pub round: u64,
+        }
+
+        impl Clock {
+            pub fn heard(&self, received: u64, collected: u64) -> Heard {
+                Heard {
+                    received: self.began + Duration::from_secs(received),
+                    collected: SystemTime::UNIX_EPOCH + Duration::from_secs(collected),
+                }
+            }
+        }
+
         pub fn operator() -> impl Strategy<Value = Operator> {
             prop_oneof![
                 8 => Just(Operator::Nothing),
@@ -2600,15 +2762,104 @@ mod tests {
             /// What the leader last heard from it: reports lag what the
             /// node does (#3081).
             pub view: Option<NodeProgress>,
-            /// How many reports it has sent.
-            pub reports: u64,
+            /// When the leader heard it, and when the node collected it.
+            pub heard: Option<Heard>,
+            /// The report on its way to the leader. The sender waits for
+            /// the leader to take one before it collects the next.
+            pub sending: Option<Report>,
+            /// The placement answer on its way to the node: the spec it is
+            /// handed, whether it's held, and the round it arrives. A node
+            /// asks again only once it has acted on the last answer.
+            pub handed: Option<Answer>,
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct Report {
+            pub progress: Option<NodeProgress>,
+            pub collected: u64,
+            pub arrives: u64,
+        }
+
+        #[derive(Debug, Clone)]
+        pub struct Answer {
+            pub spec: AppSpec,
+            pub held: bool,
+            pub arrives: u64,
+        }
+
+        /// What one node does in a round, and how long its messages take.
+        #[derive(Debug, Clone, Copy)]
+        pub struct NodeRound {
+            pub event: NodeEvent,
+            /// It has news, so it reports without waiting for its timer.
+            pub early: bool,
+            /// Rounds a report collected now is on its way.
+            pub transit: u64,
+            /// Rounds a placement answer given now is on its way, or waits
+            /// behind another app's turn.
+            pub answer: u64,
+        }
+
+        impl NodeRound {
+            /// Everything arrives at once, and the node reports.
+            pub fn prompt(event: NodeEvent) -> Self {
+                Self {
+                    event,
+                    early: true,
+                    transit: 0,
+                    answer: 0,
+                }
+            }
+        }
+
+        /// A round is a second, and a node's timer fires every five.
+        pub const REPORT_INTERVAL: u64 = 5;
+
+        pub fn node_round() -> impl Strategy<Value = NodeRound> {
+            // Half the answers are prompt and half as slow as they get.
+            let answer = prop_oneof![0u64..3, Just(5u64)];
+            (node_event(), prop::bool::weighted(0.6), 0u64..3, answer).prop_map(
+                |(event, early, transit, answer)| NodeRound {
+                    event,
+                    early,
+                    transit,
+                    answer,
+                },
+            )
         }
 
         impl Node {
-            /// Send a report: the leader's view catches up.
-            pub fn report(&mut self) {
+            /// Report at once, past anything still on its way.
+            pub fn report(&mut self, clock: &Clock) {
+                self.sending = None;
                 self.view = self.progress();
-                self.reports += 1;
+                self.heard = Some(clock.heard(clock.round, clock.round));
+            }
+
+            /// Collect a report that arrives `transit` rounds from now,
+            /// unless the last one hasn't been taken yet.
+            pub fn send_report(&mut self, round: u64, transit: u64) {
+                if self.sending.is_none() {
+                    self.sending = Some(Report {
+                        progress: self.progress(),
+                        collected: round,
+                        arrives: round + transit,
+                    });
+                }
+            }
+
+            /// The leader takes the report on its way, if it's there.
+            pub fn deliver(&mut self, clock: &Clock) {
+                if let Some(report) = self.sending.take_if(|report| report.arrives <= clock.round) {
+                    self.view = report.progress;
+                    self.heard = Some(clock.heard(clock.round, report.collected));
+                }
+            }
+
+            /// Whether the node's timer fires in `round`. Each node's fires
+            /// in rounds of its own.
+            pub fn timer_fires(&self, index: usize, round: u64) -> bool {
+                (round + index as u64).is_multiple_of(REPORT_INTERVAL)
             }
 
             /// What the leader reads from this node's last report.
@@ -2841,6 +3092,11 @@ mod tests {
         /// the budget (save what a superseded rollout carried, and one step
         /// alone); and once the operator applies a good version and the
         /// failures stop, every node ends on it and the rollout closes.
+        ///
+        /// Messages take time (#3374): a report is up to two rounds on its
+        /// way and a placement answer up to five, and a node reports on its
+        /// timer every five rounds and early in any round between. Two early
+        /// reports can therefore overtake an answer; two timed ones can't.
         #[test]
         fn rollouts_stay_in_budget_and_finish_through_supersedes(
             shares in prop::collection::vec(1u32..4, 1..7),
@@ -2852,13 +3108,13 @@ mod tests {
             rounds in prop::collection::vec(
                 (
                     model::operator(),
-                    prop::collection::vec((model::node_event(), prop::bool::weighted(0.6)), 7),
+                    prop::collection::vec(model::node_round(), 7),
                 ),
                 1..40,
             ),
             last_budget in 0usize..4,
         ) {
-            use model::{Node, NodeEvent, Operator};
+            use model::{Answer, Clock, Node, NodeEvent, NodeRound, Operator};
             let version = |n: usize, budget: usize| {
                 let (s, u) = budgets[budget % budgets.len()];
                 budgeted(&format!("web:v{n}"), s, u)
@@ -2881,27 +3137,36 @@ mod tests {
                     lost: 0,
                     silent: false,
                     view: None,
-                    reports: 0,
+                    heard: None,
+                    sending: None,
+                    handed: None,
                 })
                 .collect();
+            let mut clock = Clock { began: Instant::now(), round: 0 };
             for node in nodes.iter_mut() {
-                node.report();
+                node.report(&clock);
             }
-            let mut now = 1u64;
-            let mut carried = CarriedReports::<u64>::default();
+            clock.round = 1;
+            let mut carried = CarriedReports::for_report_interval(Duration::from_secs(
+                model::REPORT_INTERVAL,
+            ));
 
             // One round: the operator acts, the leader records a release
             // and advances the rollout, then every node acts on what it's
             // handed.
             let mut round = |operator: Operator,
-                             events: &[(NodeEvent, bool)],
+                             events: &[NodeRound],
                              desired: &mut AppSpec,
                              rollouts: &mut AppRollouts,
                              nodes: &mut Vec<Node>,
-                             carried: &mut CarriedReports<u64>,
-                             now: u64|
+                             carried: &mut CarriedReports,
+                             clock: &Clock|
              -> Result<(), TestCaseError> {
                 let count = nodes.len();
+                let now = 1 + clock.round * 1_000;
+                for node in nodes.iter_mut() {
+                    node.deliver(clock);
+                }
                 match operator {
                     Operator::Nothing => {}
                     Operator::Apply(budget) => {
@@ -2923,14 +3188,15 @@ mod tests {
                         node.runs = None;
                         node.deploying = None;
                         node.halted = false;
-                        node.report();
+                        node.handed = None;
+                        node.report(clock);
                     }
                     Operator::Place(i) => {
                         let node = &mut nodes[i % count];
                         if !node.placed {
                             node.placed = true;
                             node.lost = 0;
-                            node.report();
+                            node.report(clock);
                         }
                     }
                 }
@@ -2942,7 +3208,8 @@ mod tests {
                     let node = nodes.iter().find(|node| node.name.0 == name)?;
                     node.leader_view()
                         .is_some_and(|view| view.reported)
-                        .then_some(node.reports)
+                        .then_some(node.heard)
+                        .flatten()
                 });
                 let progress: BTreeMap<NodeId, NodeProgress> = nodes
                     .iter()
@@ -2993,76 +3260,89 @@ mod tests {
                             (name, held)
                         })
                         .collect();
-                for (node, (event, reports)) in nodes.iter_mut().zip(events) {
+                for (i, (node, does)) in nodes.iter_mut().zip(events).enumerate() {
                     if !node.placed {
                         continue;
                     }
-                    match event {
-                        NodeEvent::Start => {
-                            node.silent = false;
-                            if node.deploying.is_some() {
-                                continue;
-                            }
-                            let first = node.runs.is_none() && !node.halted;
-                            let handed = match plan.get(&node.name) {
-                                Some(None) => desired.clone(),
-                                // A held node starts its spec only as a
-                                // first placement.
-                                Some(Some(previous)) if first => previous.clone(),
-                                _ => continue,
-                            };
-                            let runs_it = node.runs.as_ref().is_some_and(|runs| {
-                                rollout_fingerprint(runs) == rollout_fingerprint(&handed)
-                            });
-                            if node.halted || !runs_it {
-                                node.deploying = Some((handed, first));
-                                node.halted = false;
-                            }
-                        }
-                        NodeEvent::Advance => {
-                            if let Some((spec, _)) = node.deploying.take() {
-                                node.runs = Some(spec);
-                            }
-                        }
-                        NodeEvent::Fail { halt } => {
-                            let Some((spec, false)) = node.deploying.take() else {
-                                continue;
-                            };
-                            node.halted = *halt;
-                            let failed = rollout_fingerprint(&spec);
-                            let released = rollouts
-                                .last_released()
-                                .map(rollout_fingerprint);
-                            if failed == fingerprint
-                                && released.as_deref() != Some(failed.as_str())
-                                && rollouts.failed.is_none()
-                            {
-                                rollouts.failed = Some(RolloutFailure {
-                                    fingerprint: failed,
-                                    node: node.name.0.clone(),
-                                    reason: "model".into(),
-                                    at_unix_ms: now,
-                                });
-                            }
-                        }
-                        NodeEvent::Lose(n) => node.lost = (*n).min(node.share),
-                        NodeEvent::Heal => node.lost = 0,
-                        NodeEvent::Silent => {
-                            node.silent = true;
-                            node.report();
-                        }
-                        NodeEvent::Idle => {}
+                    // The leader answers from the plan of this round; the
+                    // node acts on the answer when it arrives.
+                    if node.handed.is_none() {
+                        node.handed = plan.get(&node.name).map(|held| Answer {
+                            spec: held.clone().unwrap_or_else(|| desired.clone()),
+                            held: held.is_some(),
+                            arrives: clock.round + does.answer,
+                        });
                     }
-                    if *reports && !node.silent {
-                        node.report();
+                    let handed = node.handed.take_if(|answer| answer.arrives <= clock.round);
+                    'act: {
+                        match &does.event {
+                            NodeEvent::Start => {
+                                node.silent = false;
+                                if node.deploying.is_some() {
+                                    break 'act;
+                                }
+                                let first = node.runs.is_none() && !node.halted;
+                                // A held node starts its spec only as a first
+                                // placement.
+                                let Some(Answer { spec: handed, .. }) =
+                                    handed.filter(|answer| !answer.held || first)
+                                else {
+                                    break 'act;
+                                };
+                                let runs_it = node.runs.as_ref().is_some_and(|runs| {
+                                    rollout_fingerprint(runs) == rollout_fingerprint(&handed)
+                                });
+                                if node.halted || !runs_it {
+                                    node.deploying = Some((handed, first));
+                                    node.halted = false;
+                                }
+                            }
+                            NodeEvent::Advance => {
+                                if let Some((spec, _)) = node.deploying.take() {
+                                    node.runs = Some(spec);
+                                }
+                            }
+                            NodeEvent::Fail { halt } => {
+                                let Some((spec, false)) = node.deploying.take() else {
+                                    break 'act;
+                                };
+                                node.halted = *halt;
+                                let failed = rollout_fingerprint(&spec);
+                                let released = rollouts
+                                    .last_released()
+                                    .map(rollout_fingerprint);
+                                if failed == fingerprint
+                                    && released.as_deref() != Some(failed.as_str())
+                                    && rollouts.failed.is_none()
+                                {
+                                    rollouts.failed = Some(RolloutFailure {
+                                        fingerprint: failed,
+                                        node: node.name.0.clone(),
+                                        reason: "model".into(),
+                                        at_unix_ms: now,
+                                    });
+                                }
+                            }
+                            NodeEvent::Lose(n) => node.lost = (*n).min(node.share),
+                            NodeEvent::Heal => node.lost = 0,
+                            NodeEvent::Silent => {
+                                node.silent = true;
+                                node.report(clock);
+                            }
+                            NodeEvent::Idle => {}
+                        }
+                    }
+                    if !node.silent && (node.timer_fires(i, clock.round) || does.early) {
+                        node.send_report(clock.round, does.transit);
                     }
                 }
                 model::check_ledger(rollouts, nodes)
             };
 
             for (operator, events) in &rounds {
-                round(*operator, events, &mut desired, &mut rollouts, &mut nodes, &mut carried, now)?;
-                now += 1_000;
+                round(*operator, events, &mut desired, &mut rollouts, &mut nodes, &mut carried,
+                    &clock)?;
+                clock.round += 1;
             }
             // Calm: every node is placed, heard and healthy, the operator
             // applies a good version, and nodes deploy what they're handed.
@@ -3072,15 +3352,15 @@ mod tests {
                 node.silent = false;
             }
             let count = nodes.len();
-            round(Operator::Apply(last_budget), &vec![(NodeEvent::Idle, true); count], &mut desired,
-                &mut rollouts, &mut nodes, &mut carried, now)?;
-            let start = vec![(NodeEvent::Start, true); count];
-            let advance = vec![(NodeEvent::Advance, true); count];
-            for _ in 0..(count * 10 + 10) {
-                for events in [&start, &advance] {
-                    now += 1_000;
-                    round(Operator::Nothing, events, &mut desired, &mut rollouts, &mut nodes,
-                        &mut carried, now)?;
+            let all = |event: NodeEvent| vec![NodeRound::prompt(event); count];
+            round(Operator::Apply(last_budget), &all(NodeEvent::Idle), &mut desired,
+                &mut rollouts, &mut nodes, &mut carried, &clock)?;
+            // A carried step waits for two reports an interval apart.
+            for _ in 0..(count * 10 + 10 + 2 * model::REPORT_INTERVAL as usize) {
+                for events in [all(NodeEvent::Start), all(NodeEvent::Advance)] {
+                    clock.round += 1;
+                    round(Operator::Nothing, &events, &mut desired, &mut rollouts, &mut nodes,
+                        &mut carried, &clock)?;
                 }
             }
             for node in &nodes {
