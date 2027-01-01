@@ -9248,6 +9248,7 @@ image = "web:v1"
         let members = vec![member("a", 1), dead, member("unreported", 3)];
 
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9297,6 +9298,7 @@ image = "web:v1"
         gpu.resource_usage.gpu_total = 4;
         gpu.resource_usage.gpu_used = 1;
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
@@ -9344,6 +9346,7 @@ image = "web:v1"
             egress_affected_workloads: Vec::new(),
         };
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("guarded"), guarded)]),
@@ -9399,6 +9402,7 @@ image = "web:v1"
             }],
         };
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("unsafe"), unsafe_report)]),
@@ -9428,6 +9432,7 @@ image = "web:v1"
     fn cache_skips_zero_capacity_reports() {
         let members = vec![member("zero", 1)];
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9612,6 +9617,7 @@ image = "web:v1"
         // the catalogue must carry both backends with each node's real IP.
         let members = vec![member("node-a", 5001), member("node-b", 5002)];
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9729,6 +9735,7 @@ image = "web:v1"
 
         let members = vec![member("node-a", 5001)];
         let reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9966,6 +9973,7 @@ image = "web:v1"
         // both skipped — nothing to resolve.
         let members = vec![member("node-a", 5001)];
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -10421,6 +10429,7 @@ image = "web:v1"
     #[test]
     fn the_autoscaler_leaves_starting_instances_out_of_the_average() {
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -14138,6 +14147,7 @@ image = "web:v1"
     /// `app` listed for it as `(node, ordinal, healthy)`.
     fn reports_running(app: &AppId, running: &[(&str, u32, bool)]) -> AggregatedState {
         let mut reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -15513,6 +15523,7 @@ image = "web:v1"
         train.port = None;
         gpu.running_apps.push(train);
         let reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(
                 NodeId::new("gpu"),
@@ -15552,6 +15563,7 @@ image = "web:v1"
         let mut gpu = report(4000, 0);
         gpu.resource_usage.gpu_total = 2;
         let reports = AggregatedState {
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(
                 NodeId::new("gpu"),

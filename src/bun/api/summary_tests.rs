@@ -167,6 +167,7 @@ fn report(name: &str, gpu_used: u32, gpu_total: u32) -> StateReport {
 fn fresh(reports: Vec<StateReport>) -> AggregatedState {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     AggregatedState {
+        received_at: Default::default(),
         leadership_epoch: None,
         receive_deadlines: reports
             .iter()
@@ -461,6 +462,34 @@ async fn wtf_collects_a_cordon_and_its_drain_through_the_api() {
 }
 
 #[tokio::test]
+async fn the_capacity_route_says_how_old_each_nodes_report_is() {
+    let shutdown = CancellationToken::new();
+    let council = super::tests::seeded_council("summary-report-age").await;
+    let mut reports = fresh(vec![report("node-1", 0, 0)]);
+    let received = tokio::time::Instant::now() - std::time::Duration::from_secs(3);
+    reports
+        .received_at
+        .insert(crate::meat::NodeId::new("node-1"), received);
+    let (app, _dirs) = router(
+        Fixture {
+            council: Some(council),
+            membership: vec![member("node-1", "127.0.0.1:9117")],
+            aggregated: Some(reports),
+            ..Fixture::default()
+        },
+        &shutdown,
+    );
+    let (status, body) = get(&app, "/v1/cluster/capacity", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let capacity: ClusterCapacity = serde_json::from_slice(&body).unwrap();
+    let elapsed = u64::try_from(received.elapsed().as_millis()).unwrap();
+    let age = capacity.nodes[0].report_age_ms.expect("the report's age");
+    assert!((3_000..=elapsed).contains(&age), "{age} of {elapsed}");
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn the_capacity_route_counts_the_gpus_running_instances_hold() {
     let shutdown = CancellationToken::new();
     let council = super::tests::seeded_council("summary-gpu").await;
@@ -482,9 +511,6 @@ async fn the_capacity_route_counts_the_gpus_running_instances_hold() {
         (2, 4)
     );
     assert_eq!(capacity.nodes[0].cpu_allocated_millicores, 500);
-    // `fresh` gives the report a minute before it counts as stale (#3373).
-    let stale_in = capacity.nodes[0].report_stale_in_ms.unwrap();
-    assert!((1..=60_000).contains(&stale_in), "{stale_in}");
 
     let summary = summary(&app, None).await;
     assert_eq!(summary.capacity.source, Source::Complete);

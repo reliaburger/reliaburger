@@ -2432,14 +2432,14 @@ For a person that's a sip of coffee. For an agent trying its fifth fix in a row 
 
 The first version of the question was "how long does wait 4 take?", with a list of nine waits read out of the code. It doesn't work, because the waits overlap: news of a healthy replacement travels in a state report, a leader tick and a placement poll, and all three are waits of their own. Add up a list like that and you get more than the whole. So the script measures *stages* instead. A stage starts exactly where the last one ended, so the stages of an edit add up to its total by construction, and each stage says which waits it belongs to.
 
-What marks the end of a stage? We didn't want to add tracing to the product just to time it, so the script watches what's already there: the rollout record, the app's status and the service's backends on each node, each polled every 20 ms, plus Bun's own log line for the grant. One boundary had no witness. Nothing told you when a node's state report reached the leader. The leader knew, because it keeps a deadline for each node's next report, so `GET /v1/cluster/capacity` now gives it:
+What marks the end of a stage? We didn't want to add tracing to the product just to time it, so the script watches what's already there: the rollout record, the app's status and the service's backends on each node, each polled every 20 ms, plus Bun's own log line for the grant. One boundary had no witness. Nothing told you when a node's state report reached the leader. The leader knew, because it stamps each report as it comes in, so `GET /v1/cluster/capacity` now gives the report's age:
 
 ```rust
 #[serde(default, skip_serializing_if = "Option::is_none")]
-pub report_stale_in_ms: Option<u64>,
+pub report_age_ms: Option<u64>,
 ```
 
-The deadline is a `tokio::time::Instant`, a point on a clock that only counts forwards and means nothing to another machine. That's why the field is a duration and not a time: "30 seconds from now" survives a trip over the network. When the number jumps up, a report has just arrived.
+The stamp is a `tokio::time::Instant`, a point on a clock that only counts forwards and means nothing to another machine. That's why the field is a duration and not a time: "3 seconds ago" survives a trip over the network. Our first version gave the time left until the report counts as stale instead, because the leader already published that deadline. It worked, and it was the wrong field: to get an arrival out of it you had to know the cluster's `stale_report_timeout_secs`, and the script had the default of 30 s written into it. An answer that only makes sense next to a setting you have to look up isn't an answer.
 
 Some boundaries stay hidden, and the first run on runc taught us which. The status says "starting" for a replacement until its whole deploy ends, so the moment its check passes can't be seen; we take the report that named it instead. It says "stopping" for the old instance just as long, but the process id disappears when the process does. And journald hands lines to a follower up to a quarter of a second late, which made the leader's grant look later than the work it had granted. There the script counts back from the rollout's end, by the journal's own stamps. Where two waits still share a stage, the table says "at most".
 
@@ -2448,6 +2448,16 @@ Some boundaries stay hidden, and the first run on runc taught us which. The stat
 Our first loop made each edit the moment the last one finished. But an edit finishes just after a leader tick, so the next one always met the timers at the same point of their periods, and the numbers came out beautifully consistent and wrong. The script now pauses for a random time, up to ten seconds, before each edit. Ten is a multiple of all three periods on the path (5, 2 and 1 s), so an edit is as likely to meet each timer early as late.
 
 Watching costs something too. A few edits in every run are made with the watchers off, and the record prints both, so you can see whether the stopwatch slowed the runner down.
+
+Random pauses weren't enough, though. The leader's tick and the node's placement poll have the *same* period, so how far apart they fall is settled when Bun starts and hardly changes after that. Four boots of Bun on one node gave median edits of 17, 9, 9 and 10 seconds. Twenty edits on one boot are a sample of one, whatever the table says. The script can merge the runs of several clusters into one table, and that's the table to trust.
+
+### Waits that don't subtract
+
+The state report takes 5 s, the drop takes 2: so making the drop instant saves 2 s, right? On our first cluster it would have saved nothing. On runc the leader needs two reports from the node, one that names the new instance and one that says the step is finished, and in all 40 edits of that first run they arrived 5.00 s apart. The routing, the drop, the drain and the address release all happen between the two and finish early. They're passengers waiting for the same bus. On a slower boot they seem to have arrived just after the bus had gone, and the same few seconds cost a whole extra period. That's why each change to this path has to be measured whole, never worked out from a table.
+
+### What did the other side prove?
+
+Comparing with Kubernetes needs the same care. `kubectl rollout status` says the new pod is available. `relish apply --wait` says the old instance has stopped and every node routes to the new one. Those are different claims, and dividing one time by the other gives a number that means nothing. So on both, the script also asks the app's service from every node, all the time, and keeps the first answer with the new value and the last with the old. That's what a user of the service would notice, and it doesn't depend on anybody's idea of "done". The first try showed why it matters: on k3s the verdict came after 0.6 s, and the first new answer after 1.8.
 
 ### Two kinds of edit
 

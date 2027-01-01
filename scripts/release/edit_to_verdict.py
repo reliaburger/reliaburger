@@ -16,7 +16,8 @@ the cluster's timers at the same point.
     edit_to_verdict.py runc --out DIR [--build]
     # ...or a cluster that's already there
     edit_to_verdict.py runc --out DIR --endpoint URL --token-file F --ca-cert F \\
-        --node-log 'limactl shell VM sudo journalctl -fu reliaburger -n0 -o short-unix'
+        --node-log 'limactl shell VM sudo journalctl -fu reliaburger -n0 -o short-unix' \\
+        --node-shell 'limactl shell VM sudo'
     # The same edit on k3s, timed inside the server VM: the gym's k3s lab
     # (scripts/gym/k8s/lab.sh create, then reset --nodes N)
     edit_to_verdict.py k3s --out DIR --guest 'limactl shell gymk8s-1 sudo' --nodes 3
@@ -24,13 +25,17 @@ the cluster's timers at the same point.
     # several clusters in one table
     edit_to_verdict.py report [--merge] DIR/*.json
 
+The service is also asked from every node, all the time, for the first answer
+with the new value and the last with the old: the same thing on runc and k3s.
+
 A run is marked provisional unless --quiet-host says nothing else runs on the
-machine. Every time comes from this machine's monotonic clock when the answer
+machine; such a run waits until it's the only one. Every time comes from this machine's monotonic clock when the answer
 arrived, except k3s's, which come from the VM's clock around kubectl. Three
 local nodes share one machine and one disk: not a cluster's numbers.
 """
 import argparse
 import contextlib
+import fcntl
 import http.client
 import json
 import os
@@ -61,7 +66,7 @@ CONTAINER_PORT = 8080
 # Serves at once and exits on SIGTERM. The kernel gives PID 1 no default
 # handler for that signal, so a bare httpd would sit out the whole grace
 # period: the shell traps it.
-CONTAINER_COMMAND = ["sh", "-c", "echo ok >/tmp/index.html; trap 'exit 0' TERM; "
+CONTAINER_COMMAND = ["sh", "-c", "echo $EDIT >/tmp/index.html; trap 'exit 0' TERM; "
                                  "httpd -f -p 8080 -h /tmp & wait"]
 # One second on both platforms. Their defaults are 10 s, but a rollout's own
 # check asks at least every 500 ms on Reliaburger and at once on Kubernetes.
@@ -69,8 +74,13 @@ CHECK_INTERVAL = 1
 # How long after the verdict a log line about the rollout may still arrive.
 LOG_GRACE = 0.6
 POLL = 0.02
+# How long the service may take to settle on the new version after the verdict.
+SETTLE_PATIENCE = 15.0
+# The gym's lab's server; its other VMs end in -2 and -3.
+K3S_GUEST = "limactl shell gymk8s-1 sudo"
+# One for the whole host, whatever TMPDIR says.
+LOCK = Path("/tmp/reliaburger-edit-to-verdict.lock")
 VERDICT_TIMEOUT = 300
-STALE_AFTER = 30.0
 # A multiple of every timer on the path (5 s, 2 s and 1 s), so an edit is as
 # likely to meet each of them at any point of its period.
 MAX_PAUSE = 10.0
@@ -228,23 +238,22 @@ class Watcher(threading.Thread):
 class Arrivals(threading.Thread):
     """When each node's state reports reached the leader.
 
-    The leader says how long each report has left before it counts as stale,
-    so its arrival is now, plus what's left, minus the whole time: exact to
+    The leader says how old each report is, so it arrived that long ago: exact to
     the answer's own travel time, however slowly this polls.
     """
 
-    def __init__(self, client=None, stale_after=STALE_AFTER, interval=POLL):
+    def __init__(self, client=None, interval=POLL):
         super().__init__(daemon=True)
-        self.client, self.stale_after, self.interval = client, stale_after, interval
+        self.client, self.interval = client, interval
         self.seen, self.known, self.ended = {}, False, threading.Event()
 
     def see(self, at, capacity):
         for node in capacity.get("nodes", []):
-            left = node.get("report_stale_in_ms")
-            if left is None:
+            age = node.get("report_age_ms")
+            if age is None:
                 continue
             self.known = True
-            arrived = at + left / 1000 - self.stale_after
+            arrived = at - age / 1000
             times = self.seen.setdefault(node["node"], [])
             # Reports are seconds apart; anything closer is the same one.
             if not times or arrived - times[-1] > 0.25:
@@ -261,6 +270,190 @@ class Arrivals(threading.Thread):
         self.ended.set()
         self.join()
         self.client.close()
+
+
+# Runs on a node. It asks the service with a new connection each time, as a
+# new caller would, and keeps each answer's first and last time and count. An
+# address that leads nowhere is given up after 250 ms, or the change would hide
+# behind a request still waiting for it.
+PROBER = r"""
+import http.client, json, sys, threading, time
+from urllib.parse import urlsplit
+url, interval = urlsplit(sys.argv[1]), float(sys.argv[2])
+seen, lock, going = {}, threading.Lock(), threading.Event()
+
+def ask():
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=0.25)
+    try:
+        connection.request("GET", url.path)
+        reply = connection.getresponse()
+        body = reply.read(200).decode("utf-8", "replace").strip()
+        return body if reply.status == 200 else "status %d" % reply.status
+    except (OSError, http.client.HTTPException) as error:
+        return "error " + type(error).__name__
+    finally:
+        connection.close()
+
+def probe():
+    while True:
+        going.wait()
+        answer = ask()
+        at = time.time()
+        with lock:
+            if going.is_set():
+                row = seen.setdefault(answer, [at, at, 0])
+                row[1], row[2] = at, row[2] + 1
+        time.sleep(interval)
+
+threading.Thread(target=probe, daemon=True).start()
+print("ready", flush=True)
+for line in sys.stdin:
+    command = line.strip()
+    reply = None
+    with lock:
+        if command == "go":
+            seen.clear()
+            going.set()
+        elif command == "pause":
+            going.clear()
+        elif command == "seen":
+            reply = seen
+        elif command == "clock":
+            reply = time.time()
+        text = json.dumps(reply)
+    print(text, flush=True)
+"""
+
+
+def end_group(process):
+    """End a command and whatever it started. macOS refuses the signal, rather
+    than finding nobody, when the group has already exited."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGTERM)
+
+
+class ServiceProbe:
+    """Asks the app's service from one node, and says when by our clock."""
+
+    def __init__(self, shell, url):
+        """`shell` is the command that runs another on the node; [] is here."""
+        self.process = subprocess.Popen(
+            [*shell, "python3", "-u", "-c", PROBER, url, str(POLL)], text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        if self.process.stdout.readline().strip() != "ready":
+            self.stop()
+            raise VerdictError(f"the service probe never started: {shlex.join(shell) or 'here'}")
+        self.offset = self.error = 0.0
+        self.set_clock()
+
+    def _do(self, command):
+        try:
+            self.process.stdin.write(command + "\n")
+            self.process.stdin.flush()
+            return json.loads(self.process.stdout.readline())
+        except (OSError, ValueError) as error:
+            raise VerdictError(f"the service probe stopped: {error}") from error
+
+    def set_clock(self):
+        """Learn the node's clock from the quickest of a few round trips,
+        which bounds the error to half of it."""
+        trips = []
+        for _ in range(10):
+            sent = time.monotonic()
+            theirs = self._do("clock")
+            back = time.monotonic()
+            trips.append((back - sent, (sent + back) / 2 - theirs))
+        trip, self.offset = min(trips)
+        self.error = trip / 2
+
+    def here(self, at):
+        """The node's wall clock as this machine's monotonic one."""
+        return at + self.offset
+
+    def go(self):
+        self.set_clock()
+        self._do("go")
+
+    def pause(self):
+        self._do("pause")
+
+    def seen(self):
+        return {answer: [self.here(first), self.here(last), count]
+                for answer, (first, last, count) in self._do("seen").items()}
+
+    def stop(self):
+        end_group(self.process)
+        self.process.wait()
+        self.process.stdin.close()
+        self.process.stdout.close()
+
+
+class Service:
+    """The app's service, asked from every node of one cluster."""
+
+    def __init__(self, probes):
+        """`probes` is [(node, shell, url)]; none means it isn't timed."""
+        self.probes = {}
+        try:
+            for name, shell, url in probes:
+                self.probes[name] = ServiceProbe(shell, url)
+        except VerdictError:
+            self.stop()
+            raise
+
+    def go(self):
+        for probe in self.probes.values():
+            probe.go()
+
+    def pause(self):
+        for probe in self.probes.values():
+            probe.pause()
+
+    def settle(self, new, old):
+        """Every node's answers, once each has heard from `new` and none from
+        `old` for a second."""
+        deadline = time.monotonic() + SETTLE_PATIENCE
+        while True:
+            seen = {name: probe.seen() for name, probe in self.probes.items()}
+            now = time.monotonic()
+            quiet = all(now - answers[old][1] > 1 for answers in seen.values() if old in answers)
+            if (quiet and all(new in answers for answers in seen.values())) or now > deadline:
+                self.pause()
+                return seen
+            time.sleep(0.1)
+
+    def times(self, start, new, old):
+        """What `timeline.service_of` makes of it, with the raw answers, or None."""
+        if not self.probes:
+            return None
+        seen = self.settle(new, old)
+        return {**timeline.service_of(seen, start, new, old),
+                "clock_error_ms": round(max(probe.error for probe in self.probes.values()) * 1000, 1),
+                "answers": {name: {answer: [round((first - start) * 1000, 1),
+                                            round((last - start) * 1000, 1), count]
+                                   for answer, (first, last, count) in answers.items()}
+                            for name, answers in seen.items()}}
+
+    def stop(self):
+        for probe in self.probes.values():
+            probe.stop()
+
+
+@contextlib.contextmanager
+def one_at_a_time(quiet, path=None, wait=True):
+    """Hold this host's measuring lock: alone for a quiet run, and shared
+    with other provisional runs otherwise."""
+    with open(path or LOCK, "a", encoding="utf-8") as lock:
+        kind = fcntl.LOCK_EX if quiet else fcntl.LOCK_SH
+        try:
+            fcntl.flock(lock, kind | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                raise VerdictError("another measurement is running on this host") from None
+            print("waiting: another measurement is running on this host", file=sys.stderr, flush=True)
+            fcntl.flock(lock, kind)
+        yield
 
 
 class LogFollower(threading.Thread):
@@ -281,8 +474,7 @@ class LogFollower(threading.Thread):
     def stop(self):
         # The whole group: `limactl shell` leaves its ssh behind, holding the
         # pipe this thread reads.
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(self.process.pid, signal.SIGTERM)
+        end_group(self.process)
         self.process.wait()
         self.join()
         self.process.stdout.close()
@@ -330,10 +522,12 @@ def read_routes(app):
 class Target:
     """What the edits need of a cluster: its API, its `relish` and its logs."""
 
-    def __init__(self, relish, env, endpoint, token, ca_cert, direct, log_commands):
+    def __init__(self, relish, env, endpoint, token, ca_cert, direct, log_commands, probes=lambda _: []):
+        """`probes` gives `Service` its probes, once the app's first deploy
+        has given it an address."""
         self.relish, self.env = str(relish), {**env, "RELIABURGER_TOKEN": token}
         self.entry = Client(endpoint, token, ca_cert)
-        self.direct = direct
+        self.direct, self.probes, self.service = direct, probes, Service([])
         # Followed for the cell's whole life: starting one takes a second
         # over SSH, and a line missed is a boundary missed.
         self.logs = [LogFollower(command) for command in log_commands]
@@ -346,7 +540,11 @@ class Target:
     def must(self, path):
         return must(self.entry, path)
 
+    def find_service(self):
+        self.service = Service(self.probes(self))
+
     def close(self):
+        self.service.stop()
         for follower in self.logs:
             follower.stop()
         self.entry.close()
@@ -472,9 +670,11 @@ class Edits:
             started, _, ended = self.good()
             return {"seconds": ended - started, "load": load}
         watch = Watch(self.target, self.target.home())
+        self.target.service.go()
         try:
             started, begun, ended = self.good()
             time.sleep(LOG_GRACE)
+            service = self.target.service.times(started, str(self.number), str(self.number - 1))
         finally:
             watch.stop()
         samples = watch.samples(begun, ended)
@@ -483,7 +683,7 @@ class Edits:
             stages.insert(0, {"name": "build", "seconds": begun - started, "waits": []})
         return {"seconds": ended - started, "pause": pause, "load": load, "stages": stages,
                 "style": timeline.style_of(timeline.marks_from(samples)),
-                "samples": relative(samples),
+                "service": service, "samples": relative(samples),
                 "failed_polls": sum(watcher.failures for watcher in watch.watchers)}
 
     def wrong_health(self):
@@ -526,6 +726,7 @@ def _measure(target, cells, work, title, manifest, options, build=None):
     edits = Edits(target, work, manifest, random.Random(options.seed), build)
     edits.write()
     edits.good()
+    target.find_service()
     cell = {"title": title, "nodes": len(target.nodes), "version": target.version,
             "edits": [], "refused": [], "unobserved": [], "wrong_health": []}
     cells.append(cell)
@@ -559,13 +760,15 @@ def run_process(options, work, cells):
         directory = Path(work) / f"process-{nodes}"
         directory.mkdir()
         cluster = LocalCluster(directory, nodes, options.port_base, binaries)
+        port = cluster.substitutions["@APP_PORT@"]
         try:
             cluster.start()
             target = Target(
                 binaries["relish"], cluster.base_env(), cluster.api(cluster.names[0]),
                 cluster.admin_token, None, {name: cluster.api(name) for name in cluster.names},
-                [["tail", "-n", "0", "-F", str(directory / name / "bun.log")] for name in cluster.names])
-            port = cluster.substitutions["@APP_PORT@"]
+                [["tail", "-n", "0", "-F", str(directory / name / "bun.log")] for name in cluster.names],
+                # No service address without eBPF: the app's own port stands in.
+                lambda _, port=port: [("the app's port", [], f"http://127.0.0.1:{port}/env/EDIT")])
             measure(
                 target, cells, directory, f"process runtime, {nodes} node{'s' if nodes > 1 else ''}",
                 lambda edit, **changes: process_manifest(binaries["testapp"], port, edit, **changes),
@@ -588,6 +791,15 @@ def build_context(work):
     return context
 
 
+def service_probes(shells):
+    """Ask the service's address from each node (a shell command each)."""
+    def probes(target):
+        vip = target.must(f"/v1/resolve/{APP}")["vip"]
+        return [(f"node {number}", shell, f"http://{vip}:{CONTAINER_PORT}/index.html")
+                for number, shell in enumerate(shells, 1)]
+    return probes
+
+
 def run_runc(options, work, cells):
     for nodes in options.nodes if not options.endpoint else [None]:
         directory = Path(work) / f"runc-{nodes or 'attached'}"
@@ -600,7 +812,8 @@ def run_runc(options, work, cells):
                 env["RELIABURGER_CA_CERT"] = str(Path(options.ca_cert).resolve())
             target = Target(options.relish, env, options.endpoint,
                             Path(options.token_file).read_text().strip(), options.ca_cert, {},
-                            [shlex.split(command) for command in options.node_log])
+                            [shlex.split(command) for command in options.node_log],
+                            service_probes([shlex.split(shell) for shell in options.node_shell]))
         else:
             import instance
             from rb_lab_cluster import LinuxLabCluster, lab_instance, lab_prefix
@@ -611,7 +824,9 @@ def run_runc(options, work, cells):
             target = Target(cluster.binaries["relish"], cluster.base_env(), cluster.endpoint,
                             cluster.admin_token, cluster.ca_cert, {},
                             [["limactl", "shell", machine, "sudo", "journalctl", "-fu",
-                              "reliaburger.service", "-n0", "-o", "short-unix"] for machine in machines])
+                              "reliaburger.service", "-n0", "-o", "short-unix"] for machine in machines],
+                            service_probes([["limactl", "shell", "--workdir", "/", machine, "sudo"]
+                                            for machine in machines]))
         count = len(target.nodes)
         build = build_context(directory) if options.build else None
         image = f"{APP}:dev" if build else IMAGE
@@ -650,8 +865,18 @@ def read_k3s_times(output):
         if name not in marks:
             raise VerdictError(f"the guest printed no {name!r} time: {output[-2000:]}")
     start = marks["start"][0]
-    return {"apply": (marks["applied"][0] - start) / 1e9, "seconds": (marks["done"][0] - start) / 1e9,
+    return {"start": start / 1e9, "apply": (marks["applied"][0] - start) / 1e9, "seconds": (marks["done"][0] - start) / 1e9,
             "exit": marks["done"][1]}
+
+
+def k3s_shells(options, nodes):
+    """The command that runs another on each node, the server's first."""
+    others = options.node_shell
+    if not others and options.guest == K3S_GUEST:
+        others = [K3S_GUEST.replace("-1", f"-{number}") for number in range(2, nodes + 1)]
+    if len(others) != nodes - 1:
+        raise VerdictError(f"{nodes} nodes need {nodes - 1} --node-shell, one for each after the server")
+    return [shlex.split(shell) for shell in (options.guest, *others)]
 
 
 def run_k3s(options, _work, cells):
@@ -662,7 +887,7 @@ def run_k3s(options, _work, cells):
         script = K3S_EDIT.replace("@MANIFEST@", k3s_manifest(IMAGE, str(number), wrong_health))
         done = subprocess.run([*guest, "sh"], input=script.replace("@TIMEOUT@", str(timeout)),
                               capture_output=True, text=True, timeout=timeout + 120, check=False)
-        return {**read_k3s_times(done.stdout + done.stderr),
+        return {"value": str(number), **read_k3s_times(done.stdout + done.stderr),
                 "lines": [line for line in (done.stdout + done.stderr).splitlines()
                           if not line.startswith("T ")]}
 
@@ -674,14 +899,31 @@ def run_k3s(options, _work, cells):
     cells.append(cell)
     note_load(cell, os.getloadavg()[0])
     edit(0)
+    address = subprocess.run(
+        [*guest, "k3s", "kubectl", "get", "service", APP, "-o", "jsonpath={.spec.clusterIP}"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    service = Service([(f"node {number}", shell, f"http://{address}:{CONTAINER_PORT}/index.html")
+                       for number, shell in enumerate(k3s_shells(options, nodes), 1)])
+    try:
+        _k3s_edits(options, cell, edit, pauses, service)
+    finally:
+        service.stop()
+    return []
+
+
+def _k3s_edits(options, cell, edit, pauses, service):
     for number in range(1, options.edits + 1):
         time.sleep(pauses.uniform(0, MAX_PAUSE))
+        service.go()
         timed = edit(number)
         if timed["exit"] != 0:
             raise VerdictError(f"kubectl rollout status exited {timed['exit']}: {timed['lines']}")
         load = os.getloadavg()[0]
         note_load(cell, load)
-        cell["edits"].append({"seconds": timed["seconds"], "load": load, "stages": [
+        # The edit was timed on the first node, whose probe knows its clock.
+        start = service.probes["node 1"].here(timed["start"])
+        times = service.times(start, timed["value"], str(number - 1))
+        cell["edits"].append({"seconds": timed["seconds"], "load": load, "service": times, "stages": [
             {"name": "kubectl apply", "seconds": timed["apply"], "waits": []},
             {"name": "kubectl rollout status", "seconds": timed["seconds"] - timed["apply"],
              "waits": []}]})
@@ -695,7 +937,6 @@ def run_k3s(options, _work, cells):
             "exit": timed["exit"], "seconds": timed["seconds"], "first_failed_probe": None,
             "told_after": None, "lines": [[None, line] for line in timed["lines"]]})
         edit(f"right-{number}")
-    return []
 
 
 RUNNERS = {"process": run_process, "runc": run_runc, "k3s": run_k3s}
@@ -799,7 +1040,8 @@ def parse(argv):
         sub.add_argument("--wrong-health", type=int, default=wrong_health)
         sub.add_argument("--seed", type=int, default=3373, help="for the pauses between edits")
         sub.add_argument("--quiet-host", dest="provisional", action="store_false",
-                         help="nothing else runs here: the numbers aren't provisional")
+                         help="nothing else runs here: the numbers aren't provisional. Waits for any "
+                              "other run of this script on the host to end")
         return sub
 
     process = common("process")
@@ -815,8 +1057,13 @@ def parse(argv):
     runc.add_argument("--node-log", action="append", default=[],
                       help="a command that follows one node's Bun log, with `-o short-unix` if "
                            "it's journalctl; repeat for each node")
+    runc.add_argument("--node-shell", action="append", default=[],
+                      help="a command that runs another on one node, to ask the service from there; "
+                           "repeat for each node. Without it an attached cluster's service isn't timed")
     k3s = common("k3s", wrong_health=1)
-    k3s.add_argument("--guest", required=False, default="limactl shell gymk8s-1 sudo",
+    k3s.add_argument("--node-shell", action="append", default=[],
+                     help="like --guest, for each node after the server; the gym's lab needs none")
+    k3s.add_argument("--guest", default=K3S_GUEST,
                      help="the command that runs another as root on the server VM")
     report = commands.add_parser("report")
     report.add_argument("--merge", action="store_true",
@@ -837,7 +1084,8 @@ def main(argv):
     started, script_commit = datetime.now(timezone.utc), commit()
     cells, settings, stopped = [], [], None
     try:
-        with tempfile.TemporaryDirectory(prefix="rb-verdict-") as work:
+        with one_at_a_time(quiet=not options.provisional), \
+                tempfile.TemporaryDirectory(prefix="rb-verdict-") as work:
             settings = RUNNERS[options.command](options, work, cells)
     except (Exception, KeyboardInterrupt) as error:
         stopped = str(error) or type(error).__name__
