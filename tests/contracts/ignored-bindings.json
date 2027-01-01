@@ -486,6 +486,12 @@
     "test": "a_two_platform_build_runs_the_nodes_own_platform_under_runc"
   },
   {
+    "source": "tests/build.rs",
+    "function": "a_buildah_build_for_one_architecture_lands_as_one_signed_image",
+    "binary": "reliaburger::build",
+    "test": "a_buildah_build_for_one_architecture_lands_as_one_signed_image"
+  },
+  {
     "source": "tests/cluster_failover.rs",
     "function": "service_on_one_node_resolves_and_survives_leader_change_from_another",
     "binary": "reliaburger::cluster_failover",

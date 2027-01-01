@@ -48,7 +48,9 @@ On a cluster of bare-metal appliances the build runs on an appliance, which
 has Buildah too. The first one takes a few minutes on a small machine
 ([Bare metal](17_appliance.md#take-the-tour)).
 
-Builds target `linux/amd64` and `linux/arm64` by default. The Dockerfile
+A build targets the architectures your nodes have, and the `building` line
+says which: one on a quickstart, whose nodes all share your laptop's. On a
+cluster that mixes x86 and Arm it builds both, and the Dockerfile
 cross-compiles: its Go stage runs on the builder's own architecture and tells
 the compiler which one to target, so neither platform needs an emulator.
 
@@ -56,9 +58,9 @@ the compiler which one to target, so neither platform needs an emulator.
 relish images
 ```
 
-What the cluster's registry holds. `burger:v1` is one row with both
-platforms: an x86 node and an Arm one each pull their own. The UNPACKED
-column is what the image's unpacked copies take on the node that answered.
+What the cluster's registry holds. The PLATFORMS column is `-` for an image
+built for one architecture. One built for both is still one row, and an x86
+node and an Arm one each pull their own. The UNPACKED column is what the image's unpacked copies take on the node that answered.
 It's the only image the rest of the tour needs.
 
 ## Run it
