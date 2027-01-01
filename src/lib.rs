@@ -34,6 +34,9 @@ pub mod firewall;
 // Fuzz target bodies (#1398): the crate's own tests and the `fuzz/` crate only.
 #[cfg(test)]
 mod blocking_rule;
+// The list of every wire and stored format, and its check (#3403).
+#[cfg(test)]
+mod formats;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzz;
 pub mod grill;
