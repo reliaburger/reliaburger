@@ -1289,8 +1289,10 @@ to its own takeover. When the home was the leader itself, that's seconds
 later, and `max_loss` has room for it. When the leader is lost *after* the
 home, while it waits out the two minutes, it can be two minutes later, and an
 app with a `max_loss` under about `8m` may then be left to you, although its
-copy was fresh. If you want failovers to survive losing two nodes one after
-the other, give the app a longer window.
+copy was fresh
+([#3446](https://github.com/reliaburger/reliaburger/issues/3446)). If you
+want failovers to survive losing two nodes one after the other, give the app
+a longer window.
 
 All of this compares times from different nodes, so keep their clocks within
 about three seconds of each other, as NTP does. One node whose clock runs
@@ -1300,7 +1302,8 @@ for it, by its own clock. What can still hide a loss is a new leader whose
 clock runs slow, an app's node and standby that both run fast, or a fast
 app's node whose standby restarted its Bun in the middle of that copy. An
 automatic failover may then lose more than `max_loss`, by about as much as
-the clocks are out.
+the clocks are out. `relish wtf` doesn't compare the nodes' clocks yet
+([#3445](https://github.com/reliaburger/reliaburger/issues/3445)).
 
 A leader that has just taken over hears each node's capability report
 afresh, within a few seconds. Until the standby's node has reported, the

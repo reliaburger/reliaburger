@@ -2332,11 +2332,12 @@ It reads backwards until you've seen it a few times. The minimum can only make
 a copy look older, which is the safe way to be wrong. "First asked for *that*
 cut" took some care: the home hands out the same cut again for up to an
 interval and then takes a new one, so the schedule remembers which name the
-home answered with, and starts afresh when the name changes. One fast clock
-can't hide a loss now. Two can, if they're the home's and the standby's. So can
-a new leader whose clock is slow, and so can a standby whose Bun restarted in
-the middle of the copy and forgot when it asked. We wrote those down in the
-manual rather than add a clock protocol.
+home answered with, and starts afresh when the name changes. It also holds on
+to an ask while its copy is arriving, even if the order is missing from a poll
+in between. One fast clock can't hide a loss now. Two can, if they're the
+home's and the standby's. So can a new leader whose clock is slow, and so can
+a standby whose Bun restarted in the middle of the copy and forgot when it
+asked. We wrote those down in the manual rather than add a clock protocol.
 
 The other was ours to find, and we found it writing the test for the notice.
 `relish wtf` judged a copy by its age *now*. While the home is up that's the
@@ -2346,6 +2347,14 @@ wouldn't fail the app over and suggested doing it by hand, while the leader sat
 there about to do it. A stricter limit made the false alarm more likely.
 It's the leader that answers that question, so now it gives its own number:
 when it last heard from the home.
+
+Our first version of that had a bug of its own. To read the number it called
+`observe_term`, which starts the count if the term is new, and the failover
+waits from that same count. So someone typing `relish wtf` could start the
+clock, a moment before the node had really won the term. A read mustn't do
+that. `silence_in_term` takes `&self`, not `&mut self`, so the compiler now
+refuses any write inside it, and a term nobody has counted in yet reads as
+"heard from just now".
 
 What does it cost? Lose the home, and then lose the leader while it's waiting
 out the two minutes, and the new leader counts from its own takeover, up to two
