@@ -7503,6 +7503,24 @@ async fn logs_export_requires_admin() {
     shutdown.cancel();
 }
 
+/// An export copies every tenant's logs to wherever the destination
+/// points, so an Admin token scoped to some namespaces is refused, as it is
+/// on the archive routes beside it.
+#[tokio::test]
+async fn scoped_admin_is_refused_a_log_export() {
+    let (app, shutdown, tok) =
+        setup_scoped_with_role("team-a", crate::sesame::types::ApiRole::Admin).await;
+    let status = post_status(
+        app,
+        "/v1/logs/export",
+        &tok,
+        r#"{"destination":"/tmp/nowhere"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    shutdown.cancel();
+}
+
 /// An Admin token on a node with no log store gets an honest 503, not a
 /// silent empty success.
 #[tokio::test]

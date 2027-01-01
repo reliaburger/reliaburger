@@ -180,7 +180,9 @@ anything.
 
 Give `--dest` an `s3://` or `gs://` URL and the node writes the files itself,
 with its own credentials, to `<url>/<node>/`. That counts as an export, and
-the output says which node shipped what to where. For an archive that keeps up
+the output says which node shipped what to where. It needs an unscoped Admin
+token too: the node ships every tenant's logs, so it refuses an Admin token
+scoped to some apps or namespaces. For an archive that keeps up
 by itself, and that lets a node prune under disk pressure, set
 `[logs] export_path` instead.
 

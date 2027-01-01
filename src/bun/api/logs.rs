@@ -1413,10 +1413,10 @@ pub(super) async fn logs_export_handler(
     Json(request): Json<LogsExportRequest>,
 ) -> Response {
     // Admin: this writes files wherever the destination points, using the
-    // agent host's filesystem and object-store credentials.
-    if let Err(resp) =
-        crate::sesame::auth::authorize(auth.as_deref(), crate::sesame::types::ApiRole::Admin)
-    {
+    // agent host's filesystem and object-store credentials. The files hold
+    // every tenant's logs, so a scoped token is refused, as on the archive
+    // routes.
+    if let Err(resp) = authorize_log_archive(auth.as_deref()) {
         return resp;
     }
     if let Err(resp) = enforce_cluster_permission(
@@ -1465,11 +1465,13 @@ pub(super) async fn logs_export_handler(
     }
 }
 
-/// Who may read a node's whole log store through the archive routes.
+/// Who may read a node's whole log store through the archive routes, or
+/// export it (`POST /v1/logs/export`).
 ///
-/// The files hold every tenant's logs and go straight back to the caller, so
-/// this is Admin-only, like an export, and a token scoped to some apps or
-/// namespaces is refused: there's no filtering a Parquet file.
+/// The files hold every tenant's logs, and go straight back to the caller
+/// or to a destination the caller names, so this is Admin-only, and a token
+/// scoped to some apps or namespaces is refused: there's no filtering a
+/// Parquet file.
 #[allow(clippy::result_large_err)]
 fn authorize_log_archive(auth: Option<&crate::sesame::auth::AuthContext>) -> Result<(), Response> {
     crate::sesame::auth::authorize(auth, crate::sesame::types::ApiRole::Admin)?;

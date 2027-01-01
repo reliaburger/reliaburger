@@ -41,6 +41,8 @@ Not released yet: this is what the train carries.
 - `relish secret pubkey --namespace NS` run just after the namespace is committed, on any node, waits up to 15 s for the leader to create its key, then fails with "isn't ready yet; retry", instead of printing nothing; the API answers 503 (`secret_key_not_ready`) for that wait, not 404, and a follower asks the leader ([#3389](https://github.com/reliaburger/reliaburger/issues/3389)).
 - The soak's resilience lane no longer fails a daemon set that ends a node loss one copy short. A daemon set runs one copy per node, so the leader's assessment rightly says it needs no replacement (`not_needed`), but the check held it to its whole count: the 0.4.2 gate's V02 fast rerun failed all twelve of the soak's daemon sets for ending at 2 of 3 with node 1 off. The check now expects the count less the lost node's copy ([#3388](https://github.com/reliaburger/reliaburger/issues/3388)).
 
+- `relish logs-export` to an `s3://` or `gs://` destination (`POST /v1/logs/export`) now needs an unscoped Admin token, as copying a node's logs already did: an Admin token scoped to some apps or namespaces is refused, because the node ships every tenant's logs ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
+
 ### Known issues
 
 - Nothing yet.
