@@ -2830,7 +2830,8 @@ import:
 1. Make the staging (`prepare_move_staging`) and empty it. An earlier attempt
    that crashed before its receipt left nothing worth keeping.
 2. Check before trusting anything: the store URL (no credentials, no
-   presigned query, since the move's record is readable by any token), then
+   presigned query, since the move's record is readable by any unscoped
+   token), then
    the archive's header and the manifest's authentication, from a ranged
    read of at most a few hundred bytes. Only then do the manifest's sizes
    mean anything, so only then does the target check the archive fits: its

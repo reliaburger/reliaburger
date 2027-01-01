@@ -62,13 +62,21 @@ impl Stub {
         let status = answers.build.clone();
         let images = answers.images.clone();
         let asked = Arc::clone(&seen);
-        let apps = move || async move {
+        // What the node runs: it hears of the new spec seconds after the
+        // apply, so it still says the old image.
+        let runs: Vec<_> = images[0]
+            .iter()
+            .map(|image| serde_json::json!({"resource": "app.web", "image": image}))
+            .collect();
+        // What the cluster holds.
+        let spec = move || async move {
             let applied = asked.lock().unwrap().contains(&"apply");
-            let rows: Vec<_> = images[usize::from(applied)]
-                .iter()
-                .map(|image| serde_json::json!({"resource": "app.web", "image": image}))
-                .collect();
-            axum::Json(rows)
+            match &images[usize::from(applied)] {
+                Some(image) => Ok(axum::Json(serde_json::json!({
+                    "app": "web", "namespace": "default", "spec": {"image": image},
+                }))),
+                None => Err(StatusCode::NOT_FOUND),
+            }
         };
         let empty = || async { axum::Json(serde_json::json!([])) };
         let app = axum::Router::new()
@@ -118,7 +126,8 @@ impl Stub {
                 }),
             )
             .route("/v1/cluster/nodes", get(empty))
-            .route("/v1/apps", get(apps))
+            .route("/v1/apps", get(|| async { axum::Json(runs) }))
+            .route("/v1/apps/web/default/spec", get(spec))
             .route("/v1/status", get(empty))
             .route("/v1/diagnostics/apps", get(empty))
             .route("/v1/diagnostics/rollouts", get(empty));
@@ -286,7 +295,9 @@ async fn without_wait_the_answer_ends_at_the_apply() {
 }
 
 /// A rebuilt image with a new digest rolls its app out, and the answer says
-/// so. It doesn't for an app that wasn't there, or whose digest stayed.
+/// so. It doesn't for an app that wasn't there, or whose digest stayed. The
+/// digest is the cluster's: on three nodes, the one `relish` asked still ran
+/// the old image right after the apply, so the answer never said it (#3377).
 #[tokio::test]
 async fn the_answer_says_an_app_rolls_out_only_when_its_digest_changed() {
     for (before, rolls_out) in [(Some('b'), 1), (Some('a'), 0), (None, 0)] {
@@ -367,7 +378,7 @@ async fn refusal(source: &ManifestSource) -> String {
     let stub = Stub::start(Answers::default()).await;
     let (value, exit) = run_json(source, false, &stub).await.unwrap_err();
     assert!(stub.seen().is_empty(), "{:?}", stub.seen());
-    assert_eq!(value["error"]["code"], "usage");
+    assert_eq!(value["error"]["code"], "usage", "{value}");
     assert_eq!(exit, 2);
     let planned = plan(source, &stub.client).await.unwrap_err();
     let message = value["error"]["message"].as_str().unwrap().to_string();
@@ -398,6 +409,66 @@ async fn a_build_with_no_context_is_refused_before_any_other_is_built() {
     ));
     let message = refusal(&source).await;
     assert!(message.contains("[build.worker]"), "{message}");
+}
+
+/// `relish build` and `relish apply --build` hold the context, so they check
+/// it, and nothing is uploaded when one section's isn't there (#3439).
+#[tokio::test]
+async fn a_missing_context_or_dockerfile_is_refused_before_anything_uploads() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let absolute = elsewhere.path().display();
+    std::fs::write(elsewhere.path().join("file"), "").unwrap();
+    std::fs::create_dir(elsewhere.path().join("empty")).unwrap();
+    for (context, missing) in [
+        ("gone".to_string(), "gone"),
+        (format!("{absolute}/gone"), "gone"),
+        (format!("{absolute}/file"), "file"),
+        (format!("{absolute}/empty"), "Dockerfile"),
+    ] {
+        // `web` is fine and comes first: it mustn't be uploaded either.
+        let (directory, source) = manifest(&format!(
+            "{BUILD}{APP}[build.worker]\ncontext = \"{context}\"\n\
+             destination = \"pickle://worker:v1\"\n"
+        ));
+        let message = refusal(&source).await;
+        assert!(message.contains("[build.worker]"), "{message}");
+        assert!(message.contains(missing), "{message}");
+
+        let stub = Stub::start(Answers::default()).await;
+        let ManifestSource::File(path) = &source else {
+            unreachable!("manifest() writes a file");
+        };
+        let config = Config::from_file(path).unwrap();
+        let error = BuildRun {
+            client: &stub.client,
+            builds: &config.build,
+            directory: directory.path(),
+            registry_port: None,
+            timeout: BUILD_WAIT,
+        }
+        .build_all(&mut BuildReport { images: Vec::new() }, |_| {})
+        .await
+        .unwrap_err();
+        assert!(stub.seen().is_empty(), "{context}: {:?}", stub.seen());
+        let message = error.to_string();
+        assert!(message.contains("[build.worker]"), "{message}");
+        assert!(message.contains(missing), "{message}");
+    }
+}
+
+/// A context named by its absolute path builds like any other.
+#[tokio::test]
+async fn an_absolute_context_is_uploaded_and_built() {
+    let (directory, _) = manifest("");
+    let path = directory.path().join("app.toml");
+    let context = directory.path().join("web");
+    let toml = BUILD.replace("\"web\"", &format!("\"{}\"", context.display()));
+    std::fs::write(&path, format!("{toml}{APP}")).unwrap();
+    let stub = Stub::start(Answers::default()).await;
+    run_json(&ManifestSource::File(path), false, &stub)
+        .await
+        .unwrap();
+    assert_eq!(stub.seen(), ["check", "upload", "build", "apply"]);
 }
 
 #[tokio::test]

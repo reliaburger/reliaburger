@@ -835,6 +835,9 @@ pub struct Compatibility {
 /// council state and in the answer to `POST /v1/nodes/decommission`,
 /// `held_copies_lost`. Both are required, so a 0.4.2 snapshot or retirement
 /// isn't read (#3453).
+/// `ClusterCapabilities`, which nodes ask each other for, gains an optional
+/// `buildah` (#3442). A reader without it ignores it, and a node that doesn't
+/// send it counts as one that didn't say.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

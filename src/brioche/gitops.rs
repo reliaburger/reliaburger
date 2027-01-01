@@ -9,11 +9,9 @@ use super::app_detail::{render_head, render_nav};
 use super::dashboard::{escape_html, status_dot};
 use crate::lettuce::types::{SyncPhase, SyncResult, SyncState};
 
-/// Render the GitOps status page as a complete HTML page.
-///
-/// The page polls nothing itself — GitOps syncs are minutes apart, not
-/// seconds, so a plain navigation (or the browser's refresh) is enough.
-pub fn render_gitops(state: &SyncState) -> String {
+/// The page's head, navigation and header: the phase, the coordinator and
+/// how many syncs failed in a row.
+fn render_header(state: &SyncState) -> String {
     let mut html = String::with_capacity(8192);
 
     html.push_str(&render_head("GitOps"));
@@ -38,6 +36,28 @@ pub fn render_gitops(state: &SyncState) -> String {
         state.consecutive_failures,
     ));
     html.push_str("</div>\n");
+    html
+}
+
+/// The page for a session or token scoped to some apps or namespaces: the
+/// header, and one line in place of the commit and the history, which it
+/// isn't shown. "no commit applied yet" there would be false.
+pub fn render_gitops_for_scoped(state: &SyncState) -> String {
+    let mut html = render_header(state);
+    html.push_str(
+        "<section>\n<p class=\"empty\">commits, errors and history: \
+         not visible to a scoped token</p>\n</section>\n",
+    );
+    html.push_str("</body>\n</html>\n");
+    html
+}
+
+/// Render the GitOps status page as a complete HTML page.
+///
+/// The page polls nothing itself — GitOps syncs are minutes apart, not
+/// seconds, so a plain navigation (or the browser's refresh) is enough.
+pub fn render_gitops(state: &SyncState) -> String {
+    let mut html = render_header(state);
 
     // A durable error, if the last attempt failed.
     if let Some(error) = &state.last_error {

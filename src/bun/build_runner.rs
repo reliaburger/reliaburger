@@ -6,8 +6,8 @@
 //! response. This module lifts that handler body into a spawned
 //! runner behind a small tracker: `POST /v1/build` answers `202` with
 //! a build id immediately, `GET /v1/build/{id}` reports progress, and
-//! nodes without `buildah` delegate to a peer that reported the
-//! capability in its state reports.
+//! nodes without `buildah` delegate to a peer that says it has it when
+//! asked for its capabilities.
 //!
 //! Since 12b.2 (JOB4/JOB7/D18) the tracker is Raft-durable when a
 //! council exists: ids come from a replicated counter (never reused
@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::meat::batch_ids::epoch_now_secs;
 
 use super::api::ApiState;
-use super::api::build_platforms::{PlatformChoice, platforms_for};
+use super::api::build_platforms::{PlatformChoice, ask_nodes, platforms_for};
+use super::capabilities::{BUILDAH_PROBE_TIMEOUT, CAPABILITY_TTL_MILLIS};
 
 /// How long a terminal build record is kept before registration-time
 /// pruning removes it.
@@ -962,30 +963,86 @@ async fn run_bounded(
     }
 }
 
-/// Why a build was refused when neither this node nor any peer has
-/// Buildah, and what to do instead.
-///
-/// The quickstart guest and the appliance image both ship Buildah (#2144),
-/// so this comes from a cluster of Linux servers set up without it. The ways
-/// out are building elsewhere and pushing into Pickle, which takes any OCI
-/// client, or joining a node that can build: bun hands a build to any peer
-/// that reports Buildah.
-pub const NO_BUILDER_ERROR: &str = "no builder available: no node in this cluster has Buildah \
-     on its PATH. Build the image on a machine with Docker, Podman or Buildah and push it \
-     into Pickle, as in `docker push <node>:5050/<name>:<tag>` with a deployer token \
+/// What to do when no node can build: the end of [`no_builder_error`].
+const NO_BUILDER_WAYS_OUT: &str = "Build the image on a machine with Docker, Podman or Buildah \
+     and push it into Pickle, as in `docker push <node>:5050/<name>:<tag>` with a deployer token \
      (`relish manual images`, under Pushing with docker, podman, skopeo or crane), or add \
      a node with Buildah (an appliance, or a Linux node with the buildah package) to the \
      cluster to build here";
 
-/// Whether this node can build (probed per call — cheap, and the
-/// submit path is rare).
-pub async fn local_buildah_available() -> bool {
-    tokio::process::Command::new("buildah")
+/// Why a build was refused when neither this node nor any peer that answered
+/// has Buildah, and what to do instead. `unheard` names the nodes that
+/// didn't say: one of them may have it.
+///
+/// The quickstart guest and the appliance image both ship Buildah (#2144),
+/// so this usually comes from a cluster of Linux servers set up without it.
+/// The ways out are building elsewhere and pushing into Pickle, which takes
+/// any OCI client, or joining a node that can build: bun hands a build to
+/// any peer that reports Buildah.
+pub fn no_builder_error(unheard: &[&str]) -> String {
+    let why = match unheard {
+        [] => "no node in this cluster has Buildah on its PATH".to_string(),
+        names => format!(
+            "no node that answered has Buildah on its PATH, and {} didn't answer. \
+             Try again once {} back",
+            super::api::build_platforms::listed(names),
+            if names.len() == 1 { "it's" } else { "they're" },
+        ),
+    };
+    format!("no builder available: {why}. {NO_BUILDER_WAYS_OUT}")
+}
+
+/// Whether `program --version` succeeds, or `None` when it hasn't answered
+/// within `deadline`.
+async fn probe_buildah(program: &std::path::Path, deadline: std::time::Duration) -> Option<bool> {
+    let output = tokio::process::Command::new(program)
         .arg("--version")
-        .output()
+        .stdin(std::process::Stdio::null())
+        // Giving up on it mustn't leave it running.
+        .kill_on_drop(true)
+        .output();
+    let answer = tokio::time::timeout(deadline, output).await.ok()?;
+    Some(answer.is_ok_and(|out| out.status.success()))
+}
+
+/// Whether this node can build, probed now. A Buildah that doesn't answer in
+/// time can't.
+pub async fn local_buildah_available() -> bool {
+    probe_buildah("buildah".as_ref(), BUILDAH_PROBE_TIMEOUT)
         .await
-        .map(|out| out.status.success())
         .unwrap_or(false)
+}
+
+/// The last answer a probe gave, and when.
+type LastAnswer = tokio::sync::Mutex<Option<(std::time::Instant, Option<bool>)>>;
+
+/// What this node's capability report says of Buildah. Any token may ask for
+/// the report, so the answer is kept for as long as the report is.
+pub(crate) async fn reported_buildah() -> Option<bool> {
+    static LAST: LastAnswer = LastAnswer::const_new(None);
+    last_answer_or(
+        &LAST,
+        probe_buildah("buildah".as_ref(), BUILDAH_PROBE_TIMEOUT),
+    )
+    .await
+}
+
+/// The answer in `last` while it's fresh, or else `probe`'s. Holding the lock
+/// while it runs keeps it to one probe at a time.
+async fn last_answer_or(
+    last: &LastAnswer,
+    probe: impl Future<Output = Option<bool>>,
+) -> Option<bool> {
+    let fresh_for = std::time::Duration::from_millis(CAPABILITY_TTL_MILLIS);
+    let mut last = last.lock().await;
+    if let Some((at, answer)) = *last
+        && at.elapsed() < fresh_for
+    {
+        return answer;
+    }
+    let answer = probe.await;
+    *last = Some((std::time::Instant::now(), answer));
+    answer
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,12 +1061,12 @@ pub struct PeerBuilder {
     pub registry_address: String,
 }
 
-/// All capable peer builders, in membership order: any member whose
-/// latest state report says it has buildah, excluding this node.
-/// Multiple candidates make builder failure retryable (D18).
+/// All capable peer builders, in membership order: every member that
+/// `can_build` says can, excluding this node. Multiple candidates make
+/// builder failure retryable (D18).
 pub fn find_peer_builders(
     members: &[super::api::NodeMembershipInfo],
-    aggregated: &crate::reporting::aggregator::AggregatedState,
+    can_build: impl Fn(&str) -> bool,
     self_name: Option<&str>,
     cluster_http: &crate::cluster::ClusterHttp,
     registry_port: u16,
@@ -1017,12 +1074,7 @@ pub fn find_peer_builders(
     members
         .iter()
         .filter(|m| Some(m.node_id.0.as_str()) != self_name)
-        .filter(|m| {
-            aggregated
-                .reports
-                .get(&m.node_id)
-                .is_some_and(|report| report.has_buildah)
-        })
+        .filter(|m| can_build(&m.node_id.0))
         .map(|m| PeerBuilder {
             api_url: cluster_http.url(&m.address.to_string(), ""),
             registry_address: format!("{}:{registry_port}", m.address.ip()),
@@ -1692,7 +1744,7 @@ fn parse_build_request(body: &str) -> Result<BuildSubmitRequest, Response> {
 }
 
 /// `POST /v1/build`: run locally when buildah is present, else
-/// delegate to a peer that reported the capability (transferring the
+/// delegate to a peer that says it has Buildah (transferring the
 /// context blob and retrying across candidates, D18/JOB5), else 503. A
 /// spec that names no platform gets the cluster's here, so whichever node
 /// builds is told which.
@@ -1811,28 +1863,28 @@ pub async fn build_submit_handler(
     }
 
     // Delegate to a capable peer, trying each candidate in turn (D18).
-    let candidates = match (&state.membership, &state.aggregated_rx) {
-        (Some(membership), Some(aggregated_rx)) => {
-            let members = membership.read().await.clone();
-            find_peer_builders(
-                &members,
-                &aggregated_rx.borrow(),
-                state.node_name.as_deref(),
-                &state.cluster_http,
-                state.registry_port,
-            )
-        }
-        _ => Vec::new(),
+    // Ask the nodes themselves: their state reports reach only the leader,
+    // and any node may take a build (#3442).
+    let answers = ask_nodes(&state, known.as_deref()).await;
+    let candidates = match &state.membership {
+        Some(membership) => find_peer_builders(
+            &membership.read().await,
+            |node| answers.can_build(node),
+            state.node_name.as_deref(),
+            &state.cluster_http,
+            state.registry_port,
+        ),
+        None => Vec::new(),
     };
     if candidates.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": NO_BUILDER_ERROR })),
+            Json(serde_json::json!({ "error": no_builder_error(&answers.unheard()) })),
         )
             .into_response();
     }
 
-    let platforms = platforms_for(&state, known.as_deref(), &request.spec).await;
+    let platforms = answers.platforms_for(&request.spec);
     request.spec.platform.clone_from(&platforms.platforms);
 
     let mut last_error = String::new();
@@ -1957,7 +2009,7 @@ pub async fn build_run_handler(
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
-                "error": "buildah is not on this node's PATH"
+                "error": "buildah is not on this node's PATH, or didn't answer"
             })),
         )
             .into_response();
@@ -2179,8 +2231,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::reporting::aggregator::AggregatedState;
-    use crate::reporting::types::{ResourceUsage, StateReport};
 
     // --- Persistent build-signer (JOB7 follow-up) ---
 
@@ -2876,32 +2926,44 @@ mod tests {
         );
     }
 
-    fn report(node: &crate::meat::NodeId, has_buildah: bool) -> StateReport {
-        StateReport {
-            node_id: node.clone(),
-            timestamp: std::time::SystemTime::UNIX_EPOCH,
-            running_apps: vec![],
-            cached_specs: vec![],
-            rollouts: Vec::new(),
-            resource_usage: ResourceUsage::default(),
-            event_log: vec![],
-            has_buildah,
-            job_reservations: Default::default(),
-            capacity_refusals: Vec::new(),
-        }
+    /// A Buildah that hangs can't hold the request that asked about it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hanging_buildah_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("buildah");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let answer = probe_buildah(&program, std::time::Duration::from_millis(200)).await;
+        assert_eq!(answer, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        let missing = directory.path().join("gone");
+        assert_eq!(
+            probe_buildah(&missing, BUILDAH_PROBE_TIMEOUT).await,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_buildah_answer_is_reused_and_an_old_one_is_not() {
+        let last = LastAnswer::new(None);
+        assert_eq!(last_answer_or(&last, async { None }).await, None);
+        let answer = last_answer_or(&last, async { Some(true) }).await;
+        assert_eq!(answer, None, "the last answer stands, a timeout included");
+        let ttl = std::time::Duration::from_millis(CAPABILITY_TTL_MILLIS);
+        let old = std::time::Instant::now().checked_sub(ttl).unwrap();
+        *last.lock().await = Some((old, None));
+        let answer = last_answer_or(&last, async { Some(true) }).await;
+        assert_eq!(answer, Some(true));
     }
 
     #[test]
     fn peer_builder_selection_prefers_capable_non_self() {
         let builder = crate::meat::NodeId("builder".to_string());
         let plain = crate::meat::NodeId("plain".to_string());
-        let mut aggregated = AggregatedState::default();
-        aggregated
-            .reports
-            .insert(builder.clone(), report(&builder, true));
-        aggregated
-            .reports
-            .insert(plain.clone(), report(&plain, false));
+        let can_build = |node: &str| node == "builder";
 
         let members = vec![
             super::super::api::NodeMembershipInfo {
@@ -2919,7 +2981,7 @@ mod tests {
         ];
 
         let http = crate::cluster::ClusterHttp::plaintext();
-        let builders = find_peer_builders(&members, &aggregated, Some("plain"), &http, 5050);
+        let builders = find_peer_builders(&members, can_build, Some("plain"), &http, 5050);
         assert_eq!(
             builders,
             vec![PeerBuilder {
@@ -2931,7 +2993,7 @@ mod tests {
         );
 
         // The capable node itself is excluded — "peer" means peer.
-        let builders = find_peer_builders(&members, &aggregated, Some("builder"), &http, 5050);
+        let builders = find_peer_builders(&members, can_build, Some("builder"), &http, 5050);
         assert!(builders.is_empty());
     }
 
@@ -2940,7 +3002,7 @@ mod tests {
     // and it has to say why and name the two ways out.
     #[test]
     fn a_cluster_with_no_builder_names_the_ways_out() {
-        let message = NO_BUILDER_ERROR;
+        let message = no_builder_error(&[]);
         assert!(message.starts_with("no builder available: "), "{message}");
         assert!(message.contains("Buildah"), "{message}");
         assert!(!message.contains("never"), "{message}");
@@ -2966,9 +3028,10 @@ mod tests {
             "{}",
             chapter.file
         );
-        assert!(NO_BUILDER_ERROR.contains("under Pushing with docker, podman, skopeo or crane"));
+        let message = no_builder_error(&["node-2"]);
+        assert!(message.contains("under Pushing with docker, podman, skopeo or crane"));
         // relish prints the body as it comes, JSON and all, where a double
         // quote would show escaped.
-        assert!(!NO_BUILDER_ERROR.contains('"'));
+        assert!(!message.contains('"'), "{message}");
     }
 }

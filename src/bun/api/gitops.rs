@@ -246,7 +246,9 @@ pub struct GitOpsLocalCheck(
 
 /// `GET /v1/gitops` — the cluster's GitOps configuration (credentials
 /// never included), sync status, what GitOps owns, and how this node's own
-/// `[gitops]` compares (#693).
+/// `[gitops]` compares (#693). A caller scoped to some apps or namespaces
+/// reads the sync's status and what GitOps owns in its scope
+/// ([`scope_gitops_status`]).
 pub(super) async fn gitops_status_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -281,7 +283,70 @@ pub(super) async fn gitops_status_handler(
             .map(|axum::Extension(GitOpsLocalCheck(check))| check.borrow().clone())
             .unwrap_or_default(),
     };
-    Json(status).into_response()
+    Json(scope_gitops_status(status, auth.as_deref())).into_response()
+}
+
+/// Trim `status` to what `auth` may see.
+///
+/// An unscoped caller, the bootstrap window and the service principal read
+/// it whole. A scoped caller reads:
+///
+/// - how the sync is going ([`scope_sync_state`]);
+/// - the apps GitOps owns that its scope allows, and the namespaces its
+///   scope names when it isn't limited to some apps;
+/// - how the answering node's `[gitops]` compares, which names settings and
+///   no tenant.
+///
+/// The repository and the rest of the configuration are the cluster's, and
+/// so are the permission, policy and address names. `has_credentials` goes
+/// with the configuration.
+fn scope_gitops_status(
+    mut status: crate::lettuce::types::GitOpsStatus,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+) -> crate::lettuce::types::GitOpsStatus {
+    let Some(context) = auth.filter(|_| crate::sesame::auth::require_unscoped(auth).is_err())
+    else {
+        return status;
+    };
+    status.config = None;
+    status.has_credentials = false;
+    if let Some(sync) = &mut status.sync {
+        scope_sync_state(sync);
+    }
+    let owned = &mut status.owned;
+    owned.apps.retain(|app| {
+        crate::sesame::auth::authorize_scoped(auth, &app.name, &app.namespace).is_ok()
+    });
+    owned.namespaces.retain(|namespace| {
+        context.scoped_apps.is_none()
+            && context
+                .scoped_namespaces
+                .as_ref()
+                .is_some_and(|namespaces| namespaces.contains(namespace))
+    });
+    owned.permissions.clear();
+    owned.policies.clear();
+    owned.addresses.clear();
+    status
+}
+
+/// Leave in `sync` what a caller scoped to some apps or namespaces reads:
+/// its phase, its times, its generations, how many times in a row it
+/// failed, the change counts and the coordinator.
+///
+/// The sync's free text (commit messages and authors, the last error,
+/// per-file errors, warnings and the history) comes from one repository
+/// that every tenant's files live in, and can name any of them. There's no
+/// filtering it safely, so it's left out whole, and the commits with it: a
+/// commit carries its message.
+pub(super) fn scope_sync_state(sync: &mut crate::lettuce::types::SyncState) {
+    sync.webhook_receipts.clear();
+    sync.last_applied_commit = None;
+    sync.last_fetched_commit = None;
+    sync.last_error = None;
+    sync.file_errors.clear();
+    sync.history.clear();
+    sync.warnings.clear();
 }
 
 /// `POST /v1/gitops/config` — replace the cluster's GitOps configuration,

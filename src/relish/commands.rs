@@ -3573,7 +3573,21 @@ fn render_gitops_status(status: &crate::lettuce::types::GitOpsStatus) -> String 
 
     let mut out = String::new();
     let Some(config) = &status.config else {
-        out.push_str("GitOps is off for this cluster\n");
+        // A node that compared its own `[gitops]` with the cluster's found
+        // a cluster configuration: the answer left it out, as it does for
+        // a token scoped to some apps or namespaces.
+        let hidden = matches!(
+            status.local,
+            LocalConfigCheck::NoLocalConfig
+                | LocalConfigCheck::Matches
+                | LocalConfigCheck::Differs { .. }
+                | LocalConfigCheck::Unreadable { .. }
+        );
+        if !hidden {
+            out.push_str("GitOps is off for this cluster\n");
+            return out;
+        }
+        out.push_str("GitOps is on; its configuration is not visible to a scoped token\n");
         return out;
     };
     let _ = writeln!(out, "repository:   {}", config.repo);
@@ -3648,23 +3662,32 @@ fn render_acme_status(status: &crate::wrapper::acme::status::AcmeStatus, now_uni
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let Some(settings) = &status.settings else {
-        out.push_str(
-            "ACME is not set up: set [ingress] acme_contact on a council node, or run \
-             `relish acme --set <file>`\n",
-        );
-        return out;
-    };
-    let _ = writeln!(out, "directory:  {}", settings.directory);
-    let _ = writeln!(out, "contact:    {}", settings.contact);
-    if settings.extra_roots {
-        let _ = writeln!(out, "roots:      the public roots and acme_ca_root");
+    match &status.settings {
+        Some(settings) => {
+            let _ = writeln!(out, "directory:  {}", settings.directory);
+            let _ = writeln!(out, "contact:    {}", settings.contact);
+            if settings.extra_roots {
+                let _ = writeln!(out, "roots:      the public roots and acme_ca_root");
+            }
+            let _ = writeln!(
+                out,
+                "account:    {}",
+                status.account_url.as_deref().unwrap_or("none yet")
+            );
+        }
+        // Hosts without settings: the answer to a token scoped to some
+        // apps or namespaces, which leaves the account out.
+        None if !status.hosts.is_empty() => {
+            out.push_str("settings:   not visible to a scoped token\n");
+        }
+        None => {
+            out.push_str(
+                "ACME is not set up: set [ingress] acme_contact on a council node, or run \
+                 `relish acme --set <file>`\n",
+            );
+            return out;
+        }
     }
-    let _ = writeln!(
-        out,
-        "account:    {}",
-        status.account_url.as_deref().unwrap_or("none yet")
-    );
     if let Some(failing) = &status.account_failing {
         let _ = writeln!(
             out,
@@ -4398,15 +4421,32 @@ pub(crate) fn context_path(directory: &Path, spec: &crate::config::build::BuildS
     directory.join(&spec.context)
 }
 
+/// Check a build section of a manifest in `directory` on this machine: its
+/// spec, its context and its Dockerfile. The node never sees the last two.
+pub(crate) fn check_section(
+    directory: &Path,
+    spec: &crate::config::build::BuildSpec,
+) -> Result<(), crate::pickle::build::BuildError> {
+    crate::pickle::build::validate_build(spec)?;
+    crate::pickle::build::check_context(&context_path(directory, spec), &spec.dockerfile)
+}
+
 impl BuildRun<'_> {
-    /// Build each section in turn and stop at the first that fails. Each
-    /// image goes into `report` as it's pushed, so after an error the report
-    /// holds the ones that made it. `narrate` hears each step.
+    /// Check every section on this machine, then build each in turn and stop
+    /// at the first that fails. Each image goes into `report` as it's pushed,
+    /// so after an error the report holds the ones that made it. `narrate`
+    /// hears each step.
     pub async fn build_all(
         &self,
         report: &mut BuildReport,
         mut narrate: impl FnMut(&str),
     ) -> Result<(), RelishError> {
+        for (name, spec) in self.builds {
+            check_section(self.directory, spec).map_err(|error| RelishError::InvalidArgument {
+                argument: format!("[build.{name}]"),
+                reason: error.to_string(),
+            })?;
+        }
         for (name, spec) in self.builds {
             narrate(&format!("Building {name}..."));
             let image = self.build_one(name, spec, &mut narrate).await?;
@@ -4421,7 +4461,7 @@ impl BuildRun<'_> {
         spec: &crate::config::build::BuildSpec,
         narrate: &mut impl FnMut(&str),
     ) -> Result<BuiltImage, RelishError> {
-        use crate::pickle::build::{digest_of, execute_build, tar_context, validate_build};
+        use crate::pickle::build::{digest_of, execute_build, tar_context};
 
         let context_path = context_path(self.directory, spec);
         let tar_bytes = tar_context(&context_path).map_err(|e| RelishError::ApiError {
@@ -4437,12 +4477,6 @@ impl BuildRun<'_> {
         self.upload_context(&digest, tar_bytes).await?;
         narrate("  context uploaded to Pickle");
 
-        let unprepared = |e| RelishError::ApiError {
-            status: 0,
-            body: format!("build preparation failed: {e}"),
-        };
-        validate_build(spec).map_err(unprepared)?;
-
         // Submit and poll: builds run async on the builder node —
         // minutes-long buildah runs must not hold an HTTP request open.
         // The wait is bounded (JOB6): a stuck build ends with a
@@ -4454,7 +4488,10 @@ impl BuildRun<'_> {
         // own registry port, which a host forward doesn't change.
         let mut submitted = spec.clone();
         submitted.platform.clone_from(&platforms.platforms);
-        let job = execute_build(&submitted, &digest, None).map_err(unprepared)?;
+        let job = execute_build(&submitted, &digest, None).map_err(|e| RelishError::ApiError {
+            status: 0,
+            body: format!("build preparation failed: {e}"),
+        })?;
         for line in build_plan_lines(&platforms, &job) {
             narrate(&line);
         }
@@ -7390,6 +7427,74 @@ mod tests {
             to: to.into(),
             at_unix_ms,
         }
+    }
+
+    /// A token scoped to some apps is answered without the cluster's
+    /// configuration. `relish gitops status` must not call that "off": the
+    /// answering node compared its own `[gitops]` with a cluster
+    /// configuration, so there is one.
+    #[test]
+    fn gitops_status_for_a_scoped_token_doesnt_say_gitops_is_off() {
+        use super::render_gitops_status;
+        use crate::lettuce::types::{GitOpsStatus, LocalConfigCheck, SyncState};
+        let mut status = GitOpsStatus {
+            sync: Some(SyncState {
+                consecutive_failures: 2,
+                ..SyncState::default()
+            }),
+            local: LocalConfigCheck::NoLocalConfig,
+            ..GitOpsStatus::default()
+        };
+        status
+            .owned
+            .apps
+            .insert(crate::meat::AppId::new("web", "team-a"));
+        status.owned.namespaces.insert("team-a".to_string());
+        assert_eq!(
+            render_gitops_status(&status),
+            "GitOps is on; its configuration is not visible to a scoped token\n"
+        );
+        // No cluster configuration, as the node itself found: off.
+        for local in [LocalConfigCheck::NoClusterConfig, LocalConfigCheck::Unknown] {
+            let off = GitOpsStatus {
+                local,
+                ..GitOpsStatus::default()
+            };
+            assert_eq!(
+                render_gitops_status(&off),
+                "GitOps is off for this cluster\n"
+            );
+        }
+    }
+
+    /// A token scoped to some apps is answered with its own hosts and no
+    /// settings. Hosts with `tls = "acme"` routes mean ACME is set up, so
+    /// `relish acme` lists them and doesn't say "not set up".
+    #[test]
+    fn acme_status_for_a_scoped_token_lists_its_hosts() {
+        use super::render_acme_status;
+        use crate::wrapper::acme::status::{AcmeCertificateReport, AcmeHostReport, AcmeStatus};
+        let day = 86_400;
+        let status = AcmeStatus {
+            hosts: vec![AcmeHostReport {
+                host: "shop.example.com".to_string(),
+                routed: true,
+                certificate: Some(AcmeCertificateReport {
+                    not_before_unix: 0,
+                    not_after_unix: 90 * day,
+                    renewal_due_unix: 60 * day,
+                    renewal_window: None,
+                    directory: "https://ca.example/dir".to_string(),
+                }),
+                failing: None,
+            }],
+            ..AcmeStatus::default()
+        };
+        assert_eq!(
+            render_acme_status(&status, 0),
+            "settings:   not visible to a scoped token\n\
+             shop.example.com: valid for 90 more day(s), renews in 60 day(s)\n"
+        );
     }
 
     /// #1667: what `relish acme` prints, without keys or roots.

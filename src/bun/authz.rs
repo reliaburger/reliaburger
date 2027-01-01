@@ -159,6 +159,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
         Filtered(METRICS),
     ),
     route(Get, "/ui/node/{name}", AnyToken),
+    // The GitOps page gives a scoped session what `/v1/gitops` gives a
+    // scoped token: the sync's phase, and none of the repository's words.
     route(Get, "/ui/gitops", AnyToken),
     route(Get, "/ui/fragment/apps", AnyToken),
     route(Get, "/ui/fragment/batches", AnyToken),
@@ -247,6 +249,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Post, "/v1/registry/query", System),
     route(Get, "/v1/capabilities", AnyToken),
     route(Get, "/v1/capabilities/cluster", AnyToken),
+    // Node evidence for `relish wtf`. The per-instance throttling and
+    // latency are scope-filtered by the handler, on the node that answers.
     route(Get, "/v1/diagnostics", AnyToken),
     route(Get, "/v1/diagnostics/apps", AnyToken),
     route(Get, "/v1/diagnostics/rollouts", AnyToken),
@@ -297,8 +301,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/os/rollout/resume", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/os/rollout/abort", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/cluster/elect", Admin, Cluster(ADMIN)),
-    // GitOps: anyone may read the status (it never carries credentials);
-    // changing the cluster's configuration is an Admin operation (#693).
+    // ACME (#1667): anyone may read the state (it never carries keys), a
+    // scoped token its own apps' hosts only, without the account (the
+    // handler filters); changing the settings is an Admin operation.
     route(Get, "/v1/acme", AnyToken),
     gated(Post, "/v1/acme/settings", Admin, Cluster(ADMIN)),
     // Failover addresses (#2109): anyone may see who holds each; moving or
@@ -312,7 +317,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // The resilience assessment (#631): a read, but it names every app and
     // node, so the handler refuses a namespace-scoped token.
     route(Get, "/v1/resilience", AnyToken),
-    // Cold moves (#657): anyone may see them; asking for or cancelling one
+    // Cold moves (#657): anyone may see them, a scoped token its own
+    // apps' only, without a restore's store and archive keys (the handler
+    // filters); asking for or cancelling one
     // moves a workload between nodes, an operator's call. Reports are a
     // node's own, under its service identity.
     route(Get, "/v1/moves", AnyToken),
@@ -336,6 +343,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Post, "/v1/standby/report", System),
     route(Post, "/v1/standby/cut", System),
     route(Get, "/v1/standby/stream", System),
+    // GitOps: anyone may read the status (it never carries credentials).
+    // The handler gives a scoped token the sync's state and what GitOps
+    // owns in its scope, and no repository, free text or other names.
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin
@@ -405,7 +415,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     ),
     // Fault injection. The body (or the query, or the fault an id names)
     // says which service a fault targets; a node fault names none, so it
-    // needs `fault` across the whole cluster. The list is scope-filtered.
+    // needs `fault` across the whole cluster, and the handler refuses a
+    // scoped token one. The list is scope-filtered.
     gated(Post, "/v1/fault", Deployer, Body(FAULT)),
     gated(Delete, "/v1/fault", Deployer, Body(FAULT)),
     route(Get, "/v1/fault", AnyToken),
@@ -446,6 +457,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     ),
     gated(Get, "/v1/alerts", AnyToken, Cluster(METRICS)),
     gated(Get, "/v1/logs/sql", AnyToken, Cluster(LOGS)),
+    // An export and the archive hold every tenant's logs: the handlers
+    // refuse a scoped token, even an Admin one.
     gated(Post, "/v1/logs/export", Admin, Cluster(ADMIN)),
     gated(Get, "/v1/logs/archive", Admin, Cluster(ADMIN)),
     gated(Get, "/v1/logs/archive/{name}", Admin, Cluster(ADMIN)),

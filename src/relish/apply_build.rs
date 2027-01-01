@@ -10,11 +10,12 @@
 //! refused before its build starts. The answer says which stage was reached,
 //! how long each took and what failed first.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::time::Instant;
@@ -25,12 +26,11 @@ use super::agent::lease::lease_error;
 use super::agent::untrusted::{DEFAULT_LINE_BYTES_MAX, Origin, Untrusted, carries_untrusted};
 use super::apply_wait::{self, Applied, ApplyWaitData, JobLine, default_namespace};
 use super::client::BunClient;
-use super::commands::{BUILD_WAIT, BuildReport, BuildRun, BuiltImage, context_path};
+use super::commands::{BUILD_WAIT, BuildReport, BuildRun, BuiltImage, check_section, context_path};
 use super::manifest::ManifestSource;
 use super::output::progress;
 use super::{CommandOutcome, OutputFormat, RelishError};
 use crate::config::Config;
-use crate::config::fingerprint::app_resource_key;
 
 /// How many images, and apps with a new digest, an answer lists one by one;
 /// `image_count` and `rolling_out_count` count them all.
@@ -128,8 +128,7 @@ pub struct Stages {
     /// How many apps that were already applied were seen to have a new
     /// digest, and so roll out. A build of unchanged content makes a new
     /// digest too. Zero doesn't prove that nothing rolls out: this compares
-    /// a look before the apply with one after, and either can fail or come
-    /// too early.
+    /// a look before the apply with one after, and either can fail.
     pub rolling_out_count: usize,
     /// The first 20 of them.
     pub rolling_out: Vec<NewDigest>,
@@ -245,15 +244,8 @@ async fn load(source: &ManifestSource) -> Result<(Config, &Path), RelishError> {
     }
     let directory = path.parent().unwrap_or(Path::new("."));
     for (name, spec) in &config.build {
-        crate::pickle::build::validate_build(spec)
+        check_section(directory, spec)
             .map_err(|error| refused(format!("[build.{name}]: {error}")))?;
-        let context = context_path(directory, spec);
-        if !context.is_dir() {
-            return Err(refused(format!(
-                "[build.{name}]: the context {} isn't a directory",
-                context.display()
-            )));
-        }
     }
     Ok((config, directory))
 }
@@ -340,33 +332,38 @@ pub async fn build_and_apply(
     Ok(ApplyData::Waited(data))
 }
 
+/// How many specs are read at once.
+const SPEC_READS: usize = 8;
+
 /// Each app of `config` that the cluster holds, by namespace and name, with
 /// its image and the digest that's bound to. Empty when the cluster doesn't
 /// say: then nothing is claimed about a rollout, and the apply still stands.
+///
+/// It reads the spec the council holds. What a node says it runs
+/// (`/v1/apps`) is a few seconds behind an apply.
 async fn bound_images(
     config: &Config,
     client: &BunClient,
 ) -> BTreeMap<(String, String), (String, String)> {
-    let held: HashMap<String, String> = client
-        .current_resources()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|row| Some((row.resource, row.image?)))
-        .collect();
-    config
+    let reads = config
         .app
         .iter()
-        .filter_map(|(name, app)| {
+        .filter(|(_, app)| app.image.is_some())
+        .map(|(name, app)| async move {
             let namespace = app.namespace.clone().unwrap_or_else(default_namespace);
-            let image = held.get(&app_resource_key(name, &namespace))?;
+            let view = client.app_spec(name, &namespace).await.ok()?;
+            let image = view.spec.image?;
             let (image, digest) = image.split_once('@')?;
             Some((
                 (namespace, name.clone()),
                 (image.to_string(), digest.to_string()),
             ))
-        })
+        });
+    futures_util::stream::iter(reads)
+        .buffer_unordered(SPEC_READS)
+        .filter_map(std::future::ready)
         .collect()
+        .await
 }
 
 /// The apps in both whose digest changed.

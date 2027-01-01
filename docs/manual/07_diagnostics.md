@@ -159,7 +159,11 @@ A node whose own `[gitops]` in `node.toml` differs from the cluster's gets a
 configuration in Raft is the one that runs, and the node's is ignored. A node
 that can't unseal the cluster's GitOps credentials (no master key) gets a
 `gitops-config-unreadable` warning, since as leader it couldn't sync. With none
-of these, the `gitops` OK row says so. See
+of these, the `gitops` OK row says so. A token scoped to some apps or
+namespaces isn't shown the cluster's GitOps configuration or the sync's
+warnings, so with one the `gitops` row is UNKNOWN: "GitOps needs an unscoped
+token". (If the node that answers hasn't compared its own `[gitops]` with
+the cluster's yet, there's no row, as on a cluster without GitOps.) See
 [GitOps](12_operations.md#gitops).
 
 When the cluster declares failover addresses, `wtf` asks the leader who holds
@@ -189,7 +193,12 @@ The leader renews in the CA's suggested window or two-thirds of the way
 through a certificate's life, so a certificate a third of its remaining life
 past that point is an `acme-renewal-overdue` warning, and one with seven days
 or less left is a critical `acme-expiring`. `relish acme` shows each
-host's dates and last failure. See [Ingress](03_networking.md#ingress).
+host's dates and last failure. A token scoped to some apps or namespaces
+reads only its own apps' hosts and nothing about the account. With one, a
+host's own failure and dates are still judged, `acme-no-account` is never
+raised, and in place of the OK row the `acme` row is UNKNOWN: "the ACME
+account needs an unscoped token". Run `wtf` with an unscoped token when a
+first certificate doesn't arrive. See [Ingress](03_networking.md#ingress).
 
 `wtf` asks every node what its council backup loop is doing. A node with
 `[cluster.backup]` set whose loop can't run (no master key, or a destination
@@ -375,6 +384,10 @@ fault list`. Throttling ranks with the symptoms, as an alert does: a
 critical on the same app keeps its own step, a crash loop's step answers
 it, and its own step is `relish metrics web --name
 process_cpu_throttled_percent`.
+
+With a token scoped to some apps or namespaces, each node answers with the
+counters of that token's apps only, so the `cpu-throttling` row, and the
+`latency-knee` row below, say nothing about anyone else's.
 
 `latency-knee` reads each instance's stored latency histogram over the last
 20 minutes, adds an app's instances up minute by minute and groups the
