@@ -431,7 +431,7 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
         incarnation: 1,
         is_council: false,
         is_leader: false,
-        labels: BTreeMap::new(),
+        labels: BTreeMap::new().into(),
         first_seen: std::time::Instant::now(),
         resources: None,
     };

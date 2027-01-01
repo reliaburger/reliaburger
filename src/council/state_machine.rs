@@ -18206,7 +18206,7 @@ mod tests {
                 node_id: node.clone(),
                 allocatable: Resources::new(4000, 8 << 30, 0),
                 allocated: Resources::default(),
-                labels: Default::default(),
+                labels: std::collections::BTreeMap::new().into(),
                 ready: true,
                 cordoned: false,
                 capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
