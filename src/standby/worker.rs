@@ -10,7 +10,7 @@
 //! A copy runs as a task of its own, so a large first send never holds up
 //! the pass that deploys the node's apps. One copy per app at a time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -267,6 +267,9 @@ pub struct StandbyWorker {
     looked_on_disk: bool,
     /// When each app's cuts on each side were first found unneeded.
     orphaned_since: HashMap<SideApp, Instant>,
+    /// Why each app's received cuts aren't being pruned, as last logged, so
+    /// the same cause isn't logged again every [`PRUNE_EVERY`].
+    prune_held_back: BTreeMap<AppId, String>,
 }
 
 /// The cut a receipt names, as the leader records it.
@@ -358,7 +361,14 @@ impl StandbyWorker {
         if self.pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
             self.pruned_at = Some(Instant::now());
             let copying = self.copies.keys().cloned().collect();
-            prune(links.node_name, orders, &volumes_dir, copying).await;
+            prune(
+                links.node_name,
+                orders,
+                &volumes_dir,
+                copying,
+                &mut self.prune_held_back,
+            )
+            .await;
             self.prune_orphans(
                 links.node_name,
                 orders,
@@ -621,6 +631,17 @@ impl StandbyWorker {
     }
 }
 
+/// What one [`prune_now`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PruneReport {
+    /// Each prune that failed, as `app: error`.
+    pub(crate) failures: Vec<String>,
+    /// Each app whose received cuts this pass looked at: `None` when it
+    /// pruned them, or why it deleted nothing
+    /// ([`super::copy::Pruned::unjudged`]).
+    pub(crate) received: BTreeMap<AppId, Option<String>>,
+}
+
 /// Prune each side's cuts to what the record needs: the blocking half of
 /// [`prune`]. A standby never prunes an app it's copying: its cut in flight
 /// has no receipt yet, and to the prune that looks like a leftover.
@@ -629,15 +650,16 @@ pub(crate) fn prune_now(
     orders: &[StandbyOrder],
     volumes_dir: &std::path::Path,
     copying: &std::collections::BTreeSet<AppId>,
-) -> Vec<String> {
+) -> PruneReport {
     let home = HomeCuts::new(volumes_dir);
     let held = HeldCuts::new(volumes_dir);
-    let mut failures = Vec::new();
+    let mut report = PruneReport::default();
     for order in orders {
         let (namespace, app) = (&order.app.namespace, &order.app.name);
         let recorded = order.last_cut.as_ref().map(|cut| cut.name.as_str());
         let result = if order.home.0 == node {
             home.prune(namespace, app, &order.volumes, recorded)
+                .map(|_| ())
         } else if order.node.0 == node && !copying.contains(&order.app) {
             held.prune(
                 namespace,
@@ -647,14 +669,47 @@ pub(crate) fn prune_now(
                 order.generation,
                 order.keep_cut.as_deref(),
             )
+            .map(|pruned| {
+                let cause = (!pruned.unjudged.is_empty()).then(|| pruned.unjudged.join("; "));
+                report.received.insert(order.app.clone(), cause);
+            })
         } else {
             continue;
         };
         if let Err(error) = result {
-            failures.push(format!("{}: {error}", order.app));
+            report.failures.push(format!("{}: {error}", order.app));
         }
     }
-    failures
+    report
+}
+
+/// What to log about received cuts that aren't being pruned: a line when an
+/// app's cause first appears or changes, and one when it clears. `said` is
+/// what was last logged. An app this pass didn't look at (it's being
+/// copied, or its prune failed) keeps what was said of it.
+pub(crate) fn held_back_lines(
+    said: &mut BTreeMap<AppId, String>,
+    received: BTreeMap<AppId, Option<String>>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (app, cause) in received {
+        match cause {
+            Some(cause) if said.get(&app) != Some(&cause) => {
+                lines.push(format!(
+                    "standby: not pruning {app}'s received cuts, and deleting none of them, \
+                     until this can be read: {cause}"
+                ));
+                said.insert(app, cause);
+            }
+            Some(_) => {}
+            None => {
+                if said.remove(&app).is_some() {
+                    lines.push(format!("standby: pruning {app}'s received cuts again"));
+                }
+            }
+        }
+    }
+    lines
 }
 
 /// Whether `node` must keep its `side` cuts of `app` (review of #3288). A
@@ -720,17 +775,23 @@ async fn prune(
     orders: &[StandbyOrder],
     volumes_dir: &std::path::Path,
     copying: std::collections::BTreeSet<AppId>,
+    held_back: &mut BTreeMap<AppId, String>,
 ) {
     let node = node.to_string();
     let orders = orders.to_vec();
     let volumes_dir = volumes_dir.to_path_buf();
+    // An app this node no longer stands by for has nothing held back.
+    held_back.retain(|app, _| orders.iter().any(|order| &order.app == app));
     let pruned =
         tokio::task::spawn_blocking(move || prune_now(&node, &orders, &volumes_dir, &copying))
             .await;
     match pruned {
-        Ok(failures) => {
-            for failure in failures {
+        Ok(report) => {
+            for failure in report.failures {
                 crate::diag!("standby: pruning {failure}");
+            }
+            for line in held_back_lines(held_back, report.received) {
+                crate::diag!("{line}");
             }
         }
         Err(error) => crate::diag!("standby: pruning stopped: {error}"),
@@ -1273,10 +1334,76 @@ mod tests {
         std::fs::create_dir_all(&in_flight).unwrap();
         let orders = vec![order("b", "a", Some(1))];
         let copying = std::collections::BTreeSet::from([AppId::new("db", "default")]);
-        assert!(prune_now("b", &orders, root.path(), &copying).is_empty());
+        let skipped = prune_now("b", &orders, root.path(), &copying);
+        assert_eq!(skipped, PruneReport::default());
         assert!(in_flight.exists());
-        assert!(prune_now("b", &orders, root.path(), &Default::default()).is_empty());
+        let pruned = prune_now("b", &orders, root.path(), &Default::default());
+        assert!(pruned.failures.is_empty());
+        assert_eq!(
+            pruned.received,
+            BTreeMap::from([(AppId::new("db", "default"), None)])
+        );
         assert!(!in_flight.exists());
+    }
+
+    /// A receipt the node can't decode holds the app's prune back, and the
+    /// report says which file and why, so the log can name it.
+    #[test]
+    fn a_prune_held_back_by_a_receipt_reports_the_file_and_the_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let volume = held.path("default", "db", "/data", "g1-1").unwrap();
+        std::fs::create_dir_all(&volume).unwrap();
+        let receipt = root.path().join(".standby/default/db/g1-1.receipt.json");
+        std::fs::write(&receipt, br#"{"schema": 2, "name": "g1-1"}"#).unwrap();
+        let orders = [order("b", "a", Some(1))];
+
+        let report = prune_now("b", &orders, root.path(), &Default::default());
+        assert!(report.failures.is_empty());
+        let cause = report.received[&AppId::new("db", "default")]
+            .clone()
+            .expect("the prune was held back");
+        assert!(cause.contains(&receipt.display().to_string()), "{cause}");
+        assert!(
+            cause.contains("its schema is 2, this Bun reads 1"),
+            "{cause}"
+        );
+        assert!(volume.is_dir());
+    }
+
+    /// The prune runs every minute, and a receipt can stay unreadable for
+    /// days: the log says so once, again only if the cause changes, and once
+    /// more when the prune is back. A pass that skips the app (it's being
+    /// copied) says nothing and forgets nothing.
+    #[test]
+    fn a_held_back_prune_is_logged_once_per_cause_and_once_when_it_clears() {
+        let app = AppId::new("db", "default");
+        let pass = |cause: Option<&str>| BTreeMap::from([(app.clone(), cause.map(str::to_string))]);
+        let mut said = BTreeMap::new();
+
+        assert!(held_back_lines(&mut said, pass(None)).is_empty());
+        let first = held_back_lines(&mut said, pass(Some("g1-1.receipt.json can't be read")));
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("default/db"), "{first:?}");
+        assert!(first[0].contains("g1-1.receipt.json can't be read"));
+        for _ in 0..3 {
+            assert!(
+                held_back_lines(&mut said, pass(Some("g1-1.receipt.json can't be read")))
+                    .is_empty()
+            );
+        }
+        assert!(held_back_lines(&mut said, BTreeMap::new()).is_empty());
+        assert!(
+            held_back_lines(&mut said, pass(Some("g1-1.receipt.json can't be read"))).is_empty()
+        );
+        let changed = held_back_lines(&mut said, pass(Some("g1-2.receipt.json doesn't decode")));
+        assert_eq!(changed.len(), 1);
+        let cleared = held_back_lines(&mut said, pass(None));
+        assert_eq!(
+            cleared,
+            ["standby: pruning default/db's received cuts again"]
+        );
+        assert!(held_back_lines(&mut said, pass(None)).is_empty());
     }
 
     /// Review of #3268: only a missing parent falls back to a full send.

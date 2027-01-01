@@ -1616,6 +1616,15 @@ app's node) lets that grow toward the volume's own size, until it reconnects
 or the leader replaces it. Neither node takes or receives a copy while its
 volumes filesystem has less than 5% free (at most 10 GiB kept free).
 
+A standby never deletes a copy because it couldn't read the copy's receipt
+(`<volumes>/.standby/<namespace>/<app>/<copy>.receipt.json`). While one of an
+app's receipts can't be read or understood, the standby deletes none of that
+app's copies, keeps receiving new ones, and logs once which file it is and
+why (`standby: not pruning <namespace>/<app>'s received cuts ...`). The
+copies then add up until the file reads again, so look at that line if a
+standby's volumes filesystem fills. Dropping the app's `[standby]` still
+deletes all of them.
+
 A copy is app data, so a node sends one only to the standby the leader
 named, proven by its node certificate, and the standby only takes one from
 the app's node, proven the same way; a cluster without node certificates

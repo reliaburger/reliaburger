@@ -1303,6 +1303,92 @@ with `btrfs receive` run under `LC_ALL=C`, and a Btrfs test that sends an
 increment to a standby without its parent pins the match to whatever the
 installed btrfs-progs says.
 
+### A receipt it can't read
+
+A third read, months later and for another reason, found the prune's worst
+day. We were listing every file a node writes for itself, asking what the
+next release does when it can't read one (#3408). The standby's answer was
+in two lines of `whole`:
+
+```rust
+let Ok(bytes) = std::fs::read(dir.join(&name)) else { continue; };
+let Ok(receipt) = serde_json::from_slice::<HeldReceipt>(&bytes) else { continue; };
+```
+
+`let ... else` is Rust's guard clause: bind the pattern, or run the `else`
+block, which has to leave (here with `continue`). It reads well, and that's
+the trap. Both lines turn "I couldn't read this" into "this isn't here",
+and the prune then deleted every received volume that no whole cut named.
+That rule was written for a crash between a receive and its receipt. It
+also matched a receipt that was sound on disk and unreadable for one pass:
+too many open files, an I/O error, anything `std::fs::read` can return. And
+it matched a receipt from a release with one more field, because
+`HeldReceipt` is `deny_unknown_fields`. The recorded cut and the pinned
+`keep_cut` were no safer than the rest. Both were kept by name, from the
+names of the whole cuts, and a skipped receipt has no name. So one failed
+read, during one pass of a loop that runs every minute, deleted the
+standby's copy of every volume of the app. If the home was dead by then,
+that was the last copy.
+
+The fix is a rule more than it's code. **A node never deletes something
+because it couldn't read one of its own files.** `whole` still answers with
+the cuts it can vouch for, because a failover and the next increment need
+exactly those. Underneath, `look` reads every receipt and keeps two lists:
+the whole cuts, and what it couldn't judge, by path and with the reason.
+`judge` sorts each receipt three ways with `Result<Option<HeldReceipt>,
+String>`: `Ok(Some(..))` is a whole cut, `Ok(None)` is a receipt it read
+whose volume isn't there, and `Err(reason)` is "can't say". A `Result`
+around an `Option` looks fussy next to the two `continue`s it replaced. It's
+the point: the type has a third answer, so the caller can't mistake it for
+one of the other two. A `stat` that fails with anything but "not found" is
+the third answer too, and so is a directory entry `read_dir` couldn't
+return.
+
+`prune` then does three things differently:
+
+- If anything of the app couldn't be judged, it deletes nothing of that app
+  in that pass, not even a whole cut the record has moved past. "No receipt
+  names this volume" is only known once every receipt has been read.
+- It never deletes the recorded cut or the pinned one, whatever their
+  receipts say. They're added to the kept names outright.
+- It returns `Pruned { removed, unjudged }`, so the caller can say why.
+
+A volume with no receipt at all is still cleared, as before: nothing was
+unreadable, so the node knows it's a leftover.
+
+The worker logs the cause once. A prune that runs every minute and a
+receipt that stays unreadable for a week would otherwise write ten thousand
+copies of one line, which is how a log line stops being read.
+`held_back_lines` keeps what it last said for each app and returns a line
+only when a cause appears, changes or clears. It's a plain function over a
+map, with no clock and no task, so the test calls it six times and counts.
+
+What did we give up? A bound. A receipt that never reads again holds back
+the app's prune for as long as it stays, and every cut received after it is
+kept too. Each is an increment, so the disk fills at the rate the volume
+changes, and only the free-space floor (5%, at most 10 GiB) stops the
+copies, at which point the standby goes stale and the alert fires. Dropping
+the app's `[standby]`, or the leader moving the standby elsewhere, still
+deletes everything after the ten-minute grace, unreadable receipt included:
+that's a decision about the whole copy, not a guess about one file. We
+chose "keeps too much and says so" over "deletes the last copy and says
+nothing". A `relish wtf` finding for a held-back prune is the obvious next
+step, and it isn't here yet.
+
+The tests are `a_prune_keeps_the_volumes_of_a_receipt_this_binary_cannot_decode`
+and its siblings for a failed read, a receipt naming another cut and a
+volume that can't be looked at;
+`a_prune_deletes_nothing_of_an_app_while_one_of_its_receipts_cannot_be_read`,
+which also checks the prune comes back once the receipt does; two for the
+recorded and pinned cuts, with an unreadable receipt and with none; and two
+that pin what mustn't change,
+`a_prune_still_deletes_whole_cuts_the_record_has_moved_past` and
+`a_prune_still_clears_a_received_volume_that_has_no_receipt`. In the worker,
+`a_prune_held_back_by_a_receipt_reports_the_file_and_the_reason` and
+`a_held_back_prune_is_logged_once_per_cause_and_once_when_it_clears`. The
+permission tests skip themselves under root, which reads through a mode of
+`000`.
+
 ## Seeing the copy
 
 A copy nobody can see the age of is a copy nobody trusts. Four places show

@@ -357,14 +357,28 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 
 /// The names of the entries in `dir`, or none when it doesn't exist.
 fn entries(dir: &Path) -> io::Result<Vec<String>> {
-    match std::fs::read_dir(dir) {
-        Ok(read) => Ok(read
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .collect()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
+    Ok(listing(dir)?.0)
+}
+
+/// The names of the entries in `dir` (none when it doesn't exist), and how
+/// many more the directory has that couldn't be read. A caller about to
+/// delete what the names don't account for needs the second number: an
+/// entry it never saw isn't an entry that isn't there.
+fn listing(dir: &Path) -> io::Result<(Vec<String>, usize)> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    let mut unread = 0;
+    for entry in read {
+        match entry {
+            Ok(entry) => names.extend(entry.file_name().into_string().ok()),
+            Err(_) => unread += 1,
+        }
     }
+    Ok((names, unread))
 }
 
 /// The home's cuts of its apps' volumes.
@@ -701,6 +715,25 @@ impl HeldReceipt {
     }
 }
 
+/// What [`HeldCuts::prune`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// The receipts and cut directories it deleted.
+    pub removed: Vec<PathBuf>,
+    /// Why it deleted nothing: each receipt, volume or directory of the app
+    /// it couldn't read or judge, by path. Empty when it pruned.
+    pub unjudged: Vec<String>,
+}
+
+/// What a look at an app's received cuts found.
+struct Look {
+    /// The whole cuts, in the order they were taken.
+    whole: Vec<HeldReceipt>,
+    /// Each receipt or directory that couldn't be read or judged, by path,
+    /// with the reason.
+    unjudged: Vec<String>,
+}
+
 /// The standby's received cuts.
 #[derive(Debug, Clone)]
 pub struct HeldCuts {
@@ -887,39 +920,102 @@ impl HeldCuts {
     }
 
     /// Every whole cut of the app here: a receipt whose volumes are all in
-    /// place, in the order they were taken. An unreadable receipt is no cut.
+    /// place, in the order they were taken. A receipt that can't be read or
+    /// judged is no cut to copy against or fail over to, and it isn't a
+    /// missing receipt either: [`HeldCuts::prune`] tells the two apart.
     pub fn whole(&self, namespace: &str, app: &str) -> Result<Vec<HeldReceipt>, CopyError> {
+        Ok(self.look(namespace, app)?.whole)
+    }
+
+    /// Read every receipt of the app: the whole cuts, and what couldn't be
+    /// read or judged.
+    fn look(&self, namespace: &str, app: &str) -> Result<Look, CopyError> {
         let dir = self.app_dir(namespace, app)?;
-        let mut receipts = Vec::new();
-        for name in entries(&dir)? {
+        let (names, unread) = listing(&dir)?;
+        let mut look = Look {
+            whole: Vec::new(),
+            unjudged: Vec::new(),
+        };
+        if unread > 0 {
+            look.unjudged.push(unlisted(&dir, unread));
+        }
+        for name in names {
             let Some(cut) = name.strip_suffix(".receipt.json") else {
                 continue;
             };
             if parse_cut_name(cut).is_none() {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(dir.join(&name)) else {
-                continue;
-            };
-            let Ok(receipt) = serde_json::from_slice::<HeldReceipt>(&bytes) else {
-                continue;
-            };
-            let in_place = receipt.name == cut
-                && receipt.volumes.iter().all(|volume| {
-                    self.path(namespace, app, &volume.volume, cut)
-                        .is_ok_and(|path| path.is_dir())
-                });
-            if in_place {
-                receipts.push(receipt);
+            let path = dir.join(&name);
+            match self.judge(namespace, app, cut, &path) {
+                Ok(Some(receipt)) => look.whole.push(receipt),
+                // Read and understood, with a volume that isn't there.
+                Ok(None) => {}
+                Err(reason) => look.unjudged.push(format!("{} {reason}", path.display())),
             }
         }
-        receipts.sort_by_key(|receipt| parse_cut_name(&receipt.name));
-        Ok(receipts)
+        look.whole
+            .sort_by_key(|receipt| parse_cut_name(&receipt.name));
+        Ok(look)
+    }
+
+    /// The receipt of `cut` at `path` if the cut is whole, `None` if one of
+    /// its volumes isn't there, and the reason if the receipt can't be read
+    /// or decoded, names another cut, or names a volume that can't be looked
+    /// at. Only "not there" says a volume is missing: any other failure of
+    /// the `stat` says nothing about the volume.
+    fn judge(
+        &self,
+        namespace: &str,
+        app: &str,
+        cut: &str,
+        path: &Path,
+    ) -> Result<Option<HeldReceipt>, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("can't be read: {error}"))?;
+        let receipt: HeldReceipt = serde_json::from_slice(&bytes).map_err(|error| {
+            let found = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| value.get("schema").and_then(serde_json::Value::as_u64));
+            match found {
+                Some(schema) => format!(
+                    "doesn't decode (its schema is {schema}, this Bun reads {RECEIPT_SCHEMA}): {error}"
+                ),
+                None => format!("doesn't decode: {error}"),
+            }
+        })?;
+        if receipt.name != cut {
+            return Err(format!("names the cut {:?}", receipt.name));
+        }
+        for volume in &receipt.volumes {
+            let place = self
+                .path(namespace, app, &volume.volume, cut)
+                .map_err(|error| format!("names a volume that can't be placed: {error}"))?;
+            match std::fs::metadata(&place) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "names the volume {}, and {} can't be looked at: {error}",
+                        volume.volume,
+                        place.display()
+                    ));
+                }
+            }
+        }
+        Ok(Some(receipt))
     }
 
     /// Delete the cuts [`standby_prune`] says to, and every received volume
-    /// no whole cut names (a crash before its receipt).
-    /// Receipts go first, so a crash part-way leaves no receipt naming a
+    /// no receipt names (a crash before its receipt).
+    ///
+    /// Three things it never does. It deletes nothing of the app in a pass
+    /// where any receipt, volume or directory entry of the app couldn't be
+    /// read or judged ([`Pruned::unjudged`] says which): "no receipt" is
+    /// only known when every receipt was read, and the volumes of one that
+    /// can't be read may be the only copy left. It never deletes the
+    /// `recorded` cut or the `pinned` one, whatever their receipts say. And
+    /// receipts go first, so a crash part-way leaves no receipt naming a
     /// missing volume.
     pub fn prune(
         &self,
@@ -929,13 +1025,37 @@ impl HeldCuts {
         recorded: Option<&str>,
         generation: u64,
         pinned: Option<&str>,
-    ) -> Result<Vec<PathBuf>, CopyError> {
-        let whole = self.whole(namespace, app)?;
+    ) -> Result<Pruned, CopyError> {
+        let Look {
+            whole,
+            mut unjudged,
+        } = self.look(namespace, app)?;
+        let mut received = Vec::new();
+        for volume in volumes {
+            let dir = self.volume_dir(namespace, app, volume)?;
+            let (cuts, unread) = listing(&dir)?;
+            if unread > 0 {
+                unjudged.push(unlisted(&dir, unread));
+            }
+            received.push((volume, dir, sorted_cuts(cuts)));
+        }
+        if !unjudged.is_empty() {
+            return Ok(Pruned {
+                removed: Vec::new(),
+                unjudged,
+            });
+        }
         let names: Vec<String> = whole.iter().map(|receipt| receipt.name.clone()).collect();
         let drop: BTreeSet<String> = standby_prune(&names, recorded, generation, pinned)
             .into_iter()
             .collect();
-        let kept: BTreeSet<&String> = names.iter().filter(|name| !drop.contains(*name)).collect();
+        let kept: BTreeSet<&str> = names
+            .iter()
+            .filter(|name| !drop.contains(*name))
+            .map(String::as_str)
+            .chain(recorded)
+            .chain(pinned)
+            .collect();
         let mut removed = Vec::new();
         for name in &drop {
             let receipt = self.receipt_path(namespace, app, name)?;
@@ -945,18 +1065,28 @@ impl HeldCuts {
         if !drop.is_empty() {
             sync_dir(&self.app_dir(namespace, app)?)?;
         }
-        for volume in volumes {
-            let dir = self.volume_dir(namespace, app, volume)?;
-            for name in sorted_cuts(entries(&dir)?) {
-                if kept.contains(&name) {
+        for (volume, dir, cuts) in received {
+            for name in cuts {
+                if kept.contains(name.as_str()) {
                     continue;
                 }
                 self.clear_cut(namespace, app, volume, &name)?;
                 removed.push(dir.join(&name));
             }
         }
-        Ok(removed)
+        Ok(Pruned {
+            removed,
+            unjudged: Vec::new(),
+        })
     }
+}
+
+/// How [`Pruned::unjudged`] names entries of `dir` that couldn't be listed.
+fn unlisted(dir: &Path, unread: usize) -> String {
+    format!(
+        "{} has {unread} entries that can't be listed",
+        dir.display()
+    )
 }
 
 /// The argv of `btrfs receive` into `dir`, confined to it with `--chroot`:
