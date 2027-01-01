@@ -835,23 +835,23 @@ pub async fn observe(client: &BunClient) -> Result<Observation, RelishError> {
     })
 }
 
-/// [`observe`], with the last log lines of `targets`' instances that are
-/// failing their checks.
+/// [`observe`], with the log lines read so far of `targets`' instances that
+/// are failing their checks. Lines asked for now come with a later look.
 async fn observe_with_logs(
     client: &BunClient,
     targets: &[WaitTarget],
     tails: &tokio::sync::Mutex<TailReader>,
 ) -> Result<Observation, RelishError> {
     let mut observation = observe(client).await?;
-    observation.tails = tails
-        .lock()
-        .await
-        .read(client, &observation.instances.rows, |namespace, app| {
-            targets
-                .iter()
-                .any(|target| target.namespace == namespace && target.app == app)
-        })
-        .await;
+    observation.tails =
+        tails
+            .lock()
+            .await
+            .read(client, &observation.instances.rows, |namespace, app| {
+                targets
+                    .iter()
+                    .any(|target| target.namespace == namespace && target.app == app)
+            });
     Ok(observation)
 }
 
@@ -873,7 +873,7 @@ pub struct WaitReport {
 
 /// Watch `targets` until each is ready, a rollout fails, or `timeout`
 /// passes, looking every `poll` with `observe`. `progress` hears each app
-/// whose phase changed, with the time since the wait started. `notice`
+/// whose phase or log lines changed, with the time since the wait started. `notice`
 /// hears, once each, that the cluster can't report rollouts and how the
 /// wait counts instead, and that it can't show each node's routing.
 ///
@@ -894,7 +894,7 @@ where
 {
     let started = tokio::time::Instant::now();
     let deadline = started + timeout;
-    let mut seen: HashMap<(String, String), String> = HashMap::new();
+    let mut seen: HashMap<(String, String), (String, usize)> = HashMap::new();
     let (mut noted, mut warned, mut unrouted) = (false, false, false);
     let mut apps: Vec<AppReadiness> = targets
         .iter()
@@ -942,14 +942,17 @@ where
                 }
                 apps = assess(targets, &observation);
                 for app in &mut apps {
-                    remembered.update(app, &observation.instances.rows);
+                    remembered.update(app, &observation.instances.rows, &observation.tails);
                 }
                 let elapsed = started.elapsed();
                 for app in &apps {
                     let key = (app.namespace.clone(), app.app.clone());
-                    if seen.get(&key) != Some(&app.phase) {
+                    // Log lines arrive after the check they're for is named.
+                    let logged = app.failing.iter().filter(|c| c.logs.is_some()).count();
+                    let now = (app.phase.clone(), logged);
+                    if seen.get(&key) != Some(&now) {
                         progress(elapsed, app);
-                        seen.insert(key, app.phase.clone());
+                        seen.insert(key, now);
                     }
                 }
                 let ready = apps.iter().all(|app| app.ready);
@@ -2264,6 +2267,30 @@ mod tests {
         assert!(check.current);
     }
 
+    /// #3375: lines that arrive after the check was named are shown then,
+    /// even if nothing else changed, and even if the instance has gone.
+    #[tokio::test(start_paused = true)]
+    async fn log_lines_that_arrive_later_are_still_shown() {
+        let seen = || {
+            look(
+                vec![evidence("web", 1, Some(false))],
+                vec![failing_instance("node-2", "web-0", 1)],
+            )
+        };
+        let late = |look| Ok(logging(look, "node-2", "web-0", &["no route"]));
+        let (_, out) = watched(vec![Ok(seen()), late(seen())]).await;
+        assert!(
+            out.ends_with("last log lines:\n      | no route\n"),
+            "{out}"
+        );
+
+        let gone = look(vec![evidence("web", 1, Some(false))], Vec::new());
+        let (report, _) = watched(vec![Ok(seen()), late(gone)]).await;
+        let check = &report.apps[0].failing[0];
+        assert!(!check.current);
+        assert_eq!(check.logs.as_ref().unwrap().lines(), ["no route"]);
+    }
+
     /// #3375: a slow starter fails its first probes and then comes good. It
     /// is never called failed, and the apply exits 0 with no trace of it.
     #[tokio::test(start_paused = true)]
@@ -2496,8 +2523,59 @@ mod tests {
         );
     }
 
-    /// A node that never answers for its logs costs one second and hides
-    /// nothing; one that does is asked again only after a while.
+    /// #3375: a log read that hangs doesn't delay the check's line, which
+    /// comes out of the first look.
+    #[tokio::test]
+    async fn a_log_read_that_hangs_doesnt_delay_the_checks_line() {
+        use axum::routing::get;
+        let row = failing_instance("local", "web-0", 1);
+        let desired = evidence("web", 1, None).desired;
+        let app = axum::Router::new()
+            .route(
+                "/v1/cluster/nodes",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            )
+            .route(
+                "/v1/status",
+                get(move || async move { axum::Json(vec![row]) }),
+            )
+            .route(
+                "/v1/diagnostics/apps",
+                get(move || async move { axum::Json(vec![desired]) }),
+            )
+            .route(
+                "/v1/diagnostics/rollouts",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            )
+            .route(
+                "/v1/nodes/local/relay/v1/logs/entries/web/default",
+                get(std::future::pending::<()>),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = BunClient::new_with_token(&format!("http://{address}"), None);
+        let (targets, tails) = ([target("web")], tokio::sync::Mutex::default());
+        let started = std::time::Instant::now();
+        let mut named = None;
+        wait_until_ready(
+            &targets,
+            // One look, with time enough for a read that waits.
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+            || observe_with_logs(&client, &targets, &tails),
+            |_, app| named = Some((started.elapsed(), app.phase.clone())),
+            |_| {},
+        )
+        .await;
+        let (after, phase) = named.expect("the first look names the check");
+        // The read itself gives up after 5 s.
+        assert!(after < Duration::from_secs(5), "named after {after:?}");
+        assert!(phase.contains("failing http"), "{phase}");
+    }
+
+    /// A node that never answers for its logs hides nothing, and doesn't hold
+    /// up another's; one that does is asked again only after a while.
     #[tokio::test]
     async fn a_node_that_hangs_on_its_logs_still_has_its_check_named() {
         use axum::routing::get;
@@ -2534,20 +2612,27 @@ mod tests {
             failing_instance("node-2", "web-0", 12),
         ];
         let mut reader = TailReader::default();
-        for _ in 0..2 {
-            let tails = reader.read(&client, &rows, |_, app| app == "web").await;
-            let read = |node: &str, id: &str| tails.get(&(node.to_string(), id.to_string()));
-            assert_eq!(read("node-2", "web-0").unwrap(), &["no route"]);
-            assert_eq!(read("node-1", "web-1"), None);
-        }
+        let key = |node: &str, id: &str| (node.to_string(), id.to_string());
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let tails = loop {
+            let tails = reader.read(&client, &rows, |_, app| app == "web");
+            if !tails.is_empty() {
+                break tails;
+            }
+            assert!(std::time::Instant::now() < deadline, "no lines arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(tails[&key("node-2", "web-0")], ["no route"]);
+        assert_eq!(tails.get(&key("node-1", "web-1")), None);
+        reader.read(&client, &rows, |_, app| app == "web");
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         // Another file's app isn't asked about.
-        assert!(
-            TailReader::default()
-                .read(&client, &rows, |_, app| app == "db")
-                .await
-                .is_empty()
-        );
+        let mut other = TailReader::default();
+        other.read(&client, &rows, |_, app| app == "db");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(other.read(&client, &rows, |_, app| app == "db").is_empty());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// #2302: the warning that the cluster can't report rollouts is

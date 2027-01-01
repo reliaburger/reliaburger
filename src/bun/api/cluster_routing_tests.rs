@@ -1621,21 +1621,38 @@ async fn a_failing_checks_log_lines_come_from_its_own_node_through_the_relay() {
         node: "node-2".to_string(),
         instance: failing(),
     }];
-    let read = async |token: &str| {
-        let client =
-            crate::relish::client::BunClient::new_with_token(&cluster.nodes[0].url, Some(token));
-        crate::relish::failing_checks::TailReader::default()
-            .read(&client, &rows, |_, _| true)
-            .await
+    let client = |token: &str| {
+        crate::relish::client::BunClient::new_with_token(&cluster.nodes[0].url, Some(token))
     };
-    let tails = read(&cluster.operator).await;
+    let operator = client(&cluster.operator);
+    let mut reader = crate::relish::failing_checks::TailReader::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let tails = loop {
+        let tails = reader.read(&operator, &rows, |_, _| true);
+        if !tails.is_empty() {
+            break tails;
+        }
+        assert!(std::time::Instant::now() < deadline, "no lines arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     let key = ("node-2".to_string(), "default__web-0".to_string());
     let expected: Vec<String> = (3..=8)
         .map(|line| format!("default__web-0 line {line} on node-2"))
         .collect();
     assert_eq!(tails.get(&key), Some(&expected));
     // This one may read only the `api` app.
-    assert!(read(&cluster.api_reader).await.is_empty());
+    let refused = client(&cluster.api_reader)
+        .via_node("node-2")
+        .unwrap()
+        .instance_log_tail("web", "default", "default__web-0", 6)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(crate::relish::RelishError::ApiError { status: 403, .. })
+        ),
+        "{refused:?}"
+    );
 }
 
 /// `relish wtf` asks every node for its GitOps view, since only a node knows
