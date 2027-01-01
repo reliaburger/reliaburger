@@ -7367,7 +7367,10 @@ async fn capabilities_reports_wired_subsystems() {
     assert!(capabilities.metrics, "mayo was wired: {body}");
     assert!(!capabilities.council, "no council was wired: {body}");
     assert!(!capabilities.registry);
-    let buildah = crate::bun::build_runner::local_buildah_available().await;
+    let buildah = std::process::Command::new("buildah")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
     assert_eq!(capabilities.buildah, Some(buildah));
     assert_eq!(capabilities.container_runtime, "process");
     assert!(!capabilities.version.is_empty());
