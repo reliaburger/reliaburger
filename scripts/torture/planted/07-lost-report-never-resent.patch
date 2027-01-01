@@ -5,16 +5,18 @@ Bug: When a state report can't be delivered, the node drops the leader's address
 Expect: after a short network fault ends, a healthy node stays silent, the leader moves its apps away, and the cluster never recovers by itself.
 Test: suite reporting_tree::reporting_tree_failover
 Reason: timed out waiting
+Test: lib reporting::worker::tests::reports_resume_within_an_interval_after_a_cut_heals
+Reason: the node never reported again after the cut healed
 Soak: none confirmed: qualify-failover-recovery.sh cuts a node off from the others and may catch it; the partition in qualify-sustained.sh is between two apps
 
 diff --git a/src/reporting/worker.rs b/src/reporting/worker.rs
-index 44b0d9237..b129dbf67 100644
+index 51e08bc40..aab12a73e 100644
 --- a/src/reporting/worker.rs
 +++ b/src/reporting/worker.rs
-@@ -351,6 +351,8 @@ impl<T: ReportingTransport> ReportWorker<T> {
-                 crate::diag!(
+@@ -457,6 +457,8 @@ impl<T: ReportingTransport> ReportWorker<T> {
                      "report worker: admission at {parent} failed; next tick collects fresh state: {error}"
                  );
+                 self.delivered = false;
 +                self.parent_address = None;
 +                return;
              }
