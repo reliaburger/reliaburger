@@ -2858,7 +2858,8 @@ fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> Strin
             format!(
                 "rollout {} waits on {node}, which is out of the cluster (step granted {}): \
                  bring it back, or `relish decommission-node {node} --workloads-stopped \
-                 --reason <why>` so its replicas move and the step ends\n",
+                 --reason <why>` so its replicas move and the step ends (an app with a \
+                 [standby] starts empty then: see what `relish wtf` says first)\n",
                 wait.rollout,
                 rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
             )

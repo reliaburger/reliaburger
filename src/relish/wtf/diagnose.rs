@@ -25,6 +25,8 @@ use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
 use crate::mayo::load::{self, LoadMinute};
 use crate::os::rollout::RolloutHold;
 use crate::smoker::types::FaultType;
+use crate::standby::advice::{self, WayOut};
+use crate::standby::evidence::StandbyEvidence;
 
 /// Diagnose a cluster from an immutable evidence snapshot.
 ///
@@ -296,10 +298,7 @@ fn check_nodes(inputs: &WtfInputs, report: &mut WtfReport) {
                 id: "node-dead".to_string(),
                 title: format!("node {} is {}", node.node_id, node.membership_state),
                 details: vec!["Mustard membership does not consider this node alive".to_string()],
-                suggestion: format!(
-                    "node {} is {}; if it is gone for good, retire it with `relish decommission-node {} --workloads-stopped --reason <why>`; if not, check the host",
-                    node.node_id, node.membership_state, node.node_id
-                ),
+                suggestion: dead_node_suggestion(inputs, node),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node.{}", node.node_id),
                 cause: None,
@@ -313,6 +312,80 @@ fn check_nodes(inputs: &WtfInputs, report: &mut WtfReport) {
             description: format!("all {} nodes alive and answering", nodes.len()),
         });
     }
+}
+
+/// How many apps' failovers a dead node's suggestion spells out.
+const WAYS_OUT_LISTED: usize = 3;
+
+/// What to do about a dead node: first fail over the apps whose standbys
+/// hold a copy of the volume it has, and only then write it off.
+fn dead_node_suggestion(inputs: &WtfInputs, node: &super::model::NodeObservation) -> String {
+    let id = node.node_id.as_str();
+    let retire = advice::retire_command(id);
+    let protected: Vec<(WayOut, Option<&str>)> = inputs
+        .applications
+        .replicas
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+        .filter(|app| {
+            app.desired_replicas > 0
+                && (app.placed.contains_key(id) || app.volume_home_away.as_deref() == Some(id))
+        })
+        .filter_map(|app| {
+            let standby = app.standby.as_ref()?;
+            let holder = standby.whole_copy.as_ref().map(|copy| copy.node.as_str());
+            Some((way_out(standby, app, id), holder))
+        })
+        .collect();
+    let gone = format!("node {id} is {}", node.membership_state);
+    if protected.is_empty() {
+        return format!(
+            "{gone}; if it is gone for good, retire it with {retire}; if not, check the host"
+        );
+    }
+    let mut first: Vec<String> = protected
+        .iter()
+        .take(WAYS_OUT_LISTED)
+        .map(|(way, _)| way.words().to_string())
+        .collect();
+    let more = protected.len().saturating_sub(WAYS_OUT_LISTED);
+    if more > 0 {
+        let apps = if more == 1 { "app" } else { "apps" };
+        first.push(format!(
+            "{more} more {apps} with a standby, each with its own finding"
+        ));
+    }
+    let holders: Vec<&str> = protected.iter().filter_map(|(_, holder)| *holder).collect();
+    let cost = advice::after_retiring(&holders)
+        .map(|cost| format!(" (if you do that first, {cost})"))
+        .unwrap_or_default();
+    // Nothing to wait for when no app can be failed over.
+    let after = if protected
+        .iter()
+        .any(|(way, _)| !matches!(way, WayOut::None(_)))
+    {
+        "after that, "
+    } else {
+        ""
+    };
+    format!(
+        "{gone}; {}; {after}if {id} is gone for good, retire it with {retire}{cost}; if not, \
+         check the host",
+        first.join("; ")
+    )
+}
+
+/// [`advice::way_out`] for `app`, whose node `home` is gone.
+fn way_out(standby: &StandbyEvidence, app: &ReplicaObservation, home: &str) -> WayOut {
+    advice::way_out(standby, &app.app, &app.namespace, home)
+}
+
+/// [`advice::after_retiring`] for one app's standby.
+fn cost_of_retiring(standby: &StandbyEvidence) -> Option<String> {
+    let copy = standby.whole_copy.as_ref()?;
+    advice::after_retiring(&[&copy.node])
 }
 
 /// How many hex digits of a binary's SHA-256 a report line shows.
@@ -1194,6 +1267,26 @@ fn replicas_unknown_finding(
         details.push(format!("the scheduler can't move it elsewhere: {reason}"));
     }
     let nodes: Vec<&str> = unseen.iter().map(|u| u.node.as_str()).collect();
+    let look = format!(
+        "look at {} and the network to it, not at the app: the replica may still be running \
+         there; `relish nodes --unhealthy` shows the node",
+        nodes.join(" and ")
+    );
+    let retire = advice::retire_command("<node>");
+    let suggestion = match (&app.standby, nodes.as_slice()) {
+        // An app with a standby runs one replica, so there's one node.
+        (Some(standby), [home]) => {
+            let cost = cost_of_retiring(standby)
+                .map(|cost| format!("; {cost}"))
+                .unwrap_or_default();
+            format!(
+                "{look}; if it stays away, {}; only then, if it's gone for good, {retire} \
+                 retires it{cost}",
+                way_out(standby, app, home).words()
+            )
+        }
+        _ => format!("{look}, and if it's gone for good, {retire} retires it"),
+    };
     WtfFinding {
         id: "replicas-unknown".to_string(),
         title: format!(
@@ -1201,12 +1294,7 @@ fn replicas_unknown_finding(
             crate::bun::summary::describe_unseen(&app.app, &app.namespace, unseen)
         ),
         details,
-        suggestion: format!(
-            "look at {} and the network to it, not at the app: the replica may still be \
-             running there; `relish nodes --unhealthy` shows the node, and if it's gone for \
-             good, `relish decommission-node <node> --workloads-stopped --reason <why>` retires it",
-            nodes.join(" and ")
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         // `causes::relate_to_dead_nodes` names the node as the cause.
@@ -1837,6 +1925,24 @@ fn rollout_waiting_finding(
             strands: Vec::new(),
         };
     }
+    let back = format!("bring {node} back (start bun, or the machine) and the rollout carries on");
+    let retire = advice::retire_command(node);
+    let suggestion = match &app.standby {
+        Some(standby) => {
+            let cost = cost_of_retiring(standby)
+                .map(|cost| format!("; {cost}"))
+                .unwrap_or_default();
+            format!(
+                "{back}; if it stays away, {}; only then, if {node} is gone for good, {retire} \
+                 retires it and the step ends{cost}",
+                way_out(standby, app, node).words()
+            )
+        }
+        None => format!(
+            "{back}; if {node} is gone for good, {retire} retires it, its replicas move and the \
+             step ends"
+        ),
+    };
     WtfFinding {
         id: "rollout-waiting".to_string(),
         title: format!(
@@ -1850,11 +1956,7 @@ fn rollout_waiting_finding(
             crate::relish::commands::rfc3339(wait.granted_at_unix_ms / 1000)
                 .unwrap_or_else(|| "earlier".to_string())
         )],
-        suggestion: format!(
-            "bring {node} back (start bun, or the machine) and the rollout carries on; if \
-             {node} is gone for good, `relish decommission-node {node} --workloads-stopped \
-             --reason <why>` retires it, its replicas move and the step ends"
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
@@ -1906,8 +2008,39 @@ fn volume_held_finding(app: &ReplicaObservation) -> WtfFinding {
 
 /// #423: a managed-volume app whose home node is out of the cluster waits
 /// for it. That's an outage until someone brings the node back or writes
-/// its data off, so it's critical, and it says which of the two to do.
+/// its data off, so it's critical, and it says which of the two to do. An
+/// app whose standby holds a usable copy has a better way out than either.
 fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) -> WtfFinding {
+    let retire = advice::retire_command(home);
+    let back = format!(
+        "bring {home} back (start bun, or the machine) and the app starts there with its data"
+    );
+    let empty = format!(
+        "if {home} is gone for good, {retire} writes its volume off and lets the app start on \
+         another node with an empty volume"
+    );
+    let way = app
+        .standby
+        .as_ref()
+        .map(|standby| (way_out(standby, app, home), cost_of_retiring(standby)));
+    let suggestion = match way {
+        None => format!("{back}; {empty}"),
+        Some((WayOut::None(why), None)) => format!("{why}; {back}; {empty}"),
+        Some((WayOut::None(why), Some(cost))) => {
+            format!(
+                "{why}; {back}; if {home} is gone for good, {retire} writes its volume off: {cost}"
+            )
+        }
+        // The leader is about to act: nothing to choose between.
+        Some((WayOut::ByItself(wait), _)) => {
+            format!("{wait}; don't write {home} off before it has, or the app starts empty")
+        }
+        Some((WayOut::ByHand(failover), cost)) => format!(
+            "{failover}; or {back}; only if you want neither, {retire} writes {home}'s volume \
+             off{}",
+            cost.map(|cost| format!(": {cost}")).unwrap_or_default()
+        ),
+    };
     WtfFinding {
         id: "volume-home-away".to_string(),
         title: format!(
@@ -1918,12 +2051,7 @@ fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) 
             "{home} is out of the cluster; the scheduler won't start the app on another \
              node, where its volume would be empty"
         )],
-        suggestion: format!(
-            "bring {home} back (start bun, or the machine) and the app starts there with its \
-             data; if {home} is gone for good, `relish decommission-node {home} \
-             --workloads-stopped --reason <why>` writes its volume off and lets the app start \
-             on another node with an empty volume"
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
@@ -2624,12 +2752,21 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     "app {}/{} isn't running, and the leader won't fail it over by itself",
                     app.app, app.namespace
                 ),
-                vec![why.clone()],
-                format!(
-                    "once you know its node is powered off (not paused or cut off), `relish \
-                     volumes failover {} -n {} --yes` starts it on its standby's copy",
-                    app.app, app.namespace
-                ),
+                std::iter::once(why)
+                    .chain(standby.no_failover.iter().filter(|refused| *refused != why))
+                    .cloned()
+                    .collect(),
+                match &standby.no_failover {
+                    Some(_) => "a failover by hand is refused too until that's put right; if \
+                                the app's node comes back, the app starts there with its data"
+                        .to_string(),
+                    None => format!(
+                        "once you know its node is powered off (not paused or cut off), \
+                         `relish volumes failover {} -n {} --yes` starts it on its standby's \
+                         copy",
+                        app.app, app.namespace
+                    ),
+                },
             ));
         }
         if let Some(moved) = &standby.new_volume {
@@ -2670,10 +2807,11 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                         app.app, app.namespace, moved.now_on, moved.old_home
                     ),
                     format!(
-                        "the app was started afresh after {} was written off; the copy on \
-                         {holder} is kept until you drop `[standby]` from the app (which \
-                         deletes it) and apply it again to protect the new volume",
-                        moved.old_home
+                        "the app was started afresh after {} was written off, and nothing copies \
+                         its new volume; if you want the old data, {}; then drop `[standby]` \
+                         from the app (which deletes the copy too) and apply it again",
+                        moved.old_home,
+                        advice::keep_the_copy(holder)
                     ),
                 ),
             };
@@ -2684,22 +2822,27 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
         }
         match standby.state {
             crate::standby::StandbyState::Stale => {
-                let age = standby
+                let old = standby
                     .copy_age_secs
                     .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                // A node that's already gone wrote nothing since its last
+                // word: the age and the sum stop there, as the leader's do.
+                let (age, when, silence) = match standby.home_silent_secs {
+                    None => (format!("is {old} old"), "if its node died now", ""),
+                    Some(_) => (
+                        format!("was {old} old when its node was last heard from"),
+                        "on a failover",
+                        " before the app's node did",
+                    ),
+                };
                 let shown = |ms: u64| crate::standby::evidence::short_duration(ms / 1000);
                 let usable = shown(crate::standby::spec::oldest_usable_copy_ms(
                     standby.max_loss_secs.saturating_mul(1000),
                 ));
-                let lost = standby.copy_age_secs.map_or_else(
-                    || "?".to_string(),
-                    |secs| {
-                        shown(crate::standby::failover::loss_bound_ms(
-                            0,
-                            secs.saturating_mul(1000),
-                        ))
-                    },
-                );
+                let lost = standby
+                    .whole_copy
+                    .as_ref()
+                    .map_or_else(|| "?".to_string(), |copy| shown(copy.may_lose_secs * 1000));
                 let verdict = if standby.too_old() {
                     format!("too old to fail over by itself (over {usable})")
                 } else {
@@ -2708,20 +2851,18 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                 report.warnings.push(warn(
                     "standby-stale",
                     format!(
-                        "app {}/{}'s standby copy is {age} old, {verdict}, with a max_loss of \
-                         {window}",
+                        "app {}/{}'s standby copy {age}, {verdict}, with a max_loss of {window}",
                         app.app, app.namespace
                     ),
                     vec![format!(
-                        "if its node died now, the app would lose up to {lost} of writes (the \
-                         copy's age, and the minute a cut-off node may write on under its \
-                         lease); {}",
+                        "{when}, the app would lose up to {lost} of writes (the copy's age, and \
+                         the minute a cut-off node may write on under its lease); {}",
                         standby.describe()
                     )],
                     format!(
                         "check that {} is up and reachable from the app's node; `relish \
                          timeline {}` and its node's log (`relish logs` on it, lines starting \
-                         `standby:`) say why the copies stopped",
+                         `standby:`) say why the copies stopped{silence}",
                         standby.node.as_deref().unwrap_or("the standby node"),
                         app.app
                     ),
@@ -8414,7 +8555,242 @@ pub(super) mod tests {
             new_volume: None,
             withheld: None,
             failover_stuck: None,
+            home_silent_secs: None,
+            whole_copy: age.map(|secs| crate::standby::evidence::WholeCopy {
+                node: "node-2".to_string(),
+                may_lose_secs: secs + 60,
+            }),
+            no_failover: None,
         }
+    }
+
+    /// `db` on node-3, which is dead, and two nodes that are up, node-2 its
+    /// standby. Everything of the app's that could advise retiring node-3
+    /// does: it waits for its volume and holds a rollout up.
+    fn a_dead_home(standby: Option<crate::standby::evidence::StandbyEvidence>) -> WtfInputs {
+        let mut inputs = db_with(|db| {
+            db.placed = BTreeMap::from([("node-3".to_string(), 1)]);
+            db.running = BTreeMap::new();
+            db.unanswered = vec!["node-3".to_string()];
+            db.volume_home_away = Some("node-3".to_string());
+            db.rollout_waiting_on = vec![crate::cluster::rollout::RolloutWait {
+                node: "node-3".to_string(),
+                rollout: 3,
+                granted_at_unix_ms: 1_000,
+                reason: Default::default(),
+                os_rollout: None,
+            }];
+            db.standby = standby;
+        });
+        inputs.cluster.nodes = inputs_with_an_app_on_a_dead_node(None).cluster.nodes;
+        inputs
+    }
+
+    /// Every finding's suggestion, by id.
+    fn suggestions(report: &WtfReport) -> BTreeMap<&str, &str> {
+        report
+            .critical
+            .iter()
+            .chain(&report.warnings)
+            .map(|finding| (finding.id.as_str(), finding.suggestion.as_str()))
+            .collect()
+    }
+
+    const FAILOVER: &str = "`relish volumes failover db -n default --yes`";
+    const RETIRE: &str = "`relish decommission-node node-3 --workloads-stopped --reason <why>`";
+    /// The findings that advise retiring a dead node.
+    const ON_A_DEAD_HOME: [&str; 3] = ["volume-home-away", "node-dead", "rollout-waiting"];
+
+    fn assert_says_what_retiring_costs(suggestion: &str) {
+        for part in [
+            "starts empty",
+            "by hand, with root on node-2",
+            "don't move the app",
+            "`relish drain --move-volumes`",
+        ] {
+            assert!(suggestion.contains(part), "no {part:?}: {suggestion}");
+        }
+    }
+
+    /// An app whose node died while its standby holds a good copy the
+    /// leader won't use by itself was told, in four findings, to retire the
+    /// node, which starts it empty. Each names the failover first, and then
+    /// what retiring the node costs.
+    #[test]
+    fn a_dead_home_with_a_good_copy_is_failed_over_before_it_is_retired() {
+        // What the leader said of a copy 2m 38s old at its node's last
+        // word, minutes later (a power cut, `max_loss = "3m"`).
+        let mut evidence = standby(crate::standby::StandbyState::Stale, Some(158));
+        evidence.max_loss_secs = 180;
+        evidence.home_silent_secs = Some(198);
+        evidence.withheld = Some(
+            "its copy was 2m 38s old when its node was last heard from (or this leader took \
+             over), and the node may have gone on writing for 1m more under its writer lease: up \
+             to 3m 39s of writes, past its max_loss of 3m"
+                .to_string(),
+        );
+        evidence.whole_copy.as_mut().unwrap().may_lose_secs = 219;
+        let mut inputs = a_dead_home(Some(evidence));
+        let report = diagnose(&inputs);
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            let suggestion = advice[id];
+            let failover = suggestion.find(FAILOVER).expect(suggestion);
+            let retire = suggestion.find(RETIRE).expect(suggestion);
+            assert!(failover < retire, "{id}: {suggestion}");
+            assert!(suggestion.contains("lose up to 3m 39s"), "{suggestion}");
+            assert_says_what_retiring_costs(suggestion);
+        }
+        assert!(advice["failover-withheld"].contains(FAILOVER));
+        // One age and one sum, in every finding.
+        let stale = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-stale")
+            .unwrap();
+        let text = format!("{} {}", stale.title, stale.details[0]);
+        assert!(
+            text.contains("2m 38s old when its node was last heard from"),
+            "{text}"
+        );
+        assert!(text.contains("up to 3m 39s of writes"), "{text}");
+        assert!(!text.contains("if its node died now"), "{text}");
+
+        // A node gossip only suspects: the app's replica may still run.
+        let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+        db.volume_home_away = None;
+        inputs.applications.replicas = available(vec![db]);
+        let report = diagnose(&inputs);
+        let suggestion = suggestions(&report)["replicas-unknown"];
+        let failover = suggestion.find(FAILOVER).expect(suggestion);
+        let retire = suggestion.find("`relish decommission-node");
+        assert!(failover < retire.expect(suggestion), "{suggestion}");
+        assert_says_what_retiring_costs(suggestion);
+    }
+
+    /// With nothing holding the leader back, it fails the app over by
+    /// itself: there's nothing to do, and retiring the node meanwhile would
+    /// start the app empty.
+    #[test]
+    fn a_dead_home_the_leader_will_fail_over_needs_nothing_done() {
+        let report = diagnose(&a_dead_home(Some(standby(
+            crate::standby::StandbyState::Current,
+            Some(60),
+        ))));
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            let suggestion = advice[id];
+            let wait = suggestion.find("nothing to do for app db/default");
+            assert!(wait.is_some(), "{id}: {suggestion}");
+            assert!(
+                suggestion
+                    .find("relish decommission-node")
+                    .is_none_or(|at| Some(at) > wait),
+                "{id}: {suggestion}"
+            );
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{suggestion}"
+            );
+        }
+    }
+
+    /// A standby with no copy a failover can use says so, and the advice
+    /// stays what it is for an app without one.
+    #[test]
+    fn a_dead_home_without_a_usable_copy_says_so_and_keeps_the_advice() {
+        let seeding = standby(crate::standby::StandbyState::Seeding, None);
+        let report = diagnose(&a_dead_home(Some(seeding)));
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            let suggestion = advice[id];
+            assert!(
+                suggestion.contains("has a standby, but no copy to start from"),
+                "{suggestion}"
+            );
+            assert!(suggestion.contains(RETIRE), "{suggestion}");
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{suggestion}"
+            );
+            assert!(!suggestion.contains("with root on"), "{suggestion}");
+        }
+
+        // A copy that's there, on a node that can't take the app: no
+        // finding offers the failover the leader would refuse.
+        let mut unfenced = standby(crate::standby::StandbyState::Current, Some(60));
+        let why = "node-2 can't stop the app if its workload owner dies";
+        unfenced.withheld = Some(why.to_string());
+        unfenced.no_failover = Some(why.to_string());
+        let report = diagnose(&a_dead_home(Some(unfenced)));
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            assert!(advice[id].contains(why), "{}", advice[id]);
+            assert!(advice[id].contains(RETIRE), "{}", advice[id]);
+            assert_says_what_retiring_costs(advice[id]);
+        }
+        for (id, suggestion) in advice {
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{id}: {suggestion}"
+            );
+        }
+    }
+
+    /// Without a standby nothing changes.
+    #[test]
+    fn a_dead_home_without_a_standby_keeps_todays_advice() {
+        let report = diagnose(&a_dead_home(None));
+        let advice = suggestions(&report);
+        assert_eq!(
+            advice["volume-home-away"],
+            format!(
+                "bring node-3 back (start bun, or the machine) and the app starts there with its \
+                 data; if node-3 is gone for good, {RETIRE} writes its volume off and lets the \
+                 app start on another node with an empty volume"
+            )
+        );
+        assert_eq!(
+            advice["node-dead"],
+            format!(
+                "node node-3 is Dead; if it is gone for good, retire it with {RETIRE}; if not, \
+                 check the host"
+            )
+        );
+        assert_eq!(
+            advice["rollout-waiting"],
+            format!(
+                "bring node-3 back (start bun, or the machine) and the rollout carries on; if \
+                 node-3 is gone for good, {RETIRE} retires it, its replicas move and the step ends"
+            )
+        );
+        for suggestion in advice.values() {
+            assert!(!suggestion.contains("standby"), "{suggestion}");
+        }
+    }
+
+    /// A node several standby-protected apps lived on names each way out,
+    /// then the cost of retiring it once.
+    #[test]
+    fn a_dead_node_names_the_failover_of_each_app_it_held() {
+        let mut evidence = standby(crate::standby::StandbyState::Current, Some(60));
+        evidence.withheld = Some("the app says failover = \"manual\"".to_string());
+        let mut inputs = a_dead_home(Some(evidence));
+        let db = inputs.applications.replicas.value().unwrap()[0].clone();
+        let apps = ["db", "orders", "users", "wiki", "zoo"].map(|name| ReplicaObservation {
+            app: name.to_string(),
+            ..db.clone()
+        });
+        inputs.applications.replicas = available(apps.to_vec());
+        let report = diagnose(&inputs);
+        let suggestion = suggestions(&report)["node-dead"];
+        for name in ["db", "orders", "users"] {
+            let command = format!("relish volumes failover {name} -n default --yes");
+            assert!(suggestion.contains(&command), "{suggestion}");
+        }
+        assert!(suggestion.contains("2 more apps"), "{suggestion}");
+        assert!(!suggestion.contains("failover wiki"), "{suggestion}");
+        assert_eq!(suggestion.matches("with root on").count(), 1);
     }
 
     /// Review of #3292: a failover that needs recovery names its move and
@@ -8609,6 +8985,19 @@ pub(super) mod tests {
                 .all(|finding| finding.id != "standby-stale")
         );
         assert_eq!(finding.details.len(), 1, "{:?}", finding.details);
+        // A later move of the app, a drain's included, deletes the copy.
+        for part in [
+            "with root on node-2",
+            "don't move the app",
+            "`relish drain --move-volumes`",
+        ] {
+            assert!(finding.suggestion.contains(part), "{}", finding.suggestion);
+        }
+        assert!(
+            !finding.suggestion.contains("is kept until"),
+            "{}",
+            finding.suggestion
+        );
 
         // Review of #3288: the node holding the copy is down as well.
         let mut inputs = db_with(|db| {

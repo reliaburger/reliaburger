@@ -314,7 +314,8 @@ A node that left the cluster in the middle of a rollout step keeps the step,
 and with it part of the rollout's budget, so the rest of the rollout waits.
 `wtf` reports it as a `rollout-waiting` warning naming the node: bring it
 back, or retire it with `relish decommission-node` so its replicas move and
-the step ends.
+the step ends. An app with a `[standby]` starts empty then, so the warning
+names its failover first.
 
 An instance whose binary isn't on its node, or isn't executable, is `failed`
 with the reason, such as `binary not found: /usr/local/bin/ghost-server`.
@@ -814,15 +815,15 @@ means, the numbers that decide it and the line of code that does (see
 | `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
 | `sidecar-down` | warning | An app runs, but a sidecar beside it is down short of a crash loop: `not-ready` (failing its own health check), or in backoff or restarting after fewer than 3 restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
-| `standby-stale` | warning | An app's standby copy is late: too old for the app to fail over by itself within its `max_loss`, or soon to be |
+| `standby-stale` | warning | An app's standby copy is late: too old for the app to fail over by itself within its `max_loss`, or soon to be. While the app's node is silent, the age is the one the copy had when the node was last heard from, as the leader counts it |
 | `standby-lost` | warning | An app has `[standby]`, but no node holds its copy |
 | `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
-| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one |
+| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one, until the app next moves ([take it out first](images-and-volumes#standby-copies)) |
 | `failover-needs-recovery` | warning | An app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it |
 | `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node, or a standby node that can't fence it or whose reports to the leader are overdue) |
 | `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
 | `volume-held-after-recovery` | critical | After a council recovery, a volume app isn't started on a home that doesn't hold its volume: `relish stop` it, then restore and apply it, or apply it to start it empty |
-| `volume-home-away` | critical | An app waits for the node holding its volume |
+| `volume-home-away` | critical | An app waits for the node holding its volume. With a usable standby copy, the suggestion is `relish volumes failover`, or to wait for the leader to fail the app over by itself; writing the node off starts the app empty |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
 | `under-replicated` | warning | An app runs fewer replicas than it wants; names the move when a cold move is carrying the missing replicas |

@@ -1524,6 +1524,52 @@ a cut that leaves out a volume the last whole one has is refused outright,
 unless the app no longer declares it: a cut that's missing half a database
 isn't a copy of it.
 
+### Advice is code too
+
+Everything above keeps a good copy. Then a power-cut test pulled the plug on
+an app's node, and `relish wtf` told us to throw the copy away. The standby
+held data under three minutes old, and the top finding said to write the node
+off, which "lets the app start on another node with an empty volume". The
+right command was there too, in a warning two findings further down
+([#3452](https://github.com/reliaburger/reliaburger/issues/3452)).
+
+Four findings gave that advice, each written before standbys existed, and each
+fine on its own. So we didn't fix four sentences. The words now come from one
+module, `standby/advice.rs`, whose main function returns an enum:
+
+```rust
+pub enum WayOut {
+    /// The leader fails it over by itself: wait.
+    ByItself(String),
+    /// A person can fail it over.
+    ByHand(String),
+    /// Nothing can be failed over now; the words say why.
+    None(String),
+}
+```
+
+Each variant carries its own sentence, and a finding that `match`es on it has
+to say what it does in all three cases, or it doesn't compile. In C or Go
+you'd return a string and a flag, and trust every caller to read the flag.
+
+Which variant it is isn't decided there. The leader already knows whether it
+will fail the app over, and the council already knows whether it would accept
+a failover by hand, so the evidence carries both answers (`withheld` and
+`no_failover`, from `failover::withheld_all` and `failover::manual`). A second
+rule in the CLI would have been shorter, and wrong the first time either
+changed.
+
+The same run showed two sums for one copy: one finding said the failover
+would lose 3m 39s, another 6m 56s. A node that's off writes nothing, so a
+copy's age stops mattering when the node was last heard from. The leader
+counted that way and `standby-stale` counted to now. The evidence now carries
+the leader's age and the leader's sum, and every line prints those.
+
+One gap is left. The hold on the old copy, `new_volume_elsewhere`, is worked
+out from the epoch each time and stored nowhere, so the app's next move
+ends it, and the copy goes. Until that's fixed, the advice says so: take
+the files out before you move the app.
+
 ### What the tests check
 
 - `a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok` and

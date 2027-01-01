@@ -483,6 +483,12 @@ pub fn loss_bound_ms(taken_unix_ms: u64, heard_unix_ms: u64) -> u64 {
         .saturating_sub(taken_unix_ms)
 }
 
+/// [`loss_bound_ms`] in whole seconds, rounded up, as every line that shows
+/// it says it.
+pub fn loss_bound_secs(taken_unix_ms: u64, heard_unix_ms: u64) -> u64 {
+    loss_bound_ms(taken_unix_ms, heard_unix_ms).div_ceil(1000)
+}
+
 /// Whether the leader may fail an app over by itself onto that cut: only
 /// when all it may lose ([`loss_bound_ms`]) is inside its `max_loss`. An
 /// operator may fail over past it.
@@ -660,7 +666,7 @@ impl std::fmt::Display for Withheld {
                  lease: up to {} of writes, past its max_loss of {}",
                 secs(*age_ms),
                 secs(loss_bound_ms(0, 0)),
-                secs(loss_bound_ms(0, *age_ms).saturating_add(999)),
+                super::evidence::short_duration(loss_bound_secs(0, *age_ms)),
                 secs(*max_loss_ms)
             ),
             Withheld::HomeCordoned(node) => write!(

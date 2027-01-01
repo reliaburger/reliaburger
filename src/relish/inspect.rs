@@ -456,7 +456,13 @@ pub fn render(inspection: &Inspection) -> String {
                     // Review of #3292: say when the leader wouldn't fail
                     // the app over by itself, and a failover that's stuck.
                     if let Some(why) = &standby.withheld {
-                        let _ = writeln!(out, "  Failover:  by hand only now: {why}");
+                        let _ = match &standby.no_failover {
+                            None => writeln!(out, "  Failover:  by hand only now: {why}"),
+                            Some(refused) => writeln!(
+                                out,
+                                "  Failover:  not now, by itself or by hand: {refused}"
+                            ),
+                        };
                     }
                     if let Some(stuck) = &standby.failover_stuck {
                         let _ = writeln!(
@@ -1212,6 +1218,9 @@ mod tests {
                     new_volume: None,
                     withheld: None,
                     failover_stuck: None,
+                    home_silent_secs: None,
+                    whole_copy: None,
+                    no_failover: None,
                 }),
                 ..desired(1, &[("node-1", 1)])
             }]),
