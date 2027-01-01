@@ -532,6 +532,11 @@ fn retain_named<Name: serde::de::DeserializeOwned>(
 /// Drop each key of a JSON object that `shape` doesn't write. `shape` is
 /// the type's own default value, so the list of fields can't drift from
 /// the struct.
+///
+/// That holds only while the default value writes every field. One given
+/// `skip_serializing_if` would stop being known here and be dropped as
+/// unread; `every_field_this_binary_knows_survives_the_set_aside` fails if
+/// that happens.
 fn retain_fields_of<Shape: Serialize>(
     object: &mut serde_json::Value,
     shape: &Shape,
@@ -1859,6 +1864,49 @@ mod tests {
         assert!(written.get("unread").is_none(), "{written}");
         let (_, unread) = accepted(collected);
         assert!(unread.is_empty());
+    }
+
+    /// `retain_fields_of` learns a struct's fields from what its default
+    /// value serialises to. A field that serialisation leaves out (one
+    /// given `skip_serializing_if`, say) would stop being known: a peer's
+    /// value for it would be set aside as "unread" and vanish from the
+    /// report. So both structs are written here with every field named and
+    /// no `..Default::default()`: a new field doesn't compile until it's
+    /// added, and then it has to come through the set-aside untouched.
+    #[test]
+    fn every_field_this_binary_knows_survives_the_set_aside() {
+        use crate::testkit::safety::{ClusterSafetyClass, ClusterTestPolicy, OperationPermission};
+
+        let endpoints = ServiceEndpoints {
+            registry: Some("https://10.0.0.1:5050".to_string()),
+            ingress_http: Some("http://10.0.0.1:80".to_string()),
+            ingress_https: Some("https://10.0.0.1:443".to_string()),
+        };
+        let policy = ClusterTestPolicy {
+            safety_class: ClusterSafetyClass::Development,
+            allowed_operations: [OperationPermission::InjectWorkloadFaults].into(),
+            allow_protected_mutation: true,
+            max_lease_seconds: 120,
+            max_node_pressure_cpu_percent: 40,
+            max_node_pressure_memory_percent: 50,
+            external_probe_allowlist: vec!["example.com:443".to_string()],
+        };
+        let mut document = serde_json::json!({
+            "service_endpoints": endpoints,
+            "test_policy": policy,
+        });
+        let before = document.clone();
+
+        let unread = set_aside_what_this_binary_cannot_name(&mut document);
+
+        assert_eq!(unread, Vec::<String>::new());
+        assert_eq!(document, before);
+        let read: ServiceEndpoints =
+            serde_json::from_value(document["service_endpoints"].clone()).unwrap();
+        assert_eq!(read, endpoints);
+        let read: ClusterTestPolicy =
+            serde_json::from_value(document["test_policy"].clone()).unwrap();
+        assert_eq!(read, policy);
     }
 
     #[tokio::test]
