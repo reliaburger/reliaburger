@@ -2547,6 +2547,8 @@ The other trap was the leader waking itself. Every pass may write to Raft: place
 
 We also nearly let a question swallow the answer. `relish` can ask the same loop for a forecast ("would this fit?"), and that runs a pass too, one that stops before it places anything. Our first version marked all news as handled whenever a pass began. A forecast that came in right behind a new spec would have put that spec back on the tick. No test caught it; reading the loop again from top to bottom did, and now there's a test.
 
+Our tests for all this were green while the thing didn't work. They wrote an app spec straight to the council and watched the leader wake. But `relish apply` never writes a bare spec. It wraps it in a *fence*, an entry that says "apply this only if the policies are still the ones I checked", and GitOps and `relish scale` have wrappers of their own. The list of what wakes the leader named the spec and not the wrappers, so a real apply still waited for the tick. A reviewer saw it. The lesson isn't about fences: a test that enters below the door your users come in by can't tell you whether the door opens. The test of the whole loop goes through the API now.
+
 ### What's left
 
 An edit still doesn't get faster by everything those waits used to cost, because they overlap. Get the report there early and have the leader act on it at once, and the edit waits for the node's next placement poll, which comes every two seconds too. The leader's tick and that poll had been running in step, so for a part of each edit we've only swapped one wait for the other. That poll is what an edit waits for most now.

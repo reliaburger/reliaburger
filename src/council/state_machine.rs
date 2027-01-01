@@ -5150,18 +5150,42 @@ impl CouncilStateMachine {
 // ---------------------------------------------------------------------------
 
 /// Whether `request` is one an operator, GitOps or a controller writes app
-/// specs with. One missing here costs only time: the leader takes its specs
-/// on its next tick. `JobApplyCommit` is left out on purpose, because most
-/// of them carry only jobs, which the loop doesn't place. Nothing the
-/// leader's own loop writes may be here, or the loop would wake itself.
+/// specs with, inside whatever fences it came in: the API and GitOps never
+/// write a bare `AppSpec`. One missing here costs only time: the leader
+/// takes its specs on its next tick. `JobApplyCommit` is left out on
+/// purpose, because most of them carry only jobs, which the loop doesn't
+/// place. Nothing the leader's own loop writes may be here, or the loop
+/// would wake itself.
+///
+/// Unlike [`fenced_spec_write`], which says what a revision fence may carry,
+/// this looks through every wrapper.
 fn writes_app_specs(request: &RaftRequest) -> bool {
-    matches!(
-        request,
+    match request {
         RaftRequest::AppSpec { .. }
-            | RaftRequest::TestLeaseAppSpec { .. }
-            | RaftRequest::ProposalApply { .. }
-            | RaftRequest::ProposalUndo { .. }
-    )
+        | RaftRequest::TestLeaseAppSpec { .. }
+        | RaftRequest::ProposalApply { .. }
+        | RaftRequest::ProposalUndo { .. } => true,
+        RaftRequest::PolicyFenced { change, .. }
+        | RaftRequest::LeaseFenced { change, .. }
+        | RaftRequest::RevisionFenced { change, .. }
+        | RaftRequest::GitOpsWrite { change, .. } => writes_app_specs(change),
+        _ => false,
+    }
+}
+
+/// Whether `response`, to a request that writes app specs, says it did. A
+/// list of the ways to succeed, because there are many ways not to: refused,
+/// or a policy, a lease or the spec itself moved on since it was checked.
+fn spec_write_landed(response: Option<&CouncilResponse>) -> bool {
+    use crate::proposal::ProposalOutcome;
+    match response {
+        None | Some(CouncilResponse::Ok | CouncilResponse::Applied { .. }) => true,
+        Some(CouncilResponse::Proposal(outcome)) => matches!(
+            outcome.as_ref(),
+            ProposalOutcome::Applied { .. } | ProposalOutcome::Undone { .. }
+        ),
+        _ => false,
+    }
 }
 
 impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
@@ -5203,9 +5227,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
                 }
                 EntryPayload::Normal(request) => {
                     let response = guard.apply_request_at(&request, position);
-                    if writes_app_specs(&request)
-                        && !matches!(response, Some(CouncilResponse::Refused { .. }))
-                    {
+                    if writes_app_specs(&request) && spec_write_landed(response.as_ref()) {
                         app_specs += 1;
                     }
                     responses.push(response.unwrap_or(CouncilResponse::Applied {
@@ -18166,47 +18188,179 @@ mod tests {
         assert_eq!(back.moves, inner.state.moves);
     }
 
-    /// #3374: the leader's loop runs early for a new spec, and only for
-    /// that. Its own writes would otherwise wake it for ever.
-    #[tokio::test]
-    async fn only_an_applied_app_spec_announces_one() {
-        let mut machine = CouncilStateMachine::new();
-        let updates = machine.app_spec_updates();
-        let app = AppId::new("web", "default");
-        let mut index = 0;
-        let mut announced = async |request: RaftRequest| {
-            let before = *updates.borrow();
-            index += 1;
-            machine
+    /// Applies requests one by one, and says which announced an app spec
+    /// to the leader's loop (#3374).
+    struct Announcements {
+        machine: CouncilStateMachine,
+        updates: tokio::sync::watch::Receiver<u64>,
+        index: u64,
+    }
+
+    impl Announcements {
+        fn new() -> Self {
+            let machine = CouncilStateMachine::new();
+            let updates = machine.app_spec_updates();
+            Self {
+                machine,
+                updates,
+                index: 0,
+            }
+        }
+
+        async fn apply(&mut self, request: RaftRequest) -> (bool, CouncilResponse) {
+            let before = *self.updates.borrow();
+            self.index += 1;
+            let mut responses = self
+                .machine
                 .apply([openraft::Entry {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), self.index),
                     payload: EntryPayload::Normal(request),
                 }])
                 .await
                 .unwrap();
-            *updates.borrow() != before
-        };
-        let spec = |image: &str| RaftRequest::AppSpec {
-            app_id: app.clone(),
+            (*self.updates.borrow() != before, responses.remove(0))
+        }
+    }
+
+    fn web() -> AppId {
+        AppId::new("web", "default")
+    }
+
+    fn spec_write(image: &str) -> RaftRequest {
+        RaftRequest::AppSpec {
+            app_id: web(),
             spec: web_spec(image),
+        }
+    }
+
+    fn policy_fenced(generation: u64, change: RaftRequest) -> RaftRequest {
+        RaftRequest::PolicyFenced {
+            generation,
+            change: Box::new(change),
+            declared: None,
+        }
+    }
+
+    fn lease_fenced(lease_generation: u64, change: RaftRequest) -> RaftRequest {
+        RaftRequest::LeaseFenced {
+            lease_generation,
+            change: Box::new(change),
+        }
+    }
+
+    /// What `relish apply`, `relish scale`, `relish set env` and GitOps
+    /// write: a spec inside one fence or several.
+    #[tokio::test]
+    async fn a_spec_announces_itself_through_every_fence_around_it() {
+        let git = |term| RaftRequest::GitOpsWrite {
+            term,
+            change: Box::new(spec_write("web:v1")),
         };
-        assert!(announced(spec("web:v1")).await);
-        assert!(announced(spec("web:v2")).await);
-        assert!(!announced(RaftRequest::Noop).await);
-        assert!(
-            !announced(RaftRequest::SchedulingDecisions {
+        for (what, request) in [
+            ("bare", spec_write("web:v1")),
+            ("policy", policy_fenced(0, spec_write("web:v1"))),
+            ("lease", lease_fenced(0, spec_write("web:v1"))),
+            (
+                "lease, policy",
+                lease_fenced(0, policy_fenced(0, spec_write("web:v1"))),
+            ),
+            ("gitops", git(1)),
+            ("policy, gitops", policy_fenced(0, git(1))),
+        ] {
+            let (announced, response) = Announcements::new().apply(request).await;
+            assert!(
+                matches!(response, CouncilResponse::Applied { .. }),
+                "{what}: {response:?}"
+            );
+            assert!(announced, "{what}");
+        }
+
+        // A revision fence needs a stored spec to be built from.
+        for nested in [false, true] {
+            let mut council = Announcements::new();
+            council.apply(spec_write("web:v1")).await;
+            let revision = council
+                .machine
+                .read_desired(|desired| {
+                    crate::proposal::revision::current_revision(desired, &web())
+                })
+                .await;
+            let change = if nested {
+                lease_fenced(0, policy_fenced(0, spec_write("web:v2")))
+            } else {
+                spec_write("web:v2")
+            };
+            let fenced = RaftRequest::RevisionFenced {
+                app_id: web(),
+                revision,
+                change: Box::new(change),
+            };
+            let (announced, response) = council.apply(fenced.clone()).await;
+            assert!(
+                matches!(response, CouncilResponse::Applied { .. }),
+                "{response:?}"
+            );
+            assert!(announced, "nested: {nested}");
+
+            // The same entry again: the revision has moved on.
+            let (announced, response) = council.apply(fenced).await;
+            assert!(
+                matches!(response, CouncilResponse::RevisionMoved),
+                "{response:?}"
+            );
+            assert!(!announced, "nested: {nested}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spec_write_that_changed_nothing_announces_nothing() {
+        let stale_term = RaftRequest::GitOpsWrite {
+            term: 7,
+            change: Box::new(spec_write("web:v1")),
+        };
+        for request in [
+            policy_fenced(3, spec_write("web:v1")),
+            lease_fenced(3, spec_write("web:v1")),
+            lease_fenced(0, policy_fenced(3, spec_write("web:v1"))),
+            stale_term.clone(),
+            policy_fenced(0, stale_term),
+        ] {
+            let (announced, response) = Announcements::new().apply(request).await;
+            assert!(
+                matches!(
+                    response,
+                    CouncilResponse::PolicyGenerationMoved { .. }
+                        | CouncilResponse::LeaseGenerationMoved { .. }
+                        | CouncilResponse::Refused { .. }
+                ),
+                "{response:?}"
+            );
+            assert!(!announced, "{response:?}");
+        }
+    }
+
+    /// The loop's own writes would wake it for ever, and a fence can carry
+    /// more than a spec.
+    #[tokio::test]
+    async fn a_write_without_a_spec_announces_nothing() {
+        let mut council = Announcements::new();
+        council.apply(spec_write("web:v1")).await;
+        for request in [
+            RaftRequest::Noop,
+            RaftRequest::SchedulingDecisions {
                 expected_log_id: None,
                 decisions: Vec::new(),
-            })
-            .await
-        );
-        // Most of these carry only jobs, so they wait for the tick.
-        assert!(
-            !announced(RaftRequest::JobApplyCommit {
+            },
+            // Most of these carry only jobs, so they wait for the tick.
+            RaftRequest::JobApplyCommit {
                 operation_id: "none".to_string(),
                 now_epoch_secs: 1,
-            })
-            .await
-        );
+            },
+            lease_fenced(0, RaftRequest::AppStop { app_id: web() }),
+            lease_fenced(0, RaftRequest::AppDelete { app_id: web() }),
+        ] {
+            let (announced, response) = council.apply(request).await;
+            assert!(!announced, "{response:?}");
+        }
     }
 }

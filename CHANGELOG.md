@@ -26,7 +26,7 @@ Not released yet: this is what the train carries.
 ### Changed
 
 - A node tells the leader at once when an app starts serving, runs into trouble or finishes a deploy, instead of at its next five-second report. The timer stays as the fallback, and early reports are limited per node and for the whole cluster ([#3374](https://github.com/reliaburger/reliaburger/issues/3374)).
-- The leader acts on a new app spec, and on a report with news in it, when it arrives, instead of at its next two-second tick. The tick stays as the fallback ([#3374](https://github.com/reliaburger/reliaburger/issues/3374)).
+- The leader acts on a new app spec, and on a report with news in it, when it arrives, instead of at its next two-second tick. The tick stays as the fallback, and an apply that carries jobs still waits for it ([#3374](https://github.com/reliaburger/reliaburger/issues/3374)).
 
 ### Fixed
 

@@ -389,7 +389,8 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
 /// #3374: the leader acts on a new spec, and on a report with news, when
 /// they arrive. Each round needs one pass for the spec, which fits nowhere
 /// yet, and one for the report that makes room. On the tick alone that's
-/// two ticks of two seconds a round.
+/// two ticks of two seconds a round, and with only one of them working,
+/// one.
 #[tokio::test]
 async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick() {
     use reliaburger::cluster::orchestrate::spawn_leader_scheduler;
@@ -489,6 +490,7 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
         shutdown.clone(),
     );
 
+    let router = crate::rollout_failed::api_router(&council);
     // A hang guard; the time is checked below. Round 0 only sees the
     // leader past its learning period.
     let took = tokio::time::timeout(Duration::from_secs(60), async {
@@ -498,13 +500,12 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
                 began = tokio::time::Instant::now();
             }
             let app = reliaburger::meat::AppId::new(format!("web-{round}"), "default");
-            council
-                .write(RaftRequest::AppSpec {
-                    app_id: app.clone(),
-                    spec: Box::new(toml::from_str("image = 'example:v1'\ncpu = '900m'").unwrap()),
-                })
-                .await
-                .unwrap();
+            // Through the API: what it commits isn't a bare app spec.
+            crate::rollout_failed::apply(
+                &router,
+                &format!("[app.web-{round}]\nimage = 'example:v1'\ncpu = '900m'\n"),
+            )
+            .await;
             if round > 0 {
                 while !council
                     .desired_state()
@@ -538,7 +539,7 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
     council.shutdown().await.unwrap();
     let took = took.expect("an app was never placed");
     assert!(
-        took < Duration::from_secs(2 * ROUNDS),
+        took < Duration::from_secs(ROUNDS),
         "{ROUNDS} rounds took {took:?}: the leader waited for its tick"
     );
 }
