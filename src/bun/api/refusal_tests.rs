@@ -487,6 +487,15 @@ enum ExceptionReason {
     RefusedByOwnership,
 }
 
+/// The council sections a known gap's call is known to write. A gap not
+/// named here may change nothing.
+fn known_gap_may_change(issue: &str) -> &'static [&'static str] {
+    match issue {
+        "#3465" => &["test_leases", "last_applied_log"],
+        _ => &[],
+    }
+}
+
 /// The combinations whose status can't be asserted, each with its reason.
 /// `None` for the caller means every caller the row's handler would
 /// otherwise refuse with a 403. An entry for a row the matrix no longer has, or one
@@ -2270,15 +2279,16 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
                 cluster.send_whole(&call, &cluster.credentials[&kind]).await;
             let after = cluster.snapshot().await;
             *ran.entry(kind).or_default() += 1;
-            let allowed: &[&str] = match expected {
-                Expectation::MayPropose => &["proposals", "agent_leases", "last_applied_log"],
+            // What this call may change: an agent's own bookkeeping, or
+            // what a known gap is known to write. Everything else is
+            // compared as for every other caller.
+            let allowed: &[&str] = match (expected, exception.map(|index| EXCEPTIONS[index].3)) {
+                (_, Some(ExceptionReason::KnownGap(issue))) => known_gap_may_change(issue),
+                (Expectation::MayPropose, _) => &["proposals", "agent_leases", "last_applied_log"],
                 _ => &[],
             };
-            // A known gap may be one where the call goes through.
-            let known_gap = exception
-                .is_some_and(|index| matches!(EXCEPTIONS[index].3, ExceptionReason::KnownGap(_)));
             let changed = after.changes_since(&before, allowed);
-            if !changed.is_empty() && !known_gap {
+            if !changed.is_empty() {
                 failures.push(format!(
                     "{} as {kind:?}: {status}, and it changed {changed:?}",
                     row(route)

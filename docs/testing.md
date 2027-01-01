@@ -1370,7 +1370,8 @@ and the test fails until the row has what it needs:
 - **`AGENT_MAY_CALL`** only if an agent's token is meant to use the row.
 - **`EXCEPTIONS`** as the last resort, when a combination can't be asserted.
   Each entry names the row, the caller and the reason. The call is still made
-  and the cluster still compared.
+  and the cluster still compared; a `KnownGap` may change only the sections
+  `known_gap_may_change` lists for its issue.
 
 Every table is checked against the matrix: an entry for a row that no longer
 exists fails, and so does an exception that is never used, or one whose call
