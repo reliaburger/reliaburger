@@ -302,6 +302,7 @@ pub struct SkippedOccurrence {
 /// Why a claimed occurrence didn't run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum SkipReason {
     /// Every active-run slot, reserved headroom included, was taken.
     Capacity,
@@ -341,6 +342,7 @@ pub struct RunRecord {
 
 /// Deterministic job-definition and run transaction carried by the array store.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum JobWrite {
     /// Atomically update a reusable definition and optionally create a manual/hook run.
     Put {

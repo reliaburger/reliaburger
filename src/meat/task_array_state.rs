@@ -88,6 +88,7 @@ impl TaskArrayStatus {
 /// attempt's outcome. A fixed set of counters, never a per-task log, so a
 /// recovered retry keeps its cause without per-success storage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetryCauses {
     /// The command exited non-zero.
     pub exit_code: u64,
@@ -134,6 +135,7 @@ impl RetryCauses {
 /// What a node reports when it has finished one chunk. Every task in the
 /// chunk is accounted for exactly once: succeeded, failed or not run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChunkResult {
     /// Mergeable final-attempt duration buckets: 1,2,4,...,16384 ms,+Inf.
     pub duration_counts: [u64; 16],
@@ -242,6 +244,7 @@ pub struct TaskArraySummary {
 
 /// The leader's durable view of one task array.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskArrayState {
     /// Count and policy.
     pub spec: TaskArraySpec,

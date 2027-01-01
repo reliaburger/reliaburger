@@ -41,6 +41,7 @@ pub fn is_node_job_lease(lease_id: &str) -> bool {
 /// A resource whose lifecycle belongs to one server-side lease.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(deny_unknown_fields)]
 pub enum LeasedResource {
     /// A declarative or local application.
     App { app_id: AppId },
@@ -55,6 +56,7 @@ pub enum LeasedResource {
 /// Whether a lease accepts new resources or is being reclaimed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
+#[serde(deny_unknown_fields)]
 pub enum TestLeaseState {
     /// The owner may renew the lease and attach resources.
     Active,
@@ -70,6 +72,7 @@ pub enum TestLeaseState {
 
 /// One node that may still own a leased application, including former placements.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeasedPlacement {
     /// Exact application whose runtime resources must retire.
     pub app_id: AppId,
@@ -82,6 +85,7 @@ pub const MAX_LEASED_PLACEMENTS: usize = 65_536;
 
 /// Durable server-owned lifetime for one isolated test namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestLease {
     /// Wire and persistence schema version.
     pub schema_version: u32,

@@ -64,6 +64,7 @@ const MAX_NAME_BYTES: usize = 253;
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum LeaseTarget {
     /// One app.
     App {
@@ -173,6 +174,7 @@ impl std::fmt::Display for LeaseTarget {
 
 /// Who holds a lease: the credential that took it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeaseHolder {
     /// The token's name, for people to read.
     pub name: String,
@@ -183,6 +185,7 @@ pub struct LeaseHolder {
 
 /// One live claim on an app or a namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentLease {
     /// What it's on.
     pub target: LeaseTarget,
@@ -245,6 +248,7 @@ impl AgentLease {
 
 /// What a caller asks for when it takes a lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeaseRequest {
     /// What to lease.
     pub target: LeaseTarget,
@@ -333,6 +337,7 @@ impl From<Result<LeaseGrant, LeaseRefusal>> for LeaseOutcome {
 /// Every agent lease in the cluster, and how many times the set of holders
 /// has changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentLeases {
     /// Leases by [`LeaseTarget::key`]. A lease past its expiry stays until
     /// the reaper's [`AgentLeases::expire`] removes it, but no rule counts

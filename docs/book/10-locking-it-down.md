@@ -519,7 +519,7 @@ Persisting identities and building handshake-true configs is nothing until a rea
 
 The two "refuse to start" rows are the important ones. A node that is told to require mTLS but has no certificate cannot speak the internal transport, so rather than limp along in a half-secured state it stops with the exact command that fixes it. This is the deliberate cost of the restart-after-join model: a joiner enrols (writes its identity to disk), then restarts, and on the second boot the identity is present and the matrix lands on the mTLS row. One extra restart per node, once, in exchange for never running in an ambiguous partial-TLS state.
 
-Wiring it through the runtime is mechanical once the pieces from earlier in the chapter exist. `cluster::runtime::start` builds a `TlsAcceptor` from `build_mtls_server_config` and a `TlsConnector` from `build_mtls_client_config`, both sharing one `CrlHandle`. The acceptor goes to `serve_raft_rpc`; the connector goes to the network factory via `new_tls`. The frame read/write functions became generic over `AsyncRead + AsyncWrite` so the exact same code serves a plain `TcpStream` or a `tokio_rustls` stream — the only fork is one `match` on whether TLS is configured. And the `CrlHandle` is handed back to `bun`, whose existing token-refresh ticker now also copies the latest CRL from Raft into it every five seconds, so a `RevokeCertificate` takes effect on a peer's next handshake without anyone restarting anything.
+Wiring it through the runtime is mechanical once the pieces from earlier in the chapter exist. `cluster::runtime::start` builds a `TlsAcceptor` from `build_mtls_server_config` and a `TlsConnector` from `build_mtls_client_config`, both sharing one `CrlHandle`. The acceptor goes to `serve_raft_rpc`; the connector goes to the network factory via `new_tls`. The frame read/write functions became generic over `AsyncRead + AsyncWrite` so the exact same code serves a plain `TcpStream` or a `tokio_rustls` stream — the only fork is one `match` on whether TLS is configured. And the `CrlHandle` is handed back to `bun`, whose existing token-refresh ticker now also copies the latest CRL from Raft into it every five seconds, so a change to the CRL takes effect on a peer's next handshake without anyone restarting anything.
 
 The reporting transport is the second internal listener, and because it was built to the same shape as the Raft transport, extending it is almost copy-paste: `TcpReportingTransport::bind_tls` takes the same optional acceptor and connector, its accept loop and framing became generic over the stream type exactly as the Raft codec did, and `cluster::runtime` hands it the identical acceptor and connector it built for Raft. One `CrlHandle`, one identity, three listeners all revoking in lockstep. The lesson worth keeping: when two transports share a shape, securing the second is a fraction of the work of securing the first. It pays to make your byte-shovelling code generic over the stream before you have a second stream type, not after.
 
@@ -552,7 +552,7 @@ pub struct DesiredState {
 Six new `RaftRequest` variants handle security state mutations:
 
 - `SecurityStateInit` -- initial bootstrap from the JSON file
-- `CreateJoinToken` / `ConsumeJoinToken` -- join token lifecycle
+- `CreateJoinToken` / `ConsumeJoinToken` -- join token lifecycle (this first `ConsumeJoinToken` only marked a token used; it's `RevokeJoinToken` today, and the name now belongs to the join's atomic entry from [chapter 4](04-trust-no-one.md#one-token-one-certificate))
 - `CreateApiToken` / `RevokeApiToken` -- API token management
 - `AllocateSerial` -- monotonically incrementing certificate serial counter
 
@@ -1637,7 +1637,7 @@ When a new node runs `relish join --token <token> <addr>`, the join handler on t
 
 1. Agent reads SecurityState from the council
 2. Calls `sesame::join::validate_and_issue()` — checks the token hash, verifies it's not expired or consumed, issues a node certificate signed by the Node CA
-3. Writes `ConsumeJoinToken` to Raft to mark the token as used (preventing replay)
+3. Writes the first `ConsumeJoinToken` (today's `RevokeJoinToken`) to Raft to mark the token as used (preventing replay)
 4. Returns the new node's certificate and CA chain
 
 This closes the loop from Phase 4's PKI infrastructure — join tokens now actually work end-to-end.
@@ -1748,7 +1748,7 @@ Decryption is only half the story. Where does the plaintext go next? The agent d
 
 Two things made that a real leak rather than a theoretical one. `tokio::fs::write` creates files with the process umask, which on most hosts means 0644, so any local user could `cat` the file. And nothing ever deleted it. Stop the instance, `relish delete` the app, and the spec stayed in `bundles/<instance>/` indefinitely. Only the rootless path happened to rewrite it 0600, and only because it adds a hook to the spec after the first write.
 
-The fix lives in a small `grill::bundle` module with three functions. `create_private_directory` made the bundle directory 0711 (and tightened one an older release left at 0755): searchable but not listable, because a container with a user namespace remounts its rootfs from inside that namespace and needs to pass through, which 0700 refused with `remount-private …: permission denied` the first time CI ran it. It's 0710 now; we'll see why in a moment. `write_spec` goes through the same `atomic_write_mode` helper the identity code uses: the temporary file gets mode 0600 *before* a single byte lands in it, then a rename swaps it into place, so there is never a moment when a readable copy exists. `remove_spec` deletes `config.json` once runc has deleted the container, along with any temporary a killed writer left behind (it holds the same plaintext).
+The fix lives in a small `grill::bundle` module with three functions. `create_private_directory` made the bundle directory 0711 (and tightened one an older release left at 0755): searchable but not listable, because a container with a user namespace remounts its rootfs from inside that namespace and needs to pass through, which 0700 refused with `remount-private …: permission denied` the first time CI ran it. It's 0710 now; we'll see why in a moment. `write_spec` goes through the same `atomic_write_mode` helper the identity code uses: the temporary file gets mode 0600 *before* a single byte lands in it, then a rename swaps it into place, so there is never a moment when a readable copy exists. `remove_spec` deletes `config.json` once runc has deleted the container, along with any temporary a killed writer left behind (it holds the same plaintext). Later, `relish exec -t` added a second copy: runc sizes a terminal only from a process spec, so a terminal session writes the container's process, environment included, to an `exec-process-*.json` file in the bundle (#3334, Chapter 15). The session deletes it when it ends. A Bun killed mid-session can't, so `remove_spec` sweeps any it finds, and so does adoption, when a restarted Bun takes the running container back: the old Bun's sessions died with it.
 
 ```rust
 tokio::task::spawn_blocking(move || super::super::bundle::remove_spec(&bundle))
@@ -1933,7 +1933,7 @@ One set or the other, never both. The return type is a vector of borrows, `Vec<&
 
 Does re-sealing disturb what the previous section built for runc intents? It changes the ciphertext, not the plaintext, so the launched spec is identical before and after, and a retired intent's scrubbed copy, names only, still matches it. `resealing_keeps_the_launched_spec_and_its_scrubbed_journal_copy` pins exactly that. The stored app spec does change, though, so each app with encrypted values rolls once when its namespace opts in.
 
-**Rotation per namespace.** `relish secret rotate --namespace team-a` and `--finalize --namespace team-a` run the same two-step dance as the cluster key, on that scope only; the state machine already scoped everything by `AgeKeyScope`, which is why it needed no change. Rotating a namespace that never opted in is a `409`, since a rotation can't do the re-seal that opting in does. `relish secret pubkey --namespace team-a` prints the key to encrypt with. The rotate body is now parsed with `#[serde(deny_unknown_fields)]`, because `{"namespcae": "team-a"}` used to parse as an empty request and would have rotated the *cluster* key.
+**Rotation per namespace.** `relish secret rotate --namespace team-a` and `--finalize --namespace team-a` run the same two-step dance as the cluster key, on that scope only; the state machine already scoped everything by `AgeKeyScope`, which is why it needed no change. Rotating a namespace that never opted in is a `409`, since a rotation can't do the re-seal that opting in does. `relish secret pubkey --namespace team-a` prints the key to encrypt with. Because the leader creates the key on its next five-second round, asking in the same second the namespace commits used to get the 404 meant for a namespace that never opted in. A script that threw stderr away sealed a password to an empty key (#3389). The public-key route now answers `503` with the code `secret_key_not_ready` for an opted-in namespace still waiting, and `relish secret pubkey` asks again every second for up to three rounds before it gives up with that error. Only the leader can tell "waiting for its key" from "never opted in", because a follower that hasn't applied the namespace's commit yet knows nothing of the namespace. So a node that has the namespace opted in says "not ready" itself, and one that doesn't asks the leader, with the caller's own token, and relays the answer through the same `relay_bounded_leader_answer` the job routes use, capped at 64 KiB. A node that can't reach a leader, as in an election, answers `503` with the code `leader_unavailable`, and relish waits on that code too. It waits on those two codes only: a standalone node with no council is a 503 as well, and waiting wouldn't help. An empty key from the server is an error too, never an empty line. The rotate body is now parsed with `#[serde(deny_unknown_fields)]`, because `{"namespcae": "team-a"}` used to parse as an empty request and would have rotated the *cluster* key.
 
 Who may rotate? The maintainer's answer was: only an Admin scoped to the whole cluster, for now. An Admin scoped to team-a can't rotate team-a's key. That's stricter than it needs to be, but loosening it later is easy, and tightening it after people rely on it isn't.
 
@@ -2008,7 +2008,7 @@ The same reasoning is why finalise carries `now_unix_ms`. The plan wrote it as `
 
 Finalise drops the retiring CA, so it has to know that nothing still chains to it. For secrets we recorded the sealing generation at write time, because that's the only moment it's knowable. The Node CA has the same problem with the same answer.
 
-Every node leaf gets its serial from a Raft entry, `ConsumeJoinTokenForIssue` on join or `AllocateNodeSerial` on renewal. So applying either now records the node's latest leaf:
+Every node leaf gets its serial from a Raft entry, `ConsumeJoinToken` on join or `AllocateNodeSerial` on renewal. So applying either now records the node's latest leaf:
 
 ```rust
 pub struct NodeLeafRecord {
@@ -2372,7 +2372,7 @@ pub struct CrlEntry {
 }
 ```
 
-When the council leader processes a `RevokeCertificate` command, it appends an entry and bumps the version. Any node can read the CRL from `council.security_state()` and check whether a peer's certificate serial appears in the list.
+The first version had a `RevokeCertificate` Raft command: the state machine appended an entry and bumped the version. Nothing ever proposed it. The way to expel a node turned out to be retiring its name (`relish decommission-node`), which refuses every certificate the node holds, whatever its serial. So we removed the command before 1.0 ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). Serials reach the list one way today: a council recovery records the recovery identity it spent, and the leaf that identity replaced, in the state it restores. Any node can read the CRL from `council.security_state()` and check whether a peer's certificate serial appears in the list.
 
 The check itself is simple:
 
@@ -2407,12 +2407,12 @@ Third, the one the new tests caught on their first run. `crl_updates_apply_to_ne
 
 Every security check in this chapter starts the same way: read `SecurityState` out of the Raft state machine, then decide. Which raises a question we skipped: whose copy?
 
-`security_state()` reads the *local* applied state. Every node has one, followers included, and it's usually current. "Usually" is doing the work. Raft commits an entry once a quorum has it; a given follower applies it whenever replication reaches it. And a leader that's been partitioned away doesn't find out it's no longer leader until it tries to talk to a quorum. So there's a window — normally milliseconds, longer during an election — where a node will hand you a `SecurityState` that's missing a `RevokeCertificate` the cluster has already committed.
+`security_state()` reads the *local* applied state. Every node has one, followers included, and it's usually current. "Usually" is doing the work. Raft commits an entry once a quorum has it; a given follower applies it whenever replication reaches it. And a leader that's been partitioned away doesn't find out it's no longer leader until it tries to talk to a quorum. So there's a window — normally milliseconds, longer during an election — where a node will hand you a `SecurityState` that's missing a node retirement the cluster has already committed.
 
 For most readers that's fine, and saying so precisely is the useful part:
 
 - The CRL refresh ticker is advisory by construction. It copies the list every five seconds, so it's *already* up to five seconds stale by design. A replication round doesn't change the character of that.
-- The join-token pre-check is a fast-fail. The decision that counts is `ConsumeJoinTokenForIssue`, a Raft write, and a write is linearizable whether you like it or not — it either commits through a quorum or it doesn't. A stale pre-check can only wave through a request that the commit then refuses.
+- The join-token pre-check is a fast-fail. The decision that counts is `ConsumeJoinToken`, a Raft write, and a write is linearizable whether you like it or not — it either commits through a quorum or it doesn't. A stale pre-check can only wave through a request that the commit then refuses.
 
 Signing a workload certificate is different. That read *is* the decision: it pulls the CA material and the revocation list, and what comes out the other side is a valid certificate. A deposed leader serving it from stale local state mints credentials against a CA the cluster has moved past. So that path uses a different accessor:
 

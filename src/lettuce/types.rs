@@ -120,6 +120,7 @@ const CREDENTIALS_WRAP_INFO: &str = "reliaburger-gitops-credentials-wrap-v1";
 /// out of `config` and sealed with a key derived from the cluster master
 /// key, so the Raft log and its snapshots never hold them in clear.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoredGitOpsConfig {
     /// The configuration with every credential removed.
     pub config: GitOpsConfig,
@@ -243,6 +244,7 @@ fn join_url_userinfo(url: &str, userinfo: &str) -> String {
 /// desired state it describes. A manually applied resource isn't in it,
 /// and GitOps leaves it alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitOpsOwnership {
     /// Apps GitOps wrote, by identity.
     pub apps: BTreeSet<AppId>,
@@ -458,6 +460,7 @@ pub fn plaintext_secret_warnings(config: &crate::config::Config) -> Vec<String> 
 /// Replicated via Raft so any council member (and Brioche) can
 /// display sync status.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncState {
     /// Accepted webhook generations survive coordinator replacement.
     #[serde(default)]
@@ -538,6 +541,7 @@ pub enum SyncPhase {
 
 /// Information about a git commit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CommitInfo {
     /// Full SHA-1 hash.
     pub sha: String,
@@ -572,6 +576,7 @@ pub enum SignatureStatus {
 
 /// A single entry in sync history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncHistoryEntry {
     /// The commit that was synced.
     pub commit: CommitInfo,
@@ -587,6 +592,7 @@ pub struct SyncHistoryEntry {
 
 /// Outcome of a sync attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SyncResult {
     /// All changes applied successfully.
     Success,
@@ -600,6 +606,7 @@ pub enum SyncResult {
 
 /// Summary of a diff (what changed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiffSummary {
     /// Number of resources added.
     pub added: usize,
@@ -613,8 +620,12 @@ pub struct DiffSummary {
 // Coordinator election
 // ---------------------------------------------------------------------------
 
-/// A coordinator election entry, written to Raft.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Which node drives GitOps syncs, and why it changed. The runner derives
+/// it from Raft leadership and keeps it in memory. Nothing stores or sends
+/// one, so it has no serde derives: the `GitOpsCoordinatorElection` log
+/// entry, which nothing proposed, and the `DesiredState` field that entry
+/// wrote are gone (#3403).
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoordinatorElection {
     /// Node ID of the elected coordinator.
     pub node_id: String,
@@ -625,7 +636,7 @@ pub struct CoordinatorElection {
 }
 
 /// Why a coordinator election happened.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinatorElectionReason {
     /// First election when GitOps is enabled.
     Initial,
@@ -896,18 +907,5 @@ mod tests {
             check_local_config(Some(&local), None),
             LocalConfigCheck::NoClusterConfig
         );
-    }
-
-    #[test]
-    fn coordinator_election_serde() {
-        let election = CoordinatorElection {
-            node_id: "node-02".to_string(),
-            reason: CoordinatorElectionReason::Failover,
-            timestamp: 1700000000000,
-        };
-        let json = serde_json::to_string(&election).unwrap();
-        let decoded: CoordinatorElection = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.node_id, "node-02");
-        assert_eq!(decoded.reason, CoordinatorElectionReason::Failover);
     }
 }

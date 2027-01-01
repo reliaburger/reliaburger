@@ -72,6 +72,7 @@ impl DecommissionRequest {
 
 /// The immutable result of an operator's decommissioning decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeRetirement {
     /// Permanently retired node identity; re-enrolment must use a new name.
     pub node_id: String,

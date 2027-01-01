@@ -31,15 +31,24 @@ pub(crate) mod durable;
 pub mod error_chain;
 pub mod file_lock;
 pub mod firewall;
+// No API answer relish decodes is a replicated type, and its check (#3434).
+#[cfg(test)]
+mod answers;
 // Fuzz target bodies (#1398): the crate's own tests and the `fuzz/` crate only.
 #[cfg(test)]
 mod blocking_rule;
+// The list of every wire and stored format, and its check (#3403).
+#[cfg(test)]
+mod formats;
+// Every replicated type refuses a field it doesn't know, and its check (#3403).
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzz;
 pub mod grill;
 pub mod http_client;
 pub mod ketchup;
 pub mod lettuce;
+#[cfg(test)]
+mod replicated;
 // The source rules' parser for macro arguments (#1860): tests only.
 #[cfg(test)]
 mod macro_args;
@@ -70,4 +79,7 @@ pub mod testkit;
 pub mod tls_provider;
 pub mod units;
 pub mod upgrade;
+// No issue numbers in user-visible strings (#3362): tests only.
+#[cfg(test)]
+mod user_text_rule;
 pub mod wrapper;

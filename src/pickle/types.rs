@@ -87,6 +87,7 @@ impl fmt::Display for Digest {
 
 /// Describes a single layer or config blob in an image manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LayerDescriptor {
     /// Content-addressed digest of the blob.
     pub digest: Digest,
@@ -110,6 +111,7 @@ pub struct LayerDescriptor {
 /// This is the Raft-persisted representation. It tracks which tags
 /// point to this manifest and when it was pushed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageManifest {
     /// Content-addressed digest of the manifest itself.
     pub digest: Digest,
@@ -180,6 +182,7 @@ impl ImageManifest {
 
 /// Commit a manifest to the Raft catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestCommit {
     /// GC generation observed while verifying the publishing node's local blobs.
     /// Cluster publication refuses if collection advanced any declared holder.
@@ -194,6 +197,7 @@ pub struct ManifestCommit {
 
 /// Evidence that one storage node verified an existing image under its GC guard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageCopyConfirmation {
     /// Exact repository whose committed metadata supplies the dependency list.
     pub repository: String,
@@ -210,15 +214,9 @@ pub struct ImageCopyConfirmation {
     pub observed_at_unix_ms: u64,
 }
 
-/// Update which nodes hold copies of specific layers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UpdateLayerLocations {
-    /// Layer digest → set of node IDs that hold it.
-    pub updates: Vec<(Digest, BTreeSet<u64>)>,
-}
-
 /// Report that a node has deleted layers during GC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GcReport {
     /// The node that ran GC.
     pub node_id: u64,
@@ -231,6 +229,7 @@ pub struct GcReport {
 /// The manifest it pointed at stays in the catalogue, untagged, until
 /// [`ExpireManifest`] removes it after the retention window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteTag {
     /// Repository name.
     pub repository: String,
@@ -248,6 +247,7 @@ pub struct DeleteTag {
 /// The leader proposes it; the state machine rechecks everything at apply
 /// time, so a manifest tagged again, or pinned by an app or job, survives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpireManifest {
     /// Repository holding the manifest.
     pub repository: String,
@@ -266,6 +266,7 @@ pub struct ExpireManifest {
 /// [`DeleteTag`], it only untags: the image stays pullable by digest until
 /// [`ExpireManifest`] removes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PruneTag {
     /// Repository holding the tag.
     pub repository: String,
@@ -345,6 +346,7 @@ impl TagPins {
 
 /// One tag: the image it names and when it was last pushed (#2539).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TagRecord {
     /// The manifest digest the tag points at.
     pub digest: String,
@@ -538,6 +540,7 @@ pub struct PlatformSummary {
 
 /// The manifest catalog stored in Raft as part of DesiredState.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestCatalog {
     /// Exact lease generation owning each reserved repository, even before a manifest.
     pub repository_owners: BTreeMap<String, String>,
@@ -862,13 +865,6 @@ impl ManifestCatalog {
                 .insert(node_id);
         }
         true
-    }
-
-    /// Apply an UpdateLayerLocations.
-    pub fn apply_update_locations(&mut self, update: &UpdateLayerLocations) {
-        for (digest, nodes) in &update.updates {
-            self.layer_locations.insert(digest.0.clone(), nodes.clone());
-        }
     }
 
     /// Apply a GcReport, arbitrating which deletions are safe.
@@ -1313,6 +1309,7 @@ impl ManifestCatalog {
 
 /// A cryptographic signature over an image manifest digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageSignature {
     /// How the image was signed.
     pub method: SigningMethod,
@@ -1326,6 +1323,7 @@ pub struct ImageSignature {
 
 /// How an image was signed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SigningMethod {
     /// Keyless signing via workload identity OIDC token.
     /// The build job's SPIFFE identity serves as the signing credential.
@@ -1353,6 +1351,7 @@ pub enum VerificationMaterial {
 
 /// Attach a signature to an existing manifest in Raft.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttachSignature {
     /// Digest of the manifest to sign.
     pub manifest_digest: Digest,
@@ -1514,12 +1513,10 @@ mod tests {
         let path = dir.path().join("catalog.json");
 
         let mut catalog = ManifestCatalog::default();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(
-                Digest(format!("sha256:{:0>64}", "cafe")),
-                BTreeSet::from([3, 9]),
-            )],
-        });
+        catalog.layer_locations.insert(
+            Digest(format!("sha256:{:0>64}", "cafe")).0,
+            BTreeSet::from([3, 9]),
+        );
         catalog.persist_to(&path).unwrap();
 
         let reloaded = ManifestCatalog::load_from(&path).unwrap();
@@ -1538,12 +1535,10 @@ mod tests {
         let path = dir.path().join("catalog.json");
 
         let mut catalog = ManifestCatalog::default();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(
-                Digest(format!("sha256:{:0>64}", "feed")),
-                BTreeSet::from([1, 2]),
-            )],
-        });
+        catalog.layer_locations.insert(
+            Digest(format!("sha256:{:0>64}", "feed")).0,
+            BTreeSet::from([1, 2]),
+        );
         catalog.persist_to(&path).unwrap();
 
         // No stray temp files alongside the catalogue.
@@ -1570,9 +1565,10 @@ mod tests {
         let path = dir.path().join("catalog.json");
 
         let mut catalog = ManifestCatalog::default();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(Digest(format!("sha256:{:0>64}", "aa")), BTreeSet::from([1]))],
-        });
+        catalog.layer_locations.insert(
+            Digest(format!("sha256:{:0>64}", "aa")).0,
+            BTreeSet::from([1]),
+        );
         catalog.persist_to(&path).unwrap();
 
         // Simulate an interrupted re-persist: a stray temp alongside.
@@ -1645,9 +1641,9 @@ mod tests {
         let mut catalog = ManifestCatalog::default();
         let manifest = test_manifest("ordinary", "mfst1");
         let layer = manifest.layers[0].digest.clone();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(layer.clone(), BTreeSet::from([1, 2]))],
-        });
+        catalog
+            .layer_locations
+            .insert(layer.0.clone(), BTreeSet::from([1, 2]));
         let report = GcReport {
             node_id: 1,
             deleted_layers: vec![layer.clone()],
@@ -1680,9 +1676,9 @@ mod tests {
         let mut catalog = ManifestCatalog::default();
         let tracked = Digest(format!("sha256:{:0>64}", "aa"));
         let orphan = Digest(format!("sha256:{:0>64}", "bb"));
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(tracked.clone(), BTreeSet::from([1]))],
-        });
+        catalog
+            .layer_locations
+            .insert(tracked.0.clone(), BTreeSet::from([1]));
 
         let approved = catalog.apply_gc_report(&GcReport {
             node_id: 1,
@@ -2516,9 +2512,9 @@ mod tests {
         // the REG7 catalogue recheck doesn't protect it and the holder
         // bookkeeping is exercised on its own.
         let orphan = test_digest("looselayer");
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(orphan.clone(), BTreeSet::from([1, 2, 3]))],
-        });
+        catalog
+            .layer_locations
+            .insert(orphan.0.clone(), BTreeSet::from([1, 2, 3]));
 
         catalog.apply_gc_report(&GcReport {
             node_id: 2,
@@ -2558,31 +2554,6 @@ mod tests {
         assert!(catalog.get_manifest(m.digest.as_str()).is_some());
         // Still tagged, so no expiry clock.
         assert_eq!(catalog.untagged_since("myapp", &m.digest), None);
-    }
-
-    #[test]
-    fn manifest_catalog_update_layer_locations() {
-        let mut catalog = ManifestCatalog::default();
-        let digest = test_digest("layer1");
-
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(digest.clone(), BTreeSet::from([1, 2]))],
-        });
-
-        assert_eq!(
-            catalog.layer_holders(digest.as_str()),
-            BTreeSet::from([1, 2])
-        );
-
-        // Overwrite with new set
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(digest.clone(), BTreeSet::from([3, 4]))],
-        });
-
-        assert_eq!(
-            catalog.layer_holders(digest.as_str()),
-            BTreeSet::from([3, 4])
-        );
     }
 
     #[test]

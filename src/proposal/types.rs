@@ -71,6 +71,7 @@ impl std::fmt::Display for ProposalId {
 /// Who did something to a proposal: the token's name, its kind, its role
 /// and the exact credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Principal {
     /// The token's name. "Never the author" compares this as well as the
     /// credential ([`Principal::may_be`]), so a rotated token, or one
@@ -107,6 +108,7 @@ impl Principal {
 /// policies, and for the undo wording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ProposalKind {
     /// Apply `[app.*]` tables from a file, in one namespace.
     Apply,
@@ -182,6 +184,7 @@ impl Reversibility {
 
 /// One app as it was, or as it will be.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppRevision {
     /// The stored spec. `None` means the app doesn't exist, or, once the
     /// proposal is compacted, that the spec has been dropped.
@@ -229,6 +232,7 @@ impl AppRevision {
 
 /// One touched app: before and after.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppChange {
     /// The app.
     pub app: AppId,
@@ -240,6 +244,7 @@ pub struct AppChange {
 
 /// One changed field, in words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldChange {
     /// The app, `namespace/name`.
     pub app: String,
@@ -254,6 +259,7 @@ pub struct FieldChange {
 /// What a proposal touches, computed by the leader from its own state,
 /// never claimed by the author.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlastRadius {
     /// Every touched app, `namespace/name`.
     pub apps: Vec<String>,
@@ -295,6 +301,7 @@ impl BlastRadius {
 
 /// How to undo a proposal, shown before it's approved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UndoPlan {
     /// The command, `relish undo 17`; `None` when it can't be undone.
     pub command: Option<String>,
@@ -305,6 +312,7 @@ pub struct UndoPlan {
 /// Who approved a proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum Approval {
     /// A person, with a human token.
     Human(Principal),
@@ -329,6 +337,7 @@ impl Approval {
 /// Why an approved proposal wrote nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "why", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum FailedReason {
     /// An app changed after the proposal was made.
     Stale {
@@ -390,6 +399,7 @@ impl std::fmt::Display for FailedReason {
 /// Where a proposal is in its life. Every state but `Pending` is final.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ProposalState {
     /// Waiting for a human or a policy.
     Pending,
@@ -469,6 +479,7 @@ impl ProposalState {
 /// A change an agent (or a person) asked for, waiting for, or past, its
 /// approval.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Proposal {
     /// Its number. The state machine assigns it; a request's is ignored.
     pub id: ProposalId,
@@ -516,6 +527,7 @@ pub struct Proposal {
 /// The fault a `clear_fault` proposal names, as the leader found it when
 /// the proposal was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaultTarget {
     /// The fault's id on its node.
     pub id: u64,

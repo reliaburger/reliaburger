@@ -370,9 +370,15 @@ async fn an_admission_fixture_replans_when_another_entry_lands_first() {
                 ordinal: 0,
             }],
         };
-        let response = write_admission_fixture(&council, RaftRequest::SchedulingDecision(decision))
-            .await
-            .unwrap();
+        let response = write_admission_fixture(
+            &council,
+            RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: vec![decision],
+            },
+        )
+        .await
+        .unwrap();
         if matches!(response, CouncilResponse::Applied { .. }) {
             applied += 1;
         }

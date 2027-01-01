@@ -95,7 +95,7 @@ The GitOps coordinator is the Raft leader. There's no separate election: the syn
 2. On each recorded sync, `coordinator_for_leader` (`src/lettuce/sync.rs`) stamps the leader's node ID into `SyncState.coordinator_node_id`, with reason `Initial`, or `Failover` when the previous coordinator was another node.
 3. When leadership moves, the new leader's loop takes over at once, without waiting for its poll tick. It reads the last `SyncState` from Raft and resumes from the last applied commit, cloning the repository first if it has no usable local clone.
 
-An earlier draft elected a separate coordinator, preferring a non-leader to spread load, with its own `CoordinatorElection` Raft entry and heartbeat-based failover. It was never built that way: a non-leader can't apply a sync, so the coordinator it named never synced.
+An earlier draft elected a separate coordinator, preferring a non-leader to spread load, with its own `CoordinatorElection` Raft entry and heartbeat-based failover. It was never built that way: a non-leader can't apply a sync, so the coordinator it named never synced. `RaftRequest` carried a `GitOpsCoordinatorElection` kind that nothing proposed until [#3403](https://github.com/reliaburger/reliaburger/issues/3403) removed it.
 
 **Implementation notes.** The coordinator is
 defined as the Raft leader: only the leader can write desired state, so only it can apply a
@@ -504,9 +504,11 @@ impl SigningKeySet {
 
 ### 4.7 CoordinatorElection
 
+The runner builds one in memory when it stamps the coordinator into the sync state, to tell a first election from a failover. It's never stored or sent: the Raft log entry and the `DesiredState::gitops_coordinator` field that once held one were removed in #3403, and the types have no serde derives.
+
 ```rust
 /// Records which node is the GitOps coordinator (always the Raft leader).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CoordinatorElection {
     /// Node ID of the coordinator.
     pub node_id: String,
@@ -516,7 +518,7 @@ pub struct CoordinatorElection {
     pub timestamp: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinatorElectionReason {
     /// First election when GitOps is enabled.
     Initial,

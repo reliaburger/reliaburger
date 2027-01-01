@@ -43,6 +43,7 @@ impl NodeId {
 /// Combines the app name and namespace so the scheduler can distinguish
 /// between apps with the same name in different namespaces.
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppId {
     pub name: String,
     pub namespace: String,
@@ -74,6 +75,7 @@ impl AppId {
 /// whole device count. All arithmetic is saturating to prevent overflow
 /// panics in scheduling calculations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Resources {
     /// CPU in millicores (e.g. 500 = 0.5 cores).
     pub cpu_millicores: u64,
@@ -232,6 +234,7 @@ impl fmt::Display for PlacementStrategy {
 /// Records where each replica of an app should run, so the
 /// decision can be committed to the Raft log and replicated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SchedulingDecision {
     /// The app being scheduled.
     pub app_id: AppId,
@@ -257,6 +260,7 @@ pub const PASS_REVISION_CHANGED: &str = "admission revision changed";
 
 /// A single replica placement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Placement {
     /// Which node this replica is assigned to.
     pub node_id: NodeId,
@@ -337,6 +341,7 @@ impl fmt::Display for UnplacedReason {
 /// council state, so `relish apps` and `relish wtf` can say why replicas
 /// are missing, and clears it once every replica is placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Unschedulable {
     /// Replicas placed.
     pub placed: u32,

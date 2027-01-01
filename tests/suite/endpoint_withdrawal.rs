@@ -18,7 +18,7 @@ use reliaburger::{
     sesame::{
         ca,
         renewal::TlsPeerCertificate,
-        types::{CaRole, CrlEntry, SecurityState, SerialNumber},
+        types::{CaRole, Crl, CrlEntry, SecurityState, SerialNumber},
     },
 };
 use std::{
@@ -35,6 +35,12 @@ const IKM: [u8; 32] = [42; 32];
 async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNode> {
     council_with_log(hierarchy, initialise).await.0
 }
+
+/// A leaf serial every council these tests start has on its CRL. No log
+/// entry adds a serial to a running council's CRL (#3403): serials get there
+/// in the state a council recovery restores, so the tests put theirs in the
+/// state the council starts from.
+const REVOKED_SERIAL: u64 = 90;
 
 /// [`council`], with a handle on its Raft log so a test can read what was
 /// written.
@@ -73,6 +79,16 @@ async fn council_with_log(
         node.write(RaftRequest::SecurityStateInit(Box::new(SecurityState {
             certificate_authorities: vec![hierarchy.root.ca.clone(), hierarchy.node.ca.clone()],
             next_serial: 100,
+            crl: Crl {
+                entries: vec![CrlEntry {
+                    serial: SerialNumber(REVOKED_SERIAL),
+                    issuer: CaRole::Node,
+                    revoked_at: SystemTime::now(),
+                    reason: "revoked before the council started".into(),
+                    expires_at: None,
+                }],
+                ..Default::default()
+            },
             ..Default::default()
         })))
         .await
@@ -375,18 +391,12 @@ async fn endpoint_receipts_refuse_missing_foreign_revoked_or_forged_authority() 
         .await,
         StatusCode::CONFLICT
     );
-    council
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(10),
-            issuer: CaRole::Node,
-            revoked_at: SystemTime::now(),
-            reason: "revoked while connected".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
+    let revoked = router(
+        council.clone(),
+        Some(peer(&hierarchy, "node", REVOKED_SERIAL)),
+    );
     assert_eq!(
-        acknowledge(app, receipt(1), "internal-token").await,
+        acknowledge(revoked, receipt(1), "internal-token").await,
         StatusCode::FORBIDDEN
     );
     assert_eq!(council.desired_state().await.endpoint_withdrawals, before);

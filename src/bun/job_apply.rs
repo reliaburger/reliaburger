@@ -412,7 +412,7 @@ pub(crate) async fn settle(state: &ApiState) {
                 state.task_arrays.write_timeout(),
                 council.write(RaftRequest::JobApplyCommit {
                     operation_id: id.into(),
-                    now_epoch_secs: now,
+                    now_unix_secs: now,
                 }),
             )
             .await;

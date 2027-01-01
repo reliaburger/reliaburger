@@ -210,6 +210,7 @@ pub struct AddressSpec {
 /// Why an address stopped being held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "reason")]
+#[serde(deny_unknown_fields)]
 pub enum ReleaseReason {
     /// The leader heard nothing from the holder for [`super::TAKE_AFTER`].
     Expired,
@@ -249,6 +250,7 @@ impl fmt::Display for ReleaseReason {
 
 /// The last time an address changed hands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AddressMove {
     /// The node that held it before, if any.
     pub from: Option<NodeId>,
@@ -263,6 +265,7 @@ pub struct AddressMove {
 
 /// Another device answering for an address, as a node's probe saw it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AddressConflict {
     /// The node whose probe was answered.
     pub seen_by: NodeId,
@@ -276,6 +279,7 @@ pub struct AddressConflict {
 
 /// A cluster address that one node holds at a time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailoverAddress {
     /// The address, and the prefix of the segment it lives on.
     pub network: AddressNetwork,
@@ -305,6 +309,7 @@ pub struct FailoverAddress {
 
 /// A handover asked for by hand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveRequest {
     /// Where the address should go, or `None` for the best eligible node.
     pub to: Option<NodeId>,
@@ -313,6 +318,7 @@ pub struct MoveRequest {
 /// One change to the cluster's failover addresses: a Raft entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "change")]
+#[serde(deny_unknown_fields)]
 pub enum AddressChange {
     /// Declare an address, from an `[address.<name>]` table.
     Declare {
@@ -431,6 +437,7 @@ pub enum AddressRefusal {
 
 /// Every failover address the cluster declares, keyed by name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailoverAddresses {
     /// The records.
     pub records: BTreeMap<AddressName, FailoverAddress>,

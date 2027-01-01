@@ -15,9 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::app::AppSpec;
 use crate::meat::types::{AppId, NodeId, Placement, SchedulingDecision};
-use crate::pickle::types::{
-    AttachSignature, DeleteTag, GcReport, ManifestCatalog, ManifestCommit, UpdateLayerLocations,
-};
+use crate::pickle::types::{AttachSignature, DeleteTag, GcReport, ManifestCatalog, ManifestCommit};
 use crate::sesame::types::SecurityState;
 
 // ---------------------------------------------------------------------------
@@ -49,6 +47,7 @@ openraft::declare_raft_types!(
 /// The human-readable name (mapping to our `meat::NodeId(String)`)
 /// lives here, alongside the Raft RPC address.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CouncilNodeInfo {
     /// Raft RPC address.
     pub addr: SocketAddr,
@@ -135,6 +134,7 @@ impl<'de> Deserialize<'de> for RecoveryId {
 /// recovery that started that epoch (`None` at epoch 0, which no recovery
 /// started, or where the id isn't known).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryClaim {
     /// The recovery epoch.
     pub epoch: u64,
@@ -160,7 +160,17 @@ impl RecoveryClaim {
 ///
 /// Each variant represents a mutation to the cluster's desired state.
 /// The state machine applies these in order to build its in-memory view.
+///
+/// A field this release doesn't know stops an entry from decoding
+/// (`deny_unknown_fields`, #3403). Read and dropped, it would apply here
+/// without something the node that wrote it applied, and the replicas would
+/// differ; a node that stops is the safer failure. The attribute covers the
+/// fields written in this enum. A variant that wraps another type
+/// (`Move(Box<MoveChange>)`) is as strict as that type is, so every type
+/// an entry or a snapshot carries has the attribute too, and
+/// `src/replicated.rs` fails the suite when one doesn't.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum RaftRequest {
     /// Register or update an application specification.
     AppSpec { app_id: AppId, spec: Box<AppSpec> },
@@ -169,14 +179,10 @@ pub enum RaftRequest {
     /// Scale an application to zero, keeping its specification, until it is
     /// applied again.
     AppStop { app_id: AppId },
-    /// Record where replicas of an app should run.
-    SchedulingDecision(SchedulingDecision),
     /// Set a cluster-wide configuration key.
     ConfigSet { key: String, value: String },
     /// Commit an image manifest to the Pickle registry catalog.
     ManifestCommit(ManifestCommit),
-    /// Update which nodes hold copies of specific layers.
-    UpdateLayerLocations(UpdateLayerLocations),
     /// Report that a node deleted layers during garbage collection.
     GcReport(GcReport),
     /// Delete a tag from the Pickle manifest catalog.
@@ -187,8 +193,6 @@ pub enum RaftRequest {
         replicas: u32,
         reason: String,
     },
-    /// Elect a GitOps coordinator.
-    GitOpsCoordinatorElection(crate::lettuce::types::CoordinatorElection),
     /// Update GitOps sync state.
     GitOpsSyncUpdate(Box<crate::lettuce::types::SyncState>),
     /// Attach a cryptographic signature to an image manifest.
@@ -197,8 +201,12 @@ pub enum RaftRequest {
     SecurityStateInit(Box<SecurityState>),
     /// Add a new join token to the security state.
     CreateJoinToken(crate::sesame::types::JoinToken),
-    /// Mark a join token as consumed (identified by hash).
-    ConsumeJoinToken { token_hash: [u8; 32] },
+    /// Revoke a join token, identified by hash: mark it consumed, so no
+    /// node can join with it. It allocates nothing, and a token that isn't
+    /// there changes nothing. `POST /v1/join-token/revoke` writes one for
+    /// each of a node's unused tokens. The join itself is
+    /// [`RaftRequest::ConsumeJoinToken`].
+    RevokeJoinToken { token_hash: [u8; 32] },
     /// Add a new API token.
     CreateApiToken(crate::sesame::types::ApiToken),
     /// Revoke (remove) an API token by name.
@@ -224,8 +232,6 @@ pub enum RaftRequest {
     FinalizeSecretRotation {
         scope: crate::sesame::types::AgeKeyScope,
     },
-    /// Revoke a certificate by adding it to the CRL.
-    RevokeCertificate(crate::sesame::types::CrlEntry),
     /// No-op entry (used for leader commit on election).
     Noop,
     // NOTE: the log and the Raft RPC are JSON, which tags each variant by its
@@ -268,15 +274,16 @@ pub enum RaftRequest {
     },
     /// Remove a named permission grant.
     PermissionDelete { name: String },
-    /// Atomically consume a join token and allocate a certificate serial in
-    /// one committed entry (PKI5). Marking the token consumed and allocating
-    /// the serial were two separate Raft writes, so two racing joiners
-    /// presenting the same token could each pass the consumed check before
-    /// either write landed and double-issue. Applied against the replicated
-    /// log, exactly one of the racers gets `JoinTokenConsumed`; the other,
-    /// and every retry, gets `Refused`. The issuer signs only after this
-    /// commit returns a serial.
-    ConsumeJoinTokenForIssue { token_hash: [u8; 32] },
+    /// A node's join: atomically consume its join token and allocate a
+    /// certificate serial in one committed entry (PKI5). Refused for a token
+    /// that isn't there, is already consumed or revoked, or names a retired
+    /// node. Marking the token consumed and allocating the serial were two
+    /// separate Raft writes, so two racing joiners presenting the same token
+    /// could each pass the consumed check before either write landed and
+    /// double-issue. Applied against the replicated log, exactly one of the
+    /// racers gets `JoinTokenConsumed`; the other, and every retry, gets
+    /// `Refused`. The issuer signs only after this commit returns a serial.
+    ConsumeJoinToken { token_hash: [u8; 32] },
     /// Publish the cluster-wide service endpoint catalogue (12b.4). The
     /// leader rebuilds it from every node's health reports, so every node's
     /// DNS and ingress can resolve services whose backends live on other
@@ -397,9 +404,7 @@ pub enum RaftRequest {
     /// because their namespace quota has no room, each with the reason. The
     /// leader proposes it only when the set changes, so an unchanged pass
     /// writes nothing.
-    QuotaBlocked {
-        blocked: Vec<(AppId, crate::meat::quota::QuotaError)>,
-    },
+    QuotaBlocked { blocked: Vec<QuotaBlockedApp> },
     /// Advance the appliance OS rollout in progress (W6). Refused unless
     /// the active rollout has the same id and hasn't ended, so a write the
     /// leader computed before `relish os abort` can't bring it back; a new
@@ -479,7 +484,6 @@ pub enum RaftRequest {
         timeout_secs: u64,
         force: bool,
         /// Move volume apps cold (`--move-volumes`, #657).
-        #[serde(default)]
         move_volumes: bool,
     },
     /// Set how many voters the council grows to, cluster-wide. The node
@@ -491,14 +495,12 @@ pub enum RaftRequest {
     },
     /// End these recovery holds (#3309): each node has run its app since
     /// the recovery, so it holds the volume, or is no longer the app's
-    /// home. The leader proposes it; applying only removes pairs.
-    VolumeHoldsReleased { pairs: Vec<(AppId, NodeId)> },
+    /// home. The leader proposes it; applying only removes holds.
+    VolumeHoldsReleased { holds: Vec<VolumeHold> },
     /// Replace the set of fixed-size apps the leader's scheduling pass placed
     /// only part of, each with how many and why (#702). Proposed only when
     /// the set changes, like `QuotaBlocked`.
-    Unschedulable {
-        apps: Vec<(AppId, crate::meat::types::Unschedulable)>,
-    },
+    Unschedulable { apps: Vec<UnschedulableApp> },
     /// Remove the API tokens that expired more than
     /// [`crate::sesame::token::EXPIRED_TOKEN_GRACE`] before `now_unix_ms`.
     /// The leader proposes it on a timer; the state machine decides what to
@@ -508,7 +510,7 @@ pub enum RaftRequest {
     /// Publish dependent apps and admit ordinary indexed runs in one transaction.
     JobApplyCommit {
         operation_id: String,
-        now_epoch_secs: u64,
+        now_unix_secs: u64,
     },
     /// Commit one complete placement pass against its original admission revision.
     SchedulingDecisions {
@@ -809,10 +811,73 @@ pub enum RaftRequest {
     RecoveryGrantHoldServed { recovery_epoch: u64 },
 }
 
+/// One app in [`RaftRequest::QuotaBlocked`]: the leader's pass left it
+/// unplaced, and `error` is the quota it would have exceeded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaBlockedApp {
+    /// The app the pass couldn't place.
+    pub app: AppId,
+    /// Which quota had no room, and by how much.
+    pub error: crate::meat::quota::QuotaError,
+}
+
+/// One recovery hold (#3309): `node` starts `app` only on volumes it
+/// already has. [`DesiredState::volume_holds`] keeps the holds in force,
+/// and [`RaftRequest::VolumeHoldsReleased`] names the ones to end.
+///
+/// The fields are in the order the set sorts by: app, then node.
+///
+/// The set knows a hold by the whole struct: `contains` and `remove`
+/// compare every field. Today that is the app and the node, which is the
+/// identity wanted. A hold that gains a field must be looked up and
+/// removed by app and node instead, or one app and node could be in the
+/// set twice, and a release that didn't know the new field's value would
+/// remove neither.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeHold {
+    /// The held app.
+    pub app: AppId,
+    /// The node the hold is on.
+    pub node: NodeId,
+}
+
+/// One app in [`RaftRequest::Unschedulable`]: the leader's pass placed only
+/// part of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UnschedulableApp {
+    /// The app that is short of replicas.
+    pub app: AppId,
+    /// How many replicas found a node, out of how many, and why the rest
+    /// didn't.
+    pub why: crate::meat::types::Unschedulable,
+}
+
+/// The autoscaler's replica count for one app, in
+/// [`DesiredState::autoscale_overrides`]: what
+/// [`RaftRequest::AutoscaleOverride`] last set, clamped to the app's
+/// `[autoscale]` bounds.
+///
+/// The request's `reason` isn't stored. Nothing reads it from the state,
+/// and it would go stale: an apply that narrows the bounds clamps the count
+/// here, and the autoscaler's reason for the old count would still be
+/// beside it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AutoscaleOverride {
+    /// The autoscaled app.
+    pub app: AppId,
+    /// How many replicas the scheduler targets in place of the spec's count.
+    pub replicas: u32,
+}
+
 /// What a start does with the paused run it replaces, named by id so a
 /// start can't replace a run it never saw: one that ended, or another
 /// that took its place, is refused instead.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum ReplacesPaused {
     /// Carry the paused run on under the new id (`resume`). It's the same
     /// run, so it isn't archived.
@@ -828,6 +893,10 @@ pub enum ReplacesPaused {
 // ---------------------------------------------------------------------------
 
 /// Response returned after a Raft log entry is applied.
+///
+/// Unlike [`RaftRequest`], it doesn't deny unknown fields: an answer is
+/// neither stored nor replicated, and its reader may ignore what it
+/// doesn't know.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum CouncilResponse {
     /// Generic success.
@@ -854,7 +923,7 @@ pub enum CouncilResponse {
     Refused { reason: String },
     /// A `BuildRegister` entry was applied; carries the assigned build id.
     BuildRegistered { build_id: u64 },
-    /// A `ConsumeJoinTokenForIssue` entry was applied and this proposer won
+    /// A `ConsumeJoinToken` entry was applied and this proposer won
     /// the token: it carries the serial allocated for the node certificate
     /// (PKI5). A racer that finds the token already consumed gets `Refused`.
     JoinTokenConsumed { serial: u64 },
@@ -876,7 +945,7 @@ pub enum CouncilResponse {
     TaskArrayRegistered { batch_id: u64 },
     /// A leader tick's task-array writes applied; these were refused, by
     /// array id, with the reason.
-    TaskArrayTicked { refused: Vec<(u64, String)> },
+    TaskArrayTicked { refused: Vec<RefusedTaskArrayWrite> },
     /// A `PolicyFenced` write was evaluated against an older policy set:
     /// the policies are now at `current`. Nothing applied; the leader
     /// evaluates the app again and retries (#1117).
@@ -892,6 +961,17 @@ pub enum CouncilResponse {
     AgentLease(Box<crate::proposal::lease::LeaseOutcome>),
     /// What a proposal entry did, or why it changed nothing (#1682).
     Proposal(Box<crate::proposal::ProposalOutcome>),
+}
+
+/// One write of a task-array tick that the state machine refused, in
+/// [`CouncilResponse::TaskArrayTicked`]. Like the response that carries it,
+/// it doesn't deny unknown fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefusedTaskArrayWrite {
+    /// The array the write was for.
+    pub batch_id: u64,
+    /// Why it was refused.
+    pub reason: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,7 +1080,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
 ///
 /// Built by applying `RaftRequest` entries in log order. Snapshotted
 /// to JSON for transfer to followers that fall behind.
+///
+/// A snapshot or backup with a top-level field this release doesn't know
+/// doesn't decode (`deny_unknown_fields`, #3403): that field is a whole
+/// collection this release would lose without a word.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DesiredState {
     /// Registered application specifications, keyed by app identity.
     #[serde(
@@ -1020,8 +1105,10 @@ pub struct DesiredState {
     pub manifest_catalog: Shared<ManifestCatalog>,
     /// Monotonic per-node fencing generations for registry blob collection.
     pub registry_gc_generations: std::collections::BTreeMap<u64, u64>,
-    /// Autoscale replica overrides (runtime adjustments above/below baseline).
-    pub autoscale_overrides: Vec<(String, u32)>,
+    /// Autoscale replica overrides (runtime adjustments above/below
+    /// baseline), one per app at most, in the order the autoscaler first
+    /// set them.
+    pub autoscale_overrides: Vec<AutoscaleOverride>,
     /// Apps stopped with `relish stop`: scheduled at zero replicas until the
     /// next apply of the app clears them.
     #[serde(default)]
@@ -1031,8 +1118,9 @@ pub struct DesiredState {
     /// it already has, so a home that came back by name on an empty disk
     /// doesn't serve an empty volume. `relish stop` and deleting the app
     /// lift the hold, and the leader ends it once the node runs the app or
-    /// the app leaves that node.
-    pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
+    /// the app leaves that node. A set, so a snapshot lists the holds in one
+    /// order (by app, then node) whatever order they were made in.
+    pub volume_holds: std::collections::BTreeSet<VolumeHold>,
     /// The nodes each app's replicas were last placed on, kept after a stop
     /// empties its placements. A managed volume lives on its node, so an app
     /// that starts again goes back to where its data is.
@@ -1071,8 +1159,6 @@ pub struct DesiredState {
     pub rollouts: Shared<HashMap<AppId, crate::meat::deploy_types::AppRollouts>>,
     /// GitOps sync state.
     pub gitops_sync_state: Option<crate::lettuce::types::SyncState>,
-    /// GitOps coordinator election.
-    pub gitops_coordinator: Option<crate::lettuce::types::CoordinatorElection>,
     /// The cluster's GitOps configuration, credentials sealed (#693). Every
     /// leader syncs from this, never from its own `node.toml`.
     #[serde(default)]
@@ -1847,14 +1933,17 @@ mod tests {
             RaftRequest::AppDelete {
                 app_id: AppId::new("old-app", "default"),
             },
-            RaftRequest::SchedulingDecision(SchedulingDecision {
-                app_id: AppId::new("web", "production"),
-                placements: vec![Placement {
-                    node_id: crate::meat::types::NodeId::new("node-1"),
-                    resources: crate::meat::types::Resources::new(500, 256 * 1024 * 1024, 0),
-                    ordinal: 0,
+            RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: vec![SchedulingDecision {
+                    app_id: AppId::new("web", "production"),
+                    placements: vec![Placement {
+                        node_id: crate::meat::types::NodeId::new("node-1"),
+                        resources: crate::meat::types::Resources::new(500, 256 * 1024 * 1024, 0),
+                        ordinal: 0,
+                    }],
                 }],
-            }),
+            },
             RaftRequest::ConfigSet {
                 key: "max_apps".to_string(),
                 value: "100".to_string(),
@@ -1884,14 +1973,6 @@ mod tests {
                 },
                 tag: "latest".to_string(),
                 holder_nodes: std::collections::BTreeSet::from([1, 2]),
-            }),
-            RaftRequest::UpdateLayerLocations(UpdateLayerLocations {
-                updates: vec![(
-                    crate::pickle::types::Digest::from_sha256_hex(
-                        "0000000000000000000000000000000000000000000000000000000000000003",
-                    ),
-                    std::collections::BTreeSet::from([1, 2, 3]),
-                )],
             }),
             RaftRequest::GcReport(GcReport {
                 node_id: 2,
@@ -1943,7 +2024,7 @@ mod tests {
                 attestation_mode: crate::sesame::types::AttestationMode::None,
                 node_id: "node-02".to_string(),
             }),
-            RaftRequest::ConsumeJoinToken {
+            RaftRequest::RevokeJoinToken {
                 token_hash: [0xAB; 32],
             },
             RaftRequest::CreateApiToken(crate::sesame::types::ApiToken {
@@ -2262,6 +2343,308 @@ mod tests {
             id: Some(RecoveryId(2)),
         };
         assert!(!known.conflicts_with(&other_epoch));
+    }
+
+    // -- The log and snapshot formats (#3403) -------------------------------
+
+    /// One log entry, decoded from the JSON the log holds.
+    fn decode(entry: serde_json::Value) -> Result<RaftRequest, serde_json::Error> {
+        serde_json::from_value(entry)
+    }
+
+    /// Nothing proposed these kinds, so the log no longer knows them.
+    #[test]
+    fn the_kinds_nothing_proposed_no_longer_decode() {
+        let removed = [
+            serde_json::json!({"SchedulingDecision": crate::meat::types::SchedulingDecision {
+                app_id: AppId::new("web", "production"),
+                placements: vec![],
+            }}),
+            serde_json::json!({"UpdateLayerLocations": {"updates": []}}),
+            serde_json::json!({"GitOpsCoordinatorElection": {
+                "node_id": "node-1",
+                "reason": "Initial",
+                "timestamp": 1,
+            }}),
+            serde_json::json!({"RevokeCertificate": crate::sesame::types::CrlEntry {
+                serial: crate::sesame::types::SerialNumber(10),
+                issuer: crate::sesame::types::CaRole::Node,
+                revoked_at: std::time::SystemTime::UNIX_EPOCH,
+                reason: "lost".into(),
+                expires_at: None,
+            }}),
+        ];
+        for entry in removed {
+            let error = decode(entry.clone()).expect_err(&entry.to_string());
+            assert!(error.to_string().contains("unknown variant"), "{error}");
+        }
+    }
+
+    /// A list of pairs is a JSON array of two-element arrays, which can
+    /// never gain a field. Each of these three is a list of objects.
+    #[test]
+    fn the_lists_in_three_kinds_hold_named_fields() {
+        let app = AppId::new("web", "production");
+        let entries = [
+            serde_json::json!({"QuotaBlocked": {"blocked": [{
+                "app": app,
+                "error": crate::meat::quota::QuotaError::CpuExceeded {
+                    namespace: "production".into(),
+                    current: 900,
+                    requested: 200,
+                    limit: 1000,
+                },
+            }]}}),
+            serde_json::json!({"VolumeHoldsReleased": {"holds": [{
+                "app": app,
+                "node": NodeId::new("node-1"),
+            }]}}),
+            serde_json::json!({"Unschedulable": {"apps": [{
+                "app": app,
+                "why": crate::meat::types::Unschedulable {
+                    placed: 1,
+                    wanted: 3,
+                    reason: crate::meat::types::UnplacedReason::NoReadyNode,
+                },
+            }]}}),
+        ];
+        for entry in entries {
+            let request = decode(entry.clone()).unwrap_or_else(|error| panic!("{entry}: {error}"));
+            assert_eq!(serde_json::to_value(&request).unwrap(), entry);
+        }
+    }
+
+    /// Every field of a drain's start is required: an entry without
+    /// `move_volumes` isn't read as "don't move them".
+    #[test]
+    fn a_drain_start_without_move_volumes_does_not_decode() {
+        let mut entry = serde_json::to_value(RaftRequest::DrainStart {
+            node_id: "node-1".into(),
+            set_by: "alice".into(),
+            started_at_unix_secs: 50,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: true,
+        })
+        .unwrap();
+        assert!(decode(entry.clone()).is_ok());
+        entry["DrainStart"]
+            .as_object_mut()
+            .unwrap()
+            .remove("move_volumes");
+        let error = decode(entry).unwrap_err();
+        assert!(error.to_string().contains("move_volumes"), "{error}");
+    }
+
+    /// Times in seconds are `_unix_secs` throughout the enum.
+    #[test]
+    fn a_job_apply_commit_names_its_time_in_unix_seconds() {
+        let entry = serde_json::json!({"JobApplyCommit": {
+            "operation_id": "op-1",
+            "now_unix_secs": 120,
+        }});
+        let request = decode(entry.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), entry);
+        let old = serde_json::json!({"JobApplyCommit": {
+            "operation_id": "op-1",
+            "now_epoch_secs": 120,
+        }});
+        assert!(decode(old).is_err());
+    }
+
+    /// The two join-token kinds are named for what they do; the old name of
+    /// the join's own entry is gone.
+    #[test]
+    fn the_join_token_kinds_are_revoke_and_consume() {
+        let token_hash = [0xAB_u8; 32];
+        for kind in ["RevokeJoinToken", "ConsumeJoinToken"] {
+            let entry = serde_json::json!({kind: {"token_hash": token_hash}});
+            let request = decode(entry.clone()).unwrap_or_else(|error| panic!("{kind}: {error}"));
+            assert_eq!(serde_json::to_value(&request).unwrap(), entry);
+        }
+        let old = serde_json::json!({"ConsumeJoinTokenForIssue": {"token_hash": token_hash}});
+        assert!(decode(old).is_err());
+    }
+
+    /// A field this release doesn't know stops the entry from decoding. Read
+    /// and dropped, it would apply differently here than on the node that
+    /// wrote it, and the replicas would differ.
+    #[test]
+    fn an_entry_with_a_field_this_release_does_not_know_does_not_decode() {
+        let app = AppId::new("web", "production");
+        let entries = [
+            serde_json::json!({"AppDelete": {"app_id": app, "surprise": 1}}),
+            serde_json::json!({"UpgradeClear": {"upgrade_id": "u-1", "surprise": true}}),
+            // Inside a wrapper's own fields, and inside the change it carries.
+            serde_json::json!({"LeaseFenced": {
+                "lease_generation": 1,
+                "change": {"AppStop": {"app_id": app}},
+                "surprise": null,
+            }}),
+            serde_json::json!({"LeaseFenced": {
+                "lease_generation": 1,
+                "change": {"AppStop": {"app_id": app, "surprise": "x"}},
+            }}),
+            // Inside the council's own types that a kind carries.
+            serde_json::json!({"VolumeHoldsReleased": {"holds": [{
+                "app": app,
+                "node": NodeId::new("node-1"),
+                "surprise": 1,
+            }]}}),
+            serde_json::json!({"QuotaBlocked": {"blocked": [{
+                "app": app,
+                "error": crate::meat::quota::QuotaError::CpuExceeded {
+                    namespace: "production".into(),
+                    current: 900,
+                    requested: 200,
+                    limit: 1000,
+                },
+                "surprise": 1,
+            }]}}),
+            serde_json::json!({"Unschedulable": {"apps": [{
+                "app": app,
+                "why": crate::meat::types::Unschedulable {
+                    placed: 1,
+                    wanted: 3,
+                    reason: crate::meat::types::UnplacedReason::NoReadyNode,
+                },
+                "surprise": 1,
+            }]}}),
+        ];
+        for entry in entries {
+            let error = decode(entry.clone()).expect_err(&entry.to_string());
+            assert!(error.to_string().contains("unknown field"), "{error}");
+            // The same entry without the field decodes: the field alone
+            // is what's refused.
+            let known = without_surprise(entry);
+            assert!(decode(known.clone()).is_ok(), "{known}");
+        }
+    }
+
+    /// `value` with every `surprise` key removed, at any depth.
+    fn without_surprise(mut value: serde_json::Value) -> serde_json::Value {
+        match &mut value {
+            serde_json::Value::Object(fields) => {
+                fields.remove("surprise");
+                for field in fields.values_mut() {
+                    *field = without_surprise(field.take());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    *item = without_surprise(item.take());
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+
+    /// A snapshot holds the whole `DesiredState`. A top-level field this
+    /// release doesn't know is a collection it would silently lose.
+    #[test]
+    fn a_snapshot_with_a_field_this_release_does_not_know_does_not_decode() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        assert!(serde_json::from_value::<DesiredState>(snapshot.clone()).is_ok());
+        snapshot
+            .as_object_mut()
+            .unwrap()
+            .insert("surprise".into(), serde_json::json!([]));
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `surprise`"),
+            "{error}"
+        );
+    }
+
+    /// The council's other types that can be decoded refuse unknown fields
+    /// too: a member, in the log's and the snapshot's membership; a recovery
+    /// claim; and what a start replaces, inside `UpgradeStart`.
+    #[test]
+    fn the_councils_other_replicated_types_refuse_unknown_fields() {
+        let member = serde_json::json!({"addr": "127.0.0.1:9000", "name": "node-1"});
+        assert!(serde_json::from_value::<CouncilNodeInfo>(member).is_ok());
+        let member = serde_json::json!({"addr": "127.0.0.1:9000", "name": "node-1", "surprise": 1});
+        assert!(serde_json::from_value::<CouncilNodeInfo>(member).is_err());
+
+        let claim = serde_json::json!({"epoch": 1, "id": null});
+        assert!(serde_json::from_value::<RecoveryClaim>(claim).is_ok());
+        let claim = serde_json::json!({"epoch": 1, "id": null, "surprise": 1});
+        assert!(serde_json::from_value::<RecoveryClaim>(claim).is_err());
+
+        let replaces = serde_json::json!({"Resume": {"id": "u-0"}});
+        assert!(serde_json::from_value::<ReplacesPaused>(replaces).is_ok());
+        let replaces = serde_json::json!({"Resume": {"id": "u-0", "surprise": 1}});
+        assert!(serde_json::from_value::<ReplacesPaused>(replaces).is_err());
+    }
+
+    /// Nothing wrote `gitops_coordinator`, so a snapshot no longer has it.
+    #[test]
+    fn a_snapshot_has_no_gitops_coordinator() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        let fields = snapshot.as_object_mut().unwrap();
+        assert!(!fields.contains_key("gitops_coordinator"));
+        fields.insert("gitops_coordinator".into(), serde_json::Value::Null);
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `gitops_coordinator`"),
+            "{error}"
+        );
+    }
+
+    /// A hold is an object with `app` and `node`, so it can gain a field.
+    #[test]
+    fn a_snapshot_names_each_volume_hold() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        let holds = serde_json::json!([
+            {"app": AppId::new("cache", "default"), "node": "node-02"},
+            {"app": AppId::new("db", "default"), "node": "node-01"},
+        ]);
+        snapshot["volume_holds"] = holds.clone();
+        let state: DesiredState = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(state.volume_holds.len(), 2);
+        // Written in the set's order, whatever order they were read in.
+        assert_eq!(serde_json::to_value(&state).unwrap()["volume_holds"], holds);
+        let mut reversed = serde_json::to_value(DesiredState::default()).unwrap();
+        reversed["volume_holds"] = serde_json::json!([holds[1], holds[0]]);
+        let state: DesiredState = serde_json::from_value(reversed).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap()["volume_holds"], holds);
+    }
+
+    /// An override names its app as an `AppId` and holds the count, nothing
+    /// else: the reason the autoscaler gave isn't stored.
+    #[test]
+    fn a_snapshot_names_each_autoscale_override() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        let overrides = serde_json::json!([{
+            "app": AppId::new("web", "default"),
+            "replicas": 5,
+        }]);
+        snapshot["autoscale_overrides"] = overrides.clone();
+        let state: DesiredState = serde_json::from_value(snapshot.clone()).unwrap();
+        assert_eq!(state.autoscale_overrides.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["autoscale_overrides"],
+            overrides
+        );
+        snapshot["autoscale_overrides"][0]["reason"] = "cpu above target".into();
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `reason`"),
+            "{error}"
+        );
+    }
+
+    /// A tick's answer names each refused write's array and reason.
+    #[test]
+    fn a_task_array_tick_names_what_it_refused() {
+        let answer = serde_json::json!({"TaskArrayTicked": {"refused": [
+            {"batch_id": 7, "reason": "unknown array"},
+        ]}});
+        let response: CouncilResponse = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&response).unwrap(), answer);
     }
 
     /// Helper to create a minimal AppSpec for tests.

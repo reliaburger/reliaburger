@@ -365,6 +365,17 @@ mod tests {
         assert_eq!(next_renewal(&book), RETRY_EVERY);
     }
 
+    /// #3359 (3): a grant that lands past its own stop moment is noted as
+    /// a lapse, once per such answer. A leader can't make that noise by
+    /// answering slowly: the request gives up after `REQUEST_TIMEOUT`,
+    /// long before `LEASE - STOP_BUDGET`. Only a Bun stalled between its
+    /// send and the answer (a frozen process or VM) sees one, and then the
+    /// note is true: that answer's lease had run out before it arrived.
+    #[test]
+    fn a_renewal_gives_up_long_before_its_grant_could_arrive_lapsed() {
+        assert!(crate::bun::addresses::REQUEST_TIMEOUT * 10 <= LEASE - STOP_BUDGET);
+    }
+
     /// #3352: cut off, no leader answers; the lease runs out and the
     /// owner stops the replica on its own. The renewal that finds it so
     /// says so once, for Bun to log then, not when the link comes back.

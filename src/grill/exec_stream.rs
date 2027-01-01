@@ -114,7 +114,12 @@ pub enum ExecEvent {
 
 /// Ends a session when dropped: the command is killed if it still runs.
 #[derive(Debug)]
-pub struct SessionGuard(#[allow(dead_code)] tokio_util::sync::DropGuard);
+pub struct SessionGuard {
+    _cancel: tokio_util::sync::DropGuard,
+    /// A terminal runc exec's process spec, which holds the workload's
+    /// environment and goes with its session (#3334).
+    _process_file: Option<crate::off_runtime_drop::DropOffRuntime<super::bundle::ExecProcessFile>>,
+}
 
 /// A running streaming exec.
 ///
@@ -151,8 +156,21 @@ impl ExecSession {
             stdin,
             resize,
             events,
-            guard: SessionGuard(cancel.drop_guard()),
+            guard: SessionGuard {
+                _cancel: cancel.drop_guard(),
+                _process_file: None,
+            },
         }
+    }
+
+    /// Keep `file` until the session ends, then delete it off the runtime.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn delete_when_ended(
+        mut self,
+        file: crate::off_runtime_drop::DropOffRuntime<super::bundle::ExecProcessFile>,
+    ) -> ExecSession {
+        self.guard._process_file = Some(file);
+        self
     }
 }
 

@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::cluster::orchestrate::NodeAssignment;
-use crate::council::types::DesiredState;
+use crate::council::types::{DesiredState, VolumeHold};
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
 
@@ -30,7 +30,7 @@ use crate::meat::types::AppId;
 /// a managed-volume app's data as `desired` records it, whether the app runs
 /// or is stopped. A test lease's apps are left out: their storage is
 /// throwaway.
-pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<(AppId, NodeId)> {
+pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<VolumeHold> {
     desired
         .apps
         .iter()
@@ -38,21 +38,27 @@ pub(crate) fn recovery_holds(desired: &DesiredState) -> BTreeSet<(AppId, NodeId)
         .flat_map(|(app, spec)| {
             crate::cluster::orchestrate::volume_homes(desired, app, spec)
                 .into_iter()
-                .map(|node| (app.clone(), node))
+                .map(|node| VolumeHold {
+                    app: app.clone(),
+                    node,
+                })
         })
         .collect()
 }
 
 /// Whether `node` may start `app` only on volumes it already holds.
 pub(crate) fn starts_on_existing_volumes_only(
-    holds: &BTreeSet<(AppId, NodeId)>,
+    holds: &BTreeSet<VolumeHold>,
     app: &AppId,
     node: &NodeId,
 ) -> bool {
     // The set is ordered by app, then node, so this is a direct lookup;
     // it's built from clones only because `BTreeSet` looks up by the
-    // whole tuple.
-    holds.contains(&(app.clone(), node.clone()))
+    // whole hold.
+    holds.contains(&VolumeHold {
+        app: app.clone(),
+        node: node.clone(),
+    })
 }
 
 /// The nodes `app` is held on, for `relish inspect` and `relish wtf`.
@@ -64,13 +70,13 @@ pub(crate) fn held_nodes(desired: &DesiredState, app: &AppId) -> Vec<String> {
     desired
         .volume_holds
         .iter()
-        .filter(|(held, _)| held == app)
-        .map(|(_, node)| node.0.clone())
+        .filter(|hold| &hold.app == app)
+        .map(|hold| hold.node.0.clone())
         .collect()
 }
 
 /// The `VolumeHoldsReleased` write for the holds whose job is done, or
-/// `None` when none is. A pair is done once its node reports the app
+/// `None` when none is. A hold is done once its node reports the app
 /// running there, which proves the node has the volume, or once the node
 /// is no longer one of the app's homes (a restore, a move or a failover
 /// took the app elsewhere), and a deleted app's pairs go too. Left in
@@ -88,19 +94,20 @@ pub(crate) fn hold_releases(
                 .any(|running| running.app_name == app.name && running.namespace == app.namespace)
         })
     };
-    let pairs: Vec<(AppId, NodeId)> = desired
+    let holds: Vec<VolumeHold> = desired
         .volume_holds
         .iter()
-        .filter(|(app, node)| match desired.apps.get(app) {
+        .filter(|hold| match desired.apps.get(&hold.app) {
             None => true,
             Some(spec) => {
-                runs_there(app, node)
-                    || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
+                runs_there(&hold.app, &hold.node)
+                    || !crate::cluster::orchestrate::volume_homes(desired, &hold.app, spec)
+                        .contains(&hold.node)
             }
         })
         .cloned()
         .collect();
-    (!pairs.is_empty()).then_some(crate::council::types::RaftRequest::VolumeHoldsReleased { pairs })
+    (!holds.is_empty()).then_some(crate::council::types::RaftRequest::VolumeHoldsReleased { holds })
 }
 
 /// The managed volumes `assignment` needs that this node, with its volumes
@@ -180,11 +187,12 @@ pub(crate) mod tests {
 
         desired.enter_recovery_epoch(0);
 
-        let expected: BTreeSet<(AppId, NodeId)> = [
+        let expected: BTreeSet<VolumeHold> = [
             (AppId::new("db", "default"), NodeId::new("node-01")),
             (cache, NodeId::new("node-02")),
         ]
         .into_iter()
+        .map(|(app, node)| VolumeHold { app, node })
         .collect();
         assert_eq!(desired.volume_holds, expected);
     }
@@ -267,7 +275,10 @@ pub(crate) mod tests {
 
     fn released(request: Option<crate::council::types::RaftRequest>) -> Vec<(AppId, NodeId)> {
         match request {
-            Some(crate::council::types::RaftRequest::VolumeHoldsReleased { pairs }) => pairs,
+            Some(crate::council::types::RaftRequest::VolumeHoldsReleased { holds }) => holds
+                .into_iter()
+                .map(|hold| (hold.app, hold.node))
+                .collect(),
             other => panic!("expected a release, got {other:?}"),
         }
     }

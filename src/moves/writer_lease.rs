@@ -92,6 +92,7 @@ pub const RECOVERY_GRANT_HOLD: Duration = SILENCE_BEFORE_FAILOVER;
 /// grants for [`RECOVERY_GRANT_HOLD`] (#3285). Kept in council state
 /// (`DesiredState::recovered_council`) until a leader has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveredCouncil {
     /// The recovery epoch the recovery started.
     pub recovery_epoch: u64,
@@ -1323,6 +1324,9 @@ impl LeaseBook {
     /// The leases held here that no longer let their replica run at
     /// `now_ns`, each once until a grant renews it: their owners stop
     /// them now (#3352). A lease a refusal dropped isn't one of them.
+    /// A grant that lands already past its stop moment is noted again,
+    /// once per such answer; only a Bun stalled between a renewal and its
+    /// answer gets one, since a request gives up after two seconds (#3359).
     pub fn take_lapsed(&self, now_ns: u64) -> Vec<LeasePush> {
         let mut lapsed = Vec::new();
         for (replica, entry) in self.entries().iter_mut() {
@@ -1457,6 +1461,44 @@ impl LeaseBook {
             .get(replica)
             .filter(|entry| entry.placed)
             .ok_or_else(|| StartRefusal::NotPlaced(replica.clone()))?;
+        Self::lease_of(replica, entry, now_ns)
+    }
+
+    /// The lease a start of `replica` that has already launched still runs
+    /// under at `now_ns` (#3352, #3359): its check, once the workload's
+    /// owner runs, that no revoke slipped past it.
+    ///
+    /// Unlike [`start_lease`](Self::start_lease), a replica the last
+    /// placement poll left out still has its lease here while the book
+    /// keeps its entry. A poll can leave a replica out for a pass while the
+    /// leader still grants it, and killing the start then would cost a
+    /// restart for nothing. Nothing the leader said has ended that lease:
+    /// any refusal drops it, and any answer that names the replica while
+    /// it's left out takes it out of the book. Its owner still stops the
+    /// workload when the lease runs out, as it always does.
+    ///
+    /// This spares a left-out start only if no renewal answer lands in the
+    /// gap. An answer that does, even a grant, takes the unplaced entry out
+    /// of the book, and the next poll places it again with no lease, so
+    /// this refuses and the start is killed: conservative, not unsafe. The
+    /// start's retry brings it back once a grant arrives.
+    pub fn confirm_lease(
+        &self,
+        replica: &Replica,
+        now_ns: u64,
+    ) -> Result<WriterLease, StartRefusal> {
+        let entries = self.entries();
+        let entry = entries
+            .get(replica)
+            .ok_or_else(|| StartRefusal::NotPlaced(replica.clone()))?;
+        Self::lease_of(replica, entry, now_ns)
+    }
+
+    fn lease_of(
+        replica: &Replica,
+        entry: &BookEntry,
+        now_ns: u64,
+    ) -> Result<WriterLease, StartRefusal> {
         match entry.lease {
             Some(lease) if lease.allows(entry.epoch, now_ns, STOP_BUDGET) => Ok(lease),
             Some(lease) => Err(StartRefusal::NoLease {
@@ -2421,6 +2463,126 @@ mod tests {
         );
         assert!(book.take_lapsed(400 * SECOND).is_empty());
         assert_eq!(book.next_stop_ns(), None);
+    }
+
+    /// #3359: a placement poll can leave a running replica out for one
+    /// pass while the leader still grants it. A fresh start doesn't start
+    /// then, but one already launched, checking its lease again, keeps
+    /// running: the book still holds the leader's last grant, and nothing
+    /// the leader said has ended it. A revoke, a refusal, an answer that
+    /// names it while it's left out, or a newer epoch each end it.
+    #[test]
+    fn a_launched_start_survives_a_pass_that_leaves_its_replica_out_but_not_a_revoke() {
+        let now = 120 * SECOND;
+        let launched = |book: &LeaseBook| {
+            book.place(&BTreeMap::from([(replica(0), 2)]), 0);
+            book.grant(&replica(0), 2, 100 * SECOND).unwrap();
+            assert_eq!(book.start_lease(&replica(0), now), Ok(at(2, 160 * SECOND)));
+        };
+        let left_out = |book: &LeaseBook| book.place(&BTreeMap::new(), now);
+
+        let book = LeaseBook::default();
+        launched(&book);
+        left_out(&book);
+        assert_eq!(
+            book.start_lease(&replica(0), now),
+            Err(StartRefusal::NotPlaced(replica(0))),
+            "nothing new starts while it's left out"
+        );
+        assert_eq!(
+            book.confirm_lease(&replica(0), now),
+            Ok(at(2, 160 * SECOND)),
+            "a launched one keeps its lease"
+        );
+        // The next pass places it again: nothing was lost.
+        book.place(&BTreeMap::from([(replica(0), 2)]), now);
+        assert_eq!(book.start_lease(&replica(0), now), Ok(at(2, 160 * SECOND)));
+
+        // A revoke ends it, placed or left out.
+        for leave_out in [false, true] {
+            let book = LeaseBook::default();
+            launched(&book);
+            if leave_out {
+                left_out(&book);
+            }
+            book.revoke(&replica(0));
+            assert!(matches!(
+                book.confirm_lease(&replica(0), now),
+                Err(StartRefusal::NoLease { .. })
+            ));
+        }
+
+        // Any refusal ends it.
+        let book = LeaseBook::default();
+        launched(&book);
+        book.apply(
+            &WriterRenewAnswer {
+                granted: Vec::new(),
+                refused: vec![WriterRefused {
+                    replica: replica(0),
+                    refusal: WriterRefusal::NotPlacedHere,
+                }],
+                recovery_epoch: 0,
+            },
+            now,
+        );
+        assert!(book.confirm_lease(&replica(0), now).is_err());
+
+        // An answer that names it while it's left out takes it out of the
+        // book, so a revoke the answer carried can't be missed.
+        let book = LeaseBook::default();
+        launched(&book);
+        left_out(&book);
+        book.apply(
+            &WriterRenewAnswer {
+                granted: Vec::new(),
+                refused: vec![WriterRefused {
+                    replica: replica(0),
+                    refusal: WriterRefusal::FailingOver,
+                }],
+                recovery_epoch: 0,
+            },
+            now,
+        );
+        assert_eq!(
+            book.confirm_lease(&replica(0), now),
+            Err(StartRefusal::NotPlaced(replica(0)))
+        );
+
+        // Even a grant that lands while it's left out takes it out of the
+        // book, and the next pass places it again with no lease: the
+        // launched start is refused then, conservatively (review of #3397).
+        let book = LeaseBook::default();
+        launched(&book);
+        left_out(&book);
+        book.apply(
+            &WriterRenewAnswer {
+                granted: vec![ReplicaGrant {
+                    replica: replica(0),
+                    epoch: 2,
+                }],
+                refused: Vec::new(),
+                recovery_epoch: 0,
+            },
+            now,
+        );
+        book.place(&BTreeMap::from([(replica(0), 2)]), now);
+        assert!(matches!(
+            book.confirm_lease(&replica(0), now),
+            Err(StartRefusal::NoLease { .. })
+        ));
+
+        // Placed at a newer epoch: the launched one's lease is gone.
+        let book = LeaseBook::default();
+        launched(&book);
+        book.place(&BTreeMap::from([(replica(0), 3)]), now);
+        assert!(book.confirm_lease(&replica(0), now).is_err());
+
+        // A lease past its stop moment ends it too.
+        let book = LeaseBook::default();
+        launched(&book);
+        left_out(&book);
+        assert!(book.confirm_lease(&replica(0), 150 * SECOND).is_err());
     }
 
     #[test]

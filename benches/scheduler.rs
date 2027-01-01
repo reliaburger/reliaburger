@@ -222,7 +222,11 @@ fn bench_converged_extras(c: &mut Criterion) {
         .expect("a valid app spec");
         let app = AppId::new(format!("small{index:04}"), "default");
         if index % 5 == 0 {
-            many.autoscale_overrides.push((app.to_string(), 1));
+            many.autoscale_overrides
+                .push(reliaburger::council::types::AutoscaleOverride {
+                    app: app.clone(),
+                    replicas: 1,
+                });
         }
         many.apps.insert(app, spec);
     }

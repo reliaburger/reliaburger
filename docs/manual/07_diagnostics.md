@@ -363,7 +363,9 @@ minute by minute, as kubernetes-mixin's `CPUThrottlingHigh` alert does: "web
 throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit
 250m". It's a warning only when the share over the last 5 minutes has stayed
 at 25% or more for 15, so a burst raises nothing, and it clears within 5
-minutes of the throttling stopping. It's never critical. While a CPU
+minutes of the throttling stopping. An app that no longer runs on a node,
+because you deleted it or it moved, drops out of that node's counters at
+once, so a deleted app is never named. It's never critical. While a CPU
 autoscaler on the app has room to add replicas, it isn't raised at all, and
 its OK row says so (why: `observability`). `fault-on-app` is why an app
 misbehaves, so `relish agent context` ranks it with the other causes, ahead
@@ -577,6 +579,12 @@ leader renews the lease on its view of the others. So "keeps serving" then
 means through the nodes that run a replica. `inspect` adds a `Council:` line
 when the app runs on such a node. A council of three voters keeps its
 majority without any one of them.
+
+A daemon set's line ends `and a daemon set needs no replacement`, and its
+JSON `replacement` is `not_needed`. A daemon set runs one copy on each node
+that passes its filter, so the dead node's copy goes with it and nothing
+starts in its place: on three nodes, losing one leaves it at 2 of 3 until
+the node comes back. That's the app as you declared it, not a shortfall.
 
 A volume app with a `[standby]` is judged by the leader's own failover
 rules. Its standby takes over when it holds a whole copy within the app's
@@ -805,7 +813,7 @@ means, the numbers that decide it and the line of code that does (see
 | `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
 | `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one |
 | `failover-needs-recovery` | warning | An app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it |
-| `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node or a standby node that can't fence it) |
+| `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node, or a standby node that can't fence it or whose reports to the leader are overdue) |
 | `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
 | `volume-held-after-recovery` | critical | After a council recovery, a volume app isn't started on a home that doesn't hold its volume: `relish stop` it, then restore and apply it, or apply it to start it empty |
 | `volume-home-away` | critical | An app waits for the node holding its volume |

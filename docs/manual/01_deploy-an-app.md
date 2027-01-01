@@ -895,8 +895,8 @@ The flags are `docker exec`'s and `kubectl exec`'s:
 
 - `-i` sends your stdin to the command. When your stdin ends (end of the
   file, or Ctrl-D at a terminal), so does the command's.
-- `-t` gives the command a terminal of your terminal's size, and follows
-  when you resize your window. With `-i` as well, your terminal goes into raw
+- `-t` gives the command a terminal of your terminal's size from its first
+  moment, and follows when you resize your window. With `-i` as well, your terminal goes into raw
   mode for the session: every key, Ctrl-C and Ctrl-D included, goes to the
   remote terminal, which does the echoing and line editing. Ctrl-C then
   interrupts what runs in the shell, not `relish`, and `exit` or Ctrl-D at an
@@ -1646,6 +1646,12 @@ systemd's `SIGRTMIN+3`, doesn't stop the app from starting: Bun logs it and
 the stop sends SIGTERM, so set `stop_signal` if that's wrong for your app.
 Host (`exec` or `script`) workloads have no image, so theirs is always
 `stop_signal` or SIGTERM.
+
+A bash script that traps SIGINT can miss it. bash, which is `/bin/sh` on
+macOS, forgets a SIGINT that arrives just as a foreground command ends, and
+the stop then waits out the whole `stop_grace` before it kills the script.
+It's rare, but if your script decides how it stops, trap SIGTERM (the
+default `stop_signal`) instead: bash gives only SIGINT this treatment.
 
 The grace counts from when Bun first asks for the signal. On the process
 runtime, a process owner stalled by a long disk flush can miss its 2 s

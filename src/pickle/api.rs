@@ -4468,13 +4468,9 @@ mod tests {
         // A directory at the blob path deterministically refuses file deletion,
         // including when privileged qualification runs as root.
         std::fs::create_dir_all(&blob).unwrap();
-        state.catalog.write().await.apply_update_locations(
-            &super::super::types::UpdateLayerLocations {
-                updates: vec![(
-                    digest.clone(),
-                    std::collections::BTreeSet::from([state.node_raft_id, 99]),
-                )],
-            },
+        state.catalog.write().await.layer_locations.insert(
+            digest.0.clone(),
+            std::collections::BTreeSet::from([state.node_raft_id, 99]),
         );
         let report = super::super::types::GcReport {
             node_id: state.node_raft_id,

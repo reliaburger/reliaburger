@@ -534,10 +534,10 @@ The last two files arrived later, and we'll get to why in a moment.
 
 Look back at how the issuer handled a token: check it's unused, mark it consumed, then allocate a serial and sign. Three steps. On a single-threaded toy that's fine. In a real cluster it's a race waiting to happen. Two nodes fire the *same* leaked token at two different members at the same instant. Both members read the replicated state, both see the token as unused, both sail past the check, and now one token has minted two certificates with two serials. Not catastrophic on its own, but it's a duplicate-issuance bug in the part of the system whose entire job is to say "no" precisely.
 
-The fix is to make "check unused, mark consumed, allocate serial" a single indivisible operation. We already have a machine that does exactly one thing at a time in a total order across the whole cluster: the Raft log. So we added one log entry, `ConsumeJoinTokenForIssue`, that does all three inside the state machine:
+The fix is to make "check unused, mark consumed, allocate serial" a single indivisible operation. We already have a machine that does exactly one thing at a time in a total order across the whole cluster: the Raft log. So we added one log entry, `ConsumeJoinToken`, that does all three inside the state machine:
 
 ```rust
-RaftRequest::ConsumeJoinTokenForIssue { token_hash } => {
+RaftRequest::ConsumeJoinToken { token_hash } => {
     let Some(token) = /* find by hash */ else {
         return Some(CouncilResponse::Refused { reason: "join token not found".into() });
     };
@@ -552,6 +552,8 @@ RaftRequest::ConsumeJoinTokenForIssue { token_hash } => {
 ```
 
 Because every node applies the log serially, exactly one entry for a given token finds it unconsumed. That entry gets a `JoinTokenConsumed { serial }`; the racer's entry, and every retry, gets `Refused`. The issuer only signs *after* this returns a serial, so a token that lost the race never produces a certificate. One token, one cert — enforced by consensus, not by hope.
+
+A word on the name. This entry was born as `ConsumeJoinTokenForIssue`, because `ConsumeJoinToken` was taken by the older entry that only marks a token consumed. After the fix, the older entry had one caller left: the API handler behind revoking a node's join tokens. So two entries with nearly the same name did different things, and the plainer name belonged to the one that wasn't the join. Before 1.0 we swapped them round ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)): the marker is `RevokeJoinToken`, and the join is `ConsumeJoinToken`. A variant's name is what the log stores, so a rename is a format change like any other. You do it before anybody has a log worth keeping.
 
 The `Option<CouncilResponse>` return is Rust's way of saying "this entry might carry a verdict back to whoever proposed it". Most log entries return `None` (applied, nothing to report). This one returns `Some(...)` so the proposer learns which serial it won, or why it was turned away, without racing to read shared state back — the same pattern the plain serial allocator already used.
 

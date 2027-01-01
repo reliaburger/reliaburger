@@ -168,6 +168,7 @@ impl WorkloadKind {
 
 /// One policy a workload broke.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Finding {
     /// The policy's name.
     pub policy: String,

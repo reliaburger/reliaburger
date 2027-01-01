@@ -18,8 +18,9 @@ const REVISION_CHANGED: &str = "admission revision changed";
 const MAX_PLANS: usize = 8;
 
 /// Commit `request` against the revision read immediately before it,
-/// replanning when another entry was applied in between. Every other
-/// response, a refusal included, is returned unchanged.
+/// replanning when another entry was applied in between: the fixture sets a
+/// placement pass's `expected_log_id` itself, whatever the caller put
+/// there. Every other response, a refusal included, is returned unchanged.
 pub(crate) async fn write_admission_fixture(
     council: &CouncilNode,
     request: RaftRequest,
@@ -29,10 +30,12 @@ pub(crate) async fn write_admission_fixture(
         plans += 1;
         let previous = council.desired_state().await.last_applied_log;
         let planned = match request.clone() {
-            RaftRequest::SchedulingDecision(decision) => RaftRequest::SchedulingDecisions {
-                expected_log_id: previous,
-                decisions: vec![decision],
-            },
+            RaftRequest::SchedulingDecisions { decisions, .. } => {
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: previous,
+                    decisions,
+                }
+            }
             other => other,
         };
         let response = council.write(planned).await?;

@@ -10855,6 +10855,21 @@
           ]
         },
         {
+          "id": "interactive-exec-runc_exec_with_tty_starts_at_the_asked_size",
+          "binary": "reliaburger::runc_exec",
+          "test": "runc_exec_with_tty_starts_at_the_asked_size",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_exec.rs",
+            "src/grill/exec_stream.rs",
+            "src/grill/process_owner/exec.rs",
+            "src/grill/runc/owned.rs",
+            "src/grill/bundle.rs"
+          ]
+        },
+        {
           "id": "interactive-exec-runc_exec_resize_reaches_the_container",
           "binary": "reliaburger::runc_exec",
           "test": "runc_exec_resize_reaches_the_container",

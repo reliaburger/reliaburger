@@ -161,7 +161,8 @@ pub struct DiagnoseData {
     pub unknown: Vec<UnknownLine>,
     /// Checks that passed.
     pub ok: Vec<OkLine>,
-    /// What was redacted in the events (#2810).
+    // #2810.
+    /// What was redacted in the events.
     pub redactions: RedactionSummary,
 }
 
@@ -183,7 +184,8 @@ pub struct Finding {
     /// What a human would do about it. It may name commands that change the
     /// cluster; those are for a human to run, not an agent.
     pub suggestion: String,
-    /// The finding causing this one; start there (#2809).
+    // #2809.
+    /// The finding causing this one; start there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<WtfCause>,
     /// On `node-dead`, the apps it strands.

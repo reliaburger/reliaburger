@@ -178,6 +178,7 @@ fn fresh(reports: Vec<StateReport>) -> AggregatedState {
             .collect(),
         stale_nodes: Default::default(),
         stale_since: HashMap::new(),
+        capability_overdue_since: Default::default(),
         capabilities: HashMap::new(),
         readiness: HashMap::new(),
     }

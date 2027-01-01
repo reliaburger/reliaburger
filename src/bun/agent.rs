@@ -639,8 +639,9 @@ pub struct ClusterHandle {
     /// don't exercise partitions.
     pub partition_blocklists: PartitionBlocklists,
     /// Shared CRL used by the internal mTLS verifiers. bun's security refresh
-    /// ticker updates it as `RevokeCertificate` entries replicate, so a
-    /// revoked peer is refused on its next handshake without a restart.
+    /// ticker copies the council's CRL into it, so a peer whose node was
+    /// decommissioned (`DecommissionNode`), or whose serial a council
+    /// recovery revoked, is refused on its next handshake without a restart.
     pub crl_handle: crate::sesame::mtls::CrlHandle,
 }
 

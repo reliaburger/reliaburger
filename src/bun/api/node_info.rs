@@ -364,7 +364,9 @@ async fn local_cpu_throttling(
     window_seconds: u64,
     now: u64,
 ) -> crate::bun::diagnostics::DiagnosticSource<Vec<crate::bun::diagnostics::CpuThrottleEvidence>> {
-    use crate::bun::diagnostics::{DiagnosticSource, cpu_throttle_history, read_cpu_limits};
+    use crate::bun::diagnostics::{
+        DiagnosticSource, cpu_throttle_history, drop_departed_apps, read_cpu_limits,
+    };
     use crate::mayo::collector::{
         CPU_PERIODS_METRIC, CPU_THROTTLED_PERIODS_METRIC, CPU_THROTTLED_SECONDS_METRIC,
     };
@@ -405,10 +407,22 @@ async fn local_cpu_throttling(
             reason: "CPU throttling needs Linux cgroup v2's cpu controller".to_string(),
         };
     }
-    let limits = read_cpu_limits(&gather_statuses(state).await).await;
+    // A deleted app's counters stay in the store for the whole lookback;
+    // only apps with an instance here now are reported (#3369). Without the
+    // instance list, nothing is dropped: a stale row beats a missing one.
+    let statuses = local_statuses(state).await;
+    let limits = read_cpu_limits(statuses.as_deref().unwrap_or_default()).await;
+    let mut value = cpu_throttle_history(&rows, window_seconds, &limits);
+    if let Ok(statuses) = &statuses {
+        let present = statuses
+            .iter()
+            .map(|status| (status.namespace.clone(), status.app_name.clone()))
+            .collect();
+        value = drop_departed_apps(value, &present);
+    }
     DiagnosticSource::Available {
         observed_at: now,
-        value: cpu_throttle_history(&rows, window_seconds, &limits),
+        value,
     }
 }
 
@@ -505,6 +519,7 @@ pub(super) async fn desired_apps_handler(
 pub(super) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
+    fencing: &crate::standby::failover::FencingMap,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
     let live_nodes = live.map_or(1, |live| live.len().max(1));
     let now_unix_secs = std::time::SystemTime::now()
@@ -524,8 +539,8 @@ pub(super) fn council_app_evidence(
             let override_replicas = desired
                 .autoscale_overrides
                 .iter()
-                .find(|(app, _)| *app == app_id.to_string())
-                .map(|(_, replicas)| *replicas);
+                .find(|scaled| &scaled.app == app_id)
+                .map(|scaled| scaled.replicas);
             crate::bun::diagnostics::DesiredAppEvidence {
                 moving_copies: crate::moves::moving_copies(&desired.moves, app_id),
                 app: app_id.name.clone(),
@@ -599,6 +614,7 @@ pub(super) fn council_app_evidence(
                             desired,
                             app_id,
                             now_unix_secs.saturating_mul(1000),
+                            fencing,
                         );
                     standby
                 }),
@@ -676,7 +692,8 @@ pub(super) async fn gather_desired_apps(
             }
             None => None,
         };
-        council_app_evidence(&desired, live.as_ref())
+        let fencing = fencing_now(state);
+        council_app_evidence(&desired, live.as_ref(), &fencing)
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (response, receiver) = oneshot::channel();
@@ -693,6 +710,18 @@ pub(super) async fn gather_desired_apps(
         .map_err(|_| "desired-app query timed out".to_string())??
     };
     Ok(apps)
+}
+
+/// What this node's reports say of each node's fencing, now: empty
+/// without an aggregator (every node then reads as not reported yet).
+pub(super) fn fencing_now(state: &ApiState) -> crate::standby::failover::FencingMap {
+    let now = tokio::time::Instant::now();
+    state
+        .aggregated_rx
+        .as_ref()
+        .map_or_else(Default::default, |reports| {
+            crate::standby::failover::fencing_map(&reports.borrow(), now)
+        })
 }
 
 /// Ask the leader's API for its desired apps.

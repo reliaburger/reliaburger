@@ -38,6 +38,7 @@ pub struct NamespaceUsage {
 /// Also the durable reason an app isn't placed: the leader records it in
 /// the council's `DesiredState::quota_blocked`, so it is serialisable.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(deny_unknown_fields)]
 pub enum QuotaError {
     #[error("namespace {namespace:?} would exceed CPU quota: {current}+{requested} > {limit}m")]
     CpuExceeded {

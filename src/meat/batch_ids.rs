@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// The next id to hand out. Monotonic; never reset or reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchIds {
     /// Next id to allocate. Ids start at 1.
     pub next_batch_id: u64,

@@ -605,7 +605,7 @@ pub enum ReplicationResult {
 
 ### 4.2 Raft State Machine Entries
 
-> **Original sketch; `PickleRaftCommand` is not in the tree.** The shipped commands are variants of `RaftRequest` in `src/council/types.rs`: `ManifestCommit`, `UpdateLayerLocations`, `GcReport`, `DeleteTag`, `AttachSignature`, `ConfirmImageCopy` and `ExpireManifest`.
+> **Original sketch; `PickleRaftCommand` is not in the tree.** The shipped commands are variants of `RaftRequest` in `src/council/types.rs`: `ManifestCommit`, `GcReport`, `DeleteTag`, `AttachSignature`, `ConfirmImageCopy` and `ExpireManifest`. The sketch's `UpdateLayerLocations` has no counterpart. The enum had a variant of that name, which the state machine refused and nothing proposed, until [#3403](https://github.com/reliaburger/reliaburger/issues/3403) removed it: no entry replaces a layer's holder set wholesale, and the struct and the catalogue method behind it went too. A commit names its holders, `ConfirmImageCopy` adds one and `GcReport` removes one.
 
 ```rust
 /// Commands proposed to the Raft state machine for Pickle operations.

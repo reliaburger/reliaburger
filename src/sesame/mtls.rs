@@ -10,8 +10,11 @@
 //!   build a path to the Root CA trust anchor.
 //! - Revocation comes from the Raft-replicated [`Crl`], shared through a
 //!   [`CrlHandle`], not from X.509 CRL files. Every handshake re-reads the
-//!   handle, so a `RevokeCertificate` write takes effect on the next
-//!   connection without rebuilding any config.
+//!   handle, so a change to the council's CRL takes effect on the next
+//!   connection without rebuilding any config. Two things change it: a
+//!   `DecommissionNode` entry retires a node's identity, and a council
+//!   recovery lists the serials it revoked (the recovery identity it
+//!   spent and the leaf that identity replaced) in the state it restores.
 //!
 //! The client side uses [`PinnedChainServerVerifier`], which checks the chain
 //! against the pinned cluster CAs and skips hostname verification (peers are

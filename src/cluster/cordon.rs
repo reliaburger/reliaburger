@@ -42,9 +42,11 @@ pub const MAX_CORDONED_NODES: usize = crate::onion::catalog::MAX_ENDPOINT_CONSUM
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CordonReason {
-    /// A person or an agent cordoned it (`relish cordon`, #656).
+    // #656.
+    /// A person or an agent cordoned it (`relish cordon`).
     Operator,
-    /// An operator is draining it (`relish drain`, #656): what it runs
+    // #656.
+    /// An operator is draining it (`relish drain`): what it runs
     /// moves elsewhere, or is named if it can't.
     Drain,
     /// A rolling bun upgrade is swapping its binary (`relish upgrade`).
@@ -129,18 +131,20 @@ impl fmt::Display for CordonReason {
 /// cordon` and `uncordon` keep that model: a cordon says "this node takes no
 /// new work", not "until I say so".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CordonMark {
     /// Who set it: the name of the operator's token, as the audit trail
     /// prints it ([`operator_setter`]), or the run that holds the node
     /// (`upgrade up-1`, `OS rollout os-3`, `node-drain fault 7`).
     pub set_by: String,
+    // #3206.
     /// When, in Unix milliseconds. It comes from the Raft entry that set the
     /// mark, never from the applying replica's clock, so every replica
     /// stores the same value: the operator's write carries it, the upgrade
     /// and the OS rollout use the time their run moved the node into the
     /// phase that holds it, the fault the time its grant started, and a
     /// drain its start. A drain started again by whoever started it keeps
-    /// the mark, so this stays the start of the first (#3206).
+    /// the mark, so this stays the start of the first.
     pub set_at_unix_ms: u64,
 }
 

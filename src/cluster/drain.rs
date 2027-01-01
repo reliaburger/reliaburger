@@ -73,6 +73,7 @@ pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 /// One drain, as the council holds it: who started it, when, how long it
 /// may take, and whether it may stop what can't move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrainRecord {
     /// Who started it: the name of the operator's token
     /// ([`crate::cluster::cordon::operator_setter`]), or `OS rollout <id>`.
@@ -93,7 +94,6 @@ pub struct DrainRecord {
     /// Whether it moves volume apps cold (`--move-volumes`, #657): each
     /// replica with a managed volume stops, its volume travels, and it
     /// starts on another node. Off, they block the drain, as before.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub move_volumes: bool,
 }
 
@@ -118,6 +118,7 @@ impl DrainOptions {
 /// principal can be any text, an OIDC `sub` included (the review of #3106).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum DrainOwner {
     /// `relish drain`.
     Operator,
@@ -139,6 +140,7 @@ impl DrainRecord {
 
 /// A replica a forced drain stopped rather than moved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForcedStop {
     /// The app.
     pub app: AppId,
@@ -698,12 +700,11 @@ pub(crate) fn wanted_replicas(
     if desired.stopped_apps.contains(app) {
         return Some(0);
     }
-    let key = app.to_string();
     let scaled = desired
         .autoscale_overrides
         .iter()
-        .find(|(name, _)| *name == key)
-        .map(|(_, replicas)| *replicas);
+        .find(|scaled| &scaled.app == app)
+        .map(|scaled| scaled.replicas);
     let replicas = match (scaled, spec.replicas) {
         (Some(replicas), _) => replicas,
         (None, Replicas::Fixed(replicas)) => replicas,
@@ -3258,6 +3259,26 @@ mod tests {
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
         let done = status(&desired, "n1", 120, running(&[])).unwrap();
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+    }
+
+    /// A stored drain always says whether it moves volumes: the key is
+    /// written when it's false, and a record without it doesn't decode.
+    #[test]
+    fn a_stored_drain_always_says_whether_it_moves_volumes() {
+        let record = DrainRecord {
+            set_by: "alice".into(),
+            owner: DrainOwner::Operator,
+            started_at_unix_secs: 1,
+            timeout_secs: 2,
+            force: false,
+            forced_stops: vec![],
+            move_volumes: false,
+        };
+        let mut json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["move_volumes"], false);
+        json.as_object_mut().unwrap().remove("move_volumes");
+        let error = serde_json::from_value::<DrainRecord>(json).unwrap_err();
+        assert!(error.to_string().contains("move_volumes"), "{error}");
     }
 
     #[test]

@@ -487,8 +487,11 @@ pub enum RaftRequest {
     AppSpec { app_id: AppId, spec: Box<AppSpec> },
     /// Delete an app.
     AppDelete { app_id: AppId },
-    /// Record a scheduling decision.
-    SchedulingDecision(SchedulingDecision),
+    /// Commit one placement pass, planned at `expected_log_id`.
+    SchedulingDecisions {
+        expected_log_id: Option<LogId<u64>>,
+        decisions: Vec<SchedulingDecision>,
+    },
     /// Set a cluster configuration key.
     ConfigSet { key: String, value: String },
     // ... several dozen more: registry manifests and GC reports, GitOps

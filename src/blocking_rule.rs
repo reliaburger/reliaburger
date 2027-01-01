@@ -257,7 +257,7 @@ impl std::fmt::Display for Site {
 /// Whether `attrs` make an item test-only: a `cfg` that names `test`
 /// (`#[cfg(test)]`, `#[cfg(all(test, target_os = "linux"))]`), or a test
 /// function's own attribute (`#[test]`, `#[tokio::test]`).
-fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let names_test = attr.path().is_ident("cfg")
             && attr.meta.require_list().is_ok_and(|list| {
@@ -275,7 +275,7 @@ fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn path_text(path: &syn::Path) -> String {
+pub(crate) fn path_text(path: &syn::Path) -> String {
     path.segments
         .iter()
         .map(|segment| segment.ident.to_string())
@@ -1437,7 +1437,7 @@ fn sites_in_files(files: &[(String, String)]) -> Vec<Hit> {
 }
 
 /// Every `.rs` file under `src/` that isn't test-only by its path.
-fn source_files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn source_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut directories = vec![root.join("src")];
     while let Some(directory) = directories.pop() {

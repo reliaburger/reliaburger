@@ -2548,6 +2548,102 @@ wider window to catch the same bug.
 The same check for job outcomes (exactly one completion per task-array chunk)
 is later work.
 
+## Every format is on a list
+
+`src/formats.rs` lists every family of bytes Reliaburger sends between
+nodes or stores, with its encoding, the number that guards it and the files
+that encode or decode it
+([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). From
+1.0.0 those formats have to stay readable across an upgrade, so a new one
+mustn't arrive unnoticed.
+
+`formats::every_file_that_encodes_bytes_is_in_a_family` parses `src/` with
+`syn` and counts, outside test code, the `postcard::`, `serde_json::` and
+`toml::` `to_…` and `from_…` calls, the `to_le_bytes` and `to_be_bytes`
+family, and `.json(..)` on an HTTP client. It runs in `make test`, and
+fails when:
+
+- a file with such a call is in no family: add it to the one it belongs to,
+  or add a family;
+- a file in a stored or wire family has a different number of calls than
+  its entry says: check whether the new call is a format the list already
+  has, then change the number. If an existing format changed, raise
+  `CURRENT` in `src/compatibility.rs` too;
+- a listed file has no call left: take it out.
+
+Files in the `Surface` families (the HTTP API, `relish`'s output, config
+files) and the `Neither` ones (other people's formats, tooling) are named
+without a count.
+
+The check sees calls, not types. A new field or enum variant that reaches an
+existing call changes a format without changing the count; the release
+fixtures of [#3408](https://github.com/reliaburger/reliaburger/issues/3408)
+are for that.
+
+### Replicated types refuse unknown fields
+
+`src/replicated.rs` checks one thing the list above can't: that every type a
+Raft log entry or a snapshot carries has `#[serde(deny_unknown_fields)]`. A
+follower that skips a field it doesn't know applies less than the node that
+wrote the entry, and the replicas differ.
+
+`replicated::every_replicated_type_refuses_unknown_fields_or_says_why`
+parses `src/` with `syn`, starts at `RaftRequest` and `DesiredState`, and
+follows every field's type, by the last segment of its name, to its
+definition, and on from there. It fails when:
+
+- a struct with named fields, or an enum with a struct-like variant, is
+  reached without the attribute: add it, and a sample to `SAMPLES`. If the
+  type can't take it, add a row to `EXCEPTIONS` with the reason;
+- a name is defined more than once in `src/`: say which file the replicated
+  types mean, in `SAME_NAME`;
+- a name isn't defined in `src/` at all: add it to `FOREIGN` with where it
+  comes from;
+- a row of any of those lists is no longer needed: take it out.
+
+`every_sample_is_refused_for_its_unknown_field` then decodes one JSON sample
+per type, each with a field named `surprise`, and expects serde to refuse it
+for that field. `every_replicated_type_with_the_attribute_has_a_sample`
+compares the samples with what the walk found, so neither list goes stale.
+
+The attribute goes wherever the type goes. A replicated type that an API
+answer or a node's own file also holds is strict there too.
+
+### API answers aren't replicated types
+
+That last point is a problem for a client. An older `relish` that decodes an
+answer into a strict type fails the day the server adds a field to it. So an
+answer gets a type of its own, which ignores what it doesn't know
+([#3434](https://github.com/reliaburger/reliaburger/issues/3434)).
+
+`answers::no_answer_relish_decodes_is_a_replicated_type` in `src/answers.rs`
+holds the line while that work is done. It finds the types `relish` decodes
+answers into, walks their fields as the replicated check does, and fails
+when it reaches a type the replicated check holds to the attribute. The
+roots are, outside test code:
+
+- in `src/relish/client.rs`, the success type of every `async fn` that
+  returns a `Result`;
+- anywhere under `src/relish/`, the type in `.json::<T>()`, in a
+  `serde_json::from_…::<T>(..)` call or in one of the client's typed
+  helpers, and the type of a `let` whose value comes from such a call.
+
+It fails when:
+
+- an answer reaches a replicated type that isn't in `EXCEPTIONS`: give the
+  answer its own type. Don't add a row; the list holds the overlaps there
+  were when the check was written, and only shrinks;
+- a row of `EXCEPTIONS` no longer overlaps: take it out;
+- a function under `src/relish/` decodes a replicated type from a JSON
+  file, not an answer: add it to `NOT_ANSWERS` with what the file is;
+- a name is defined more than once and not in the file that mentions it:
+  say which in `SAME_NAME`.
+
+It can't see an answer read as `serde_json::Value`, a decode whose type is
+only inferred outside the client, a decode inside a macro's arguments, or a
+reader that isn't `relish`: the dashboard, another node, an outside
+controller.
+
 ## Temporary files
 
 A test cleans up what it creates in `$TMPDIR`. macOS never empties that
@@ -2639,6 +2735,28 @@ The usual causes, and their fixes:
   [`scripts/gym/module_tmp.py`](../scripts/gym/module_tmp.py), which points
   `tempfile` and `$TMPDIR` at one directory per test module and removes it,
   because the code they drive makes its own scratch directories too.
+- **A process owner's control socket.** Each owner listens on
+  `/tmp/rbp-<uid>-<nonce>/control.sock`, a short fixed path whatever
+  `$TMPDIR` says, so the guard never sees it. An owner removes the
+  directory when it retires, and since #3039 whenever else it exits, on an
+  error too (`BoundSocket` in `src/grill/process_owner.rs`). Only a
+  SIGKILL leaves one, and Bun's recovery removes that when it retires the
+  launch; a test that kills an owner outright and drops the launch's
+  directory removes the socket directory itself, as `Owner`'s `Drop` in
+  `tests/suite/process_owner.rs` and `remove_dead_owner_sockets` in
+  `tests/runc_roles.rs` do. Before that, `make test` left about
+  five a run, and the Studio's `/tmp` held 1,683 of them.
+
+A guard stopped by SIGTERM, SIGHUP or Ctrl-C (an agent's tool timing out,
+a closed terminal) stops the suite and every process below it, still
+removes its directory, and exits with 128 plus the signal. One killed
+outright can't, so each guard holds a lock on `<directory>.guard` beside
+its directory, which the suite inherits, and every guard starts by
+removing the directories whose lock nobody holds: neither a guard nor
+anything its suite started. It touches
+nothing without such a lock file, so it never removes another tool's files
+in a shared `/tmp`. Before this, every interrupted `make test-cluster` left
+its whole directory in `/tmp`.
 
 A few things must be shared with other runs, at the same time or later, and
 so can't live in a private directory. The fixture scripts and installer
@@ -2766,12 +2884,17 @@ Homebrew's Python 3.13 on the Studio took 35 seconds over every lookup of
 has `HTTPServer` and `ThreadingHTTPServer` subclasses that name the server
 after its address instead, and runs as a drop-in for `python3 -m http.server`
 with the same arguments. `job_soak.py` and `soak_alert_receiver.py` are
-copied alone into the soak's guests, so each overrides `server_bind` itself.
+copied alone into the soak's guests, and the hardware lab's
+[`stall-server.py`](../image/lab/hardware/stall-server.py) runs under
+`python3 -I`, which can't import a sibling directory's module, so each of
+those three overrides `server_bind` itself.
 
 [`test_no_lookup_http.py`](../scripts/release/test_no_lookup_http.py), in
 `make test-ci-scripts`, makes `socket.getfqdn` raise while each server binds
-and serves, and fails when anything under `scripts/`, `image/tests/`, the
-`Makefile` or the workflows starts a standard-library server.
+and serves, and fails when anything under `scripts/`, `image/tests/`,
+`image/lab/`, the `Makefile` or the workflows starts a standard-library
+server. The one exception is the lab VM's cloud-init, which serves files
+from the Ubuntu guest's own `python3`.
 [`require_fast_lookup.py`](../scripts/release/require_fast_lookup.py) fails
 in about a second when the `python3` running it takes longer than that to
 name 127.0.0.1 or ::1; the process-runtime lane runs it first

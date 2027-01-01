@@ -760,6 +760,10 @@ pub fn spawn_leader_scheduler(
                             voters,
                             stale,
                             now_unix_ms: unix_now_ms(),
+                            fencing: crate::standby::failover::fencing_map(
+                                &reports,
+                                tokio::time::Instant::now(),
+                            ),
                         };
                         super::resilience::answer(&assessing, request.response, inputs).await;
                         continue 'tick;
@@ -1221,7 +1225,10 @@ fn quota_blocked_update(
     Some(RaftRequest::QuotaBlocked {
         blocked: planned
             .iter()
-            .map(|(app_id, reason)| (app_id.clone(), reason.clone()))
+            .map(|(app_id, reason)| crate::council::types::QuotaBlockedApp {
+                app: app_id.clone(),
+                error: reason.clone(),
+            })
             .collect(),
     })
 }
@@ -1243,7 +1250,10 @@ fn unschedulable_update(
     Some(RaftRequest::Unschedulable {
         apps: planned
             .iter()
-            .map(|(app_id, short)| (app_id.clone(), *short))
+            .map(|(app_id, short)| crate::council::types::UnschedulableApp {
+                app: app_id.clone(),
+                why: *short,
+            })
             .collect(),
     })
 }
@@ -2222,7 +2232,7 @@ pub fn plan_pass(
         let override_replicas = if desired.stopped_apps.contains(app_id) {
             Some(0)
         } else {
-            overrides.get(app_id.to_string().as_str()).copied()
+            overrides.get(app_id).copied()
         };
         // A daemon set targets every *eligible* node, so its convergence count
         // is the eligible-node count, not every alive node (M25), plus the
@@ -3443,15 +3453,16 @@ fn scheduler_resources(spec: &AppSpec) -> Resources {
     crate::meat::admission::app_requests(spec)
 }
 
-/// Each autoscaled app's override, keyed by its `name/namespace` string as
-/// desired state stores it. Built once per pass, so finding an app's
-/// override is one lookup, not a scan of the list with an allocation per
-/// entry (#2458).
-fn autoscale_overrides(desired: &crate::council::types::DesiredState) -> HashMap<&str, u32> {
+/// Each autoscaled app's override, keyed by its app. Built once per pass,
+/// so finding an app's override is one lookup, not a scan of the list
+/// (#2458).
+fn autoscale_overrides(
+    desired: &crate::council::types::DesiredState,
+) -> HashMap<&crate::meat::types::AppId, u32> {
     desired
         .autoscale_overrides
         .iter()
-        .map(|(app, replicas)| (app.as_str(), *replicas))
+        .map(|scaled| (&scaled.app, scaled.replicas))
         .collect()
 }
 
@@ -3530,7 +3541,7 @@ pub fn spawn_autoscaler(
                 // Baseline the tracker at the current effective replica
                 // count (override if one exists, else the spec's).
                 let baseline = overrides
-                    .get(app_id.to_string().as_str())
+                    .get(app_id)
                     .copied()
                     .unwrap_or(match spec.replicas {
                         Replicas::Fixed(n) => n,
@@ -7842,6 +7853,8 @@ mod tests {
                         let _ = response.send(false);
                     }
                     AgentCommand::RecordConvergedRollouts { .. } => {}
+                    // The standby worker looks for cuts once (#3368).
+                    AgentCommand::VolumesDir { .. } => {}
                     _ => panic!("unexpected command"),
                 }
             }
@@ -7963,6 +7976,8 @@ mod tests {
                             }
                         }
                         AgentCommand::RecordConvergedRollouts { .. } => {}
+                        // The standby worker looks for cuts once (#3368).
+                        AgentCommand::VolumesDir { .. } => {}
                         _ => panic!("unexpected mutation during retirement"),
                     }
                 }
@@ -9238,6 +9253,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9286,6 +9302,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9332,6 +9349,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("guarded"), guarded)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("guarded"), capability)]),
             readiness: HashMap::new(),
         };
@@ -9386,6 +9404,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("unsafe"), unsafe_report)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::from([(NodeId::new("unsafe"), capability)]),
             readiness: HashMap::new(),
         };
@@ -9414,6 +9433,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9597,6 +9617,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9713,6 +9734,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -9949,6 +9971,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -10403,6 +10426,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -14119,6 +14143,7 @@ image = "web:v1"
             reports: HashMap::new(),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -15216,7 +15241,10 @@ image = "web:v1"
         assert_eq!(
             quota_blocked_update(&recorded, &moved),
             Some(RaftRequest::QuotaBlocked {
-                blocked: vec![(greedy.clone(), reason(200))],
+                blocked: vec![crate::council::types::QuotaBlockedApp {
+                    app: greedy.clone(),
+                    error: reason(200),
+                }],
             }),
             "a changed reason is written"
         );
@@ -15252,7 +15280,10 @@ image = "web:v1"
         else {
             panic!("the first pass records the block");
         };
-        desired.quota_blocked = blocked.into_iter().collect();
+        desired.quota_blocked = blocked
+            .into_iter()
+            .map(|blocked| (blocked.app, blocked.error))
+            .collect();
 
         for _ in 0..3 {
             let again = quota_pass(&desired);
@@ -15496,6 +15527,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -15534,6 +15566,7 @@ image = "web:v1"
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
             stale_nodes: Default::default(),
             stale_since: Default::default(),
+            capability_overdue_since: Default::default(),
             capabilities: HashMap::new(),
             readiness: HashMap::new(),
         };
@@ -16962,8 +16995,17 @@ mod scheduler_policy {
         else {
             panic!("the first short pass records the app");
         };
-        assert_eq!(apps, [(app.clone(), first.unschedulable[&app])]);
-        desired.unschedulable = apps.into_iter().collect();
+        assert_eq!(
+            apps,
+            [crate::council::types::UnschedulableApp {
+                app: app.clone(),
+                why: first.unschedulable[&app],
+            }]
+        );
+        desired.unschedulable = apps
+            .into_iter()
+            .map(|short| (short.app, short.why))
+            .collect();
         desired
             .scheduling
             .insert(app.clone(), first.decisions[0].placements.clone());

@@ -49,6 +49,7 @@ impl fmt::Display for CaRole {
 
 /// A private key encrypted with an HKDF-derived wrapping key (AES-256-GCM).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WrappedKey {
     /// AES-256-GCM ciphertext of the private key DER.
     pub ciphertext: Vec<u8>,
@@ -66,6 +67,7 @@ pub struct WrappedKey {
 /// CA as `Active` and marks the one it replaces `Retiring`: verifiers still
 /// trust it, but nothing new is signed with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CaState {
     /// Signs new certificates and is trusted by every verifier.
     Active,
@@ -81,6 +83,7 @@ pub enum CaState {
 
 /// One CA in the hierarchy (root, node, workload, or ingress).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CertificateAuthority {
     /// Which CA this is.
     pub role: CaRole,
@@ -107,6 +110,7 @@ pub struct CertificateAuthority {
 /// The node leaf the council last issued to a node, kept so finalising a Node
 /// CA rotation can tell whether any node still depends on the retiring CA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeLeafRecord {
     /// The serial allocated for the leaf.
     pub serial: SerialNumber,
@@ -134,6 +138,7 @@ pub struct NodeLeafRecord {
 /// locally and sends the certificate back. The private key never leaves the
 /// cluster and the root key never reaches it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingIntermediate {
     /// Which intermediate this replaces.
     pub role: CaRole,
@@ -262,6 +267,7 @@ pub struct WorkloadIdentity {
 /// Stored in Raft as part of `SecurityState`. The Ed25519 private key
 /// is wrapped with the same HKDF mechanism used for CA private keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OidcSigningConfig {
     /// Ed25519 private key for signing JWTs, wrapped with AES-256-GCM.
     pub signing_key_wrapped: WrappedKey,
@@ -280,6 +286,7 @@ pub struct OidcSigningConfig {
 /// lifetime, so the old public key stays in JWKS and keeps verifying until
 /// `not_after`. Its private key is dropped: it never signs again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetiringOidcKey {
     /// Ed25519 public key bytes.
     pub public_key_der: Vec<u8>,
@@ -451,6 +458,7 @@ impl fmt::Display for ApiRole {
 
 /// Scope restrictions on an API token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TokenScope {
     /// If set, token can only act on these app names.
     pub apps: Option<Vec<String>>,
@@ -475,6 +483,7 @@ impl TokenScope {
 
 /// An API token for human or CI access to the cluster.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiToken {
     /// Human-readable name for the token.
     pub name: String,
@@ -507,6 +516,7 @@ pub struct ApiToken {
 /// What an agent token's fault grant records: the person who made it, so
 /// every fault the agent injects names them in the audit log (#2845).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaultGrant {
     /// The minting token's name.
     pub sponsor: String,
@@ -517,6 +527,7 @@ pub struct FaultGrant {
 /// A rotated-out token secret that keeps working until `valid_until`, so
 /// clients can move to the new secret without an outage (F05 I3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreviousSecret {
     /// SHA-256 digest of the old secret.
     pub token_hash: Vec<u8>,
@@ -528,6 +539,7 @@ pub struct PreviousSecret {
 /// carries it. The leader hashes the secret and reads the clock, so every
 /// replica applies the same values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenRotation {
     /// The token being rotated.
     pub name: String,
@@ -554,6 +566,16 @@ pub enum AgeKeyScope {
     Namespace(String),
 }
 
+/// The `code` of the 503 the public-key route answers while the leader
+/// hasn't created an opted-in namespace's key yet (#3389). `relish secret
+/// pubkey` waits on this code, and on no other 503.
+pub const SECRET_KEY_NOT_READY: &str = "secret_key_not_ready";
+
+/// The `code` of the 503 the public-key route answers when it needs the
+/// leader and can't reach one, as during an election (#3389). `relish
+/// secret pubkey` waits on it like [`SECRET_KEY_NOT_READY`].
+pub const LEADER_UNAVAILABLE: &str = "leader_unavailable";
+
 /// Public recipient and generation for encrypting new cluster secrets.
 ///
 /// This response deliberately contains no wrapped or plaintext private key.
@@ -567,6 +589,7 @@ pub struct SecretPublicKey {
 
 /// An age keypair used for encrypting/decrypting secrets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgeKeypair {
     /// The scope of this keypair.
     pub scope: AgeKeyScope,
@@ -591,6 +614,7 @@ pub struct AgeKeypair {
 /// rotation checks these records — a secret still sealed under an older
 /// generation blocks retirement of the key that can decrypt it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecretSeal {
     /// The scope whose key sealed the value.
     pub scope: AgeKeyScope,
@@ -606,6 +630,7 @@ pub struct SecretSeal {
 /// every re-sealed value commit in one Raft entry, so no replica ever sees
 /// the key without the values it can open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResealedSecret {
     /// The app whose environment holds the value.
     pub app_id: crate::meat::types::AppId,
@@ -635,6 +660,7 @@ pub enum AttestationMode {
 
 /// A one-time-use join token for adding a node to the cluster.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JoinToken {
     /// SHA-256 hash of the token value (plaintext is never stored).
     pub token_hash: [u8; 32],
@@ -657,6 +683,7 @@ pub struct JoinToken {
 
 /// The cluster's certificate revocation list, distributed via gossip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Crl {
     /// Permanent identity retirements, retained across certificate rotation.
     pub retired_nodes:
@@ -682,6 +709,7 @@ impl Default for Crl {
 
 /// A single revoked certificate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CrlEntry {
     /// Serial number of the revoked certificate.
     pub serial: SerialNumber,
@@ -723,6 +751,7 @@ pub struct SerialSpaceExhausted;
 
 /// The full security state stored in Raft.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityState {
     /// The CA hierarchy (root + intermediates).
     pub certificate_authorities: Vec<CertificateAuthority>,

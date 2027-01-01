@@ -113,7 +113,7 @@ struct KindDiff {
 pub fn compute_diff(
     git_config: &Config,
     current: &CurrentState<'_>,
-    _autoscale_overrides: &[(String, u32)],
+    _autoscale_overrides: &[crate::council::types::AutoscaleOverride],
 ) -> (Vec<ResourceChange>, DiffSummary) {
     let mut summary = DiffSummary {
         added: 0,

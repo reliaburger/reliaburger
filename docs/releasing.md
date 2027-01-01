@@ -561,7 +561,10 @@ backwards compatibility (maintainer decision, 28 September 2026). There are no
 migrations, no mixed-version clusters across a format change and no feature
 gates. Any incompatible wire or durable-state change bumps `protocol` or
 `state` in `src/compatibility.rs`; nodes then refuse old peers and old state,
-so an upgrade across that bump means starting a fresh cluster. So
+so an upgrade across that bump means starting a fresh cluster. Every
+family of formats those two numbers stand for is listed in
+`src/formats.rs`, and a test fails when code encodes bytes that aren't on
+the list ([docs/testing.md](testing.md#every-format-is-on-a-list)). So
 `relish upgrade` works only between builds of the same format (maintainer
 decision D31 in [#674](https://github.com/reliaburger/reliaburger/issues/674),
 10 October 2026). Every release from 0.1.0 to 0.2.2 bumped a format. 0.2.3

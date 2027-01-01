@@ -805,16 +805,6 @@ impl StateMachineInner {
             previous_log_id: self.state.last_applied_log,
             current_log_id: self.state.last_applied_log,
         };
-        let guarded;
-        let request = if let RaftRequest::SchedulingDecision(decision) = request {
-            guarded = RaftRequest::SchedulingDecisions {
-                expected_log_id: position.previous_log_id,
-                decisions: vec![decision.clone()],
-            };
-            &guarded
-        } else {
-            request
-        };
         self.apply_request_at(request, position)
     }
 
@@ -1230,7 +1220,7 @@ impl StateMachineInner {
         match request {
             RaftRequest::JobApplyCommit {
                 operation_id,
-                now_epoch_secs,
+                now_unix_secs,
             } => {
                 let Some(record) = self
                     .state
@@ -1263,7 +1253,7 @@ impl StateMachineInner {
                 let transition = RaftRequest::TaskArray(Box::new(
                     crate::meat::task_array_store::TaskArrayWrite::DeployCommitted {
                         operation_id: operation_id.clone(),
-                        now_epoch_secs: *now_epoch_secs,
+                        now_epoch_secs: *now_unix_secs,
                     },
                 ));
                 if let Some(CouncilResponse::Refused { reason }) =
@@ -1490,9 +1480,9 @@ impl StateMachineInner {
                 }
                 self.apply_app_spec(app_id, spec);
             }
-            RaftRequest::VolumeHoldsReleased { pairs } => {
-                for pair in pairs {
-                    self.state.volume_holds.remove(pair);
+            RaftRequest::VolumeHoldsReleased { holds } => {
+                for hold in holds {
+                    self.state.volume_holds.remove(hold);
                 }
             }
             RaftRequest::AppStop { app_id } => {
@@ -1515,7 +1505,7 @@ impl StateMachineInner {
                 // A stop is the operator taking charge of the app, so it
                 // lifts a recovery's hold: the next apply starts it on
                 // whatever volume its node has, restored or empty (#3309).
-                self.state.volume_holds.retain(|(held, _)| held != app_id);
+                self.state.volume_holds.retain(|hold| &hold.app != app_id);
             }
             RaftRequest::AppDelete { app_id } => {
                 // A live lease's apps leave only through its cleanup, which
@@ -1532,11 +1522,6 @@ impl StateMachineInner {
                 if let Some(refused) = self.remove_app(app_id) {
                     return Some(refused);
                 }
-            }
-            RaftRequest::SchedulingDecision(_) => {
-                return Some(CouncilResponse::Refused {
-                    reason: "placement requires a guarded whole-pass admission".into(),
-                });
             }
             RaftRequest::SchedulingDecisions {
                 expected_log_id,
@@ -1620,11 +1605,6 @@ impl StateMachineInner {
                     });
                 }
                 self.state.manifest_catalog.apply_manifest_commit(commit);
-            }
-            RaftRequest::UpdateLayerLocations(_) => {
-                return Some(CouncilResponse::Refused {
-                    reason: "holder replacement requires storage-node copy confirmation".into(),
-                });
             }
             RaftRequest::ConfirmImageCopy(copy) => {
                 if self.registry_node_retired(copy.node_id) {
@@ -1783,6 +1763,7 @@ impl StateMachineInner {
             RaftRequest::AutoscaleOverride {
                 app_id,
                 replicas,
+                // For whoever reads the log; the state keeps only the count.
                 reason: _,
             } => {
                 // The autoscaler read a spec, decided, then wrote: a deploy
@@ -1799,20 +1780,21 @@ impl StateMachineInner {
                     });
                 };
                 let replicas = clamp_to_bounds(*replicas, autoscale);
-                let key = app_id.to_string();
-                if let Some((_, existing)) = self
+                if let Some(existing) = self
                     .state
                     .autoscale_overrides
                     .iter_mut()
-                    .find(|(k, _)| k == &key)
+                    .find(|existing| &existing.app == app_id)
                 {
-                    *existing = replicas;
+                    existing.replicas = replicas;
                 } else {
-                    self.state.autoscale_overrides.push((key, replicas));
+                    self.state
+                        .autoscale_overrides
+                        .push(super::types::AutoscaleOverride {
+                            app: app_id.clone(),
+                            replicas,
+                        });
                 }
-            }
-            RaftRequest::GitOpsCoordinatorElection(election) => {
-                self.state.gitops_coordinator = Some(election.clone());
             }
             RaftRequest::GitOpsSyncUpdate(sync_state) => {
                 let mut next = *sync_state.clone();
@@ -1918,7 +1900,7 @@ impl StateMachineInner {
                     tokens.drain(0..overflow);
                 }
             }
-            RaftRequest::ConsumeJoinToken { token_hash } => {
+            RaftRequest::RevokeJoinToken { token_hash } => {
                 if let Some(jt) = self
                     .state
                     .security_state
@@ -1929,7 +1911,7 @@ impl StateMachineInner {
                     jt.consumed = true;
                 }
             }
-            RaftRequest::ConsumeJoinTokenForIssue { token_hash } => {
+            RaftRequest::ConsumeJoinToken { token_hash } => {
                 // Atomic consume + serial allocation (PKI5). Because the whole
                 // log applies serially on every node, exactly one entry for a
                 // given token finds it unconsumed; every racer and retry after
@@ -2236,31 +2218,6 @@ impl StateMachineInner {
                     .age_keypairs
                     .retain(|kp| kp.scope != *scope || !kp.read_only);
             }
-            RaftRequest::RevokeCertificate(entry) => {
-                self.state.security_state.crl.entries.push(entry.clone());
-                // O5: drop entries whose certificates have since expired —
-                // an expired certificate fails validation with or without a
-                // CRL entry, so keeping it only grows every snapshot and
-                // every handshake's scan.
-                //
-                // The clock is the incoming entry's own `revoked_at`, not
-                // `SystemTime::now()`. Raft apply must be deterministic:
-                // every replica applies this entry, and a wall-clock read
-                // would have them prune different sets and diverge. A
-                // timestamp carried *in the log* is the same on all of them.
-                let logical_now = entry.revoked_at;
-                self.state
-                    .security_state
-                    .crl
-                    .entries
-                    .retain(|e| e.expires_at.is_none_or(|expiry| expiry > logical_now));
-                self.state.security_state.crl.version += 1;
-                // Deterministic like the prune above (M12): a `SystemTime::now()`
-                // here makes every replica store a different `updated_at`, so
-                // the replicated state machines diverge on that field. Use the
-                // in-log `revoked_at` so all replicas agree.
-                self.state.security_state.crl.updated_at = logical_now;
-            }
             RaftRequest::Noop => {}
             RaftRequest::RolloutFailed { app_id, failure } => {
                 let current = self
@@ -2363,16 +2320,16 @@ impl StateMachineInner {
                 // the leader planned must not leave a ghost reason behind.
                 self.state.quota_blocked = blocked
                     .iter()
-                    .filter(|(app_id, _)| self.state.apps.contains_key(app_id))
-                    .cloned()
+                    .filter(|blocked| self.state.apps.contains_key(&blocked.app))
+                    .map(|blocked| (blocked.app.clone(), blocked.error.clone()))
                     .collect();
             }
             RaftRequest::Unschedulable { apps } => {
                 // As for `QuotaBlocked`: no reason outlives its app.
                 self.state.unschedulable = apps
                     .iter()
-                    .filter(|(app_id, _)| self.state.apps.contains_key(app_id))
-                    .cloned()
+                    .filter(|short| self.state.apps.contains_key(&short.app))
+                    .map(|short| (short.app.clone(), short.why))
                     .collect();
             }
             RaftRequest::UpgradeStart { state, replaces } => {
@@ -2603,7 +2560,15 @@ impl StateMachineInner {
                         batch_id,
                     }) => return Some(CouncilResponse::TaskArrayRegistered { batch_id }),
                     Ok(crate::meat::task_array_store::TaskArrayApplied::Ticked { refused }) => {
-                        return Some(CouncilResponse::TaskArrayTicked { refused });
+                        return Some(CouncilResponse::TaskArrayTicked {
+                            refused: refused
+                                .into_iter()
+                                .map(|(batch_id, reason)| super::types::RefusedTaskArrayWrite {
+                                    batch_id,
+                                    reason,
+                                })
+                                .collect(),
+                        });
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -4495,7 +4460,7 @@ impl StateMachineInner {
         self.state.declared_apps.remove(app_id);
         self.state.stopped_apps.remove(app_id);
         self.state.rehearsals.forget(app_id);
-        self.state.volume_holds.retain(|(held, _)| held != app_id);
+        self.state.volume_holds.retain(|hold| &hold.app != app_id);
         self.state.rollouts.remove(app_id);
         self.state.scheduling.remove(app_id);
         self.state.last_placed_nodes.remove(app_id);
@@ -4517,8 +4482,9 @@ impl StateMachineInner {
         // A deleted app leaves no baseline for an override to sit
         // above; drop it so a re-created app of the same name starts
         // from its own spec, not a ghost override (DEP8).
-        let key = app_id.to_string();
-        self.state.autoscale_overrides.retain(|(k, _)| k != &key);
+        self.state
+            .autoscale_overrides
+            .retain(|scaled| &scaled.app != app_id);
         let prefix = format!("{app_id}/");
         self.state
             .security_state
@@ -4561,23 +4527,27 @@ impl StateMachineInner {
             .apps
             .get(app_id)
             .is_some_and(|old| old.replicas != spec.replicas);
-        let key = app_id.to_string();
         if baseline_changed {
-            self.state.autoscale_overrides.retain(|(k, _)| k != &key);
+            self.state
+                .autoscale_overrides
+                .retain(|scaled| &scaled.app != app_id);
         }
         // An override lives inside the `[autoscale]` bounds. Removing the
         // block leaves nothing that could ever move it again, so it goes;
         // narrowing the bounds clamps it (#701).
         match &spec.autoscale {
-            None => self.state.autoscale_overrides.retain(|(k, _)| k != &key),
+            None => self
+                .state
+                .autoscale_overrides
+                .retain(|scaled| &scaled.app != app_id),
             Some(autoscale) => {
-                for (_, replicas) in self
+                for scaled in self
                     .state
                     .autoscale_overrides
                     .iter_mut()
-                    .filter(|(k, _)| k == &key)
+                    .filter(|scaled| &scaled.app == app_id)
                 {
-                    *replicas = clamp_to_bounds(*replicas, autoscale);
+                    scaled.replicas = clamp_to_bounds(scaled.replicas, autoscale);
                 }
             }
         }
@@ -5405,9 +5375,10 @@ mod tests {
     }
 
     impl CouncilStateMachine {
-        // Existing fixtures describe current plans, not a stale admission race.
-        // Fill their CAS boundary from the preceding entry; explicit CAS tests
-        // and the legacy-refusal control use the real apply method directly.
+        // Fixtures describe current plans, not a stale admission race. Set
+        // each placement pass's CAS boundary, whatever the entry carried, to
+        // the entry before it; explicit CAS tests use the real apply method
+        // directly.
         async fn apply_fixture<I>(
             &mut self,
             entries: I,
@@ -5420,13 +5391,12 @@ mod tests {
             let entries: Vec<_> = entries
                 .into_iter()
                 .map(|mut entry| {
-                    if let EntryPayload::Normal(RaftRequest::SchedulingDecision(decision)) =
-                        &mut entry.payload
+                    if let EntryPayload::Normal(RaftRequest::SchedulingDecisions {
+                        expected_log_id,
+                        ..
+                    }) = &mut entry.payload
                     {
-                        entry.payload = EntryPayload::Normal(RaftRequest::SchedulingDecisions {
-                            expected_log_id: previous,
-                            decisions: vec![decision.clone()],
-                        });
+                        *expected_log_id = previous;
                     }
                     previous = Some(entry.log_id);
                     entry
@@ -5438,6 +5408,18 @@ mod tests {
 
     fn default_spec() -> AppSpec {
         toml::from_str(r#"image = "test:v1""#).unwrap()
+    }
+
+    /// `pass` as a planner would commit it now: a placement pass names the
+    /// entry `inner` applied last, which `apply_request` checks it against.
+    fn planned_now(inner: &StateMachineInner, mut pass: RaftRequest) -> RaftRequest {
+        if let RaftRequest::SchedulingDecisions {
+            expected_log_id, ..
+        } = &mut pass
+        {
+            *expected_log_id = inner.state.last_applied_log;
+        }
+        pass
     }
 
     fn web_spec(image: &str) -> Box<AppSpec> {
@@ -6048,18 +6030,21 @@ mod tests {
             normal_entry(
                 1,
                 index,
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: nodes
-                        .iter()
-                        .zip(0..)
-                        .map(|(node, ordinal)| Placement {
-                            node_id: NodeId::new(*node),
-                            resources: Resources::new(100, 0, 0),
-                            ordinal,
-                        })
-                        .collect(),
-                }),
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: nodes
+                            .iter()
+                            .zip(0..)
+                            .map(|(node, ordinal)| Placement {
+                                node_id: NodeId::new(*node),
+                                resources: Resources::new(100, 0, 0),
+                                ordinal,
+                            })
+                            .collect(),
+                    }],
+                },
             )
         };
         let upsert = normal_entry(
@@ -6127,10 +6112,13 @@ mod tests {
             normal_entry(
                 1,
                 index,
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements,
-                }),
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements,
+                    }],
+                },
             )
         };
         let refused = sm
@@ -6399,6 +6387,60 @@ mod tests {
         assert!(
             matches!(err, SnapshotStoreError::ChecksumMismatch { .. }),
             "expected a checksum mismatch, got: {err}"
+        );
+    }
+
+    /// A persisted snapshot from a newer release is refused for its version,
+    /// before its state is decoded (#3403): the state denies unknown
+    /// fields, and "unknown field" is the wrong answer to "this snapshot is
+    /// newer than this binary".
+    #[tokio::test]
+    async fn a_newer_snapshot_is_refused_by_its_version_before_its_state_is_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("newer.redb");
+        persist_known_snapshot(&path).await;
+        // Give the stored state a field this release doesn't know, under a
+        // checksum that matches it.
+        let rewrite = |version: u32| {
+            let db = Database::create(&path).unwrap();
+            let wtx = db.begin_write().unwrap();
+            {
+                let mut t = wtx.open_table(SNAPSHOT).unwrap();
+                let stored = t.get(SNAP_DATA_KEY).unwrap().unwrap().value().to_vec();
+                let mut state: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+                state["surprise"] = serde_json::json!([]);
+                let bytes = serde_json::to_vec(&state).unwrap();
+                t.insert(SNAP_DATA_KEY, bytes.as_slice()).unwrap();
+                t.insert(SNAP_CHECKSUM_KEY, snapshot_checksum(&bytes).as_slice())
+                    .unwrap();
+                t.insert(SNAP_VERSION_KEY, version.to_le_bytes().as_slice())
+                    .unwrap();
+            }
+            wtx.commit().unwrap();
+        };
+
+        // At this release's version, the state is what's wrong.
+        rewrite(SNAPSHOT_FORMAT_VERSION);
+        let db = std::sync::Arc::new(Database::create(&path).unwrap());
+        let unknown_field = CouncilStateMachine::with_store(db).unwrap_err();
+        assert!(
+            unknown_field
+                .to_string()
+                .contains("unknown field `surprise`"),
+            "{unknown_field}"
+        );
+
+        // At a newer version, the version is.
+        rewrite(SNAPSHOT_FORMAT_VERSION + 1);
+        let db = std::sync::Arc::new(Database::create(&path).unwrap());
+        let newer = CouncilStateMachine::with_store(db).unwrap_err();
+        assert!(
+            matches!(
+                newer,
+                SnapshotStoreError::UnsupportedVersion { found, supported }
+                    if found == SNAPSHOT_FORMAT_VERSION + 1 && supported == SNAPSHOT_FORMAT_VERSION
+            ),
+            "expected an unsupported-version error, got: {newer}"
         );
     }
 
@@ -6676,28 +6718,6 @@ mod tests {
     }
 
     #[test]
-    fn unscoped_registry_holder_replacement_is_refused() {
-        let mut inner = StateMachineInner::default();
-        let commit = test_manifest_commit();
-        inner.state.manifest_catalog.apply_manifest_commit(&commit);
-        let digest = commit.manifest.digest;
-        let before = inner.state.manifest_catalog.layer_holders(digest.as_str());
-        let response = inner.apply_request(&RaftRequest::UpdateLayerLocations(
-            crate::pickle::types::UpdateLayerLocations {
-                updates: vec![(digest.clone(), std::collections::BTreeSet::from([99]))],
-            },
-        ));
-        assert!(
-            matches!(response, Some(CouncilResponse::Refused { .. })),
-            "an old full holder set cannot establish present storage ownership"
-        );
-        assert_eq!(
-            inner.state.manifest_catalog.layer_holders(digest.as_str()),
-            before
-        );
-    }
-
-    #[test]
     fn with_store_fails_closed_on_a_corrupt_snapshot() {
         // CP3: a snapshot blob that exists but won't decode must abort startup,
         // not silently boot an empty desired/security state.
@@ -6897,7 +6917,7 @@ mod tests {
 
         let state = sm.desired_state().await;
         assert_eq!(
-            state.autoscale_overrides,
+            override_counts(&state.autoscale_overrides),
             vec![("prod/web".to_string(), 5)],
             "an image-only redeploy must keep the override"
         );
@@ -6951,7 +6971,20 @@ mod tests {
             ));
         }
         let responses = sm.apply_fixture(entries).await.unwrap();
-        (responses, sm.desired_state().await.autoscale_overrides)
+        (
+            responses,
+            override_counts(&sm.desired_state().await.autoscale_overrides),
+        )
+    }
+
+    /// Each override as its app (`namespace/name`) and replica count.
+    fn override_counts(
+        overrides: &[crate::council::types::AutoscaleOverride],
+    ) -> Vec<(String, u32)> {
+        overrides
+            .iter()
+            .map(|scaled| (scaled.app.to_string(), scaled.replicas))
+            .collect()
     }
 
     #[tokio::test]
@@ -7017,7 +7050,14 @@ mod tests {
                 },
             ],
         };
-        let entry = normal_entry(1, 1, RaftRequest::SchedulingDecision(decision));
+        let entry = normal_entry(
+            1,
+            1,
+            RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: vec![decision],
+            },
+        );
         sm.apply_fixture(vec![entry]).await.unwrap();
 
         let state = sm.desired_state().await;
@@ -8554,15 +8594,16 @@ mod tests {
 
         // First: set up layer locations
         let digest = test_digest("layer1");
-        let update = crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(digest.clone(), std::collections::BTreeSet::from([1, 2, 3]))],
-        };
         sm.inner
             .write()
             .await
             .state
             .manifest_catalog
-            .apply_update_locations(&update);
+            .layer_locations
+            .insert(
+                digest.0.clone(),
+                std::collections::BTreeSet::from([1, 2, 3]),
+            );
 
         // Then: GC report removes node 2
         let report = crate::pickle::types::GcReport {
@@ -8594,15 +8635,13 @@ mod tests {
         let mut sm = CouncilStateMachine::new();
 
         let digest = test_digest("precious");
-        let update = crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(digest.clone(), std::collections::BTreeSet::from([1, 2]))],
-        };
         sm.inner
             .write()
             .await
             .state
             .manifest_catalog
-            .apply_update_locations(&update);
+            .layer_locations
+            .insert(digest.0.clone(), std::collections::BTreeSet::from([1, 2]));
 
         // Both nodes nominate the layer, in log order.
         let report_from_1 = crate::pickle::types::GcReport {
@@ -9048,7 +9087,7 @@ mod tests {
                 consumed: false,
                 attestation_mode: crate::sesame::types::AttestationMode::None,
             });
-        inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [9; 32],
         });
         assert_eq!(
@@ -9840,8 +9879,8 @@ mod tests {
 
         inner.apply_request(&RaftRequest::QuotaBlocked {
             blocked: vec![
-                (web.clone(), cpu_block("prod")),
-                (ghost.clone(), cpu_block("prod")),
+                quota_blocked(&web, cpu_block("prod")),
+                quota_blocked(&ghost, cpu_block("prod")),
             ],
         });
         assert_eq!(
@@ -9851,7 +9890,7 @@ mod tests {
         assert!(!inner.state.quota_blocked.contains_key(&ghost));
 
         inner.apply_request(&RaftRequest::QuotaBlocked {
-            blocked: vec![(api.clone(), cpu_block("prod"))],
+            blocked: vec![quota_blocked(&api, cpu_block("prod"))],
         });
         assert!(!inner.state.quota_blocked.contains_key(&web));
         assert!(inner.state.quota_blocked.contains_key(&api));
@@ -9864,7 +9903,7 @@ mod tests {
         apply_app(&mut inner, "web", "prod");
         let web = crate::meat::types::AppId::new("web", "prod");
         inner.apply_request(&RaftRequest::QuotaBlocked {
-            blocked: vec![(web.clone(), cpu_block("prod"))],
+            blocked: vec![quota_blocked(&web, cpu_block("prod"))],
         });
 
         inner.apply_request(&RaftRequest::AppDelete { app_id: web });
@@ -9879,11 +9918,31 @@ mod tests {
         apply_app(&mut inner, "web", "prod");
         let web = crate::meat::types::AppId::new("web", "prod");
         inner.apply_request(&RaftRequest::QuotaBlocked {
-            blocked: vec![(web.clone(), cpu_block("prod"))],
+            blocked: vec![quota_blocked(&web, cpu_block("prod"))],
         });
         let json = serde_json::to_vec(&inner.state).unwrap();
         let restored: DesiredState = serde_json::from_slice(&json).unwrap();
         assert_eq!(restored.quota_blocked.get(&web), Some(&cpu_block("prod")));
+    }
+
+    fn quota_blocked(
+        app: &crate::meat::types::AppId,
+        error: crate::meat::quota::QuotaError,
+    ) -> crate::council::types::QuotaBlockedApp {
+        crate::council::types::QuotaBlockedApp {
+            app: app.clone(),
+            error,
+        }
+    }
+
+    fn unschedulable(
+        app: &crate::meat::types::AppId,
+        why: crate::meat::types::Unschedulable,
+    ) -> crate::council::types::UnschedulableApp {
+        crate::council::types::UnschedulableApp {
+            app: app.clone(),
+            why,
+        }
     }
 
     fn short_of_room(placed: u32) -> crate::meat::types::Unschedulable {
@@ -9907,8 +9966,8 @@ mod tests {
 
         inner.apply_request(&RaftRequest::Unschedulable {
             apps: vec![
-                (web.clone(), short_of_room(2)),
-                (ghost.clone(), short_of_room(1)),
+                unschedulable(&web, short_of_room(2)),
+                unschedulable(&ghost, short_of_room(1)),
             ],
         });
         assert_eq!(inner.state.unschedulable.get(&web), Some(&short_of_room(2)));
@@ -9919,7 +9978,7 @@ mod tests {
         assert_eq!(restored.unschedulable.get(&web), Some(&short_of_room(2)));
 
         inner.apply_request(&RaftRequest::Unschedulable {
-            apps: vec![(api.clone(), short_of_room(0))],
+            apps: vec![unschedulable(&api, short_of_room(0))],
         });
         assert!(!inner.state.unschedulable.contains_key(&web));
 
@@ -9943,7 +10002,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_consume_join_token() {
+    fn apply_revoke_join_token() {
         let mut inner = StateMachineInner::default();
         let jt = crate::sesame::types::JoinToken {
             token_hash: [0xAB; 32],
@@ -9953,7 +10012,7 @@ mod tests {
             node_id: "node-02".to_string(),
         };
         inner.apply_request(&RaftRequest::CreateJoinToken(jt));
-        inner.apply_request(&RaftRequest::ConsumeJoinToken {
+        inner.apply_request(&RaftRequest::RevokeJoinToken {
             token_hash: [0xAB; 32],
         });
         assert!(inner.state.security_state.join_tokens[0].consumed);
@@ -9972,7 +10031,7 @@ mod tests {
             node_id: "node-02".to_string(),
         };
         inner.apply_request(&RaftRequest::CreateJoinToken(token(0xAA)));
-        inner.apply_request(&RaftRequest::ConsumeJoinToken {
+        inner.apply_request(&RaftRequest::RevokeJoinToken {
             token_hash: [0xAA; 32],
         });
         // A second create prunes the consumed one and keeps the new one.
@@ -10009,7 +10068,7 @@ mod tests {
             },
         ));
         assert!(matches!(
-            inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+            inner.apply_request(&RaftRequest::ConsumeJoinToken {
                 token_hash: [0xAB; 32],
             }),
             Some(CouncilResponse::Refused { .. })
@@ -10021,8 +10080,66 @@ mod tests {
         assert_eq!(inner.state.security_state.next_serial, 1 << 62);
     }
 
+    /// The two join-token kinds, by the names the log holds (#3403).
+    /// `RevokeJoinToken` only marks a token consumed. `ConsumeJoinToken` is
+    /// the join: it refuses a missing or used token, and allocates the
+    /// certificate's serial.
     #[test]
-    fn consume_join_token_for_issue_is_atomic_and_single_use() {
+    fn revoking_a_join_token_marks_it_and_consuming_one_allocates_its_serial() {
+        let entry = |kind: &str, hash: u8| -> RaftRequest {
+            let token_hash = [hash; 32];
+            serde_json::from_value(serde_json::json!({kind: {"token_hash": token_hash}})).unwrap()
+        };
+        let mut inner = StateMachineInner::default();
+        inner.state.security_state.next_serial = 7;
+
+        // A token that isn't there: the join is refused, a revoke has
+        // nothing to mark.
+        assert_eq!(
+            inner.apply_request(&entry("ConsumeJoinToken", 1)),
+            Some(CouncilResponse::Refused {
+                reason: "join token not found".into()
+            })
+        );
+        assert!(inner.apply_request(&entry("RevokeJoinToken", 1)).is_none());
+
+        inner.apply_request(&RaftRequest::CreateJoinToken(join_token_for("node-02", 1)));
+        inner.apply_request(&RaftRequest::CreateJoinToken(join_token_for("node-03", 2)));
+        let consumed = |inner: &StateMachineInner, hash: u8| {
+            inner
+                .state
+                .security_state
+                .join_tokens
+                .iter()
+                .find(|token| token.token_hash == [hash; 32])
+                .unwrap()
+                .consumed
+        };
+
+        // Revoking marks the token and allocates nothing.
+        assert!(inner.apply_request(&entry("RevokeJoinToken", 1)).is_none());
+        assert!(consumed(&inner, 1));
+        assert_eq!(inner.state.security_state.next_serial, 7);
+        // A revoked token can't join.
+        assert_eq!(
+            inner.apply_request(&entry("ConsumeJoinToken", 1)),
+            Some(CouncilResponse::Refused {
+                reason: "join token already consumed".into()
+            })
+        );
+        assert_eq!(inner.state.security_state.next_serial, 7);
+
+        // The join consumes its token and takes the next serial.
+        assert_eq!(
+            inner.apply_request(&entry("ConsumeJoinToken", 2)),
+            Some(CouncilResponse::JoinTokenConsumed { serial: 7 })
+        );
+        assert!(consumed(&inner, 2));
+        assert_eq!(inner.state.security_state.next_serial, 8);
+    }
+
+    #[test]
+    fn consume_join_token_is_atomic_and_single_use() {
         // PKI5: one atomic entry consumes the token and allocates a serial.
         // A second application of the same entry (a racer / retry) is refused,
         // so a token can only ever mint one serial.
@@ -10037,7 +10154,7 @@ mod tests {
         };
         inner.apply_request(&RaftRequest::CreateJoinToken(jt));
 
-        let first = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let first = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0xCD; 32],
         });
         assert_eq!(
@@ -10049,7 +10166,7 @@ mod tests {
 
         // A second (racing) application finds it consumed → Refused, and the
         // serial counter does not advance again.
-        let second = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let second = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0xCD; 32],
         });
         assert!(matches!(second, Some(CouncilResponse::Refused { .. })));
@@ -10099,7 +10216,7 @@ mod tests {
     /// Two tokens minted before either node joined: whichever consumes
     /// second is refused, and spends neither its token nor a serial.
     #[test]
-    fn consume_join_token_for_issue_refuses_a_node_whose_raft_id_is_taken() {
+    fn consume_join_token_refuses_a_node_whose_raft_id_is_taken() {
         let mut inner = StateMachineInner::default();
         inner.state.security_state.next_serial = 7;
         inner.apply_request(&RaftRequest::CreateJoinToken(join_token_for(
@@ -10112,7 +10229,7 @@ mod tests {
             3,
         );
 
-        let resp = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let resp = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0xCE; 32],
         });
 
@@ -10177,9 +10294,9 @@ mod tests {
     }
 
     #[test]
-    fn consume_join_token_for_issue_refuses_an_unknown_token() {
+    fn consume_join_token_refuses_an_unknown_token() {
         let mut inner = StateMachineInner::default();
-        let resp = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let resp = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0x11; 32],
         });
         assert!(matches!(resp, Some(CouncilResponse::Refused { .. })));
@@ -12666,32 +12783,6 @@ mod tests {
         assert!(matches!(response[0], CouncilResponse::Refused { .. }));
     }
 
-    #[tokio::test]
-    async fn unguarded_app_placement_cannot_race_shared_capacity_admission() {
-        let mut sm = CouncilStateMachine::new();
-        let app_id = AppId::new("web", "default");
-        let responses = sm
-            .apply([normal_entry(
-                1,
-                1,
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new("home"),
-                        resources: Resources::new(8000, 0, 0),
-                        ordinal: 0,
-                    }],
-                }),
-            )])
-            .await
-            .unwrap();
-        assert!(
-            matches!(responses[0], CouncilResponse::Refused { .. }),
-            "{responses:?}"
-        );
-        assert!(!sm.desired_state().await.scheduling.contains_key(&app_id));
-    }
-
     fn build_record(name: &str) -> crate::bun::build_runner::BuildRecord {
         crate::bun::build_runner::BuildRecord {
             name: name.to_string(),
@@ -12911,7 +13002,7 @@ mod tests {
                 2,
                 RaftRequest::JobApplyCommit {
                     operation_id: op.clone(),
-                    now_epoch_secs: 11,
+                    now_unix_secs: 11,
                 },
             )])
             .await
@@ -12974,7 +13065,7 @@ mod tests {
                 6,
                 RaftRequest::JobApplyCommit {
                     operation_id: op,
-                    now_epoch_secs: 13,
+                    now_unix_secs: 13,
                 },
             )])
             .await
@@ -13178,7 +13269,7 @@ mod tests {
             panic!("expected a tick, got {:?}", responses[1]);
         };
         assert_eq!(refused.len(), 1);
-        assert_eq!(refused[0].0, 9);
+        assert_eq!(refused[0].batch_id, 9);
         let state = sm.desired_state().await;
         assert_eq!(state.task_arrays.get(1).unwrap().state.summary().held, 4);
     }
@@ -14415,15 +14506,16 @@ mod tests {
         assert!(lease.validate().is_ok());
         inner.state.apps.insert(app_id.clone(), default_spec());
         inner.state.test_leases.insert("run1".into(), lease);
-        let decision = |node: &str| {
-            RaftRequest::SchedulingDecision(SchedulingDecision {
+        let decision = |node: &str| RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
                 app_id: app_id.clone(),
                 placements: vec![Placement {
                     node_id: NodeId::new(node),
                     resources: Resources::new(1, 1, 0),
                     ordinal: 0,
                 }],
-            })
+            }],
         };
         assert!(inner.apply_request(&decision("worker-0")).is_none());
         for rejected in ["", "overflow-worker"] {
@@ -14591,7 +14683,7 @@ mod tests {
         });
         for request in [
             RaftRequest::CreateJoinToken(token.clone()),
-            RaftRequest::ConsumeJoinTokenForIssue {
+            RaftRequest::ConsumeJoinToken {
                 token_hash: token.token_hash,
             },
             RaftRequest::AllocateNodeSerial {
@@ -14616,7 +14708,7 @@ mod tests {
                 .is_none()
         );
         assert!(matches!(
-            inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+            inner.apply_request(&RaftRequest::ConsumeJoinToken {
                 token_hash: fresh.token_hash
             }),
             Some(CouncilResponse::JoinTokenConsumed { .. })
@@ -14638,18 +14730,21 @@ mod tests {
                     app_id: app_id.clone(),
                     spec: Box::new(default_spec()),
                 },
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: ["retired-worker", "surviving-worker"]
-                        .into_iter()
-                        .zip(0..)
-                        .map(|(node, ordinal)| Placement {
-                            node_id: NodeId::new(node),
-                            resources: Resources::new(1, 1, 0),
-                            ordinal,
-                        })
-                        .collect(),
-                }),
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: ["retired-worker", "surviving-worker"]
+                            .into_iter()
+                            .zip(0..)
+                            .map(|(node, ordinal)| Placement {
+                                node_id: NodeId::new(node),
+                                resources: Resources::new(1, 1, 0),
+                                ordinal,
+                            })
+                            .collect(),
+                    }],
+                },
             ]);
         }
         requests.push(RaftRequest::TestLeaseBeginCleanup {
@@ -14705,25 +14800,24 @@ mod tests {
             record
         );
         let app_id = AppId::new("web", "rbtest-run2");
-        let schedule = |node| {
-            RaftRequest::SchedulingDecision(SchedulingDecision {
+        let schedule = |node| RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
                 app_id: app_id.clone(),
                 placements: vec![Placement {
                     node_id: NodeId::new(node),
                     resources: Resources::new(1, 1, 0),
                     ordinal: 0,
                 }],
-            })
+            }],
         };
+        let retired = planned_now(&inner, schedule("retired-worker"));
         assert!(matches!(
-            inner.apply_request(&schedule("retired-worker")),
+            inner.apply_request(&retired),
             Some(CouncilResponse::Refused { .. })
         ));
-        assert!(
-            inner
-                .apply_request(&schedule("replacement-worker"))
-                .is_none()
-        );
+        let replacement = planned_now(&inner, schedule("replacement-worker"));
+        assert!(inner.apply_request(&replacement).is_none());
         assert!(
             inner.state.test_leases["run2"]
                 .placements
@@ -14738,15 +14832,16 @@ mod tests {
     async fn lease_cleanup_retains_former_placement_owners_after_rescheduling() {
         let mut sm = CouncilStateMachine::new();
         let app_id = AppId::new("web", "rbtest-run1");
-        let schedule = |node: &str| {
-            RaftRequest::SchedulingDecision(SchedulingDecision {
+        let schedule = |node: &str| RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
                 app_id: app_id.clone(),
                 placements: vec![Placement {
                     node_id: NodeId::new(node),
                     resources: Resources::new(500, 256 * 1024 * 1024, 0),
                     ordinal: 0,
                 }],
-            })
+            }],
         };
         let requests = vec![
             RaftRequest::TestLeaseCreate(test_lease("run1", 100)),
@@ -14867,7 +14962,8 @@ mod tests {
                 })
                 .is_none()
         );
-        assert!(inner.apply_request(&schedule("old-worker")).is_none());
+        let rescheduled = planned_now(&inner, schedule("old-worker"));
+        assert!(inner.apply_request(&rescheduled).is_none());
         assert!(matches!(
             inner.apply_request(&acknowledge("run1", "old-worker")),
             Some(CouncilResponse::Refused { .. })
@@ -14988,116 +15084,6 @@ mod tests {
         assert!(!state.apps.contains_key(&app_id));
     }
 
-    /// O5: the CRL is replicated in every snapshot and scanned on every TLS
-    /// handshake, and nothing ever removed an entry. An expired certificate
-    /// fails validation with or without one, so those entries are pure
-    /// growth.
-    #[test]
-    fn revoking_prunes_entries_whose_certificates_have_expired() {
-        use crate::sesame::types::{CaRole, CrlEntry, SerialNumber};
-
-        let epoch = std::time::SystemTime::UNIX_EPOCH;
-        let at = |secs: u64| epoch + std::time::Duration::from_secs(secs);
-        let entry = |serial: u64, revoked: u64, expires: Option<u64>| CrlEntry {
-            serial: SerialNumber(serial),
-            issuer: CaRole::Node,
-            revoked_at: at(revoked),
-            reason: format!("node-{serial}"),
-            expires_at: expires.map(at),
-        };
-
-        let mut inner = StateMachineInner::default();
-        // Expires at t=100, revoked early.
-        inner.apply_request(&RaftRequest::RevokeCertificate(entry(1, 10, Some(100))));
-        // No known expiry: never pruned, the safe direction to be wrong.
-        inner.apply_request(&RaftRequest::RevokeCertificate(entry(2, 20, None)));
-        assert_eq!(inner.state.security_state.crl.entries.len(), 2);
-
-        // A revocation at t=200 is the logical clock: entry 1's certificate
-        // expired 100 seconds ago, so it goes.
-        inner.apply_request(&RaftRequest::RevokeCertificate(entry(3, 200, Some(900))));
-        let serials: Vec<u64> = inner
-            .state
-            .security_state
-            .crl
-            .entries
-            .iter()
-            .map(|e| e.serial.0)
-            .collect();
-        assert_eq!(
-            serials,
-            vec![2, 3],
-            "expected the expired entry to be pruned"
-        );
-
-        // The version still moves for every revocation — a pruning apply is
-        // not a no-op to peers refreshing their copy.
-        assert_eq!(inner.state.security_state.crl.version, 3);
-    }
-
-    /// The prune must use a timestamp carried in the log, never the wall
-    /// clock: every replica applies the same entry, and reading `now()` here
-    /// would have them prune different sets and diverge.
-    #[test]
-    fn crl_pruning_is_deterministic_across_replicas() {
-        use crate::sesame::types::{CaRole, CrlEntry, SerialNumber};
-
-        let epoch = std::time::SystemTime::UNIX_EPOCH;
-        let at = |secs: u64| epoch + std::time::Duration::from_secs(secs);
-        let requests = [
-            RaftRequest::RevokeCertificate(CrlEntry {
-                serial: SerialNumber(1),
-                issuer: CaRole::Node,
-                revoked_at: at(10),
-                reason: "one".to_string(),
-                expires_at: Some(at(50)),
-            }),
-            RaftRequest::RevokeCertificate(CrlEntry {
-                serial: SerialNumber(2),
-                issuer: CaRole::Node,
-                revoked_at: at(60),
-                reason: "two".to_string(),
-                expires_at: Some(at(500)),
-            }),
-        ];
-
-        let apply_all = || {
-            let mut inner = StateMachineInner::default();
-            for request in &requests {
-                inner.apply_request(request);
-            }
-            inner
-                .state
-                .security_state
-                .crl
-                .entries
-                .iter()
-                .map(|e| e.serial.0)
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(apply_all(), apply_all());
-        assert_eq!(apply_all(), vec![2]);
-    }
-
-    /// M12: `crl.updated_at` must come from the in-log `revoked_at`, not
-    /// `SystemTime::now()`, or replicas store different values and the
-    /// replicated state machines diverge on that field.
-    #[test]
-    fn crl_updated_at_is_the_in_log_timestamp() {
-        use crate::sesame::types::{CaRole, CrlEntry, SerialNumber};
-
-        let revoked_at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1234);
-        let mut inner = StateMachineInner::default();
-        inner.apply_request(&RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(1),
-            issuer: CaRole::Node,
-            revoked_at,
-            reason: "one".to_string(),
-            expires_at: None,
-        }));
-        assert_eq!(inner.state.security_state.crl.updated_at, revoked_at);
-    }
     /// A changed request or hard selector keeps the app's assignments: the
     /// node agents roll each replica in place, and the scheduler moves only
     /// the ones whose node no longer admits the spec (#434). Dropping them
@@ -15123,14 +15109,17 @@ mod tests {
             sm.apply_fixture([normal_entry(
                 1,
                 2,
-                RaftRequest::SchedulingDecision(crate::meat::types::SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![crate::meat::types::Placement {
-                        node_id: crate::meat::NodeId::new("east"),
-                        resources: crate::meat::types::Resources::new(600, 0, 0),
-                        ordinal: 0,
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![crate::meat::types::SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: vec![crate::meat::types::Placement {
+                            node_id: crate::meat::NodeId::new("east"),
+                            resources: crate::meat::types::Resources::new(600, 0, 0),
+                            ordinal: 0,
+                        }],
                     }],
-                }),
+                },
             )])
             .await
             .unwrap();
@@ -16995,7 +16984,7 @@ mod tests {
         assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
         let commit = inner.apply_request(&RaftRequest::JobApplyCommit {
             operation_id: op,
-            now_epoch_secs: 11,
+            now_unix_secs: 11,
         });
         assert!(
             !matches!(commit, Some(CouncilResponse::Refused { .. })),
@@ -17040,10 +17029,13 @@ mod tests {
             .collect();
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements,
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements,
+                    }]
+                })
                 .is_none()
         );
         app_id
@@ -17110,14 +17102,17 @@ mod tests {
         );
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: db.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new(home),
-                        resources: Resources::new(100, 0, 0),
-                        ordinal: 0,
-                    }],
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: db.clone(),
+                        placements: vec![Placement {
+                            node_id: NodeId::new(home),
+                            resources: Resources::new(100, 0, 0),
+                            ordinal: 0,
+                        }],
+                    }]
+                })
                 .is_none()
         );
         db
@@ -17385,14 +17380,17 @@ mod tests {
         );
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new(node),
-                        resources: Resources::new(100, 0, 0),
-                        ordinal: 0,
-                    }],
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: vec![Placement {
+                            node_id: NodeId::new(node),
+                            resources: Resources::new(100, 0, 0),
+                            ordinal: 0,
+                        }],
+                    }]
+                })
                 .is_none()
         );
         app_id
@@ -18040,7 +18038,10 @@ mod tests {
                 })
                 .collect(),
         };
-        let reason = refusal(inner.apply_request(&RaftRequest::SchedulingDecision(elsewhere)));
+        let reason = refusal(inner.apply_request(&RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![elsewhere],
+        }));
         assert!(reason.contains("held by a move"), "{reason}");
         assert_eq!(node_of(&inner, &app_id, 1), "b");
         // A scale-in may drop it.
@@ -18054,7 +18055,10 @@ mod tests {
         };
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(scaled_in))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![scaled_in]
+                })
                 .is_none()
         );
     }
@@ -18103,14 +18107,17 @@ mod tests {
         // The app is scaled in to one replica before activation.
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new("a"),
-                        resources: Resources::new(100, 0, 0),
-                        ordinal: 0,
-                    }],
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: vec![Placement {
+                            node_id: NodeId::new("a"),
+                            resources: Resources::new(100, 0, 0),
+                            ordinal: 0,
+                        }],
+                    }]
+                })
                 .is_none()
         );
         let reason = refusal(inner.apply_request(&move_advance(1, 0, ActivationAuthorised)));

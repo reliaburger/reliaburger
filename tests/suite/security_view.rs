@@ -20,13 +20,21 @@ use reliaburger::{
         ca,
         renewal::TlsPeerCertificate,
         security_view::SecurityView,
-        types::{ApiRole, ApiToken, CrlEntry, SecurityState, SerialNumber, TokenScope},
+        types::{
+            ApiRole, ApiToken, CaRole, Crl, CrlEntry, SecurityState, SerialNumber, TokenScope,
+        },
     },
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tower::ServiceExt;
 
 const IKM: [u8; 32] = [42; 32];
+
+/// A leaf serial every council these tests start has on its CRL. No log
+/// entry adds a serial to a running council's CRL (#3403): serials get there
+/// in the state a council recovery restores, so the tests put theirs in the
+/// state the council starts from.
+const REVOKED_SERIAL: u64 = 90;
 
 async fn council(hierarchy: &ca::CaHierarchy, lead: bool) -> Arc<CouncilNode> {
     let network = InMemoryRaftRouter::new();
@@ -64,6 +72,16 @@ async fn council(hierarchy: &ca::CaHierarchy, lead: bool) -> Arc<CouncilNode> {
             ],
             api_tokens: vec![token("ops"), token("ci")],
             next_serial: 100,
+            crl: Crl {
+                entries: vec![CrlEntry {
+                    serial: SerialNumber(REVOKED_SERIAL),
+                    issuer: CaRole::Node,
+                    revoked_at: std::time::SystemTime::now(),
+                    reason: "revoked before the council started".into(),
+                    expires_at: None,
+                }],
+                ..Default::default()
+            },
             ..Default::default()
         })))
         .await
@@ -200,18 +218,8 @@ async fn the_view_needs_a_current_node_certificate_and_the_service_token() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a leaf from another cluster");
 
-    leader
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(11),
-            issuer: reliaburger::sesame::types::CaRole::Node,
-            revoked_at: std::time::SystemTime::now(),
-            reason: "test".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
     let (status, _) = get_view(
-        router(Arc::clone(&leader), Some(peer(&hierarchy, 11))),
+        router(Arc::clone(&leader), Some(peer(&hierarchy, REVOKED_SERIAL))),
         Some("internal-token"),
     )
     .await;

@@ -11,6 +11,40 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
+## [Unreleased] - 0.4.3
+
+Not released yet: this is what the train carries.
+
+### Upgrading
+
+- Nothing yet.
+
+### Added
+
+- Nothing yet.
+
+### Changed
+
+- The council's log and snapshot formats were tidied before 1.0 ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). Four kinds of log entry that nothing wrote are gone (`SchedulingDecision`, `UpdateLayerLocations`, `GitOpsCoordinatorElection`, `RevokeCertificate`), three lists of pairs became lists with named fields, `ConsumeJoinToken` and `ConsumeJoinTokenForIssue` became `RevokeJoinToken` and `ConsumeJoinToken`, `JobApplyCommit`'s time is `now_unix_secs`, and the council's replicated types, with every type they carry, refuse a field they don't know, so an older node stops instead of dropping it. API request bodies that carry one of those types (a fault, a lease target, an address release) now refuse an unknown field as well; nothing else changes in `relish` or the API. The format numbers move when this merges, and it needs a fresh cluster, like every format change before 1.0.
+
+### Fixed
+
+- A new leader no longer advises a failover by hand while it waits for the standby node's first capability report: it says it's waiting, and fails over by itself ([#3363](https://github.com/reliaburger/reliaburger/issues/3363)).
+- `standby_stale` on a former home ends within one evaluation after a failover, instead of firing on for minutes ([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
+- `relish exec -t` starts the command at your terminal's size, instead of on a 0×0 terminal ([#3334](https://github.com/reliaburger/reliaburger/issues/3334)).
+- A node that was an app's standby, and restarted after the standby moved on, now deletes the cuts it had received ([#3368](https://github.com/reliaburger/reliaburger/issues/3368)).
+- A gap of one placement poll no longer kills a protected app that has just started, and a process workload reads its writer lease again just before it starts ([#3359](https://github.com/reliaburger/reliaburger/issues/3359)).
+- A restore waiting for the old home's writer lease to run out writes to the council about once a lease, not at every renewal ([#3335](https://github.com/reliaburger/reliaburger/issues/3335)).
+- A workload owner removes its control socket's directory whenever it exits, instead of leaving it in `/tmp` when it fails ([#3039](https://github.com/reliaburger/reliaburger/issues/3039)).
+- Journal lines, error messages, `relish wtf` check descriptions, `--help` text and `relish agent schema` descriptions no longer end with issue numbers such as "(#3352)"; a source rule and a help-text test keep them out ([#3362](https://github.com/reliaburger/reliaburger/issues/3362)).
+- `relish wtf` no longer reports `cpu-throttling` for an app that was deleted: each node reports throttling only for apps it still runs ([#3369](https://github.com/reliaburger/reliaburger/issues/3369)).
+- `relish secret pubkey --namespace NS` run just after the namespace is committed, on any node, waits up to 15 s for the leader to create its key, then fails with "isn't ready yet; retry", instead of printing nothing; the API answers 503 (`secret_key_not_ready`) for that wait, not 404, and a follower asks the leader ([#3389](https://github.com/reliaburger/reliaburger/issues/3389)).
+- The soak's resilience lane no longer fails a daemon set that ends a node loss one copy short. A daemon set runs one copy per node, so the leader's assessment rightly says it needs no replacement (`not_needed`), but the check held it to its whole count: the 0.4.2 gate's V02 fast rerun failed all twelve of the soak's daemon sets for ending at 2 of 3 with node 1 off. The check now expects the count less the lost node's copy ([#3388](https://github.com/reliaburger/reliaburger/issues/3388)).
+
+### Known issues
+
+- Nothing yet.
+
 ## [0.4.2] - 2026-12-31
 
 When a node dies: a standby copy of a one-replica volume app on a second node, with failover onto it when its node dies, losing no more than the app's stated window; restore from the object store onto any node; recovery rehearsals; and `relish inspect` saying what losing each node would do to an app. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.2), [release log](docs/release-log.md#042-when-a-node-dies).

@@ -141,9 +141,11 @@ pub struct StandbyWorker {
     /// When this node last received each app's cut whole, on its own
     /// monotonic clock: what schedules the next copy.
     received_at: HashMap<AppId, Instant>,
-    /// Whether this node has taken part in a standby since it started, so
-    /// it may hold cuts to prune after its last order goes.
+    /// Whether this node may hold cuts to prune: it has taken part in a
+    /// standby since it started, or held cuts when it started.
     had_orders: bool,
+    /// Whether this node has looked for cuts it held when it started.
+    looked_on_disk: bool,
     /// When each app's cuts on each side were first found unneeded.
     orphaned_since: HashMap<SideApp, Instant>,
 }
@@ -214,8 +216,14 @@ impl StandbyWorker {
         super::node::record(links.node_name, orders);
         super::gauge::record(links.node_name, &standing.homes);
         self.had_orders |= !orders.is_empty();
-        // A node that has taken part in no standby since it started has
-        // nothing to do, and nothing to ask its agent.
+        // A node that restarted after its last order went still holds what
+        // it received or took before, and must sweep it (#3368).
+        if !self.had_orders && !self.looked_on_disk {
+            let volumes_dir = self.volumes_dir(links).await;
+            self.look_on_disk(volumes_dir).await;
+        }
+        // A node that has taken part in no standby since it started, and
+        // started with no cuts, has nothing to do.
         if !self.had_orders {
             return;
         }
@@ -238,6 +246,29 @@ impl StandbyWorker {
             )
             .await;
         }
+    }
+
+    /// Look once in `volumes_dir` for cuts this node held when it started:
+    /// a former standby or home that restarted after its last order went
+    /// (a power cut, say) gets no order to wake it, yet its cuts still need
+    /// the sweep (#3368). With no directory yet (the agent didn't answer),
+    /// the next pass looks again.
+    async fn look_on_disk(&mut self, volumes_dir: Option<PathBuf>) {
+        let Some(dir) = volumes_dir else {
+            return;
+        };
+        self.looked_on_disk = true;
+        let found = tokio::task::spawn_blocking(move || {
+            let home = HomeCuts::new(&dir).apps();
+            let held = HeldCuts::new(&dir).apps();
+            [home, held].into_iter().any(|apps| match apps {
+                Ok(apps) => !apps.is_empty(),
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            })
+        })
+        .await
+        .unwrap_or(true);
+        self.had_orders |= found;
     }
 
     /// Delete the cuts this node no longer needs: a home's of an app it
@@ -1015,6 +1046,128 @@ mod tests {
             since,
             at,
         )
+    }
+
+    /// A plain directory standing in for a cut of db received on this
+    /// node, under `volumes`.
+    fn held_cut_of_db(volumes: &std::path::Path) -> PathBuf {
+        let cut = volumes
+            .join(super::super::copy::HELD_DIR)
+            .join("default/db/data/g1-4/g1-4");
+        std::fs::create_dir_all(&cut).unwrap();
+        cut
+    }
+
+    /// #3368: b held db's standby, the standby moved to c, and b restarted
+    /// (a power cut) after its last order went. No order names b now, yet
+    /// it still finds the copy it received, and the sweep deletes it once
+    /// the leader has released it and the grace has passed.
+    #[tokio::test]
+    async fn a_former_standby_that_restarted_with_no_orders_still_sweeps_its_copy() {
+        let volumes = tempfile::tempdir().unwrap();
+        let cut = held_cut_of_db(volumes.path());
+        let mut worker = StandbyWorker::default();
+        worker
+            .look_on_disk(Some(volumes.path().to_path_buf()))
+            .await;
+        assert!(worker.had_orders, "a node holding cuts has work to do");
+        let replaced = vec![order("c", "a", Some(4))];
+        let released = StandbyStanding::default();
+        let start = Instant::now();
+        worker
+            .prune_orphans("b", &replaced, &released, volumes.path(), start)
+            .await;
+        assert!(cut.exists(), "kept for the grace");
+        worker
+            .prune_orphans(
+                "b",
+                &replaced,
+                &released,
+                volumes.path(),
+                start + ORPHAN_AFTER,
+            )
+            .await;
+        assert!(!cut.exists(), "the moved standby's old copy is gone");
+        assert!(
+            !volumes
+                .path()
+                .join(super::super::copy::HELD_DIR)
+                .join("default/db")
+                .exists()
+        );
+    }
+
+    /// #3368 through `pass` itself: a node with no orders since it started
+    /// (a restarted former standby) still asks its agent where its volumes
+    /// are, finds the copy it received, and starts the copy's grace.
+    #[tokio::test]
+    async fn a_pass_with_no_orders_finds_a_restarted_standby_s_copy() {
+        let volumes = tempfile::tempdir().unwrap();
+        held_cut_of_db(volumes.path());
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(4);
+        let answer = volumes.path().to_path_buf();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = cmd_rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumesDir { response } = command {
+                    let _ = response.send(answer.clone());
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "b",
+            policy: Default::default(),
+        };
+        let mut worker = StandbyWorker::default();
+        worker
+            .pass(
+                &links,
+                &[],
+                &StandbyStanding::default(),
+                "http://127.0.0.1:9",
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(
+            worker.orphaned_since.contains_key(&db_on(Side::Held)),
+            "the sweep ran and started the copy's grace: {:?}",
+            worker.orphaned_since
+        );
+        agent.abort();
+    }
+
+    /// A node that never held a cut doesn't wake for the standby, and a
+    /// node whose agent hasn't named its volumes yet looks again.
+    #[tokio::test]
+    async fn a_node_with_no_cuts_stays_idle_and_looks_once() {
+        let mut worker = StandbyWorker::default();
+        worker.look_on_disk(None).await;
+        assert!(!worker.looked_on_disk, "no directory yet: look again");
+        let volumes = tempfile::tempdir().unwrap();
+        worker
+            .look_on_disk(Some(volumes.path().to_path_buf()))
+            .await;
+        assert!(worker.looked_on_disk);
+        assert!(!worker.had_orders, "nothing here, nothing to do");
+        // An empty side (a namespace with no apps) is no cut either.
+        std::fs::create_dir_all(
+            volumes
+                .path()
+                .join(super::super::copy::HELD_DIR)
+                .join("default"),
+        )
+        .unwrap();
+        let mut worker = StandbyWorker::default();
+        worker
+            .look_on_disk(Some(volumes.path().to_path_buf()))
+            .await;
+        assert!(!worker.had_orders);
     }
 
     /// Review of #3288: b held db's standby and was replaced (c seeds a

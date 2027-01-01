@@ -413,8 +413,8 @@ async fn leader_state(nodes: &[WiredNode], among: &[usize]) -> Option<Aggregated
 }
 
 /// Write `request` through whichever node in `among` leads, retrying while
-/// leadership moves. A `SchedulingDecision` is wrapped in the leader's own
-/// `SchedulingDecisions` precondition at each attempt.
+/// leadership moves. A placement pass gets the leader's own
+/// `expected_log_id` at each attempt, whatever it carried.
 async fn write_through_leader(
     nodes: &[WiredNode],
     among: &[usize],
@@ -425,10 +425,12 @@ async fn write_through_leader(
         let leader = wait_for_leader(nodes, among, Duration::from_secs(30)).await;
         let council = &nodes[leader].council;
         let attempt = match &request {
-            RaftRequest::SchedulingDecision(decision) => RaftRequest::SchedulingDecisions {
-                expected_log_id: council.desired_state().await.last_applied_log,
-                decisions: vec![decision.clone()],
-            },
+            RaftRequest::SchedulingDecisions { decisions, .. } => {
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: council.desired_state().await.last_applied_log,
+                    decisions: decisions.clone(),
+                }
+            }
             request => request.clone(),
         };
         match council.write(attempt).await {
@@ -1950,14 +1952,17 @@ async fn lease_retirement_waits_for_paused_worker_across_leader_change() {
             app_id: app_id.clone(),
             spec: Box::new(spec),
         },
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: app_id.clone(),
-            placements: vec![Placement {
-                node_id: NodeId::new(&nodes[worker].name),
-                resources: Resources::new(500, 1024 * 1024, 0),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: app_id.clone(),
+                placements: vec![Placement {
+                    node_id: NodeId::new(&nodes[worker].name),
+                    resources: Resources::new(500, 1024 * 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     ] {
         assert!(!matches!(
             write_through_leader(&nodes, &all, request).await,
@@ -2129,14 +2134,17 @@ async fn decommissioned_worker_releases_cleanup_and_stays_retired_after_leader_c
             app_id: app_id.clone(),
             spec: Box::new(spec),
         },
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id,
-            placements: vec![Placement {
-                node_id: NodeId::new(&nodes[worker].name),
-                resources: Resources::new(500, 1024 * 1024, 0),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id,
+                placements: vec![Placement {
+                    node_id: NodeId::new(&nodes[worker].name),
+                    resources: Resources::new(500, 1024 * 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     ] {
         assert!(!matches!(
             write_through_leader(&nodes, &[0, 1, 2], request).await,

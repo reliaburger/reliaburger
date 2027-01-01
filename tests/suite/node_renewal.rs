@@ -11,7 +11,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use reliaburger::{
     council::{
-        CouncilConfig, CouncilNode, CouncilNodeInfo, RaftRequest,
+        CouncilConfig, CouncilNode, CouncilNodeInfo, CouncilResponse, RaftRequest,
         log_store::MemLogStore,
         network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter},
         state_machine::CouncilStateMachine,
@@ -19,7 +19,7 @@ use reliaburger::{
     sesame::{
         ca, cert,
         renewal::{self, RenewalError, RenewalRequest, TlsPeerCertificate},
-        types::{CaRole, CrlEntry, SecurityState, SerialNumber},
+        types::{CaRole, Crl, CrlEntry, SecurityState, SerialNumber},
     },
 };
 use std::{
@@ -37,7 +37,34 @@ use bun_process::{
 
 const IKM: [u8; 32] = [42; 32];
 
+/// A leaf serial every council these tests start has on its CRL. No log
+/// entry adds a serial to a running council's CRL (#3403): serials get there
+/// in the state a council recovery restores, so the tests put theirs in the
+/// state the council starts from.
+const REVOKED_SERIAL: u64 = 90;
+
+/// A CRL entry for `serial`.
+fn revoked(serial: SerialNumber, issuer: CaRole) -> CrlEntry {
+    CrlEntry {
+        serial,
+        issuer,
+        revoked_at: SystemTime::now(),
+        reason: "revoked before the council started".into(),
+        expires_at: None,
+    }
+}
+
 async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNode> {
+    let revoked = vec![revoked(SerialNumber(REVOKED_SERIAL), CaRole::Node)];
+    council_revoking(hierarchy, initialise, revoked).await
+}
+
+/// A one-member council whose CRL starts with `revoked`.
+async fn council_revoking(
+    hierarchy: &ca::CaHierarchy,
+    initialise: bool,
+    revoked: Vec<CrlEntry>,
+) -> Arc<CouncilNode> {
     let network = InMemoryRaftRouter::new();
     let node = Arc::new(
         CouncilNode::new(
@@ -68,6 +95,10 @@ async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNo
         node.write(RaftRequest::SecurityStateInit(Box::new(SecurityState {
             certificate_authorities: vec![hierarchy.root.ca.clone(), hierarchy.node.ca.clone()],
             next_serial: 100,
+            crl: Crl {
+                entries: revoked,
+                ..Default::default()
+            },
             ..Default::default()
         })))
         .await
@@ -76,9 +107,33 @@ async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNo
     node
 }
 
+/// Retire `node_id`, as `relish decommission-node` does. It's the one log
+/// entry that changes a running council's CRL.
+async fn decommission(council: &CouncilNode, node_id: &str) {
+    let membership_log_id = *council.desired_state().await.last_membership.log_id();
+    let response = council
+        .write(RaftRequest::DecommissionNode {
+            node_id: node_id.into(),
+            retired_by: "token:operator".into(),
+            reason: "lost stick".into(),
+            retired_at_unix_ms: 1,
+            membership_log_id,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(response, CouncilResponse::NodeDecommissioned { .. }),
+        "{response:?}"
+    );
+}
+
 fn peer(hierarchy: &ca::CaHierarchy, serial: u64) -> TlsPeerCertificate {
+    peer_named(hierarchy, "node", serial)
+}
+
+fn peer_named(hierarchy: &ca::CaHierarchy, node: &str, serial: u64) -> TlsPeerCertificate {
     let (leaf, _, _) = ca::issue_node_cert(
-        "node",
+        node,
         SerialNumber(serial),
         &hierarchy.node.signing_keypair,
         &hierarchy.node.certificate_params,
@@ -179,17 +234,8 @@ async fn a_member_certificate_and_only_that_gets_the_master_key() {
         "another cluster's certificate"
     );
 
-    council
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(10),
-            issuer: CaRole::Node,
-            revoked_at: SystemTime::now(),
-            reason: "lost stick".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
-    let (status, _) = get_master_key(router(council.clone(), Some(peer(&hierarchy, 10)))).await;
+    let revoked = peer(&hierarchy, REVOKED_SERIAL);
+    let (status, _) = get_master_key(router(council.clone(), Some(revoked))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a revoked certificate");
 }
 
@@ -407,7 +453,7 @@ async fn three_members(
 /// The master-key handout checks the caller against the confirmed security
 /// state, as renewal does. A member whose replica hasn't caught up can't
 /// confirm it, so it refuses even a certificate its own replica would still
-/// accept. Only the leader answers, and it applies every revocation it has.
+/// accept. Only the leader answers, and it applies every retirement it has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_master_key_is_handed_out_only_against_the_confirmed_security_state() {
     let hierarchy = ca::generate_ca_hierarchy("master-key-confirmed", &IKM).unwrap();
@@ -421,30 +467,22 @@ async fn the_master_key_is_handed_out_only_against_the_confirmed_security_state(
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["master_key"], hex::encode(IKM));
 
-    // Cut one member off from replication, then revoke the certificate. The
-    // other two are still a quorum, so the revocation commits without it.
+    // Cut one member off from replication, then retire the node the
+    // certificate names. The other two are still a quorum, so the retirement
+    // commits without it.
     for other in (1..=3u64).filter(|other| *other != behind_id) {
         network.partition(behind_id, other).await;
     }
-    members[leader]
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(10),
-            issuer: CaRole::Node,
-            revoked_at: SystemTime::now(),
-            reason: "lost stick".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
+    decommission(&members[leader], "node").await;
     // So the cut-off member's own replica would still accept the certificate.
     assert!(
         members[behind]
             .security_state()
             .await
             .crl
-            .entries
+            .retired_nodes
             .is_empty(),
-        "the cut-off member mustn't have seen the revocation"
+        "the cut-off member mustn't have seen the retirement"
     );
 
     let (status, body) =
@@ -464,9 +502,9 @@ async fn the_master_key_is_handed_out_only_against_the_confirmed_security_state(
         "the leader applies it: {body}"
     );
 
-    // Another member's certificate still gets the key from the leader.
-    let (status, body) =
-        get_master_key(router(members[leader].clone(), Some(peer(&hierarchy, 11)))).await;
+    // Another node's certificate still gets the key from the leader.
+    let other = peer_named(&hierarchy, "other", 11);
+    let (status, body) = get_master_key(router(members[leader].clone(), Some(other))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["master_key"], hex::encode(IKM));
 
@@ -547,18 +585,9 @@ async fn renewal_refuses_mismatched_csr_and_foreign_or_revoked_peer_before_alloc
         renewal::issue_renewal(&council, &foreign, &request, ca::NODE_LEAF_LIFETIME, None).await,
         Err(RenewalError::Identity(_))
     ));
-    council
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(10),
-            issuer: CaRole::Node,
-            revoked_at: SystemTime::now(),
-            reason: "revoked after connection establishment".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
+    let revoked = peer(&hierarchy, REVOKED_SERIAL);
     assert!(matches!(
-        renewal::issue_renewal(&council, &valid, &request, ca::NODE_LEAF_LIFETIME, None).await,
+        renewal::issue_renewal(&council, &revoked, &request, ca::NODE_LEAF_LIFETIME, None).await,
         Err(RenewalError::Identity(_))
     ));
     assert_eq!(council.security_state().await.next_serial, 100);
@@ -569,8 +598,9 @@ async fn renewal_refuses_mismatched_csr_and_foreign_or_revoked_peer_before_alloc
 async fn renewal_requires_both_system_auth_and_tls_identity_and_rechecks_existing_connections() {
     let hierarchy = ca::generate_ca_hierarchy("renewal", &IKM).unwrap();
     let council = council(&hierarchy, true).await;
-    let peer = peer(&hierarchy, 10);
-    let (request, _) = request("node");
+    // Not the council's one member, which a decommission can't retire.
+    let peer = peer_named(&hierarchy, "worker", 10);
+    let (request, _) = request("worker");
     let with_peer = router(council.clone(), Some(peer));
     assert_eq!(
         post(with_peer.clone(), &request, None).await.status(),
@@ -592,16 +622,8 @@ async fn renewal_requires_both_system_auth_and_tls_identity_and_rechecks_existin
             .status(),
         StatusCode::OK
     );
-    council
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(10),
-            issuer: CaRole::Node,
-            revoked_at: SystemTime::now(),
-            reason: "revoked after connection establishment".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
+    // The node is retired after its connection was established.
+    decommission(&council, "worker").await;
     assert_eq!(
         post(with_peer, &request, Some("internal-token"))
             .await
@@ -722,23 +744,20 @@ async fn renewal_refuses_malformed_or_incompatible_requests_without_spending_ser
 async fn renewal_refuses_revoked_node_and_root_issuers() {
     for role in [CaRole::Node, CaRole::Root] {
         let hierarchy = ca::generate_ca_hierarchy("renewal", &IKM).unwrap();
-        let council = council(&hierarchy, true).await;
-        let issuer_serial = council
-            .security_state()
-            .await
-            .active_ca(role)
-            .unwrap()
-            .serial;
-        council
-            .write(RaftRequest::RevokeCertificate(CrlEntry {
-                serial: issuer_serial,
-                issuer: role,
-                revoked_at: SystemTime::now(),
-                reason: "issuer revoked".into(),
-                expires_at: None,
-            }))
-            .await
-            .unwrap();
+        let issuer_serial = match role {
+            CaRole::Node => hierarchy.node.ca.serial,
+            _ => hierarchy.root.ca.serial,
+        };
+        let council = council_revoking(&hierarchy, true, vec![revoked(issuer_serial, role)]).await;
+        assert_eq!(
+            council
+                .security_state()
+                .await
+                .active_ca(role)
+                .unwrap()
+                .serial,
+            issuer_serial
+        );
         let (request, _) = request("node");
         assert!(matches!(
             renewal::issue_renewal(
@@ -1415,7 +1434,7 @@ async fn decommission_rejects_existing_connections_and_requires_fresh_enrolment(
             .is_ok()
     );
     let issued_serial = match council
-        .write(RaftRequest::ConsumeJoinTokenForIssue {
+        .write(RaftRequest::ConsumeJoinToken {
             token_hash: token.token_hash,
         })
         .await

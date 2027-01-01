@@ -1294,7 +1294,7 @@ The `relish` CLI uses the age public key to encrypt. No cluster access required.
 2. For each env var value matching `ENC[AGE:...]`, Bun requests decryption from the council.
 3. The council decrypts using the age private key (cluster-wide or namespace-scoped).
 4. The plaintext is returned over the mTLS channel.
-5. Bun injects the plaintext as an environment variable. The runtime needs the full launch spec on disk to start and adopt the instance, so plaintext reaches disk only in root-only files (mode 0600, in owner-only directories): the runc bundle's `config.json`, deleted when the instance retires; the agent's adoption record, removed with the instance; and the runtime's own launch intent. Retiring the intent cuts every environment entry down to its variable name, so a retired intent keeps no value (`OciSpec::without_environment_values`); recovery compares a spec with an intent's copy through `OciSpec::matches_journal`, which accepts the scrubbed form.
+5. Bun injects the plaintext as an environment variable. The runtime needs the full launch spec on disk to start and adopt the instance, so plaintext reaches disk only in root-only files (mode 0600, in owner-only directories): the runc bundle's `config.json`, deleted when the instance retires; a terminal `relish exec` session's process spec (`exec-process-*.json` in the same bundle, 0600, holding the container's environment so runc can size the terminal before the command runs, #3334), deleted when the session ends, and swept when Bun adopts the running container after a restart or when the instance retires; the agent's adoption record, removed with the instance; and the runtime's own launch intent. Retiring the intent cuts every environment entry down to its variable name, so a retired intent keeps no value (`OciSpec::without_environment_values`); recovery compares a spec with an intent's copy through `OciSpec::matches_journal`, which accepts the scrubbed form.
 6. A decryption audit event is logged: which secret, which app, which node, timestamp.
 
 **Reading a spec back (#1322, #2857):** the spec read (`GET /v1/apps/{app}/{namespace}/spec`, `bun::spec_read`), the deploy history route, the dashboard's env page (`brioche::types::safe_env`) and a proposal's diff never return a secret, whatever the token's role, and all decide by `spec_read::why_secret`. An env value is replaced with `[redacted]` when it is `ENC[AGE:...]` (reason `encrypted`); when `redact::is_secret_env_name` matches its name, a rule wider than the log redactor's: `pass`, `secret`, `credential`, `auth`, `dsn`, `webhook`, `salt`, `pepper`, `signature`, `cookie`, `session`, `private` or a connection string anywhere in the name, or a word `pw`, `pwd`, `sig`, `token` or one ending in `key` unless `id`, `file` or `path` follows (`secret_name`); or when `redact::looks_like_credential` matches its value: anything `redact_secrets` would change, a vendor token prefix, a Slack or Discord webhook, `AccountKey=`, `Pwd=`, `sig=`, `X-Amz-Signature=`, a JSON `"pass"` or `"auth"` field, or one random-looking token of 24+ mixed-case base64 characters at 3.5+ bits per character, or 32+ hex digits (`credential`). Plain config is shown. Inline config file content always goes (`config_file`), and command, argument and script words lose what the rules recognise. `[security] spec_redaction = "all"` hides every env value (`strict`). The strictest setting among the nodes an answer passes through wins: the view carries the `mode` it applied, a follower re-redacts the leader's answer with `spec_read::reredact`, and the history answer carries each node's setting so the collecting node redacts every entry with the strictest. A proposal's diff takes its changed paths from the specs as they are and its values from both specs run through `redact_spec` with the building node's setting (#2861), so sidecar, init and config file secrets are hidden too; the dashboard uses its own node's setting. A `PROVIDER[...]` reference always stays. The answer lists each hidden path in `redacted` and why in `reasons`. A proposal's shown revisions (`revisions` in its view, and the revision a rollback summary names an end by) hash the spec after `redact_spec` under `"all"`, never the raw spec (#2865): the raw hash's 48-bit prefix let a reader, who sees every other byte, test guesses at a weak secret offline. The raw-spec revision stays internal, for the approval's conflict check; a compacted proposal shows empty revisions. **Limitation:** a secret kept as plain text under a bland name with no recognisable shape is shown in the default mode; encrypt it, take it from a provider, or set `"all"` on every node.
@@ -1372,8 +1372,15 @@ On each council node (intended design; step 1 differs today, see the status note
 >   certificates are refused within one refresh, and the node can only come
 >   back through fresh enrolment.
 >
-> Nothing adds a serial to the CRL yet: `RevokeCertificate` has an apply arm
-> but no caller. The steps below are the planned `relish ca revoke` flow.
+> No log entry adds a serial to a running council's CRL. `RaftRequest` had
+> a `RevokeCertificate` kind with an apply arm and no caller;
+> [#3403](https://github.com/reliaburger/reliaburger/issues/3403) removed
+> it, and with it the only code that dropped the entries of expired
+> certificates. Serials reach the CRL one way today: `relish council
+> recover` with a recovery identity lists the identity it spent, and the
+> leaf that identity replaced, in the state it restores
+> (`src/sesame/recovery_identity.rs`). The steps below are the planned
+> `relish ca revoke` flow, which will need a log entry of its own.
 
 1. An operator runs `relish ca revoke --node node-07` *(planned, #362)*.
 2. The leader adds the node's certificate serial number to the CRL in Raft.
@@ -1457,8 +1464,8 @@ unwraps the new key too (§5.12 is the plan for rotating the master key).
 > from. Finalising a secret rotation retires every old age key, generation 0
 > included. `ca rotate` rotates an
 > intermediate (F04 R4, below). There is no `ca rotate --root` yet (R5).
-> (Certificate *revocation* via the CRL — §5.7, `RaftRequest::RevokeCertificate`
-> — is separate and does ship.)
+> (Expelling a node is separate and does ship, as `relish decommission-node`:
+> §5.7. Revoking one certificate by serial is planned, #362.)
 
 **Intermediate CA rotation (`relish ca rotate --role node|workload|ingress --root-backup <file>`, F04 R4):**
 

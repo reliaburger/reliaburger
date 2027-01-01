@@ -1255,11 +1255,55 @@ fn apply_request(&mut self, request: &RaftRequest) {
 This early version committed one placement at a time. The current scheduler
 commits a complete `SchedulingDecisions` pass with the log revision it used to
 plan. Raft refuses stale plans and publishes the whole validated pass atomically,
-so app placements and batch reservations share a capacity budget. The original
-unguarded variant is refused; [batch scheduling](08-breaking-things-on-purpose.md#batch-scheduling)
+so app placements and batch reservations share a capacity budget. For a while
+the state machine kept the original unguarded variant and refused it. Nothing
+proposed it any more, so we took it out of the enum before 1.0
+([#3403](https://github.com/reliaburger/reliaburger/issues/3403)): a kind the
+log can't hold needs no refusal. [Batch scheduling](08-breaking-things-on-purpose.md#batch-scheduling)
 explains the admission boundary.
 
 Exhaustive `match`: add a new variant and the compiler forces you to handle it everywhere. Compare that to a `switch` in Go, where a forgotten `case` silently falls through to nothing.
+
+### The field an old node doesn't know
+
+Every council member applies the same entries in the same order. That's the whole promise: same log, same state. Now picture a release that adds a field to one of these variants, say a `force` flag on `AppDelete` (there's no such flag, it's an example), and a follower that hasn't been upgraded yet. What does the old follower do with an entry that says `"force": true`?
+
+By default, serde (the library that turns our types into JSON and back) skips what it doesn't recognise. It reads `app_id`, ignores `force`, and hands back a perfectly valid `AppDelete`. The follower applies it without the flag. The leader applied it with the flag. Nobody logged an error, and the two replicas now differ. For a replicated state machine that's the worst kind of failure, because nothing notices until the day that follower becomes leader.
+
+So every type the council replicates carries one more line:
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub enum RaftRequest {
+    AppDelete { app_id: AppId },
+    // ...
+}
+```
+
+`#[derive(...)]` asks the compiler to write code for us: here, the functions that encode and decode the type. `#[serde(...)]` is a note to that generated code, and `deny_unknown_fields` changes one thing in it. A JSON key that matches no field becomes an error, not something to skip. Python's pydantic calls the same idea `extra="forbid"`, and Go's `encoding/json` has `DisallowUnknownFields`. With it, the old follower can't decode the entry, and it stops. A stopped node is loud: somebody sees it, upgrades it, and it catches up from the log. Stopping is safer than guessing.
+
+`DesiredState`, the type a snapshot holds, has the attribute too. A top-level field an old node doesn't know is a whole collection it would lose on restore without a word.
+
+It has limits, and they're worth knowing. It covers only the type it sits on. On an enum it checks the fields written inside struct-like variants such as `AppDelete { .. }`, but a variant that wraps another type, like `Move(Box<MoveChange>)`, is only as strict as `MoveChange` itself. It has nothing to say about variant names either: an unknown variant was always an error. And serde can't combine it with `#[serde(flatten)]`, which none of these types use.
+
+That first limit is the dangerous one. Putting the attribute on `RaftRequest` and `DesiredState` looked like the job done, and it wasn't half of it. Between them the two carry about two hundred other types with named fields, defined in more than forty files all over the crate, and a field dropped four levels down makes replicas differ just as well as one dropped at the top. So the rule reaches every one of them now. Each has the attribute, or sits in a short list of exceptions with its reason. Today the list has two rows, and neither type is ever a JSON object.
+
+A rule like that lasts until the next person adds a field of a new type. How would they know? We don't ask them to remember. A test reads the source.
+
+### A test that reads the source
+
+`src/replicated.rs` uses `syn`, the library Rust's derive macros use to parse Rust. Give it the text of a file and it hands back a tree: this file has a struct called `DrainRecord`, with these attributes and these fields, and the type of this field is `Option<Vec<ForcedStop>>`. Python has the same idea in its `ast` module, and Go in `go/ast`. Nothing is compiled and nothing runs. It's reading, with structure.
+
+The test parses every file under `src/` and notes each struct, enum and type alias outside test code. Then it walks. It starts at `RaftRequest` and `DesiredState`, looks at the type of each field, and takes every name in it: `Option<Vec<ForcedStop>>` gives `Option`, `Vec` and `ForcedStop`. A name the crate defines gets the same treatment, and so on down, until there's nothing new. A struct with named fields, or an enum with a struct-like variant, must carry the attribute or be a listed exception. A tuple struct such as `NodeId(String)` has no field names in its JSON, so nothing is asked of it, but the walk still goes through it to whatever it wraps.
+
+Names are matched by their last segment, so `crate::meat::types::AppId` and a plain `AppId` are the same thing to the walk. That's crude, and we made it fail loudly wherever it could be wrong. Two types called `Outcome`? The test stops and asks which one the council means, in a small table. A name the crate doesn't define at all, like openraft's `LogId`? It has to be in another table, which says where it comes from. Nothing is skipped quietly. And each table complains about a row it no longer needs, so the tables shrink as the code does.
+
+Reading the source proves the attribute is written. It doesn't prove it works. So the same file holds one JSON sample per type, each with a field called `surprise`, and a second test decodes every one and expects serde to refuse it *for that field*. The two lists are compared. Add the attribute without a sample, or take it off a type that has one, and a test fails.
+
+There's a price, and we should say it. Many of these types aren't only the council's. An `AppId` or a `MoveRecord` also travels in API answers and sits in files on a node's disk, and the attribute goes wherever the type goes. A strict reader of an API answer is a client that breaks when the server learns a new field, which is the opposite of what you want from a client. For now the replicated log wins that argument, because a diverged replica is worse than a refused answer. The way out is to give answers their own types.
+
+Would an old follower ever see such an entry? Today, no. Every Raft message carries the sender's format numbers, and a node refuses a peer whose numbers differ ([chapter 14](14-changing-the-tyres.md)). But 1.0 has to let a cluster upgrade one node at a time, so that check will one day admit a range of versions ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). When it does, this is the lock behind it.
 
 ### All or nothing, without copying everything
 
@@ -3942,7 +3986,7 @@ Wiring it up is the structural heart of the whole cluster, so it's worth being p
 
 The obvious way to place a replica on another node is to call it: "start this container." That's a push RPC, and it drags a tail of problems behind it. What if the call times out: did it start or not? What if the target dies mid-deploy? What if the leader that issued the call loses leadership before the replica is healthy? Every one of those needs bookkeeping, retries, idempotency keys.
 
-Reliaburger already has a machine that solves exactly these problems: Raft. So placement is desired state, not a command. `relish apply` commits the `AppSpec` to Raft. The leader runs the scheduler and commits a `SchedulingDecision` (a list of `(node, replica)` placements), also to Raft. Every node polls the leader for "what is assigned to me" and reconciles its local instances to match: start what's missing, stop what's no longer listed.
+Reliaburger already has a machine that solves exactly these problems: Raft. So placement is desired state, not a command. `relish apply` commits the `AppSpec` to Raft. The leader runs the scheduler and commits its pass, one `SchedulingDecision` per app (a list of `(node, replica)` placements), also to Raft. Every node polls the leader for "what is assigned to me" and reconciles its local instances to match: start what's missing, stop what's no longer listed.
 
 The word that earns its keep here is *reconcile*. The node isn't told "start this container" once and expected to remember; it's told "you should be running these apps" over and over, and it makes reality match. A node that crashes and restarts re-reads its assignments and rebuilds. A reconcile that half-fails just runs again next tick. A new leader inherits the same desired state and keeps going. There is no per-instance RPC whose failure needs a bespoke recovery path, because there is no per-instance RPC. Kubernetes users will recognise the shape: it's the controller pattern, and it's popular for exactly this reason.
 

@@ -209,6 +209,20 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.stop();
+        // An owner removes its control socket's directory, in /tmp and not
+        // in the test's TempDir, only when it retires. One that exits on a
+        // failed write, or is killed, leaves it there for good (#3039).
+        if let Some(directory) = self.socket.parent() {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+}
+
+impl Owner {
+    /// Ask the owner to kill its workload, and kill the owner if it hasn't
+    /// exited within 3 s.
+    fn stop(&mut self) {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }
@@ -495,6 +509,16 @@ fn failed_terminal_persistence_does_not_publish_retirement() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(path.is_dir());
+    // Its control socket's directory is in /tmp, outside the launch's own
+    // directory, so an owner that exits on an error removes it itself: a
+    // dead owner's socket answers nobody, and nothing else ever removed it
+    // (#3039).
+    let socket_directory = owner.socket.parent().unwrap();
+    assert!(
+        !socket_directory.exists(),
+        "{} outlived its owner",
+        socket_directory.display()
+    );
     let last: serde_json::Value = serde_json::from_slice(
         &std::fs::read(owner.directory.path().join("last-confirmed.json")).unwrap(),
     )

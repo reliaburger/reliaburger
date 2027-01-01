@@ -99,6 +99,7 @@ pub struct BuildSubmitRequest {
 /// Lifecycle of one tracked build.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
+#[serde(deny_unknown_fields)]
 pub enum BuildState {
     /// The runner is fetching context / building / pushing.
     Running,
@@ -132,6 +133,7 @@ impl BuildState {
 /// One tracked build: what it builds, where it runs, and its state.
 /// Serialised into the Raft state machine, so every field is data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildRecord {
     /// The `[build.*]` section name.
     pub name: String,
@@ -185,6 +187,7 @@ pub enum BuildUpdateError {
 /// `DesiredState` when a council exists (`#[serde(default)]` there, so
 /// pre-12b.2 snapshots load cleanly).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildDurableState {
     /// Next build id to allocate. Monotonic; never reset or reused.
     pub next_build_id: u64,

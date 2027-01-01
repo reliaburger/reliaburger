@@ -772,7 +772,7 @@ async fn an_unchanged_commit_still_repairs_manual_drift() {
         state
             .autoscale_overrides
             .iter()
-            .any(|(key, replicas)| key == &worker.to_string() && *replicas == 5),
+            .any(|scaled| scaled.app == worker && scaled.replicas == 5),
         "an autoscale override is not drift and must survive: {:?}",
         state.autoscale_overrides
     );

@@ -530,9 +530,13 @@ async fn commit_task_array(
         Ok(CouncilResponse::TaskArrayRegistered { batch_id }) => {
             Ok(TaskArrayApplied::Registered { batch_id }.into())
         }
-        Ok(CouncilResponse::TaskArrayTicked { refused }) => {
-            Ok(TaskArrayApplied::Ticked { refused }.into())
+        Ok(CouncilResponse::TaskArrayTicked { refused }) => Ok(TaskArrayApplied::Ticked {
+            refused: refused
+                .into_iter()
+                .map(|write| (write.batch_id, write.reason))
+                .collect(),
         }
+        .into()),
         Ok(CouncilResponse::Refused { reason }) => Err(TaskArrayWriteError::Refused(reason)),
         Ok(_) => Ok(TaskArrayApplied::JobRecorded.into()),
         Err(error) => Err(TaskArrayWriteError::Unavailable(error.to_string())),
