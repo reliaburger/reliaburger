@@ -47,6 +47,7 @@ openraft::declare_raft_types!(
 /// The human-readable name (mapping to our `meat::NodeId(String)`)
 /// lives here, alongside the Raft RPC address.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CouncilNodeInfo {
     /// Raft RPC address.
     pub addr: SocketAddr,
@@ -133,6 +134,7 @@ impl<'de> Deserialize<'de> for RecoveryId {
 /// recovery that started that epoch (`None` at epoch 0, which no recovery
 /// started, or where the id isn't known).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryClaim {
     /// The recovery epoch.
     pub epoch: u64,
@@ -158,7 +160,15 @@ impl RecoveryClaim {
 ///
 /// Each variant represents a mutation to the cluster's desired state.
 /// The state machine applies these in order to build its in-memory view.
+///
+/// A field this release doesn't know stops an entry from decoding
+/// (`deny_unknown_fields`, #3403). Read and dropped, it would apply here
+/// without something the node that wrote it applied, and the replicas would
+/// differ; a node that stops is the safer failure. The attribute covers the
+/// fields written in this enum. A variant that wraps another type
+/// (`Move(Box<MoveChange>)`) is as strict as that type is.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum RaftRequest {
     /// Register or update an application specification.
     AppSpec { app_id: AppId, spec: Box<AppSpec> },
@@ -265,13 +275,12 @@ pub enum RaftRequest {
     /// A node's join: atomically consume its join token and allocate a
     /// certificate serial in one committed entry (PKI5). Refused for a token
     /// that isn't there, is already consumed or revoked, or names a retired
-    /// node. Marking the token consumed and allocating
-    /// the serial were two separate Raft writes, so two racing joiners
-    /// presenting the same token could each pass the consumed check before
-    /// either write landed and double-issue. Applied against the replicated
-    /// log, exactly one of the racers gets `JoinTokenConsumed`; the other,
-    /// and every retry, gets `Refused`. The issuer signs only after this
-    /// commit returns a serial.
+    /// node. Marking the token consumed and allocating the serial were two
+    /// separate Raft writes, so two racing joiners presenting the same token
+    /// could each pass the consumed check before either write landed and
+    /// double-issue. Applied against the replicated log, exactly one of the
+    /// racers gets `JoinTokenConsumed`; the other, and every retry, gets
+    /// `Refused`. The issuer signs only after this commit returns a serial.
     ConsumeJoinToken { token_hash: [u8; 32] },
     /// Publish the cluster-wide service endpoint catalogue (12b.4). The
     /// leader rebuilds it from every node's health reports, so every node's
@@ -803,6 +812,7 @@ pub enum RaftRequest {
 /// One app in [`RaftRequest::QuotaBlocked`]: the leader's pass left it
 /// unplaced, and `error` is the quota it would have exceeded.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct QuotaBlockedApp {
     /// The app the pass couldn't place.
     pub app: AppId,
@@ -813,6 +823,7 @@ pub struct QuotaBlockedApp {
 /// One hold in [`RaftRequest::VolumeHoldsReleased`]: `node` no longer has
 /// to prove it holds `app`'s volume before it starts the app.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ReleasedVolumeHold {
     /// The held app.
     pub app: AppId,
@@ -823,6 +834,7 @@ pub struct ReleasedVolumeHold {
 /// One app in [`RaftRequest::Unschedulable`]: the leader's pass placed only
 /// part of it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct UnschedulableApp {
     /// The app that is short of replicas.
     pub app: AppId,
@@ -835,6 +847,7 @@ pub struct UnschedulableApp {
 /// start can't replace a run it never saw: one that ended, or another
 /// that took its place, is refused instead.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum ReplacesPaused {
     /// Carry the paused run on under the new id (`resume`). It's the same
     /// run, so it isn't archived.
@@ -850,6 +863,10 @@ pub enum ReplacesPaused {
 // ---------------------------------------------------------------------------
 
 /// Response returned after a Raft log entry is applied.
+///
+/// Unlike [`RaftRequest`], it doesn't deny unknown fields: an answer is
+/// neither stored nor replicated, and its reader may ignore what it
+/// doesn't know.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum CouncilResponse {
     /// Generic success.
@@ -1022,7 +1039,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
 ///
 /// Built by applying `RaftRequest` entries in log order. Snapshotted
 /// to JSON for transfer to followers that fall behind.
+///
+/// A snapshot or backup with a top-level field this release doesn't know
+/// doesn't decode (`deny_unknown_fields`, #3403): that field is a whole
+/// collection this release would lose without a word.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DesiredState {
     /// Registered application specifications, keyed by app identity.
     #[serde(
@@ -2404,6 +2426,118 @@ mod tests {
         }
         let old = serde_json::json!({"ConsumeJoinTokenForIssue": {"token_hash": token_hash}});
         assert!(decode(old).is_err());
+    }
+
+    /// A field this release doesn't know stops the entry from decoding. Read
+    /// and dropped, it would apply differently here than on the node that
+    /// wrote it, and the replicas would differ.
+    #[test]
+    fn an_entry_with_a_field_this_release_does_not_know_does_not_decode() {
+        let app = AppId::new("web", "production");
+        let entries = [
+            serde_json::json!({"AppDelete": {"app_id": app, "surprise": 1}}),
+            serde_json::json!({"UpgradeClear": {"upgrade_id": "u-1", "surprise": true}}),
+            // Inside a wrapper's own fields, and inside the change it carries.
+            serde_json::json!({"LeaseFenced": {
+                "lease_generation": 1,
+                "change": {"AppStop": {"app_id": app}},
+                "surprise": null,
+            }}),
+            serde_json::json!({"LeaseFenced": {
+                "lease_generation": 1,
+                "change": {"AppStop": {"app_id": app, "surprise": "x"}},
+            }}),
+            // Inside the council's own types that a kind carries.
+            serde_json::json!({"VolumeHoldsReleased": {"holds": [{
+                "app": app,
+                "node": NodeId::new("node-1"),
+                "surprise": 1,
+            }]}}),
+            serde_json::json!({"QuotaBlocked": {"blocked": [{
+                "app": app,
+                "error": crate::meat::quota::QuotaError::CpuExceeded {
+                    namespace: "production".into(),
+                    current: 900,
+                    requested: 200,
+                    limit: 1000,
+                },
+                "surprise": 1,
+            }]}}),
+            serde_json::json!({"Unschedulable": {"apps": [{
+                "app": app,
+                "why": crate::meat::types::Unschedulable {
+                    placed: 1,
+                    wanted: 3,
+                    reason: crate::meat::types::UnplacedReason::NoReadyNode,
+                },
+                "surprise": 1,
+            }]}}),
+        ];
+        for entry in entries {
+            let error = decode(entry.clone()).expect_err(&entry.to_string());
+            assert!(error.to_string().contains("unknown field"), "{error}");
+            // The same entry without the field decodes: the field alone
+            // is what's refused.
+            let known = without_surprise(entry);
+            assert!(decode(known.clone()).is_ok(), "{known}");
+        }
+    }
+
+    /// `value` with every `surprise` key removed, at any depth.
+    fn without_surprise(mut value: serde_json::Value) -> serde_json::Value {
+        match &mut value {
+            serde_json::Value::Object(fields) => {
+                fields.remove("surprise");
+                for field in fields.values_mut() {
+                    *field = without_surprise(field.take());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    *item = without_surprise(item.take());
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+
+    /// A snapshot holds the whole `DesiredState`. A top-level field this
+    /// release doesn't know is a collection it would silently lose.
+    #[test]
+    fn a_snapshot_with_a_field_this_release_does_not_know_does_not_decode() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        assert!(serde_json::from_value::<DesiredState>(snapshot.clone()).is_ok());
+        snapshot
+            .as_object_mut()
+            .unwrap()
+            .insert("surprise".into(), serde_json::json!([]));
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `surprise`"),
+            "{error}"
+        );
+    }
+
+    /// The council's other types that can be decoded refuse unknown fields
+    /// too: a member, in the log's and the snapshot's membership; a recovery
+    /// claim; and what a start replaces, inside `UpgradeStart`.
+    #[test]
+    fn the_councils_other_replicated_types_refuse_unknown_fields() {
+        let member = serde_json::json!({"addr": "127.0.0.1:9000", "name": "node-1"});
+        assert!(serde_json::from_value::<CouncilNodeInfo>(member).is_ok());
+        let member = serde_json::json!({"addr": "127.0.0.1:9000", "name": "node-1", "surprise": 1});
+        assert!(serde_json::from_value::<CouncilNodeInfo>(member).is_err());
+
+        let claim = serde_json::json!({"epoch": 1, "id": null});
+        assert!(serde_json::from_value::<RecoveryClaim>(claim).is_ok());
+        let claim = serde_json::json!({"epoch": 1, "id": null, "surprise": 1});
+        assert!(serde_json::from_value::<RecoveryClaim>(claim).is_err());
+
+        let replaces = serde_json::json!({"Resume": {"id": "u-0"}});
+        assert!(serde_json::from_value::<ReplacesPaused>(replaces).is_ok());
+        let replaces = serde_json::json!({"Resume": {"id": "u-0", "surprise": 1}});
+        assert!(serde_json::from_value::<ReplacesPaused>(replaces).is_err());
     }
 
     /// Helper to create a minimal AppSpec for tests.

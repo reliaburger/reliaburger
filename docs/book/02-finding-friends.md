@@ -1264,6 +1264,31 @@ explains the admission boundary.
 
 Exhaustive `match`: add a new variant and the compiler forces you to handle it everywhere. Compare that to a `switch` in Go, where a forgotten `case` silently falls through to nothing.
 
+### The field an old node doesn't know
+
+Every council member applies the same entries in the same order. That's the whole promise: same log, same state. Now picture a release that adds a field to one of these variants, say a `force` flag on `AppDelete` (there's no such flag, it's an example), and a follower that hasn't been upgraded yet. What does the old follower do with an entry that says `"force": true`?
+
+By default, serde (the library that turns our types into JSON and back) skips what it doesn't recognise. It reads `app_id`, ignores `force`, and hands back a perfectly valid `AppDelete`. The follower applies it without the flag. The leader applied it with the flag. Nobody logged an error, and the two replicas now differ. For a replicated state machine that's the worst kind of failure, because nothing notices until the day that follower becomes leader.
+
+So every type the council replicates carries one more line:
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub enum RaftRequest {
+    AppDelete { app_id: AppId },
+    // ...
+}
+```
+
+`#[derive(...)]` asks the compiler to write code for us: here, the functions that encode and decode the type. `#[serde(...)]` is a note to that generated code, and `deny_unknown_fields` changes one thing in it. A JSON key that matches no field becomes an error, not something to skip. Python's pydantic calls the same idea `extra="forbid"`, and Go's `encoding/json` has `DisallowUnknownFields`. With it, the old follower can't decode the entry, and it stops. A stopped node is loud: somebody sees it, upgrades it, and it catches up from the log. Stopping is safer than guessing.
+
+`DesiredState`, the type a snapshot holds, has the attribute too. A top-level field an old node doesn't know is a whole collection it would lose on restore without a word.
+
+It has limits, and they're worth knowing. It covers only the type it sits on. On an enum it checks the fields written inside struct-like variants such as `AppDelete { .. }`, but a variant that wraps another type, like `Move(Box<MoveChange>)`, is only as strict as `MoveChange` itself. It has nothing to say about variant names either: an unknown variant was always an error. And serde can't combine it with `#[serde(flatten)]`, which the council's types don't use.
+
+Would an old follower ever see such an entry? Today, no. Every Raft message carries the sender's format numbers, and a node refuses a peer whose numbers differ ([chapter 14](14-changing-the-tyres.md)). But 1.0 has to let a cluster upgrade one node at a time, so that check will one day admit a range of versions ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). When it does, this is the lock behind it.
+
 ### All or nothing, without copying everything
 
 A placement pass is all or nothing: if its tenth decision is invalid, the first nine mustn't land either. Three other entries have the same rule: a job deployment's begin and its commit, and an approved agent proposal, each of which writes several apps. The first way we got there was the obvious one. Copy the whole `DesiredState`, apply the entry to the copy, and swap the copy in only if every part succeeded.
