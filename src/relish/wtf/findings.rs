@@ -183,6 +183,18 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "os-update-state-unreadable",
+        severities: WARNING,
+        meaning: "an appliance can't read its saved OS update state (`os-update.json`), so it can't tell an update that worked from a fallback; it leaves the file as it is and takes no OS update until the file is removed",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "os-update-state-unknown",
+        severities: WARNING,
+        meaning: "an appliance reports an OS update state this `relish` can't decode, as a later release's node might; it isn't counted as idle",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "os-skew",
         severities: WARNING,
         meaning: "the appliances run different Reliaburger OS versions, as they do partway through a rollout",

@@ -1178,7 +1178,7 @@ A failed update left one more trap, which the 0.3.5 Wyse lab walked into (#2602)
 
 There were two ways to give the version its tries back: rename the entry `+2-0`, or delete it. Reading sysupdate's source settled it. A version with some transfers installed and others missing is *incomplete*, and sysupdate repairs it: each transfer whose instance is already there is skipped ("No need to acquire, already installed"), and the rest are written. So staging now deletes the target's spent entries before it runs sysupdate, and sysupdate writes a fresh `+2-0` UKI from the files bun has just checked, while the `/usr` partitions it wrote last time stay as they are. Renaming would have skipped sysupdate's copy and trusted a file on the ESP that nobody had checked since. The partitions need no re-check, since the UKI pins them by their dm-verity root hash, and a corrupted one fails to mount. Then, before it reboots, bun lists the ESP once more and refuses to reboot unless the target has an entry that's blessed or has tries left. If not, the update fails with "2026.49.389's entry on the ESP, …, has no tries left, so systemd-boot wouldn't boot it", which is what happened, rather than the fallback story the old message told. `os-stage`, the hand-run version in the lab, does the same in shell. `hung-check.sh --restage` runs it against the real sysupdate: it boots 2026.49.0, stages a newer build, renames its entry `+0-2`, stages it again and reboots. With the image's old `os-stage` the second stage printed "already installed" and the node came back on 2026.49.0; with this checkout's, sysupdate repaired the version in 0.2 s and the node came up on it.
 
-Before it reboots, the node writes what it's doing to `/var/lib/reliaburger/os-update.json`: `{"state": "rebooting", "target": "2026.42.0"}`. That one file answers the hard question after the reboot. If the node comes up on 2026.42.0 and the boot gets blessed, the update worked. If it comes up on anything else, it was a fallback, and bun says so in `/v1/version`:
+Before it reboots, the node writes what it's doing to `/var/lib/reliaburger/os-update.json`: `{"schema": 1, "state": "rebooting", "target": "2026.42.0"}` (the `schema` came later, with #3492, below). That one file answers the hard question after the reboot. If the node comes up on 2026.42.0 and the boot gets blessed, the update worked. If it comes up on anything else, it was a fallback, and bun says so in `/v1/version`:
 
 ```rust
 pub fn after_boot(saved: OsUpdateState, running: Option<&str>, counted: bool) -> OsUpdateState {
@@ -1207,6 +1207,57 @@ The match guard (`if running == Some(target.as_str())`) is a condition on an arm
 What's `counted` for? The first version didn't have it, and turned `Rebooting` into `Idle` the moment bun started on the target. But bun starts *before* the boot check passes: that's the whole point of the check, which waits for bun to answer. So on a boot where bun started and then never got healthy, the node had already written `Idle`. Three tries later systemd-boot fell back, bun started on the old version, found `Idle` and had nothing to report. The leader only learnt anything when its 45-minute timeout ran out. Now bun asks whether this boot started counted: systemd-boot sets the `LoaderBootCountPath` EFI variable only when it boots an entry with tries left, the same test the boot-check script makes. On a counted boot of the target, `os-update.json` keeps saying `Rebooting`, so a fallback still reads as one. The node reports `Idle` meanwhile, since the reboot it was waiting for has happened.
 
 The variable doesn't go away when the boot is blessed, though. It's set once, at boot, and stays until the next one, so it says "this boot started on trial", not "this boot is still on trial". For that bun asks systemd whether `boot-complete.target` has been reached (`systemctl is-active -q boot-complete.target`), and says `os_trial: true` in `/v1/version` until it has. That matters to the leader as much as to the node. A first fix kept the marker but still let the leader mark the node Done the moment it answered healthy on the target; if the boot check then failed and the node fell back, the leader had already moved on and never polled it again. Now `watch` waits for `os_trial` to clear before it counts the node done. The node refuses another update while it's on trial, since staging one would overwrite the marker, and once the boot is blessed it writes `Idle` itself.
+
+#### A state file nobody can read
+
+All of that rests on bun being able to read `os-update.json` after the reboot. Here's how `OsSlot::new` read it for a long time:
+
+```rust
+let saved = std::fs::read(&paths.state_file)
+    .ok()
+    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    .unwrap_or_default();
+// ...
+let _ = save(&paths.state_file, &saved);
+```
+
+It reads nicely, and it's a trap. `.ok()` turns a `Result` into an `Option` and throws the error away. `.and_then` does the same for the decode. `.unwrap_or_default()` then fills in the type's default, and `OsUpdateState`'s default is `Idle`. So "there's no file", "the read failed" and "the file doesn't decode" all became "nothing in progress, nothing failed", and the next line saved that `idle` over whatever was on disk. No log line (#3492).
+
+When does a node get a state file it can't decode? Exactly when the file matters. An OS update to the next release is the new image's bun reading what the old one saved, and a fallback is the old bun reading what the new one saved. If either release adds a state, the other can't decode it: the type is a closed enum. Picture the fallback. The new image saved a `rebooting` the old bun can't read, it failed its boot checks, and systemd-boot fell back. The old bun starts, reads nothing it understands, reports `idle` and erases the evidence. The leader sees a node on the old version with no failure, and waits out its timeout to learn what the node could have told it.
+
+The fix follows the rule from Chapter 14's upgrade marker, because it's the same kind of file: written by one release, read by the next, as the mechanism of the update. Three things changed.
+
+*The file has a number, read as a floor.* It's now `{"schema":1,"state":"rebooting","target":"2026.42.0"}`. The state keeps its shape, and the number sits beside its fields:
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct SavedState {
+    schema: u32,
+    #[serde(flatten)]
+    state: OsUpdateState,
+}
+```
+
+`#[serde(flatten)]` tells serde to write the inner value's fields into the outer object instead of nesting them under a `state` key of their own. The same `SchemaFloor::decode` as the marker reads it (Chapter 14, "Floors, not equality"): a number below the floor is refused, a higher one is read if the fields we know still decode, and a file with no number at all is refused too.
+
+*"Can't read" is a state, and it isn't idle.* `load` returns `Result<Option<OsUpdateState>, String>`, three outcomes where there used to be one: `Ok(None)` for no file (that one really is idle), `Ok(Some(state))`, and `Err(reason)`. On `Err` the slot never writes. It reports a new state, `OsUpdateState::Unreadable { file, reason }`, so `/v1/version` says `{"state":"unreadable","file":"/var/lib/reliaburger/os-update.json","reason":"schema 2 (this Bun reads schema 1): unknown state \"verifying\""}`. And it refuses `begin`, because staging would save over the file. How does it end? Someone looks at the file, removes it and restarts bun, and no file is idle. A read that failed once ends by itself: the file was never touched, so the next start judges the boot as if nothing had happened.
+
+*The leader stops making the same mistake.* It decoded a node's `os_update` with `serde_json::from_value(...).unwrap_or_default()`, the same trap one step on. A new state only helps if the reader doesn't flatten it back to `Idle`. So the enum got one more variant, for readers only:
+
+```rust
+    /// A state this binary doesn't know, as a later release's node might
+    /// report. Only a reader holds it; no node saves or reports it.
+    #[serde(other)]
+    Unknown,
+```
+
+`#[serde(other)]` makes a unit variant the catch-all for any tag serde doesn't recognise. `update_from_answer` goes one further and reads *anything* that's there and doesn't decode as `Unknown` (a known name in another shape, a bare string), keeping `Idle` for the one honest case: a node that isn't an appliance leaves the field out. The rule has a name on this project: an unknown value never reads as good.
+
+In the rollout, `needs_attention()` is what tells the two new states from the ones `step` knows how to read. A pending node is now asked before it's drained, and either state pauses the rollout there: why move a node's work away for an update it would refuse? An updating node that reports `Unreadable` fails at once, even on the target version and healthy, since nobody has looked yet and nothing will change until they do. `Unknown` on an updating node is treated more gently. It may be a later release's step on the way, so it isn't a failure until the update's 45 minutes run out. It's never `Done`. `relish os list` and `relish wtf` (two new findings, `os-update-state-unreadable` and `os-update-state-unknown`) say it too.
+
+The tests: in `src/os/slot.rs`, `a_saved_state_that_does_not_decode_is_not_overwritten`, `a_saved_state_that_does_not_decode_is_not_reported_as_idle` and `a_saved_state_whose_read_fails_is_not_overwritten` were written first and failed against the old code; `an_unreadable_saved_state_is_reported_with_its_file_and_reason` walks each kind of bad file, and `a_slot_that_cannot_read_its_state_refuses_an_update_and_keeps_the_file` ends with the file removed and the slot idle again. In `src/os/rollout.rs`, `a_state_the_reader_cannot_decode_is_unknown_and_never_idle` covers the leader's read, and three tests cover the rollout: paused before the drain, not done on the target, and waiting out an unknown state.
+
+What we decided not to do: keep the old bytes aside and carry on as idle (the verdict is still lost to the rollout); guess a fallback from the running version alone (without the file bun doesn't know an update was under way); and fail an unknown state at once on an updating node (a later release's new step would pause every rollout an older leader runs).
 
 The leader reads that failure, marks the node failed and pauses the rollout, rather than waiting for a timeout to guess. A paused rollout keeps its record, and `relish os resume` starts the failed node again under a new run id. That's the same trick Chapter 14's resume uses so the state machine can tell a resume from a second, concurrent start.
 

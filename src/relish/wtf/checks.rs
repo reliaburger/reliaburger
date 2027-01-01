@@ -75,11 +75,17 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "os",
-        findings: &["os-update-failed", "os-skew"],
+        findings: &[
+            "os-update-failed",
+            "os-update-state-unreadable",
+            "os-update-state-unknown",
+            "os-skew",
+        ],
         sources: &[],
         tests: "Reads the appliance OS version and update state each node reports. An OS \
-                update that failed during `relish os upgrade`, or appliances on different \
-                OS versions, is a warning. Nodes that aren't appliances give no row.",
+                update that failed during `relish os upgrade`, a node that can't read its \
+                saved update state, a state this relish can't decode, or appliances on \
+                different OS versions, is a warning. Nodes that aren't appliances give no row.",
         docs: "17_appliance.md#updating-the-os",
         manual: "appliance",
     },

@@ -74,6 +74,12 @@ pub fn render_list(newest: Option<&str>, nodes: &[NodeOs]) -> String {
             (OsUpdateState::Failed { target, reason }, _) => {
                 format!("update to {target} failed: {reason}")
             }
+            (OsUpdateState::Unreadable { file, reason }, _) => {
+                format!("can't read its saved update state: {file}: {reason}")
+            }
+            (OsUpdateState::Unknown, _) => {
+                "reports an update state this relish doesn't know".to_string()
+            }
             (_, None) => "not an appliance, or not answering".to_string(),
             (_, Some(version)) if Some(version.as_str()) != newest && newest.is_some() => {
                 "update available".to_string()
@@ -1166,6 +1172,38 @@ mod tests {
              home-2               2026.41.0    update available\n\
              home-3               2026.41.0    staging 2026.42.0\n\
              laptop               -            not an appliance, or not answering\n"
+        );
+    }
+
+    /// A node that can't read its saved state, and one whose state this
+    /// relish can't decode, each say so: neither row is blank, and
+    /// neither says "update available" as an idle node's would.
+    #[test]
+    fn the_list_says_when_a_nodes_update_state_cannot_be_read() {
+        let nodes = [
+            NodeOs {
+                node_id: "home-1".into(),
+                version: Some("2026.41.0".into()),
+                update: OsUpdateState::Unreadable {
+                    file: "/var/lib/reliaburger/os-update.json".into(),
+                    reason: "no schema number (this Bun reads schema 1)".into(),
+                },
+            },
+            NodeOs {
+                node_id: "home-2".into(),
+                version: Some("2026.41.0".into()),
+                update: crate::os::rollout::update_from_answer(
+                    &serde_json::json!({"state": "verifying"}),
+                ),
+            },
+        ];
+        assert_eq!(
+            render_list(Some("2026.42.0"), &nodes),
+            "Newest OS release: 2026.42.0\n\n\
+             NODE                 OS           NOTE\n\
+             home-1               2026.41.0    can't read its saved update state: \
+             /var/lib/reliaburger/os-update.json: no schema number (this Bun reads schema 1)\n\
+             home-2               2026.41.0    reports an update state this relish doesn't know\n"
         );
     }
 

@@ -129,7 +129,7 @@ pub struct AgentVersion {
     #[serde(default)]
     pub os_version: Option<String>,
     /// The node's OS update in progress, or how the last one ended.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::os::rollout::deserialize_update")]
     pub os_update: crate::os::rollout::OsUpdateState,
     /// The first line of the node's `runc --version` (`runc version 1.3.4`);
     /// absent on a node without runc (#2897).

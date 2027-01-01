@@ -133,7 +133,7 @@ pub struct BuildObservation {
     #[serde(default)]
     pub os_version: Option<String>,
     /// The node's OS update in progress, or how the last one ended.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::os::rollout::deserialize_update")]
     pub os_update: crate::os::rollout::OsUpdateState,
     /// The first line of the node's `runc --version`; `None` on a node
     /// without runc, or one too old to say (#2897).

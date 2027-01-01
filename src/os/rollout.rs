@@ -341,6 +341,11 @@ pub struct OsDirective {
 }
 
 /// A node's OS update state, as it reports it in `/v1/version`.
+///
+/// Only [`Idle`](Self::Idle) means "nothing in progress, nothing failed".
+/// Whoever reads a node's answer must not turn a state it can't decode
+/// into the default: [`update_from_answer`] reads it as
+/// [`Unknown`](Self::Unknown), which is never idle and never done (#3492).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum OsUpdateState {
@@ -353,6 +358,61 @@ pub enum OsUpdateState {
     Rebooting { target: String },
     /// The last update to `target` failed.
     Failed { target: String, reason: String },
+    /// The node's saved state (`file`) is there and it can't read it, for
+    /// `reason`: it can't tell an update that worked from a fallback, and
+    /// takes no update until someone has looked. The file is left as it is.
+    Unreadable { file: String, reason: String },
+    /// A state this binary doesn't know, as a later release's node might
+    /// report. Only a reader holds it; no node saves or reports it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl OsUpdateState {
+    /// Why a node in this state can't be counted as idle or as updated,
+    /// in words that follow the node's name; `None` for the states a
+    /// rollout knows how to read.
+    pub fn needs_attention(&self) -> Option<String> {
+        match self {
+            OsUpdateState::Unreadable { file, reason } => Some(format!(
+                "can't read its saved OS update state ({file}: {reason}), so it can't tell \
+                 an update from a fallback; look at the file on the node, remove it and \
+                 restart bun there, then relish os resume"
+            )),
+            OsUpdateState::Unknown => Some(
+                "reports an OS update state this version doesn't know, so it isn't counted \
+                 as idle or as updated"
+                    .to_string(),
+            ),
+            OsUpdateState::Idle
+            | OsUpdateState::Staging { .. }
+            | OsUpdateState::Rebooting { .. }
+            | OsUpdateState::Failed { .. } => None,
+        }
+    }
+}
+
+/// Read the `os_update` of a node's `/v1/version` answer.
+///
+/// A node that isn't an appliance leaves the field out, and that is idle.
+/// A value that is there and doesn't decode (a state name from a later
+/// release, or a known one in another shape) is [`OsUpdateState::Unknown`],
+/// never the default: an answer nobody could read must not read as good.
+pub fn update_from_answer(value: &serde_json::Value) -> OsUpdateState {
+    if value.is_null() {
+        return OsUpdateState::Idle;
+    }
+    serde_json::from_value(value.clone()).unwrap_or(OsUpdateState::Unknown)
+}
+
+/// [`update_from_answer`] for a struct field: `#[serde(default,
+/// deserialize_with = "...")]`.
+pub fn deserialize_update<'de, D>(deserializer: D) -> Result<OsUpdateState, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(update_from_answer(&value))
 }
 
 /// What the leader learns by polling a node.
@@ -432,10 +492,20 @@ pub async fn step<C: OsControl>(
     let mut rebooting = None;
     let failure = match node.phase.clone() {
         OsNodePhase::Pending => {
-            if !node.council || context.quorum_ok {
+            if node.council && !context.quorum_ok {
+                None
+            } else if let Some(reason) = control
+                .probe(&node.address)
+                .await
+                .and_then(|probe| probe.update.needs_attention())
+            {
+                // Asked before the drain: a node that can't say where its
+                // last update stands isn't drained for one it would refuse.
+                Some(reason)
+            } else {
                 enter(node, OsNodePhase::Draining, context.now);
+                None
             }
-            None
         }
         OsNodePhase::Draining => {
             // A lone node has nowhere to move anything to, and the operator
@@ -719,13 +789,24 @@ async fn watch<C: OsControl>(
             rebooting: None,
         };
     }
+    // A node that can't read its saved state stays that way until someone
+    // has looked: it fails now, whatever version it runs (#3492).
+    if matches!(&probe.update, OsUpdateState::Unreadable { .. }) {
+        return Watched {
+            failure: probe.update.needs_attention(),
+            rebooting: None,
+        };
+    }
+    // A state this leader doesn't know may be a later release's step on
+    // the way: not a failure yet, and never done.
+    let unknown = probe.update == OsUpdateState::Unknown;
     let rebooting =
         matches!(&probe.update, OsUpdateState::Rebooting { target: into } if into == target)
             .then(|| format!("{} staged {target} and is rebooting into it", node.node_id));
     // Done only once the boot is blessed: a trial boot can still fail its
     // boot check and fall back, and the leader polls only nodes that are
     // updating.
-    if probe.os_version.as_deref() == Some(target) && probe.healthy && !probe.trial {
+    if probe.os_version.as_deref() == Some(target) && probe.healthy && !probe.trial && !unknown {
         enter(node, OsNodePhase::Done, now);
         return Watched {
             failure: None,
@@ -734,11 +815,20 @@ async fn watch<C: OsControl>(
     }
     Watched {
         failure: timed_out.then(|| {
-            format!(
-                "still on {} after {} minutes",
-                probe.os_version.as_deref().unwrap_or("an unknown version"),
-                UPDATE_TIMEOUT.as_secs() / 60
-            )
+            if unknown {
+                format!(
+                    "still reports an OS update state this version doesn't know after {} \
+                     minutes, on {}",
+                    UPDATE_TIMEOUT.as_secs() / 60,
+                    probe.os_version.as_deref().unwrap_or("an unknown version"),
+                )
+            } else {
+                format!(
+                    "still on {} after {} minutes",
+                    probe.os_version.as_deref().unwrap_or("an unknown version"),
+                    UPDATE_TIMEOUT.as_secs() / 60
+                )
+            }
         }),
         rebooting,
     }
@@ -859,7 +949,7 @@ pub fn probe_from_version(value: &serde_json::Value, healthy: bool) -> OsProbe {
     OsProbe {
         os_version: value["os_version"].as_str().map(str::to_string),
         healthy,
-        update: serde_json::from_value(value["os_update"].clone()).unwrap_or_default(),
+        update: update_from_answer(&value["os_update"]),
         trial: value["os_trial"].as_bool().unwrap_or(false),
     }
 }
@@ -2019,7 +2109,7 @@ mod tests {
         // stale failure saved.
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join("os-update.json");
-        std::fs::write(&state_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+        std::fs::write(&state_file, crate::os::slot::encode(&stale).unwrap()).unwrap();
         let slot = OsSlot::new(
             SlotPaths {
                 state_file,
@@ -2182,6 +2272,179 @@ mod tests {
             serde_json::from_value::<OsUpdateState>(serde_json::json!({"state": "idle"})).unwrap(),
             OsUpdateState::Idle
         );
+    }
+
+    // -- A state the leader can't take for idle or done (#3492) -----------
+
+    fn unreadable() -> OsUpdateState {
+        OsUpdateState::Unreadable {
+            file: "/var/lib/reliaburger/os-update.json".into(),
+            reason: "schema 2 (this Bun reads schema 1): unknown state \"verifying\"".into(),
+        }
+    }
+
+    /// What a node's `/v1/version` says about its OS update, read by the
+    /// leader: a state that is there and doesn't decode is never idle.
+    #[test]
+    fn a_state_the_reader_cannot_decode_is_unknown_and_never_idle() {
+        let version = |os_update: serde_json::Value| serde_json::json!({"os_version": "2026.41.0", "os_update": os_update});
+        for answer in [
+            serde_json::json!({"state": "verifying", "target": "2026.42.0"}),
+            serde_json::json!({"state": "rebooting", "target": {"version": "2026.42.0"}}),
+            serde_json::json!("idle"),
+            serde_json::json!({}),
+        ] {
+            let probe = probe_from_version(&version(answer.clone()), true);
+            assert_eq!(probe.update, OsUpdateState::Unknown, "{answer}");
+            assert!(probe.update.needs_attention().is_some());
+        }
+        let read = probe_from_version(&version(serde_json::to_value(unreadable()).unwrap()), true);
+        assert_eq!(read.update, unreadable());
+        assert!(read.update.needs_attention().is_some());
+        // A node that isn't an appliance says nothing, and that is idle.
+        let plain = probe_from_version(&serde_json::json!({"version": "v0.4.3"}), true);
+        assert_eq!(plain.update, OsUpdateState::Idle);
+        assert_eq!(OsUpdateState::Idle.needs_attention(), None);
+    }
+
+    /// `relish` reads the same field into its own type. A state it can't
+    /// decode must not fail the whole answer, and must not be idle.
+    #[test]
+    fn relish_reads_a_state_it_cannot_decode_as_unknown() {
+        let version = |os_update: serde_json::Value| -> crate::relish::client::AgentVersion {
+            serde_json::from_value(serde_json::json!({
+                "version": "v0.4.3",
+                "os_version": "2026.41.0",
+                "os_update": os_update,
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            version(serde_json::json!({"state": "verifying"})).os_update,
+            OsUpdateState::Unknown
+        );
+        assert_eq!(
+            version(serde_json::json!({"state": "failed", "target": 7})).os_update,
+            OsUpdateState::Unknown
+        );
+        assert_eq!(
+            version(serde_json::to_value(unreadable()).unwrap()).os_update,
+            unreadable()
+        );
+        let plain: crate::relish::client::AgentVersion =
+            serde_json::from_value(serde_json::json!({"version": "v0.4.3"})).unwrap();
+        assert_eq!(plain.os_update, OsUpdateState::Idle);
+    }
+
+    #[test]
+    fn the_unreadable_state_names_its_file_in_the_answer() {
+        assert_eq!(
+            serde_json::to_value(unreadable()).unwrap(),
+            serde_json::json!({
+                "state": "unreadable",
+                "file": "/var/lib/reliaburger/os-update.json",
+                "reason": "schema 2 (this Bun reads schema 1): unknown state \"verifying\"",
+            })
+        );
+    }
+
+    /// A pending node that can't read its saved state pauses the rollout
+    /// before anything is drained for it, and a node in a state the leader
+    /// doesn't know does too.
+    #[tokio::test]
+    async fn a_pending_node_in_an_unreadable_or_unknown_state_pauses_before_its_drain() {
+        for (update, expected) in [
+            (
+                unreadable(),
+                "w1: can't read its saved OS update state \
+                 (/var/lib/reliaburger/os-update.json: schema 2",
+            ),
+            (
+                OsUpdateState::Unknown,
+                "w1: reports an OS update state this version doesn't know",
+            ),
+        ] {
+            let fleet = Fleet::default();
+            fleet.answers(
+                "10.0.0.3:9117",
+                Some(OsProbe {
+                    os_version: Some("2026.41.0".into()),
+                    healthy: true,
+                    update,
+                    trial: false,
+                }),
+            );
+            let rollout = step(three_nodes(), &fleet, &context(0)).await;
+            assert!(
+                matches!(&rollout.phase, OsRolloutPhase::Paused { reason } if reason.starts_with(expected)),
+                "{:?}",
+                rollout.phase
+            );
+            assert!(!rollout.is_node_cordoned("w1"), "nothing was drained");
+            assert!(fleet.directed.lock().unwrap().is_empty());
+        }
+    }
+
+    /// An updating node that comes back on the target, healthy and off its
+    /// trial, is still not done if it can't read its saved state: the
+    /// rollout pauses there and the next node isn't touched.
+    #[tokio::test]
+    async fn an_updating_node_that_cannot_read_its_state_is_not_done() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        fleet.answers(
+            "10.0.0.3:9117",
+            Some(OsProbe {
+                os_version: Some("2026.42.0".into()),
+                healthy: true,
+                update: unreadable(),
+                trial: false,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(100)).await;
+        assert!(
+            matches!(&rollout.nodes[0].phase, OsNodePhase::Failed { reason }
+                if reason.starts_with("w1: can't read its saved OS update state")),
+            "{:?}",
+            rollout.nodes[0].phase
+        );
+        assert!(matches!(rollout.phase, OsRolloutPhase::Paused { .. }));
+        // w2 is on the target already; n2 is next, and isn't touched.
+        assert_eq!(rollout.nodes[2].phase, OsNodePhase::Pending);
+    }
+
+    /// A state the leader doesn't know, on the target: never done, and
+    /// not failed until the update's time is up. Then the rollout pauses
+    /// and says why. It never moves on to the next node.
+    #[tokio::test]
+    async fn an_updating_node_in_an_unknown_state_waits_and_then_pauses() {
+        let fleet = Fleet::default();
+        let mut rollout = three_nodes();
+        rollout.nodes[0].phase = OsNodePhase::Updating;
+        rollout.nodes[0].since = 100;
+        fleet.answers(
+            "10.0.0.3:9117",
+            Some(OsProbe {
+                os_version: Some("2026.42.0".into()),
+                healthy: true,
+                update: OsUpdateState::Unknown,
+                trial: false,
+            }),
+        );
+        rollout = step(rollout, &fleet, &context(200)).await;
+        assert_eq!(rollout.nodes[0].phase, OsNodePhase::Updating);
+        assert_eq!(rollout.phase, OsRolloutPhase::Running);
+        assert_eq!(rollout.nodes[2].phase, OsNodePhase::Pending);
+
+        rollout = step(rollout, &fleet, &context(100 + UPDATE_TIMEOUT.as_secs())).await;
+        assert!(
+            matches!(&rollout.phase, OsRolloutPhase::Paused { reason }
+                if reason.starts_with("w1: still reports an OS update state this version doesn't know after")),
+            "{:?}",
+            rollout.phase
+        );
+        assert_eq!(rollout.nodes[2].phase, OsNodePhase::Pending);
     }
 
     /// The changes `rollout` has recorded, with the node each is about.

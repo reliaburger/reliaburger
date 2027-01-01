@@ -733,6 +733,20 @@ The node's progress is in `/var/lib/reliaburger/os-update.json` (Idle,
 Staging, Rebooting, Failed) and in `/v1/version` as `os_version` and
 `os_update`.
 
+The file is `{"schema":1,"state":…}`: the state's own fields with a
+`schema` number beside them, read as a floor (`src/schema_floor.rs`), so
+the file only ever gains fields. It crosses OS releases in both
+directions, as the update's own mechanism. A file that is there and that
+bun can't read (a read error, no number or one below the floor, a shape or
+a state name it doesn't know) is never overwritten and never read as
+Idle (#3492): the slot reports `{"state":"unreadable","file":…,"reason":…}`
+and refuses `POST /v1/os/stage` until the file is removed and bun
+restarted. No file is Idle. A reader of `os_update` (the leader, `relish`)
+takes a value it can't decode for `unknown`, never for Idle. The rollout
+pauses at a pending node in either state before draining it, fails an
+updating node that reports `unreadable` at once, and never counts an
+`unknown` one done (it fails when the update's time runs out).
+
 **Boot counting.** `reliaburger-boot-check.service` is required by
 `boot-complete.target`, so `systemd-bless-boot` marks the new UKI good only
 once the check passes. On a counted boot, the check passes when bun answers

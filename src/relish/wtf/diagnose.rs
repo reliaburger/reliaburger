@@ -519,6 +519,41 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
         return;
     };
     for build in builds {
+        use crate::os::rollout::OsUpdateState;
+        // Neither is idle: a state nobody could read is not "nothing
+        // failed" (#3492).
+        let unread = match &build.os_update {
+            OsUpdateState::Unreadable { file, reason } => Some((
+                "os-update-state-unreadable",
+                format!("{} can't read its saved OS update state", build.node_id),
+                format!("{file}: {reason}"),
+                "look at the file on the node; it takes no OS update until the file is \
+                 removed and bun restarted there, and `relish os resume` then retries it",
+            )),
+            OsUpdateState::Unknown => Some((
+                "os-update-state-unknown",
+                format!(
+                    "{} reports an OS update state this relish doesn't know",
+                    build.node_id
+                ),
+                "its /v1/version answer has an os_update this relish can't decode".to_string(),
+                "use the relish of the cluster's own version (`relish nodes` shows what \
+                 each node runs), then re-run `relish wtf`",
+            )),
+            _ => None,
+        };
+        if let Some((id, title, detail, suggestion)) = unread {
+            report.warnings.push(WtfFinding {
+                id: id.to_string(),
+                title,
+                details: vec![detail],
+                suggestion: suggestion.to_string(),
+                correlated_events: Vec::new(),
+                affected_resource: format!("node/{}", build.node_id),
+                cause: None,
+                strands: Vec::new(),
+            });
+        }
         if let crate::os::rollout::OsUpdateState::Failed { target, reason } = &build.os_update {
             report.warnings.push(WtfFinding {
                 id: "os-update-failed".to_string(),
@@ -11318,6 +11353,50 @@ pub(super) mod tests {
             .find(|w| w.id == "os-update-failed")
             .unwrap();
         assert_eq!(failed.title, "home-2 couldn't update its OS to 2026.42.0");
+    }
+
+    /// #3492: a node that can't read its saved state, and a state this
+    /// relish can't decode, are warnings. Neither passes as idle.
+    #[test]
+    fn an_os_update_state_nobody_could_read_is_a_warning() {
+        use crate::os::rollout::OsUpdateState::{Unknown, Unreadable};
+        let report = with_builds(vec![
+            on_os(
+                "home-1",
+                "2026.41.0",
+                Unreadable {
+                    file: "/var/lib/reliaburger/os-update.json".into(),
+                    reason: "no schema number (this Bun reads schema 1)".into(),
+                },
+            ),
+            on_os("home-2", "2026.41.0", Unknown),
+        ]);
+        let unreadable = report
+            .warnings
+            .iter()
+            .find(|w| w.id == "os-update-state-unreadable")
+            .unwrap();
+        assert_eq!(
+            unreadable.title,
+            "home-1 can't read its saved OS update state"
+        );
+        assert_eq!(
+            unreadable.details,
+            vec![
+                "/var/lib/reliaburger/os-update.json: no schema number (this Bun reads schema 1)"
+                    .to_string()
+            ]
+        );
+        let unknown = report
+            .warnings
+            .iter()
+            .find(|w| w.id == "os-update-state-unknown")
+            .unwrap();
+        assert_eq!(
+            unknown.title,
+            "home-2 reports an OS update state this relish doesn't know"
+        );
+        assert_eq!(unknown.affected_resource, "node/home-2");
     }
 
     #[test]

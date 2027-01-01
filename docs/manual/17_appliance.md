@@ -1350,8 +1350,26 @@ adding machines from an older image, run `relish os upgrade` again to bring
 them in line. To go back to an older version, name it and add
 `--allow-downgrade`.
 
-`relish wtf` warns about a node whose update failed, and about nodes left
-on different versions.
+A node keeps where its update stands in
+`/var/lib/reliaburger/os-update.json`, and judges each boot from it. If bun
+can't read that file (a read error, or a shape another release wrote that
+this one doesn't know), it doesn't guess and doesn't overwrite it. The node
+reports the state `unreadable`, and `relish os list` shows it:
+
+```
+NODE                 OS           NOTE
+home-2               2026.41.0    can't read its saved update state: /var/lib/reliaburger/os-update.json: no schema number (this Bun reads schema 1)
+```
+
+A rollout pauses at such a node, before it drains it, and the node refuses
+an update until you've looked: it can't tell an update that worked from one
+that fell back. Read the file on the node, remove it and restart bun there,
+then `relish os resume`. A node whose state your `relish` or the leader
+can't decode (`reports an update state this relish doesn't know`) is never
+counted as idle or as updated either.
+
+`relish wtf` warns about a node whose update failed, about one that can't
+read its saved update state, and about nodes left on different versions.
 
 A bun upgrade and an OS rollout never run at once: both restart nodes, so
 each refuses to start while the other is under way.

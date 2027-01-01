@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
@@ -26,6 +27,7 @@ use super::rollout::{OsDirective, OsUpdateState};
 use super::{
     OsError, SumsEntry, check_asset, format_refusal, formats_file, image_formats, signed_sums,
 };
+use crate::schema_floor::SchemaFloor;
 use crate::upgrade::signing::{PublicKey, sha256_hex};
 
 /// Where the appliance's sysupdate definitions live: only an appliance has
@@ -493,10 +495,28 @@ impl OsSlot {
         keys: Vec<PublicKey>,
         running: Option<String>,
     ) -> Arc<Self> {
-        let saved = std::fs::read(&paths.state_file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let saved = match load(&paths.state_file) {
+            // No file: no update has run on this node.
+            Ok(saved) => saved.unwrap_or_default(),
+            Err(reason) => {
+                // Not idle, and not saved: the file may hold the only
+                // record that an update fell back, and the Bun that can
+                // read it must still find it (#3492).
+                let file = paths.state_file.display().to_string();
+                crate::diag!(
+                    "bun: os update: cannot read the saved state {file}: {reason}; it is \
+                     left as it is, and this node takes no OS update until it is removed"
+                );
+                return Arc::new(Self {
+                    paths,
+                    arch: arch.to_string(),
+                    keys,
+                    running,
+                    state: tokio::sync::Mutex::new(OsUpdateState::Unreadable { file, reason }),
+                    trial: tokio::sync::Mutex::new(false),
+                });
+            }
+        };
         let count = BootCount::from_variable(
             std::fs::read(&paths.boot_count).ok().as_deref(),
             esp_entries(&paths.esp_entries).as_deref(),
@@ -580,6 +600,17 @@ impl OsSlot {
                 } else {
                     Err(format!("already updating to {target}"))
                 };
+            }
+            // Staging would save over a file this Bun couldn't read.
+            OsUpdateState::Unreadable { file, reason } => {
+                return Err(format!(
+                    "this node can't read its saved OS update state ({file}: {reason}), so \
+                     it takes no update; look at the file, remove it and restart bun"
+                ));
+            }
+            // Only a reader of another node's answer holds this.
+            OsUpdateState::Unknown => {
+                return Err("this node's OS update state is unknown".to_string());
             }
             OsUpdateState::Idle | OsUpdateState::Failed { .. } => {}
         }
@@ -785,8 +816,62 @@ fn promote_incoming(staging: &Path, incoming: &Path, files: &[String]) -> Result
 }
 
 fn save(path: &Path, state: &OsUpdateState) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(state).map_err(std::io::Error::other)?;
+    let bytes = encode(state).map_err(std::io::Error::other)?;
     crate::appliance::prepare::write_atomic(path, &bytes, 0o600)
+}
+
+/// The `schema` numbers of `os-update.json` this binary reads, and the one
+/// it writes. The file crosses OS releases in both directions (the new
+/// image's Bun reads the old one's, and after a fallback the old one reads
+/// the new one's), so the number is a floor: see [`crate::schema_floor`].
+pub const STATE_SCHEMA: SchemaFloor = SchemaFloor {
+    oldest: 1,
+    current: 1,
+};
+
+/// `os-update.json`: the state, with the file's `schema` beside its
+/// fields (`{"schema":1,"state":"rebooting","target":"…"}`).
+#[derive(Serialize, Deserialize)]
+struct SavedState {
+    schema: u32,
+    #[serde(flatten)]
+    state: OsUpdateState,
+}
+
+/// The bytes [`save`] writes for `state`.
+pub(super) fn encode(state: &OsUpdateState) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&SavedState {
+        schema: STATE_SCHEMA.current,
+        state: state.clone(),
+    })
+}
+
+/// Read the saved state: `Ok(None)` if there is no file, and the reason if
+/// there is one this binary can't read. A read error, a `schema` below the
+/// floor, a shape that doesn't decode and a state name this binary doesn't
+/// have are all reasons, and none of them is idle.
+fn load(path: &Path) -> Result<Option<OsUpdateState>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read it: {error}")),
+    };
+    let saved: SavedState = STATE_SCHEMA.decode(&bytes)?;
+    match saved.state {
+        // Nothing saves these two, so a file that names one isn't ours to
+        // judge either.
+        OsUpdateState::Unknown | OsUpdateState::Unreadable { .. } => {
+            let name = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|document| document.get("state").cloned())
+                .unwrap_or_default();
+            Err(format!(
+                "schema {} (this Bun reads {STATE_SCHEMA}): unknown state {name}",
+                saved.schema
+            ))
+        }
+        state => Ok(Some(state)),
+    }
 }
 
 /// [`save`] on the blocking pool: bun's API answers the stage request while
@@ -1264,7 +1349,7 @@ mod tests {
         let rebooting = OsUpdateState::Rebooting {
             target: "2026.42.0".into(),
         };
-        std::fs::write(&state_file, serde_json::to_vec(&rebooting).unwrap()).unwrap();
+        std::fs::write(&state_file, encode(&rebooting).unwrap()).unwrap();
         std::fs::write(
             &boot_count,
             boot_count_variable("reliaburger-os_2026.42.0+0-3.efi"),
@@ -1338,7 +1423,7 @@ mod tests {
             target: "2026.42.0".into(),
             reason: "bun restarted while staging the update".into(),
         };
-        std::fs::write(&state_file, serde_json::to_vec(&failed).unwrap()).unwrap();
+        std::fs::write(&state_file, encode(&failed).unwrap()).unwrap();
         let paths = SlotPaths {
             state_file: state_file.clone(),
             boot_count: dir.path().join("LoaderBootCountPath"),
@@ -1371,7 +1456,7 @@ mod tests {
         let rebooting = OsUpdateState::Rebooting {
             target: "2026.42.0".into(),
         };
-        std::fs::write(&state_file, serde_json::to_vec(&rebooting).unwrap()).unwrap();
+        std::fs::write(&state_file, encode(&rebooting).unwrap()).unwrap();
         std::fs::write(&boot_count, b"").unwrap();
         let paths = SlotPaths {
             state_file: state_file.clone(),
@@ -1408,27 +1493,133 @@ mod tests {
         ));
     }
 
-    // -- Failing-test probes: a saved state this Bun can't read (#3408) ---
-    //
-    // TODO: these three fail today. They get their `#[ignore = "#<issue>"]`
-    // reason once the issue is filed, or the fix lands with them.
+    // -- A saved state this Bun can't read (#3492) ------------------------
 
-    /// A saved `rebooting` in a shape this binary doesn't decode, as a
-    /// later release's Bun would leave it before systemd-boot fell back to
-    /// this one; the slot that then starts on the old version, and the
-    /// bytes that were on disk.
-    fn slot_over_a_state_it_cannot_decode(dir: &Path) -> (Arc<OsSlot>, PathBuf, Vec<u8>) {
+    /// A slot on 2026.41.0 over a state file holding `bytes`.
+    fn slot_over(dir: &Path, bytes: &[u8]) -> (Arc<OsSlot>, PathBuf) {
         let state_file = dir.join("os-update.json");
-        let bytes = br#"{"state":"rebooting","target":{"version":"2026.42.0","tries":3}}"#.to_vec();
-        assert!(serde_json::from_slice::<OsUpdateState>(&bytes).is_err());
-        std::fs::write(&state_file, &bytes).unwrap();
+        std::fs::write(&state_file, bytes).unwrap();
         let paths = SlotPaths {
             state_file: state_file.clone(),
             boot_count: dir.join("LoaderBootCountPath"),
             ..SlotPaths::default()
         };
         let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
+        (slot, state_file)
+    }
+
+    /// A saved `rebooting` in a shape this binary doesn't decode, as a
+    /// later release's Bun would leave it before systemd-boot fell back to
+    /// this one; the slot that then starts on the old version, and the
+    /// bytes that were on disk.
+    fn slot_over_a_state_it_cannot_decode(dir: &Path) -> (Arc<OsSlot>, PathBuf, Vec<u8>) {
+        let bytes = br#"{"state":"rebooting","target":{"version":"2026.42.0","tries":3}}"#.to_vec();
+        assert!(serde_json::from_slice::<OsUpdateState>(&bytes).is_err());
+        let (slot, state_file) = slot_over(dir, &bytes);
         (slot, state_file, bytes)
+    }
+
+    /// The file is the state with a `schema` beside its fields, and a
+    /// reader of the state alone still reads it.
+    #[test]
+    fn the_saved_state_carries_its_schema_number() {
+        let rebooting = OsUpdateState::Rebooting {
+            target: "2026.42.0".into(),
+        };
+        let bytes = encode(&rebooting).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            r#"{"schema":1,"state":"rebooting","target":"2026.42.0"}"#
+        );
+        assert_eq!(
+            serde_json::from_slice::<OsUpdateState>(&bytes).unwrap(),
+            rebooting
+        );
+    }
+
+    /// Each kind of file the slot can't read: what it reports names the
+    /// file and says why, with the number found and the numbers read, and
+    /// the bytes stay as they were.
+    #[tokio::test]
+    async fn an_unreadable_saved_state_is_reported_with_its_file_and_reason() {
+        for (saved, expected) in [
+            (
+                r#"{"state":"rebooting","target":"2026.42.0"}"#,
+                "no schema number (this Bun reads schema 1)",
+            ),
+            (
+                r#"{"schema":0,"state":"rebooting","target":"2026.42.0"}"#,
+                "schema 0 is older than this Bun reads (schema 1)",
+            ),
+            (
+                r#"{"schema":2,"state":"verifying","target":"2026.42.0"}"#,
+                "schema 2 (this Bun reads schema 1): unknown state \"verifying\"",
+            ),
+            (
+                r#"{"schema":2,"state":"rebooting","target":{"version":"2026.42.0"}}"#,
+                "schema 2 (this Bun reads schema 1): invalid type: map, expected a string",
+            ),
+            ("\0\0\0\0", "not JSON: expected value at line 1 column 1"),
+            ("", "not JSON: EOF while parsing a value at line 1 column 0"),
+        ] {
+            let bytes = saved.as_bytes();
+            let dir = tempfile::tempdir().unwrap();
+            let (slot, state_file) = slot_over(dir.path(), bytes);
+            let OsUpdateState::Unreadable { file, reason } = slot.state().await else {
+                panic!("{expected}: reported {:?}", slot.state().await);
+            };
+            assert_eq!(file, state_file.display().to_string());
+            assert!(reason.starts_with(expected), "{reason}");
+            assert!(!slot.on_trial().await);
+            assert_eq!(std::fs::read(&state_file).unwrap(), bytes);
+        }
+    }
+
+    /// A state from a later release that only adds fields is read, and
+    /// judged as this release's own: here a fallback.
+    #[tokio::test]
+    async fn a_saved_state_with_a_higher_schema_that_decodes_is_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, _) = slot_over(
+            dir.path(),
+            br#"{"schema":2,"state":"rebooting","target":"2026.42.0","added_later":{"x":1}}"#,
+        );
+        assert!(matches!(
+            slot.state().await,
+            OsUpdateState::Failed { target, .. } if target == "2026.42.0"
+        ));
+    }
+
+    /// A node that can't read its saved state takes no update: staging
+    /// would save over the file. The refusal names it, and it stays.
+    #[tokio::test]
+    async fn a_slot_that_cannot_read_its_state_refuses_an_update_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, state_file, bytes) = slot_over_a_state_it_cannot_decode(dir.path());
+        let directive = OsDirective {
+            rollout_id: "r1".into(),
+            version: "2026.42.0".into(),
+            channel_url: "http://127.0.0.1:1/os-channel.json".into(),
+        };
+        let refused = slot.begin(&directive).await.unwrap_err();
+        assert!(
+            refused.starts_with(&format!(
+                "this node can't read its saved OS update state ({}: no schema number",
+                state_file.display()
+            )) && refused.ends_with("look at the file, remove it and restart bun"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&state_file).unwrap(), bytes);
+
+        // Someone looked, and removed it: the next start is idle again.
+        std::fs::remove_file(&state_file).unwrap();
+        let paths = SlotPaths {
+            state_file,
+            boot_count: dir.path().join("LoaderBootCountPath"),
+            ..SlotPaths::default()
+        };
+        let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
+        assert_eq!(slot.state().await, OsUpdateState::Idle);
     }
 
     #[test]
@@ -1461,7 +1652,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join("os-update.json");
-        let rebooting = serde_json::to_vec(&OsUpdateState::Rebooting {
+        let rebooting = encode(&OsUpdateState::Rebooting {
             target: "2026.42.0".into(),
         })
         .unwrap();
@@ -1497,7 +1688,7 @@ mod tests {
         let rebooting = OsUpdateState::Rebooting {
             target: "2026.42.0".into(),
         };
-        std::fs::write(&state_file, serde_json::to_vec(&rebooting).unwrap()).unwrap();
+        std::fs::write(&state_file, encode(&rebooting).unwrap()).unwrap();
         std::fs::write(&boot_count, b"").unwrap();
         let paths = SlotPaths {
             state_file: state_file.clone(),
