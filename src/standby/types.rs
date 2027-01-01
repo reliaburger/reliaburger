@@ -215,6 +215,9 @@ pub struct StandbyRecord {
     /// app goes next, and back on its old home too (#3453). Never cleared
     /// but with the record: only dropping `[standby]` or deleting the app
     /// ends it.
+    // `deserialize_with` turns off serde's "a missing Option is None": a
+    // record without it would have let go of the copy.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub new_volume_on: Option<NodeId>,
     /// The newest complete cut recorded for any generation, and the node
     /// holding it (review of #3288). Unlike `last_cut`, a new assignment or

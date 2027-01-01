@@ -109,6 +109,11 @@ fn a_fresh_start_is_remembered_until_the_record_goes() {
         assert_eq!(record.new_volume_on, Some(node("c")), "on {home}@{epoch}");
         assert!(record.held_back());
     }
+    let mut stored = serde_json::to_value(standbys.get(&db()).unwrap()).unwrap();
+    assert!(serde_json::from_value::<StandbyRecord>(stored.clone()).is_ok());
+    stored.as_object_mut().unwrap().remove("new_volume_on");
+    let missing = serde_json::from_value::<StandbyRecord>(stored).unwrap_err();
+    assert!(missing.to_string().contains("new_volume_on"), "{missing}");
     let refused = standbys
         .apply(&cut(1, "b", 2, 20), &on("a", 0))
         .unwrap_err();
