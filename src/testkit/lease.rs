@@ -9,7 +9,13 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::meat::AppId;
 
-/// Current persisted and API schema version for test leases.
+/// The schema number this binary stamps on a lease it creates.
+///
+/// It labels the record. Only the standalone store, which is one node's
+/// own file, compares it. The council's state machine never does: a lease
+/// in a Raft entry is guarded by the cluster's format level like every
+/// other entry, and comparing it with *this binary's* number at apply
+/// would let two releases apply one log differently (#3404).
 pub const TEST_LEASE_SCHEMA_VERSION: u32 = 5;
 
 /// Maximum live lease records accepted by one standalone node or cluster.
@@ -172,12 +178,12 @@ impl TestLease {
     }
 
     /// Validate a deserialised or replicated record before accepting it.
+    ///
+    /// The state machine calls this when it applies an entry, so the
+    /// verdict may depend only on the lease, never on the binary that's
+    /// asking: it doesn't look at `schema_version`. Changing a rule here
+    /// changes what a replica stores, which makes it a format change.
     pub fn validate(&self) -> Result<(), LeaseError> {
-        if self.schema_version != TEST_LEASE_SCHEMA_VERSION {
-            return Err(LeaseError::UnsupportedSchema {
-                found: self.schema_version,
-            });
-        }
         if self.lease_id.is_empty() {
             return Err(LeaseError::InvalidId);
         }
@@ -495,6 +501,18 @@ crate::error_chain::cause_from!(
     LeaseError::Malformed(serde_json::Error),
 );
 
+/// Whether the standalone store may hold `lease`: only one this binary's
+/// schema wrote. The store is a node's own file, so its number is the
+/// node's own business, unlike a lease in a Raft entry.
+fn check_local_schema(lease: &TestLease) -> Result<(), LeaseError> {
+    if lease.schema_version != TEST_LEASE_SCHEMA_VERSION {
+        return Err(LeaseError::UnsupportedSchema {
+            found: lease.schema_version,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LocalLeaseFile {
     #[serde(default)]
@@ -558,6 +576,7 @@ impl LocalLeaseStore {
             Err(error) => return Err(error.into()),
         };
         for lease in leases.values() {
+            check_local_schema(lease)?;
             lease.validate()?;
         }
         if leases.len() > MAX_ACTIVE_TEST_LEASES {
@@ -588,6 +607,7 @@ impl LocalLeaseStore {
 
     /// Insert a new lease and durably record it before returning.
     pub async fn create(&self, lease: TestLease) -> Result<(), LeaseError> {
+        check_local_schema(&lease)?;
         lease.validate()?;
         let inner = Arc::clone(&self.inner).lock_owned().await;
         if inner.leases.contains_key(&lease.lease_id) {
@@ -1951,6 +1971,61 @@ mod tests {
         assert!(!valid_test_namespace("production"));
         assert!(!valid_test_namespace("rbtest-UPPER"));
         assert!(!valid_test_namespace("rbtest-trailing-"));
+    }
+
+    /// `validate` runs when the state machine applies an entry, so it may
+    /// only judge the lease: every binary has to give the same verdict
+    /// (#3404).
+    #[test]
+    fn a_lease_s_rules_dont_depend_on_its_schema_number() {
+        for written_by in [TEST_LEASE_SCHEMA_VERSION + 1, 0, u32::MAX] {
+            let mut record = lease("abc", 10, 20);
+            record.schema_version = written_by;
+            assert!(record.validate().is_ok(), "schema {written_by}");
+            record
+                .attach_registry_writer("rbtest-abc/web", 1, Some("token:ci"), 15)
+                .unwrap();
+        }
+    }
+
+    /// The standalone store is one node's own file. It keeps its number:
+    /// a record from another schema isn't taken in.
+    #[tokio::test]
+    async fn the_local_store_refuses_a_lease_with_another_schema_number() {
+        let store = LocalLeaseStore::in_memory();
+        let mut record = lease("abc", 10, 20);
+        record.schema_version = TEST_LEASE_SCHEMA_VERSION + 1;
+        let error = store.create(record).await.unwrap_err();
+        assert!(
+            matches!(error, LeaseError::UnsupportedSchema { found } if found == TEST_LEASE_SCHEMA_VERSION + 1),
+            "{error}"
+        );
+        assert!(store.get("abc").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_local_store_refuses_to_open_a_file_from_another_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("leases.json");
+        let store = LocalLeaseStore::open(path.clone()).await.unwrap();
+        store.create(lease("abc", 10, 20)).await.unwrap();
+        drop(store);
+
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        file["leases"]["abc"]["schema_version"] = (TEST_LEASE_SCHEMA_VERSION - 1).into();
+        tokio::fs::write(&path, serde_json::to_vec(&file).unwrap())
+            .await
+            .unwrap();
+
+        let error = LocalLeaseStore::open(path).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "lease schema {} is unsupported",
+                TEST_LEASE_SCHEMA_VERSION - 1
+            )
+        );
     }
 
     #[test]

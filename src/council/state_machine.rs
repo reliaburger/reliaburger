@@ -3084,6 +3084,10 @@ impl StateMachineInner {
                                 .into(),
                     });
                 }
+                // The lease's own rules only. Its `schema_version` is data:
+                // every binary at this format level must give this entry
+                // the same verdict, so nothing here may compare it with a
+                // number compiled into this binary (#3404).
                 if let Err(error) = lease.validate() {
                     return Some(CouncilResponse::Refused {
                         reason: error.to_string(),
@@ -14189,6 +14193,72 @@ mod tests {
             expires_at_unix_ms,
         )
         .unwrap()
+    }
+
+    /// Apply has to give every binary at one format level the same state
+    /// for the same entry. A lease's `schema_version` is data in the entry,
+    /// so comparing it with this binary's constant would let two releases
+    /// disagree about one log: one stores the lease, the other refuses it
+    /// and nobody is told (#3404).
+    #[test]
+    fn a_lease_with_another_schema_number_applies_like_any_other() {
+        for written_by in [
+            crate::testkit::lease::TEST_LEASE_SCHEMA_VERSION + 1,
+            crate::testkit::lease::TEST_LEASE_SCHEMA_VERSION - 1,
+        ] {
+            let ours = test_lease("run1", 100);
+            let mut theirs = ours.clone();
+            theirs.schema_version = written_by;
+
+            let mut same_number = StateMachineInner::default();
+            let mut other_number = StateMachineInner::default();
+            let expected = same_number.apply_request(&RaftRequest::TestLeaseCreate(ours));
+            let answered =
+                other_number.apply_request(&RaftRequest::TestLeaseCreate(theirs.clone()));
+            assert_eq!(
+                format!("{answered:?}"),
+                format!("{expected:?}"),
+                "schema {written_by}"
+            );
+            // Stored as written: apply never rewrites the number either.
+            assert_eq!(other_number.state.test_leases.get("run1"), Some(&theirs));
+
+            // A later entry that changes the stored lease is applied the
+            // same way on both.
+            let writer = RaftRequest::TestLeaseRegistryWriter {
+                lease_id: "run1".into(),
+                repository: "rbtest-run1/web".into(),
+                node_id: 1,
+                owner_id: Some("token:ci".into()),
+                observed_at_unix_ms: 20,
+            };
+            let expected = same_number.apply_request(&writer);
+            let answered = other_number.apply_request(&writer);
+            assert_eq!(format!("{answered:?}"), format!("{expected:?}"));
+            assert!(answered.is_none(), "{answered:?}");
+            assert_eq!(
+                other_number.state.test_leases["run1"].repositories,
+                same_number.state.test_leases["run1"].repositories
+            );
+            assert_eq!(
+                other_number.state.test_leases["run1"].schema_version,
+                written_by
+            );
+        }
+    }
+
+    /// The rules apply does keep are about the lease, not the binary.
+    #[test]
+    fn a_malformed_lease_is_still_refused_at_apply() {
+        let mut inner = StateMachineInner::default();
+        let mut lease = test_lease("run1", 100);
+        lease.namespace = "production".into();
+        assert!(matches!(
+            inner.apply_request(&RaftRequest::TestLeaseCreate(lease)),
+            Some(CouncilResponse::Refused { reason })
+                if reason == "lease namespace must be a DNS label beginning with rbtest-"
+        ));
+        assert!(inner.state.test_leases.is_empty());
     }
 
     /// Job leases live in Raft like application leases, so every node and

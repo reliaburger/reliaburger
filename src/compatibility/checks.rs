@@ -53,7 +53,10 @@ enum Concerns {
     /// check of this kind has a name to be listed under, and counts.
     #[allow(dead_code)]
     Peers,
-    /// The number is in replicated council state. Has to go before 1.0.
+    /// The number is in replicated council state. Has to go before 1.0. No
+    /// row holds it now that apply no longer compares a test lease's
+    /// number; like `Peers`, it stays so a new one has a name and counts.
+    #[allow(dead_code)]
     Replicated,
     /// One node's own file, read only by that node's later binaries. It
     /// learns to read the previous schema too (the upgrade plan's U5).
@@ -105,10 +108,6 @@ const KNOWN: &[Known] = &[
     known("src/sesame/renewal.rs", 2, Concerns::Pair),
     known("src/sesame/security_view.rs", 1, Concerns::Pair),
     known("src/upgrade/compatibility.rs", 1, Concerns::Pair),
-    // The state machine validates a test lease against the binary's own
-    // number when it applies the entry, so two releases could apply one
-    // entry differently.
-    known("src/testkit/lease.rs", 1, Concerns::Replicated),
     // Node records with their own schema numbers.
     known("src/appliance/seed.rs", 1, Concerns::OwnFiles),
     known("src/bun/discovery_owners.rs", 1, Concerns::OwnFiles),
@@ -125,6 +124,9 @@ const KNOWN: &[Known] = &[
     known("src/moves/tombstones.rs", 1, Concerns::OwnFiles),
     known("src/onion/kernel_owners.rs", 1, Concerns::OwnFiles),
     known("src/sesame/identity_store.rs", 1, Concerns::OwnFiles),
+    // The standalone node's lease store. The state machine used to make
+    // this comparison too, when it applied an entry; now only the file does.
+    known("src/testkit/lease.rs", 1, Concerns::OwnFiles),
     // Archives, the root CA backup and the cluster export.
     known(
         "src/grill/archive/manifest.rs",
@@ -424,7 +426,7 @@ fn the_checks_that_must_go_before_1_0_are_counted() {
 }
 
 /// How many listed checks concern the pair, peers or replicated state.
-const MUST_GO_BEFORE_1_0: usize = 24;
+const MUST_GO_BEFORE_1_0: usize = 23;
 
 #[test]
 fn a_comparison_with_the_pair_or_a_format_constant_is_counted() {

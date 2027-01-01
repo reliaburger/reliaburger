@@ -2680,6 +2680,12 @@ OLDEST_READABLE_...`, and anything at or above it that decodes is read.
 That's how the capability report, `os-channel.json` and the quickstart's
 release metadata left the list. The scanner doesn't count `<`.
 
+The state machine must never compare a number in an entry with one
+compiled into the binary: two releases would apply the same log
+differently. `council::state_machine::tests::a_lease_with_another_schema_number_applies_like_any_other`
+holds the one place that did. The scanner can't tell apply from any other
+code, so a new check there is caught only by being listed and read.
+
 The check reads names, not types. It doesn't see two pairs compared under
 names that say nothing (`format_jump` in `src/upgrade/compatibility.rs`),
 or a strict decode that fails on a shape it doesn't know.

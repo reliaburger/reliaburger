@@ -1562,6 +1562,69 @@ async fn setup_with_leases_council_and_arrays(
     (app, arrays, shutdown)
 }
 
+/// The state machine no longer compares a lease's schema number (#3404),
+/// so what a client may ask for is decided here, before anything is
+/// proposed: a client names a scope, a lifetime and a namespace, never a
+/// lease record, and the server stamps the record itself.
+#[tokio::test]
+async fn a_client_s_malformed_lease_request_is_refused_before_it_is_proposed() {
+    let council = seeded_council("lease-request-refusals").await;
+    let (token, plaintext) = a_user_token(crate::sesame::types::ApiRole::Deployer);
+    let (app, _arrays, shutdown) =
+        setup_with_leases_council_and_arrays(vec![token], None, Some(Arc::clone(&council))).await;
+
+    for (body, expected) in [
+        // Not a test namespace.
+        (
+            r#"{"ttl_seconds":60,"namespace":"production"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        // A job lease picks its own namespace.
+        (
+            r#"{"ttl_seconds":60,"scope":"node_jobs","namespace":"rbtest-mine"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        // No lifetime.
+        (r#"{"ttl_seconds":0}"#, StatusCode::BAD_REQUEST),
+        // A client can't choose the record's schema number, or any other
+        // field of the record.
+        (
+            r#"{"ttl_seconds":60,"schema_version":6}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, bytes) =
+            post_authenticated(app.clone(), "/v1/test/leases", &plaintext, body, None).await;
+        assert_eq!(
+            status,
+            expected,
+            "{body}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    assert!(council.desired_state().await.test_leases.is_empty());
+
+    let (status, bytes) = post_authenticated(
+        app.clone(),
+        "/v1/test/leases",
+        &plaintext,
+        r#"{"ttl_seconds":60}"#,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let lease: crate::testkit::lease::TestLease = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        lease.schema_version,
+        crate::testkit::lease::TEST_LEASE_SCHEMA_VERSION
+    );
+    assert_eq!(
+        council.desired_state().await.test_leases[&lease.lease_id],
+        lease
+    );
+    shutdown.cancel();
+}
+
 /// A job lease's apply takes the common job lifecycle. With a council the
 /// lease lives in Raft like any other, its jobs join it before their
 /// deployment is admitted, and nothing runs on the receiving node's agent.

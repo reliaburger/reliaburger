@@ -2828,6 +2828,42 @@ Two files got the same rule in the same change, because they have the same reade
 
 A `<` against a floor isn't an equality check, so the scanner doesn't count it. The three rows left the list.
 
+### The same entry, the same state
+
+The second check was the dangerous one. A test lease is a record in council state, and it's created by a Raft entry, `RaftRequest::TestLeaseCreate(lease)`. When the state machine applied that entry it called `lease.validate()`, and the first thing `validate` did was this:
+
+```rust
+if self.schema_version != TEST_LEASE_SCHEMA_VERSION {
+    return Err(LeaseError::UnsupportedSchema { found: self.schema_version });
+}
+```
+
+Look at where each side of that `!=` comes from. The left is in the log entry, the same bytes on every replica. The right is compiled into whichever binary is doing the applying. Now run an upgrade. A leader on the next release proposes a lease stamped 6. Its replicas on the new release store the lease. Its replicas on this one answer `Refused` and store nothing. Nobody hears about it, because only the leader's answer goes back to the caller; a follower's is thrown away. One log, two states, no error. Snapshots don't re-validate stored leases, so a restart doesn't heal it either.
+
+That's the one thing a replicated state machine can't do. Raft promises that every replica applies the same entries in the same order. The *state* only matches if applying an entry is a pure function of the entry and the state before it. Anything else that leaks in, such as the clock, a random number or a constant that differs between releases, breaks it silently. We'd kept the clock out: a lease entry carries the time it was made, and apply never asks what time it is now. The constant got in because `validate` was written for a different caller.
+
+It has three:
+
+| Caller | What it's checking | Does the number belong? |
+|---|---|---|
+| The API handler, through `TestLease::new_scoped` | a lease the server just built, before proposing it | it stamps the number itself |
+| The standalone node's `LocalLeaseStore` (`open`, `create`) | one node's own file | yes: the file is the node's own |
+| The state machine (`TestLeaseCreate`, and `attach_registry_writer` for a registry writer) | a replicated entry | **no** |
+
+So the number check moved out of `validate` and into the one caller that owns a number: the local store has a `check_local_schema` beside it. `validate` now judges only the lease, and its doc comment says why it must stay that way.
+
+What guards the shape of the entry, then? The same thing that guards every other `RaftRequest`: the format level. A node only applies entries written at a level it speaks, and the decode is strict (`TestLease` denies unknown fields). A release that changes what a lease looks like raises the level. The schema number was a second, private version check inside an entry that already had one.
+
+And what stops a client sending a bad lease? A client never sends a lease. `POST /v1/test/leases` takes a scope, a lifetime and maybe a namespace, in a body that denies unknown fields, so `"schema_version": 6` in a request is a 422. The server builds the record and stamps it. `a_client_s_malformed_lease_request_is_refused_before_it_is_proposed` pins each refusal, and checks nothing reached the council.
+
+The test that was red first is `a_lease_with_another_schema_number_applies_like_any_other`. It applies the same lease to two fresh state machines, once with our number and once with another, and compares the answers and the state. Then it applies a later entry that changes the lease, because `attach_registry_writer` re-validates and would have refused the stored lease by the same check.
+
+Nothing about the lease changed on the wire or in state, so this needed no bump. It ships with the level, which is what makes "the level guards the entry" true.
+
+The fix leaves an uncomfortable fact in plain view. The *rest* of `validate` still runs at apply: namespaces start with `rbtest-`, a lease owns at most 128 resources, a cluster holds at most 64 leases. Those are constants in the binary too. They're safe only as long as nobody changes one without raising the level, and no test holds us to that yet. What's needed is a log recorded at each level and replayed by today's code, refusals included. That's noted for [#3408](https://github.com/reliaburger/reliaburger/issues/3408).
+
+With both gone, the count of checks that must go before 1.0 is 23, every one of them on the pair.
+
 ### What we decided not to do
 
 We didn't reach for `std::ops::RangeInclusive<u32>`. It's the standard library's range, and `1..=2` reads well. But anyone can build `5..=1` with it, or claim `1..=900` for this binary, and then every function that takes one has to check.
