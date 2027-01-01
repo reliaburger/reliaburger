@@ -794,6 +794,27 @@ pub struct Compatibility {
 /// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
 /// it; under this release's bumps.
 ///
+/// After 0.4.3 (numbers to be set when this merges): the clean-up of the
+/// council's formats before 1.0 (#3403). Nothing below has a bump yet.
+/// `RaftRequest` loses four kinds that nothing proposed:
+/// `SchedulingDecision` (the single form; `SchedulingDecisions` stays),
+/// `UpdateLayerLocations`, `GitOpsCoordinatorElection` and
+/// `RevokeCertificate` (state). Three of its lists of pairs become lists of
+/// objects: `QuotaBlocked::blocked` (`app`, `error`),
+/// `VolumeHoldsReleased::pairs`, now `holds` (`app`, `node`), and
+/// `Unschedulable::apps` (`app`, `why`) (state). `DrainStart::move_volumes`
+/// is required, no longer defaulted (state).
+/// `JobApplyCommit::now_epoch_secs` is `now_unix_secs`; `ConsumeJoinToken`
+/// is `RevokeJoinToken` and `ConsumeJoinTokenForIssue` is
+/// `ConsumeJoinToken`, so an entry an older release wrote as
+/// `ConsumeJoinToken` would decode as the other kind (state).
+/// `RaftRequest`, `ReplacesPaused`, the three list entries and
+/// `CouncilNodeInfo` deny unknown fields in the log, and `DesiredState` in
+/// snapshots and council backups (state); `RecoveryClaim` denies them too.
+/// Raft messages carry the same entries and snapshots between members
+/// (protocol). An older node can't decode the new entries, and a newer one
+/// can't decode the removed and renamed ones: it needs both numbers bumped.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with

@@ -25,7 +25,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- The council's log and snapshot formats were tidied before 1.0 ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). Four kinds of log entry that nothing wrote are gone (`SchedulingDecision`, `UpdateLayerLocations`, `GitOpsCoordinatorElection`, `RevokeCertificate`), three lists of pairs became lists with named fields, `ConsumeJoinToken` and `ConsumeJoinTokenForIssue` became `RevokeJoinToken` and `ConsumeJoinToken`, `JobApplyCommit`'s time is `now_unix_secs`, and the council's replicated types refuse a field they don't know, so an older node stops instead of dropping it. Nothing changes in `relish` or the API. The format numbers move when this merges, and it needs a fresh cluster, like every format change before 1.0.
 
 ### Fixed
 
