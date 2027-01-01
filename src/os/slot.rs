@@ -1408,6 +1408,84 @@ mod tests {
         ));
     }
 
+    // -- Failing-test probes: a saved state this Bun can't read (#3408) ---
+    //
+    // TODO: these three fail today. They get their `#[ignore = "#<issue>"]`
+    // reason once the issue is filed, or the fix lands with them.
+
+    /// A saved `rebooting` in a shape this binary doesn't decode, as a
+    /// later release's Bun would leave it before systemd-boot fell back to
+    /// this one; the slot that then starts on the old version, and the
+    /// bytes that were on disk.
+    fn slot_over_a_state_it_cannot_decode(dir: &Path) -> (Arc<OsSlot>, PathBuf, Vec<u8>) {
+        let state_file = dir.join("os-update.json");
+        let bytes = br#"{"state":"rebooting","target":{"version":"2026.42.0","tries":3}}"#.to_vec();
+        assert!(serde_json::from_slice::<OsUpdateState>(&bytes).is_err());
+        std::fs::write(&state_file, &bytes).unwrap();
+        let paths = SlotPaths {
+            state_file: state_file.clone(),
+            boot_count: dir.join("LoaderBootCountPath"),
+            ..SlotPaths::default()
+        };
+        let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
+        (slot, state_file, bytes)
+    }
+
+    #[test]
+    fn a_saved_state_that_does_not_decode_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_slot, state_file, bytes) = slot_over_a_state_it_cannot_decode(dir.path());
+        let on_disk = std::fs::read(&state_file).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&on_disk),
+            String::from_utf8_lossy(&bytes),
+            "starting the slot rewrote a state file it couldn't read"
+        );
+    }
+
+    /// Whatever the slot reports for a file it can't read, it isn't "no
+    /// update in progress, none failed": the leader would count the node
+    /// ready for the next step of a rollout.
+    #[tokio::test]
+    async fn a_saved_state_that_does_not_decode_is_not_reported_as_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, _, _) = slot_over_a_state_it_cannot_decode(dir.path());
+        assert_ne!(slot.state().await, OsUpdateState::Idle);
+    }
+
+    /// A sound `rebooting` that can't be read at this start (a permission
+    /// error stands in for any passing read error) is not replaced with
+    /// `idle` either: the next start could still have judged the boot.
+    #[test]
+    fn a_saved_state_whose_read_fails_is_not_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("os-update.json");
+        let rebooting = serde_json::to_vec(&OsUpdateState::Rebooting {
+            target: "2026.42.0".into(),
+        })
+        .unwrap();
+        std::fs::write(&state_file, &rebooting).unwrap();
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&state_file).is_ok() {
+            eprintln!("skipped: root reads a file of mode 000");
+            return;
+        }
+        let paths = SlotPaths {
+            state_file: state_file.clone(),
+            boot_count: dir.path().join("LoaderBootCountPath"),
+            ..SlotPaths::default()
+        };
+        let _slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let on_disk = std::fs::read(&state_file).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&on_disk),
+            String::from_utf8_lossy(&rebooting),
+            "starting the slot rewrote a state file it couldn't read"
+        );
+    }
+
     /// Once `boot-complete.target` is reached, the trial is over in this
     /// very boot: the node is no longer on trial, and the marker becomes
     /// `Idle`, though `LoaderBootCountPath` stays set until the next boot.
