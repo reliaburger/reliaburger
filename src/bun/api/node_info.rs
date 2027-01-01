@@ -181,10 +181,18 @@ pub(super) fn council_has_live_quorum(
 pub(super) async fn cluster_capabilities_handler(
     State(state): State<ApiState>,
 ) -> Json<crate::bun::capabilities::ClusterCapabilityReport> {
+    Json(collect_cluster_capabilities(&state).await)
+}
+
+/// This node's capability report and every live peer's, or why a peer's is
+/// missing, within one shared deadline.
+pub(super) async fn collect_cluster_capabilities(
+    state: &ApiState,
+) -> crate::bun::capabilities::ClusterCapabilityReport {
     let started = std::time::SystemTime::now();
     let deadline =
         tokio::time::Instant::now() + crate::bun::capabilities::CLUSTER_COLLECTION_TIMEOUT;
-    let local = local_capability_report(&state).await;
+    let local = local_capability_report(state).await;
     let mut nodes = vec![
         crate::bun::capabilities::CollectedNodeCapability::Evidence {
             node_id: local.node_id.clone(),
@@ -218,7 +226,7 @@ pub(super) async fn cluster_capabilities_handler(
         collected_capability_node_id(left).cmp(collected_capability_node_id(right))
     });
 
-    Json(crate::bun::capabilities::ClusterCapabilityReport {
+    crate::bun::capabilities::ClusterCapabilityReport {
         schema_version: crate::bun::capabilities::CAPABILITY_SCHEMA_VERSION,
         collected_by: state.static_capabilities.node_id.clone(),
         observed_at_unix_ms: system_time_millis(started),
@@ -226,7 +234,7 @@ pub(super) async fn cluster_capabilities_handler(
             started + crate::bun::capabilities::CLUSTER_COLLECTION_TIMEOUT,
         ),
         nodes,
-    })
+    }
 }
 
 #[derive(Debug, Deserialize)]

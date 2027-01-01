@@ -15,6 +15,7 @@ use super::output::{OutputFormat, format_output, print_output};
 use super::plan::generate_plan;
 
 use crate::bun::agent::CouncilStatus;
+use crate::bun::api::build_platforms::PlatformChoice;
 
 /// Parse, validate, and deploy a config file.
 ///
@@ -4314,10 +4315,14 @@ pub async fn wait_for_batch(
     }
 }
 
-/// What `relish build` prints about a job before submitting it: where the
-/// image goes and the Buildah command the node runs.
-fn build_plan_lines(job: &crate::pickle::build::BuildahJob) -> Vec<String> {
+/// What `relish build` prints about an accepted build: the platforms and why
+/// those, where the image goes and the Buildah command the node runs.
+fn build_plan_lines(
+    platforms: &PlatformChoice,
+    job: &crate::pickle::build::BuildahJob,
+) -> Vec<String> {
     vec![
+        format!("  building {platforms}"),
         format!(
             "  destination: pickle://{}:{}",
             job.destination.name, job.destination.tag
@@ -4341,7 +4346,9 @@ pub async fn build(
 ) -> Result<(), RelishError> {
     use super::output::progress;
     use crate::config::Config;
-    use crate::pickle::build::{cli_context_upload_url, digest_of, execute_build, tar_context};
+    use crate::pickle::build::{
+        cli_context_upload_url, digest_of, execute_build, tar_context, validate_build,
+    };
 
     let config = Config::from_file(path)?;
     let mut report = BuildReport { images: Vec::new() };
@@ -4413,22 +4420,27 @@ pub async fn build(
         }
         progress(output, "  context uploaded to Pickle");
 
-        // Prepare the build job (for display; the agent re-derives it with
-        // its own registry port, which a host forward doesn't change).
-        let job = execute_build(spec, &digest, None).map_err(|e| RelishError::ApiError {
+        let unprepared = |e| RelishError::ApiError {
             status: 0,
             body: format!("build preparation failed: {e}"),
-        })?;
-
-        for line in build_plan_lines(&job) {
-            progress(output, line);
-        }
+        };
+        validate_build(spec).map_err(unprepared)?;
 
         // Submit and poll: builds run async on the builder node —
         // minutes-long buildah runs must not hold an HTTP request open.
         // The wait is bounded (JOB6): a stuck build ends with a
         // non-zero exit and the last known state, not an infinite loop.
-        let build_id = client.submit_build(name, &digest, spec).await?;
+        let accepted = client.submit_build(name, &digest, spec).await?;
+        let (build_id, platforms) = (accepted.build_id, accepted.platforms);
+
+        // The job the node runs, for display: the agent derives it with its
+        // own registry port, which a host forward doesn't change.
+        let mut submitted = spec.clone();
+        submitted.platform.clone_from(&platforms.platforms);
+        let job = execute_build(&submitted, &digest, None).map_err(unprepared)?;
+        for line in build_plan_lines(&platforms, &job) {
+            progress(output, line);
+        }
         progress(
             output,
             format_args!("  build {build_id} accepted; waiting (up to {timeout_secs}s)..."),
@@ -4445,6 +4457,7 @@ pub async fn build(
             context_digest: digest,
             build_id,
             image,
+            platforms,
         });
     }
 
@@ -4470,6 +4483,9 @@ pub struct BuiltImage {
     pub build_id: u64,
     /// The image reference it pushed.
     pub image: String,
+    /// The platforms it was built for, and why those.
+    #[serde(flatten)]
+    pub platforms: PlatformChoice,
 }
 
 impl std::fmt::Display for BuildReport {
@@ -7222,7 +7238,8 @@ mod tests {
     }
 
     #[test]
-    fn build_plan_shows_the_destination_and_build_but_no_push() {
+    fn build_plan_shows_the_platforms_destination_and_build_but_no_push() {
+        use crate::bun::api::build_platforms::PlatformSource;
         let spec = crate::config::build::BuildSpec {
             context: ".".into(),
             dockerfile: "Dockerfile".into(),
@@ -7232,12 +7249,21 @@ mod tests {
             platform: vec!["linux/amd64".into(), "linux/arm64".into()],
         };
         let job = crate::pickle::build::execute_build(&spec, "sha256:abc", None).unwrap();
-        let lines = build_plan_lines(&job);
-        assert_eq!(lines[0], "  destination: pickle://burger:v1");
-        assert!(lines[1].starts_with("  build:  buildah bud"), "{lines:?}");
+        let platforms = PlatformChoice {
+            platforms: spec.platform.clone(),
+            source: PlatformSource::Cluster,
+            reason: "1 amd64 node and 2 arm64 nodes".into(),
+        };
+        let lines = build_plan_lines(&platforms, &job);
+        assert_eq!(
+            lines[0],
+            "  building linux/amd64, linux/arm64 (1 amd64 node and 2 arm64 nodes)"
+        );
+        assert_eq!(lines[1], "  destination: pickle://burger:v1");
+        assert!(lines[2].starts_with("  build:  buildah bud"), "{lines:?}");
         // The node exports an OCI layout and uploads it; it never runs a
         // `buildah push` to `docker://`, so the plan doesn't claim one.
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("push")), "{lines:?}");
     }
 
@@ -9898,6 +9924,7 @@ mod json_shapes {
 
     #[test]
     fn image_commands_as_json() {
+        use crate::bun::api::build_platforms::PlatformSource;
         insta::assert_snapshot!(
             "sign",
             json(&SignReport {
@@ -9928,6 +9955,11 @@ mod json_shapes {
                     context_digest: super::tests::MYAPP_V1.to_string(),
                     build_id: 7,
                     image: "team/web:v1".to_string(),
+                    platforms: PlatformChoice {
+                        platforms: vec!["linux/arm64".to_string()],
+                        source: PlatformSource::Cluster,
+                        reason: "all 3 nodes".to_string(),
+                    },
                 }],
             })
         );

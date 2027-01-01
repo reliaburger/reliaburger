@@ -4923,6 +4923,19 @@
           ]
         },
         {
+          "id": "build-a_build_on_a_cluster_of_one_architecture_lands_as_one_signed_image",
+          "binary": "reliaburger::build",
+          "test": "a_build_on_a_cluster_of_one_architecture_lands_as_one_signed_image",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/build.rs",
+            "src/bun/api/build_platforms.rs",
+            "src/bun/build_runner.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-onion_objects_use_only_the_original_bpf_instruction_set",
           "binary": "reliaburger::ebpf",
           "test": "onion_objects_use_only_the_original_bpf_instruction_set",

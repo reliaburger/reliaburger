@@ -35,17 +35,14 @@ pub struct BuildSpec {
     /// be a repository in this namespace (`pickle://<namespace>/<name>`).
     pub namespace: Option<String>,
 
-    /// Target platform(s) for the build.
+    /// The platforms to build for, such as `linux/arm64`.
     ///
-    /// Defaults to `["linux/amd64", "linux/arm64"]` so images work on
-    /// mixed-architecture clusters. Buildah produces a manifest list
-    /// (OCI index) when multiple platforms are specified.
-    #[serde(default = "default_platforms")]
+    /// Empty when the config names none: the node that takes the build then
+    /// chooses the architectures the cluster's nodes have
+    /// ([`crate::bun::api::build_platforms`]). Buildah produces a manifest
+    /// list (OCI index) for more than one.
+    #[serde(default)]
     pub platform: Vec<String>,
-}
-
-fn default_platforms() -> Vec<String> {
-    vec!["linux/amd64".to_string(), "linux/arm64".to_string()]
 }
 
 fn default_dockerfile() -> String {
@@ -234,6 +231,10 @@ mod tests {
         assert_eq!(spec.dockerfile, "Dockerfile");
         assert!(spec.args.is_empty());
         assert!(spec.namespace.is_none());
+        assert!(
+            spec.platform.is_empty(),
+            "the cluster chooses, not the parser"
+        );
     }
 
     #[test]
