@@ -12756,6 +12756,7 @@ image = "web:v1"
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
     }
@@ -14431,6 +14432,7 @@ image = "web:v1"
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         let app = AppId::new("web", "default");

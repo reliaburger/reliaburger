@@ -1491,7 +1491,7 @@ increment. Two methods read the new field: `settled()`, true once the
 current generation's standby holds a whole cut, which is what the
 placement poll's `unsettled` list is now made of; and `usable_cut()`, the
 copy a failover could start from, which no longer goes blank while a new
-standby seeds. The guard, `new_volume_elsewhere`, is now "the replica is on
+standby seeds. The guard, `new_volume_elsewhere`, became "the replica is on
 another node at no later epoch, and some node holds a whole cut", and
 `place::next` checks it before anything else, since every other rule
 assumes the replica's volume is the one the record copies.
@@ -1565,10 +1565,83 @@ copy's age stops mattering when the node was last heard from. The leader
 counted that way and `standby-stale` counted to now. The evidence now carries
 the leader's age and the leader's sum, and every line prints those.
 
-One gap is left. The hold on the old copy, `new_volume_elsewhere`, is worked
-out from the epoch each time and stored nowhere, so the app's next move
-ends it, and the copy goes. Until that's fixed, the advice says so: take
-the files out before you move the app.
+### Remember it while you can still tell
+
+`new_volume_elsewhere` had a hole. It worked the answer out each time, from
+"another node, at no later epoch". Every move raises the replica's epoch, even
+one you cancel, and from then on the answer was no. The leader gave the app a
+new standby, and ten minutes later the only copy of the old volume was gone
+([#3453](https://github.com/reliaburger/reliaburger/issues/3453)). For one
+release our advice said so: take the files out before you move the app. A
+warning isn't a guard, so now the council keeps the copy.
+
+The epoch can tell a fresh start from a move only at the moment the replica is
+placed. So that's when the council asks, and it stores what it hears:
+
+```rust
+pub fn note_placement(
+    &mut self,
+    app: &AppId,
+    home: &NodeId,
+    epoch: u64,
+    moves: &Moves,
+) {
+    if let Some(record) = self.records.get_mut(app)
+        && record.new_volume_on.is_none()
+        && record.starts_afresh(home, epoch, moves)
+    {
+        record.new_volume_on = Some(home.clone());
+    }
+}
+```
+
+The three conditions joined with `&&`, one of them a pattern, are a *let
+chain*: `record` is bound by the first and used by the others, and the body
+runs only if all three hold. In Go you'd nest two `if`s.
+
+`starts_afresh` needs the moves because "no later epoch" was too simple, as a
+reviewer found. Retire a node while a move is taking its app away, and the
+app's placement goes first. The leader then sees that the move has nowhere to
+start from and cancels it, and a cancelled move raises the epoch too. The app
+starts empty on another node at epoch 1, with the record still at epoch 0, and
+our first version took that for a move that had brought the data along. So now
+it looks for the move itself: the last one since the record's epoch that
+wasn't cancelled. And that move must have gone to the node the app is starting
+on. Restore a stopped app onto one node, write that node off too, and the app
+starts empty on a third, with a finished move on record that says nothing about
+the disk it's on now.
+
+The council forgets all but the last 50 finished moves, so sometimes there's
+no record to find, and it has to guess. A failover already had that question,
+and there a forgotten move proves nothing, so the copy isn't used. Here the
+careful answer is the opposite one: it keeps the copy
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)). Guess wrong
+that way and an app runs without a standby until someone reads `relish wtf`.
+Guess wrong the other way and the last copy of somebody's database is gone.
+
+The state machine calls it in the one function that writes a placement, so
+every replica of the council applies the same entry and stores the same
+answer, and a snapshot carries it. There's no way to clear the field. It goes
+with the record, when you drop `[standby]` or delete the app, and not before.
+
+Should it clear itself when the app goes back to its old home? It looks safe,
+and our first draft did it. But a node that lost its disk comes back under the
+same name with an empty volume, and the council can't see the difference. So
+the copy stays, and `relish wtf` says only what we know: the app runs there
+again, and nothing has copied its volume since.
+
+Going back home opened another door. The record's home and the app's home
+agree again, so `relish volumes failover` would have taken the old copy and
+thrown away everything written since. We drew up a second flag for that, to
+accept the loss by name. It came to 140 lines for something nobody had asked
+for. Refusing took one condition in `usable_for`, the function every failover
+asks for its cut, so the leader, the council, the CLI and the resilience
+assessment all stopped counting the old copy at once. If you want that data,
+copy the files out.
+
+One way to lose the copy is left, and it's yours to choose: retiring the node
+that holds it. The answer to `relish decommission-node` then names each app
+whose old volume went with it.
 
 ### What the tests check
 

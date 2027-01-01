@@ -337,6 +337,7 @@ mod tests {
             released_registry_writers: Default::default(),
             released_node_fault: None,
             released_endpoint_consumer: false,
+            held_copies_lost: Vec::new(),
         }
     }
 

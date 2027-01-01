@@ -822,7 +822,7 @@ means, the numbers that decide it and the line of code that does (see
 | `standby-stale` | warning | An app's standby copy is late: too old for the app to fail over by itself within its `max_loss`, or soon to be. While the app's node is silent, the age is the one the copy had when the node was last heard from, as the leader counts it |
 | `standby-lost` | warning | An app has `[standby]`, but no node holds its copy |
 | `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
-| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one, until the app next moves ([take it out first](images-and-volumes#standby-copies)) |
+| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one until you drop `[standby]`; meanwhile the volume it runs on has no standby, also once the app is back on its old node ([how to start over](images-and-volumes#standby-copies)) |
 | `failover-needs-recovery` | warning | An app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it |
 | `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node, or a standby node that can't fence it or whose reports to the leader are overdue) |
 | `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |

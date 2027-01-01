@@ -269,20 +269,17 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     // An app that isn't placed (stopped, or waiting for room) keeps its
     // standby as it is: the copy is worth more than ever.
     let (home, ordinal, epoch) = app.home?;
-    if app
-        .record
-        .is_some_and(|record| record.held_back(home, epoch))
-    {
-        // The replica was started afresh on another node, with a new
-        // volume (its home was written off), maybe on the standby itself,
-        // or its volume was made again in place on its home:
-        // a node holds the last whole copy of the old one, which nothing
-        // else does. Re-seeding from the new volume, assigning another
-        // standby or losing it would all end with that copy pruned, so the
-        // record stays as it is until the operator drops `[standby]` or a
-        // failover (at a new epoch) uses it. `relish inspect` and `wtf`
-        // say so. Checked first: every other rule below assumes the
-        // replica's volume is the one the record copies.
+    if app.record.is_some_and(StandbyRecord::held_back) {
+        // The replica was started afresh on another node, with a new volume
+        // (its home was written off), maybe on the standby itself, or its
+        // volume was made again in place on its home: a node holds the last
+        // whole copy of the old one, which nothing else does. Re-seeding from
+        // the new volume, assigning another standby or losing it would all end
+        // with that copy pruned, so the record stays as it is until the
+        // operator drops `[standby]`, through every move of the app (#3453),
+        // or, for a volume made again in place, fails it over by hand. `relish
+        // inspect` and `wtf` say so. Checked first: every other rule below
+        // assumes the replica's volume is the one the record copies.
         return None;
     }
     let fits = |node: &NodeId| {
@@ -491,6 +488,10 @@ mod tests {
         now: u64,
     ) -> Option<StandbyChange> {
         let home = node(home);
+        // A later epoch is a move's, which the council has a record of.
+        if epoch == 0 {
+            standbys.note_placement(&db(), &home, epoch, &Default::default());
+        }
         let change = next(
             AppView {
                 app: &db(),
@@ -953,10 +954,18 @@ mod tests {
         let mut standbys = Standbys::default();
         settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
         record_cut(&mut standbys, "a", 0);
-        let before = standbys.get(&db()).unwrap().clone();
+        let mut before = standbys.get(&db()).unwrap().clone();
+        before.new_volume_on = Some(node("c"));
         let mut view = three();
         view.retired.insert(node("a"));
         assert_eq!(settle(&spec, "c", &view, &mut standbys, 2), None);
+        assert_eq!(standbys.get(&db()), Some(&before));
+        // #3453: at a later epoch, which every move hands it, with the
+        // copy's node down, and back on its old home.
+        assert_eq!(settle_at(&spec, "c", 1, &view, &mut standbys, 3), None);
+        view.down.insert(node("b"));
+        assert_eq!(settle_at(&spec, "d", 2, &view, &mut standbys, 4), None);
+        assert_eq!(settle_at(&spec, "a", 3, &three(), &mut standbys, 5), None);
         assert_eq!(standbys.get(&db()), Some(&before));
     }
 
@@ -969,7 +978,8 @@ mod tests {
         let mut standbys = Standbys::default();
         settle(&spec, "a", &three(), &mut standbys, 1).unwrap();
         record_cut(&mut standbys, "a", 0);
-        let before = standbys.get(&db()).unwrap().clone();
+        let mut before = standbys.get(&db()).unwrap().clone();
+        before.new_volume_on = Some(node("b"));
         let mut view = three();
         view.retired.insert(node("a"));
         assert_eq!(settle(&spec, "b", &view, &mut standbys, 2), None);
@@ -1012,7 +1022,8 @@ mod tests {
         b_down.down.insert(node("b"));
         settle(&spec, "a", &b_down, &mut standbys, 2).unwrap();
         assert_eq!(standby_of(&standbys), Some(node("c")));
-        let reseeding = standbys.get(&db()).unwrap().clone();
+        let mut reseeding = standbys.get(&db()).unwrap().clone();
+        reseeding.new_volume_on = Some(node("c"));
         assert_eq!(settle(&spec, "c", &b_down, &mut standbys, 3), None);
         assert_eq!(standbys.get(&db()), Some(&reseeding));
         assert_eq!(settle(&spec, "d", &b_down, &mut standbys, 3), None);
@@ -1026,7 +1037,8 @@ mod tests {
         alone.down.insert(node("b"));
         settle(&spec, "a", &alone, &mut standbys, 2).unwrap();
         assert_eq!(standbys.get(&db()).unwrap().phase, StandbyPhase::Lost);
-        let lost = standbys.get(&db()).unwrap().clone();
+        let mut lost = standbys.get(&db()).unwrap().clone();
+        lost.new_volume_on = Some(node("c"));
         let mut fresh = cluster([candidate("c")]);
         fresh.down.insert(node("b"));
         assert_eq!(settle(&spec, "c", &fresh, &mut standbys, 3), None);

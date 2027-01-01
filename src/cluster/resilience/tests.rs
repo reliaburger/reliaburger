@@ -1288,6 +1288,36 @@ fn a_held_back_standby_leaves_the_app_waiting() {
     assert!(reasons[0].contains("no longer runs on"), "{reasons:?}");
 }
 
+/// #3453: a copy kept from before the app was started afresh isn't of the
+/// volume it runs on now, back on its old home included: losing its node
+/// loses the only copy, and nothing offers to start it from the old one.
+#[test]
+fn a_copy_from_before_a_fresh_start_covers_nothing() {
+    for home in ["n1", "n3"] {
+        let mut cluster = standby_nodes();
+        let db = cluster.settled_db(STANDBY_DB, "n1", "n2");
+        let n3 = NodeId::new("n3");
+        cluster
+            .desired
+            .standbys
+            .note_placement(&db, &n3, 0, &cluster.desired.moves);
+        cluster.desired.scheduling.get_mut(&db).unwrap()[0].node_id = NodeId::new(home);
+        let outcome = on_node(app(&cluster.assess(), "db"), home).clone();
+        assert_eq!(outcome.data, DataOutcome::OnlyCopy { node: home.into() });
+        let Replacement::WaitsForVolume {
+            no_failover,
+            by_hand,
+            ..
+        } = &outcome.replacement
+        else {
+            panic!("on {home}: {outcome:?}");
+        };
+        assert_eq!(by_hand, &None);
+        assert_eq!(no_failover.len(), 1, "{no_failover:?}");
+        assert!(no_failover[0].contains("has no standby"), "{no_failover:?}");
+    }
+}
+
 /// #3305: a home cordoned by hand, draining, or held by an OS rollout or an
 /// upgrade is down on purpose, and the leader waits for it; a game day's
 /// drain fault isn't, and the standby takes over.

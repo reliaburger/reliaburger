@@ -1797,6 +1797,9 @@ pub async fn decommission_node(
                 "retired node {} (operator: {}); resolved {released} placement and {registry_released} registry obligations",
                 retirement.node_id, retirement.retired_by
             );
+            for lost in retirement.lost_copies() {
+                println!("{lost}");
+            }
             println!("return requires fresh state and enrolment under a new node identity");
         }
         OutputFormat::Json => println!(

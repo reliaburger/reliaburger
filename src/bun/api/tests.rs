@@ -9996,6 +9996,7 @@ fn council_app_evidence_names_the_volume_home_an_app_waits_for() {
             released_registry_writers: Default::default(),
             released_node_fault: None,
             released_endpoint_consumer: false,
+            held_copies_lost: Vec::new(),
         },
     );
     assert_eq!(away(&retired), None);
@@ -10063,6 +10064,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
             released_registry_writers: Default::default(),
             released_node_fault: None,
             released_endpoint_consumer: false,
+            held_copies_lost: Vec::new(),
         },
     );
     assert_eq!(homes(&retired)[0].1, ["node-1".to_string()]);

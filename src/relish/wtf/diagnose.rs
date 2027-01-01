@@ -2992,6 +2992,20 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                         advice::start_over(holder)
                     ),
                 ),
+                None if moved.back_home() => (
+                    format!(
+                        "app {}/{} runs on {} again, where its standby's copy was taken, and \
+                         nothing has copied its volume since",
+                        app.app, app.namespace, moved.now_on
+                    ),
+                    format!(
+                        "the app was started afresh on another node before it came back, so its \
+                         standby keeps the copy on {holder} until you decide. {}. To give it \
+                         one, {}",
+                        advice::NO_STANDBY_MEANWHILE,
+                        advice::start_over(holder)
+                    ),
+                ),
                 None => (
                     format!(
                         "app {}/{} runs on {} with a new volume; its standby keeps the last \
@@ -2999,10 +3013,10 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                         app.app, app.namespace, moved.now_on, moved.old_home
                     ),
                     format!(
-                        "the app was started afresh after {} was written off, and nothing copies \
-                         its new volume; {}; {}",
+                        "the app was started afresh after {} was written off. {}. To give it \
+                         one, {}",
                         moved.old_home,
-                        advice::keep_the_copy(holder),
+                        advice::NO_STANDBY_MEANWHILE,
                         advice::start_over(holder)
                     ),
                 ),
@@ -8811,12 +8825,13 @@ pub(super) mod tests {
     fn assert_says_what_retiring_costs(suggestion: &str) {
         for part in [
             "starts empty",
+            "without a standby",
             "by hand, with root on node-2",
-            "don't move the app",
-            "`relish drain --move-volumes`",
+            "until you drop `[standby]`",
         ] {
             assert!(suggestion.contains(part), "no {part:?}: {suggestion}");
         }
+        assert!(!suggestion.contains("a move"), "{suggestion}");
     }
 
     /// An app whose node died while its standby holds a good copy the
@@ -9192,16 +9207,17 @@ pub(super) mod tests {
                 .all(|finding| finding.id != "standby-stale")
         );
         assert_eq!(finding.details.len(), 1, "{:?}", finding.details);
-        // A later move of the app, a drain's included, deletes the copy.
+        // #3453: no move of the app deletes the copy any more, and nothing
+        // takes over meanwhile.
         for part in [
             "with root on node-2",
-            "don't move the app",
-            "`relish drain --move-volumes`",
+            "has no standby",
+            "neither copy takes over by itself",
         ] {
             assert!(finding.suggestion.contains(part), "{}", finding.suggestion);
         }
         assert!(
-            !finding.suggestion.contains("is kept until"),
+            !finding.suggestion.contains("don't move the app"),
             "{}",
             finding.suggestion
         );
@@ -9234,6 +9250,50 @@ pub(super) mod tests {
             "{:?}",
             finding.details
         );
+    }
+
+    /// #3453: back on the node its copy was taken from, the app is said to
+    /// run there again, without claiming which volume it has, and still has
+    /// no standby; with the app down, the failover isn't offered.
+    #[test]
+    fn an_app_back_on_its_old_home_says_nothing_copies_it() {
+        use crate::standby::StandbyState;
+        let back = || {
+            let mut kept = standby(StandbyState::Stale, Some(900));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-1".into(),
+                in_place_volume: None,
+            });
+            kept.no_failover = Some("started afresh".into());
+            kept
+        };
+        let report = diagnose(&db_with(|db| db.standby = Some(back())));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .expect("a standby-new-volume warning");
+        assert!(
+            finding
+                .title
+                .contains("runs on node-1 again, where its standby's copy was taken"),
+            "{}",
+            finding.title
+        );
+        assert!(!finding.title.contains("new volume"), "{}", finding.title);
+        for part in ["has no standby", "neither copy takes over by itself"] {
+            assert!(finding.suggestion.contains(part), "{}", finding.suggestion);
+        }
+        assert_files_out_before_standby_dropped(&finding.suggestion);
+
+        let report = diagnose(&a_dead_home(Some(back())));
+        for (id, suggestion) in suggestions(&report) {
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{id}: {suggestion}"
+            );
+        }
     }
 
     /// Follow-up to #3288: a volume made again in place says so, and where.

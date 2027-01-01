@@ -1688,9 +1688,31 @@ holding the copy is down too), and the app's new node writes
 `reliaburger_standby_new_volume`, which raises the `standby_new_volume`
 alert after five minutes (a move's placement can reach a node a moment
 before the epoch it hands the replica). The standby stops copying from the
-written-off node. The new volume has no standby meanwhile. To give it one,
-copy the old volume's files out first (below), then drop `[standby]` from the
-app, which deletes the old copy, and apply it again.
+written-off node.
+
+The old copy then stays until you drop `[standby]` from the app or delete the
+app. Moving the app, draining its node, restarting a node and restoring a
+snapshot leave it alone, and it stays when the app goes back to its old node
+too, since that node may have come back with an empty disk. All that time **the
+volume the app runs on has no standby: if its node dies, neither copy takes
+over by itself**, and `relish volumes failover` is refused, because starting
+from the old copy would throw away what the app wrote since. To give the
+volume a standby:
+
+1. Copy the old volume's files out (below).
+2. Only then drop `[standby]` from the app, which deletes the old copy.
+3. Apply the app with `[standby]` again.
+
+Retiring the node that holds the old copy takes the copy with it: `relish
+decommission-node` names each app that lost one, and the files are then only on
+that node's disk.
+
+One case holds a copy that isn't the last: you restore a stopped app onto
+another node, 50 or more other moves finish, and only then do you start it. The
+leader has forgotten the restore by then and can't tell it from an empty start,
+so it keeps the old copy and the app runs without a standby. The same three
+steps give it one
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)).
 
 So when an app's node dies for good, mind the order:
 
@@ -1700,12 +1722,8 @@ So when an app's node dies for good, mind the order:
 2. Then decommission the node.
 
 The other way round, the app starts empty, and `relish volumes failover`
-refuses the copy from then on, because the app no longer runs where the copy
-was taken. You can only take the files out by hand, as below. Until you have,
-don't move the app, and don't run `relish drain --move-volumes` on its node:
-after a move, even one you cancel, the leader copies the new volume instead,
-and the old copy is deleted. Restoring a snapshot onto another node (`relish
-snapshot restore --from`) counts as a move.
+refuses the copy from then on. You can only take the files out by hand, as
+below.
 
 The same goes for a volume made again in place, on the app's own node: a
 replaced disk, a wiped volumes directory, or a node reinstalled under the
@@ -1719,7 +1737,9 @@ in place at <node>`, `reliaburger_standby_new_volume` carries
 `in_place_at="<node>"`, and the standby stops copying. To start copying the new
 volume, copy the old one's files out first, then drop `[standby]`, which
 deletes the old copy, and apply it again. A move carries the volume
-and hands the replica a new epoch, so it isn't refused. The leader also
+and hands the replica a new epoch, so it isn't refused. `relish volumes
+failover` is still accepted here, and throws away what the app wrote since the
+volume was made again. The leader also
 refuses a copy that leaves out a volume the last complete one has, unless
 the app no longer declares it.
 
