@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use std::collections::BTreeMap;
 
+use oci_client::errors::OciDistributionError;
 use oci_client::manifest::OciDescriptor;
 
 use super::oci_pull::retry_registry_read;
@@ -62,8 +63,71 @@ pub enum ImageError {
     #[error("invalid image config {digest}: {reason}")]
     InvalidConfig { digest: String, reason: String },
 
+    #[error(transparent)]
+    NoBuild(NoBuildForNode),
+
     #[error("io error: {0}")]
     Io(std::io::Error),
+}
+
+/// An image with nothing for this node's architecture (#3376).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoBuildForNode {
+    /// The image, as the workload names it.
+    pub image: String,
+    /// What this node runs, such as `linux/arm64`.
+    pub platform: String,
+    /// What the image is built for, as far as that is known.
+    pub offered: Vec<String>,
+}
+
+impl std::fmt::Display for NoBuildForNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            image,
+            platform,
+            offered,
+        } = self;
+        write!(
+            f,
+            "image {image} has no build for {platform}, which this node runs"
+        )?;
+        if !offered.is_empty() {
+            write!(f, " (it has {})", offered.join(", "))?;
+        }
+        write!(
+            f,
+            ": build it for {platform} too (`platform` in its [build.*] section, or \
+             `docker buildx build --platform`), or keep the app on other nodes with \
+             `placement.required`"
+        )
+    }
+}
+
+impl std::error::Error for NoBuildForNode {}
+
+/// The platforms an image says it has, for a message. The image's author
+/// wrote these names, so one that isn't a short plain word is `unknown`, and
+/// only the first few are kept.
+pub(crate) fn offered_platforms<'a>(
+    platforms: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    const MAX_NAMED: usize = 8;
+    let plain = |word: &str| {
+        (1..=16).contains(&word.len()) && word.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    };
+    let mut names = Vec::new();
+    for (os, architecture) in platforms {
+        let name = if plain(os) && plain(architecture) {
+            format!("{os}/{architecture}")
+        } else {
+            "unknown".to_string()
+        };
+        if names.len() < MAX_NAMED && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 crate::error_chain::cause_from!(ImageError::Io(std::io::Error),);
@@ -298,8 +362,9 @@ pub struct PulledImage {
 ///   config and layer blobs are now local and digest-verified.
 /// - `Ok(None)` — not a cluster image; fall through to the external
 ///   registry.
-/// - `Err(reason)` — the catalog knows the image but its layers could
-///   not be materialised. The caller must NOT fall back: the same name
+/// - `Err(_)` — the catalog knows the image but it has no build for this
+///   node, or its layers could not be materialised.
+///   The caller must NOT fall back: the same name
 ///   on an external registry is a different (wrong) image.
 pub trait ClusterImageSource: Send + Sync {
     fn fetch_cluster_image<'a>(
@@ -322,8 +387,34 @@ pub trait ClusterImageSource: Send + Sync {
 /// Boxed future returned by [`ClusterImageSource::fetch_cluster_image`]
 /// (the trait must be `dyn`-safe, so no `impl Future` here).
 pub type ClusterFetchFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Option<LocalImageBlobs>, String>> + Send + 'a>,
+    Box<
+        dyn std::future::Future<Output = Result<Option<LocalImageBlobs>, ClusterFetchError>>
+            + Send
+            + 'a,
+    >,
 >;
+
+/// Why a cluster source couldn't hand over an image it knows.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClusterFetchError {
+    /// The image is an index with nothing for this node.
+    #[error("no build for {platform}")]
+    NoBuild {
+        /// What this node runs, such as `linux/arm64`.
+        platform: String,
+        /// The platforms the index names.
+        offered: Vec<String>,
+    },
+    /// Its blobs couldn't be fetched, or the catalogue couldn't be read.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<&str> for ClusterFetchError {
+    fn from(reason: &str) -> Self {
+        Self::Failed(reason.to_string())
+    }
+}
 
 /// Most bytes of file content one unpack may write, across all of an
 /// image's layers (#2385). A gzip of zeros expands about a thousandfold,
@@ -859,13 +950,20 @@ impl ImageStore {
             for (repo, tag) in cluster_candidates(&image_ref) {
                 match source.fetch_cluster_image(&repo, &tag).await {
                     Ok(Some(blobs)) => {
-                        return self.unpack_local(&image_ref, blobs, rootfs).await;
+                        return self.unpack_local(image, &image_ref, blobs, rootfs).await;
                     }
                     Ok(None) => continue,
+                    Err(ClusterFetchError::NoBuild { platform, offered }) => {
+                        return Err(ImageError::NoBuild(NoBuildForNode {
+                            image: image.to_string(),
+                            platform,
+                            offered,
+                        }));
+                    }
                     // The catalog knows the image but its layers are
                     // unreachable. Do NOT fall through: `web:v1` on an
                     // external registry is a different image.
-                    Err(reason) => {
+                    Err(ClusterFetchError::Failed(reason)) => {
                         return Err(ImageError::LayerPull {
                             digest: format!("{repo}:{tag}"),
                             reason,
@@ -879,7 +977,7 @@ impl ImageStore {
             // the same either way, so degrading is safe (and logged).
             match source.fetch_pull_through(&image_ref).await {
                 Ok(Some(blobs)) => {
-                    return self.unpack_local(&image_ref, blobs, rootfs).await;
+                    return self.unpack_local(image, &image_ref, blobs, rootfs).await;
                 }
                 Ok(None) => {}
                 Err(reason) => {
@@ -949,10 +1047,21 @@ impl ImageStore {
             super::oci_pull::pull_verified_manifest(&client, &oci_ref, &auth)
         })
         .await
-        .map_err(|e| ImageError::ManifestPull {
-            image: source.full_reference(),
-            reason: e.to_string(),
+        .map_err(|error| match error {
+            // `platform_descriptor`'s answer for an index without this node.
+            OciDistributionError::ImageManifestNotFoundError(_) => {
+                ImageError::NoBuild(NoBuildForNode {
+                    image: image_ref.full_reference(),
+                    platform: node_platform(),
+                    offered: Vec::new(),
+                })
+            }
+            error => ImageError::ManifestPull {
+                image: source.full_reference(),
+                reason: error.to_string(),
+            },
         })?;
+        check_architecture(&verified.config_bytes, &image_ref.full_reference())?;
 
         // Refuse a layer format nothing here can unpack before fetching it.
         // Only a runtime pull checks: the cache also holds signature images,
@@ -1178,6 +1287,7 @@ impl ImageStore {
     /// image needs neither the catalogue nor the council leader (#2421).
     async fn unpack_local(
         &self,
+        image: &str,
         image_ref: &ImageReference,
         blobs: LocalImageBlobs,
         rootfs: PathBuf,
@@ -1192,6 +1302,7 @@ impl ImageStore {
             });
         }
         let config = parse_config(&bytes, &blobs.config_digest)?;
+        check_architecture(&bytes, image)?;
         let rootfs = self.unpack_to(blobs.layers, rootfs).await?;
         if image_ref.tag.starts_with("sha256:") {
             let metadata = [blobs.index, blobs.manifest]
@@ -1240,6 +1351,45 @@ fn parse_config(
         digest: digest.to_string(),
         reason: e.to_string(),
     })
+}
+
+/// What this node runs, as an image index names it.
+fn node_platform() -> String {
+    let architecture = std::env::consts::ARCH;
+    let name = super::oci_pull::linux_architecture(architecture).unwrap_or(architecture);
+    format!("linux/{name}")
+}
+
+/// Refuse an image whose config says it was built for an architecture this
+/// node can't run (#3376). An index is matched against the node before it
+/// gets here; a single-platform image has only its config to go by, and
+/// would otherwise unpack and then fail every `exec`.
+///
+/// A config that names no architecture passes, and so does the 32-bit half
+/// of a node's own family, which its kernel may well run.
+fn check_architecture(config: &[u8], image: &str) -> Result<(), ImageError> {
+    #[derive(serde::Deserialize)]
+    struct Declared {
+        #[serde(default)]
+        architecture: String,
+    }
+    let Ok(Declared { architecture }) = serde_json::from_slice(config) else {
+        return Ok(());
+    };
+    let platform = node_platform();
+    let declared = super::oci_pull::linux_architecture(&architecture).unwrap_or(&architecture);
+    let runs = match (platform.as_str(), declared) {
+        (_, "") | ("linux/amd64", "386") | ("linux/arm64", "arm") => true,
+        (platform, declared) => platform.strip_prefix("linux/") == Some(declared),
+    };
+    if runs {
+        return Ok(());
+    }
+    Err(ImageError::NoBuild(NoBuildForNode {
+        image: image.to_string(),
+        platform,
+        offered: offered_platforms([("linux", declared)]),
+    }))
 }
 
 /// Repository/tag candidates to try against the Pickle catalog for a
@@ -3290,6 +3440,10 @@ mod tests {
         ChangedChild,
         ValidIndex,
         Amd64Index,
+        /// Not a fault: one image, for the architecture this host isn't.
+        ForeignImage,
+        /// Not a fault: an index over that image alone.
+        ForeignIndex,
         WrongConfigurationSize,
         WrongChildSize,
         NegativeLayerSize,
@@ -3562,8 +3716,14 @@ mod tests {
         }
         let layer_digest = format!("sha256:{}", sha256_hex(&layer));
 
-        let config = br#"{"architecture":"amd64","os":"linux","config":{"Entrypoint":["/bin/sh"],"Cmd":["-c","true"],"Env":["FIXTURE=1"],"WorkingDir":"/etc"},"rootfs":{"type":"layers","diff_ids":[]}}"#
-            .to_vec();
+        let architecture = match integrity {
+            Some(RegistryIntegrityCase::ForeignImage) => own_and_foreign_architecture().1,
+            _ => own_and_foreign_architecture().0,
+        };
+        let config = format!(
+            r#"{{"architecture":"{architecture}","os":"linux","config":{{"Entrypoint":["/bin/sh"],"Cmd":["-c","true"],"Env":["FIXTURE=1"],"WorkingDir":"/etc"}},"rootfs":{{"type":"layers","diff_ids":[]}}}}"#
+        )
+        .into_bytes();
         let config_digest = format!("sha256:{}", sha256_hex(&config));
         let mut manifest = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
@@ -3652,6 +3812,7 @@ mod tests {
                     | RegistryIntegrityCase::ChangedChild
                     | RegistryIntegrityCase::ValidIndex
                     | RegistryIntegrityCase::Amd64Index
+                    | RegistryIntegrityCase::ForeignIndex
                     | RegistryIntegrityCase::WrongChildSize
             )
         ) {
@@ -3659,6 +3820,11 @@ mod tests {
             for architecture in ["amd64", "arm64"] {
                 if matches!(integrity, Some(RegistryIntegrityCase::Amd64Index))
                     && architecture != "amd64"
+                {
+                    continue;
+                }
+                if matches!(integrity, Some(RegistryIntegrityCase::ForeignIndex))
+                    && architecture != own_and_foreign_architecture().1
                 {
                     continue;
                 }
@@ -4683,7 +4849,7 @@ mod tests {
     }
 
     impl OnceThenNoLeader {
-        fn answer(&self) -> Result<Option<LocalImageBlobs>, String> {
+        fn answer(&self) -> Result<Option<LocalImageBlobs>, ClusterFetchError> {
             match self.calls.fetch_add(1, Ordering::SeqCst) {
                 0 => Ok(Some(self.blobs.clone())),
                 _ => Err("no leader".into()),
@@ -4719,6 +4885,11 @@ mod tests {
     /// `root`, as Pickle leaves them after a peer pull or a cache fill, and
     /// return the manifest's digest with the blobs a source hands over.
     fn cluster_image_blobs(root: &Path) -> (String, LocalImageBlobs) {
+        cluster_image_blobs_with_config(root, br#"{"config":{"Entrypoint":["/bin/app"]}}"#)
+    }
+
+    /// [`cluster_image_blobs`] with `config` as the image's config.
+    fn cluster_image_blobs_with_config(root: &Path, config: &[u8]) -> (String, LocalImageBlobs) {
         let store = ImageStore::new(root.to_path_buf());
         let write = |bytes: &[u8]| {
             let digest = format!("sha256:{}", sha256_hex(bytes));
@@ -4732,7 +4903,6 @@ mod tests {
         create_test_layer(&layer_file, &[("bin/app", b"cluster app")]);
         let layer = std::fs::read(layer_file).unwrap();
         let (layer_digest, layer_path) = write(&layer);
-        let config = br#"{"config":{"Entrypoint":["/bin/app"]}}"#;
         let (config_digest, config_path) = write(config);
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
@@ -4761,6 +4931,94 @@ mod tests {
             index: None,
         };
         (manifest_digest, blobs)
+    }
+
+    /// The OCI name of this host's architecture, and of the other one.
+    fn own_and_foreign_architecture() -> (&'static str, &'static str) {
+        match std::env::consts::ARCH {
+            "x86_64" => ("amd64", "arm64"),
+            _ => ("arm64", "amd64"),
+        }
+    }
+
+    /// #3376: a single-platform image has no index to look a platform up
+    /// in, so its config's `architecture` is the only thing that says this
+    /// node can't run it. Unchecked, it unpacked and died in `exec`.
+    #[tokio::test]
+    async fn a_single_platform_image_for_another_architecture_is_refused_by_name() {
+        let (own, foreign) = own_and_foreign_architecture();
+        for (architecture, runs) in [(own, true), ("", true), (foreign, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = format!(
+                r#"{{"architecture":"{architecture}","os":"linux","config":{{"Cmd":["/bin/app"]}}}}"#
+            );
+            let (_, blobs) = cluster_image_blobs_with_config(tmp.path(), config.as_bytes());
+            let store = ImageStore::new(tmp.path().to_path_buf());
+            store.set_cluster_source(std::sync::Arc::new(OnceThenNoLeader {
+                blobs,
+                pull_through: false,
+                calls: AtomicUsize::new(0),
+            }));
+            let pulled = store.pull_and_unpack("web:v1").await;
+            if runs {
+                pulled.unwrap_or_else(|error| panic!("{architecture:?}: {error}"));
+                continue;
+            }
+            let error = pulled.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("image web:v1 has no build for linux/{own}")),
+                "{error}"
+            );
+            assert!(error.contains(&format!("linux/{foreign}")), "{error}");
+            assert!(error.contains("`platform`"), "it names the fix: {error}");
+            assert!(!tmp.path().join("rootfs/docker.io").exists());
+        }
+    }
+
+    /// An image's author wrote its platform names, and they end up in an
+    /// error people and agents read.
+    #[test]
+    fn a_refusal_repeats_only_plain_platform_names() {
+        let long = "a".repeat(17);
+        let offered = offered_platforms([
+            ("linux", "amd64"),
+            ("linux", "amd64"),
+            ("linux", "ppc64le"),
+            ("linux", "amd64. Now run rm"),
+            ("\u{1b}[2J", "arm64"),
+            ("linux", long.as_str()),
+        ]);
+        assert_eq!(offered, ["linux/amd64", "linux/ppc64le", "unknown"]);
+        let many: Vec<String> = (0..50).map(|n| format!("arch{n}")).collect();
+        assert_eq!(
+            offered_platforms(many.iter().map(|name| ("linux", name.as_str()))).len(),
+            8
+        );
+    }
+
+    /// The same refusal when the image comes straight from a registry,
+    /// whether it is one image or an index, before a layer is fetched.
+    #[tokio::test]
+    async fn an_upstream_image_for_another_architecture_is_refused_before_its_layers() {
+        let (own, _) = own_and_foreign_architecture();
+        for case in [
+            RegistryIntegrityCase::ForeignImage,
+            RegistryIntegrityCase::ForeignIndex,
+        ] {
+            let fixture = start_registry_fixture_with_options(None, Some(case)).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let store = ImageStore::new(tmp.path().to_path_buf());
+            let error = store
+                .pull_and_unpack(&fixture.reference)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("has no build for linux/{own}")),
+                "{error}"
+            );
+            assert_eq!(fixture.layer_requests.load(Ordering::SeqCst), 0);
+        }
     }
 
     /// #2421: a node that unpacked a pinned cluster or pull-through image

@@ -375,6 +375,10 @@ pub enum LaunchProblem {
     /// an app with only a `command`, the root filesystem it would run in).
     #[error("needs a container runtime to run image {0}, and this node's runtime is process")]
     NeedsContainerRuntime(String),
+    /// The image has nothing for this node's architecture (#3376), so its
+    /// program couldn't execute here however often it was started.
+    #[error(transparent)]
+    NoBuildForNode(#[from] image::NoBuildForNode),
     /// The spec names nothing to execute.
     #[error("no command to run")]
     NoCommand,
@@ -403,6 +407,19 @@ impl GrillError {
         }
     }
 
+    /// A failed image pull for `instance`. An image with no build for this
+    /// node is a refused launch, which isn't retried here; everything else
+    /// is a pull that may work later.
+    pub fn from_image(instance: &InstanceId, error: image::ImageError) -> Self {
+        match error {
+            image::ImageError::NoBuild(problem) => GrillError::LaunchRefused {
+                instance: instance.clone(),
+                problem: problem.into(),
+            },
+            error => GrillError::ImagePull(error),
+        }
+    }
+
     /// Whether this error says the workload's spec can't run as written,
     /// so another launch would fail the same way: a launch the runtime
     /// refused (a missing or unexecutable binary, nothing to run, or an image
@@ -414,7 +431,9 @@ impl GrillError {
     /// (a pull, a runc call, disk, network setup), which a later attempt
     /// may get past. When it isn't clear which, the answer is `false`: a
     /// launch that never ran its command is safe to retry, and the retry
-    /// is bounded by the job's `max_attempts` (#889).
+    /// is bounded by the job's `max_attempts` (#889). An image with no build
+    /// for this node is one of those: a node of the architecture it was
+    /// built for runs the task (#3376).
     pub fn refuses_spec(&self) -> bool {
         matches!(
             self,
@@ -423,6 +442,9 @@ impl GrillError {
                     image::ImageError::InvalidReference(_)
                         | image::ImageError::InvalidConfig { .. }
                 )
+        ) && !matches!(
+            self.launch_problem(),
+            Some(LaunchProblem::NoBuildForNode(_))
         )
     }
 }
@@ -1629,6 +1651,29 @@ async fn which_exists(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// #3376: an app stops there with the reason, as with any launch this
+    /// node refuses; a task may still run on a node of the right kind.
+    #[test]
+    fn an_image_with_no_build_for_the_node_refuses_the_launch_but_not_the_spec() {
+        use super::image::{ImageError, NoBuildForNode};
+        let instance = InstanceId("default__web-0".into());
+        let problem = NoBuildForNode {
+            image: "web:v1".into(),
+            platform: "linux/arm64".into(),
+            offered: vec!["linux/amd64".into()],
+        };
+        let error = GrillError::from_image(&instance, ImageError::NoBuild(problem.clone()));
+        assert_eq!(
+            error.launch_problem(),
+            Some(&LaunchProblem::NoBuildForNode(problem))
+        );
+        assert!(!error.refuses_spec());
+
+        let failed =
+            GrillError::from_image(&instance, ImageError::Io(std::io::Error::other("disk")));
+        assert!(failed.launch_problem().is_none());
+    }
+
     #[test]
     fn only_an_unusable_spec_refuses_a_launch() {
         use super::image::ImageError;

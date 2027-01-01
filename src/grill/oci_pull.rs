@@ -180,7 +180,9 @@ pub(crate) async fn pull_verified_manifest_for_architecture(
 }
 
 /// The index entry for `linux/{architecture}`, where `architecture` is
-/// already an OCI name (see [`linux_architecture`]).
+/// already an OCI name (see [`linux_architecture`]). An index without one is
+/// `ImageManifestNotFoundError`, which nothing else here returns: oci-client
+/// raises it only from the platform resolver we don't use.
 pub(crate) fn platform_descriptor<'a>(
     index: &'a OciImageIndex,
     architecture: &str,
@@ -197,7 +199,7 @@ pub(crate) fn platform_descriptor<'a>(
             })
         })
         .ok_or_else(|| {
-            invalid(format!(
+            OciDistributionError::ImageManifestNotFoundError(format!(
                 "upstream index has no manifest for linux/{architecture}"
             ))
         })
