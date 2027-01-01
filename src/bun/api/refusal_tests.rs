@@ -206,8 +206,10 @@ fn expectation(route: &Route, kind: CallerKind) -> Expectation {
 enum Scoped {
     /// It refuses a scoped token outright, with a 403.
     Refuses,
-    /// It answers with the caller's own things only: the answer must not
-    /// carry [`MARKER`].
+    /// It answers with the caller's own things only. The unscoped reader's
+    /// answer must succeed and carry [`MARKER`], and a scoped caller's must
+    /// not: without the first half there was nothing to filter, and the
+    /// row is [`Scoped::NotSeeded`].
     Filters,
     /// It answers everyone the same, because what it shows belongs to no
     /// tenant, for the reason given. The answer must not carry [`MARKER`]
@@ -292,7 +294,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (Method::Get, "/v1/diagnostics/apps", Scoped::Filters),
     (Method::Get, "/v1/diagnostics/rollouts", Scoped::Filters),
     (Method::Post, "/v1/path", Scoped::Refuses),
-    (Method::Get, "/v1/test/leases/{id}", Scoped::Filters),
+    (Method::Get, "/v1/test/leases/{id}", Scoped::NotSeeded("")),
     (
         Method::Get,
         "/v1/cluster/nodes",
@@ -420,11 +422,30 @@ const BROWSER_FORMS: &[(Method, &str)] = &[
 ];
 
 fn scoped_read(route: &Route) -> Option<Scoped> {
+    scoped_read_of(route.method, route.path)
+}
+
+fn scoped_read_of(wanted: Method, row: &str) -> Option<Scoped> {
     SCOPED_READS
         .iter()
-        .find(|(method, path, _)| *method == route.method && *path == route.path)
+        .find(|(method, path, _)| *method == wanted && *path == row)
         .map(|(_, _, scoped)| *scoped)
 }
+
+/// Whether `text` is an issue's number, as `#3461`.
+fn is_issue(text: &str) -> bool {
+    text.strip_prefix('#')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `Filters` rows with a part the harness doesn't seed, and the issue that
+/// covers the part. The row's filtering is shown for what is seeded only.
+const PARTLY_SEEDED: &[(Method, &str, &str)] = &[(Method::Get, "/v1/cluster/summary", "#3461")];
+
+/// The rows whose answer to a caller who may read them is a stream that
+/// doesn't end, so its body can't be read whole and searched. An entry for
+/// a row whose answer does end fails the test.
+const STREAMS: &[(Method, &str)] = &[];
 
 /// Why a combination's status isn't asserted. The call is still made, and
 /// the cluster is still compared before and after it.
@@ -439,9 +460,11 @@ enum ExceptionReason {
     /// The object the row acts on can't be made in this harness, so every
     /// caller with the role gets the same 404, whatever its scope.
     NoSuchObject,
-    /// A gap somebody knows about. The text is its issue's number where
-    /// there is one.
+    /// A gap with an issue, whose number is the text.
     KnownGap(&'static str),
+    /// The row refuses this caller because the object is somebody else's,
+    /// and says so before anything about the caller's scope.
+    RefusedByOwnership,
 }
 
 /// The combinations whose status can't be asserted, each with its reason.
@@ -477,7 +500,7 @@ const EXCEPTIONS: &[(Method, &str, Option<CallerKind>, ExceptionReason)] = &[
         Method::Post,
         "/v1/test/leases/{id}/renew",
         Some(CallerKind::OtherNamespace),
-        ExceptionReason::KnownGap(""),
+        ExceptionReason::RefusedByOwnership,
     ),
 ];
 
@@ -1350,8 +1373,20 @@ impl Cluster {
     /// Send `call` with `credential` and read the status and the start of
     /// the body.
     async fn send(&self, call: &Call, credential: &Credential) -> (StatusCode, String) {
+        let (status, body, _) = self.send_whole(call, credential).await;
+        (status, body)
+    }
+
+    /// [`Cluster::send`], with whether the whole body was read. A body
+    /// that didn't end within a second, or broke off, isn't whole, and
+    /// what was read of it is lost.
+    async fn send_whole(&self, call: &Call, credential: &Credential) -> (StatusCode, String, bool) {
         if call.websocket {
-            return (self.websocket_status(call, credential).await, String::new());
+            return (
+                self.websocket_status(call, credential).await,
+                String::new(),
+                true,
+            );
         }
         let mut request = self
             .client
@@ -1379,9 +1414,9 @@ impl Cluster {
         let body = tokio::time::timeout(Duration::from_secs(1), response.text())
             .await
             .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        (status, body)
+            .and_then(Result::ok);
+        let whole = body.is_some();
+        (status, body.unwrap_or_default(), whole)
     }
 
     /// `WebSocketUpgrade` rejects a request that isn't a real handshake
@@ -2060,6 +2095,7 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
     // with what the row's own caller is told.
     let mut scoped_reads = 0usize;
     let mut reader_sees_marker: Vec<String> = Vec::new();
+    let mut streamed = vec![false; STREAMS.len()];
     let mut observed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut strange: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut refusals: BTreeMap<(String, u16), Vec<String>> = BTreeMap::new();
@@ -2120,7 +2156,8 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
                         }
                     }
             });
-            let (status, body) = cluster.send(&call, &cluster.credentials[&kind]).await;
+            let (status, body, whole) =
+                cluster.send_whole(&call, &cluster.credentials[&kind]).await;
             let after = cluster.snapshot().await;
             *ran.entry(kind).or_default() += 1;
             let allowed: &[&str] = match expected {
@@ -2207,9 +2244,22 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
             }
             // A read must not carry another namespace's things.
             if expected == Expectation::Answers {
+                let stream = STREAMS
+                    .iter()
+                    .position(|(method, path)| *method == route.method && *path == route.path);
+                match (whole, stream) {
+                    (false, Some(index)) => streamed[index] = true,
+                    (false, None) => failures.push(format!(
+                        "{} as {kind:?}: the answer ({status}) didn't end, so it can't be read for the marker; is it a stream?",
+                        row(route)
+                    )),
+                    (true, _) => {}
+                }
                 let carries = body.contains(MARKER);
                 match kind {
-                    CallerKind::ReadOnly if carries => reader_sees_marker.push(row(route)),
+                    CallerKind::ReadOnly if carries && whole && status.is_success() => {
+                        reader_sees_marker.push(row(route))
+                    }
                     CallerKind::OtherNamespace | CallerKind::WorkloadScoped => {
                         scoped_reads += 1;
                         if carries {
@@ -2445,11 +2495,56 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
             "SCOPED_READS names {method:?} {path}, which isn't a row any token may read"
         );
     }
-    assert!(
-        reader_sees_marker.len() >= 10,
-        "an unscoped reader saw the marker on only {} rows: the seeding is off",
-        reader_sees_marker.len()
-    );
+    // A row is only shown to filter where there was something to filter:
+    // the unscoped reader's answer succeeded and carried the marker.
+    for (method, path, scoped) in SCOPED_READS {
+        let seen = reader_sees_marker
+            .iter()
+            .any(|seen| *seen == format!("{} {path}", format!("{method:?}").to_uppercase()));
+        match scoped {
+            Scoped::Filters if !seen => failures.push(format!(
+                "{method:?} {path} is Filters, but the unscoped reader's answer carried no marker: it is NotSeeded"
+            )),
+            Scoped::NotSeeded(_) if seen => failures.push(format!(
+                "{method:?} {path} is NotSeeded, but the unscoped reader's answer carries the marker: it filters or refuses"
+            )),
+            _ => {}
+        }
+    }
+    for (index, (method, path)) in STREAMS.iter().enumerate() {
+        assert!(
+            in_matrix(*method, path),
+            "STREAMS names {method:?} {path}, which the matrix doesn't have"
+        );
+        assert!(
+            streamed[index],
+            "{method:?} {path} is in STREAMS and its answer ended"
+        );
+    }
+    for (method, path, issue) in PARTLY_SEEDED {
+        assert!(
+            scoped_read_of(*method, path) == Some(Scoped::Filters) && is_issue(issue),
+            "PARTLY_SEEDED names {method:?} {path}, which isn't a Filters row, or gives no issue"
+        );
+    }
+    // A known gap always names its issue.
+    for reason in EXCEPTIONS
+        .iter()
+        .map(|(_, _, _, reason)| reason)
+        .chain(NODE_FAULT_EXCEPTIONS.iter().map(|(_, reason)| reason))
+    {
+        if let ExceptionReason::KnownGap(issue) = reason {
+            assert!(is_issue(issue), "KnownGap({issue:?}) names no issue");
+        }
+    }
+    for (method, path, scoped) in SCOPED_READS {
+        if let Scoped::NotSeeded(issue) = scoped {
+            assert!(
+                issue.is_empty() || is_issue(issue),
+                "{method:?} {path}: NotSeeded({issue:?}) is neither empty nor an issue"
+            );
+        }
+    }
     for (method, path, _) in PUBLIC_ROWS {
         assert!(
             ROUTE_MATRIX.iter().any(|route| route.method == *method
@@ -2482,8 +2577,13 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
         "promise 9: answered reads by a scoped token checked for `default`'s marker {scoped_reads}"
     );
     println!(
-        "promise 9:   rows where an unscoped reader's answer carries the marker {}",
+        "promise 9:   rows where the unscoped reader's answer carries the marker {}",
         reader_sees_marker.len()
+    );
+    println!(
+        "promise 9:   Filters rows with an unseeded part (PARTLY_SEEDED) {}; streams {}",
+        PARTLY_SEEDED.len(),
+        STREAMS.len()
     );
     let entries = |wanted: fn(&Scoped) -> bool| {
         SCOPED_READS

@@ -1274,13 +1274,20 @@ one entry for every row any token may read, saying what a token scoped
 elsewhere gets:
 
 - `Refuses`: a 403, with an access check's text.
-- `Filters`: an answer that must not carry the marker.
+- `Filters`: an answer that must not carry the marker, on a row where the
+  unscoped reader's answer to the same request succeeds and does carry it.
+  Without that control there was nothing to filter, and the row is
+  `NotSeeded`. `PARTLY_SEEDED` names a `Filters` row with a part the harness
+  doesn't seed, and the issue for that part.
 - `NotTenantData(reason)`: the row shows every caller the same, because what
   it shows belongs to no tenant. The answer must not carry the marker either.
 - `NotSeeded`: nothing is known from this test. The harness seeds nothing the
   row would show, so the marker check is idle there. Where an issue covers
   the row, the entry carries its number. Seeding the row is the way to turn
   it into `Filters`.
+
+An answer that doesn't end within a second fails, unless the row is in
+`STREAMS`: a body that wasn't read whole can't be called clean.
 
 Both scoped callers are held to it. A row with no entry fails, which is how a
 new read is made to choose.
@@ -1330,9 +1337,10 @@ cargo nextest run --lib -E 'test(refusal_tests)' --success-output immediate
   as a lower role on a row any token may read. With `combinations run` it
   adds up to routes times caller kinds.
 - `answered reads by a scoped token checked` counts the marker checks, with
-  the rows where an unscoped reader does see the marker, which is what shows
-  the check has something to find, and the `SCOPED_READS` entries of each
-  kind, with "not tenant data" and "not seeded (check idle)" counted apart.
+  the rows where the unscoped reader's answer carries the marker, and the
+  `SCOPED_READS` entries of each kind, with "not tenant data" and "not seeded
+  (check idle)" counted apart. Filtering is shown on the `Filters` rows and
+  nowhere else.
 - `rows whose own caller stops at a wrong caller's status` lists the rows
   where the two answers had to be compared.
 - `public rows called by a stranger` counts `PUBLIC_ROWS`.
