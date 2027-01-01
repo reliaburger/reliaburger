@@ -1434,7 +1434,7 @@ async fn decommission_rejects_existing_connections_and_requires_fresh_enrolment(
             .is_ok()
     );
     let issued_serial = match council
-        .write(RaftRequest::ConsumeJoinTokenForIssue {
+        .write(RaftRequest::ConsumeJoinToken {
             token_hash: token.token_hash,
         })
         .await

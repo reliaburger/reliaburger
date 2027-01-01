@@ -1200,7 +1200,7 @@ pub(super) async fn join_token_revoke_handler(
     let hashes = crate::sesame::join::join_tokens_to_revoke(&security, &req.node_id);
     for token_hash in &hashes {
         if let Err(e) = council
-            .write(crate::council::RaftRequest::ConsumeJoinToken {
+            .write(crate::council::RaftRequest::RevokeJoinToken {
                 token_hash: *token_hash,
             })
             .await

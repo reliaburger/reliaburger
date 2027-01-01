@@ -61,7 +61,7 @@ async fn issue_join_bundle(
     // Raft entry (PKI5). Two racing joiners with the same token: exactly one
     // gets a serial here; the loser is refused, so a token issues one cert.
     let serial = match council
-        .write(crate::council::RaftRequest::ConsumeJoinTokenForIssue { token_hash })
+        .write(crate::council::RaftRequest::ConsumeJoinToken { token_hash })
         .await
         .map_err(|e| security_error(format!("failed to consume join token: {e}")))?
     {

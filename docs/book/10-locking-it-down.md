@@ -552,7 +552,7 @@ pub struct DesiredState {
 Six new `RaftRequest` variants handle security state mutations:
 
 - `SecurityStateInit` -- initial bootstrap from the JSON file
-- `CreateJoinToken` / `ConsumeJoinToken` -- join token lifecycle
+- `CreateJoinToken` / `ConsumeJoinToken` -- join token lifecycle (this first `ConsumeJoinToken` only marked a token used; it's `RevokeJoinToken` today, and the name now belongs to the join's atomic entry from [chapter 4](04-trust-no-one.md#one-token-one-certificate))
 - `CreateApiToken` / `RevokeApiToken` -- API token management
 - `AllocateSerial` -- monotonically incrementing certificate serial counter
 
@@ -1637,7 +1637,7 @@ When a new node runs `relish join --token <token> <addr>`, the join handler on t
 
 1. Agent reads SecurityState from the council
 2. Calls `sesame::join::validate_and_issue()` — checks the token hash, verifies it's not expired or consumed, issues a node certificate signed by the Node CA
-3. Writes `ConsumeJoinToken` to Raft to mark the token as used (preventing replay)
+3. Writes the first `ConsumeJoinToken` (today's `RevokeJoinToken`) to Raft to mark the token as used (preventing replay)
 4. Returns the new node's certificate and CA chain
 
 This closes the loop from Phase 4's PKI infrastructure — join tokens now actually work end-to-end.
@@ -2008,7 +2008,7 @@ The same reasoning is why finalise carries `now_unix_ms`. The plan wrote it as `
 
 Finalise drops the retiring CA, so it has to know that nothing still chains to it. For secrets we recorded the sealing generation at write time, because that's the only moment it's knowable. The Node CA has the same problem with the same answer.
 
-Every node leaf gets its serial from a Raft entry, `ConsumeJoinTokenForIssue` on join or `AllocateNodeSerial` on renewal. So applying either now records the node's latest leaf:
+Every node leaf gets its serial from a Raft entry, `ConsumeJoinToken` on join or `AllocateNodeSerial` on renewal. So applying either now records the node's latest leaf:
 
 ```rust
 pub struct NodeLeafRecord {
@@ -2412,7 +2412,7 @@ Every security check in this chapter starts the same way: read `SecurityState` o
 For most readers that's fine, and saying so precisely is the useful part:
 
 - The CRL refresh ticker is advisory by construction. It copies the list every five seconds, so it's *already* up to five seconds stale by design. A replication round doesn't change the character of that.
-- The join-token pre-check is a fast-fail. The decision that counts is `ConsumeJoinTokenForIssue`, a Raft write, and a write is linearizable whether you like it or not — it either commits through a quorum or it doesn't. A stale pre-check can only wave through a request that the commit then refuses.
+- The join-token pre-check is a fast-fail. The decision that counts is `ConsumeJoinToken`, a Raft write, and a write is linearizable whether you like it or not — it either commits through a quorum or it doesn't. A stale pre-check can only wave through a request that the commit then refuses.
 
 Signing a workload certificate is different. That read *is* the decision: it pulls the CA material and the revocation list, and what comes out the other side is a valid certificate. A deposed leader serving it from stale local state mints credentials against a CA the cluster has moved past. So that path uses a different accessor:
 

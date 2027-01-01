@@ -1897,7 +1897,7 @@ impl StateMachineInner {
                     tokens.drain(0..overflow);
                 }
             }
-            RaftRequest::ConsumeJoinToken { token_hash } => {
+            RaftRequest::RevokeJoinToken { token_hash } => {
                 if let Some(jt) = self
                     .state
                     .security_state
@@ -1908,7 +1908,7 @@ impl StateMachineInner {
                     jt.consumed = true;
                 }
             }
-            RaftRequest::ConsumeJoinTokenForIssue { token_hash } => {
+            RaftRequest::ConsumeJoinToken { token_hash } => {
                 // Atomic consume + serial allocation (PKI5). Because the whole
                 // log applies serially on every node, exactly one entry for a
                 // given token finds it unconsumed; every racer and retry after
@@ -9005,7 +9005,7 @@ mod tests {
                 consumed: false,
                 attestation_mode: crate::sesame::types::AttestationMode::None,
             });
-        inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [9; 32],
         });
         assert_eq!(
@@ -9920,7 +9920,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_consume_join_token() {
+    fn apply_revoke_join_token() {
         let mut inner = StateMachineInner::default();
         let jt = crate::sesame::types::JoinToken {
             token_hash: [0xAB; 32],
@@ -9930,7 +9930,7 @@ mod tests {
             node_id: "node-02".to_string(),
         };
         inner.apply_request(&RaftRequest::CreateJoinToken(jt));
-        inner.apply_request(&RaftRequest::ConsumeJoinToken {
+        inner.apply_request(&RaftRequest::RevokeJoinToken {
             token_hash: [0xAB; 32],
         });
         assert!(inner.state.security_state.join_tokens[0].consumed);
@@ -9949,7 +9949,7 @@ mod tests {
             node_id: "node-02".to_string(),
         };
         inner.apply_request(&RaftRequest::CreateJoinToken(token(0xAA)));
-        inner.apply_request(&RaftRequest::ConsumeJoinToken {
+        inner.apply_request(&RaftRequest::RevokeJoinToken {
             token_hash: [0xAA; 32],
         });
         // A second create prunes the consumed one and keeps the new one.
@@ -9986,7 +9986,7 @@ mod tests {
             },
         ));
         assert!(matches!(
-            inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+            inner.apply_request(&RaftRequest::ConsumeJoinToken {
                 token_hash: [0xAB; 32],
             }),
             Some(CouncilResponse::Refused { .. })
@@ -9998,8 +9998,66 @@ mod tests {
         assert_eq!(inner.state.security_state.next_serial, 1 << 62);
     }
 
+    /// The two join-token kinds, by the names the log holds (#3403).
+    /// `RevokeJoinToken` only marks a token consumed. `ConsumeJoinToken` is
+    /// the join: it refuses a missing or used token, and allocates the
+    /// certificate's serial.
     #[test]
-    fn consume_join_token_for_issue_is_atomic_and_single_use() {
+    fn revoking_a_join_token_marks_it_and_consuming_one_allocates_its_serial() {
+        let entry = |kind: &str, hash: u8| -> RaftRequest {
+            let token_hash = [hash; 32];
+            serde_json::from_value(serde_json::json!({kind: {"token_hash": token_hash}})).unwrap()
+        };
+        let mut inner = StateMachineInner::default();
+        inner.state.security_state.next_serial = 7;
+
+        // A token that isn't there: the join is refused, a revoke has
+        // nothing to mark.
+        assert_eq!(
+            inner.apply_request(&entry("ConsumeJoinToken", 1)),
+            Some(CouncilResponse::Refused {
+                reason: "join token not found".into()
+            })
+        );
+        assert!(inner.apply_request(&entry("RevokeJoinToken", 1)).is_none());
+
+        inner.apply_request(&RaftRequest::CreateJoinToken(join_token_for("node-02", 1)));
+        inner.apply_request(&RaftRequest::CreateJoinToken(join_token_for("node-03", 2)));
+        let consumed = |inner: &StateMachineInner, hash: u8| {
+            inner
+                .state
+                .security_state
+                .join_tokens
+                .iter()
+                .find(|token| token.token_hash == [hash; 32])
+                .unwrap()
+                .consumed
+        };
+
+        // Revoking marks the token and allocates nothing.
+        assert!(inner.apply_request(&entry("RevokeJoinToken", 1)).is_none());
+        assert!(consumed(&inner, 1));
+        assert_eq!(inner.state.security_state.next_serial, 7);
+        // A revoked token can't join.
+        assert_eq!(
+            inner.apply_request(&entry("ConsumeJoinToken", 1)),
+            Some(CouncilResponse::Refused {
+                reason: "join token already consumed".into()
+            })
+        );
+        assert_eq!(inner.state.security_state.next_serial, 7);
+
+        // The join consumes its token and takes the next serial.
+        assert_eq!(
+            inner.apply_request(&entry("ConsumeJoinToken", 2)),
+            Some(CouncilResponse::JoinTokenConsumed { serial: 7 })
+        );
+        assert!(consumed(&inner, 2));
+        assert_eq!(inner.state.security_state.next_serial, 8);
+    }
+
+    #[test]
+    fn consume_join_token_is_atomic_and_single_use() {
         // PKI5: one atomic entry consumes the token and allocates a serial.
         // A second application of the same entry (a racer / retry) is refused,
         // so a token can only ever mint one serial.
@@ -10014,7 +10072,7 @@ mod tests {
         };
         inner.apply_request(&RaftRequest::CreateJoinToken(jt));
 
-        let first = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let first = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0xCD; 32],
         });
         assert_eq!(
@@ -10026,7 +10084,7 @@ mod tests {
 
         // A second (racing) application finds it consumed → Refused, and the
         // serial counter does not advance again.
-        let second = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let second = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0xCD; 32],
         });
         assert!(matches!(second, Some(CouncilResponse::Refused { .. })));
@@ -10076,7 +10134,7 @@ mod tests {
     /// Two tokens minted before either node joined: whichever consumes
     /// second is refused, and spends neither its token nor a serial.
     #[test]
-    fn consume_join_token_for_issue_refuses_a_node_whose_raft_id_is_taken() {
+    fn consume_join_token_refuses_a_node_whose_raft_id_is_taken() {
         let mut inner = StateMachineInner::default();
         inner.state.security_state.next_serial = 7;
         inner.apply_request(&RaftRequest::CreateJoinToken(join_token_for(
@@ -10089,7 +10147,7 @@ mod tests {
             3,
         );
 
-        let resp = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let resp = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0xCE; 32],
         });
 
@@ -10154,9 +10212,9 @@ mod tests {
     }
 
     #[test]
-    fn consume_join_token_for_issue_refuses_an_unknown_token() {
+    fn consume_join_token_refuses_an_unknown_token() {
         let mut inner = StateMachineInner::default();
-        let resp = inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+        let resp = inner.apply_request(&RaftRequest::ConsumeJoinToken {
             token_hash: [0x11; 32],
         });
         assert!(matches!(resp, Some(CouncilResponse::Refused { .. })));
@@ -14543,7 +14601,7 @@ mod tests {
         });
         for request in [
             RaftRequest::CreateJoinToken(token.clone()),
-            RaftRequest::ConsumeJoinTokenForIssue {
+            RaftRequest::ConsumeJoinToken {
                 token_hash: token.token_hash,
             },
             RaftRequest::AllocateNodeSerial {
@@ -14568,7 +14626,7 @@ mod tests {
                 .is_none()
         );
         assert!(matches!(
-            inner.apply_request(&RaftRequest::ConsumeJoinTokenForIssue {
+            inner.apply_request(&RaftRequest::ConsumeJoinToken {
                 token_hash: fresh.token_hash
             }),
             Some(CouncilResponse::JoinTokenConsumed { .. })

@@ -58,7 +58,7 @@ fn bootstrap_security_state() -> (SecurityState, String, [u8; 32]) {
 
 /// Issue a node certificate the way the agent handler does: pre-check the
 /// token, mark it consumed and allocate a serial atomically (mirroring the
-/// Raft `ConsumeJoinTokenForIssue` step), then sign the joiner's CSR.
+/// Raft `ConsumeJoinToken` step), then sign the joiner's CSR.
 fn issue_for(
     state: &mut SecurityState,
     token: &str,

@@ -189,8 +189,12 @@ pub enum RaftRequest {
     SecurityStateInit(Box<SecurityState>),
     /// Add a new join token to the security state.
     CreateJoinToken(crate::sesame::types::JoinToken),
-    /// Mark a join token as consumed (identified by hash).
-    ConsumeJoinToken { token_hash: [u8; 32] },
+    /// Revoke a join token, identified by hash: mark it consumed, so no
+    /// node can join with it. It allocates nothing, and a token that isn't
+    /// there changes nothing. `POST /v1/join-token/revoke` writes one for
+    /// each of a node's unused tokens. The join itself is
+    /// [`RaftRequest::ConsumeJoinToken`].
+    RevokeJoinToken { token_hash: [u8; 32] },
     /// Add a new API token.
     CreateApiToken(crate::sesame::types::ApiToken),
     /// Revoke (remove) an API token by name.
@@ -258,15 +262,17 @@ pub enum RaftRequest {
     },
     /// Remove a named permission grant.
     PermissionDelete { name: String },
-    /// Atomically consume a join token and allocate a certificate serial in
-    /// one committed entry (PKI5). Marking the token consumed and allocating
+    /// A node's join: atomically consume its join token and allocate a
+    /// certificate serial in one committed entry (PKI5). Refused for a token
+    /// that isn't there, is already consumed or revoked, or names a retired
+    /// node. Marking the token consumed and allocating
     /// the serial were two separate Raft writes, so two racing joiners
     /// presenting the same token could each pass the consumed check before
     /// either write landed and double-issue. Applied against the replicated
     /// log, exactly one of the racers gets `JoinTokenConsumed`; the other,
     /// and every retry, gets `Refused`. The issuer signs only after this
     /// commit returns a serial.
-    ConsumeJoinTokenForIssue { token_hash: [u8; 32] },
+    ConsumeJoinToken { token_hash: [u8; 32] },
     /// Publish the cluster-wide service endpoint catalogue (12b.4). The
     /// leader rebuilds it from every node's health reports, so every node's
     /// DNS and ingress can resolve services whose backends live on other
@@ -870,7 +876,7 @@ pub enum CouncilResponse {
     Refused { reason: String },
     /// A `BuildRegister` entry was applied; carries the assigned build id.
     BuildRegistered { build_id: u64 },
-    /// A `ConsumeJoinTokenForIssue` entry was applied and this proposer won
+    /// A `ConsumeJoinToken` entry was applied and this proposer won
     /// the token: it carries the serial allocated for the node certificate
     /// (PKI5). A racer that finds the token already consumed gets `Refused`.
     JoinTokenConsumed { serial: u64 },
@@ -1956,7 +1962,7 @@ mod tests {
                 attestation_mode: crate::sesame::types::AttestationMode::None,
                 node_id: "node-02".to_string(),
             }),
-            RaftRequest::ConsumeJoinToken {
+            RaftRequest::RevokeJoinToken {
                 token_hash: [0xAB; 32],
             },
             RaftRequest::CreateApiToken(crate::sesame::types::ApiToken {
@@ -2383,6 +2389,20 @@ mod tests {
             "operation_id": "op-1",
             "now_epoch_secs": 120,
         }});
+        assert!(decode(old).is_err());
+    }
+
+    /// The two join-token kinds are named for what they do; the old name of
+    /// the join's own entry is gone.
+    #[test]
+    fn the_join_token_kinds_are_revoke_and_consume() {
+        let token_hash = [0xAB_u8; 32];
+        for kind in ["RevokeJoinToken", "ConsumeJoinToken"] {
+            let entry = serde_json::json!({kind: {"token_hash": token_hash}});
+            let request = decode(entry.clone()).unwrap_or_else(|error| panic!("{kind}: {error}"));
+            assert_eq!(serde_json::to_value(&request).unwrap(), entry);
+        }
+        let old = serde_json::json!({"ConsumeJoinTokenForIssue": {"token_hash": token_hash}});
         assert!(decode(old).is_err());
     }
 
