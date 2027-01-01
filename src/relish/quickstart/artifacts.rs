@@ -215,6 +215,9 @@ impl GuestImageMetadata {
         pin: &GuestImage,
         release_keys: &[PublicKey],
     ) -> Result<BuiltGuestImage> {
+        // Equality is right here, unlike the release metadata and the OS
+        // channel: the next check wants this binary's own version, so
+        // another release's file is refused whatever number it carries.
         if self.schema != 1 {
             bail!("unsupported guest image metadata schema {}", self.schema);
         }

@@ -2667,10 +2667,12 @@ or a literal; calls to `require_current`; a `strip_prefix` of
 - a file has fewer checks than its row says, or none: lower the count or
   remove the row.
 
-Each row says whom the check concerns. The ones on the pair, on a number a
-peer wrote and on replicated state have to be gone before 1.0.0;
-`the_checks_that_must_go_before_1_0_are_counted` pins how many are left, so
-the number only goes down.
+Each row says whom the check concerns. The ones on the pair have to be gone
+before 1.0.0; `the_checks_that_must_go_before_1_0_are_counted` pins how many
+are left, so the number only goes down. The list once had two more kinds
+that had to go, a number of its own that a peer wrote and one in replicated
+state. Both are gone, and so are their cases in `Concerns`: a new check of
+either kind should be removed, not listed.
 
 A check that's gone for good was replaced by one of two things. A number
 both sides must write the same way goes through `level`. A number on
@@ -2678,7 +2680,9 @@ something an older binary reads and a newer one writes (an API answer, a
 file the release tooling publishes) becomes a floor: `schema <
 OLDEST_READABLE_...`, and anything at or above it that decodes is read.
 That's how the capability report, `os-channel.json` and the quickstart's
-release metadata left the list. The scanner doesn't count `<`.
+release metadata left the list. The scanner doesn't count `<`. A floor
+keeps nobody out from above: a file an older reader must not act on is
+published under a new name.
 
 The state machine must never compare a number in an entry with one
 compiled into the binary: two releases would apply the same log

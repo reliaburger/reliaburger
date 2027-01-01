@@ -78,6 +78,11 @@ impl fmt::Display for OsVersion {
 
 /// The oldest `os-channel.json` this binary reads. There has only ever
 /// been schema 1, so anything below it is no channel file we wrote.
+///
+/// There's no newest. Every node from 1.0 on reads whatever a later release
+/// publishes under this file's name, so raising `schema` keeps no old node
+/// out. A release whose channel an older node must not act on publishes it
+/// under a new file name, which the old one never asks for.
 const OLDEST_READABLE_CHANNEL_SCHEMA: u32 = 1;
 
 /// One architecture's entry in the channel: its GitHub release, the

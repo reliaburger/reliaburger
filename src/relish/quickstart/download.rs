@@ -13,13 +13,19 @@ use tokio::io::AsyncWriteExt;
 use super::progress::Step;
 use crate::upgrade::metadata::ReleaseMetadata;
 
+/// The oldest release metadata this `relish` reads. There has only ever
+/// been schema 1.
+///
+/// There's no newest. Every `relish` from 1.0 on reads whatever a later
+/// release publishes under this file's name, so raising `schema` keeps no
+/// old `relish` out. A release whose metadata an older `relish` must not
+/// act on publishes it under a new file name, which the old one never
+/// asks for.
+const OLDEST_READABLE_METADATA_SCHEMA: u32 = 1;
+
 /// Attempts in a row that may fail without receiving a new byte before a
 /// download gives up. Any attempt that gets further than the last one
 /// refills the budget, so a flaky but working link always finishes.
-/// The oldest release metadata this `relish` reads. There has only ever
-/// been schema 1.
-const OLDEST_READABLE_METADATA_SCHEMA: u32 = 1;
-
 const ATTEMPTS: u32 = 10;
 
 /// Wait before the first retry; it doubles with each fruitless attempt.
