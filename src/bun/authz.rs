@@ -405,7 +405,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     ),
     // Fault injection. The body (or the query, or the fault an id names)
     // says which service a fault targets; a node fault names none, so it
-    // needs `fault` across the whole cluster. The list is scope-filtered.
+    // needs `fault` across the whole cluster, and the handler refuses a
+    // scoped token one. The list is scope-filtered.
     gated(Post, "/v1/fault", Deployer, Body(FAULT)),
     gated(Delete, "/v1/fault", Deployer, Body(FAULT)),
     route(Get, "/v1/fault", AnyToken),

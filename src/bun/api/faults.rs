@@ -171,6 +171,13 @@ pub(super) async fn fault_inject_handler(
         let Some(auth) = auth.as_deref() else {
             return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
         };
+        // A node fault acts on every tenant the node runs, so a token
+        // scoped to some apps or namespaces is refused. Checked here, after
+        // the console's and an agent grant's elevation above, which leave
+        // their scope as it was.
+        if let Err(response) = crate::sesame::auth::require_unscoped(Some(auth)) {
+            return response;
+        }
         // A node fault targets no app, so under a `[permission]` block only
         // a cluster-wide `fault` grant covers it (D5).
         if let Err(response) =

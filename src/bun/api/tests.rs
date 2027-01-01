@@ -1009,6 +1009,99 @@ async fn admin_with_node_grant_and_acknowledgement_needs_cluster_evidence() {
     shutdown.cancel();
 }
 
+/// A token scoped to some apps or namespaces carries `scope`.
+fn a_scoped_token(
+    role: crate::sesame::types::ApiRole,
+    scope: crate::sesame::types::TokenScope,
+) -> (crate::sesame::types::ApiToken, String) {
+    let created = crate::sesame::token::create_token("scoped", role, scope, None).unwrap();
+    (created.token, created.plaintext)
+}
+
+/// A node fault acts on every tenant the node runs, so an Admin token
+/// scoped to some namespaces or apps is refused it, whatever the server's
+/// grant and the acknowledgement say. The refusal names the scope.
+#[tokio::test]
+async fn scoped_admin_is_refused_every_node_fault() {
+    let scopes = [
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        crate::sesame::types::TokenScope {
+            apps: Some(vec!["web".to_string()]),
+            namespaces: None,
+        },
+    ];
+    for scope in scopes {
+        for (capabilities, body) in [
+            (node_fault_static_capabilities(), node_kill_body(true)),
+            (
+                node_fault_static_capabilities(),
+                council_partition_body(true),
+            ),
+            (
+                node_pressure_static_capabilities(),
+                node_pressure_body(true),
+            ),
+        ] {
+            let (token, plaintext) =
+                a_scoped_token(crate::sesame::types::ApiRole::Admin, scope.clone());
+            let (app, shutdown) = setup_with_auth_readiness_and_leases(
+                vec![token],
+                None,
+                crate::bun::readiness::ReadinessTracker::new(),
+                capabilities,
+                None,
+            )
+            .await;
+
+            let (status, answer) =
+                post_authenticated(app, "/v1/fault", &plaintext, &body, None).await;
+            let answer = String::from_utf8_lossy(&answer);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{scope:?} {body}: {answer}");
+            assert!(
+                answer.contains("scoped tokens"),
+                "{scope:?} {body}: {answer}"
+            );
+            shutdown.cancel();
+        }
+    }
+}
+
+/// The scope check changes nothing for an unscoped Admin: each node fault
+/// still passes authorisation and stops where it did before, at this unit
+/// router's missing council evidence.
+#[tokio::test]
+async fn unscoped_admin_still_passes_node_fault_authorisation() {
+    for (capabilities, body) in [
+        (node_fault_static_capabilities(), node_kill_body(true)),
+        (
+            node_pressure_static_capabilities(),
+            node_pressure_body(true),
+        ),
+    ] {
+        let (token, plaintext) = a_user_token(crate::sesame::types::ApiRole::Admin);
+        let (app, shutdown) = setup_with_auth_readiness_and_leases(
+            vec![token],
+            None,
+            crate::bun::readiness::ReadinessTracker::new(),
+            capabilities,
+            None,
+        )
+        .await;
+
+        let (status, answer) = post_authenticated(app, "/v1/fault", &plaintext, &body, None).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        shutdown.cancel();
+    }
+}
+
 #[tokio::test]
 async fn node_pressure_uses_capacity_permission_and_explicit_acknowledgement() {
     let (deployer, deployer_plaintext) = a_user_token(crate::sesame::types::ApiRole::Deployer);

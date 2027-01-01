@@ -244,7 +244,9 @@ scope; a scoped token can't push or pull a bare name like `api` at all (see
 `images-and-volumes`). Some
 operations need cluster-wide authority, so only an *unscoped* admin can manage
 tokens and join tokens, rotate secrets, sign images, decommission nodes, clear
-every fault, or apply `[namespace]` and `[permission]` declarations. A
+every fault, inject a node fault, copy or export a node's logs
+(`relish logs-export`), or apply `[namespace]` and `[permission]`
+declarations. A
 `deployer` scoped to one namespace is what a controller runs with
 (`writing-a-controller`). It can't take an ingress host that another
 namespace's app serves (see `networking`), and it clears faults by naming a
