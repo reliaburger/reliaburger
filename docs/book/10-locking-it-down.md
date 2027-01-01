@@ -1268,6 +1268,8 @@ The node table's per-node app counts go through the same filter, so a count can'
 
 **Clearing every fault.** `DELETE /v1/fault?service=web` with no namespace clears `web`'s faults in every namespace, and it already refused a scoped token. `DELETE /v1/fault` with no `service` at all clears every workload fault in every namespace, which is wider, and it didn't. The `match` on the query had a `None => None` arm with no check in it. It now calls `require_unscoped`, as its narrower neighbour does, and the manual's line about only an unscoped admin clearing every fault is finally true. A scoped Deployer clears its own faults by naming a service and a namespace it may touch.
 
+**Node faults and log exports.** Two writes had the same shape as the clear: an Admin-only route that names no app, whose handler checked the role and the `[permission]` block and stopped there. `POST /v1/fault` with a node fault (`node-kill`, `node-drain`, `node-pressure`, a council partition) acts on every tenant the node runs, and `POST /v1/logs/export` ships every tenant's logs to a destination the caller picks. An Admin token scoped to `team-a` got an export of another namespace's log file, and for a node fault it passed every access check and stopped at the safety check behind them, in a one-node test. Each now calls `require_unscoped`, the export through the `authorize_log_archive` helper its two neighbours already used. Have you noticed what the three stories share? `enforce_cluster_permission` sounds as if it covers "cluster-wide", and it only reads the `[permission]` block. A scope is a separate question, and a cluster-wide route has to ask both.
+
 **Ingress hosts.** Wrapper keeps one list of routes per host and picks the longest matching path prefix, then the path, then the app name. That's what lets `shop/web` serve `/` and `shop/api` serve `/api` on the same host. It also meant nothing asked who owned a host. A Deployer scoped to `dev` could apply `dev/aaa` on `shop.example.com` at `/login`, and every node would send `shop`'s login requests to it. A longer prefix wins outright.
 
 Checking the exact host and path wouldn't help, because a longer prefix is a different path. So the rule is about the host: on the leader's apply path, a scoped token may put an app on a host only if every app already serving it is inside the token's scope. An app that already serves the host keeps it through later applies. Without that, an admin who shared a host between two namespaces would leave both tenants unable to redeploy their own apps. Unscoped tokens skip the check, since they could change any of those apps directly. `authorize_ingress_hosts` is a plain function over the manifest and the desired state, which makes it easy to read:
@@ -1305,6 +1307,74 @@ let api_token = mint(&crate::sesame::types::WorkloadJwtClaims {
 `..claims` is the struct update syntax from chapter 1, here taking every field but `aud` from an existing value rather than from `Default`. It moves `claims`, which is fine: it's the last use. Bun writes the second token as `api-token`, beside `token`, and `WorkloadJwtVerifier` builds its constraints with `JwtConstraints::for_api`, which expects `reliaburger-api:CLUSTER`. Neither token passes for the other. We considered requiring the workload's mTLS certificate alongside the JWT instead. That would need the API listener to trust the Workload CA for client certificates, a much bigger change than a second string in `aud`.
 
 One Rust detail in the minting: the two tokens exist only when the cluster has an OIDC key, so the code builds an `Option<(String, String)>` and splits it with `Option::unzip` into the `Option<String>` pair the result struct wants. Without OIDC both are `None`, and both files are written empty, as `token` always was.
+
+### Four reads that answered everyone
+
+We'd fixed `/v1/status`, the dashboard and the fault list, each time with the same closure, and each time we said the lesson was "a route that names no app needs a filter". Then a review before 0.4.3 listed the `AnyToken` routes whose handlers took no `AuthContext`, or took one and only checked the role. Four status reads were on it. A workload's own JWT is a read-only context scoped to its app (`workload_context`), so "any token" here included every container in the cluster.
+
+The rule we settled on has two halves. Filter where a sibling filters, and leave out what can't be filtered. And do both on the node that authenticated the caller, never on a view fetched with the node's own service token: the peer that answers a service token can't know who asked.
+
+**Moves.** `GET /v1/moves` took no caller at all. `scope_moves` keeps the records whose app `authorize_scoped` allows, and that's nearly the whole fix:
+
+```rust
+moves.retain(|record| {
+    let app = &record.replica.app;
+    crate::sesame::auth::authorize_scoped(auth, &app.name, &app.namespace).is_ok()
+});
+for record in &mut moves {
+    if record.mode == crate::moves::MoveMode::Restore {
+        record.restore = None;
+        record.reason = None;
+    }
+}
+```
+
+`for record in &mut moves` borrows each element mutably in turn, so the loop edits the vector in place; in Go you'd index (`moves[i].Restore = nil`), because ranging gives you copies. The second half is the part that needed a decision per field. What does a sibling show a scoped caller about its own app? `GET /v1/status` shows the nodes its instances run on and `GET /v1/fault` shows who injected a fault, so a move's nodes, its volumes' mount paths and `requested_by` stay. A restore's source is different: the object store's URL and the archive keys describe the cluster's backup store, which holds every tenant's archives. `restore` is an `Option`, so we set it to `None` and the record's type doesn't change. Its `reason` goes too, because it's free text a node wrote and can quote the store. The record still says `mode: restore`. That's the moves list and nothing more: the restore's events were written with the store's URL in their message, and `/v1/events` shows a scoped caller its own apps' events, so the URL is still there to read. Stored free text doesn't take a filter, and rewording the event is its own change.
+
+**Diagnostics.** `GET /v1/diagnostics` is mostly about the node: its disks, its certificate, its backup loop. Two lists in it are about tenants, each instance's CPU throttling and latency histogram, and they went to every caller. `relish wtf` reaches this route on other nodes through the node relay, so we checked which credential the relay forwards. It's the caller's own (`copy_forwarded_auth`), which means the node that answers knows who asked, and the filter can live in the handler:
+
+```rust
+fn scope_instance_evidence<T>(
+    mut source: DiagnosticSource<Vec<T>>,
+    visible: impl Fn(&T) -> bool,
+) -> DiagnosticSource<Vec<T>> {
+    if let DiagnosticSource::Available { value, .. } | DiagnosticSource::Degraded { value, .. } =
+        &mut source
+    {
+        value.retain(visible);
+    }
+    source
+}
+```
+
+It's generic over `T` because the two lists hold different structs, and the caller passes a closure that knows where each keeps its app and namespace. `impl Fn(&T) -> bool` in argument position means "any type that can be called like this", decided at compile time; it's how Rust spells a callback without a function pointer. The `|` in the `if let` is an or-pattern: both variants carry a `value`, and one arm binds it for either. A source that couldn't be read keeps saying so to everyone.
+
+**GitOps.** `GET /v1/gitops` did check the role, and the matrix comment beside it said why that was enough: "anyone may read the status (it never carries credentials)". True, and beside the point. The answer carried the repository's URL, the name of every permission and policy GitOps owns, and the sync's history with its commit messages and per-file errors.
+
+The structured part filters like everything else: `owned.apps` through `authorize_scoped`, `owned.namespaces` down to the ones the token's scope names. The free text doesn't. One repository holds every tenant's files, so a commit message or an error such as `team-b/billing.toml: unknown field` can name anyone, and we're not going to parse prose to find out. Could we have kept the messages that mention only the caller's apps? Only by guessing, and a filter that guesses is a leak with extra steps. So a scoped caller gets the sync's numbers (phase, times, failures in a row, change counts) and none of its words. "Anyone may read the status" is still true, for a narrower meaning of status.
+
+The same sync state had two more ways out, and a fix that closed one of three would have been a comment, not a fix. The dashboard's `/ui/gitops` page rendered it for any session, and a scoped token's session is still scoped. The cluster summary behind `relish status` carried the last commit and the last error. Both now go through the same door: the page handler calls `scope_sync_state` and renders a shorter page, and the summary's GitOps section joins capacity, logs and alerts as `Section::not_visible`, which a scoped `relish status` already knows how to print. The page test logs in with a scoped token, takes the cookie and reads the page with it, because a session is the caller that page actually gets.
+
+**ACME.** `GET /v1/acme` listed every host in the cluster with a certificate, and the account's contact email with them. Whose is a host? The state machine keys certificates by host name, with no owner, so the handler works it out from the routes: the hosts of the `tls = "acme"` routes of the apps in the caller's scope.
+
+```rust
+let own = crate::wrapper::routing::acme_hosts(
+    desired
+        .apps
+        .iter()
+        .filter(|(app, _)| {
+            crate::sesame::auth::authorize_scoped(Some(caller), &app.name, &app.namespace).is_ok()
+        })
+        .filter_map(|(_, spec)| spec.ingress.as_ref()),
+);
+status.for_hosts(&own)
+```
+
+`filter_map` filters and maps in one pass: the closure returns an `Option`, and only the `Some` values come out, here each app's `[ingress]` if it has one. A host with a certificate and no route any more belongs to nobody, so only an unscoped caller sees it. The account goes whole (settings, URL, its own failure), and so does the CA's rate-limit pause, whose reason is the CA's own sentence about whichever host tripped it.
+
+That last one costs something. A scoped `relish wtf` can no longer say "the cluster has no ACME account", because it can't see the account. Worse, its `acme` check would have gone on to print an OK row, "every host has a current certificate, or its first order is running", over an account that can't be created. A check that can't see half its evidence mustn't vouch for the whole. `wtf` already had a row for that, UNKNOWN, which it uses when a node doesn't answer. So the collector marks an answer with hosts and no settings as `Evidence::Degraded` with the reason "the ACME account needs an unscoped token": the hosts' own failures are still found, and the OK row gives way to the UNKNOWN one. GitOps gets the same treatment. How does `relish` know the answer was trimmed, with no field saying so? From the answer's shape: hosts without settings, or a node that says it compared its `[gitops]` with a cluster configuration it didn't send. That leaves two corners where a scoped token still reads the old text, and the manual lists them. A flag in the answer would close them, and it would be a format change, so it waits.
+
+Every one of these has a test with the same three callers, in `src/bun/api/scope_tests.rs`: an unscoped reader, whose answer must not change; a reader scoped to `team-a`; and a context shaped like a workload's JWT, scoped to `web` in `team-a`. Each test seeds entries inside and outside those scopes, and the scoped answers are searched as text for the names that mustn't be there. Searching the JSON for `billing` is crude. It also catches the field we forgot to think about.
 
 ### Don't hash under a lock
 

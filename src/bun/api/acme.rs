@@ -4,7 +4,9 @@ use super::*;
 
 /// `GET /v1/acme` — the cluster's ACME settings (roots reduced to a flag),
 /// its account URL, and every `acme` host's certificate dates and failures.
-/// No key material. Read from this node's replica.
+/// No key material. Read from this node's replica. A caller scoped to some
+/// apps or namespaces reads the hosts its own apps route
+/// ([`crate::wrapper::acme::status::AcmeStatus::for_hosts`]).
 pub(super) async fn acme_status_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
@@ -26,15 +28,41 @@ pub(super) async fn acme_status_handler(
     {
         return forward_status_to_leader(&state, council, directory.as_deref(), &headers).await;
     }
+    // A scoped caller's answer is trimmed here, on the node that
+    // authenticated it: a seatless node forwards the caller's own
+    // credential, so the leader does the same for it.
+    let scoped = auth
+        .as_deref()
+        .filter(|_| crate::sesame::auth::require_unscoped(auth.as_deref()).is_err())
+        .cloned();
     let status = council
-        .read_desired(|desired| {
+        .read_desired(move |desired| {
             let routed = crate::wrapper::routing::acme_hosts(
                 desired
                     .apps
                     .values()
                     .filter_map(|spec| spec.ingress.as_ref()),
             );
-            crate::wrapper::acme::status::AcmeStatus::from_state(&desired.acme, &routed)
+            let status =
+                crate::wrapper::acme::status::AcmeStatus::from_state(&desired.acme, &routed);
+            let Some(caller) = &scoped else {
+                return status;
+            };
+            let own = crate::wrapper::routing::acme_hosts(
+                desired
+                    .apps
+                    .iter()
+                    .filter(|(app, _)| {
+                        crate::sesame::auth::authorize_scoped(
+                            Some(caller),
+                            &app.name,
+                            &app.namespace,
+                        )
+                        .is_ok()
+                    })
+                    .filter_map(|(_, spec)| spec.ingress.as_ref()),
+            );
+            status.for_hosts(&own)
         })
         .await;
     Json(status).into_response()

@@ -221,7 +221,7 @@ async fn test_setup_with_metrics(
 }
 
 /// One stored sample: `(name, app label, instance, extra labels, time, value)`.
-type LabelledSample<'a> = (
+pub(super) type LabelledSample<'a> = (
     &'a str,
     &'a str,
     &'a str,
@@ -244,7 +244,7 @@ async fn test_setup_with_timed_metrics(
 
 /// [`test_setup_with_timed_metrics`], with extra labels per sample (a
 /// histogram bucket's `le`, say).
-async fn test_setup_with_labelled_metrics(
+pub(super) async fn test_setup_with_labelled_metrics(
     samples: &[LabelledSample<'_>],
 ) -> (Router, CancellationToken, tempfile::TempDir) {
     use crate::mayo::types::{MetricKey, Sample};
@@ -1009,6 +1009,99 @@ async fn admin_with_node_grant_and_acknowledgement_needs_cluster_evidence() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(String::from_utf8_lossy(&body).contains("council evidence"));
     shutdown.cancel();
+}
+
+/// A token scoped to some apps or namespaces carries `scope`.
+fn a_scoped_token(
+    role: crate::sesame::types::ApiRole,
+    scope: crate::sesame::types::TokenScope,
+) -> (crate::sesame::types::ApiToken, String) {
+    let created = crate::sesame::token::create_token("scoped", role, scope, None).unwrap();
+    (created.token, created.plaintext)
+}
+
+/// A node fault acts on every tenant the node runs, so an Admin token
+/// scoped to some namespaces or apps is refused it, whatever the server's
+/// grant and the acknowledgement say. The refusal names the scope.
+#[tokio::test]
+async fn scoped_admin_is_refused_every_node_fault() {
+    let scopes = [
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        crate::sesame::types::TokenScope {
+            apps: Some(vec!["web".to_string()]),
+            namespaces: None,
+        },
+    ];
+    for scope in scopes {
+        for (capabilities, body) in [
+            (node_fault_static_capabilities(), node_kill_body(true)),
+            (
+                node_fault_static_capabilities(),
+                council_partition_body(true),
+            ),
+            (
+                node_pressure_static_capabilities(),
+                node_pressure_body(true),
+            ),
+        ] {
+            let (token, plaintext) =
+                a_scoped_token(crate::sesame::types::ApiRole::Admin, scope.clone());
+            let (app, shutdown) = setup_with_auth_readiness_and_leases(
+                vec![token],
+                None,
+                crate::bun::readiness::ReadinessTracker::new(),
+                capabilities,
+                None,
+            )
+            .await;
+
+            let (status, answer) =
+                post_authenticated(app, "/v1/fault", &plaintext, &body, None).await;
+            let answer = String::from_utf8_lossy(&answer);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{scope:?} {body}: {answer}");
+            assert!(
+                answer.contains("scoped tokens"),
+                "{scope:?} {body}: {answer}"
+            );
+            shutdown.cancel();
+        }
+    }
+}
+
+/// The scope check changes nothing for an unscoped Admin: each node fault
+/// still passes authorisation and stops where it did before, at this unit
+/// router's missing council evidence.
+#[tokio::test]
+async fn unscoped_admin_still_passes_node_fault_authorisation() {
+    for (capabilities, body) in [
+        (node_fault_static_capabilities(), node_kill_body(true)),
+        (
+            node_pressure_static_capabilities(),
+            node_pressure_body(true),
+        ),
+    ] {
+        let (token, plaintext) = a_user_token(crate::sesame::types::ApiRole::Admin);
+        let (app, shutdown) = setup_with_auth_readiness_and_leases(
+            vec![token],
+            None,
+            crate::bun::readiness::ReadinessTracker::new(),
+            capabilities,
+            None,
+        )
+        .await;
+
+        let (status, answer) = post_authenticated(app, "/v1/fault", &plaintext, &body, None).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        shutdown.cancel();
+    }
 }
 
 #[tokio::test]
@@ -7507,6 +7600,24 @@ async fn logs_export_requires_admin() {
     shutdown.cancel();
 }
 
+/// An export copies every tenant's logs to wherever the destination
+/// points, so an Admin token scoped to some namespaces is refused, as it is
+/// on the archive routes beside it.
+#[tokio::test]
+async fn scoped_admin_is_refused_a_log_export() {
+    let (app, shutdown, tok) =
+        setup_scoped_with_role("team-a", crate::sesame::types::ApiRole::Admin).await;
+    let status = post_status(
+        app,
+        "/v1/logs/export",
+        &tok,
+        r#"{"destination":"/tmp/nowhere"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    shutdown.cancel();
+}
+
 /// An Admin token on a node with no log store gets an honest 503, not a
 /// silent empty success.
 #[tokio::test]
@@ -7689,6 +7800,99 @@ async fn logs_export_ships_parquet_and_persists_the_checkpoint() {
         .unwrap();
     let outcome: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(outcome["files_exported"], 0, "{outcome}");
+}
+
+/// With log files in the store, a scoped Admin's export is refused before
+/// anything happens: nothing reaches the destination and no export
+/// checkpoint is saved, so the refusal can't license a prune either. An
+/// unscoped Admin's export of the same store to the same place then writes
+/// the file and saves the checkpoint.
+#[tokio::test]
+async fn a_refused_log_export_writes_nothing_and_saves_no_checkpoint() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel(32);
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = crate::ketchup::log_store::LogStore::new(store_dir.path().to_path_buf());
+    store.append(
+        "web",
+        "team-b",
+        crate::ketchup::types::LogStream::Stdout,
+        "hello",
+    );
+    store.flush().await.unwrap();
+    let log_store = Some(Arc::new(RwLock::new(store)));
+
+    let (unscoped, unscoped_plaintext) =
+        named_user_token("ops", crate::sesame::types::ApiRole::Admin);
+    let scoped = crate::sesame::token::create_token(
+        "team-a-admin",
+        crate::sesame::types::ApiRole::Admin,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
+    let tokens = crate::sesame::auth::new_token_store();
+    *tokens.write().await = vec![unscoped, scoped.token];
+    let app = router(
+        cmd_tx,
+        None,
+        log_store,
+        None,
+        None,
+        None,
+        None,
+        Some(tokens),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let body = serde_json::json!({ "destination": destination.path() }).to_string();
+    let checkpoint = store_dir
+        .path()
+        .join(crate::ketchup::export::CHECKPOINT_FILENAME);
+
+    let (status, answer) = post_authenticated(
+        app.clone(),
+        "/v1/logs/export",
+        &scoped.plaintext,
+        &body,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(
+        std::fs::read_dir(destination.path()).unwrap().count(),
+        0,
+        "a refused export wrote to its destination"
+    );
+    assert!(!checkpoint.exists(), "a refused export saved a checkpoint");
+
+    let (status, answer) =
+        post_authenticated(app, "/v1/logs/export", &unscoped_plaintext, &body, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(outcome["files_exported"], 1, "{outcome}");
+    let shipped = std::fs::read_dir(destination.path().join("local"))
+        .unwrap()
+        .count();
+    assert_eq!(shipped, 1);
+    assert!(checkpoint.exists());
 }
 
 /// The log archive hands every tenant's logs to whoever asks, so like the
@@ -14773,6 +14977,56 @@ async fn a_node_outside_the_council_answers_the_leaders_moves() {
         marked.load(std::sync::atomic::Ordering::SeqCst),
         "the forward carries both forwarded marks"
     );
+    worker.shutdown().await.unwrap();
+}
+
+/// #3461: the leader answers a forwarded read whole, since it carries the
+/// node's own token. So the node that was asked filters for its caller:
+/// through a worker too, a scoped token reads only its own apps' moves, and
+/// not what a restore's reason says about the backup store.
+#[tokio::test]
+async fn a_node_outside_the_council_filters_the_leaders_moves_for_a_scoped_token() {
+    let named = |name: &str, namespace: &str, mode| crate::moves::MoveRecord {
+        replica: crate::moves::Replica {
+            app: crate::meat::AppId::new(name, namespace),
+            ordinal: 0,
+        },
+        mode,
+        reason: Some("could not list s3://cluster-backups".into()),
+        ..a_completed_failover()
+    };
+    use crate::moves::MoveMode::{Failover, Restore};
+    let moves = vec![
+        named("web", "team-b", Failover),
+        named("db", "team-a", Restore),
+    ];
+    let leader = Router::new().route(
+        "/v1/moves",
+        axum::routing::get(move || async move { Json(crate::moves::MoveListing { moves }) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, leader).await.unwrap() });
+    let scoped = crate::sesame::token::create_token(
+        "team-a",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope {
+            namespaces: Some(vec!["team-a".into()]),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let (app, worker) = worker_outside_the_council(scoped.token, Some(address)).await;
+
+    let (status, reply) = send_bounded(app, "GET", "/v1/moves", &scoped.plaintext, "", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let listing: crate::moves::MoveListing = serde_json::from_str(&reply).unwrap();
+    let [only] = listing.moves.as_slice() else {
+        panic!("only team-a's move: {reply}");
+    };
+    assert_eq!(only.replica.app, crate::meat::AppId::new("db", "team-a"));
+    assert!(!reply.contains("cluster-backups"), "{reply}");
     worker.shutdown().await.unwrap();
 }
 

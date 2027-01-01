@@ -1252,7 +1252,9 @@ present node out of `relish snapshot list db --from URL`, and pass that one.
 the target opens it with the credentials in the target's environment, as the
 snapshot schedule does. A `file://` store must be at the same path on both.
 The store URL takes no user, password, query or fragment (no presigned URLs):
-it's kept in the move's record, which any token can read.
+it's kept in the move's record, which any unscoped token can read.
+`relish move status` shows a scoped token its own apps' moves without the
+store or the archive keys; the app's own events still name the store.
 
 A restore is refused while the app runs on a node gossip can see: stop it
 first, so nothing writes to the copy being replaced. "Dead" to gossip only

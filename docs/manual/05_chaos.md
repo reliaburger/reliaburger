@@ -165,7 +165,9 @@ and the operation in the server's `[testing].allowed_operations`:
 | `node-drain`, `node-kill` | Admin | `alter_node_state` |
 | `node-pressure` | Admin | `saturate_capacity` |
 
-Admin doesn't override a missing grant. `node-pressure` also needs
+A node fault reaches every app the node runs, so it takes an unscoped Admin
+token: one scoped to some apps or namespaces is refused, with the grant and
+`--acknowledge` or without. Admin doesn't override a missing grant. `node-pressure` also needs
 `max_node_pressure_cpu_percent` or `max_node_pressure_memory_percent` above
 zero (both default to 0, and memory stops at 90%). Clearing needs the same role
 and grant, but no acknowledgement. Bun takes the audit identity from the

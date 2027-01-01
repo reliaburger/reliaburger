@@ -1326,9 +1326,15 @@ pub fn assemble(inputs: &SummaryInputs) -> ClusterSummary {
             Section::from_nodes(alerts_section(shares), coverage, &reasons)
         },
         certs: Section::from_nodes(certs_section(shares), coverage, &reasons),
-        gitops: match leader {
-            Ok(view) => Section::complete(view.gitops.clone()),
-            Err(_) => Section::missing(leader_missing("GitOps")),
+        // The commit and the last error come from one repository that
+        // holds every tenant's files.
+        gitops: if visibility.scoped {
+            Section::not_visible("GitOps")
+        } else {
+            match leader {
+                Ok(view) => Section::complete(view.gitops.clone()),
+                Err(_) => Section::missing(leader_missing("GitOps")),
+            }
         },
         front_door: match leader {
             Ok(view) => Section::complete(view.front_door.clone()),
@@ -2595,6 +2601,7 @@ mod tests {
             ("usage", &summary.usage.reason),
             ("logs", &summary.logs.reason),
             ("alerts", &summary.alerts.reason),
+            ("GitOps", &summary.gitops.reason),
         ] {
             assert_eq!(
                 section.as_deref(),

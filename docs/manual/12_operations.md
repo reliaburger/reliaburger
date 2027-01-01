@@ -976,7 +976,9 @@ relish move resolve m4
 An app with more than one replica needs `--replica N` to say which. The
 command prints the move as the council recorded it, and `relish move status`
 follows it through its phases, leading with the outcome: where it goes from
-and to, the phase, and what it's waiting for.
+and to, the phase, and what it's waiting for. A token scoped to some apps or
+namespaces sees the moves of its own apps, so "no moves" there means none of
+its own.
 
 While a move carries a replica, the app runs one replica short, and `relish
 wtf` says so. Its `under-replicated` warning names the move and what it's
