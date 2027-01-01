@@ -2448,9 +2448,9 @@
     "test": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it"
   },
   {
-    "source": "tests/owned_runc.rs",
+    "source": "tests/runc_rollout.rs",
     "function": "runc_a_replacement_that_exits_after_its_gate_rolls_back",
-    "binary": "reliaburger::owned_runc",
+    "binary": "reliaburger::runc_rollout",
     "test": "runc_a_replacement_that_exits_after_its_gate_rolls_back"
   },
   {

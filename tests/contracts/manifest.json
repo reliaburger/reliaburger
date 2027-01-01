@@ -3708,6 +3708,33 @@
       ]
     },
     {
+      "id": "issue-3451-runc_a_replacement_that_exits_after_its_gate_rolls_back",
+      "issue": 3451,
+      "promise": "A replacement that exits after its health check, before its rollout has finished, is rolled back on runc.",
+      "supported_paths": [
+        "Rolling deploy of two replicas on rootful runc."
+      ],
+      "refused_paths": [
+        "Blue-green and rootless runc, covered on the mock runtime only."
+      ],
+      "boundaries": [
+        "Needs root, runc and a static BusyBox."
+      ],
+      "cases": [
+        {
+          "id": "runc_a_replacement_that_exits_after_its_gate_rolls_back",
+          "binary": "reliaburger::runc_rollout",
+          "test": "runc_a_replacement_that_exits_after_its_gate_rolls_back",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_rollout.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-2644-legacy-oci-owned_runc-forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it",
       "issue": 2644,
       "promise": "Complete the exact retained legacy OCI case through its finite owned driver.",

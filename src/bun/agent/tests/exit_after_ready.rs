@@ -365,8 +365,8 @@ async fn blue_green_serves_nothing_until_blue_has_drained_and_started_again() {
 
     let (errors, _) = node.deploy(serving(2)).await;
 
-    let outage = outage.await.unwrap();
     assert_exit_rolled_back(&errors, &new(0), "blue-green");
+    let outage = outage.await.unwrap();
     assert!(outage > Duration::from_secs(2), "{outage:?}");
     assert!(outage < Duration::from_secs(8), "{outage:?}");
     node.assert_back(2, "blue-green").await;
@@ -515,9 +515,9 @@ async fn an_init_container_or_a_sidecar_that_ends_isnt_an_exit() {
 
     let (errors, _) = node.deploy(beside(2)).await;
 
+    assert_eq!(errors, Vec::<String>::new());
     passing.await.unwrap();
     assert!(started(&node.grill, &sidecar), "it had no sidecar");
-    assert_eq!(errors, Vec::<String>::new());
     node.end().await;
 }
 
