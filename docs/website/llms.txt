@@ -36,8 +36,8 @@ If you're an agent operating or debugging a Reliaburger cluster:
   `dev shell`, the guided `setup`, `machines claim`, `machines logs` and
   `netboot`. `setup
   --quickstart` and `setup --ssh` take it.
-- **Trying a code change your human agreed to?** `relish apply FILE --build
-  --wait -o json` builds, applies and waits.
+- **Trying a code change?** With your human's yes, run `relish apply FILE
+  --build --wait -o json`.
 - **Never post, change or file anything without your human.** Draft it, show
   it, and let them send it.
 - **Asked to set up a cluster?** Follow the playbook "Setting up a cluster for

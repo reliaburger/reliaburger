@@ -124,8 +124,10 @@ fn the_skill_follows_the_agent_skills_format() {
 /// turn once a model has loaded the skill, so what isn't a rule belongs in
 /// `relish agent guide` or `--help`, which cost only when they're read. It
 /// was 6,100 bytes before #3380 and 3,849 after, with nearly half of it gone: a table that
-/// `relish agent --help` prints too.
-const SKILL_CEILING: usize = 3_850;
+/// `relish agent --help` prints too. Raised by 100 for #3377: the one command
+/// that tries a code change, which an agent that doesn't know it replaces
+/// with three.
+const SKILL_CEILING: usize = 3_950;
 
 /// The most the skill's description may be, in bytes. It's the one part a
 /// client sends on every turn of every session, about Reliaburger or not:
