@@ -492,6 +492,18 @@
     "test": "a_buildah_build_for_one_architecture_lands_as_one_signed_image"
   },
   {
+    "source": "tests/build.rs",
+    "function": "apply_build_rolls_a_changed_image_out_under_the_same_tag",
+    "binary": "reliaburger::build",
+    "test": "apply_build_rolls_a_changed_image_out_under_the_same_tag"
+  },
+  {
+    "source": "tests/build.rs",
+    "function": "an_unchanged_page_built_again_still_ends_ready",
+    "binary": "reliaburger::build",
+    "test": "an_unchanged_page_built_again_still_ends_ready"
+  },
+  {
     "source": "tests/cluster_failover.rs",
     "function": "service_on_one_node_resolves_and_survives_leader_change_from_another",
     "binary": "reliaburger::cluster_failover",

@@ -4947,6 +4947,32 @@
           ]
         },
         {
+          "id": "build-an_unchanged_page_built_again_still_ends_ready",
+          "binary": "reliaburger::build",
+          "test": "an_unchanged_page_built_again_still_ends_ready",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/build.rs",
+            "src/relish/apply_build.rs",
+            "src/bun/build_runner.rs"
+          ]
+        },
+        {
+          "id": "build-apply_build_rolls_a_changed_image_out_under_the_same_tag",
+          "binary": "reliaburger::build",
+          "test": "apply_build_rolls_a_changed_image_out_under_the_same_tag",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/build.rs",
+            "src/relish/apply_build.rs",
+            "src/bun/build_runner.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-onion_objects_use_only_the_original_bpf_instruction_set",
           "binary": "reliaburger::ebpf",
           "test": "onion_objects_use_only_the_original_bpf_instruction_set",

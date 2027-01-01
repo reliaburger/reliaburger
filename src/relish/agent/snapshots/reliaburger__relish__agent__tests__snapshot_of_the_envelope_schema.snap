@@ -40,6 +40,14 @@ expression: "schema_of::<Envelope<Value>>()"
           "description": "One line saying what happened.",
           "type": "string"
         },
+        "stages": {
+          "additionalProperties": true,
+          "description": "How far `relish apply --build` got before it failed: the `stages`\nobject of its `data`. Absent otherwise.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "status": {
           "description": "The HTTP status the API answered with, for `api` and the codes that\ncome from a status.",
           "format": "uint16",
@@ -396,7 +404,7 @@ expression: "schema_of::<Envelope<Value>>()"
         },
         {
           "const": "build_failed",
-          "description": "Building a patched binary failed.",
+          "description": "Building failed: a patched binary, or an image for `relish apply\n--build`.",
           "type": "string"
         },
         {
@@ -509,7 +517,7 @@ expression: "schema_of::<Envelope<Value>>()"
       "type": "object"
     },
     "Origin": {
-      "description": "Who wrote the text: an app's log lines (`workload_log`), a cluster event\nquoting one (`event_message`), a health check's answer (`probe_body`), a\nrelease's notes (`release_metadata`), a GitHub issue (`github_issue`), a\nlease's purpose (`lease_purpose`), a proposal's reason\n(`proposal_reason`), a fault's `--reason` (`fault_reason`) or an archive\nmanifest (`archive_manifest`).",
+      "description": "Who wrote the text: an app's log lines (`workload_log`), a cluster event\nquoting one (`event_message`), a health check's answer (`probe_body`), a\nrelease's notes (`release_metadata`), a GitHub issue (`github_issue`), a\nlease's purpose (`lease_purpose`), a proposal's reason\n(`proposal_reason`), a fault's `--reason` (`fault_reason`), an archive\nmanifest (`archive_manifest`) or an image build's output\n(`build_output`).",
       "enum": [
         "workload_log",
         "event_message",
@@ -519,7 +527,8 @@ expression: "schema_of::<Envelope<Value>>()"
         "lease_purpose",
         "proposal_reason",
         "fault_reason",
-        "archive_manifest"
+        "archive_manifest",
+        "build_output"
       ],
       "type": "string"
     },
@@ -640,6 +649,17 @@ expression: "schema_of::<Envelope<Value>>()"
         "error": {
           "$ref": "#/$defs/AgentError",
           "description": "What went wrong."
+        },
+        "untrusted_notice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UntrustedNotice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present when `error.stages` holds text Reliaburger didn't write."
         }
       },
       "required": [

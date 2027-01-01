@@ -154,7 +154,7 @@ pub fn targets(config: &Config) -> Vec<WaitTarget> {
     targets
 }
 
-fn default_namespace() -> String {
+pub(crate) fn default_namespace() -> String {
     "default".to_string()
 }
 
@@ -213,7 +213,7 @@ impl AppReadiness {
     }
 }
 
-fn label(namespace: &str, app: &str) -> String {
+pub(crate) fn label(namespace: &str, app: &str) -> String {
     if namespace == "default" {
         app.to_string()
     } else {
@@ -1057,6 +1057,9 @@ pub struct ApplyWaitData {
     pub jobs: Vec<JobLine>,
     /// The last error asking the cluster, when the last look failed.
     pub last_error: Option<String>,
+    /// With `--build`: what was built, and how long each stage took.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<super::apply_build::Stages>,
 }
 
 /// The `data` for `report`.
@@ -1073,16 +1076,33 @@ pub fn wait_data(
         waited_seconds: report.waited.as_secs(),
         timeout_seconds: timeout.as_secs(),
         apps: report.apps,
-        jobs: config
-            .job
-            .iter()
-            .map(|(name, job)| JobLine {
-                namespace: job.namespace.clone().unwrap_or_else(default_namespace),
-                job: name.clone(),
-            })
-            .collect(),
+        jobs: job_lines(config),
         last_error: report.last_error,
+        stages: None,
     }
+}
+
+/// The jobs `config` declares.
+pub(crate) fn job_lines(config: &Config) -> Vec<JobLine> {
+    config
+        .job
+        .iter()
+        .map(|(name, job)| JobLine {
+            namespace: job.namespace.clone().unwrap_or_else(default_namespace),
+            job: name.clone(),
+        })
+        .collect()
+}
+
+/// `app`, where it stands and why, in one line.
+pub(crate) fn why_not_ready(app: &AppReadiness) -> String {
+    let reason = app.reason.as_ref().map(|reason| format!(" ({reason})"));
+    format!(
+        "{}: {}{}",
+        app.label(),
+        app.phase,
+        reason.unwrap_or_default()
+    )
 }
 
 /// The exit code for `data`: 0 when every app is ready, 1 when one isn't.
@@ -1285,13 +1305,16 @@ fn within_budget(mut data: ApplyWaitData) -> ApplyWaitData {
 
 /// `data`'s envelope as it's printed: with the reminder that `untrusted`
 /// text is data, when it carries any.
-fn answer(data: ApplyWaitData) -> Result<serde_json::Value, RelishError> {
+pub(crate) fn answer(data: ApplyWaitData) -> Result<serde_json::Value, RelishError> {
     serde_json::to_value(envelope(&within_budget(data)))
         .map(with_untrusted_notice)
         .map_err(RelishError::SerialiseJson)
 }
 
-fn print_structured<T: Serialize>(value: &T, output: OutputFormat) -> Result<(), RelishError> {
+pub(crate) fn print_structured<T: Serialize>(
+    value: &T,
+    output: OutputFormat,
+) -> Result<(), RelishError> {
     match output {
         OutputFormat::Yaml => print!(
             "{}",
@@ -1369,10 +1392,31 @@ pub async fn apply_and_wait(
     client: &BunClient,
 ) -> Result<ApplyWaitData, RelishError> {
     let config = super::commands::load_manifest(source).await?;
-    let timeout = timeout.unwrap_or_else(|| default_timeout(&config));
+    let applied = submit(&config, client).await?;
+    Ok(wait_for(&config, applied, output, timeout, poll, client).await)
+}
+
+/// Apply `config`, once the node answers.
+pub(crate) async fn submit(config: &Config, client: &BunClient) -> Result<Applied, RelishError> {
     client.health().await?;
-    let result = client.apply(&config).await?;
-    let targets = targets(&config);
+    let result = client.apply(config).await?;
+    Ok(Applied {
+        created: result.created,
+        instances: result.instances,
+    })
+}
+
+/// Wait up to `timeout` for the apps of `config`, which was just applied.
+pub(crate) async fn wait_for(
+    config: &Config,
+    applied: Applied,
+    output: OutputFormat,
+    timeout: Option<Duration>,
+    poll: Duration,
+    client: &BunClient,
+) -> ApplyWaitData {
+    let timeout = timeout.unwrap_or_else(|| default_timeout(config));
+    let targets = targets(config);
     let human = output == OutputFormat::Human;
     if human {
         eprintln!(
@@ -1398,11 +1442,7 @@ pub async fn apply_and_wait(
         |notice| eprintln!("{notice}"),
     )
     .await;
-    let applied = Applied {
-        created: result.created,
-        instances: result.instances,
-    };
-    Ok(wait_data(report, applied, timeout, &config))
+    wait_data(report, applied, timeout, config)
 }
 
 #[cfg(test)]
@@ -2920,6 +2960,7 @@ mod tests {
                 job: "nightly".into(),
             }],
             last_error: None,
+            stages: None,
         }
     }
 
@@ -2991,7 +3032,10 @@ mod tests {
     #[test]
     fn agent_schema_offers_the_apply_data() {
         let schema = crate::relish::agent::data_schema(CommandName::Apply).unwrap();
-        assert!(schema["properties"]["apps"].is_object(), "{schema}");
+        // One shape with --wait, one without.
+        assert!(schema["anyOf"].is_array(), "{schema}");
+        let waited = &schema["$defs"]["ApplyWaitData"]["properties"];
+        assert!(waited["apps"].is_object(), "{schema}");
         assert!(CommandName::ANSWERING.contains(&CommandName::Apply));
     }
 

@@ -115,7 +115,7 @@ pub enum BuildState {
     Running,
     /// Built, pushed, and (when the policy requires it) signed.
     Completed { image: String },
-    /// Any stage failed; the reason is the last useful stderr.
+    /// Any stage failed; the reason is the end of what it printed.
     Failed { reason: String },
     /// Delegated to a peer builder; status reads proxy through.
     Delegated { url: String, remote_id: u64 },
@@ -875,6 +875,43 @@ async fn kill_process_group(pid: u32) {
     }
 }
 
+/// How a subprocess ended, and the end of what it printed.
+struct Finished {
+    status: std::process::ExitStatus,
+    /// Its last [`FAILURE_LINES`] lines, stdout and stderr together, in the
+    /// order it printed them.
+    tail: String,
+}
+
+/// Read `output` to its end, keeping only its last [`FAILURE_BYTES`].
+async fn read_tail(mut output: tokio::net::unix::pipe::Receiver) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut kept = Vec::new();
+    let mut cut = false;
+    let mut chunk = vec![0; 16 * 1024];
+    loop {
+        let read = output.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..read]);
+        if kept.len() > FAILURE_BYTES {
+            kept.drain(..kept.len() - FAILURE_BYTES);
+            cut = true;
+        }
+    }
+    // The cut can fall inside a character, which shows as U+FFFD.
+    let text = String::from_utf8_lossy(&kept);
+    let text = if cut {
+        text.trim_start_matches('\u{fffd}')
+    } else {
+        &text
+    };
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    Ok(lines[lines.len().saturating_sub(FAILURE_LINES)..].join("\n"))
+}
+
 /// Run a subprocess in `dir`, bounded by `timeout`. On Unix the child
 /// leads its own process group and `kill_on_drop` is a backstop, so a
 /// timeout kills Buildah *and its children*, not just the parent (JOB6).
@@ -883,30 +920,39 @@ async fn run_bounded(
     args: &[String],
     dir: &std::path::Path,
     timeout: std::time::Duration,
-) -> Result<std::process::Output, BoundedError> {
+) -> Result<Finished, BoundedError> {
+    // One pipe for both streams, so what it printed stays in order.
+    let (reader, writer) = std::io::pipe().map_err(BoundedError::Spawn)?;
+    let output = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())
+        .map_err(BoundedError::Spawn)?;
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
         .current_dir(dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(writer.try_clone().map_err(BoundedError::Spawn)?)
+        .stderr(writer)
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
 
-    let child = command.spawn().map_err(BoundedError::Spawn)?;
+    let mut child = command.spawn().map_err(BoundedError::Spawn)?;
+    // It holds the pipe's write ends, and the read below ends only once the
+    // last of them is closed.
+    drop(command);
     #[cfg(unix)]
     let pid = child.id();
 
-    // Take stdout/stderr so we can collect them while waiting.
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok(output),
+    // Read while it runs: a full pipe would stop it.
+    let finished = async { tokio::try_join!(child.wait(), read_tail(output)) };
+    match tokio::time::timeout(timeout, finished).await {
+        Ok(Ok((status, tail))) => Ok(Finished { status, tail }),
         Ok(Err(e)) => Err(BoundedError::Spawn(e)),
         Err(_) => {
-            // Dropping the wait future here also drops `child`, so
-            // `kill_on_drop` SIGKILLs the direct child; the group kill
+            // Dropping `child` SIGKILLs the direct child (`kill_on_drop`)
+            // and leaves tokio to reap it; the group kill
             // reaches its grandchildren too, and keeps going until the
             // group is empty.
+            drop(child);
             #[cfg(unix)]
             if let Some(pid) = pid {
                 kill_process_group(pid).await;
@@ -1411,6 +1457,12 @@ async fn run_build_inner(
     Ok(format!("{}:{}", job.destination.name, job.destination.tag))
 }
 
+/// How much of a failed build's output its reason keeps: the last lines, and
+/// no more bytes than this. Forty lines hold a compiler's first error as well
+/// as its summary; the reason is stored in the council with the build.
+const FAILURE_LINES: usize = 40;
+const FAILURE_BYTES: usize = 4096;
+
 /// Run `buildah bud` and the export into `oci_dir`, each bounded by the
 /// per-stage timeout, on the node's own Buildah storage.
 async fn run_buildah_stages(
@@ -1442,9 +1494,7 @@ async fn run_buildah_stages(
         match run_bounded(program, args, ctx_dir, timeout).await {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let tail: String = stderr.lines().rev().take(10).collect::<Vec<_>>().join("\n");
-                return Err(format!("buildah {label} failed: {tail}"));
+                return Err(format!("buildah {label} failed:\n{}", out.tail));
             }
             Err(BoundedError::Timeout) => {
                 return Err(format!(
@@ -1517,11 +1567,10 @@ async fn run_cleanup_command(cmd: &[String], dir: &std::path::Path, timeout: std
     match run_bounded(program, args, dir, timeout).await {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
             crate::diag!(
                 "bun: build cleanup: `{}` failed: {}",
                 cmd.join(" "),
-                stderr.trim()
+                out.tail
             );
         }
         Err(BoundedError::Timeout) => {
@@ -2448,6 +2497,66 @@ mod tests {
         let a = ScopedDir::new(&base, 7).unwrap();
         let b = ScopedDir::new(&base, 7).unwrap();
         assert_ne!(a.path(), b.path(), "same build id must not share a dir");
+    }
+
+    /// What a build whose `buildah` is this shell script reports.
+    #[cfg(unix)]
+    async fn failure_of(script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("buildah");
+        std::fs::write(&shim, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let spec = toml::from_str("context = \".\"\ndestination = \"pickle://web:v1\"").unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut job = crate::pickle::build::execute_build(&spec, &digest, None).unwrap();
+        job.build_cmd[0] = shim.to_string_lossy().into_owned();
+        run_buildah_stages(
+            &job,
+            dir.path(),
+            &dir.path().join("oci"),
+            &BuildSettings::with_timeout(30),
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// A compiler prints its errors on stdout as often as on stderr, and
+    /// Buildah says which step failed on stderr, last. The report keeps
+    /// both, in the order they were printed (#3377).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_build_reports_the_end_of_both_streams_in_order() {
+        let reason = failure_of(
+            "echo 'STEP 2/2: RUN tsc'; echo 'warning: old config' >&2; \
+             echo 'page.ts: type error'; echo 'Error: building at STEP \"RUN tsc\"' >&2; exit 1",
+        )
+        .await;
+        assert_eq!(
+            reason,
+            "buildah build failed:\nSTEP 2/2: RUN tsc\nwarning: old config\npage.ts: type error\n\
+             Error: building at STEP \"RUN tsc\""
+        );
+    }
+
+    /// The reason is kept in the council with the build, so a build that
+    /// prints a lot can't make it big.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_build_keeps_only_the_last_lines() {
+        let reason =
+            failure_of("i=0; while [ $i -lt 500 ]; do i=$((i+1)); echo line $i; done; exit 1")
+                .await;
+        let lines: Vec<&str> = reason.lines().skip(1).collect();
+        assert_eq!(lines.len(), FAILURE_LINES);
+        assert_eq!(lines.last(), Some(&"line 500"));
+        assert_eq!(lines.first(), Some(&"line 461"), "{reason}");
+
+        let long =
+            failure_of("head -c 300000 /dev/zero | tr '\\0' x; echo; echo the end; exit 1").await;
+        assert!(long.len() <= FAILURE_BYTES + 100, "{}", long.len());
+        assert!(long.ends_with("x\nthe end"), "{}", &long[long.len() - 40..]);
     }
 
     /// JOB6: a Buildah run that outlives its timeout is killed along with

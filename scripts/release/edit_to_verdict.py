@@ -11,8 +11,8 @@ the cluster's timers at the same point.
     # Reliaburger on the process runtime: its own throwaway loopback clusters
     edit_to_verdict.py process --out DIR --bun BUN --relish RELISH --testapp TESTAPP
     # Reliaburger on runc: the gym's Linux lab, whose VMs must exist
-    # (scripts/gym/rb-lab/lab.sh create); --build adds a `relish build` to
-    # each edit and needs buildah on every node
+    # (scripts/gym/rb-lab/lab.sh create); --build changes a page of the image
+    # and times `relish apply --build --wait`; it needs buildah on every node
     edit_to_verdict.py runc --out DIR [--build]
     # ...or a cluster that's already there
     edit_to_verdict.py runc --out DIR --endpoint URL --token-file F --ca-cert F \\
@@ -631,6 +631,20 @@ def relative(samples):
     }
 
 
+def after_build(lines):
+    """Seconds `relish apply --build -o json` spent after its build."""
+    # The progress lines on stderr come in the same stream as the answer,
+    # which starts with a line of its own.
+    printed = [line for _, line in lines]
+    text = "\n".join(printed)
+    try:
+        answer, _ = json.JSONDecoder().raw_decode("\n".join(printed[printed.index("{"):]))
+        took = {stage["stage"]: stage["took_ms"] for stage in answer["data"]["stages"]["took"]}
+        return (took["apply"] + took["wait"]) / 1000
+    except (ValueError, KeyError) as error:
+        raise VerdictError(f"relish apply --build gave no stages: {text[-500:]}") from error
+
+
 class Edits:
     """Edits one app on one cluster and times each verdict."""
 
@@ -646,14 +660,12 @@ class Edits:
         self.file.write_text(self.manifest(str(self.number), **changes))
 
     def apply(self):
-        """Build, if this cell does, and apply; (start, applied from, end, code, lines)."""
-        started = None
-        if self.build:
-            started, _, code, lines = self.target.run("build", str(self.file))
-            if code != 0:
-                raise VerdictError(f"relish build failed: {lines[-5:]}")
-        begun, ended, code, lines = self.target.run("apply", str(self.file), "--wait", "-o", "json")
-        return begun if started is None else started, begun, ended, code, lines
+        """Apply, building first if this cell does; (start, applied from, end, code, lines)."""
+        flags = ["--build"] if self.build else []
+        started, ended, code, lines = self.target.run(
+            "apply", str(self.file), *flags, "--wait", "-o", "json")
+        begun = ended - after_build(lines) if self.build and code == 0 else started
+        return started, begun, ended, code, lines
 
     def good(self):
         *times, code, lines = self.apply()
@@ -1049,7 +1061,8 @@ def parse(argv):
         process.add_argument(f"--{name}", default=release / name)
     process.add_argument("--port-base", type=int, default=33730)
     runc = common("runc")
-    runc.add_argument("--build", action="store_true", help="`relish build` a changed page first")
+    runc.add_argument("--build", action="store_true", 
+                      help="change a page of the image, and time `relish apply --build --wait`")
     runc.add_argument("--relish", default=release / "relish")
     runc.add_argument("--endpoint", help="an existing cluster's API, instead of the lab")
     runc.add_argument("--token-file")

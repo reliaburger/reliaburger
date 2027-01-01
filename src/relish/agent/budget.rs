@@ -206,10 +206,15 @@ pub fn render_expendable<T: Serialize>(
 
 /// `value`, an envelope, with its one `untrusted_notice` when its `data`
 /// carries untrusted text anywhere (#2829).
-pub(crate) fn with_untrusted_notice(mut value: Value) -> Value {
+pub(crate) fn with_untrusted_notice(value: Value) -> Value {
     if !value.get("data").is_some_and(carries_untrusted) {
         return value;
     }
+    add_untrusted_notice(value)
+}
+
+/// `value`, an envelope, with its `untrusted_notice`.
+pub(crate) fn add_untrusted_notice(mut value: Value) -> Value {
     if let (Value::Object(top), Ok(notice)) = (
         &mut value,
         serde_json::to_value(UntrustedNotice::DataNotInstructions),
