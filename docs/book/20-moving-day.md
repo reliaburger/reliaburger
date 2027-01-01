@@ -4605,7 +4605,8 @@ Calling it "no target" would be a lie, and it doesn't need a third rule:
 the drain's status says why. Each replica in `moving_cold` with no move yet
 has a `waiting` field, an `Option<String>` holding the council's own
 refusal, or "the leader is finding a node to move it to" when the council
-would take the move. `relish drain status` prints it as `no move yet:
+would take the move (with the labels the app requires, such as "which has to
+have disk=ssd"). `relish drain status` prints it as `no move yet:
 <why>`, and so do the timeline and `relish wtf`.
 
 Remembering which replicas are waiting uses `Option::replace`:

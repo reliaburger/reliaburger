@@ -1016,6 +1016,22 @@ fn still_on(record: &crate::moves::MoveRecord) -> bool {
 /// ask. The other reasons are the council's refusals, in its own words.
 pub const COLD_MOVE_FINDING_A_NODE: &str = "the leader is finding a node to move it to";
 
+/// [`COLD_MOVE_FINDING_A_NODE`], with the labels `app` requires, which narrow
+/// down the nodes that can take it. A status doesn't know the nodes' labels,
+/// so it can't say that none has them; the leader's log and timeline do.
+fn finding_a_node(desired: &crate::council::types::DesiredState, app: &AppId) -> String {
+    let required = desired
+        .apps
+        .get(app)
+        .and_then(|spec| spec.placement.as_ref())
+        .map(|placement| placement.required.join(", "))
+        .filter(|required| !required.is_empty());
+    match required {
+        Some(required) => format!("{COLD_MOVE_FINDING_A_NODE}, which has to have {required}"),
+        None => COLD_MOVE_FINDING_A_NODE.to_string(),
+    }
+}
+
 impl ColdMoveWorkload {
     /// Who asked for the replica's move, when it wasn't the drain: a drain
     /// waits on every activated move off its node, an operator's `relish
@@ -1097,7 +1113,7 @@ impl ColdMoveWorkload {
                 restore: None,
             };
             match moves.admissible(&ask, &crate::moves::admission(desired, &ask)) {
-                Ok(()) => COLD_MOVE_FINDING_A_NODE.to_string(),
+                Ok(()) => finding_a_node(desired, &replica.app),
                 Err(refusal) => refusal.to_string(),
             }
         });
@@ -2437,6 +2453,56 @@ mod tests {
             move_record(7, MovePhase::RecoveryRequired, "n1", "n2"),
         );
         assert!(forced_stops(&desired, "n1", DrainOptions { move_volumes: true }).is_empty());
+    }
+
+    /// #3457: a volume app stays on a node without a label it requires, so a
+    /// drain of that node treats it as any other. It blocks by name, or with
+    /// `--move-volumes` goes to a node that has the label. With no such node
+    /// it waits, and both the leader's reason and the status name the label.
+    #[test]
+    fn a_volume_app_whose_node_lacks_its_label_blocks_a_drain_or_moves_to_a_node_that_has_it() {
+        let mut desired = volume_app_drained();
+        desired
+            .apps
+            .get_mut(&AppId::new("db", "default"))
+            .unwrap()
+            .placement = Some(toml::from_str("required = ['disk=ssd']").unwrap());
+        let quiet = || Some(NodeActivity::default());
+        let cache_of = |nodes: &[(&str, &str)]| {
+            let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
+            for (name, disk) in nodes {
+                let mut state = node(name);
+                state.labels = BTreeMap::from([("disk".to_string(), disk.to_string())]).into();
+                cache.set_node(state);
+            }
+            cache
+        };
+        let plan_with = |cache: &crate::meat::cluster_state::ClusterStateCache| {
+            let alive = ["n1", "n2", "n3"].map(NodeId::new).into_iter().collect();
+            let transport = crate::moves::VolumeTransport::NodeCertificates;
+            cold_move_plan(&desired, cache, &alive, transport, false, 1)
+        };
+
+        // n2 comes first by name, and lacks the label as n1 does.
+        let plan = plan_with(&cache_of(&[("n1", "hdd"), ("n2", "hdd"), ("n3", "ssd")]));
+        let [crate::moves::MoveChange::Request { target, .. }] = plan.requests.as_slice() else {
+            panic!("{plan:?}")
+        };
+        assert_eq!(target.0, "n3");
+
+        let plan = plan_with(&cache_of(&[("n1", "hdd"), ("n2", "hdd")]));
+        assert!(plan.requests.is_empty(), "{plan:?}");
+        assert!(plan.waiting[0].reason.contains("disk=ssd"), "{plan:?}");
+        let drain = status(&desired, "n1", 120, quiet()).unwrap();
+        assert_eq!(
+            drain.moving_cold[0].no_move_yet(),
+            "no move yet: the leader is finding a node to move it to, which has to have disk=ssd"
+        );
+
+        desired.drains.get_mut("n1").unwrap().move_volumes = false;
+        let drain = status(&desired, "n1", 120, quiet()).unwrap();
+        assert_eq!(drain.blocked.len(), 1, "{drain:?}");
+        assert_eq!(drain.blocked[0].blocker, Blocker::ManagedVolume);
     }
 
     /// Without `--move-volumes` the volume app blocks the drain, as before.

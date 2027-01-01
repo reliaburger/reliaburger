@@ -218,9 +218,11 @@ fn unfinished_reason(status: &DrainStatus) -> String {
             )
         }
         _ => format!(
-            "{what}; `relish drain {} --force` stops them and leaves their data, \
+            "{what}; {}`relish drain {} --force` stops them and leaves their data, \
              `relish uncordon {}` gives up",
-            status.node, status.node
+            move_volumes_offer(status),
+            status.node,
+            status.node
         ),
     }
 }
@@ -587,18 +589,38 @@ fn next_step(status: &DrainStatus) -> String {
         }
         DrainPhase::TimedOut => format!(
             "the timeout passed with work left; {node} stays cordoned and nothing blocked was \
-             stopped. `relish drain {node} --force` stops what can't move, or \
-             `relish uncordon {node}` gives up"
+             stopped. {}`relish drain {node} --force` stops what can't move, or \
+             `relish uncordon {node}` gives up",
+            move_volumes_offer(status)
         ),
         // Before the blocked-only line: a forced drain left with waiting
         // replicas has stopped being followed too (#3227).
         DrainPhase::Draining if !status.waiting.is_empty() => waiting_way_on(status),
         DrainPhase::Draining if waiting_is_over(status) => format!(
-            "only work that can't move is left: `relish drain {node} --force` stops it and \
-             leaves its data, or `relish uncordon {node}` gives up"
+            "only blocked work is left: {}`relish drain {node} --force` stops it and \
+             leaves its data, or `relish uncordon {node}` gives up",
+            move_volumes_offer(status)
         ),
         DrainPhase::Draining => format!("follow it with `relish drain status {node}`"),
     }
+}
+
+/// What `--move-volumes` would do about the apps that block the drain with a
+/// managed volume, before the ways on that stop them or give up. Empty when
+/// none does, or the drain already moves volumes.
+fn move_volumes_offer(status: &DrainStatus) -> String {
+    let holds_volume = status
+        .blocked
+        .iter()
+        .any(|workload| workload.blocker == crate::cluster::drain::Blocker::ManagedVolume);
+    if status.move_volumes || !holds_volume {
+        return String::new();
+    }
+    format!(
+        "`relish drain {} --move-volumes` moves each app with a managed volume to another node, \
+         data and all, and stops it meanwhile; ",
+        status.node
+    )
 }
 
 /// What ends a drain that waits on a replica no other node can take
@@ -1091,6 +1113,41 @@ mod tests {
         // Once the node has stopped it, it's listed as stopped.
         status.stopping.clear();
         assert!(render_status(&status).contains("  stopped  default/db replica 0"));
+    }
+
+    /// An app with a managed volume needn't be stopped or keep the node:
+    /// every line that says how to end a blocked drain names
+    /// `--move-volumes` first (review of #3457). It isn't offered for a host
+    /// path, which it can't move, or by a drain that already moves volumes.
+    #[test]
+    fn a_drain_blocked_by_a_managed_volume_offers_to_move_it() {
+        const OFFER: &str = "`relish drain node-2 --move-volumes` moves each app with a managed \
+            volume to another node, data and all, and stops it meanwhile; ";
+        let mut status = draining();
+        status.moving.clear();
+        status.jobs.clear();
+        let lines = |status: &DrainStatus| {
+            let mut late = status.clone();
+            late.phase = DrainPhase::TimedOut;
+            [
+                next_step(status),
+                next_step(&late),
+                unfinished_reason(status),
+            ]
+        };
+        for line in lines(&status) {
+            let offer = line.find(OFFER).unwrap_or_else(|| panic!("{line}"));
+            assert!(offer < line.find("--force").unwrap(), "{line}");
+        }
+        status.move_volumes = true;
+        status.blocked[0].blocker = Blocker::HostPath;
+        for line in lines(&status) {
+            assert!(!line.contains("--move-volumes"), "{line}");
+        }
+        status.move_volumes = false;
+        for line in lines(&status) {
+            assert!(!line.contains("--move-volumes"), "{line}");
+        }
     }
 
     #[test]

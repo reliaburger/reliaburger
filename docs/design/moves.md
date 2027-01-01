@@ -821,7 +821,9 @@ waits because the council would refuse its move (`target` is a node)
 records no decision: `move_no_target` would be the wrong name for it, and
 `relish drain status` says why it has no move yet. Each `moving_cold` entry
 without a move carries `waiting`: the council's own refusal for a move of
-that replica, or `drain::COLD_MOVE_FINDING_A_NODE`. `relish drain status`,
+that replica, or `drain::COLD_MOVE_FINDING_A_NODE` and the labels the app
+requires. The status is worked out from council state, which doesn't have the
+nodes' labels, so it can't say that none of them matches. `relish drain status`,
 `relish wtf` and the timeline print it through
 `ColdMoveWorkload::no_move_yet`.
 

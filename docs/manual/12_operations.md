@@ -577,8 +577,13 @@ Some work can't move, and the drain names it instead of breaking it:
   would place it on that holds no replica of the app. The leader checks the
   node has room for it, as it does for `relish move`, so a drain never sends
   a replica somewhere it can't start. With no such node the replica waits:
-  `relish drain status` shows it as moving cold with no move yet, and the
-  leader's Bun log says why ("no node can take it: ..."). The
+  `relish drain status` shows it as moving cold with no move yet, and names the
+  labels the app requires, if any. `relish timeline` (`placement.move_no_target`)
+  and the leader's Bun log say why each node can't take it ("no node can take
+  it: ..."). The same goes for an app whose own node no longer has a label it
+  requires ([labels never move an app off its
+  volume](11_images-and-volumes.md#volumes)): it blocks a plain drain, and with
+  `--move-volumes` it moves to a node that has the label. The
   replica stops, its volume travels, and it starts there (see "Moving a
   replica" above). Its
   move is in `relish move status`, requested by `drain NODE`, and `relish
@@ -592,7 +597,8 @@ Some work can't move, and the drain names it instead of breaking it:
   healthy on an empty volume, so its health isn't the test. The status says where it was set
   aside; `relish volumes` lists it if it's still there. A replica with no
   move yet says why: `no move yet:` and the reason, such as the app's budget,
-  a rollout in flight, or that the leader is finding a node for it.
+  a rollout in flight, or that the leader is finding a node for it (`..., which
+  has to have disk=ssd`).
   A replica a drain or a rollout is already relocating can't be moved as
   well. `--move-volumes` is your choice to stop a stateful app for the
   move; a host path still blocks. With `--force` as well, a replica whose
@@ -650,7 +656,7 @@ node-2: draining (started by alice, times out at unix 1765800000)
   moving   default/web replica 1: its replacement starts elsewhere first
   blocked  default/db replica 0: keeps its data in a managed volume on this node
   stays    system/ship replica 2: a daemon set runs on every node
-only work that can't move is left: `relish drain node-2 --force` stops it and leaves its data, or `relish uncordon node-2` gives up
+only blocked work is left: `relish drain node-2 --move-volumes` moves each app with a managed volume to another node, data and all, and stops it meanwhile; `relish drain node-2 --force` stops it and leaves its data, or `relish uncordon node-2` gives up
 ```
 
 `--force` stops the blocked workloads. Their data stays on the node, and they
