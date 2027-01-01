@@ -215,7 +215,7 @@ async fn a_long_build_output_is_cut() {
     let stub = Stub::start(Answers {
         build: serde_json::json!({
             "status": "failed",
-            "reason": vec!["x".repeat(5000); 200].join("\n"),
+            "reason": format!("{}\nthe end", vec!["x".repeat(5000); 200].join("\n")),
         }),
         ..Default::default()
     })
@@ -223,7 +223,10 @@ async fn a_long_build_output_is_cut() {
     let (_directory, source) = manifest(&format!("{BUILD}{APP}"));
     let (value, _) = run_json(&source, false, &stub).await.unwrap_err();
     let output = &value["error"]["stages"]["first_failure"]["output"]["untrusted"];
-    assert_eq!(output["lines"].as_array().unwrap().len(), OUTPUT_LINES);
+    let lines = output["lines"].as_array().unwrap();
+    assert!((2..=OUTPUT_LINES).contains(&lines.len()), "{}", lines.len());
+    // The end is what says why it failed.
+    assert_eq!(lines.last().unwrap(), "the end");
     assert_eq!(output["truncated"], true);
     let length = value.to_string().len();
     assert!(

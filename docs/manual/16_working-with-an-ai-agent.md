@@ -1056,7 +1056,8 @@ relish apply app.toml --build --wait -o json
 It builds the file's `[build.*]` sections, applies only if they all built,
 and waits. `stages.reached` names the stage it got to (`build`, `apply` or
 `wait`), `stages.took` how long each took, and `stages.first_failure` what
-went wrong first, all under `data`, or under `error` when nothing was applied.
+went wrong first, all under `data`, or under `error` when the
+build or the apply failed.
 A failed build is `build_failed`, exit `5`, with the end of its output in an
 `untrusted` object. Keep the same tag from try to try: every build that succeeds
 has a new digest and rolls out, which `stages.rolling_out` lists. That's true

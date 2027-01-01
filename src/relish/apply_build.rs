@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use super::agent::budget::add_untrusted_notice;
 use super::agent::envelope::{BuildInfo, CommandName, Envelope, NextStep};
 use super::agent::lease::lease_error;
-use super::agent::untrusted::{Origin, Untrusted, carries_untrusted};
+use super::agent::untrusted::{DEFAULT_LINE_BYTES_MAX, Origin, Untrusted, carries_untrusted};
 use super::apply_wait::{self, Applied, ApplyWaitData, JobLine, default_namespace};
 use super::client::BunClient;
 use super::commands::{BUILD_WAIT, BuildReport, BuildRun, BuiltImage, context_path};
@@ -36,8 +36,11 @@ use crate::config::fingerprint::app_resource_key;
 /// `image_count` and `rolling_out_count` count them all.
 const LISTED: usize = 20;
 
-/// How many lines of a failed build's output an answer carries.
-const OUTPUT_LINES: usize = 20;
+/// How much of the end of a failed build's output an answer carries: this
+/// many lines, and about this many bytes. A node sends 40 lines and 4 KiB at
+/// most; these hold for any node.
+const OUTPUT_LINES: usize = 50;
+const OUTPUT_BYTES: usize = 8 * 1024;
 
 /// The stages of `relish apply --build`, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -122,8 +125,11 @@ pub struct Stages {
     pub image_count: usize,
     /// The first 20 of them.
     pub images: Vec<BuiltImage>,
-    /// How many apps that were already applied have a new digest, and so
-    /// roll out. A build of unchanged content makes a new digest too.
+    /// How many apps that were already applied were seen to have a new
+    /// digest, and so roll out. A build of unchanged content makes a new
+    /// digest too. Zero doesn't prove that nothing rolls out: this compares
+    /// a look before the apply with one after, and either can fail or come
+    /// too early.
     pub rolling_out_count: usize,
     /// The first 20 of them.
     pub rolling_out: Vec<NewDigest>,
@@ -186,7 +192,9 @@ pub enum ApplyData {
     Applied(AppliedData),
 }
 
-/// Why `relish apply --build` stopped with the manifest not applied.
+/// Why `relish apply --build` stopped: a refusal, a build that failed, or an
+/// apply that failed. After a server error or a lost connection the cluster
+/// may have taken the apply all the same.
 #[derive(Debug)]
 pub struct Stopped {
     /// What stopped it.
@@ -387,11 +395,19 @@ fn build_stopped(name: &str, error: RelishError, mut stages: Stages) -> Stopped 
     let error = match error {
         RelishError::BuildFailed { reason } => {
             let lines: Vec<&str> = reason.lines().collect();
-            let kept = Untrusted::new(
-                Origin::BuildOutput,
-                lines.iter().take(OUTPUT_LINES).copied(),
-            );
-            let kept = if lines.len() > OUTPUT_LINES {
+            let mut bytes = 0;
+            let fitting = lines
+                .iter()
+                .rev()
+                .take(OUTPUT_LINES)
+                .take_while(|line| {
+                    bytes += line.len().min(DEFAULT_LINE_BYTES_MAX);
+                    bytes <= OUTPUT_BYTES
+                })
+                .count();
+            let last = &lines[lines.len() - fitting..];
+            let kept = Untrusted::new(Origin::BuildOutput, last);
+            let kept = if fitting < lines.len() {
                 kept.mark_truncated()
             } else {
                 kept

@@ -1713,6 +1713,33 @@ async fn an_unchanged_page_built_again_still_ends_ready() {
         assert_eq!(stages.rolling_out_count, rolls_out, "{stages:?}");
     }
 
+    // A step that says why it failed on stdout, as compilers do.
+    std::fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /\n\
+         RUN [\"/busybox\", \"sh\", \"-c\", \"echo page.ts: type error; echo on stderr >&2; exit 1\"]\n",
+    )
+    .unwrap();
+    let stopped = build_and_apply(&source, Json, Some(wait), &client)
+        .await
+        .unwrap_err();
+    let output = stopped
+        .stages
+        .unwrap()
+        .first_failure
+        .unwrap()
+        .output
+        .unwrap();
+    let at = |text: &str| output.lines().iter().rposition(|line| line.contains(text));
+    // Buildah relays a step's two streams apart, so their order isn't exact;
+    // its own verdict comes last.
+    let verdict = at("exit status 1").unwrap_or_else(|| panic!("{output:?}"));
+    for printed in ["page.ts: type error", "on stderr"] {
+        // Not the `STEP` line, which quotes the command.
+        let shown = output.lines().iter().position(|line| line == printed);
+        assert!(shown.is_some_and(|line| line < verdict), "{output:?}");
+    }
+
     client.stop("rbtest-rebuilt", "default").await.unwrap();
     registry_shutdown.cancel();
 }

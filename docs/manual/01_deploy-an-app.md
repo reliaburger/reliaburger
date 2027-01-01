@@ -1168,9 +1168,13 @@ build has a digest of its own. The output says when an app's digest changed.
 If you haven't changed the code, apply without `--build`.
 
 - **A build that fails stops there.** Nothing is applied, the cluster runs
-  what it ran before, and the end of the build's output says why.
-- **A token that can't apply is refused first**, before anything is uploaded
-  or built, with the refusal `relish apply` gives.
+  what it ran before, and the end of the build's output says why: its last 40
+  lines, stdout and stderr together, 4 KiB at most. The cluster keeps them with
+  the build, so don't print secrets in a `RUN` step.
+- **A token whose role can't apply is refused first**, before anything is
+  uploaded or built, with the refusal `relish apply` gives. That covers the
+  role only. A token scoped to other namespaces is refused when its build
+  reaches the cluster: its context is uploaded by then, but nothing is applied.
 - **The file must be a local one** with at least one `[build.*]` section,
   because the contexts are directories beside it. A URL or standard input is a
   usage error, and so is a file with nothing to build.
@@ -1187,7 +1191,11 @@ With `-o json` the answer is one envelope. `stages` says how far it got:
 `reached` (`build`, `apply` or `wait`), how long each stage `took`, the
 `images` it built with their platforms and why, the apps `rolling_out` onto a
 new digest (`was` and `now`), and the `first_failure`. It's under `data` once
-the file was applied, and under `error` when it wasn't. What a failed build
+the cluster answered that the file was applied, and under `error` when the
+build or the apply failed. After an apply that failed with a `5xx` or a lost
+connection, `relish` can't tell whether the cluster took the change: look with
+`relish apps`. `rolling_out` comes from a look before the apply and one after,
+so an empty list doesn't prove that nothing rolls out. What a failed build
 printed is in `first_failure.output`, an `untrusted` object.
 
 ### Scaling without editing the file

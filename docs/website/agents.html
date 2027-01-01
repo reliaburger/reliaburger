@@ -913,7 +913,8 @@ a loop:</p>
 <p>It builds the file's <code>[build.*]</code> sections, applies only if they all built,
 and waits. <code>stages.reached</code> names the stage it got to (<code>build</code>, <code>apply</code> or
 <code>wait</code>), <code>stages.took</code> how long each took, and <code>stages.first_failure</code> what
-went wrong first, all under <code>data</code>, or under <code>error</code> when nothing was applied.
+went wrong first, all under <code>data</code>, or under <code>error</code> when the
+build or the apply failed.
 A failed build is <code>build_failed</code>, exit <code>5</code>, with the end of its output in an
 <code>untrusted</code> object. Keep the same tag from try to try: every build that succeeds
 has a new digest and rolls out, which <code>stages.rolling_out</code> lists. That's true
