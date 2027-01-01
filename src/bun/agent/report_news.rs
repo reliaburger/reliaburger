@@ -12,6 +12,9 @@
 //! forgotten once the leader takes the placement away, so on a full cluster
 //! the leader tries one node after another, and the report interval is what
 //! paces it.
+//!
+//! Jobs make no news, however many a node runs: the supervisor holds only
+//! instances of apps, and the task executor keeps its attempts to itself.
 
 use std::collections::{HashMap, HashSet};
 
