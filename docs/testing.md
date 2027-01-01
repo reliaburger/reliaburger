@@ -1275,11 +1275,12 @@ elsewhere gets:
 
 - `Refuses`: a 403, with an access check's text.
 - `Filters`: an answer that must not carry the marker.
-- `NotTenantData(reason)`: the row shows every caller the same, and the
-  answer must not carry the marker either. A reason that starts "not seeded"
-  is an admission: the row could show a tenant's things, and the harness has
-  none of that kind, so the check is idle there. Seeding it is the way to
-  turn one of those into `Filters`.
+- `NotTenantData(reason)`: the row shows every caller the same, because what
+  it shows belongs to no tenant. The answer must not carry the marker either.
+- `NotSeeded`: nothing is known from this test. The harness seeds nothing the
+  row would show, so the marker check is idle there. Where an issue covers
+  the row, the entry carries its number. Seeding the row is the way to turn
+  it into `Filters`.
 
 Both scoped callers are held to it. A row with no entry fails, which is how a
 new read is made to choose.
@@ -1299,7 +1300,7 @@ new read is made to choose.
 - **The dashboard's decision forms** (`BROWSER_FORMS`). They need a browser
   session, so every bearer gets the same refusal page. `proposal_tests`
   covers them.
-- **The rows under "not seeded"**, as above, and the rows whose own caller
+- **The `NotSeeded` rows**, as above, and the rows whose own caller
   can't succeed here (`CONTROL_STOPS`): for those the request is shown to
   pass the access checks, not to work.
 
@@ -1331,7 +1332,7 @@ cargo nextest run --lib -E 'test(refusal_tests)' --success-output immediate
 - `answered reads by a scoped token checked` counts the marker checks, with
   the rows where an unscoped reader does see the marker, which is what shows
   the check has something to find, and the `SCOPED_READS` entries of each
-  kind.
+  kind, with "not tenant data" and "not seeded (check idle)" counted apart.
 - `rows whose own caller stops at a wrong caller's status` lists the rows
   where the two answers had to be compared.
 - `public rows called by a stranger` counts `PUBLIC_ROWS`.

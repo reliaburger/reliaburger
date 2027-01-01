@@ -211,10 +211,12 @@ enum Scoped {
     Filters,
     /// It answers everyone the same, because what it shows belongs to no
     /// tenant, for the reason given. The answer must not carry [`MARKER`]
-    /// either. A reason that starts "not seeded" means the row could show a
-    /// tenant's things and the harness has none of that kind, so the check
-    /// is idle there.
+    /// either.
     NotTenantData(&'static str),
+    /// Nothing is known from this test: the harness seeds nothing the row
+    /// would show, so the marker check is idle. The text is an issue's
+    /// number where there is one, and empty otherwise.
+    NotSeeded(&'static str),
 }
 
 /// Every row any token may read, with what a scoped token gets from it. A
@@ -223,12 +225,8 @@ enum Scoped {
 const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (Method::Get, "/", Scoped::Filters),
     (Method::Get, "/ui/app/{app}/{namespace}", Scoped::Refuses),
-    (
-        Method::Get,
-        "/ui/node/{name}",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
-    (Method::Get, "/ui/gitops", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/ui/node/{name}", Scoped::NotSeeded("")),
+    (Method::Get, "/ui/gitops", Scoped::NotSeeded("")),
     (Method::Get, "/ui/fragment/apps", Scoped::Filters),
     (Method::Get, "/ui/fragment/batches", Scoped::Filters),
     (
@@ -237,11 +235,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         Scoped::NotTenantData(CLUSTER_FACTS),
     ),
     (Method::Get, "/ui/fragment/summary", Scoped::Filters),
-    (
-        Method::Get,
-        "/ui/fragment/alerts",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/ui/fragment/alerts", Scoped::NotSeeded("")),
     (
         Method::Get,
         "/ui/fragment/app/{app}/{namespace}/instances",
@@ -288,21 +282,13 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/logs/query/{app}/{namespace}",
         Scoped::Refuses,
     ),
-    (
-        Method::Get,
-        "/v1/capabilities",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/v1/capabilities", Scoped::NotSeeded("#3462")),
     (
         Method::Get,
         "/v1/capabilities/cluster",
-        Scoped::NotTenantData(NOT_SEEDED),
+        Scoped::NotSeeded("#3462"),
     ),
-    (
-        Method::Get,
-        "/v1/diagnostics",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/v1/diagnostics", Scoped::NotSeeded("#3461")),
     (Method::Get, "/v1/diagnostics/apps", Scoped::Filters),
     (Method::Get, "/v1/diagnostics/rollouts", Scoped::Filters),
     (Method::Post, "/v1/path", Scoped::Refuses),
@@ -319,12 +305,12 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (
         Method::Get,
         "/v1/nodes/{node}/relay/{*path}",
-        Scoped::NotTenantData(NOT_SEEDED),
+        Scoped::NotTenantData(RELAYS),
     ),
     (
         Method::Post,
         "/v1/nodes/{node}/relay/{*path}",
-        Scoped::NotTenantData(NOT_SEEDED),
+        Scoped::NotTenantData(RELAYS),
     ),
     (
         Method::Get,
@@ -334,12 +320,12 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (
         Method::Get,
         "/v1/upgrade/status",
-        Scoped::NotTenantData(NOT_SEEDED),
+        Scoped::NotSeeded("#3462"),
     ),
     (
         Method::Get,
         "/v1/upgrade/cluster",
-        Scoped::NotTenantData(NOT_SEEDED),
+        Scoped::NotTenantData(UPGRADE_FACTS),
     ),
     (
         Method::Get,
@@ -351,70 +337,34 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/os/settings",
         Scoped::NotTenantData(CLUSTER_FACTS),
     ),
-    (
-        Method::Get,
-        "/v1/os/rollout",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
-    (Method::Get, "/v1/acme", Scoped::NotTenantData(NOT_SEEDED)),
-    (
-        Method::Get,
-        "/v1/addresses",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/v1/os/rollout", Scoped::NotSeeded("#3462")),
+    (Method::Get, "/v1/acme", Scoped::NotSeeded("#3461")),
+    (Method::Get, "/v1/addresses", Scoped::NotSeeded("")),
     (Method::Get, "/v1/resilience", Scoped::Refuses),
-    (Method::Get, "/v1/moves", Scoped::NotTenantData(NOT_SEEDED)),
-    (
-        Method::Get,
-        "/v1/rehearsals",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
-    (Method::Get, "/v1/gitops", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/moves", Scoped::NotSeeded("#3461")),
+    (Method::Get, "/v1/rehearsals", Scoped::NotSeeded("")),
+    (Method::Get, "/v1/gitops", Scoped::NotSeeded("#3461")),
     (
         Method::Get,
         "/v1/policies",
         Scoped::NotTenantData(CLUSTER_FACTS),
     ),
-    (
-        Method::Get,
-        "/v1/policies/audit",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
-    (Method::Get, "/v1/leases", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/policies/audit", Scoped::NotSeeded("")),
+    (Method::Get, "/v1/leases", Scoped::NotSeeded("")),
     (Method::Get, "/v1/proposals", Scoped::Filters),
     (Method::Get, "/v1/proposals/{id}", Scoped::Filters),
-    (
-        Method::Get,
-        "/v1/chaos/status",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/v1/chaos/status", Scoped::NotSeeded("#3462")),
     (
         Method::Get,
         "/v1/snapshots/{namespace}/{app}",
         Scoped::Refuses,
     ),
-    (
-        Method::Get,
-        "/v1/volumes",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/v1/volumes", Scoped::NotSeeded("")),
     (Method::Get, "/v1/fault", Scoped::Filters),
-    (
-        Method::Get,
-        "/v1/fault/attempts",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
-    (
-        Method::Get,
-        "/v1/resolve",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
-    (
-        Method::Get,
-        "/v1/resolve/{name}",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
-    (Method::Get, "/v1/routes", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/fault/attempts", Scoped::NotSeeded("")),
+    (Method::Get, "/v1/resolve", Scoped::NotSeeded("")),
+    (Method::Get, "/v1/resolve/{name}", Scoped::NotSeeded("")),
+    (Method::Get, "/v1/routes", Scoped::NotSeeded("")),
     (Method::Get, "/v1/metrics", Scoped::Refuses),
     (Method::Get, "/v1/metrics/summary", Scoped::Refuses),
     (Method::Get, "/v1/metrics/keys", Scoped::Refuses),
@@ -432,17 +382,13 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/metrics/app/{app}/{namespace}/chart",
         Scoped::Refuses,
     ),
-    (Method::Get, "/v1/alerts", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/alerts", Scoped::NotSeeded("")),
     (Method::Get, "/v1/logs/sql", Scoped::Refuses),
-    (
-        Method::Get,
-        "/v1/deploys/active",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/v1/deploys/active", Scoped::NotSeeded("")),
     (Method::Get, "/v1/deploys/operations", Scoped::Filters),
     (Method::Get, "/v1/deploys/history/{app}", Scoped::Refuses),
     (Method::Get, "/v1/nodes/{node}/drain", Scoped::Refuses),
-    (Method::Get, "/v1/images", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/images", Scoped::NotSeeded("")),
     (Method::Get, "/v1/batch/{id}", Scoped::Refuses),
     (Method::Get, "/v1/batch/summaries", Scoped::Filters),
     (Method::Get, "/v1/batch/{id}/results", Scoped::Refuses),
@@ -451,11 +397,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/batch/{id}/tasks/{index}/logs",
         Scoped::Refuses,
     ),
-    (
-        Method::Get,
-        "/v1/build/{id}",
-        Scoped::NotTenantData(NOT_SEEDED),
-    ),
+    (Method::Get, "/v1/build/{id}", Scoped::NotSeeded("")),
     (
         Method::Get,
         "/v1/secret/public-key",
@@ -464,8 +406,8 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
 ];
 
 const CLUSTER_FACTS: &str = "the cluster's own facts, which belong to no tenant";
-const NOT_SEEDED: &str =
-    "not seeded: the harness holds nothing of a tenant's that this row would show";
+const RELAYS: &str = "a relay: the node it forwards to answers, as the caller's own credential";
+const UPGRADE_FACTS: &str = "the cluster upgrade's versions and nodes, which belong to no tenant";
 
 /// The dashboard's decision forms. They act as an API token pasted into a
 /// form that a browser session shows, so every caller with only a bearer
@@ -497,7 +439,9 @@ enum ExceptionReason {
     /// The object the row acts on can't be made in this harness, so every
     /// caller with the role gets the same 404, whatever its scope.
     NoSuchObject,
-    SeeTheMaintainer,
+    /// A gap somebody knows about. The text is its issue's number where
+    /// there is one.
+    KnownGap(&'static str),
 }
 
 /// The combinations whose status can't be asserted, each with its reason.
@@ -527,13 +471,13 @@ const EXCEPTIONS: &[(Method, &str, Option<CallerKind>, ExceptionReason)] = &[
         Method::Post,
         "/v1/logs/export",
         Some(CallerKind::OtherNamespace),
-        ExceptionReason::SeeTheMaintainer,
+        ExceptionReason::KnownGap("#3461"),
     ),
     (
         Method::Post,
         "/v1/test/leases/{id}/renew",
         Some(CallerKind::OtherNamespace),
-        ExceptionReason::SeeTheMaintainer,
+        ExceptionReason::KnownGap(""),
     ),
 ];
 
@@ -2548,11 +2492,11 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
             .count()
     };
     println!(
-        "promise 9:   SCOPED_READS: refuses {}, filters {}, not tenant data {} (of which not seeded {})",
+        "promise 9:   SCOPED_READS: refuses {}, filters {}, not tenant data {}, not seeded (check idle) {}",
         entries(|scoped| *scoped == Scoped::Refuses),
         entries(|scoped| *scoped == Scoped::Filters),
         entries(|scoped| matches!(scoped, Scoped::NotTenantData(_))),
-        entries(|scoped| *scoped == Scoped::NotTenantData(NOT_SEEDED)),
+        entries(|scoped| matches!(scoped, Scoped::NotSeeded(_))),
     );
     println!(
         "promise 9: rows whose own caller stops at a wrong caller's status {}: {same_status:?}",
@@ -2823,7 +2767,7 @@ async fn a_proposal_changes_nothing_until_a_person_or_a_policy_approves_it() {
 
 /// The callers of a node fault whose outcome isn't asserted.
 const NODE_FAULT_EXCEPTIONS: &[(&str, ExceptionReason)] =
-    &[("scoped admin", ExceptionReason::SeeTheMaintainer)];
+    &[("scoped admin", ExceptionReason::KnownGap("#3461"))];
 
 /// A real fault on an app in `default`, and an Admin token scoped to
 /// another namespace trying every way of clearing it. What counts is that
