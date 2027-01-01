@@ -166,7 +166,7 @@ pub fn member(index: usize, now: Instant) -> MembershipSnapshot {
         incarnation: 1,
         is_council: false,
         is_leader: false,
-        labels: BTreeMap::new(),
+        labels: BTreeMap::new().into(),
         // node-4 older than node-5 so replacement selection is deterministic.
         first_seen: now - Duration::from_secs(700 - index as u64 * 10),
         resources: None,
@@ -954,6 +954,7 @@ pub async fn try_start_wired_node(options: WiredNodeOptions) -> std::io::Result<
         cluster_http.clone(),
         Some(reconciler_state_dir),
         reliaburger::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+        None,
     );
 
     // HTTP API (serves /v1/placements for the reconcilers).

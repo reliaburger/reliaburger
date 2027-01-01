@@ -528,7 +528,7 @@ fn member(
         incarnation: 1,
         is_council: false,
         is_leader: false,
-        labels: Default::default(),
+        labels: std::collections::BTreeMap::new().into(),
         first_seen: std::time::Instant::now(),
         resources: None,
     }
@@ -801,7 +801,7 @@ async fn roster(
             gossip_address: "127.0.0.1:2".parse().unwrap(),
             state: *state,
             incarnation: 1,
-            labels: Default::default(),
+            labels: crate::meat::NodeLabels::Heard(Default::default()),
         })
         .collect();
     known
@@ -1321,4 +1321,91 @@ async fn the_leader_refuses_a_standby_by_what_the_nodes_report() {
     let some = leader_api_with_capabilities(&council, &[("a", false), ("b", true)]).await;
     let (status, body) = apply_db(some).await;
     assert!(!body.contains("[standby]"), "{status}: {body}");
+}
+
+/// Review of #3385: while the leader waits out a dead home, its copy goes on
+/// ageing, but nothing is being written to lose. `relish wtf` and `inspect`
+/// must judge the copy by its age when the home was last heard from, as the
+/// leader's failover does, or they'd send an operator to fail the app over
+/// by hand just before the leader does it.
+#[tokio::test]
+async fn a_dead_homes_copy_is_judged_by_its_age_at_the_homes_last_word() {
+    let council = council_with_standby("ev-home", "ev-standby").await;
+    let dir = tempfile::tempdir().unwrap();
+    let leader = node_api_full(
+        &council,
+        "ev-leader",
+        dir.path().to_path_buf(),
+        &["ev-standby"],
+        |router| router,
+    )
+    .await;
+    // Five minutes' window: a copy is too old at four.
+    let taken = crate::mustard::stats::now_unix_ms() - 250_000;
+    record_cut(&council, "ev-standby", 1, taken).await;
+    for (silent_secs, withheld) in [(100, false), (1, true)] {
+        // The leader took over that long ago and has heard nothing since.
+        *council.writer_contacts().lock().await = Default::default();
+        council.writer_contacts().lock().await.observe_term(
+            council.current_term(),
+            std::time::Instant::now() - std::time::Duration::from_secs(silent_secs),
+        );
+        let apps: serde_json::Value = reqwest::get(format!("http://{leader}/v1/diagnostics/apps"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let standby = &apps[0]["standby"];
+        let state = if withheld { "stale" } else { "current" };
+        assert_eq!(standby["state"], state, "silent {silent_secs}s: {apps}");
+        assert_eq!(
+            standby["withheld"]
+                .as_str()
+                .is_some_and(|why| why.contains("max_loss of 5m")),
+            withheld,
+            "silent {silent_secs}s: {standby}"
+        );
+    }
+}
+
+/// Review of #3385: a failover and a writer lease count the home's silence
+/// from the contacts' clock, so only the leader's own rounds may start it. A
+/// read in a term they haven't seen leaves them as they were, and judges the
+/// copy as if the home had been heard from now.
+#[tokio::test]
+async fn reading_the_evidence_never_starts_the_leases_clock() {
+    let council = council_with_standby("rd-home", "rd-standby").await;
+    let dir = tempfile::tempdir().unwrap();
+    let leader = node_api_full(
+        &council,
+        "rd-leader",
+        dir.path().to_path_buf(),
+        &["rd-standby"],
+        |router| router,
+    )
+    .await;
+    let taken = crate::mustard::stats::now_unix_ms() - 250_000;
+    record_cut(&council, "rd-standby", 1, taken).await;
+    let mut older = crate::moves::writer_lease::WriterContacts::new();
+    older.observe_term(
+        council.current_term() - 1,
+        std::time::Instant::now() - std::time::Duration::from_secs(100),
+    );
+    for contacts in [Default::default(), older] {
+        let before = format!("{contacts:?}");
+        *council.writer_contacts().lock().await = contacts;
+        for path in ["/v1/diagnostics/apps", "/v1/cluster/summary"] {
+            let answer = reqwest::get(format!("http://{leader}{path}"))
+                .await
+                .unwrap();
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            let body: serde_json::Value = answer.json().await.unwrap();
+            if path == "/v1/diagnostics/apps" {
+                assert_eq!(body[0]["standby"]["state"], "stale", "{body}");
+            }
+            let after = format!("{:?}", council.writer_contacts().lock().await);
+            assert_eq!(after, before, "{path} changed the contacts");
+        }
+    }
 }

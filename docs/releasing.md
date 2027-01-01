@@ -1374,6 +1374,16 @@ reason, the app's `required` labels. Such a replica used to be listed in
 the list has anything in it
 ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
+### Upgrading from 0.4.2
+
+0.4.3 can't roll onto a 0.4.2 cluster. It moves the protocol from 66 to 67
+and the state format from 82 to 83, once for the whole release, so a 0.4.3
+node refuses a 0.4.2 peer and a 0.4.2 data directory: start a fresh cluster,
+and carry your configuration over as
+[above](#carrying-your-configuration-to-a-fresh-cluster). Each 0.4.3 change
+that needs the bump is listed under the 0.4.3 note in
+`src/compatibility.rs`.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub
@@ -2508,28 +2518,33 @@ the real `curl … | sh` install against it on every host we advertise.
    - **Failover recovery** (`qualify-failover-recovery.sh`): a three-node
      quickstart cluster of the candidate with nodes 1 and 3 on Btrfs
      volumes, and `failover-ledger`, a standby-protected app that writes a
-     ledger line a second (`node_loss.py`'s ledger). Twelve scenarios, each
-     from wherever the last one left the app
-     ([`failover_recovery.py`](../scripts/release/failover_recovery.py)
-     says what each proves): the home powered off; the standby's Bun
-     killed while the leader waits and the moment the failover commits;
-     the leader's Bun killed just before it decides (the next leader must
-     count `failover_after` again from its takeover) and the moment it
-     commits; the new home's Bun killed once it serves; the old home's
-     Bun killed while it rejoins; the home back before `failover_after`
-     (nothing fails over) and back the moment the failover commits (it
-     never runs the app again); the zombie home, cut off by nftables with
-     its Bun running and with its Bun hung (`SIGSTOP`), which must stop
-     writing by its writer lease; and spike F1's m3, a home whose Bun
-     freezes with a renewal in flight (its renewals held back 1.5 s by
-     netem) and thaws only once the failover is committed. Each scenario
-     reads every copy of the volume on both labelled nodes and judges, from
-     the ledger: no two writers' runs overlapping, nothing in a copy set
-     aside after the decision, a loss within `max_loss` and within the failover record's
-     window, the app on exactly one node, one failover per loss, and the
-     old home the standby again. A fault that missed its phase fails the
-     scenario. About 40 minutes. A failure keeps the "Standby copies of a
-     volume" row where it is.
+     ledger line a second (`node_loss.py`'s ledger). Fourteen scenarios,
+     each from wherever the last one left the app
+     ([`failover_recovery.py`](../scripts/release/failover_recovery.py) says
+     what each proves): the home powered off, and again while it leads; the
+     standby's Bun killed while the leader waits and the moment the failover
+     commits; the leader's Bun killed just before it decides (the next
+     leader must count `failover_after` again from its takeover), again at
+     the shortest window (the app must be left to a person, with the sum in
+     `relish wtf` and `relish inspect`) and the moment it commits; the new
+     home's Bun killed once it serves; the old home's Bun killed while it
+     rejoins; the home back before `failover_after` (nothing fails over) and
+     back the moment the failover commits (it never runs the app again); the
+     zombie home, cut off by nftables with its Bun running and with its Bun
+     hung (`SIGSTOP`), which must stop writing by its writer lease; and
+     spike F1's m3, a home whose Bun freezes with a renewal in flight (its
+     renewals held back 1.5 s by netem) and thaws only once the failover is
+     committed. Each scenario reads every copy of the volume on both
+     labelled nodes and judges, from the ledger: no two writers' runs
+     overlapping, nothing in a copy set aside after the decision, a loss
+     within `max_loss` and within the failover record's window (the app's
+     `max_loss` is 3m, and 10m for the two scenarios that lose the leader
+     while it waits and still expect a failover), the app on exactly one
+     node, one failover per loss, and the old home the standby again. A
+     fault that missed its phase fails the scenario. The record says how
+     long each new leader took to take over: the shortest window allows 10
+     s. About 75 minutes, with `leader-lost-waiting` run three times. A failure keeps the "Standby copies of a volume"
+     row where it is.
 
    **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that
    needs a quiet host, because `relish agent patch build` is a full Rust
@@ -3183,12 +3198,12 @@ the real `curl … | sh` install against it on every host we advertise.
    The `standby` feature (#2114) runs `soak-standby` on a node labelled
    `soak-standby` (1 or 3), a busybox writer that appends a ledger line a
    second to its volume, `SEQ BOOT RUN EPOCH`: the node's boot id, a nonce
-   drawn at each start, and the time, with `max_loss = "2m"`. Every settle
+   drawn at each start, and the time, with `max_loss = "3m"`. Every settle
    and heavy check samples its `standby` in `/v1/diagnostics/apps` and
    `standby_stale` in the home's `/v1/alerts`. Outside fault windows the
-   copy may not stay past its window for more than 420 s, the alert must
-   fire once the copy has been past its window for 150 s, and must not
-   stay firing 150 s after it's back. Every fourth cycle from cycle 0 the
+   copy may not stay late (the product's `stale`, from 120 s) for more than
+   480 s, the alert must fire once the copy has been late for 130 s, and
+   must not stay firing 130 s after a fresh copy. Every fourth cycle from cycle 0 the
    slot cuts the standby's TCP to the home's API port (an nftables table
    on the standby) for 270 s, wants the alert to fire, heals it and wants
    the alert to clear within 240 s (`feature:standby:probe`, 2 in a final,
@@ -3207,7 +3222,8 @@ the real `curl … | sh` install against it on every host we advertise.
    (the last line the old home wrote that the new home holds, against the
    cut) within `max_loss` and within the age the failover record gives its
    cut, every line written before the cut was taken present, the old home
-   the standby within 420 s, and never two writers: no ledger run writes
+   the standby within 420 s, no automatic failover whose record allows for
+   more than `max_loss` (`loss_bound_ms`), and never two writers: no ledger run writes
    after another started, runs never overlap in time, and no copy the old
    home kept aside (`*.move-tombstone-m*`) holds a line written after its
    failover was decided. Every check also counts the failovers the

@@ -1,0 +1,22 @@
+Planted bug: an agent's token can change things without approval.
+
+Promise: 9
+Bug: Authentication gives an agent token its own role instead of lowering it to read-only, so a deployer agent can deploy, stop and delete directly.
+Expect: a change made with an agent's token happens with no approved proposal.
+Test: lib bun::api::proposal_tests::agents_never_mutate_or_approve_and_nobody_approves_their_own
+Reason: failed: \{"status":"stopping"\}\s+left: 202\s+right: 403
+Soak: none yet: #3420 calls every route
+
+diff --git a/src/sesame/auth.rs b/src/sesame/auth.rs
+index 670274c8b..917a95ea4 100644
+--- a/src/sesame/auth.rs
++++ b/src/sesame/auth.rs
+@@ -352,7 +352,7 @@ fn token_context(stored: &ApiToken, principal_id: String) -> AuthContext {
+     // authenticated, means no route has to remember the rule.
+     let role = match stored.kind {
+         TokenKind::Human => stored.role,
+-        TokenKind::Agent => ApiRole::ReadOnly,
++        TokenKind::Agent => stored.role,
+     };
+     AuthContext {
+         token_name: stored.name.clone(),

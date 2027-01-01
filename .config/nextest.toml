@@ -53,6 +53,12 @@ crash-recovery = { max-threads = 1 }
 platform = { host = 'cfg(target_os = "macos")' }
 leak-timeout = { period = "1s", result = "fail" }
 
+# This one measures a build for one architecture against a build for both,
+# and prints the two times even when it passes (#3376).
+[[profile.default.overrides]]
+filter = 'test(=a_buildah_build_for_one_architecture_lands_as_one_signed_image)'
+success-output = "immediate"
+
 # A stop hook test may spend its 30 s pre-stop bound and its 30 s stop
 # confirmation on a host flushing hard (#1794), past the default 60 s.
 [[profile.default.overrides]]

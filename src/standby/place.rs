@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::config::app::AppSpec;
-use crate::meat::NodeId;
 use crate::meat::types::AppId;
+use crate::meat::{LabelMatch, NodeId, NodeLabels};
 
 use super::types::{StandbyChange, StandbyCut, StandbyPhase, StandbyRecord, bounded};
 
@@ -44,8 +44,8 @@ pub const LOST_AFTER: Duration = Duration::from_secs(120);
 pub struct Candidate {
     /// The node.
     pub node: NodeId,
-    /// Its labels.
-    pub labels: BTreeMap<String, String>,
+    /// Its labels, or that this leader hasn't heard them yet.
+    pub labels: NodeLabels,
     /// Gossip sees it alive and the leader has a fresh, ready report.
     pub ready: bool,
     /// What its capability report says about its volumes taking consistent
@@ -105,16 +105,16 @@ fn required_labels(spec: &AppSpec) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// Whether the candidate is known to carry the labels, as a new standby
+/// needs.
 fn matches_labels(candidate: &Candidate, required: &BTreeMap<String, String>) -> bool {
-    required
-        .iter()
-        .all(|(key, value)| candidate.labels.get(key) == Some(value))
+    candidate.labels.compare(required) == LabelMatch::Matches
 }
 
 /// Why `node` can't go on holding the app's standby, or `None` when it can:
 /// it isn't down or retired, and what the leader has heard from it doesn't
 /// rule it out. A node it hasn't heard from lately, or whose capability
-/// report it hasn't had yet, keeps it.
+/// report or labels it hasn't had yet, keeps it.
 fn cannot_keep(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<String> {
     if cluster.retired.contains(node) {
         return Some(format!("{node} was retired"));
@@ -131,7 +131,7 @@ fn cannot_keep(node: &NodeId, spec: &AppSpec, cluster: &ClusterView) -> Option<S
             "{node} no longer has its volumes directory on Btrfs"
         ));
     }
-    if !matches_labels(candidate, &required_labels(spec)) {
+    if candidate.labels.compare(&required_labels(spec)) == LabelMatch::Differs {
         return Some(format!(
             "{node} no longer carries the app's required labels"
         ));
@@ -194,11 +194,13 @@ pub fn choose(spec: &AppSpec, home: &NodeId, cluster: &ClusterView) -> Result<No
         cluster
             .candidates
             .get(home)
-            .and_then(|candidate| candidate.labels.get(key))
+            .and_then(|candidate| candidate.labels.heard()?.get(key))
             .map(|value| (key, value))
     });
     let same_domain = |candidate: &Candidate| {
-        home_domain.is_some_and(|(key, value)| candidate.labels.get(key) == Some(value))
+        home_domain.is_some_and(|(key, value)| {
+            candidate.labels.heard().and_then(|labels| labels.get(key)) == Some(value)
+        })
     };
     open.into_iter()
         .min_by_key(|candidate| {
@@ -446,7 +448,7 @@ mod tests {
     fn candidate(name: &str) -> Candidate {
         Candidate {
             node: node(name),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             ready: true,
             snapshots: Some(true),
             cordoned: false,
@@ -521,24 +523,26 @@ mod tests {
     use proptest::prelude::*;
 
     /// One node of a random cluster: (ready, snapshots, cordoned, retired,
-    /// down, labelled).
-    fn arbitrary_node() -> impl Strategy<Value = (bool, Option<bool>, bool, bool, bool, bool)> {
+    /// down, labelled, or `None` with its labels unheard).
+    fn arbitrary_node()
+    -> impl Strategy<Value = (bool, Option<bool>, bool, bool, bool, Option<bool>)> {
         (
             any::<bool>(),
             proptest::option::of(any::<bool>()),
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
-            any::<bool>(),
+            proptest::option::of(any::<bool>()),
         )
     }
 
     proptest! {
         /// Whatever the cluster and however many rounds it changes under
         /// the record, a standby the leader assigns is never on the app's
-        /// home, and is on a labelled Btrfs node that isn't retired or
-        /// down; a newly chosen one is also ready and not cordoned. Once
-        /// settled, another round changes nothing.
+        /// home, and is on a Btrfs node that isn't retired, down or known to
+        /// lack the label; a newly chosen one is also ready, known to have
+        /// the label and not cordoned. Once settled, another round changes
+        /// nothing.
         #[test]
         fn an_assigned_standby_always_meets_the_rules(
             rounds in proptest::collection::vec(
@@ -554,10 +558,13 @@ mod tests {
                     nodes.iter().enumerate()
                 {
                     let name = node(&format!("n{index}"));
-                    let mut labels = BTreeMap::new();
-                    if *labelled {
-                        labels.insert("disk".to_string(), "ssd".to_string());
-                    }
+                    let labels = match labelled {
+                        None => NodeLabels::Unheard,
+                        Some(false) => BTreeMap::new().into(),
+                        Some(true) => {
+                            BTreeMap::from([("disk".to_string(), "ssd".to_string())]).into()
+                        }
+                    };
                     view.candidates.insert(name.clone(), Candidate {
                         node: name.clone(),
                         labels,
@@ -582,12 +589,14 @@ mod tests {
                     prop_assert_ne!(chosen, &node(&home));
                     prop_assert!(candidate.snapshots != Some(false));
                     prop_assert!(!view.retired.contains(chosen) && !view.down.contains(chosen));
-                    prop_assert_eq!(candidate.labels.get("disk").map(String::as_str), Some("ssd"));
+                    let fit = candidate.labels.compare(&required_labels(&spec));
+                    prop_assert!(fit != LabelMatch::Differs);
                     // A new node must be ready, open and say it's on
                     // Btrfs; a standby that stays where it is (re-seeded
                     // from a new home) need only still hold.
                     if before.as_ref() != Some(chosen) {
                         prop_assert!(candidate.ready && !candidate.cordoned);
+                        prop_assert_eq!(fit, LabelMatch::Matches);
                         prop_assert_eq!(candidate.snapshots, Some(true));
                     }
                 }
@@ -674,11 +683,8 @@ mod tests {
         let reason = choose(&spec, &node("a"), &view).unwrap_err();
         assert!(reason.contains("required labels"), "{reason}");
         for name in ["b", "c"] {
-            view.candidates
-                .get_mut(&node(name))
-                .unwrap()
-                .labels
-                .insert("disk".into(), "ssd".into());
+            view.candidates.get_mut(&node(name)).unwrap().labels =
+                BTreeMap::from([("disk".into(), "ssd".into())]).into();
         }
         view.candidates.get_mut(&node("b")).unwrap().snapshots = Some(false);
         assert_eq!(choose(&spec, &node("a"), &view), Ok(node("c")));
@@ -749,7 +755,7 @@ mod tests {
         let labelled = || {
             let mut view = three();
             for candidate in view.candidates.values_mut() {
-                candidate.labels.insert("disk".into(), "ssd".into());
+                candidate.labels = BTreeMap::from([("disk".into(), "ssd".into())]).into();
             }
             view
         };
@@ -764,7 +770,7 @@ mod tests {
                 view.candidates.get_mut(&node("b")).unwrap().snapshots = Some(false);
             }),
             ("labels", |view: &mut ClusterView| {
-                view.candidates.get_mut(&node("b")).unwrap().labels.clear();
+                view.candidates.get_mut(&node("b")).unwrap().labels = BTreeMap::new().into();
             }),
         ] {
             let mut standbys = Standbys::default();

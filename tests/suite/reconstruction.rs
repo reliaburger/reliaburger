@@ -121,6 +121,7 @@ fn build_aggregated(entries: Vec<(NodeId, Vec<(&str, &str)>)>) -> AggregatedStat
     AggregatedState {
         leadership_epoch: None,
         receive_deadlines: Default::default(),
+        received_at: Default::default(),
         reports,
         stale_nodes: Default::default(),
         stale_since: Default::default(),

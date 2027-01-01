@@ -24,13 +24,14 @@ TAKEN = CUT_AT - 50         # the cut the standby holds was taken 50 s before
 DECIDED = CUT_AT + 130      # the leader decided
 
 
-def move(cut_age=None, max_loss=120, taken=TAKEN, decided=DECIDED, move_id=7):
+def move(cut_age=None, max_loss=180, taken=TAKEN, decided=DECIDED, move_id=7, loss_bound=None, automatic=True):
     return {"id": move_id, "mode": "failover", "source": "rb-a-1", "target": "rb-a-3",
             "replica": {"app": {"name": "soak-standby", "namespace": "default"}, "ordinal": 0},
             "requested_at_unix_ms": decided * 1000,
             "failover": {"cut": {"name": "g1-9", "taken_at_unix_ms": taken * 1000},
                          "cut_age_ms": (decided - taken if cut_age is None else cut_age) * 1000,
-                         "max_loss_ms": max_loss * 1000, "automatic": True, "generation": 1}}
+                         "loss_bound_ms": (CUT_AT - taken + 60 if loss_bound is None else loss_bound) * 1000,
+                         "max_loss_ms": max_loss * 1000, "automatic": automatic, "generation": 1}}
 
 
 def good_ledger(old_last_t=TAKEN, new_first_t=DECIDED + 20):
@@ -68,10 +69,18 @@ class Slots(unittest.TestCase):
         self.assertIn("wasn't serving again", self.judge(slot(t=NOW + 1, serving_after=None))[0])
 
     def test_a_loss_past_max_loss_by_the_ledger_fails(self):
-        # The ledger ends 200 s before the power went: 200 s lost, past 120.
+        # The ledger ends 200 s before the power went: 200 s lost, past 180.
         details = self.judge(slot(ledger=good_ledger(old_last_t=CUT_AT - 200), move=move(cut_age=330)))
-        self.assertTrue(any("lost 200 s of writes, past the app's 120 s max_loss" in detail for detail in details),
+        self.assertTrue(any("lost 200 s of writes, past the app's 180 s max_loss" in detail for detail in details),
                         details)
+
+    def test_an_automatic_failover_whose_record_allows_more_than_max_loss_fails(self):
+        # #3385: the lease's last minute counts, even if the ledger lost less.
+        details = self.judge(slot(move=move(loss_bound=181)))
+        self.assertEqual(len(details), 1, details)
+        self.assertIn("with up to 181 s of writes to lose, past the app's 180 s max_loss", details[0])
+        self.assertEqual(self.judge(slot(t=NOW + 1, move=move(loss_bound=180))), [])
+        self.assertEqual(self.judge(slot(t=NOW + 2, move=move(loss_bound=400, automatic=False))), [])
 
     def test_a_loss_larger_than_the_recorded_window_fails(self):
         # The record says the cut was 20 s old at activation; the ledger
@@ -115,15 +124,16 @@ class Slots(unittest.TestCase):
 
 
 class Moves(unittest.TestCase):
-    def test_every_failover_is_counted_once_and_its_over_window_flag_recorded_not_failed(self):
-        # The record's cut age counts the minutes the home lay dead, so a
-        # 2-minute window is "over" on every automatic failover; the ledger
-        # judges the loss.
+    def test_every_failover_is_counted_once_and_an_automatic_one_past_max_loss_fails(self):
         state = {}
-        text = json.dumps(move(cut_age=60)) + "\n" + json.dumps(move(move_id=8, cut_age=200)) + "\n"
+        text = "".join(json.dumps(line) + "\n" for line in (
+            move(), move(move_id=8, loss_bound=181), move(move_id=9, loss_bound=400, automatic=False)))
+        found = failover.judge_moves(state, text)
+        self.assertEqual([item["check"] for item in found], ["max-loss"])
+        self.assertIn("move 8", found[0]["detail"])
         self.assertEqual(failover.judge_moves(state, text), [])
-        failover.judge_moves(state, text)
-        self.assertEqual((state["failovers"], state["automatic"], state["over_window"]), (2, 2, 1))
+        self.assertEqual((state["failovers"], state["automatic"], state["over_window"]), (3, 2, 2))
+        self.assertEqual(state["window_problems"], 1)
         self.assertEqual(state["moves_seen"]["7"], DECIDED)
 
     def test_a_copy_kept_aside_is_judged_against_its_own_failover(self):
@@ -153,11 +163,14 @@ class Gates(unittest.TestCase):
 
     def test_rows(self):
         metadata = {"schedule": "compressed"}
-        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 1}, metadata, 0)], ["PASS", "PASS"])
-        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 1, "writer_problems": 1}, metadata, 0)],
-                         ["PASS", "FAIL"])
-        self.assertEqual([row["verdict"] for row in failover.gates({"slots_ok": 3}, {"tier": "final"}, 0)],
-                         ["FAIL", "PASS"])
+
+        def verdicts(state, metadata=metadata):
+            return [row["verdict"] for row in failover.gates(state, metadata, 0)]
+
+        self.assertEqual(verdicts({"slots_ok": 1}), ["PASS", "PASS", "PASS"])
+        self.assertEqual(verdicts({"slots_ok": 1, "writer_problems": 1}), ["PASS", "FAIL", "PASS"])
+        self.assertEqual(verdicts({"slots_ok": 1, "window_problems": 1}), ["PASS", "PASS", "FAIL"])
+        self.assertEqual(verdicts({"slots_ok": 3}, {"tier": "final"}), ["FAIL", "PASS", "PASS"])
 
 
 # A stand-in cluster for feature_failover_cycle: soak-standby on node 1 with

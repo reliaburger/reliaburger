@@ -308,6 +308,7 @@ pub async fn start_hollow_node(spec: HollowSpec) -> std::io::Result<HollowNode> 
         reliaburger::cluster::ClusterHttp::plaintext(),
         Some(data_dir),
         reliaburger::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+        None,
     );
 
     // The API answers the council's fan-outs, the summary's share among

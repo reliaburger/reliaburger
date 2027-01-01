@@ -25,11 +25,12 @@
 # shellcheck source=../node-loss.sh
 . "$repository/scripts/release/sustained/node-loss.sh"
 
-standby_max_loss=120
-# Cut for the window, the alert's 60 s hold and a 30 s evaluation, and a
-# minute's slack.
-standby_cut_seconds=$(( standby_max_loss + 150 ))
-# Healed, the next copy comes within an interval (60 s) or a retry (30 s);
+standby_max_loss=180
+# Cut for the window (the alert fires once the copy is late, at 110 s), the
+# alert's lag (a collection, 10 s, and two evaluations, 30 s each) and
+# slack.
+standby_cut_seconds=$(( standby_max_loss + 90 ))
+# Healed, the next copy comes within an interval (90 s) or a retry (30 s);
 # the alert clears at its next evaluation.
 standby_clear_seconds=240
 standby_table=soak_standby_probe

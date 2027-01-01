@@ -416,7 +416,11 @@ proposes them with <code>relish agent propose</code>.</p>
 <p><code>diagnose</code> exits <code>0</code> whatever it finds.</p>
 <p><code>explain crashloop</code> says what a finding means, reading only the binary: its
 <code>meaning</code>, <code>thresholds</code> (the constants the check compares against) and
-<code>decided_in</code>, the line that reports it. With no id it lists every finding.</p>
+<code>decided_in</code>, the line that reports it. With no id it lists every finding.
+A <code>failover-withheld</code> app has lost its node and waits for a person. The
+leader fails an app over by itself only when that can't lose more than the
+app's <code>max_loss</code>, and its reason has the sum. Report it; the choice to lose
+more is your human's.</p>
 <p><code>explain --restart web-0</code>, <code>--placement web-1</code> or <code>--refusal web</code> asks why
 the cluster did something: the <code>rule</code>, its <code>evidence</code> and the code that
 decides it. A decision the records don't hold is <code>not_found</code>, meaning
@@ -916,10 +920,11 @@ session:</p>
 </code></pre>
 <p>From a shell, <code>claude plugin marketplace add reliaburger/reliaburger</code> and then
 <code>claude plugin install reliaburger@reliaburger</code> do the same. The plugin holds
-one skill, <code>reliaburger</code>, which tells Claude to start with <code>relish agent guide</code> whenever you ask about a Reliaburger cluster, and one MCP server,
+one skill, <code>reliaburger</code>, which tells Claude to start with <code>relish agent context</code> whenever you ask about a Reliaburger cluster, and one MCP server,
 <code>relish mcp</code> (see "Through MCP"). Claude Code reads only the skill's name and
-description until it needs the skill, so it costs almost nothing in a session
-that never touches a cluster. Both use the <code>relish</code> on your <code>PATH</code>, and the
+description until it needs the skill, and only the tools' names and the
+server's instructions until it needs a tool, so a session that never touches
+a cluster pays about 800 tokens a turn for both. Both use the <code>relish</code> on your <code>PATH</code>, and the
 server only reads. If <code>relish agent setup</code> already added <code>reliaburger</code> to
 Claude Code, you don't need the plugin's server as well.</p>
 <h3>Other agents</h3>
@@ -1159,7 +1164,8 @@ paragraphs and marked <code>truncated</code>.</li>
 <li><strong>Keep answers small.</strong> <code>relish mcp</code> holds every answer to 8 KiB, about
 2,000 tokens, unless the model asks for more, and the conversation is
 sent again on every turn. At an 8K window, start it with <code>--max-bytes 4096</code>.</li>
-<li><strong>Offer fewer tools.</strong> The 15 tools cost about 2,500 tokens a turn.
+<li><strong>Offer fewer tools.</strong> A client that sends every tool's definition pays
+about 10 KB a turn for the 16 tools, some 3,000 tokens.
 <code>--toolsets</code> keeps the ones a diagnosis needs:</li>
 </ul>
 <pre><code class="language-sh">relish mcp --toolsets context,diagnose,explain,logs,manual,spec

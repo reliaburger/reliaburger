@@ -232,6 +232,12 @@ pub struct NodeStatus {
     pub is_leader: bool,
     /// Node labels (zone, region, etc.).
     pub labels: BTreeMap<String, String>,
+    /// Whether the answering node hasn't yet heard this one say which labels
+    /// it has, so the empty `labels` means "unknown" rather than "none"
+    /// (#3454). Gossip passes on that a node is there before the node's own
+    /// first datagram says what labels it carries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub labels_unheard: bool,
     /// When the answering node first saw this one stop being alive, Unix
     /// milliseconds; `None` while it's alive, or when the answering node
     /// doesn't know. What runs there is unknown since then (#2826).
@@ -723,6 +729,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 let (is_council, is_leader) = roles(&name, m.is_council, m.is_leader);
                 NodeStatus {
                     unreachable_since_unix_ms: None,
+                    labels_unheard: m.labels.heard().is_none(),
                     node_id: name,
                     address: m.address.to_string(),
                     api_address: None,
@@ -730,7 +737,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     incarnation: m.incarnation,
                     is_council,
                     is_leader,
-                    labels: m.labels.clone(),
+                    labels: m.labels.heard().cloned().unwrap_or_default(),
                 }
             })
             .collect();

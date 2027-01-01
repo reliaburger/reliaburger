@@ -83,6 +83,7 @@ fn owner_refusal_body() {
 fn desired_apps() {
     let rows = vec![DesiredAppEvidence {
         drain_waiting: Vec::new(),
+        force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
         app: "db-a".into(),
         namespace: "pg".into(),
@@ -93,6 +94,7 @@ fn desired_apps() {
         volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
+        volume_home_unheard: None,
         unschedulable: None,
         volume_homes: Vec::new(),
         managed_volumes: Vec::new(),

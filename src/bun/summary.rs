@@ -935,6 +935,12 @@ pub struct NodeCapacity {
     /// Every reason it's cordoned for, with who set each. Empty
     /// when it isn't cordoned.
     pub cordoned_by: Vec<crate::cluster::cordon::NodeCordon>,
+    /// How long ago the leader received this node's state report, in
+    /// milliseconds, by the leader's clock. `None` from a leader that
+    /// doesn't say.
+    // #3373: edit_to_verdict.py reads report arrivals from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_age_ms: Option<u64>,
 }
 
 impl NodeCapacity {
@@ -1993,6 +1999,7 @@ mod tests {
             gpu_total,
             cordoned: false,
             cordoned_by: Vec::new(),
+            report_age_ms: None,
         };
         let section = CapacitySection::from_nodes(&[node("node-1", 2, 4), node("node-2", 0, 4)]);
         assert_eq!(section.nodes_reporting, 2);
@@ -2063,6 +2070,7 @@ mod tests {
     fn member(name: &str, state: &str) -> crate::bun::agent::NodeStatus {
         crate::bun::agent::NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: name.to_string(),
             address: "127.0.0.1:9000".to_string(),
             api_address: None,
@@ -2120,6 +2128,7 @@ mod tests {
     fn desired(app: &str, replicas: u32) -> crate::bun::diagnostics::DesiredAppEvidence {
         crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             app: app.to_string(),
             namespace: "default".to_string(),
@@ -2130,6 +2139,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -2154,6 +2164,7 @@ mod tests {
             gpu_total: 2,
             cordoned: false,
             cordoned_by: Vec::new(),
+            report_age_ms: Some(2_500),
         }
     }
 

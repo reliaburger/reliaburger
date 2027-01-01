@@ -463,8 +463,9 @@ fn status_for(
 /// The first four are node-level and fire on pressure, never on idleness:
 /// an idle node is spare capacity, not a fault (#2171). The last four
 /// (#2114) read what a home node writes of its apps' standbys
-/// ([`crate::standby::gauge`]), each for a minute: `standby_stale`, a copy
-/// older than its app's `max_loss`; `standby_seeding_slow`, a first copy
+/// ([`crate::standby::gauge`]): `standby_stale`, a copy that's late, before
+/// it's too old for its app to fail over onto by itself (#3385), at once;
+/// and for a minute each, `standby_seeding_slow`, a first copy
 /// still on its way past `max_loss` plus an hour; `standby_lost`, no node
 /// able to hold one; and `standby_new_volume`, an app started afresh on a
 /// new volume while its standby keeps the old one's last copy.
@@ -516,12 +517,19 @@ pub fn builtin_rules(thresholds: &AlertThresholds) -> Vec<AlertRule> {
             AlertSeverity::Warning,
             "Disk",
         ),
-        standby_rule(
-            "standby_stale",
-            crate::standby::gauge::RATIO_METRIC,
-            1.0,
-            "A standby copy older than its app's max_loss for 1 minute",
-        ),
+        AlertRule {
+            // No hold: it has to be out before the copy is too old to fail
+            // over onto, and two evaluations already take their time
+            // ([`crate::standby::spec::LATE_WARNING`]).
+            for_duration: Duration::ZERO,
+            ..standby_rule(
+                "standby_stale",
+                crate::standby::gauge::LATE_METRIC,
+                1.0,
+                "A standby copy is late: too old for its app to fail over onto by itself, or \
+                 soon to be",
+            )
+        },
         standby_rule(
             "standby_seeding_slow",
             crate::standby::gauge::SEEDING_METRIC,
@@ -969,7 +977,8 @@ mod tests {
                 (
                     "standby_stale".into(),
                     1.0,
-                    "A standby copy older than its app's max_loss for 1 minute".into()
+                    "A standby copy is late: too old for its app to fail over onto by itself, or soon to be"
+                        .into()
                 ),
                 (
                     "standby_seeding_slow".into(),
@@ -1014,7 +1023,8 @@ mod tests {
                 (70.0, "Disk usage above 70% for 5 minutes".into()),
                 (
                     1.0,
-                    "A standby copy older than its app's max_loss for 1 minute".into()
+                    "A standby copy is late: too old for its app to fail over onto by itself, or soon to be"
+                        .into()
                 ),
                 (
                     1.0,
@@ -1085,7 +1095,7 @@ mod tests {
         let ratio = |value: f64| {
             HashMap::from([(
                 MetricKey::with_labels(
-                    crate::standby::gauge::RATIO_METRIC,
+                    crate::standby::gauge::LATE_METRIC,
                     BTreeMap::from([("app".to_string(), "default/db".to_string())]),
                 ),
                 value,
@@ -1115,10 +1125,24 @@ mod tests {
             builtin_rules(&AlertThresholds::default())
                 .iter()
                 .filter(
-                    |rule| rule.name.starts_with("standby_") && rule.name != "standby_new_volume"
+                    |rule| ["standby_seeding_slow", "standby_lost"].contains(&rule.name.as_str())
                 )
                 .all(|rule| rule.for_duration == Duration::from_secs(60))
         );
+    }
+
+    /// #3385: `standby_stale` has to be out before the copy is too old for
+    /// an automatic failover. Collection and two evaluations already take
+    /// up to 70 s, so the rule holds for nothing more, and reads the series
+    /// that says when a copy is late, not when it's past the window.
+    #[test]
+    fn the_stale_rule_fires_on_a_late_copy_without_a_hold() {
+        let rule = builtin_rules(&AlertThresholds::default())
+            .into_iter()
+            .find(|rule| rule.name == "standby_stale")
+            .unwrap();
+        assert_eq!(rule.for_duration, Duration::ZERO);
+        assert_eq!(rule.metric_name, crate::standby::gauge::LATE_METRIC);
     }
 
     /// Review of #3288: a first copy slow past its deadline, and a lost

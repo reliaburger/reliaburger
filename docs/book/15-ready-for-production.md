@@ -15299,6 +15299,102 @@ kills every group it finds there, which takes the container's command down
 with it. The same walk runs when a one-shot exec times out, which could leave
 its command behind in the container in the same way.
 
+Handing the request over has one more trap, which one-shot exec had already
+fallen into. An owner serves one client at a time, so it gives each a 100 ms
+read timeout and hangs up on one whose request hasn't arrived by then. On a
+loaded host, a Bun thread can be descheduled between `connect` and `sendmsg`
+for longer than that. The owner hangs up, and Bun's `sendmsg` fails with
+"Broken pipe". Or the request lands just as the owner closes, and Bun's read
+of the "started" line fails with "Connection reset by peer". One-shot exec
+learned to send its request again after a drop like that
+([f082cd062](https://github.com/reliaburger/reliaburger/commit/f082cd062)).
+Attach didn't, and starting several sessions into one container side by side
+sometimes failed one of them with exactly those two errors
+([#3401](https://github.com/reliaburger/reliaburger/issues/3401)).
+
+Asking again is only safe if the owner never read the request. A command
+that may be running must not start a second time. So each attempt reports
+which of two kinds of failure it was:
+
+```rust
+enum AttachStart {
+    /// The owner hung up before it read the request, so no command
+    /// started and asking again is safe.
+    Unread(io::Error),
+    /// Anything else. The command may be running, so this is the answer.
+    Failed(io::Error),
+}
+```
+
+Both variants carry the same error. The tag is what matters: it says
+whether asking again is safe, and a `match` can't forget to ask. The retry
+loop reads like the rule it enforces:
+
+```rust
+match start_attach(&path, &request_line, request, deadline).await {
+    Err(AttachStart::Unread(_)) if attempt < OWNER_REQUEST_ATTEMPTS => {
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err(AttachStart::Unread(error) | AttachStart::Failed(error)) => return Err(error),
+    Ok(started) => break started,
+}
+```
+
+The `if` after the first pattern is a *match guard*: the arm only matches
+when the guard holds too, so the tenth unread drop falls through to the next
+arm. That arm's `|` joins two patterns that both bind `error`, which Rust
+allows because the binding has the same type on both sides.
+
+A failed `connect` or `sendmsg` is `Unread`: the request never got in. At the
+read, only a reset is. Linux resets a Unix socket's peer only when it was
+closed with data still unread in its queue, so a reset proves the owner never
+read the request. An end of file proves nothing: an owner that read the
+request, started the command and then died looks the same. So an end of file
+is never retried. A duplicate run is worse than a failed attach. That
+leaves macOS without the retry at the read, because there a socket closed
+with unread data reads as an end of file too. Each attempt opens a fresh
+terminal or fresh pipes, since the failed attempt's descriptors died in the
+owner's queue, and all attempts share one 10 s deadline
+(`OWNER_ATTACH_TIMEOUT`), so asking again never stretches the wait.
+
+The deadline needed more care than that, as review of the first version
+showed. That version put a `tokio::time::timeout` around the blocking send,
+and a timeout there doesn't stop anything. `spawn_blocking` runs its closure
+on a thread of Tokio's blocking pool, and dropping the future that waits for
+it only stops the waiting. The thread carries on. So a send that was slow,
+or queued behind a busy pool, could hand the owner the request after Bun had
+told the caller the attach failed and dropped its ends of the stdio. A
+command without a terminal would then run with nobody watching it. Now
+nothing abandons the send. It bounds itself: it refuses to connect after its
+latest start, each write waits at most 250 ms, and no write starts after the
+last one that can finish in time. The loop starts an attempt only while one
+send still fits before the deadline (`ATTACH_SEND_RESERVE`), and the pause
+between attempts never runs past that point. If the deadline passes while
+Bun waits for the "started" line, Bun drops the socket, and the owner kills
+the command as it would for any session that ends.
+
+One gap was left, on the owner's side, and a second review found it. A
+request sent in good time can still wait in the socket's queue while the owner
+is stalled: a slow disk, or a paused VM. Bun gives up and closes its end, but
+the kernel keeps what was already sent. When the owner wakes, it reads a
+complete request and starts a command for a caller that has gone, who by then
+may have run it again. So before it starts any exec, the owner looks at the
+socket once more (`caller_waits`): a `recv` with `MSG_PEEK`, which reads
+without taking anything, and `MSG_DONTWAIT`, which answers at once. "Nothing
+yet" means the caller is still waiting. An end of file means it has left, and
+the owner starts nothing. A caller that leaves just after that look has its
+command cancelled on the owner's next turn, so this narrows the gap to that
+instant, and doesn't close it. The test freezes a real owner with `SIGSTOP`,
+queues a request, closes the client and wakes the owner. It can only fail on
+Linux, because macOS already refuses such a socket before the owner reads it.
+
+Three tests pin down Bun's side. One gives an attach less than a send's
+reserve and checks that the owner never hears from it. The second makes a send
+whose latest start has passed, as a queued one would, and checks that it never
+connects. The third, on Linux, plays an owner that hangs up on every request
+until just before the deadline, then checks that no request arrived after it.
+
 ### Bun's side: bytes in, events out
 
 Bun holds the other ends: a pseudo-terminal's controller, or three pipes. The
@@ -15428,6 +15524,19 @@ Ctrl-C interrupts the remote `sleep`, not `relish`. On Linux, `make
 test-linux` does the same in a runc container: `tty` succeeds, a resize
 reaches the container, stdin goes through, and closing a session stops a
 command that's still writing, with and without a terminal.
+
+`attach_request_is_sent_again_when_the_owner_drops_it_unread` plays an owner
+that hangs up on its first three requests once each has arrived, unread, and
+checks that the session still starts and ends with exit 0. Before the fix it
+failed with the reset. On macOS that fake owner's hang-up reads as an end of
+file, so the test runs on Linux only.
+`attach_gives_up_on_an_owner_that_drops_every_request` checks that the
+asking stops well inside the deadline. The runc test
+`parallel_runc_sessions_into_one_container_are_independent` starts eight
+sessions at once, with and without a terminal, for 25 rounds while six
+threads spin. It never caught the original failure: about 10,000 sessions
+in a VM passed on the unfixed code. It stays as a guard that parallel
+sessions keep their own output and exit codes.
 
 Two of those tests lied to us before they told the truth. The first version
 of the Ctrl-C check typed `echo still-here` and waited for `still-here`. It

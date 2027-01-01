@@ -28,6 +28,7 @@ run it.
 | Flakes register | Every row of [`flakes.md`](flakes.md) whose status doesn't start with "Fixed", "Not a defect", "Infrastructure" or "Superseded" links an issue, and every issue an "Open" row links is still open ([#2491](https://github.com/reliaburger/reliaburger/issues/2491)) | [`flakes_register.py`](../scripts/ci/flakes_register.py), run by [`flakes.yml`](../.github/workflows/flakes.yml) nightly and on pull requests that edit the register; `check-closing`, in [`features.yml`](../.github/workflows/features.yml), refuses a pull request into main that closes an issue an Open row links | `python3 scripts/ci/flakes_register.py check` (needs `gh`) |
 | Feature status page | [`features.toml`](features.toml) has a valid schema, one of four statuses per row, an issue for every planned row and docs links that land on a real heading, and [`features.html`](website/features.html) is up to date with it; nightly, every issue it links is still open, and, on a pull request into main, that no row links an issue the pull request closes (`check-closing`) | [`features_page.py`](../scripts/ci/features_page.py) and its tests in `make test-ci-scripts`; the issue states in [`features.yml`](../.github/workflows/features.yml) nightly and on pull requests that edit the TOML | `make test-ci-scripts`, `python3 scripts/ci/features_page.py check-issues`, `check-closing N...` |
 | Ignored-test owners | Every `#[ignore]` reason names who runs it ([below](#who-runs-an-ignored-test)) | [`ignored_owners.py`](../scripts/ci/ignored_owners.py) | `make check-ignored` |
+| Planted bugs | Every patch in [`scripts/torture/planted/`](../scripts/torture/planted) still applies, has a complete header and names a test the source defines, and every promise today's code can break has one ([below](#planted-bugs), [#3414](https://github.com/reliaburger/reliaburger/issues/3414)). The runner's own tests use a small repository and a fake cargo | [`planted.py`](../scripts/torture/planted.py) and its tests | `make test-ci-scripts`; `make check-planted` also compiles them |
 | Filter test names | Every `test(NAME)` and `test(=NAME)` in a Makefile `-E` filter or a workflow's `filter:` line names a test the source still defines, so a gated target can't claim a deleted test ([#2589](https://github.com/reliaburger/reliaburger/issues/2589)). It greps the source for `fn NAME`, with no build; an exact name must sit in its module, and regex predicates are skipped | [`filter_names.py`](../scripts/ci/filter_names.py) and its tests | `make test-ci-scripts` |
 | Temporary files | A test run leaves nothing in `$TMPDIR`: the portable suite, the doctests, every script suite and every gated suite run with a private one and fail if anything is left in it ([below](#temporary-files), [#3039](https://github.com/reliaburger/reliaburger/issues/3039)) | [`tmp_leaks.py`](../scripts/ci/tmp_leaks.py) and its tests | `make test`, `make test-doc`, `make test-ci-scripts`, and each gated target |
 
@@ -495,7 +496,7 @@ record goes in [`qualification/`](qualification):
 | `qualify-operations.sh` (council recovery from a backup and from a voter's data, retiring a dead node, the CRL fence and a fresh enrolment) | Lima on the host: three disposable VMs, built as `qualify-by-hand.sh` builds them, with council backups to `file://`. It cuts node 3 off and reboots it from inside the guest (Lima loses a VM on its shared network that is stopped and started). About 10 minutes | The maintainer, on every candidate from 0.4.1 ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its readers of `council status`, `decommission-node` and `nodes`, and the mTLS probe's verdicts ([`test_operations.py`](../scripts/release/test_operations.py)) |
 | `qualify-agent-patch.sh` ("Proving a fix": `relish agent patch` `init`, `apply`, `test`, `build`, `try`, `diff` and `destroy` with the candidate's `relish`) | A quiet host with Lima and Rust: `patch build` is a full build, in a Lima build VM on macOS, which the lane keeps in a `LIMA_HOME` of its own because the VM is named `reliaburger-test`, like the shared one. `--quiet-host` says the host is quiet; `--stop-after apply` tries it without building | The maintainer, on every candidate from 0.4.1, in a quiet window outside the soaks ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its canned change (it must apply to `src/bin/bun.rs` with `git apply`) and how each answer is judged ([`test_agent_patch.py`](../scripts/release/test_agent_patch.py)) |
 | `qualify-clean-restore.sh` (losing every machine: the clean-machine restore of [#2115](https://github.com/reliaburger/reliaburger/issues/2115)) | An Apple-silicon Mac with Lima. It starts SeaweedFS on loopback (the build `make test-s3` pins), builds a three-node quickstart cluster in a `RELIABURGER_HOME` of its own with sealed council backups and volume archives to it, writes known data into a PostgreSQL, a Redis, a BusyBox tree of files and an app on node 1, powers off and deletes the three VMs, and rebuilds on three new ones from the bucket, the master key and node 1's identity: `relish council recover --from`, join tokens, `relish snapshot restore`. It fails on any byte, row or key that differs, and on any late write or late app that survives. About 20 minutes; it deletes everything it made unless a check failed | The maintainer, on every candidate from 0.4.2, with `--base-url` ([release step 3](releasing.md#staging-a-candidate)), and before any release that touches archives, restore or council recovery. `make test-ci-scripts` tests its tree listing and comparison, its readers of `snapshot list --from` and `move status`, and the replacement node.toml ([`test_clean_restore.py`](../scripts/release/test_clean_restore.py)). The first record is [`2026-12-27-clean-machine-restore.md`](qualification/2026-12-27-clean-machine-restore.md) |
-| `qualify-failover-recovery.sh` (the `failover-recovery` profile of [#2114](https://github.com/reliaburger/reliaburger/issues/2114)) | A Mac with Lima, or a Linux host with `/dev/kvm`. It builds a three-node quickstart cluster in a `RELIABURGER_HOME` of its own, puts nodes 1 and 3 on Btrfs volumes, runs `failover-ledger` (a ledger line a second, with a standby) and breaks its failover twelve ways with real faults: `kill -9` of Bun at each phase on the standby, the leader, the new home and the old home, the home back before `failover_after` and back mid-failover, the home cut off by nftables with its Bun running and hung, and a Bun frozen with a renewal in flight until the failover commits. It fails on two writers' runs overlapping in any copy of the ledger on either labelled node, a write in a copy set aside after the decision, a loss past `max_loss`, an app on more or fewer than one node, a second failover for one loss, an old home that never rejoins, and a fault that missed its phase. About 40 minutes; it deletes everything it made unless a scenario failed | The maintainer, on every candidate from 0.4.2, with `--base-url`, once on a Mac and once on a Linux host ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its scenarios' judgements, the lease constants against the product's and the script's scenario list ([`test_failover_recovery.py`](../scripts/release/test_failover_recovery.py)). The first records are [`2026-12-29-failover-recovery-profile.md`](qualification/2026-12-29-failover-recovery-profile.md) |
+| `qualify-failover-recovery.sh` (the `failover-recovery` profile of [#2114](https://github.com/reliaburger/reliaburger/issues/2114)) | A Mac with Lima, or a Linux host with `/dev/kvm`. It builds a three-node quickstart cluster in a `RELIABURGER_HOME` of its own, puts nodes 1 and 3 on Btrfs volumes, runs `failover-ledger` (a ledger line a second, with a standby) and breaks its failover fourteen ways with real faults: the home losing power, also while it leads, `kill -9` of Bun at each phase on the standby, the leader, the new home and the old home, the home back before `failover_after` and back mid-failover, the home cut off by nftables with its Bun running and hung, and a Bun frozen with a renewal in flight until the failover commits. It fails on two writers' runs overlapping in any copy of the ledger on either labelled node, a write in a copy set aside after the decision, a loss past `max_loss`, an app on more or fewer than one node, a second failover for one loss, an old home that never rejoins, an automatic failover that may lose more than `max_loss`, an app left to a person without the sum, a ledger that doesn't continue the one from before the fault, an app that changed nodes without a failover, and a fault that missed its phase. `leader-lost-waiting` runs three times, and `--only NAME:COUNT` repeats any scenario. About 75 minutes; it deletes everything it made unless a scenario failed | The maintainer, on every candidate from 0.4.2, with `--base-url`, once on a Mac and once on a Linux host ([release step 3](releasing.md#staging-a-candidate)). `make test-ci-scripts` tests its scenarios' judgements, the lease constants against the product's and the script's scenario list ([`test_failover_recovery.py`](../scripts/release/test_failover_recovery.py)). The first records are [`2026-12-29-failover-recovery-profile.md`](qualification/2026-12-29-failover-recovery-profile.md) |
 | `qualify-drain.sh` (`relish drain` on a quickstart cluster, the exit test of [#656](https://github.com/reliaburger/reliaburger/issues/656)) | A three-node laptop cluster that `relish setup --quickstart --nodes 3` already built, with `RELIABURGER_HOME` naming it; a throwaway one, because the run restarts one node's Bun to allow a host path there and drains all three nodes, one at a time. It pins a managed-volume app, a host-path app, a single-replica app and two jobs to one node by cordoning the other two, adds a three-replica app and a daemon set, then drains that node three times: with a 45 s timeout, with `--force`, and with only blocked work left. It checks the status's JSON, where each replica runs, the data a forced stop leaves, the ingress five times a second throughout, a second node that drains to exit 0, and that a read-only token is refused. It also submits a bulk task array and checks its chunks are named while the node stops their tasks, that `relish wtf` warns about the blocked and the timed-out drain and names the forced drain as the cause of what it stopped, that `relish timeline` tells each drain once, that a name which isn't a node's is refused with the live names, and that `drain --no-wait` with an admin token returns at once with that token's name as who set it, on a third node. Last, it drains that node again with `--move-volumes`: a volume app with a journal written before the drain is listed as moving cold, never as blocked, its move is the drain's and completes, the journal's checksum is the same on the new node, no two copies ever run, `relish wtf` counts the replica moving cold, and `relish timeline` tells the move before the node is drained. It leaves the cluster running and writes a record | The maintainer, before any release that touches cordon or drain (`src/cluster/drain.rs`, `src/cluster/cordon.rs`, the drain rules in `src/cluster/orchestrate.rs`, `src/relish/drain_cmd.rs`), from 0.4.1. The first record is [`2026-12-19-drain-exit-test.md`](qualification/2026-12-19-drain-exit-test.md) |
 | `qualify-cold-install.sh` (V04: the published release's `curl \| bash -s -- --laptop --timings` on a clean Linux host, then a check, teardown and a before-and-after diff of the host) | A fresh Linux host with KVM that it may change: a new Lima VM with `nestedVirtualization: true` for arm64, a new GitHub-hosted runner for x86_64 (the `Cold install` workflow, `cold-install.yml`, runs it three times) | The maintainer, after the promote of every minor release, for the Linux rows of V04 ([#288](https://github.com/reliaburger/reliaburger/issues/288), [record](qualification/2026-11-12-v04-cold-installs-linux.md)). Before promotion, the candidate's `build.yml` starts each Linux release `bun` and runs one app ([`smoke-release-bun.sh`](../scripts/release/smoke-release-bun.sh), [#2486](https://github.com/reliaburger/reliaburger/issues/2486)). `make test-ci-scripts` tests its arguments and the workflow's shape ([`test_cold_install.py`](../scripts/release/test_cold_install.py)) |
 | `nightly-qualify.sh` (the power-cut runs and the soak tiers, one after another on a train's tip) | The quiet host with Lima, a staged build of the tip for the soaks, and the signed soak bun for the job final | The quiet host, the night before a planned freeze, armed with `nightly-qualify.sh --once` ([arming a nightly](releasing.md#arming-a-nightly), [#1721](https://github.com/reliaburger/reliaburger/issues/1721)); `nightly.py freeze-check` compares the candidate with the latest green night. `make test-ci-scripts` tests its plan, record, freeze rule, the one-night launchd job and the evening's build and staging, with fakes for `gh` and `launchctl` ([`test_nightly.py`](../scripts/release/test_nightly.py)) |
@@ -506,6 +507,7 @@ record goes in [`qualification/`](qualification):
 | `GYM_SHOP_KNEE=1` with `test_shop.py -k ProcessRuntimeKnee` (the benchmark's shop on a one-node process-runtime cluster: past the pool's capacity p99 must rise sharply, read from loadgen's log, [below](#the-shop-slow-under-load)) | The debug `relish`, `bun` and `testapp` in `CARGO_TARGET_DIR`, and ports from `GYM_PORT_BASE` (default 47100) to 47105 free; about two minutes. No API spend | The maintainer or an agent, after changing the shop's modes (`src/bun/testapp/shop/`) or `apps/shop/proc-knee.toml` |
 | `make test-gym-user` (`relish gym run` on a throwaway local cluster: the baseline, then Ctrl-C mid-run, [below](#on-a-users-cluster-relish-gym-run)) | macOS or Linux, about ten minutes, and the ports from `GYM_PORT_BASE` free; no API spend | The maintainer, before any release that changes `relish gym`, Smoker's workload faults or token scoping |
 | `qualify-profile.sh` (the release profile: where the time goes, against the previous release) | A quiet Mac with Lima: no build or soak beside it. It creates and deletes a disposable VM, and runs `perf` on each version's never-shipped profiling build from `build.yml` | The maintainer, after the tag, on every minor release and on a patch release that changes the job path or follows a throughput regression ([release step 9](releasing.md#staging-a-candidate), [#2488](https://github.com/reliaburger/reliaburger/issues/2488)); `the_newest_minor_release_has_a_profile_record` checks the newest minor series has a record. Its rules report what they would flag and don't gate yet. `make test-ci-scripts` tests its parsing, medians, rules and README ([`test_profile.py`](../scripts/release/test_profile.py)) |
+| `edit_to_verdict.py` (how long from changing one thing to knowing whether it worked, [#3373](https://github.com/reliaburger/reliaburger/issues/3373)) | `process`: a release `bun`, `relish` and `testapp`, and the ports from `--port-base`; it starts and stops its own loopback clusters. `runc`: the gym's Linux lab (`scripts/gym/rb-lab/lab.sh create`), or a running cluster with `--endpoint`; `--build` also needs buildah on the nodes. `k3s`: the gym's k3s lab. A quiet host for `--quiet-host`, which waits for any other run of the script to end; without it the record is marked provisional | Whoever changes a timer or a wait on a deploy's path ([#3374](https://github.com/reliaburger/reliaburger/issues/3374)), before and after. It splits each edit into stages, times the first new and the last old answer through the service, and writes JSON and Markdown. Use several fresh clusters a cell and `report --merge`: one boot measures one alignment of the timers. `make test-ci-scripts` tests the arithmetic and its readers ([`test_edit_timeline.py`](../scripts/release/test_edit_timeline.py), [`test_edit_to_verdict.py`](../scripts/release/test_edit_to_verdict.py)) |
 | `qualify-v02-loops-local.sh` (the loop lanes of `v02-loops.yml` on one Mac, [below](#loops-on-one-mac)) | A quiet Apple-silicon Mac with `cargo-nextest`, and a running arm64 Lima VM with Rust, `cargo-nextest`, `make`, `btrfs-progs` and passwordless `sudo` (`reliaburger-test` by default), with 40 GiB free on each | The maintainer, when the loop record is taken on the Mac Studio instead of GitHub ([#287](https://github.com/reliaburger/reliaburger/issues/287)). `make test-ci-scripts` checks its lanes, filters and archive against the workflow ([`test_loop_summary.py`](../scripts/release/test_loop_summary.py)) |
 
 ### Benchmarks in CI
@@ -1483,6 +1485,82 @@ the mutant should now be `caught`. Without `--in-place`, cargo-mutants works
 on a copy of the tree, so a local run never leaves your checkout mutated. CI
 passes `--in-place` because its checkout is thrown away anyway, and it reuses
 the cached target directory.
+
+## Planted bugs
+
+Mutation testing asks whether a unit test notices one wrong line. Planted
+bugs ask a bigger question: if Reliaburger broke a promise it makes, would
+anything we run say so? Each one is a bug we wrote on purpose, or a real one
+put back, kept as a patch in
+[`scripts/torture/planted/`](../scripts/torture/planted/README.md)
+([#3414](https://github.com/reliaburger/reliaburger/issues/3414)). Between
+them they cover the [thirteen promises](1.0.md#1-thirteen-promises-hold)
+that today's code can break. The bugs exist only as patches: never in
+`src/`, never behind a flag, never in a release.
+
+```sh
+python3 scripts/torture/planted.py check                        # they all apply (a second)
+make check-planted                                              # they all compile
+python3 scripts/torture/planted.py run 05-rollout-skips-health-check
+python3 scripts/torture/planted.py run --all --results results.jsonl
+```
+
+`run` makes a detached worktree in `planted-bugs/` beside your checkout,
+with a target directory of its own (about 30 GB; delete it when you're
+done). It first runs the named tests on the clean code, since a test that
+fails anyway proves nothing. Then, for each patch, it applies the bug,
+checks that cargo really rebuilt ([#1745](https://github.com/reliaburger/reliaburger/issues/1745)),
+runs the tests and records a verdict. The worktree goes when the run ends,
+fails or is stopped; the next run clears up after one killed with `-9`.
+
+| Verdict | Meaning |
+|---|---|
+| `caught` | A named test failed, and its output shows what the header's `Reason` says |
+| `caught for the wrong reason` | It failed, but some other way: a timeout, say, or an unrelated assertion |
+| `missed` | It passed with the bug in |
+| `error` | Nothing was learnt: the patch didn't apply or compile, or the test didn't run or fails without the bug |
+
+A test that times out never counts as caught, even if it printed the reason
+before it hung. A miss is a result, not a failure, so `run` exits 0 on one; an
+error in any named test exits 1, even when another test caught the bug. The
+[README](../scripts/torture/planted/README.md#results) keeps every result,
+misses included, with the reason for each. There's no pass mark: a
+percentage would only say which bugs we picked. A miss that shows a blind
+spot gets an issue, and the patch stays as it is. Never change one to get it
+caught.
+
+**To add one:**
+
+1. Pick a promise and write the bug somebody could really make: a few lines
+   in `src/` that compile and look plausible. Make the change in a scratch
+   worktree, not your checkout, and save `git diff` as
+   `scripts/torture/planted/NN-what-breaks.patch`, where `NN` is the promise.
+   A real bug put back is `old-ISSUE-what-broke.patch`.
+2. Write the header above the diff. `git apply` skips it.
+
+   ```text
+   Planted bug: a rollout calls a replacement healthy once it runs.
+
+   Promise: 5
+   Bug: what the code now does wrong.
+   Expect: what a person or a checker would see.
+   Test: lib bun::agent::tests::rolling_redeploy_rolls_back_when_the_probe_fails
+   Reason: a probe-failing redeploy must produce an error event
+   Soak: scripts/release/qualify-sustained.sh
+   ```
+
+   `Test` is `lib NAME` for a unit test or `suite NAME` for one in
+   `tests/suite/`, and `Reason` is a regular expression its failure must
+   match. Repeat the pair to name more than one test. `Soak` is the bigger
+   run that should catch it, or `none` and why. An old bug also has
+   `Issue: #N`. Choose the test before you run it, and write down the
+   prediction even if you expect a miss.
+3. Run `check`, then `run` on it, and add the result to the README's table.
+
+**When a patch stops applying,** `make test-ci-scripts` fails and names it.
+Update it to today's code, or replace it with a bug that breaks the same
+promise; don't delete it. If a refactor made the bug impossible, say so in
+the README.
 
 ## Inside a live cluster
 

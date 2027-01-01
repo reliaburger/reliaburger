@@ -4,9 +4,9 @@ use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
     CouncilObservation, CpuThrottleObservation, DeployObservation, Evidence, FaultObservation,
-    HealthObservation, LatencyObservation, LogObservation, OrphanRefusalObservation,
-    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
-    WtfUnknown,
+    HealthObservation, LastSnapshotFailureObservation, LatencyObservation, LogObservation,
+    OrphanRefusalObservation, ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk,
+    WtfReport, WtfSummary, WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -18,7 +18,7 @@ use super::findings::{
     DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, LATENCY_KNEE_FLOOR_MILLISECONDS,
     LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT, LATENCY_KNEE_MIN_MINUTES,
     LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO, LATENCY_KNEE_WINDOW_SECONDS,
-    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS,
+    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS, UNHEARD_LABELS_SECONDS,
 };
 use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
@@ -81,6 +81,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     }
     check_crashloops(inputs, &mut report);
     check_orphaned_workloads(inputs, &mut report);
+    check_last_snapshots(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
     check_standbys(inputs, &mut report);
@@ -249,6 +250,12 @@ fn record_application_unknowns(
     record_unknown(
         "orphan_refusals",
         &evidence.orphan_refusals,
+        &resource,
+        report,
+    );
+    record_unknown(
+        "last_snapshot_failures",
+        &evidence.last_snapshot_failures,
         &resource,
         report,
     );
@@ -962,6 +969,54 @@ fn check_orphaned_workloads(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// An app stopped where it lives, and its node couldn't take the last
+/// snapshot of its volumes (#3367): what it wrote since the sweep before is
+/// on that disk alone. No row when there's none, as most clusters have no
+/// snapshot schedule.
+fn check_last_snapshots(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(failures) = inputs.applications.last_snapshot_failures.value() else {
+        return;
+    };
+    for failure in failures
+        .iter()
+        .filter(|failure| app_matches(inputs.app.as_deref(), &failure.app))
+    {
+        let LastSnapshotFailureObservation {
+            node,
+            app,
+            namespace,
+            error,
+            timestamp,
+        } = failure;
+        report.warnings.push(WtfFinding {
+            id: "last-snapshot-failed".to_string(),
+            title: format!(
+                "app {app}/{namespace} stopped on {node}, which couldn't take its last snapshot"
+            ),
+            details: vec![
+                format!("the last try failed: {error}"),
+                format!(
+                    "what it wrote since the scheduled snapshot before is only in its volumes on \
+                     {node}"
+                ),
+            ],
+            suggestion: format!(
+                "keep the volume; fix what the error names (a full disk, say), then run `relish \
+                 snapshot create {app} -n {namespace}`, with `--endpoint` naming {node} if the \
+                 app still runs elsewhere. {node}'s next sweep uploads it"
+            ),
+            correlated_events: vec![CorrelatedEvent {
+                timestamp: *timestamp,
+                kind: "stop".to_string(),
+                message: format!("{app}: last snapshot failed: {error}"),
+            }],
+            affected_resource: app_resource(app, namespace),
+            cause: None,
+            strands: Vec::new(),
+        });
+    }
+}
+
 fn recent_deploy<'a>(
     inputs: &'a WtfInputs,
     app: &str,
@@ -1350,6 +1405,17 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             report
                 .critical
                 .push(volume_home_away_finding(app, home, running));
+            continue;
+        }
+        // #3454: held back on purpose as well, until the node says whether it
+        // still has the labels the app requires.
+        if let Some(home) = &app.volume_home_unheard {
+            let finding = volume_home_unheard_finding(app, home, running);
+            if home.for_secs < UNHEARD_LABELS_SECONDS {
+                report.warnings.push(finding);
+            } else {
+                report.critical.push(finding);
+            }
             continue;
         }
         // #2826: replicas on a node gossip calls suspect or dead may still
@@ -1864,6 +1930,45 @@ fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) 
              --workloads-stopped --reason <why>` writes its volume off and lets the app start \
              on another node with an empty volume"
         ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// #3454: the node holding an app's volume is in the cluster, but the leader
+/// hasn't heard its labels. That normally takes seconds; longer means the
+/// node's own gossip doesn't get through, which only the operator can mend.
+fn volume_home_unheard_finding(
+    app: &ReplicaObservation,
+    home: &crate::bun::diagnostics::UnheardVolumeHome,
+    running: u32,
+) -> WtfFinding {
+    let node = &home.node;
+    WtfFinding {
+        id: "volume-home-unheard".to_string(),
+        title: format!(
+            "app {}/{} waits for {node}, which holds its volume, to say which labels it has \
+             ({running} of {} replicas running)",
+            app.app, app.namespace, app.desired_replicas
+        ),
+        details: vec![format!(
+            "{node} has been in the cluster for {} s, but the leader hasn't heard from it \
+             directly; the app requires a label, and the scheduler won't start it on another \
+             node, where its volume would be empty",
+            home.for_secs
+        )],
+        suggestion: if home.for_secs < UNHEARD_LABELS_SECONDS {
+            "wait: it normally takes a few seconds after a node comes back".to_string()
+        } else {
+            format!(
+                "check that {node} and the leader reach each other over UDP on the gossip port \
+                 (9443 unless `[cluster] gossip_port` says otherwise), then look for lines \
+                 starting `mustard:` in the Bun log on {node}; don't decommission {node}, which \
+                 would write the app's volume off"
+            )
+        },
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
@@ -2509,9 +2614,9 @@ fn sustained_throttling(instances: &[&CpuThrottleObservation], now_minute: u64) 
 /// burst raises nothing and an episode clears within five minutes of
 /// ending. It's a warning at most. While a CPU autoscaler on the app is
 /// below its max, scaling is the answer, and it's an OK row that says so.
-/// #2114: each app's standby copy against the window it stated. A copy
-/// older than `max_loss` means a failover now would lose more than the app
-/// accepted; no standby at all means its node's death loses the volume.
+/// #2114: each app's standby copy against the window it stated. A late copy
+/// (#3385) is one the leader won't fail over onto by itself, or soon won't;
+/// no standby at all means its node's death loses the volume.
 fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
@@ -2627,14 +2732,35 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                 let age = standby
                     .copy_age_secs
                     .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                let shown = |ms: u64| crate::standby::evidence::short_duration(ms / 1000);
+                let usable = shown(crate::standby::spec::oldest_usable_copy_ms(
+                    standby.max_loss_secs.saturating_mul(1000),
+                ));
+                let lost = standby.copy_age_secs.map_or_else(
+                    || "?".to_string(),
+                    |secs| {
+                        shown(crate::standby::failover::loss_bound_ms(
+                            0,
+                            secs.saturating_mul(1000),
+                        ))
+                    },
+                );
+                let verdict = if standby.too_old() {
+                    format!("too old to fail over by itself (over {usable})")
+                } else {
+                    format!("and late: past {usable} it won't fail over by itself")
+                };
                 report.warnings.push(warn(
                     "standby-stale",
                     format!(
-                        "app {}/{}'s standby copy is {age} old, past its max_loss of {window}",
+                        "app {}/{}'s standby copy is {age} old, {verdict}, with a max_loss of \
+                         {window}",
                         app.app, app.namespace
                     ),
                     vec![format!(
-                        "if its node died now, the app would lose {age} of writes; {}",
+                        "if its node died now, the app would lose up to {lost} of writes (the \
+                         copy's age, and the minute a cut-off node may write on under its \
+                         lease); {}",
                         standby.describe()
                     )],
                     format!(
@@ -4453,7 +4579,8 @@ fn drain_blocked_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
 /// `drain-waiting`: a drain within its timeout that would move a replica
 /// no other node can take (#3218). The replica keeps running where it is
 /// and moves by itself once a node can take it; until then the drain
-/// can't finish, and `--force` leaves such a replica alone.
+/// can't finish. `--force` stops such a replica (#3227), in
+/// `drain_cmd::force_stops_waiting`'s words.
 fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
     let node = &cordon.node_id;
     let one = drain.waiting.len() == 1;
@@ -4467,9 +4594,9 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
         details: drain_details(cordon, drain),
         suggestion: format!(
             "the {} running on {node} and {} once another node can take {}, so \
-             this drain can't finish until one can: `relish drain status {node}` shows it; \
-             give another node what the reason names, or cancel the drain with `relish \
-             uncordon {node}`",
+             this drain can't finish until one can: `relish drain status {node}` shows it. \
+             Give another node what the reason names; or {}; or cancel the drain with \
+             `relish uncordon {node}`",
             if one {
                 "replica keeps"
             } else {
@@ -4481,6 +4608,7 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
                 "move by themselves"
             },
             if one { "it" } else { "them" },
+            crate::relish::drain_cmd::force_stops_waiting(drain),
         ),
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
@@ -4495,7 +4623,9 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
 /// (even once the work has gone), and the ways on are the rollout's.
 fn drain_timed_out_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
     let node = &cordon.node_id;
-    let way_on = if drain.blocked.is_empty() {
+    let way_on = if drain.blocked.is_empty() && !drain.waiting.is_empty() {
+        crate::relish::drain_cmd::force_stops_waiting(drain)
+    } else if drain.blocked.is_empty() {
         format!("`relish drain {node}` again gives it a new timeout")
     } else {
         format!(
@@ -4547,17 +4677,45 @@ fn drain_forced_stops_finding(cordon: &CordonObservation, drain: &DrainStatus) -
         .collect();
     strands.sort();
     strands.dedup();
+    let stopped = drain.stopped.len();
+    // Those no other node could take keep no data on the node (#3227).
+    let short = drain
+        .stopped
+        .iter()
+        .filter(|stop| stop.runs_short())
+        .count();
+    let suggestion = if short == 0 {
+        format!(
+            "their data is still on {node}, and they start nowhere else: do the maintenance, \
+             then `relish uncordon {node}` starts them there again"
+        )
+    } else if short == stopped {
+        format!(
+            "no other node could take {}, so {} short until the drain ends: do the \
+             maintenance, then `relish uncordon {node}` starts {} again",
+            if short == 1 { "it" } else { "them" },
+            if strands.len() == 1 {
+                "its app runs"
+            } else {
+                "their apps run"
+            },
+            if short == 1 { "it" } else { "them" },
+        )
+    } else {
+        format!(
+            "some keep their data on {node} and start nowhere else, and no other node could \
+             take the rest, so their apps run short: do the maintenance, then `relish \
+             uncordon {node}` starts them again"
+        )
+    };
     WtfFinding {
         id: "drain-forced-stops".to_string(),
         title: format!(
-            "a forced drain of node {node} holds {} replica(s) stopped until it's uncordoned",
-            drain.stopped.len()
+            "a forced drain of node {node} holds {stopped} {} stopped until it's uncordoned",
+            if stopped == 1 { "replica" } else { "replicas" },
         ),
         details: drain_details(cordon, drain),
-        suggestion: format!(
-            "their data is still on {node}, and they start nowhere else: do the maintenance, \
-             then `relish uncordon {node}` starts them there again"
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
         cause: None,
@@ -4909,9 +5067,16 @@ pub(super) fn forced_stop_line(
 ) -> String {
     if forced_stop_under_way(drain, stop) {
         return format!(
-            "stopping: app {}/{} replica {}: forced, its data left in place, and {} is still \
-             stopping it",
-            stop.app.name, stop.app.namespace, stop.ordinal, drain.node
+            "stopping: app {}/{} replica {}: forced, {}, and {} is still stopping it",
+            stop.app.name,
+            stop.app.namespace,
+            stop.ordinal,
+            if stop.runs_short() {
+                "no other node could take it"
+            } else {
+                "its data left in place"
+            },
+            drain.node
         );
     }
     format!(
@@ -4920,7 +5085,7 @@ pub(super) fn forced_stop_line(
         stop.app.namespace,
         stop.ordinal,
         blocker_name(stop.blocker),
-        stop.blocker
+        stop.why()
     )
 }
 
@@ -5270,6 +5435,7 @@ pub(super) mod tests {
                     unanswered: Vec::new(),
                     blocked: None,
                     volume_home_away: None,
+                    volume_home_unheard: None,
                     volume_held_on: Vec::new(),
                     unschedulable: None,
                     rollout_failed: None,
@@ -5289,6 +5455,7 @@ pub(super) mod tests {
                 cpu_throttling: available(Vec::new()),
                 recent_logs: available(Vec::new()),
                 orphan_refusals: available(Vec::new()),
+                last_snapshot_failures: available(Vec::new()),
             },
         }
     }
@@ -5338,6 +5505,7 @@ pub(super) mod tests {
                 cpu_throttling: gone(),
                 recent_logs: gone(),
                 orphan_refusals: gone(),
+                last_snapshot_failures: gone(),
             },
         }
     }
@@ -5444,6 +5612,50 @@ pub(super) mod tests {
         assert_eq!(resources, ["app.api/payments"]);
     }
 
+    /// #3367 review: nothing else says that the only copy of what a stopped
+    /// app wrote last is the volume itself.
+    #[test]
+    fn a_failed_last_snapshot_is_a_warning_naming_the_node_and_the_next_step() {
+        let mut inputs = healthy_inputs();
+        inputs.applications.last_snapshot_failures =
+            available(vec![crate::relish::wtf::LastSnapshotFailureObservation {
+                node: "node-2".to_string(),
+                app: "db".to_string(),
+                namespace: "payments".to_string(),
+                error: "/data: No space left on device".to_string(),
+                timestamp: NOW - 120,
+            }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "last-snapshot-failed")
+            .unwrap_or_else(|| panic!("no finding: {report:?}"));
+        assert_eq!(finding.affected_resource, "app.db/payments");
+        assert!(finding.title.contains("node-2"), "{}", finding.title);
+        assert!(
+            finding.details.iter().any(|line| line.contains("No space")),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish snapshot create db -n payments"),
+            "{}",
+            finding.suggestion
+        );
+        inputs.app = Some("web".to_string());
+        assert!(
+            !diagnose(&inputs)
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "last-snapshot-failed")
+        );
+    }
+
     fn available<T>(value: T) -> Evidence<T> {
         Evidence::available(NOW, value)
     }
@@ -5532,6 +5744,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8202,6 +8415,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8303,9 +8517,9 @@ pub(super) mod tests {
         );
     }
 
-    /// #2114: a copy past its window is a warning that says how much a
-    /// failover would lose; no standby at all is one too; a current copy is
-    /// fine.
+    /// #2114, #3385: a late copy is a warning that says whether the app
+    /// still fails over by itself and how much that would lose; no standby
+    /// at all is one too; a current copy is fine.
     #[test]
     fn a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok() {
         use crate::standby::StandbyState;
@@ -8319,6 +8533,33 @@ pub(super) mod tests {
             .expect("a standby-stale warning");
         assert!(stale.title.contains("7m old"), "{}", stale.title);
         assert!(stale.title.contains("max_loss of 5m"), "{}", stale.title);
+        assert!(
+            stale
+                .title
+                .contains("too old to fail over by itself (over 4m)"),
+            "{}",
+            stale.title
+        );
+        assert!(
+            stale.details[0].contains("up to 8m of writes"),
+            "{:?}",
+            stale.details
+        );
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Stale, Some(200)));
+        }));
+        let late = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-stale")
+            .expect("a standby-stale warning");
+        assert!(
+            late.title
+                .contains("late: past 4m it won't fail over by itself"),
+            "{}",
+            late.title
+        );
 
         let report = diagnose(&db_with(|db| {
             db.standby = Some(standby(StandbyState::Lost, None));
@@ -8616,6 +8857,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8678,6 +8920,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8732,6 +8975,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8783,6 +9027,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8847,6 +9092,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8889,6 +9135,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8929,6 +9176,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8986,6 +9234,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
@@ -9094,6 +9343,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: 1,
@@ -9148,6 +9398,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 1,
@@ -9224,6 +9475,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable,
             rollout_failed: None,
@@ -9375,6 +9627,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9733,6 +9986,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: Some(reason.to_string()),
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9787,6 +10041,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: Some(crate::meat::deploy_types::RolloutFailure {
@@ -9837,6 +10092,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -9921,6 +10177,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9975,6 +10232,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10026,6 +10284,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: vec!["node-01".to_string()],
             standby: None,
             unprotected_volume: false,
@@ -10086,6 +10345,62 @@ pub(super) mod tests {
         );
     }
 
+    /// #3454: a volume app waiting to hear its home's labels says so. For the
+    /// first minute that's gossip settling, a warning; after it, something
+    /// stops the node's gossip, and the app is down until it's mended.
+    #[test]
+    fn a_volume_app_waiting_for_its_homes_labels_says_why() {
+        let report_after = |for_secs, running: u32| {
+            let mut inputs = healthy_inputs();
+            let mut app = inputs.applications.replicas.value().unwrap()[0].clone();
+            app.app = "db".to_string();
+            app.namespace = "prod".to_string();
+            app.desired_replicas = 1;
+            app.placed = BTreeMap::new();
+            app.running = BTreeMap::from([("node-2".to_string(), running)]);
+            app.volume_home_unheard = Some(crate::bun::diagnostics::UnheardVolumeHome {
+                node: "node-2".to_string(),
+                for_secs,
+            });
+            inputs.applications.replicas = available(vec![app]);
+            diagnose(&inputs)
+        };
+        let is_it = |finding: &&WtfFinding| finding.id == "volume-home-unheard";
+
+        let report = report_after(5, 0);
+        let finding = report.warnings.iter().find(is_it).expect("a warning");
+        assert_eq!(
+            finding.title,
+            "app db/prod waits for node-2, which holds its volume, to say which labels it has \
+             (0 of 1 replicas running)"
+        );
+        assert!(
+            finding.suggestion.contains("wait"),
+            "{}",
+            finding.suggestion
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "under-replicated")
+        );
+
+        let report = report_after(60, 0);
+        let finding = report.critical.iter().find(is_it).expect("critical");
+        assert!(finding.details[0].contains("60 s"), "{:?}", finding.details);
+        assert!(finding.suggestion.contains("UDP"), "{}", finding.suggestion);
+
+        let report = report_after(300, 1);
+        assert!(
+            !report
+                .critical
+                .iter()
+                .chain(&report.warnings)
+                .any(|f| is_it(&f))
+        );
+    }
+
     /// #423: a volume app waiting for its home node is an outage, so it is
     /// critical, and it names the node and both ways out.
     #[test]
@@ -10100,6 +10415,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: Some("node-2".to_string()),
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10155,6 +10471,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10187,6 +10504,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10752,6 +11070,8 @@ pub(super) mod tests {
             app: AppId::new(app, "default"),
             ordinal: 0,
             blocker,
+            reason: None,
+            replicas_at_stop: 1,
         }
     }
 
@@ -10907,6 +11227,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11191,8 +11512,8 @@ pub(super) mod tests {
 
     /// #3218: a replica whose replacement no node can take holds its drain
     /// until something else changes, so it's a warning with the reason,
-    /// and it's never called moving. `--force` leaves such a replica
-    /// alone, so the finding doesn't offer it.
+    /// and it's never called moving. #3227: `--force` stops such a
+    /// replica, so the finding offers it and says the app then runs short.
     #[test]
     fn a_drain_with_a_replica_no_node_can_take_is_a_warning_with_the_reason() {
         let mut inputs = healthy_inputs();
@@ -11225,10 +11546,119 @@ pub(super) mod tests {
             finding.suggestion,
             "the replica keeps running on node-3 and moves by itself once another node can \
              take it, so this drain can't finish until one can: `relish drain status node-3` \
-             shows it; give another node what the reason names, or cancel the drain with \
-             `relish uncordon node-3`"
+             shows it. Give another node what the reason names; or `relish drain node-3 \
+             --force` stops the 1 waiting replica, and default/web runs 1 replica short \
+             until uncordon; or cancel the drain with `relish uncordon node-3`"
         );
-        assert!(!finding.suggestion.contains("--force"));
+    }
+
+    /// The one replica of `web` a forced drain stopped because no other
+    /// node could take it.
+    fn stopped_for_want_of_a_node() -> ForcedStop {
+        ForcedStop {
+            reason: Some(crate::meat::types::UnplacedReason::NoLabelMatch),
+            ..stopped("web", Blocker::NoNode)
+        }
+    }
+
+    /// #3227: a forced drain that already holds a waiting replica says to
+    /// run `--force` again, which is what stops it.
+    #[test]
+    fn a_forced_drain_with_a_waiting_replica_says_to_force_again() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.force = true;
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoRoom,
+            required: Vec::new(),
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-waiting", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "the replica keeps running on node-3 and moves by itself once another node can \
+             take it, so this drain can't finish until one can: `relish drain status node-3` \
+             shows it. Give another node what the reason names; or run `relish drain node-3 \
+             --force` again: it stops the 1 waiting replica, and default/web runs 1 replica \
+             short until uncordon; or cancel the drain with `relish uncordon node-3`"
+        );
+    }
+
+    /// #3227: a drain that timed out with only waiting replicas left
+    /// offers `--force` for them, in the same words.
+    #[test]
+    fn a_timed_out_drain_with_a_waiting_replica_offers_force() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoRoom,
+            required: Vec::new(),
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "the timeout stopped nothing, and what can move carries on: `relish drain status \
+             node-3` lists what's left; `relish drain node-3 --force` stops the 1 waiting \
+             replica, and default/web runs 1 replica short until uncordon, or `relish \
+             uncordon node-3` gives up the drain"
+        );
+    }
+
+    /// #3227: a replica a forced drain stopped because no other node could
+    /// take it left no data behind, and its app runs short on purpose. The
+    /// drain's finding says so, and the app's own finding names the drain
+    /// as its cause without talking about data.
+    #[test]
+    fn a_replica_force_stopped_for_want_of_a_node_is_why_its_app_runs_short() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Drained);
+        status.force = true;
+        status.stopped = vec![stopped_for_want_of_a_node()];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        inputs.applications.replicas = available(vec![short("web", 2, 1)]);
+
+        let report = diagnose(&inputs);
+
+        let drain = finding_on(&report, "drain-forced-stops", "node.node-3").expect("a warning");
+        assert_eq!(
+            drain.title,
+            "a forced drain of node node-3 holds 1 replica stopped until it's uncordoned"
+        );
+        assert_eq!(
+            drain.details[1..],
+            [
+                "stopped: app web/default replica 0 (no_node): forced; it had no other node \
+                 that could take it (no ready node has its required labels), and stays \
+                 stopped until uncordon"
+            ]
+        );
+        assert_eq!(
+            drain.suggestion,
+            "no other node could take it, so its app runs short until the drain ends: do \
+             the maintenance, then `relish uncordon node-3` starts it again"
+        );
+        let app = finding_on(&report, "under-replicated", "app.web/default").expect("short");
+        assert_eq!(
+            app.cause.as_ref().map(|cause| cause.id.as_str()),
+            Some("drain-forced-stops")
+        );
+        assert_eq!(
+            app.suggestion,
+            "the app isn't broken, a forced drain stopped a replica no other node could \
+             take: `relish uncordon node-3` starts it again once the maintenance is done \
+             (`relish drain status node-3` shows the drain)"
+        );
     }
 
     /// A drain never stops a workload that can't move, so one that has any
@@ -12159,7 +12589,7 @@ pub(super) mod tests {
         let drain = finding_on(&report, "drain-forced-stops", "node.node-3").expect("a warning");
         assert_eq!(
             drain.title,
-            "a forced drain of node node-3 holds 2 replica(s) stopped until it's uncordoned"
+            "a forced drain of node node-3 holds 2 replicas stopped until it's uncordoned"
         );
         assert_eq!(
             drain.details,
@@ -12340,6 +12770,8 @@ pub(super) mod tests {
             app: AppId::new("db", "default"),
             ordinal: 1,
             blocker: Blocker::ManagedVolume,
+            reason: None,
+            replicas_at_stop: 1,
         }];
         let mut cordons = inputs.cluster.cordons.value().unwrap().clone();
         cordons.push(CordonObservation {

@@ -1040,8 +1040,12 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             "when it throttled, per instance: if every instance throttles, raise the CPU \
              limit; if the load grew, add replicas",
         ),
-        "unschedulable" | "launch-failed" | "sidecar-refused" | "quota-blocked"
-        | "volume-home-away" => (
+        "unschedulable"
+        | "launch-failed"
+        | "sidecar-refused"
+        | "quota-blocked"
+        | "volume-home-away"
+        | "volume-home-unheard" => (
             format!("relish agent spec {app}{namespace_flag}"),
             "its settings, required labels and resources, secrets left out",
         ),
@@ -1225,7 +1229,7 @@ fn rank(id: &str) -> Rank {
     match id {
         // A fault on an app is why it misbehaves (#2842).
         "crashloop" | "unschedulable" | "launch-failed" | "sidecar-refused" | "quota-blocked"
-        | "volume-home-away" | "rollout-failed" | "deploy-stuck" | "fault-on-app" => Rank::AppCause,
+        | "volume-home-away" | "volume-home-unheard" | "rollout-failed" | "deploy-stuck" | "fault-on-app" => Rank::AppCause,
         // Throttling is what load looks like from outside, as an alert is
         // (#2880): a warning that an app can be healthy under, so it never
         // hides another finding's step, and a crash loop's step answers it.
@@ -1511,6 +1515,7 @@ mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -1644,6 +1649,7 @@ mod tests {
                     },
                 ]),
                 orphan_refusals: available(Vec::new()),
+                last_snapshot_failures: available(Vec::new()),
             },
         }
     }
@@ -2979,6 +2985,7 @@ mod tests {
             unanswered: vec!["gym-3".to_string()],
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -3087,6 +3094,7 @@ mod tests {
                 line: "web: fatal: listener refused to bind".to_string(),
             }]),
             orphan_refusals: available(Vec::new()),
+            last_snapshot_failures: available(Vec::new()),
         };
         inputs
     }

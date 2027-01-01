@@ -432,7 +432,7 @@ impl RuncGrill {
                 .image_store
                 .pull_and_unpack(&spec.root.path)
                 .await
-                .map_err(GrillError::ImagePull)?;
+                .map_err(|error| GrillError::from_image(instance, error))?;
             // The image's STOPSIGNAL (#1309). One Reliaburger can't send
             // doesn't stop the launch: the stop sends SIGTERM, and the
             // grace's force-kill still ends it.

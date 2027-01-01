@@ -1591,9 +1591,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // upgrade retention/boot budgets, reserved-resource parsing, the
     // dns-without-ebpf black hole, and zero-valued metric/log intervals. These
     // checks existed but were never run, so a bad value failed opaquely later.
-    config
-        .validate()
-        .map_err(|e| anyhow::anyhow!("invalid config: {e}"))?;
+    config.validate().map_err(|e| match &cli.config {
+        Some(path) => anyhow::anyhow!("invalid config in {}: {e}", path.display()),
+        None => anyhow::anyhow!("invalid config: {e}"),
+    })?;
     // Log and metric caps must fit the disk they bound (#678).
     let data_filesystem =
         reliaburger::bun::disk_pressure::FilesystemUsage::of(&config.storage.data)
@@ -2231,6 +2232,13 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             config.storage.volumes.clone(),
             config.storage.snapshots.clone(),
             node_name.clone(),
+            // A node in a cluster snapshots what the leader places on it
+            // (#3367); a Bun on its own, everything it holds.
+            if orchestration.is_some() {
+                reliaburger::bun::snapshot_worker::Membership::Cluster
+            } else {
+                reliaburger::bun::snapshot_worker::Membership::Standalone
+            },
             seal,
             shutdown.clone(),
         ));
@@ -2596,6 +2604,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                 cluster_http.clone(),
                 Some(data_base.clone()),
                 config.runtime.stop_confirmation_timeout(),
+                Some(Arc::clone(&event_store)),
             );
         }
     }

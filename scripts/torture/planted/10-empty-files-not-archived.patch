@@ -1,0 +1,25 @@
+Planted bug: a volume's archive leaves out its empty files.
+
+Promise: 10
+Bug: The archive walk skips a file of zero bytes. The archive's own digest still matches, so the restore reports success.
+Expect: a restored volume lacks files the backup's volume had. A database that keeps empty marker files may not start.
+Test: lib bun::snapshot_worker::tests::an_exported_archive_restores_to_the_snapshot_files
+Reason: No such file or directory
+Test: lib grill::archive::tree::tests::modes_of_files_directories_and_the_root_come_back
+Reason: No such file or directory
+Soak: scripts/release/qualify-clean-restore.sh
+
+diff --git a/src/grill/archive/tree.rs b/src/grill/archive/tree.rs
+index e29454203..931dc196f 100644
+--- a/src/grill/archive/tree.rs
++++ b/src/grill/archive/tree.rs
+@@ -118,6 +118,9 @@ pub fn append_tree<W: Write>(builder: &mut tar::Builder<W>, root: &Path) -> io::
+                 header.set_size(0);
+                 builder.append_link(&mut header, &relative, std::fs::read_link(&path)?)?;
+             } else if kind.is_file() {
++                if metadata.len() == 0 {
++                    continue;
++                }
+                 let identity = (metadata.dev(), metadata.ino());
+                 if metadata.nlink() > 1 {
+                     if let Some(first) = linked.get(&identity) {

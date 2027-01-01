@@ -376,6 +376,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "diagnostics",
     },
     CheckKind {
+        id: "last-snapshots",
+        findings: &["last-snapshot-failed"],
+        sources: &["last_snapshot_failures"],
+        tests: "Reads every node's `stop` events. An app that stopped on a node with a \
+                snapshot schedule, by `relish stop` or a forced drain, and whose last \
+                snapshot failed every time is a warning, until a later event on that node \
+                says the app deployed there again or somebody ran `relish snapshot \
+                create`. With no such app there's no row.",
+        docs: "11_images-and-volumes.md#snapshots",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "services",
         findings: &["no-backends"],
         sources: &["services"],
@@ -398,8 +410,9 @@ pub const CHECKS: &[CheckKind] = &[
         // The app evidence is the replicas check's; this one adds the
         // nodes that upload archives.
         sources: &["archiving_nodes"],
-        tests: "For every app with [standby], reads the leader's record of its copy: older \
-                than the app's max_loss is a warning, and so is no node holding one, a \
+        tests: "For every app with [standby], reads the leader's record of its copy: late \
+                (too old for an automatic failover inside the app's max_loss, or soon to \
+                be) is a warning, and so is no node holding one, a \
                 first copy still on its way an hour past max_loss, and an app started \
                 afresh on another node while its standby keeps the old volume. An app \
                 with one replica, a managed volume and no standby, on a node whose snapshot \
@@ -417,6 +430,7 @@ pub const CHECKS: &[CheckKind] = &[
             "quota-blocked",
             "volume-held-after-recovery",
             "volume-home-away",
+            "volume-home-unheard",
             "replicas-unknown",
             "unschedulable",
             "under-replicated",
@@ -424,7 +438,8 @@ pub const CHECKS: &[CheckKind] = &[
         sources: &["replicas"],
         tests: "Compares each app's desired replicas with the instances every node reports \
                 running. Fewer running is a finding that names why: the runtime refused \
-                the launch or the volume's home node is away (critical), or the namespace \
+                the launch or the volume's home node is away (critical), that node hasn't said \
+                which labels it has (a warning, critical after a minute), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
                 are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \

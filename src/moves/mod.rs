@@ -164,6 +164,14 @@ fn latest_taken(moves: &Moves, replica: &Replica) -> Option<MoveId> {
         .map(|record| record.id)
 }
 
+/// Whether the replica's latest move, not counting cancelled ones, took it
+/// off `node`.
+pub(crate) fn handed_on_from(moves: &Moves, replica: &Replica, node: &str) -> bool {
+    latest_taken(moves, replica)
+        .and_then(|id| moves.records.get(&id))
+        .is_some_and(|record| record.source.0 == node && record.target.0 != node)
+}
+
 /// The nodes whose copy of `app`'s volumes a move holds: the source and
 /// target of each move of the app that holds its replica (in flight, or
 /// needing recovery). Sorted, without repeats.

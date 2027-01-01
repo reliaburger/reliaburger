@@ -196,6 +196,24 @@ pub struct OrphanRefusalObservation {
     pub timestamp: u64,
 }
 
+/// An app that stopped on a node whose last snapshot of its volumes failed
+/// every time (#3367): the node's `stop` event with `last_snapshot` =
+/// `failed`, with no later event saying the app started there again or
+/// someone took a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSnapshotFailureObservation {
+    /// The node that holds the volumes.
+    pub node: String,
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// Why the last try failed.
+    pub error: String,
+    /// Unix timestamp, in seconds, of the last try.
+    pub timestamp: u64,
+}
+
 /// One current or recent deploy operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployObservation {
@@ -253,6 +271,10 @@ pub struct ReplicaObservation {
     /// the cluster and the app waits for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_home_away: Option<String>,
+    /// The node holding the app's managed volume, when the leader hasn't
+    /// heard that node's labels yet and the app waits for them (#3454).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_home_unheard: Option<crate::bun::diagnostics::UnheardVolumeHome>,
     /// The nodes a council recovery holds the app on, each starting it
     /// only on a volume it already has (#3309).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -794,6 +816,8 @@ pub struct ApplicationEvidence {
     pub recent_logs: Evidence<Vec<LogObservation>>,
     /// Orphaned host workloads Bun refused to stop (#3102).
     pub orphan_refusals: Evidence<Vec<OrphanRefusalObservation>>,
+    /// Stopped apps whose last snapshot failed (#3367).
+    pub last_snapshot_failures: Evidence<Vec<LastSnapshotFailureObservation>>,
 }
 
 /// Complete timestamped input to the pure diagnosis engine.

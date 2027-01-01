@@ -5,6 +5,7 @@
 //! only resolves which replica the operator means. Reports are the nodes'
 //! own, under their service identity, and live in the leader's memory.
 
+use super::node_info::{DESIRED_APPS_FORWARDED_HEADER, LeaderRead, read_from_leader};
 use super::*;
 
 use crate::moves::node::NodeReports;
@@ -739,15 +740,51 @@ pub(super) async fn restore_request_handler(
 
 /// `GET /v1/moves` — every move in flight and the last ones that ended,
 /// newest first.
-pub(super) async fn moves_handler(State(state): State<ApiState>) -> Response {
+///
+/// The leader answers from the council's state, and any other node forwards
+/// the read to it, as `/v1/diagnostics/apps` does (#3367). A node outside
+/// the council has an empty state machine, and a follower's can lag, so
+/// either would leave out the failover that says an archive is stale. When
+/// no leader can answer it's a 503: the moves are unknown, not none. A node
+/// with no council has none.
+pub(super) async fn moves_handler(
+    State(state): State<ApiState>,
+    directory: Option<axum::Extension<LeaderDirectory>>,
+    headers: HeaderMap,
+) -> Response {
     let Some(council) = &state.council else {
         return Json(MoveListing { moves: Vec::new() }).into_response();
     };
-    let mut moves: Vec<MoveRecord> = council
-        .read_desired(|desired| desired.moves.records.values().cloned().collect())
-        .await;
-    moves.reverse();
-    Json(MoveListing { moves }).into_response()
+    if confirmed_lease_leader(council).await {
+        let mut moves: Vec<MoveRecord> = council
+            .read_desired(|desired| desired.moves.records.values().cloned().collect())
+            .await;
+        moves.reverse();
+        return Json(MoveListing { moves }).into_response();
+    }
+    if headers.contains_key(DESIRED_APPS_FORWARDED_HEADER)
+        || headers.contains_key(LEADER_FORWARDED_HEADER)
+    {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node was named the leader but isn't; retry once the election settles",
+        );
+    }
+    match read_from_leader::<MoveListing>(
+        &state,
+        council,
+        directory.as_deref(),
+        "/v1/moves",
+        LeaderRead {
+            read: "moves",
+            what: "the moves",
+        },
+    )
+    .await
+    {
+        Ok(listing) => Json(listing).into_response(),
+        Err(error) => refuse(StatusCode::SERVICE_UNAVAILABLE, error),
+    }
 }
 
 /// `POST /v1/moves/{id}/cancel` — cancel a move before activation (admin

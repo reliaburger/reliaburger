@@ -668,6 +668,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .map(
                         |((app, namespace), spec)| crate::bun::diagnostics::DesiredAppEvidence {
                             drain_waiting: Vec::new(),
+                            force_stopped_on: Vec::new(),
                             moving_copies: Vec::new(),
                             app: app.clone(),
                             namespace: namespace.clone(),
@@ -690,6 +691,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                             volume_held_on: Vec::new(),
                             blocked: None,
                             volume_home_away: None,
+                            volume_home_unheard: None,
                             unschedulable: None,
                             rollout_failed: None,
                             rollout_waiting_on: Vec::new(),

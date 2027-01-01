@@ -149,7 +149,7 @@ pub(super) async fn volume_delete_handler(
     // Fail closed: without the desired state, nothing says the volume is
     // unused.
     let source = super::node_info::DesiredAppsSource::Caller(directory.as_deref());
-    let apps = match super::node_info::gather_desired_apps(&state, source).await {
+    let apps = match super::node_info::gather_desired_apps(&state, source, None).await {
         Ok(apps) => apps,
         Err(error) => {
             return volume_refusal(

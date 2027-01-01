@@ -102,7 +102,7 @@ size = "128Mi"
 required = ["soak-standby=yes"]
 
 [app.soak-standby.standby]
-max_loss = "2m"
+max_loss = "3m"
 TOML
 }
 

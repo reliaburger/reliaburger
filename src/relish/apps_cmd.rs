@@ -362,6 +362,9 @@ pub(crate) fn reason(
     if let Some(home) = &app.volume_home_away {
         return Some(format!("waits for {home}, which holds its volume"));
     }
+    if let Some(home) = &app.volume_home_unheard {
+        return Some(format!("waits for {}", home.describe()));
+    }
     if let Some(short) = &app.unschedulable {
         let running = instances
             .iter()
@@ -496,7 +499,7 @@ pub fn render_apps(rows: &[AppRow], desired: &[DesiredAppEvidence]) -> String {
                 .map(|why| format!("{} (namespace {}) {why}", row.app, row.namespace))
         })
         .collect();
-    // #2114: a standby copy past its window, or no standby at all.
+    // #2114: a late standby copy, or no standby at all.
     notes.extend(rows.iter().filter_map(|row| {
         let standby = desired
             .iter()
@@ -599,6 +602,10 @@ pub fn render_instances(
         .iter()
         .filter_map(|app| app.volume_home_away.as_ref().map(|home| (app, home)))
         .collect();
+    let unheard: Vec<_> = desired
+        .iter()
+        .filter_map(|app| app.volume_home_unheard.as_ref().map(|home| (app, home)))
+        .collect();
     let failed: Vec<_> = desired
         .iter()
         .filter_map(|app| app.rollout_failed.as_ref().map(|failure| (app, failure)))
@@ -618,7 +625,7 @@ pub fn render_instances(
         .iter()
         .filter_map(|row| row.instance.reason.as_ref().map(|reason| (row, reason)))
         .collect();
-    // #2114: a standby copy older than its window, or none at all.
+    // #2114: a late standby copy, or none at all.
     let standbys: Vec<_> = desired
         .iter()
         .filter_map(|app| app.standby.as_ref().map(|standby| (app, standby)))
@@ -627,6 +634,7 @@ pub fn render_instances(
     if !standbys.is_empty()
         || !blocked.is_empty()
         || !waiting.is_empty()
+        || !unheard.is_empty()
         || !failed.is_empty()
         || !short.is_empty()
         || !unknown.is_empty()
@@ -655,6 +663,16 @@ pub fn render_instances(
             output,
             "{} (namespace {}) waits for {home}, which holds its volume and is out of the cluster",
             app.app, app.namespace
+        );
+    }
+    // #3454: the node is back, but hasn't told the leader its labels.
+    for (app, home) in unheard {
+        let _ = writeln!(
+            output,
+            "{} (namespace {}) waits for {}",
+            app.app,
+            app.namespace,
+            home.describe()
         );
     }
     // #692: the leader won't try this spec again until a different one is applied.
@@ -782,6 +800,7 @@ mod tests {
 
     fn evidence(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: app.to_string(),
@@ -793,6 +812,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -1231,6 +1251,7 @@ mod tests {
     fn instances_name_a_volume_app_waiting_for_its_home_node() {
         let waiting = DesiredAppEvidence {
             volume_home_away: Some("node-2".to_string()),
+            volume_home_unheard: None,
             ..evidence("db", 1)
         };
         let output = render_instances(&[], &[evidence("fine", 1), waiting], &Instances::default());
@@ -1242,7 +1263,30 @@ mod tests {
         );
     }
 
-    /// #2114: a standby copy past its window, or no standby at all, is a
+    /// #3454: one waiting to hear its home's labels says that.
+    #[test]
+    fn instances_name_a_volume_app_waiting_for_its_homes_labels() {
+        let waiting = DesiredAppEvidence {
+            volume_home_unheard: Some(crate::bun::diagnostics::UnheardVolumeHome {
+                node: "node-2".to_string(),
+                for_secs: 4,
+            }),
+            ..evidence("db", 1)
+        };
+        let waiting = std::slice::from_ref(&waiting);
+        let output = render_instances(&[], waiting, &Instances::default());
+        let why =
+            "waits for node-2, which holds its volume, to say which labels it has (4 s so far)";
+        assert_eq!(
+            output,
+            format!("no instances\n\ndb (namespace prod) {why}\n")
+        );
+        let rows = rollup(waiting, &Instances::default());
+        let table = render_apps(&rows, waiting);
+        assert!(table.contains(why), "{table}");
+    }
+
+    /// #2114: a late standby copy, or no standby at all, is a
     /// note under both tables; a current one isn't.
     #[test]
     fn a_stale_or_lost_standby_is_a_note_and_a_current_one_is_not() {
@@ -1265,13 +1309,13 @@ mod tests {
         let output = render_instances(&[], std::slice::from_ref(&stale), &Instances::default());
         assert!(
             output.contains(
-                "db (namespace prod) standby on node-2, copy 6m 40s old, older than its window \
+                "db (namespace prod) standby on node-2, copy 6m 40s old, too old to fail over by itself \
                  (max_loss 5m)"
             ),
             "{output}"
         );
         let rows = rollup(std::slice::from_ref(&stale), &Instances::default());
-        assert!(render_apps(&rows, &[stale]).contains("older than its window"));
+        assert!(render_apps(&rows, &[stale]).contains("too old to fail over by itself"));
         let current = with(crate::standby::StandbyState::Current, Some(10));
         let output = render_instances(&[], &[current], &Instances::default());
         assert_eq!(output, "no instances\n"); // Review of #3288: a slow first copy is a note too.

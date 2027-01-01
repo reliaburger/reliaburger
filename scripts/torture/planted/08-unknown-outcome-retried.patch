@@ -1,0 +1,54 @@
+Planted bug: a one-off job whose outcome is unknown runs again.
+
+Promise: 8
+Bug: When a job's worker goes quiet, the leader hands the job to another node without asking, and the council accepts it. Two guards stop this, one on each side, so the patch removes both: with either left in, nothing runs twice.
+Expect: the job's own ledger shows two runs, and nobody was asked.
+Test: lib meat::job::tests::loss_of_an_ordinary_owner_requires_acknowledged_replay
+Reason: assertion failed: store\s*\.apply\(\s*&TaskArrayWrite::Requeue
+Soak: make test-cluster (losing_a_singleton_worker_requires_exact_operator_replay_before_another_attempt)
+
+diff --git a/src/bun/task_array_leader.rs b/src/bun/task_array_leader.rs
+index 1df1b6d87..efb9dd6c9 100644
+--- a/src/bun/task_array_leader.rs
++++ b/src/bun/task_array_leader.rs
+@@ -1689,15 +1689,11 @@ pub fn plan_tick_reporting(
+             lost.extend(draining);
+         }
+         for node in lost {
+-            if replay_unknown {
+-                writes.push(TaskArrayWrite::Requeue {
+-                    now_epoch_secs: inputs.now_epoch_secs,
+-                    batch_id,
+-                    node,
+-                });
+-            } else if run.is_none_or(|run| !run.unknown_owners.contains(&node)) {
+-                writes.push(TaskArrayWrite::Unknown { batch_id, node });
+-            }
++            writes.push(TaskArrayWrite::Requeue {
++                now_epoch_secs: inputs.now_epoch_secs,
++                batch_id,
++                node,
++            });
+         }
+         let (sync, blocked) = match budget.as_deref_mut() {
+             Some(budget) => budget.plan(batch_id, record, granting, replay_unknown, refused),
+diff --git a/src/meat/task_array_store.rs b/src/meat/task_array_store.rs
+index e6bffbee1..eb52b7562 100644
+--- a/src/meat/task_array_store.rs
++++ b/src/meat/task_array_store.rs
+@@ -1112,15 +1112,6 @@ impl TaskArrays {
+                 node,
+                 now_epoch_secs,
+             } => {
+-                if self
+-                    .jobs
+-                    .run(*batch_id)
+-                    .is_some_and(|run| !run.replay_unknown)
+-                {
+-                    return Err(TaskArrayStoreError::Job(
+-                        "unknown outcome requires acknowledged replay".into(),
+-                    ));
+-                }
+                 let chunks = self.record_mut(*batch_id)?.state.requeue_node(node);
+                 self.mark_terminal(*batch_id, *now_epoch_secs)?;
+                 Ok(TaskArrayApplied::Requeued { chunks })

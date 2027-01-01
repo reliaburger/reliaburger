@@ -32,7 +32,8 @@ def move(decided=DECIDED, taken=TAKEN, move_id=7, phase="completed", dead_for=12
             "replica": {"app": {"name": profile.APP, "namespace": "default"}, "ordinal": 0},
             "requested_at_unix_ms": decided * 1000,
             "failover": {"cut": {"name": "g1-9", "taken_at_unix_ms": taken * 1000},
-                         "cut_age_ms": (decided - taken) * 1000, "max_loss_ms": 120_000, "automatic": True,
+                         "cut_age_ms": (decided - taken) * 1000, "max_loss_ms": 180_000, "automatic": True,
+                         "loss_bound_ms": (CUT_AT - taken + 60) * 1000,
                          "generation": 1, "home_dead_for_ms": dead_for * 1000}}
 
 
@@ -55,7 +56,8 @@ def record(scenario="power-off", **fields):
     entry = dict(scenario=scenario, t=NOW, home="n1", standby="n3", bystander="n2", leader="n2", cut_at=CUT_AT,
                  pre={"seq": TAKEN - NOW - 20, "t": TAKEN - 20}, serving_after=170, rejoined_after=90,
                  serving_end=["n3"], boots={"n1": BOOT_A, "n3": BOOT_B, "n1+": BOOT_A_AGAIN},
-                 move=move(), failovers=1, ledger=new_home_ledger(), copies={TOMBSTONE: old_copy()},
+                 move=move(), failovers=1, ledger_before=old_copy(last_t=CUT_AT - 5), ledger=new_home_ledger(),
+                 copies={TOMBSTONE: old_copy()},
                  fault={"kind": "power-off", "node": "n1", "at": CUT_AT})
     entry.update(fields)
     return entry
@@ -70,7 +72,10 @@ class Catalogue(unittest.TestCase):
         for name in ("power-off", "standby-crash-waiting", "standby-crash-activating", "leader-crash-waiting",
                      "leader-crash-committing", "new-home-crash-serving", "old-home-crash-rejoining",
                      "home-returns-waiting", "home-returns-committing", "zombie-partitioned",
-                     "zombie-hung-bun", "late-grant"):
+                     "zombie-hung-bun", "late-grant",
+                     # Review of #3385: the home leading, and a leader lost
+                     # while it waits, at the shortest window.
+                     "home-leads", "leader-lost-waiting"):
             self.assertIn(name, names)
         self.assertEqual(len(names), len(set(names)))
         for scenario in profile.SCENARIOS:
@@ -97,6 +102,40 @@ class Catalogue(unittest.TestCase):
 
     def test_the_script_is_valid_bash_and_explains_itself(self):
         subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
+
+    def test_each_scenario_keeps_the_failover_and_council_lines_of_every_node_that_is_up(self):
+        source = SCRIPT.read_text()
+        start = source.index("save_failover_log() {")
+        function = source[start:source.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as evidence:
+            stubs = r"""
+evidence=$1 s_run=home-leads-2 s_t=1000
+vm=(none node-1 node-2 node-3) down=(0 0 1 0)
+council_of() { echo '{"role": "leader", "term": 7}' >"$evidence/.council-$1.json"; }
+journalctl() {
+    [[ $* == *"--since @995"* ]] || echo "bun[1]: failover: no start time"
+    printf 'bun[1]: %s\n' "failover: counting how long node-2 has been dead, from now" \
+        "council: joined a council at recovery epoch 1" "recovery: skipping backup x" \
+        "raft: appending 1 log entry took 1000 ms" "scheduler: default/a waits for node-2" \
+        "mustard: dropping an old datagram" "pickle: registry cleanup resumed" "bun: a failover: no"
+}
+gsh() { [[ $1 != 3 ]] || return 1; eval "$2"; }
+"""
+            subprocess.run(["bash", "-euo", "pipefail", "-c", stubs + function + "save_failover_log", "bash", evidence],
+                           check=True)
+            log = Path(evidence, "home-leads-2-failover.log").read_text()
+        council = 'council now: {"role": "leader", "term": 7}'
+        self.assertEqual(log.splitlines(), [
+            "node-1: bun[1]: failover: counting how long node-2 has been dead, from now",
+            "node-1: bun[1]: council: joined a council at recovery epoch 1",
+            "node-1: bun[1]: recovery: skipping backup x",
+            "node-1: bun[1]: raft: appending 1 log entry took 1000 ms",
+            "node-1: bun[1]: scheduler: default/a waits for node-2",
+            "node-1: bun[1]: mustard: dropping an old datagram",
+            f"node-1: {council}",
+            "node-2: off, its log wasn't read",
+            "node-3: its log couldn't be read",
+            f"node-3: {council}"])
         result = subprocess.run(["bash", str(SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("failover-recovery", result.stdout)
@@ -134,7 +173,28 @@ class Failovers(unittest.TestCase):
     def test_a_loss_past_max_loss_fails(self):
         problems = profile.problems(record(ledger=new_home_ledger(old_last_t=CUT_AT - 200),
                                            move=move(taken=CUT_AT - 200)))
-        self.assertTrue(any("past the app's 120 s max_loss" in problem for problem in problems), problems)
+        self.assertTrue(any("past the app's 180 s max_loss" in problem for problem in problems), problems)
+
+    def test_a_record_that_allows_more_than_max_loss_fails(self):
+        entry = record()
+        entry["move"]["failover"]["loss_bound_ms"] = 181_000
+        problems = profile.problems(entry)
+        self.assertTrue(any("with up to 181 s of writes to lose" in problem for problem in problems), problems)
+
+    def test_each_scenario_has_a_window_the_product_takes(self):
+        # The shortest window, except where the fault makes a new leader
+        # while the old one waits.
+        manifest = (RELEASE / "sustained/node-loss.sh").read_text()
+        self.assertIn(f'max_loss = "{profile.MAX_LOSS}"', manifest)
+        spec = (REPOSITORY / "src/standby/spec.rs").read_text()
+        self.assertIn("assert_eq!(MIN_MAX_LOSS, Duration::from_secs(180));", spec)
+        wide = {scenario["name"] for scenario in profile.SCENARIOS if scenario.get("max_loss")}
+        self.assertEqual(wide, {"standby-crash-waiting", "leader-crash-waiting"})
+        for name, window in (("power-off", "3m"), ("home-leads", "3m"), ("leader-lost-waiting", "3m"),
+                             ("leader-crash-waiting", "10m")):
+            said = subprocess.run(["python3", str(RELEASE / "failover_recovery.py"), "window", name],
+                                  capture_output=True, text=True, check=True)
+            self.assertEqual(said.stdout.strip(), window)
 
     def test_a_copy_kept_aside_with_a_write_after_the_decision_fails(self):
         problems = profile.problems(record(copies={TOMBSTONE: old_copy(last_t=DECIDED + 10)}))
@@ -261,6 +321,157 @@ class Overlap(unittest.TestCase):
         self.assertEqual(profile.problems(record(standby_copies={"/v/x/ledger": new_home_ledger()})), [])
 
 
+REASON = ("its copy was 2m 28s old when its node was last heard from (or this leader took over), and the node may "
+          "have gone on writing for 1m more under its writer lease: up to 3m 28s of writes, past its max_loss of 3m")
+
+
+class ShortestWindow(unittest.TestCase):
+    """Review of #3385: at 3m the sum has room for a new leader to take over
+    from a home that led, and none for a leader lost during the wait."""
+
+    def left_alone(self, **fields):
+        text = summarise(ledger((1, 600, BOOT_A, "r1", NOW), (601, 700, BOOT_A_AGAIN, "r2", CUT_AT + 360)))
+        entry = record("leader-lost-waiting", move=None, failovers=0, serving_end=["n1"], ledger=text, copies={},
+                       rejoined_after=None, serving_after=360,
+                       fault={"kind": "bun-kill", "node": "n2", "at": CUT_AT + 100},
+                       takeovers=[{"node": "n2", "at": CUT_AT + 100, "after": 6.5}],
+                       withheld={"watched_until": CUT_AT + 340, "wtf": [REASON],
+                                 "inspect": f"  Failover:  by hand only now: {REASON}"})
+        entry.update(fields)
+        return entry
+
+    def test_an_app_left_to_a_person_with_the_reason_and_the_sum_passes(self):
+        self.assertEqual(profile.problems(self.left_alone()), [])
+
+    def test_a_failover_past_the_window_fails(self):
+        problems = profile.problems(self.left_alone(failovers=1, move=move()))
+        self.assertTrue(any("the leader failed it over" in problem for problem in problems), problems)
+
+    def test_a_notice_without_the_sum_or_none_at_all_fails(self):
+        for where in ("wtf", "inspect"):
+            entry = self.left_alone()
+            entry["withheld"][where] = "the app says failover = \"manual\""
+            problems = profile.problems(entry)
+            self.assertTrue(any(f"relish {where}" in problem and "max_loss of 3m" in problem
+                                for problem in problems), problems)
+        problems = profile.problems(self.left_alone(withheld=None))
+        self.assertTrue(any("relish wtf" in problem for problem in problems), problems)
+
+    def test_watching_for_less_than_the_new_leaders_wait_proves_nothing(self):
+        entry = self.left_alone()
+        entry["withheld"]["watched_until"] = CUT_AT + 200
+        problems = profile.problems(entry)
+        self.assertTrue(any("watched for" in problem for problem in problems), problems)
+
+    def test_the_home_must_really_have_led(self):
+        entry = record("home-leads", leader="n1", takeovers=[{"node": "n1", "at": CUT_AT, "after": 4.0}])
+        self.assertEqual(profile.problems(entry), [])
+        problems = profile.problems(dict(entry, leader="n2"))
+        self.assertTrue(any("missed its phase" in problem and "n2 led" in problem for problem in problems), problems)
+
+    def test_each_takeover_is_noted_with_what_the_sum_counted(self):
+        # The record's bound is the cut to the takeover, and the lease.
+        entry = record("home-leads", leader="n1", takeovers=[{"node": "n1", "at": CUT_AT, "after": 4.0}],
+                       move=move())
+        entry["move"]["failover"]["loss_bound_ms"] = (CUT_AT + 6 - TAKEN + 60) * 1000
+        notes = " ".join(profile.notes(entry))
+        self.assertIn("a new leader 4.0 s after n1 was lost", notes)
+        self.assertIn("counted what may be lost to 6 s after", notes)
+        self.assertNotIn("longer than", notes)
+        entry["takeovers"][0]["after"] = 13.0
+        self.assertIn("longer than the 10 s", " ".join(profile.notes(entry)))
+        entry["takeovers"][0]["after"] = None
+        self.assertIn("no new leader seen", " ".join(profile.notes(entry)))
+
+    def test_the_takeover_allowance_is_the_products(self):
+        spec = (REPOSITORY / "src/standby/spec.rs").read_text()
+        self.assertIn(f"pub const LEADER_TAKEOVER: Duration = Duration::from_secs({profile.LEADER_TAKEOVER});", spec)
+
+
+# The 0.4.3 batch run of 1 January 2027 whose last scenario came back on a new,
+# empty volume, and passed (#3454): its first six scenarios, as recorded.
+RECORDED = RELEASE / "fixtures" / "failover-recovery-empty-volume.jsonl"
+
+
+class Continuity(unittest.TestCase):
+    """#3454: an app started on a new, empty volume serves and writes too, so
+    every scenario checks that the ledger continues the earlier one."""
+
+    def judge(self, text):
+        return [(verdict["scenario"], verdict["verdict"], verdict["detail"]) for verdict in profile.judge_lines(text)]
+
+    def left_alone(self, **fields):
+        return ShortestWindow().left_alone(**fields)
+
+    def test_the_recorded_empty_volume_fails_and_the_scenarios_before_it_pass(self):
+        verdicts = self.judge(RECORDED.read_text())
+        # The first one has no earlier scenario to read its ledger from.
+        self.assertIn("before the fault couldn't be read", verdicts[0][2])
+        self.assertEqual([verdict[1:] for verdict in verdicts[1:5]], [("PASS", "")] * 4)
+        scenario, verdict, detail = verdicts[5]
+        self.assertEqual((scenario, verdict), ("leader-lost-waiting", "FAIL"))
+        self.assertIn("the app lost its data", detail)
+        self.assertIn("not on rb-3139f8de65d2-3, where its data is", detail)
+
+    def test_the_recorded_empty_volume_fails_judged_alone(self):
+        # The script judges each scenario's line by itself.
+        line = RECORDED.read_text().splitlines()[5]
+        self.assertIn("though nothing failed it over", self.judge(line)[0][2])
+
+    def test_a_new_ledger_after_a_failover_fails(self):
+        empty = summarise(ledger((1, 60, BOOT_B, "r9", DECIDED + 20)))
+        problems = profile.problems(record(ledger=empty))
+        self.assertTrue(any("the app lost its data" in problem for problem in problems), problems)
+
+    def test_a_new_ledger_on_the_old_home_fails_too(self):
+        empty = summarise(ledger((1, 100, BOOT_A_AGAIN, "r9", CUT_AT + 360)))
+        problems = profile.problems(self.left_alone(ledger=empty))
+        self.assertTrue(any("the app lost its data" in problem for problem in problems), problems)
+
+    def test_an_app_that_comes_back_elsewhere_without_a_failover_fails(self):
+        for name in ("leader-lost-waiting", "home-returns-waiting"):
+            problems = profile.problems(self.left_alone(scenario=name, serving_end=["n3"]))
+            self.assertTrue(any("came back on n3, not on n1" in problem for problem in problems), problems)
+
+    def test_going_back_further_than_the_cut_fails(self):
+        # The cut was taken at TAKEN; the new home starts a minute before it.
+        problems = profile.problems(record(ledger=new_home_ledger(old_last_t=TAKEN - 60)))
+        self.assertTrue(any("holds later writes than that" in problem for problem in problems), problems)
+
+    def test_going_back_at_all_without_a_failover_fails(self):
+        text = summarise(ledger((1, 500, BOOT_A, "r1", NOW), (501, 700, BOOT_A_AGAIN, "r2", CUT_AT + 360)))
+        problems = profile.problems(self.left_alone(ledger=text))
+        self.assertTrue(any("goes back to line 500" in problem and "no failover explains that" in problem
+                            for problem in problems), problems)
+
+    def test_a_ledger_that_couldnt_be_read_before_the_fault_proves_nothing(self):
+        for before in ("", None):
+            problems = profile.problems(record(ledger_before=before))
+            self.assertTrue(any("before the fault couldn't be read" in problem for problem in problems), problems)
+
+    def test_the_race_is_run_three_times_in_a_full_run_and_as_often_as_asked(self):
+        source = SCRIPT.read_text()
+        start = source.index("choose_scenarios() {")
+        function = source[start:source.index("\n}\n", start) + 3]
+        prelude = f"here='{RELEASE}'" + """
+refuse() { echo "$*" >&2; exit 2; }
+helper() { python3 "$here/failover_recovery.py" "$@"; }
+"""
+
+        def chosen(only):
+            return subprocess.run(["bash", "-euo", "pipefail", "-c",
+                                   prelude + function + 'choose_scenarios "$1"; printf "%s\\n" "${scenarios[@]}"',
+                                   "bash", only], capture_output=True, text=True)
+        names = chosen("").stdout.split()
+        self.assertEqual(names.count("leader-lost-waiting"), 3)
+        self.assertEqual(len(names), len(profile.SCENARIOS) + 2)
+        self.assertEqual(chosen("leader-lost-waiting").stdout.split(), ["leader-lost-waiting"])
+        self.assertEqual(chosen("leader-lost-waiting:2,power-off").stdout.split(),
+                         ["power-off", "leader-lost-waiting", "leader-lost-waiting"])
+        for wrong in ("nonsense", "power-off:0", "power-off:x", "power-off:"):
+            self.assertEqual(chosen(wrong).returncode, 2, wrong)
+
+
 class Zombies(unittest.TestCase):
     def zombie(self, scenario="zombie-partitioned", old_last_t=CUT_AT + 52, decided=DECIDED, **fields):
         entry = record(scenario, fault={"kind": "partition", "node": "n1", "at": CUT_AT},
@@ -363,6 +574,21 @@ class Readers(unittest.TestCase):
         self.assertEqual(self.run_helper("leader", "FILE", document=nodes).stdout.strip(), "n2")
         self.assertEqual(self.run_helper("leader", "FILE", document=[{"node_id": "n1"}]).returncode, 1)
 
+    def test_a_takeover_is_a_leader_of_a_later_term(self):
+        council = {"role": "leader", "term": 7}
+        self.assertEqual(self.run_helper("term", "FILE", document=council).stdout.strip(), "7")
+        self.assertEqual(self.run_helper("leads-after", "FILE", "6", document=council).returncode, 0)
+        self.assertEqual(self.run_helper("leads-after", "FILE", "7", document=council).returncode, 1)
+        follower = {"role": "follower", "term": 8}
+        self.assertEqual(self.run_helper("leads-after", "FILE", "6", document=follower).returncode, 1)
+
+    def test_the_withheld_notice_is_the_apps_own(self):
+        report = {"critical": [], "warnings": [
+            {"id": "failover-withheld", "title": "app other/default isn't running", "details": ["no"]},
+            {"id": "failover-withheld", "title": f"app {profile.APP}/default isn't running", "details": [REASON]}]}
+        self.assertEqual(json.loads(self.run_helper("withheld", "FILE", document=report).stdout), [REASON])
+        self.assertEqual(json.loads(self.run_helper("withheld", "FILE", document={}).stdout), [])
+
     def test_the_apps_failovers_since_a_moment_are_picked_out(self):
         moves = {"moves": [move(decided=NOW - 10, move_id=1), move(decided=NOW + 10, move_id=2),
                            dict(move(decided=NOW + 20, move_id=3),
@@ -384,6 +610,39 @@ class Readers(unittest.TestCase):
     def test_the_apps_standby_is_read_by_its_name(self):
         rows = [{"app": profile.APP, "namespace": "default", "standby": {"node": "n3", "state": "current"}}]
         self.assertEqual(json.loads(self.run_helper("standby", "FILE", document=rows).stdout)["node"], "n3")
+
+
+
+class TheHomeIsMadeToLead(unittest.TestCase):
+    def test_a_leader_stays_down_until_another_node_leads(self):
+        """A Bun that's only killed is back within seconds and goes on leading
+        in the same term, so no number of kills gives the home its turn."""
+        source = SCRIPT.read_text()
+        start = source.index("# Stop whoever else leads") if "# Stop whoever else leads" in source else \
+            source.index("# Crash whoever else leads")
+        functions = source[start:source.index("# Left by the last copy")]
+        if "another_leads()" in source:
+            functions = source[source.index("another_leads()"):start] + functions
+        stubs = """
+s_home=n3 down=(0 0 0 0) lead=n1
+say() { echo "$1"; }
+sleep() { :; }
+leader() { echo "$lead"; }
+index_of() { echo "${1#n}"; }
+bun_kill() { :; }
+wait_until() { shift; "$@" >/dev/null; }
+gsh() { # only a stop costs a node the lead: n1, then n2, then n1 ...
+    [[ $2 == *"systemctl stop"* ]] || return 0
+    echo "stopped n$1"
+    case $1-${turn:-0} in 1-0) lead=n2 turn=1 ;; 2-1) lead=n1 turn=2 ;; *) lead=n3 ;; esac
+}
+"""
+        done = subprocess.run(["bash", "-c", f"{stubs}\n{functions}\nmake_home_lead && echo \"down ${{down[*]}}\""],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.stdout.split("\n")[:3], ["stopped n1", "stopped n2", "stopped n1"])
+        self.assertIn("n3 leads after 3 elections", done.stdout)
+        self.assertIn("down 0 0 0 0", done.stdout)
 
 
 if __name__ == "__main__":

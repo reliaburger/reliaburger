@@ -35,6 +35,10 @@ pub const DISK_CRITICAL_PERCENT: u64 = 95;
 /// `acme-expiring`: critical with this little left before an ACME
 /// certificate expires.
 pub const ACME_CRITICAL_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// `volume-home-unheard`: critical once a home's labels have been missing for
+/// this long (#3454). A node says what labels it has on its own first
+/// datagram, within seconds of the first news of it.
+pub const UNHEARD_LABELS_SECONDS: u64 = 60;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
 /// `cpu-throttling`: how far back the stored throttling counters are read:
@@ -275,7 +279,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-waiting",
         severities: WARNING,
-        meaning: "a node is draining (`relish drain`) and no other node can take a replacement for a replica the drain would move: a required label only that node has, no room elsewhere, or every other node cordoned or down. The replica keeps running where it is and moves by itself once a node can take it, so the drain can't finish until one can, or until `relish uncordon` gives it up; `relish drain --force` doesn't stop such a replica. It lists each waiting replica with the scheduler's reason. An OS rollout's drain never raises it",
+        meaning: "a node is draining (`relish drain`) and no other node can take a replacement for a replica the drain would move: a required label only that node has, no room elsewhere, or every other node cordoned or down. The replica keeps running where it is and moves by itself once a node can take it, so the drain can't finish until one can, until `relish drain --force` stops it (its app then runs short until the node is uncordoned), or until `relish uncordon` gives the drain up. `--force` stops what waits when it runs, so on a drain already forced the finding says to run it again. It lists each waiting replica with the scheduler's reason. An OS rollout's drain never raises it",
         thresholds: &[],
     },
     FindingKind {
@@ -287,7 +291,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "drain-forced-stops",
         severities: WARNING,
-        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped, their data still on the node, until `relish uncordon`. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
+        meaning: "a forced drain (`relish drain --force`) stopped replicas that couldn't move and holds them stopped until `relish uncordon`: ones whose data is still on the node, and ones no other node could take, whose apps run short meanwhile. It names their apps in `strands`, and the apps' own `no-backends` and `under-replicated` findings name it as their `cause`",
         thresholds: &[],
     },
     FindingKind {
@@ -602,6 +606,12 @@ pub const FINDINGS: &[FindingKind] = &[
         thresholds: &[],
     },
     FindingKind {
+        id: "last-snapshot-failed",
+        severities: WARNING,
+        meaning: "an app stopped on a node, and the node couldn't take the last snapshot of its volumes: what it wrote since the scheduled snapshot before is on that disk alone",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "no-backends",
         severities: CRITICAL,
         meaning: "a service wants replicas but none of its backends is healthy",
@@ -662,7 +672,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "standby-stale",
         severities: WARNING,
-        meaning: "an app's standby copy is older than the max_loss it states: a failover now would lose more than it accepted",
+        meaning: "an app's standby copy is late: too old for the leader to fail the app over by itself without losing more than its max_loss, or soon to be",
         thresholds: &[],
     },
     FindingKind {
@@ -717,6 +727,17 @@ pub const FINDINGS: &[FindingKind] = &[
         severities: CRITICAL,
         meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
         thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-unheard",
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "a managed-volume app waits because the node holding its volume is back, but hasn't said yet whether it has the labels the app requires",
+        thresholds: &[Threshold {
+            constant: "UNHEARD_LABELS_SECONDS",
+            value: UNHEARD_LABELS_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "how long the labels may be missing before it's critical",
+        }],
     },
     FindingKind {
         id: "replicas-unknown",

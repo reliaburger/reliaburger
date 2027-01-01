@@ -722,6 +722,11 @@ pub struct Compatibility {
 /// `failover`), left out when unset, in `GET /v1/volumes`. The release's
 /// bumps cover both.
 ///
+/// How old a node's report is (#3373): `NodeCapacity` gains
+/// `report_age_ms`, defaulted and left out when absent, in `GET
+/// /v1/cluster/capacity`. An older reader ignores it and a newer one reads
+/// an older leader's answer without it, so it needs no bump.
+///
 /// Sealed volume archives (#2115): archive manifest schema 2 and the
 /// sealed archive envelope live in the object store, not in the wire or
 /// state formats, and carry their own versions (`MANIFEST_SCHEMA` and
@@ -794,13 +799,38 @@ pub struct Compatibility {
 /// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
 /// it; under this release's bumps.
 ///
+/// 0.4.3 (67/83): one bump of each number for the whole release, made by
+/// its first change that needs one. Each later 0.4.3 change adds its line
+/// below this one.
+/// A forced drain stops a replica no other node can take (#3227):
+/// `ForcedStop` gains a required `reason` and `Blocker` the `no_node`
+/// variant, in council state (`DrainRecord::forced_stops`) and in
+/// `DrainStatus::stopped`. It also gains a required `replicas_at_stop`,
+/// the app's count when the drain stopped the replica, which a scale-down
+/// is measured against (review of #3227). A 0.4.2 council can't read a
+/// forced stop with either, and a 0.4.3 one can't read one without, so
+/// this makes the
+/// release's state bump (82 -> 83). The protocol moves with it (66 -> 67)
+/// for the release's wire changes, listed below as they land.
+/// `max_loss` is a limit the council keeps (#3385). No field changes, but
+/// four meanings do: a stored `max_loss` under 180 s no longer parses; the
+/// council refuses an automatic failover that may lose more than
+/// `max_loss`; a move's `loss_bound_ms` counts the whole 60 s of the writer
+/// lease, not 55; and a standby reports its copy as `stale` once it's late
+/// or too old, with `taken_at_unix_ms` no later than when it first asked
+/// for that cut.
+/// `DesiredAppEvidence` gains an optional `force_stopped_on` (#3367), which
+/// a 0.4.2 reader of `GET /v1/diagnostics/apps` refuses.
+/// `DesiredAppEvidence` gains an optional `volume_home_unheard`, refused the
+/// same way, and `NodeStatus` an optional `labels_unheard` (#3454).
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 66,
-    state: 82,
+    protocol: 67,
+    state: 83,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

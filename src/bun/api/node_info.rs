@@ -1,7 +1,7 @@
 //! Node information routes: health, readiness, version, capabilities,
 //! diagnostics, desired apps and the path probe.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -181,10 +181,18 @@ pub(super) fn council_has_live_quorum(
 pub(super) async fn cluster_capabilities_handler(
     State(state): State<ApiState>,
 ) -> Json<crate::bun::capabilities::ClusterCapabilityReport> {
+    Json(collect_cluster_capabilities(&state).await)
+}
+
+/// This node's capability report and every live peer's, or why a peer's is
+/// missing, within one shared deadline.
+pub(super) async fn collect_cluster_capabilities(
+    state: &ApiState,
+) -> crate::bun::capabilities::ClusterCapabilityReport {
     let started = std::time::SystemTime::now();
     let deadline =
         tokio::time::Instant::now() + crate::bun::capabilities::CLUSTER_COLLECTION_TIMEOUT;
-    let local = local_capability_report(&state).await;
+    let local = local_capability_report(state).await;
     let mut nodes = vec![
         crate::bun::capabilities::CollectedNodeCapability::Evidence {
             node_id: local.node_id.clone(),
@@ -218,7 +226,7 @@ pub(super) async fn cluster_capabilities_handler(
         collected_capability_node_id(left).cmp(collected_capability_node_id(right))
     });
 
-    Json(crate::bun::capabilities::ClusterCapabilityReport {
+    crate::bun::capabilities::ClusterCapabilityReport {
         schema_version: crate::bun::capabilities::CAPABILITY_SCHEMA_VERSION,
         collected_by: state.static_capabilities.node_id.clone(),
         observed_at_unix_ms: system_time_millis(started),
@@ -226,7 +234,7 @@ pub(super) async fn cluster_capabilities_handler(
             started + crate::bun::capabilities::CLUSTER_COLLECTION_TIMEOUT,
         ),
         nodes,
-    })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -493,6 +501,7 @@ pub(super) async fn desired_apps_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     directory: Option<axum::Extension<LeaderDirectory>>,
+    known: Option<axum::Extension<KnownMembers>>,
     headers: HeaderMap,
 ) -> Response {
     // Either marker means another node forwarded this read here; it is
@@ -504,7 +513,7 @@ pub(super) async fn desired_apps_handler(
     } else {
         DesiredAppsSource::Caller(directory.as_deref())
     };
-    match gather_desired_apps(&state, source).await {
+    match gather_desired_apps(&state, source, known.as_deref()).await {
         Ok(apps) => Json(filter_desired_apps_for_scope(apps, auth.as_deref())).into_response(),
         Err(error) => unavailable_response(error),
     }
@@ -516,10 +525,10 @@ pub(super) async fn desired_apps_handler(
 ///
 /// `live` names the cluster's live members; `None` when this node can't
 /// tell, and then no app is reported as waiting for its volume home.
-pub(super) fn council_app_evidence(
+pub(crate) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
-    fencing: &crate::standby::failover::FencingMap,
+    known: &LeaderKnowledge,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
     let live_nodes = live.map_or(1, |live| live.len().max(1));
     let now_unix_secs = std::time::SystemTime::now()
@@ -541,6 +550,11 @@ pub(super) fn council_app_evidence(
                 .iter()
                 .find(|(app, _)| *app == app_id.to_string())
                 .map(|(_, replicas)| *replicas);
+            let home_heard_unix_ms = known
+                .home_heard_unix_ms
+                .get(app_id)
+                .copied()
+                .unwrap_or(now_unix_secs.saturating_mul(1000));
             crate::bun::diagnostics::DesiredAppEvidence {
                 moving_copies: crate::moves::moving_copies(&desired.moves, app_id),
                 app: app_id.name.clone(),
@@ -570,6 +584,12 @@ pub(super) fn council_app_evidence(
                     crate::cluster::orchestrate::volume_home_away(desired, app_id, spec, live)
                         .map(|node| node.0)
                 }),
+                volume_home_unheard: crate::cluster::orchestrate::volume_home_unheard(
+                    desired,
+                    app_id,
+                    spec,
+                    &known.labels_unheard_secs,
+                ),
                 unschedulable: desired.unschedulable.get(app_id).copied(),
                 volume_homes: crate::cluster::orchestrate::volume_homes(desired, app_id, spec)
                     .into_iter()
@@ -577,6 +597,7 @@ pub(super) fn council_app_evidence(
                     .collect(),
                 managed_volumes: crate::bun::volume_retirement::declared_managed_volumes(spec),
                 stopped: desired.stopped_apps.contains(app_id),
+                force_stopped_on: crate::cluster::drain::force_stopped_on(desired, app_id, spec),
                 rollout_failed: desired.rollouts.get(app_id).and_then(|rollouts| {
                     rollouts
                         .failed_for(&crate::meat::deploy_types::rollout_fingerprint(spec))
@@ -607,14 +628,15 @@ pub(super) fn council_app_evidence(
                             (&placement.node_id, epoch)
                         }),
                     now_unix_secs.saturating_mul(1000),
+                    home_heard_unix_ms,
                 )
                 .map(|mut standby| {
                     (standby.withheld, standby.failover_stuck) =
                         crate::standby::evidence::failover_evidence(
                             desired,
                             app_id,
-                            now_unix_secs.saturating_mul(1000),
-                            fencing,
+                            home_heard_unix_ms,
+                            &known.fencing,
                         );
                     standby
                 }),
@@ -661,6 +683,7 @@ pub(super) enum DesiredAppsSource<'a> {
 pub(super) async fn gather_desired_apps(
     state: &ApiState,
     source: DesiredAppsSource<'_>,
+    members: Option<&KnownMembers>,
 ) -> Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String> {
     let apps = if let Some(council) = &state.council {
         if !confirmed_lease_leader(council).await {
@@ -692,8 +715,8 @@ pub(super) async fn gather_desired_apps(
             }
             None => None,
         };
-        let fencing = fencing_now(state);
-        council_app_evidence(&desired, live.as_ref(), &fencing)
+        let known = leader_knowledge(state, council, &desired, members).await;
+        council_app_evidence(&desired, live.as_ref(), &known)
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (response, receiver) = oneshot::channel();
@@ -710,6 +733,58 @@ pub(super) async fn gather_desired_apps(
         .map_err(|_| "desired-app query timed out".to_string())??
     };
     Ok(apps)
+}
+
+/// What the leader knows that the council's state doesn't say, for its
+/// evidence about standby copies.
+#[derive(Debug, Default)]
+pub(crate) struct LeaderKnowledge {
+    /// What the nodes' reports say of their fencing.
+    fencing: crate::standby::failover::FencingMap,
+    /// When each app with a standby was last heard from, on this node's
+    /// clock: its home's last lease renewal, or this leader's takeover. An
+    /// app that isn't here is judged as heard from now.
+    home_heard_unix_ms: HashMap<crate::meat::types::AppId, u64>,
+    /// The live nodes whose labels this node hasn't heard, each with how many
+    /// seconds ago it learned they're in the cluster.
+    pub(crate) labels_unheard_secs: HashMap<crate::meat::NodeId, u64>,
+}
+
+/// [`LeaderKnowledge`] now. Only a node that has just confirmed it leads may
+/// ask: what it heard means nothing once another node grants the leases.
+///
+/// It only reads. In a term the failover loop hasn't started counting in,
+/// every home counts as heard from now, until the loop's next round.
+pub(super) async fn leader_knowledge(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    desired: &crate::council::types::DesiredState,
+    members: Option<&KnownMembers>,
+) -> LeaderKnowledge {
+    let fencing = fencing_now(state);
+    let labels_unheard_secs = match members {
+        Some(members) => members.labels_unheard_secs(std::time::Instant::now()).await,
+        None => HashMap::new(),
+    };
+    let contacts = council.writer_contacts().lock().await;
+    let term = council.current_term();
+    let now = std::time::Instant::now();
+    let now_ms = crate::mustard::stats::now_unix_ms();
+    let home_heard_unix_ms = crate::standby::failover::candidates(desired, false)
+        .into_iter()
+        .map(|change| {
+            let silence = contacts
+                .silence_in_term(term, &change.replica(), now)
+                .as_millis();
+            let heard = now_ms.saturating_sub(u64::try_from(silence).unwrap_or(u64::MAX));
+            (change.app, heard)
+        })
+        .collect();
+    LeaderKnowledge {
+        fencing,
+        home_heard_unix_ms,
+        labels_unheard_secs,
+    }
 }
 
 /// What this node's reports say of each node's fencing, now: empty
@@ -744,16 +819,16 @@ async fn desired_apps_from_leader(
 }
 
 /// How a leader read names itself in its errors.
-struct LeaderRead {
+pub(super) struct LeaderRead {
     /// `the leader did not answer the {read} read in time`.
-    read: &'static str,
+    pub(super) read: &'static str,
     /// `could not read {what} from the leader`.
-    what: &'static str,
+    pub(super) what: &'static str,
 }
 
 /// GET `path` from the leader's API, marked as forwarded so the leader
 /// never forwards it again, and decode the answer.
-async fn read_from_leader<T: serde::de::DeserializeOwned>(
+pub(super) async fn read_from_leader<T: serde::de::DeserializeOwned>(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     directory: Option<&LeaderDirectory>,

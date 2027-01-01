@@ -96,10 +96,11 @@ pub enum StandbyPhase {
 pub enum StandbyState {
     /// Being seeded: no complete cut yet.
     Seeding,
-    /// Holds a cut no older than the app's `max_loss`.
+    /// Holds a cut young enough for the leader to fail over onto by itself.
     Current,
-    /// Holds a cut older than the app's `max_loss`: a failover now would
-    /// lose more than the app said it accepts.
+    /// Holds a cut the next one should have replaced
+    /// ([`super::spec::late_copy_ms`]): it's too old for the leader to fail
+    /// over onto by itself, or soon will be.
     Stale,
     /// No usable standby.
     Lost,
@@ -251,7 +252,7 @@ impl StandbyRecord {
             StandbyPhase::Seeding => StandbyState::Seeding,
             StandbyPhase::Lost => StandbyState::Lost,
             StandbyPhase::Current => match self.cut_age_ms(now_unix_ms) {
-                Some(age) if age <= max_loss_ms => StandbyState::Current,
+                Some(age) if age <= super::spec::late_copy_ms(max_loss_ms) => StandbyState::Current,
                 _ => StandbyState::Stale,
             },
         }

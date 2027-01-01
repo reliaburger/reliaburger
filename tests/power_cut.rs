@@ -1237,6 +1237,7 @@ async fn run_snapshot_sweeper(layout: &VolumeLayout) {
             SNAPSHOT_RETAIN,
             Some(&uploader),
             std::time::SystemTime::now(),
+            &reliaburger::bun::snapshot_scope::SettledScope::Everything,
             &cancel,
         )
         .await;
@@ -1482,6 +1483,7 @@ async fn verify_volumes(root: &Path, layout: &VolumeLayout) {
         SNAPSHOT_RETAIN,
         Some(&uploader),
         std::time::SystemTime::now(),
+        &reliaburger::bun::snapshot_scope::SettledScope::Everything,
         &cancel,
     )
     .await;
