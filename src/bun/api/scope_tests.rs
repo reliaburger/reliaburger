@@ -1,5 +1,5 @@
 //! What a scoped token reads from the cluster-wide status routes: `GET
-//! /v1/moves` and `/v1/diagnostics`.
+//! /v1/moves`, `/v1/diagnostics` and `/v1/gitops`.
 //!
 //! Each route is read by three callers, with entries inside and outside
 //! their scope seeded: an unscoped reader, whose answer is the whole one; a
@@ -428,4 +428,309 @@ async fn a_scoped_token_reads_only_its_own_apps_throttling_and_latency() {
     );
 
     shutdown.cancel();
+}
+
+async fn gitops_write(council: &crate::council::CouncilNode, change: RaftRequest) {
+    let term = council.metrics().borrow().current_term;
+    write(
+        council,
+        RaftRequest::GitOpsWrite {
+            term,
+            change: Box::new(change),
+        },
+    )
+    .await;
+}
+
+fn commit(message: &str) -> crate::lettuce::types::CommitInfo {
+    crate::lettuce::types::CommitInfo {
+        sha: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(),
+        message: message.into(),
+        author: "bob".into(),
+        timestamp: 5,
+        signature: crate::lettuce::types::SignatureStatus::NotChecked,
+    }
+}
+
+/// A council whose GitOps syncs one repository for `team-a` and `team-b`,
+/// and whose last sync failed on a `team-b` file.
+async fn gitops_council(tag: &str) -> Arc<crate::council::CouncilNode> {
+    use crate::lettuce::types::{
+        GitOpsConfig, StoredGitOpsConfig, SyncHistoryEntry, SyncPhase, SyncResult, SyncState,
+    };
+    let council = seeded_council(tag).await;
+    let config: GitOpsConfig =
+        toml::from_str("repo = \"https://git.example.com/platform/cluster.git\"\n").unwrap();
+    write(
+        &council,
+        RaftRequest::GitOpsConfigSet {
+            config: Some(Box::new(StoredGitOpsConfig::seal(&config, None).unwrap())),
+            seed: false,
+        },
+    )
+    .await;
+    for (name, namespace) in [("web", "team-a"), ("worker", "team-a"), ("web", "team-b")] {
+        gitops_write(
+            &council,
+            RaftRequest::AppSpec {
+                app_id: AppId::new(name, namespace),
+                spec: Box::new(toml::from_str("image = \"x:1\"\n").unwrap()),
+            },
+        )
+        .await;
+    }
+    for namespace in ["team-a", "team-b"] {
+        gitops_write(
+            &council,
+            RaftRequest::NamespaceSpec {
+                name: namespace.into(),
+                spec: Box::new(toml::from_str("cpu = \"1000m\"").unwrap()),
+            },
+        )
+        .await;
+    }
+    gitops_write(
+        &council,
+        RaftRequest::PermissionSpec {
+            name: "team-b-deployers".into(),
+            spec: Box::new(crate::config::PermissionSpec {
+                actions: vec!["deploy".into()],
+                apps: vec![],
+                namespaces: None,
+            }),
+        },
+    )
+    .await;
+    let failed = commit("team-b: rotate the billing database password");
+    write(
+        &council,
+        RaftRequest::GitOpsSyncUpdate(Box::new(SyncState {
+            last_applied_commit: Some(commit("team-b: add billing")),
+            last_fetched_commit: Some(failed.clone()),
+            phase: SyncPhase::Error,
+            last_sync_at: Some(10),
+            last_attempt_at: Some(20),
+            consecutive_failures: 2,
+            last_error: Some("team-b/billing.toml: unknown field".into()),
+            file_errors: std::collections::HashMap::from([(
+                "team-b/billing.toml".to_string(),
+                "unknown field".to_string(),
+            )]),
+            history: std::collections::VecDeque::from([SyncHistoryEntry {
+                commit: failed,
+                timestamp: 20,
+                duration_ms: 3,
+                result: SyncResult::Failure {
+                    error: "team-b/billing.toml: unknown field".into(),
+                },
+                diff_summary: None,
+            }]),
+            coordinator_node_id: Some("node-1".into()),
+            warnings: vec!["app team-b/web: env API_TOKEN looks like a secret".into()],
+            ..SyncState::default()
+        })),
+    )
+    .await;
+    council
+}
+
+/// `GET /v1/gitops` answers a scoped caller with the sync's status and the
+/// apps and namespaces GitOps owns inside its scope. The repository, the
+/// permission and policy names, and the sync's free text (commit messages,
+/// errors, per-file errors, warnings, history), which can name any tenant,
+/// are left out. An unscoped caller reads it whole, as before.
+#[tokio::test]
+async fn a_scoped_token_reads_gitops_status_without_the_clusters_parts() {
+    use crate::lettuce::types::{GitOpsStatus, SyncPhase};
+    let council = gitops_council("scoped-gitops").await;
+    let app = council_router(&council);
+    let apps = |status: &GitOpsStatus| {
+        named(
+            status
+                .owned
+                .apps
+                .iter()
+                .map(|app| (app.namespace.as_str(), app.name.as_str())),
+        )
+    };
+
+    let whole: GitOpsStatus = get_as(&app, unscoped(), "/v1/gitops").await;
+    assert_eq!(
+        whole.config.as_ref().map(|config| config.repo.as_str()),
+        Some("https://git.example.com/platform/cluster.git")
+    );
+    assert_eq!(apps(&whole), ["team-a/web", "team-a/worker", "team-b/web"]);
+    assert_eq!(
+        whole.owned.namespaces,
+        BTreeSet::from(["team-a".to_string(), "team-b".to_string()])
+    );
+    assert!(whole.owned.permissions.contains("team-b-deployers"));
+    let sync = whole.sync.as_ref().unwrap();
+    assert_eq!(sync.history.len(), 1);
+    assert_eq!(sync.file_errors.len(), 1);
+    assert_eq!(sync.warnings.len(), 1);
+    assert!(sync.last_error.is_some() && sync.last_applied_commit.is_some());
+
+    for (caller, owned_apps, owned_namespaces) in [
+        (
+            team_a(),
+            vec!["team-a/web", "team-a/worker"],
+            vec!["team-a"],
+        ),
+        (workload(), vec!["team-a/web"], vec![]),
+    ] {
+        let name = caller.token_name.clone();
+        let scoped: GitOpsStatus = get_as(&app, caller, "/v1/gitops").await;
+        let text = serde_json::to_string(&scoped).unwrap();
+        assert!(!text.contains("git.example.com"), "{name}: {text}");
+        assert!(!text.contains("team-b"), "{name}: {text}");
+        assert!(!text.contains("billing"), "{name}: {text}");
+        assert_eq!(apps(&scoped), owned_apps, "{name}");
+        assert_eq!(
+            scoped.owned.namespaces,
+            owned_namespaces.into_iter().map(String::from).collect(),
+            "{name}"
+        );
+        // The sync's own status is anyone's to read.
+        let sync = scoped.sync.as_ref().unwrap();
+        assert_eq!(sync.phase, SyncPhase::Error, "{name}");
+        assert_eq!(sync.consecutive_failures, 2, "{name}");
+        assert_eq!(sync.last_sync_at, Some(10), "{name}");
+        assert_eq!(sync.last_attempt_at, Some(20), "{name}");
+        assert_eq!(sync.coordinator_node_id.as_deref(), Some("node-1"));
+    }
+
+    council.raft().shutdown().await.unwrap();
+}
+
+/// A router over `council` that knows `tokens`, for callers that log in.
+async fn council_router_with_tokens(
+    council: &Arc<crate::council::CouncilNode>,
+    tokens: Vec<crate::sesame::types::ApiToken>,
+) -> Router {
+    let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    router(
+        cmd_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(council)),
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+    )
+}
+
+async fn get_with(app: &Router, uri: &str, header: (&str, String)) -> (StatusCode, String) {
+    let request = axum::http::Request::get(uri)
+        .header(header.0, header.1)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The dashboard's GitOps page and the cluster summary's GitOps section
+/// read the same sync state as `GET /v1/gitops`, so they keep the same
+/// rule. A scoped token's browser session sees the sync's phase and no
+/// commit message, error or history; its summary says the section needs an
+/// unscoped token. An unscoped token sees both whole.
+#[tokio::test]
+async fn a_scoped_session_and_summary_show_none_of_the_repositorys_words() {
+    use crate::bun::summary::{ClusterSummary, Source};
+    let council = gitops_council("scoped-gitops-page").await;
+    let scope = crate::sesame::types::TokenScope {
+        apps: None,
+        namespaces: Some(vec!["team-a".to_string()]),
+    };
+    let scoped = crate::sesame::token::create_token(
+        "team-a-viewer",
+        crate::sesame::types::ApiRole::ReadOnly,
+        scope,
+        None,
+    )
+    .unwrap();
+    let operator = crate::sesame::token::create_token(
+        "operator",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope::default(),
+        None,
+    )
+    .unwrap();
+    let app = council_router_with_tokens(&council, vec![scoped.token, operator.token]).await;
+    let bearer = |token: &str| ("authorization", format!("Bearer {token}"));
+
+    // The scoped token logs in, as a browser does, and reads the page.
+    let login = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/ui/session")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("token={}", scoped.plaintext)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let cookie = login.headers().get("set-cookie").unwrap().to_str().unwrap();
+    let session = crate::sesame::session::session_id_from_cookie_header(cookie)
+        .unwrap()
+        .to_string();
+    for caller in [
+        ("cookie", format!("rb_session={session}")),
+        bearer(&scoped.plaintext),
+    ] {
+        let (status, page) = get_with(&app, "/ui/gitops", caller).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(!page.contains("billing"), "{page}");
+        assert!(!page.contains("team-b"), "{page}");
+        assert!(!page.contains("4b825dc"), "{page}");
+        assert!(page.contains("not visible to a scoped token"), "{page}");
+        // It doesn't claim there is nothing to show.
+        assert!(!page.contains("no commit applied yet"), "{page}");
+        assert!(!page.contains("no syncs recorded yet"), "{page}");
+        assert!(page.contains("Failures: <strong>2</strong>"), "{page}");
+    }
+    let (status, page) = get_with(&app, "/ui/gitops", bearer(&operator.plaintext)).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("team-b: add billing"), "{page}");
+    assert!(page.contains("unknown field"), "{page}");
+
+    let (status, body) = get_with(&app, "/v1/cluster/summary", bearer(&scoped.plaintext)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("4b825dc"), "{body}");
+    assert!(!body.contains("billing"), "{body}");
+    let summary: ClusterSummary = serde_json::from_str(&body).unwrap();
+    assert!(summary.scoped);
+    assert_eq!(summary.gitops.source, Source::Missing);
+    assert_eq!(
+        summary.gitops.reason.as_deref(),
+        Some("GitOps needs an unscoped token")
+    );
+
+    let (status, body) = get_with(&app, "/v1/cluster/summary", bearer(&operator.plaintext)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let summary: ClusterSummary = serde_json::from_str(&body).unwrap();
+    let gitops = summary.gitops.value.expect("the GitOps section");
+    assert!(gitops.configured);
+    assert_eq!(
+        gitops.commit.as_deref(),
+        Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+    );
+    assert_eq!(
+        gitops.error.as_deref(),
+        Some("team-b/billing.toml: unknown field")
+    );
+
+    council.raft().shutdown().await.unwrap();
 }

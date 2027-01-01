@@ -603,9 +603,14 @@ pub(super) fn node_charts() -> Vec<ChartConfig> {
 }
 
 /// `GET /ui/gitops` — Lettuce GitOps status page: current sync phase,
-/// coordinator, last applied commit, and recent sync history (E).
-pub(super) async fn gitops_handler(State(state): State<ApiState>) -> Response {
-    let sync = match &state.council {
+/// coordinator, last applied commit, and recent sync history (E). A
+/// session or token scoped to some apps or namespaces sees the phase, the
+/// coordinator and the failure count, as `GET /v1/gitops` answers it.
+pub(super) async fn gitops_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+) -> Response {
+    let mut sync = match &state.council {
         Some(council) => council
             .desired_state()
             .await
@@ -613,6 +618,10 @@ pub(super) async fn gitops_handler(State(state): State<ApiState>) -> Response {
             .unwrap_or_default(),
         None => crate::lettuce::types::SyncState::default(),
     };
+    if crate::sesame::auth::require_unscoped(auth.as_deref()).is_err() {
+        super::gitops::scope_sync_state(&mut sync);
+        return html_response(crate::brioche::gitops::render_gitops_for_scoped(&sync));
+    }
     html_response(crate::brioche::gitops::render_gitops(&sync))
 }
 

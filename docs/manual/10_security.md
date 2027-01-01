@@ -257,12 +257,22 @@ refuse it outside its scope, and the listings that name none show its own
 share:
 
 - `relish move status` lists the moves of its own apps. A restore shows as
-  one, with its nodes, volumes and phase; the object store, the archive keys
-  and the recorded reason are for unscoped tokens.
+  one, with its nodes, volumes and phase; the list leaves out its object
+  store, archive keys and recorded reason. The app's own events
+  (`relish events`, `relish timeline`) still name the store.
 
 - `relish wtf` reads CPU throttling and latency for its own apps'
   instances, so its `cpu-throttling` and `latency-knee` rows speak for those
   apps and no others.
+
+- `relish gitops status -o json` gives it how the sync is going (phase,
+  times, failures in a row, change counts) and the apps and namespaces
+  GitOps owns in its scope. The repository, the other resources GitOps
+  owns, and the sync's commits, errors, warnings and history are for
+  unscoped tokens: they come from one repository that holds every tenant's
+  files. The dashboard's GitOps page shows it the phase, the coordinator
+  and the failure count, and `relish status` says its GitOps section needs
+  an unscoped token.
 
 `create` prints the plaintext token once, on stdout, and the cluster keeps
 only a hash, so `TOKEN="$(relish token create ...)"` captures it. Its expiry

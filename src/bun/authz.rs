@@ -159,6 +159,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
         Filtered(METRICS),
     ),
     route(Get, "/ui/node/{name}", AnyToken),
+    // The GitOps page gives a scoped session what `/v1/gitops` gives a
+    // scoped token: the sync's phase, and none of the repository's words.
     route(Get, "/ui/gitops", AnyToken),
     route(Get, "/ui/fragment/apps", AnyToken),
     route(Get, "/ui/fragment/batches", AnyToken),
@@ -340,6 +342,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Post, "/v1/standby/report", System),
     route(Post, "/v1/standby/cut", System),
     route(Get, "/v1/standby/stream", System),
+    // GitOps: anyone may read the status (it never carries credentials).
+    // The handler gives a scoped token the sync's state and what GitOps
+    // owns in its scope, and no repository, free text or other names.
     route(Get, "/v1/gitops", AnyToken),
     gated(Post, "/v1/gitops/config", Admin, Cluster(ADMIN)),
     // Policies (#1117): anyone may read them; deleting one is an Admin

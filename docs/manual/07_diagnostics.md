@@ -159,7 +159,9 @@ A node whose own `[gitops]` in `node.toml` differs from the cluster's gets a
 configuration in Raft is the one that runs, and the node's is ignored. A node
 that can't unseal the cluster's GitOps credentials (no master key) gets a
 `gitops-config-unreadable` warning, since as leader it couldn't sync. With none
-of these, the `gitops` OK row says so. See
+of these, the `gitops` OK row says so. A token scoped to some apps or
+namespaces isn't shown the cluster's GitOps configuration or the sync's
+warnings, so with one there's no `gitops` row at all. See
 [GitOps](12_operations.md#gitops).
 
 When the cluster declares failover addresses, `wtf` asks the leader who holds
