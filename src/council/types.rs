@@ -467,7 +467,6 @@ pub enum RaftRequest {
         timeout_secs: u64,
         force: bool,
         /// Move volume apps cold (`--move-volumes`, #657).
-        #[serde(default)]
         move_volumes: bool,
     },
     /// Set how many voters the council grows to, cluster-wide. The node
@@ -2347,6 +2346,28 @@ mod tests {
             let request = decode(entry.clone()).unwrap_or_else(|error| panic!("{entry}: {error}"));
             assert_eq!(serde_json::to_value(&request).unwrap(), entry);
         }
+    }
+
+    /// Every field of a drain's start is required: an entry without
+    /// `move_volumes` isn't read as "don't move them".
+    #[test]
+    fn a_drain_start_without_move_volumes_does_not_decode() {
+        let mut entry = serde_json::to_value(RaftRequest::DrainStart {
+            node_id: "node-1".into(),
+            set_by: "alice".into(),
+            started_at_unix_secs: 50,
+            timeout_secs: 600,
+            force: false,
+            move_volumes: true,
+        })
+        .unwrap();
+        assert!(decode(entry.clone()).is_ok());
+        entry["DrainStart"]
+            .as_object_mut()
+            .unwrap()
+            .remove("move_volumes");
+        let error = decode(entry).unwrap_err();
+        assert!(error.to_string().contains("move_volumes"), "{error}");
     }
 
     /// Helper to create a minimal AppSpec for tests.
