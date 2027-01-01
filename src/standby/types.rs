@@ -276,8 +276,10 @@ impl StandbyRecord {
     /// replica afresh. The standby then holds the last copy of the old
     /// volume, which nothing else does.
     ///
-    /// What carries the volume is a move that wasn't cancelled, at an epoch
-    /// since the record's. (A failover rewrites the record itself,
+    /// What carries the volume here is the last move that wasn't cancelled,
+    /// at an epoch since the record's, if `home` was its target: a stopped
+    /// app restored onto a node that's then written off starts empty on
+    /// another one. (A failover rewrites the record itself,
     /// [`Standbys::hand_over`].) A later epoch alone says nothing: a
     /// cancelled move leaves one too, also with the app placed nowhere, its
     /// home retired or the app stopped under the move (#3453). And where the
@@ -298,11 +300,16 @@ impl StandbyRecord {
         };
         &self.home != home
             && self.last_whole_cut.is_some()
-            && !moves.records.values().any(|record| {
-                record.replica == replica
-                    && (self.epoch..epoch).contains(&record.epoch)
-                    && record.phase != crate::moves::MovePhase::Cancelled
-            })
+            && !moves
+                .records
+                .values()
+                .rev()
+                .find(|record| {
+                    record.replica == replica
+                        && (self.epoch..epoch).contains(&record.epoch)
+                        && record.phase != crate::moves::MovePhase::Cancelled
+                })
+                .is_some_and(|last| &last.target == home)
     }
 
     /// Whether the record is held where it is, its copy kept for the old

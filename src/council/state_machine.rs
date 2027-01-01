@@ -17839,6 +17839,98 @@ mod tests {
         }
     }
 
+    /// Review of #3473: a move says the volume was carried only to the node
+    /// it was carried to. A stopped app is restored onto c, c is written off,
+    /// and the app starts on d with an empty volume: b's copy is held. So it
+    /// is when an earlier restore went to d, since the last one left it.
+    #[test]
+    fn a_start_off_the_node_a_restore_went_to_keeps_the_old_copy() {
+        use crate::moves::MovePhase::*;
+        for targets in [&["c"][..], &["d", "c"][..]] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            let mut from = "a";
+            for (index, to) in targets.iter().copied().enumerate() {
+                let said = inner.apply_request(&restore_request(&db, from, to, &["/data"]));
+                assert!(said.is_none(), "{from} to {to}: {said:?}");
+                let epoch = index as u64;
+                for phase in [
+                    Prepared,
+                    SourceFenced,
+                    StateReady,
+                    ActivationAuthorised,
+                    Active,
+                    SourceIndependent,
+                    Completed,
+                ] {
+                    let said = inner.apply_request(&move_advance(epoch + 1, epoch, phase));
+                    assert!(said.is_none(), "{from} to {to}, {phase}: {said:?}");
+                }
+                from = to;
+            }
+            assert!(matches!(
+                inner.apply_request(&RaftRequest::DecommissionNode {
+                    node_id: "c".into(),
+                    retired_by: "operator".into(),
+                    reason: "gone".into(),
+                    retired_at_unix_ms: 20,
+                    membership_log_id: None,
+                }),
+                Some(CouncilResponse::NodeDecommissioned { .. })
+            ));
+            standby_db(&mut inner, "d", true);
+            assert_eq!(
+                crate::standby::node::placed(&inner.state, &db),
+                Some((NodeId::new("d"), targets.len() as u64))
+            );
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!(
+                record.new_volume_on,
+                Some(NodeId::new("d")),
+                "restored onto {targets:?}"
+            );
+            assert_eq!(next_standby(&inner.state, &db, false), None);
+        }
+    }
+
+    /// The other side: an app moved twice before the leader rewrites its
+    /// standby record runs where the last move carried its volume.
+    #[test]
+    fn an_app_moved_twice_before_a_standby_pass_isnt_held() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        for (epoch, from, to) in [(0, "a", "c"), (1, "c", "d")] {
+            let said = inner.apply_request(&move_request(&db, 0, from, to));
+            assert!(said.is_none(), "{said:?}");
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                let said = inner.apply_request(&move_advance(epoch + 1, epoch, phase));
+                assert!(said.is_none(), "{from} to {to}, {phase}: {said:?}");
+            }
+            place_db(&mut inner, &db, to);
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!((&record.home, record.epoch), (&NodeId::new("a"), 0));
+            assert!(!record.held_back(), "on {to}");
+        }
+    }
+
     /// Review of #3453: the hold starts only when the app is placed again.
     /// Until then, with its home retired, the standby's copy is the last
     /// one all the same, so retiring that node too names the app.

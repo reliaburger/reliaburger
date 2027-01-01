@@ -1605,8 +1605,11 @@ app's placement goes first. The leader then sees that the move has nowhere to
 start from and cancels it, and a cancelled move raises the epoch too. The app
 starts empty on another node at epoch 1, with the record still at epoch 0, and
 our first version took that for a move that had brought the data along. So now
-it looks for the move itself: one since the record's epoch that wasn't
-cancelled.
+it looks for the move itself: the last one since the record's epoch that
+wasn't cancelled. And that move must have gone to the node the app is starting
+on. Restore a stopped app onto one node, write that node off too, and the app
+starts empty on a third, with a finished move on record that says nothing about
+the disk it's on now.
 
 The council forgets all but the last 50 finished moves, so sometimes there's
 no record to find, and it has to guess. A failover already had that question,
