@@ -1,0 +1,22 @@
+Planted bug: a leader gives up after one missed heartbeat round.
+
+Promise: 7
+Bug: Confirming leadership asks the followers once. One lost or slow round makes a settled leader answer "not the leader".
+Expect: requests fail during a brief delay or packet loss, and recovery takes longer than it should.
+Test: lib council::node::tests::settled_leader_confirms_after_its_quorum_misses_a_heartbeat_round
+Reason: a settled leader gave up after one missed round
+Soak: scripts/release/qualify-sustained.sh
+
+diff --git a/src/council/node.rs b/src/council/node.rs
+index 64d019dda..ba504f589 100644
+--- a/src/council/node.rs
++++ b/src/council/node.rs
+@@ -544,7 +544,7 @@ impl CouncilNode {
+         loop {
+             match tokio::time::timeout_at(deadline, self.is_leader()).await {
+                 Ok(true) => return true,
+-                Ok(false) => {}
++                Ok(false) => return false,
+                 Err(_) => return false,
+             }
+             let believes_it_leads = {

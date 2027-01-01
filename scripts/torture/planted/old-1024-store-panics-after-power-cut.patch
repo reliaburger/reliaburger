@@ -1,0 +1,65 @@
+Old bug put back: a power cut while the store grows makes every start crash.
+
+Promise: 3, 7
+Issue: #1024
+Bug: redb 2.6.3, the version that had the bug, writes the header for the longer file before the new length is durable. A cut in between leaves a file shorter than its header says, and opening it panics.
+Expect: after a power cut, one node crash-loops with "assertion failed: storage.raw_file_len()" and needs its store deleted by hand.
+Test: lib council::durable_log::tests::store_open_errors_rather_than_panics_on_a_file_shorter_than_its_layout
+Reason: assertion failed: storage\.raw_file_len
+Soak: scripts/release/qualify-storage-power-cut.sh
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c6c95bf0a..cd6390390 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5908,9 +5908,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "redb"
+-version = "4.6.0"
++version = "2.6.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "096b1dd5ec053c9c2a5a26a93aafeadf73ebcb710ea54dc3151f17a8e20535ef"
++checksum = "8eca1e9d98d5a7e9002d0013e18d5a9b000aee942eb134883a82f06ebffb6c01"
+ dependencies = [
+  "libc",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index 26ea50fea..9527c7d59 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -67,7 +67,7 @@ ratatui = "0.30"
+ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+ openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+ postcard = { version = "1", default-features = false, features = ["use-std"] }
+-redb = "4"
++redb = "=2.6.3"
+ rustls = { version = "0.23", features = ["ring"] }
+ tokio-rustls = "0.26"
+ rcgen = { version = "0.14", features = ["x509-parser"] }
+diff --git a/src/council/durable_log.rs b/src/council/durable_log.rs
+index 05e36ec0e..39754bf56 100644
+--- a/src/council/durable_log.rs
++++ b/src/council/durable_log.rs
+@@ -19,7 +19,7 @@ use std::sync::Arc;
+ 
+ use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
+ use openraft::{Entry, LogId, RaftLogReader, StorageError, StorageIOError, Vote};
+-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
++use redb::{Database, ReadableTable, TableDefinition};
+ 
+ use super::types::{LOG_READ_BUDGET_BYTES, TypeConfig};
+ use crate::sesame::raft_encryption::{self, EncryptedEntry};
+diff --git a/src/council/state_machine.rs b/src/council/state_machine.rs
+index 6ee35e5c7..d9ed4e8a8 100644
+--- a/src/council/state_machine.rs
++++ b/src/council/state_machine.rs
+@@ -11,7 +11,7 @@ use openraft::{
+     EntryPayload, LogId, RaftSnapshotBuilder, Snapshot, SnapshotMeta, StorageError, StorageIOError,
+     StoredMembership,
+ };
+-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
++use redb::{Database, ReadableTable, TableDefinition};
+ use sha2::{Digest, Sha256};
+ use tokio::sync::RwLock;
+ 

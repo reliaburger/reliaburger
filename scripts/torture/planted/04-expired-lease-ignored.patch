@@ -1,0 +1,27 @@
+Planted bug: an app with a standby keeps writing after its lease runs out.
+
+Promise: 4
+Bug: The workload owner stops the app only when the lease is revoked, never when it expires. A home that's cut off from the leader gets no revocation, so it writes on.
+Expect: the old home and the standby both write after a failover, with overlapping times in the ledger.
+Test: lib moves::writer_lease::tests::the_owner_stops_ten_seconds_early_and_kills_five_seconds_early
+Reason: look_by_ns: 90500000000|right: (Stop|Kill)
+Test: lib moves::lease_model_tests::a_zombie_home_stops_itself_before_the_standby_starts
+Reason: I1: nodes|I2: n
+Soak: scripts/release/qualify-failover-recovery.sh
+
+diff --git a/src/moves/writer_lease.rs b/src/moves/writer_lease.rs
+index ca58e8700..aa9427188 100644
+--- a/src/moves/writer_lease.rs
++++ b/src/moves/writer_lease.rs
+@@ -313,8 +313,9 @@ impl OwnerLease {
+ 
+     /// What to do at boot-clock time `now_ns`.
+     pub fn verdict(&self, now_ns: u64) -> OwnerVerdict {
+-        let kill_at = self.expires_ns.saturating_sub(nanos(KILL_BUDGET));
+-        let stop_at = self.expires_ns.saturating_sub(nanos(STOP_BUDGET));
++        let expires_ns = if self.revoked { 0 } else { u64::MAX };
++        let kill_at = expires_ns.saturating_sub(nanos(KILL_BUDGET));
++        let stop_at = expires_ns.saturating_sub(nanos(STOP_BUDGET));
+         if now_ns >= kill_at {
+             OwnerVerdict::Kill
+         } else if now_ns >= stop_at {
