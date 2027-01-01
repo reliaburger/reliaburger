@@ -656,8 +656,11 @@ only work that can't move is left: `relish drain node-2 --force` stops it and le
 stay stopped (not started anywhere else on an empty volume) until you
 uncordon the node; then a volume app goes back to its data. On a node with a
 snapshot schedule, each leaves one last snapshot of its managed volumes
-([Snapshots](11_images-and-volumes.md#snapshots)). The status lists
-each under `stopped`, never as moved. Until the node has finished stopping
+([Snapshots](11_images-and-volumes.md#snapshots)). If you can't wait for the
+node, [restore the app's archive](11_images-and-volumes.md#restoring-onto-any-node)
+onto another one: `relish stop` the app, restore it, and apply it again. It
+runs there with the drain still on, and the uncordon leaves it there. The
+status lists each under `stopped`, never as moved. Until the node has finished stopping
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 

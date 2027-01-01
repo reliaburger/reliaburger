@@ -4697,6 +4697,7 @@ fn spawn_placement_reconciler_with_io_timeout(
             io_timeout,
             retire_timeout,
             stop_confirmation_timeout,
+            final_snapshot_budget: FINAL_SNAPSHOT_BUDGET,
             events: events.as_ref(),
         };
         let mut last_snapshots = crate::bun::last_snapshot::LastSnapshots::default();
@@ -5473,11 +5474,12 @@ fn assigned_keys(assignments: &NodeAssignments) -> HashSet<(String, String)> {
         .collect()
 }
 
-/// How long the reconciler waits for a stopped app's last snapshot (#3367).
-/// A Btrfs snapshot takes milliseconds once the volume's dirty pages are
-/// written out; a disk that needs longer than this mustn't hold up every
-/// other app's retirement.
-const FINAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one pass of the reconciler waits for the last snapshots of the
+/// apps that stopped (#3367), all of them together. A Btrfs snapshot takes
+/// milliseconds once the volume's dirty pages are written out; a disk that
+/// needs longer than this mustn't hold up the node's other apps, and a forced
+/// drain can stop many on the same disk at once.
+const FINAL_SNAPSHOT_BUDGET: Duration = Duration::from_secs(60);
 
 /// Where a stopped app's last snapshot stands after one look at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5503,6 +5505,8 @@ struct Retirer<'a> {
     /// The runtime's stop confirmation timeout, which a sidecar's stop
     /// adds to the deadline.
     stop_confirmation_timeout: Duration,
+    /// How long one pass waits for last snapshots, all apps together.
+    final_snapshot_budget: Duration,
     /// Where it records a last snapshot it gave up on (#3367).
     events: Option<&'a Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 }
@@ -5601,6 +5605,7 @@ impl Retirer<'_> {
             },
         ))
         .buffer_unordered(MAX_CONCURRENT_RETIREMENTS);
+        let mut budget = self.final_snapshot_budget;
         loop {
             let next = tokio::select! {
                 _ = self.shutdown.cancelled() => return None,
@@ -5618,7 +5623,7 @@ impl Retirer<'_> {
                     // the lease, so they leave nothing to keep.
                     if confirmations.is_empty()
                         && self
-                            .final_snapshot(leader_url, &id(&key), last_snapshots)
+                            .final_snapshot(leader_url, &id(&key), last_snapshots, &mut budget)
                             .await?
                             == LastSnapshotStep::Unsettled
                     {
@@ -5669,13 +5674,16 @@ impl Retirer<'_> {
     /// before is on no other disk. The leader's own record says why it left
     /// ([`last_snapshot`](crate::bun::snapshot_scope::last_snapshot)), and is
     /// asked before every try. Nothing to do on a node with no snapshot
-    /// schedule, or for an app with no volume here. Returns `None` if
-    /// shutdown interrupted it.
+    /// schedule, or for an app with no volume here. The wait comes out of
+    /// `budget`, the pass's; with none left, a snapshot is still started, and
+    /// looked at again on a later pass. Returns `None` if shutdown
+    /// interrupted it.
     async fn final_snapshot(
         &self,
         leader_url: &str,
         app: &crate::meat::types::AppId,
         last_snapshots: &mut crate::bun::last_snapshot::LastSnapshots,
+        budget: &mut Duration,
     ) -> Option<LastSnapshotStep> {
         use crate::bun::last_snapshot::Attempt;
         use crate::bun::snapshot_scope::LastSnapshot;
@@ -5712,10 +5720,12 @@ impl Retirer<'_> {
             }
             LastSnapshot::Due => {}
         }
+        let began = tokio::time::Instant::now();
         let attempt = tokio::select! {
             _ = self.shutdown.cancelled() => return None,
-            attempt = last_snapshots.attempt(&snapshots, app, FINAL_SNAPSHOT_TIMEOUT) => attempt,
+            attempt = last_snapshots.attempt(&snapshots, app, *budget) => attempt,
         };
+        *budget = budget.saturating_sub(began.elapsed());
         match attempt {
             Attempt::Done => Some(LastSnapshotStep::Settled),
             Attempt::Again(error) => {
@@ -7142,6 +7152,113 @@ mod tests {
             desired.scheduling[&AppId::new("db", "default")],
             placed_on(&["worker"])
         );
+    }
+
+    /// Follow-up to #3367 and #3227: a scale-down takes the replica the
+    /// forced drain holds stopped before a running one, and then that
+    /// replica is gone for good. Like any replica a scale-down retires, it
+    /// leaves no last snapshot.
+    #[tokio::test]
+    async fn a_force_stopped_replica_a_scale_down_retires_leaves_no_last_snapshot() {
+        let mut desired = worker_drained_by_force(&["worker", "n2"]);
+        let db = AppId::new("db", "default");
+        assert_eq!(leaders_rows(&desired)[0].force_stopped_on, ["worker"]);
+        desired.apps.get_mut(&db).unwrap().replicas = Replicas::Fixed(1);
+        // The council does this in the entry that changes the count.
+        crate::cluster::drain::settle_forced_stops(&mut desired);
+        commit_pass(&mut desired);
+        let placed = &desired.scheduling[&db];
+        assert_eq!((placed.len(), placed[0].node_id.0.as_str()), (1, "n2"));
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// Follow-up to #3367: on a disk that hangs, every snapshot outlasts the
+    /// reconciler's patience. The wait is for the pass, not for each app, so
+    /// five stopped apps hold the node up no longer than one, and each has
+    /// its snapshot started. The next pass waits for none of them.
+    #[tokio::test]
+    async fn a_hanging_disk_holds_a_pass_up_once_not_once_for_each_app() {
+        const BUDGET: Duration = Duration::from_secs(2);
+        const APPS: usize = 5;
+        let names: Vec<String> = (0..APPS).map(|n| format!("db{n}")).collect();
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        let row = crate::bun::snapshot_worker::tests::stopped_app;
+        let rows = names.iter().map(|name| row(name, "hung-disk")).collect();
+        *leader.desired_apps.lock().unwrap() = Some(rows);
+        let volumes = crate::process_scratch::ScratchDir::new();
+        for name in &names {
+            crate::grill::volume::VolumeManager::new(volumes.path())
+                .create_managed_volume("default", name, std::path::Path::new("/data"), None)
+                .unwrap();
+        }
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = started.clone();
+        // Dropped at the end, which lets every snapshot finish.
+        let (disk, hung) = std::sync::mpsc::channel::<()>();
+        let hung = std::sync::Mutex::new(hung);
+        let _reports = crate::bun::last_snapshot::FinalSnapshots::register_with(
+            "hung-disk",
+            volumes.path().to_path_buf(),
+            Arc::new(move |_, _, _, _| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = hung.lock().unwrap().recv();
+                Ok(())
+            }),
+            Duration::ZERO,
+        );
+        let (commands, mut received) = mpsc::channel::<AgentCommand>(8);
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                if let AgentCommand::Retire { response, .. } = command {
+                    let _ = response.send(Ok(()));
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let shutdown = CancellationToken::new();
+        let retirer = Retirer {
+            node_name: "hung-disk",
+            cmd_tx: &commands,
+            cluster_http: &http,
+            service_token: &None,
+            checkpoint_path: None,
+            shutdown: &shutdown,
+            io_timeout: Duration::from_secs(10),
+            retire_timeout: Duration::from_secs(10),
+            stop_confirmation_timeout: Duration::from_secs(1),
+            final_snapshot_budget: BUDGET,
+            events: None,
+        };
+        let mut applied: AppliedMap = names
+            .iter()
+            .map(|name| ((name.clone(), "default".into()), AssignmentState::Pending))
+            .collect();
+        let mut waiting = crate::bun::last_snapshot::LastSnapshots::default();
+        let url = format!("http://{}", leader.address);
+        let mut passes = Vec::new();
+        for _ in 0..2 {
+            let began = std::time::Instant::now();
+            retirer
+                .retire_departed(
+                    &mut applied,
+                    &mut waiting,
+                    &url,
+                    &NodeAssignments::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            passes.push(began.elapsed());
+        }
+        drop(disk);
+        agent.abort();
+        assert!(passes[0] >= BUDGET, "{passes:?}");
+        assert!(passes[0] < 2 * BUDGET, "one wait for them all: {passes:?}");
+        assert!(passes[1] < BUDGET, "they've had their wait: {passes:?}");
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), APPS);
+        assert_eq!(applied.len(), APPS, "none is settled, so none is forgotten");
     }
 
     /// What changes for `db` once its last snapshot has failed for the first

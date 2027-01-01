@@ -10100,19 +10100,17 @@ fn council_app_evidence_names_where_a_forced_drain_stopped_a_volume_app() {
     assert!(stopped_on(host, &["node-1"], &nothing).is_empty());
     // Uncordoned.
     assert!(stopped_on(one, &["node-1"], &|desired| desired.drains.clear()).is_empty());
-    // Restored onto node-2 while node-1 held it stopped: node-1's copy is an
-    // old one, whatever the drain's record still says.
-    let restored = |desired: &mut crate::council::types::DesiredState| {
+    // The replica once moved from node-1 to node-3 and came back with no
+    // move (node-3 was decommissioned, say), before this drain stopped it.
+    // That move is over and says nothing about this stop.
+    let moved_before = |desired: &mut crate::council::types::DesiredState| {
         let db = crate::meat::types::AppId::new("db", "prod");
-        desired
-            .last_placed_nodes
-            .insert(db.clone(), vec![crate::meat::NodeId::new("node-2")]);
         let record: crate::moves::MoveRecord = serde_json::from_value(serde_json::json!({
             "id": 1,
             "replica": {"app": db, "ordinal": 0},
             "source": "node-1",
-            "target": "node-2",
-            "mode": "restore",
+            "target": "node-3",
+            "mode": "cold",
             "epoch": 0,
             "spec_fingerprint": "",
             "phase": "completed",
@@ -10125,7 +10123,8 @@ fn council_app_evidence_names_where_a_forced_drain_stopped_a_volume_app() {
         .unwrap();
         desired.moves.records.insert(record.id, record);
     };
-    assert!(stopped_on(one, &["node-1"], &restored).is_empty());
+    let named = stopped_on(two, &["node-1", "node-2"], &moved_before);
+    assert_eq!(named, ["node-1"]);
 }
 
 /// #2835: `ledger` is pinned to node-3, which gossip calls dead. Its
