@@ -1220,7 +1220,7 @@ impl StateMachineInner {
         match request {
             RaftRequest::JobApplyCommit {
                 operation_id,
-                now_epoch_secs,
+                now_unix_secs,
             } => {
                 let Some(record) = self
                     .state
@@ -1253,7 +1253,7 @@ impl StateMachineInner {
                 let transition = RaftRequest::TaskArray(Box::new(
                     crate::meat::task_array_store::TaskArrayWrite::DeployCommitted {
                         operation_id: operation_id.clone(),
-                        now_epoch_secs: *now_epoch_secs,
+                        now_epoch_secs: *now_unix_secs,
                     },
                 ));
                 if let Some(CouncilResponse::Refused { reason }) =
@@ -12862,7 +12862,7 @@ mod tests {
                 2,
                 RaftRequest::JobApplyCommit {
                     operation_id: op.clone(),
-                    now_epoch_secs: 11,
+                    now_unix_secs: 11,
                 },
             )])
             .await
@@ -12925,7 +12925,7 @@ mod tests {
                 6,
                 RaftRequest::JobApplyCommit {
                     operation_id: op,
-                    now_epoch_secs: 13,
+                    now_unix_secs: 13,
                 },
             )])
             .await
@@ -16844,7 +16844,7 @@ mod tests {
         assert_eq!(std::ptr::from_ref(&*inner.state.manifest_catalog), before);
         let commit = inner.apply_request(&RaftRequest::JobApplyCommit {
             operation_id: op,
-            now_epoch_secs: 11,
+            now_unix_secs: 11,
         });
         assert!(
             !matches!(commit, Some(CouncilResponse::Refused { .. })),

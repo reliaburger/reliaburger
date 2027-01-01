@@ -493,7 +493,7 @@ pub enum RaftRequest {
     /// Publish dependent apps and admit ordinary indexed runs in one transaction.
     JobApplyCommit {
         operation_id: String,
-        now_epoch_secs: u64,
+        now_unix_secs: u64,
     },
     /// Commit one complete placement pass against its original admission revision.
     SchedulingDecisions {
@@ -2368,6 +2368,22 @@ mod tests {
             .remove("move_volumes");
         let error = decode(entry).unwrap_err();
         assert!(error.to_string().contains("move_volumes"), "{error}");
+    }
+
+    /// Times in seconds are `_unix_secs` throughout the enum.
+    #[test]
+    fn a_job_apply_commit_names_its_time_in_unix_seconds() {
+        let entry = serde_json::json!({"JobApplyCommit": {
+            "operation_id": "op-1",
+            "now_unix_secs": 120,
+        }});
+        let request = decode(entry.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), entry);
+        let old = serde_json::json!({"JobApplyCommit": {
+            "operation_id": "op-1",
+            "now_epoch_secs": 120,
+        }});
+        assert!(decode(old).is_err());
     }
 
     /// Helper to create a minimal AppSpec for tests.
