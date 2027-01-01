@@ -730,7 +730,7 @@ pub(super) async fn gather_desired_apps(
 /// What the leader knows that the council's state doesn't say, for its
 /// evidence about standby copies.
 #[derive(Debug, Default)]
-pub(super) struct LeaderKnowledge {
+pub(crate) struct LeaderKnowledge {
     /// What the nodes' reports say of their fencing.
     fencing: crate::standby::failover::FencingMap,
     /// When each app with a standby was last heard from, on this node's
