@@ -1368,3 +1368,44 @@ async fn a_dead_homes_copy_is_judged_by_its_age_at_the_homes_last_word() {
         );
     }
 }
+
+/// Review of #3385: a failover and a writer lease count the home's silence
+/// from the contacts' clock, so only the leader's own rounds may start it. A
+/// read in a term they haven't seen leaves them as they were, and judges the
+/// copy as if the home had been heard from now.
+#[tokio::test]
+async fn reading_the_evidence_never_starts_the_leases_clock() {
+    let council = council_with_standby("rd-home", "rd-standby").await;
+    let dir = tempfile::tempdir().unwrap();
+    let leader = node_api_full(
+        &council,
+        "rd-leader",
+        dir.path().to_path_buf(),
+        &["rd-standby"],
+        |router| router,
+    )
+    .await;
+    let taken = crate::mustard::stats::now_unix_ms() - 250_000;
+    record_cut(&council, "rd-standby", 1, taken).await;
+    let mut older = crate::moves::writer_lease::WriterContacts::new();
+    older.observe_term(
+        council.current_term() - 1,
+        std::time::Instant::now() - std::time::Duration::from_secs(100),
+    );
+    for contacts in [Default::default(), older] {
+        let before = format!("{contacts:?}");
+        *council.writer_contacts().lock().await = contacts;
+        for path in ["/v1/diagnostics/apps", "/v1/cluster/summary"] {
+            let answer = reqwest::get(format!("http://{leader}{path}"))
+                .await
+                .unwrap();
+            assert!(answer.status().is_success(), "{path}: {}", answer.status());
+            let body: serde_json::Value = answer.json().await.unwrap();
+            if path == "/v1/diagnostics/apps" {
+                assert_eq!(body[0]["standby"]["state"], "stale", "{body}");
+            }
+            let after = format!("{:?}", council.writer_contacts().lock().await);
+            assert_eq!(after, before, "{path} changed the contacts");
+        }
+    }
+}

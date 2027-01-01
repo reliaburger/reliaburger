@@ -732,20 +732,25 @@ pub(super) struct LeaderKnowledge {
 
 /// [`LeaderKnowledge`] now. Only a node that has just confirmed it leads may
 /// ask: what it heard means nothing once another node grants the leases.
+///
+/// It only reads. In a term the failover loop hasn't started counting in,
+/// every home counts as heard from now, until the loop's next round.
 pub(super) async fn leader_knowledge(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     desired: &crate::council::types::DesiredState,
 ) -> LeaderKnowledge {
     let fencing = fencing_now(state);
+    let contacts = council.writer_contacts().lock().await;
+    let term = council.current_term();
     let now = std::time::Instant::now();
     let now_ms = crate::mustard::stats::now_unix_ms();
-    let mut contacts = council.writer_contacts().lock().await;
-    contacts.observe_term(council.current_term(), now);
     let home_heard_unix_ms = crate::standby::failover::candidates(desired, false)
         .into_iter()
         .map(|change| {
-            let silence = contacts.silence(&change.replica(), now).as_millis();
+            let silence = contacts
+                .silence_in_term(term, &change.replica(), now)
+                .as_millis();
             let heard = now_ms.saturating_sub(u64::try_from(silence).unwrap_or(u64::MAX));
             (change.app, heard)
         })

@@ -832,6 +832,18 @@ impl WriterContacts {
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
     }
 
+    /// [`silence`](Self::silence) for a reader that mustn't start the count:
+    /// zero unless these contacts already count in `term`. Only the leader's
+    /// own rounds observe a term, since a failover waits from that moment
+    /// (review of #3385).
+    pub fn silence_in_term(&self, term: u64, replica: &Replica, now: Instant) -> Duration {
+        if self.granted.term() == Some(term) {
+            self.silence(replica, now)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Start committing a failover of `replica`, if it has been silent for
     /// at least `bound` at `now`, and refuse its renewals from here until
     /// [`finish_failover`](Self::finish_failover). Returns whether the
