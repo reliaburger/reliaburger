@@ -805,16 +805,6 @@ impl StateMachineInner {
             previous_log_id: self.state.last_applied_log,
             current_log_id: self.state.last_applied_log,
         };
-        let guarded;
-        let request = if let RaftRequest::SchedulingDecision(decision) = request {
-            guarded = RaftRequest::SchedulingDecisions {
-                expected_log_id: position.previous_log_id,
-                decisions: vec![decision.clone()],
-            };
-            &guarded
-        } else {
-            request
-        };
         self.apply_request_at(request, position)
     }
 
@@ -1532,11 +1522,6 @@ impl StateMachineInner {
                 if let Some(refused) = self.remove_app(app_id) {
                     return Some(refused);
                 }
-            }
-            RaftRequest::SchedulingDecision(_) => {
-                return Some(CouncilResponse::Refused {
-                    reason: "placement requires a guarded whole-pass admission".into(),
-                });
             }
             RaftRequest::SchedulingDecisions {
                 expected_log_id,
@@ -5405,9 +5390,10 @@ mod tests {
     }
 
     impl CouncilStateMachine {
-        // Existing fixtures describe current plans, not a stale admission race.
-        // Fill their CAS boundary from the preceding entry; explicit CAS tests
-        // and the legacy-refusal control use the real apply method directly.
+        // Fixtures describe current plans, not a stale admission race. Set
+        // each placement pass's CAS boundary, whatever the entry carried, to
+        // the entry before it; explicit CAS tests use the real apply method
+        // directly.
         async fn apply_fixture<I>(
             &mut self,
             entries: I,
@@ -5420,13 +5406,12 @@ mod tests {
             let entries: Vec<_> = entries
                 .into_iter()
                 .map(|mut entry| {
-                    if let EntryPayload::Normal(RaftRequest::SchedulingDecision(decision)) =
-                        &mut entry.payload
+                    if let EntryPayload::Normal(RaftRequest::SchedulingDecisions {
+                        expected_log_id,
+                        ..
+                    }) = &mut entry.payload
                     {
-                        entry.payload = EntryPayload::Normal(RaftRequest::SchedulingDecisions {
-                            expected_log_id: previous,
-                            decisions: vec![decision.clone()],
-                        });
+                        *expected_log_id = previous;
                     }
                     previous = Some(entry.log_id);
                     entry
@@ -5438,6 +5423,18 @@ mod tests {
 
     fn default_spec() -> AppSpec {
         toml::from_str(r#"image = "test:v1""#).unwrap()
+    }
+
+    /// `pass` as a planner would commit it now: a placement pass names the
+    /// entry `inner` applied last, which `apply_request` checks it against.
+    fn planned_now(inner: &StateMachineInner, mut pass: RaftRequest) -> RaftRequest {
+        if let RaftRequest::SchedulingDecisions {
+            expected_log_id, ..
+        } = &mut pass
+        {
+            *expected_log_id = inner.state.last_applied_log;
+        }
+        pass
     }
 
     fn web_spec(image: &str) -> Box<AppSpec> {
@@ -6048,18 +6045,21 @@ mod tests {
             normal_entry(
                 1,
                 index,
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: nodes
-                        .iter()
-                        .zip(0..)
-                        .map(|(node, ordinal)| Placement {
-                            node_id: NodeId::new(*node),
-                            resources: Resources::new(100, 0, 0),
-                            ordinal,
-                        })
-                        .collect(),
-                }),
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: nodes
+                            .iter()
+                            .zip(0..)
+                            .map(|(node, ordinal)| Placement {
+                                node_id: NodeId::new(*node),
+                                resources: Resources::new(100, 0, 0),
+                                ordinal,
+                            })
+                            .collect(),
+                    }],
+                },
             )
         };
         let upsert = normal_entry(
@@ -6127,10 +6127,13 @@ mod tests {
             normal_entry(
                 1,
                 index,
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements,
-                }),
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements,
+                    }],
+                },
             )
         };
         let refused = sm
@@ -7017,7 +7020,14 @@ mod tests {
                 },
             ],
         };
-        let entry = normal_entry(1, 1, RaftRequest::SchedulingDecision(decision));
+        let entry = normal_entry(
+            1,
+            1,
+            RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: vec![decision],
+            },
+        );
         sm.apply_fixture(vec![entry]).await.unwrap();
 
         let state = sm.desired_state().await;
@@ -12666,32 +12676,6 @@ mod tests {
         assert!(matches!(response[0], CouncilResponse::Refused { .. }));
     }
 
-    #[tokio::test]
-    async fn unguarded_app_placement_cannot_race_shared_capacity_admission() {
-        let mut sm = CouncilStateMachine::new();
-        let app_id = AppId::new("web", "default");
-        let responses = sm
-            .apply([normal_entry(
-                1,
-                1,
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new("home"),
-                        resources: Resources::new(8000, 0, 0),
-                        ordinal: 0,
-                    }],
-                }),
-            )])
-            .await
-            .unwrap();
-        assert!(
-            matches!(responses[0], CouncilResponse::Refused { .. }),
-            "{responses:?}"
-        );
-        assert!(!sm.desired_state().await.scheduling.contains_key(&app_id));
-    }
-
     fn build_record(name: &str) -> crate::bun::build_runner::BuildRecord {
         crate::bun::build_runner::BuildRecord {
             name: name.to_string(),
@@ -14415,15 +14399,16 @@ mod tests {
         assert!(lease.validate().is_ok());
         inner.state.apps.insert(app_id.clone(), default_spec());
         inner.state.test_leases.insert("run1".into(), lease);
-        let decision = |node: &str| {
-            RaftRequest::SchedulingDecision(SchedulingDecision {
+        let decision = |node: &str| RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
                 app_id: app_id.clone(),
                 placements: vec![Placement {
                     node_id: NodeId::new(node),
                     resources: Resources::new(1, 1, 0),
                     ordinal: 0,
                 }],
-            })
+            }],
         };
         assert!(inner.apply_request(&decision("worker-0")).is_none());
         for rejected in ["", "overflow-worker"] {
@@ -14638,18 +14623,21 @@ mod tests {
                     app_id: app_id.clone(),
                     spec: Box::new(default_spec()),
                 },
-                RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: ["retired-worker", "surviving-worker"]
-                        .into_iter()
-                        .zip(0..)
-                        .map(|(node, ordinal)| Placement {
-                            node_id: NodeId::new(node),
-                            resources: Resources::new(1, 1, 0),
-                            ordinal,
-                        })
-                        .collect(),
-                }),
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: ["retired-worker", "surviving-worker"]
+                            .into_iter()
+                            .zip(0..)
+                            .map(|(node, ordinal)| Placement {
+                                node_id: NodeId::new(node),
+                                resources: Resources::new(1, 1, 0),
+                                ordinal,
+                            })
+                            .collect(),
+                    }],
+                },
             ]);
         }
         requests.push(RaftRequest::TestLeaseBeginCleanup {
@@ -14705,25 +14693,24 @@ mod tests {
             record
         );
         let app_id = AppId::new("web", "rbtest-run2");
-        let schedule = |node| {
-            RaftRequest::SchedulingDecision(SchedulingDecision {
+        let schedule = |node| RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
                 app_id: app_id.clone(),
                 placements: vec![Placement {
                     node_id: NodeId::new(node),
                     resources: Resources::new(1, 1, 0),
                     ordinal: 0,
                 }],
-            })
+            }],
         };
+        let retired = planned_now(&inner, schedule("retired-worker"));
         assert!(matches!(
-            inner.apply_request(&schedule("retired-worker")),
+            inner.apply_request(&retired),
             Some(CouncilResponse::Refused { .. })
         ));
-        assert!(
-            inner
-                .apply_request(&schedule("replacement-worker"))
-                .is_none()
-        );
+        let replacement = planned_now(&inner, schedule("replacement-worker"));
+        assert!(inner.apply_request(&replacement).is_none());
         assert!(
             inner.state.test_leases["run2"]
                 .placements
@@ -14738,15 +14725,16 @@ mod tests {
     async fn lease_cleanup_retains_former_placement_owners_after_rescheduling() {
         let mut sm = CouncilStateMachine::new();
         let app_id = AppId::new("web", "rbtest-run1");
-        let schedule = |node: &str| {
-            RaftRequest::SchedulingDecision(SchedulingDecision {
+        let schedule = |node: &str| RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
                 app_id: app_id.clone(),
                 placements: vec![Placement {
                     node_id: NodeId::new(node),
                     resources: Resources::new(500, 256 * 1024 * 1024, 0),
                     ordinal: 0,
                 }],
-            })
+            }],
         };
         let requests = vec![
             RaftRequest::TestLeaseCreate(test_lease("run1", 100)),
@@ -14867,7 +14855,8 @@ mod tests {
                 })
                 .is_none()
         );
-        assert!(inner.apply_request(&schedule("old-worker")).is_none());
+        let rescheduled = planned_now(&inner, schedule("old-worker"));
+        assert!(inner.apply_request(&rescheduled).is_none());
         assert!(matches!(
             inner.apply_request(&acknowledge("run1", "old-worker")),
             Some(CouncilResponse::Refused { .. })
@@ -15123,14 +15112,17 @@ mod tests {
             sm.apply_fixture([normal_entry(
                 1,
                 2,
-                RaftRequest::SchedulingDecision(crate::meat::types::SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![crate::meat::types::Placement {
-                        node_id: crate::meat::NodeId::new("east"),
-                        resources: crate::meat::types::Resources::new(600, 0, 0),
-                        ordinal: 0,
+                RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![crate::meat::types::SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: vec![crate::meat::types::Placement {
+                            node_id: crate::meat::NodeId::new("east"),
+                            resources: crate::meat::types::Resources::new(600, 0, 0),
+                            ordinal: 0,
+                        }],
                     }],
-                }),
+                },
             )])
             .await
             .unwrap();
@@ -17040,10 +17032,13 @@ mod tests {
             .collect();
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements,
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements,
+                    }]
+                })
                 .is_none()
         );
         app_id
@@ -17110,14 +17105,17 @@ mod tests {
         );
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: db.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new(home),
-                        resources: Resources::new(100, 0, 0),
-                        ordinal: 0,
-                    }],
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: db.clone(),
+                        placements: vec![Placement {
+                            node_id: NodeId::new(home),
+                            resources: Resources::new(100, 0, 0),
+                            ordinal: 0,
+                        }],
+                    }]
+                })
                 .is_none()
         );
         db
@@ -17385,14 +17383,17 @@ mod tests {
         );
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new(node),
-                        resources: Resources::new(100, 0, 0),
-                        ordinal: 0,
-                    }],
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: vec![Placement {
+                            node_id: NodeId::new(node),
+                            resources: Resources::new(100, 0, 0),
+                            ordinal: 0,
+                        }],
+                    }]
+                })
                 .is_none()
         );
         app_id
@@ -18040,7 +18041,10 @@ mod tests {
                 })
                 .collect(),
         };
-        let reason = refusal(inner.apply_request(&RaftRequest::SchedulingDecision(elsewhere)));
+        let reason = refusal(inner.apply_request(&RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![elsewhere],
+        }));
         assert!(reason.contains("held by a move"), "{reason}");
         assert_eq!(node_of(&inner, &app_id, 1), "b");
         // A scale-in may drop it.
@@ -18054,7 +18058,10 @@ mod tests {
         };
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(scaled_in))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![scaled_in]
+                })
                 .is_none()
         );
     }
@@ -18103,14 +18110,17 @@ mod tests {
         // The app is scaled in to one replica before activation.
         assert!(
             inner
-                .apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
-                    app_id: app_id.clone(),
-                    placements: vec![Placement {
-                        node_id: NodeId::new("a"),
-                        resources: Resources::new(100, 0, 0),
-                        ordinal: 0,
-                    }],
-                }))
+                .apply_request(&RaftRequest::SchedulingDecisions {
+                    expected_log_id: None,
+                    decisions: vec![SchedulingDecision {
+                        app_id: app_id.clone(),
+                        placements: vec![Placement {
+                            node_id: NodeId::new("a"),
+                            resources: Resources::new(100, 0, 0),
+                            ordinal: 0,
+                        }],
+                    }]
+                })
                 .is_none()
         );
         let reason = refusal(inner.apply_request(&move_advance(1, 0, ActivationAuthorised)));

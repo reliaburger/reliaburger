@@ -4632,14 +4632,17 @@ async fn cluster_lease_delete_waits_for_system_retirement_acknowledgements() {
             app_id: app_id.clone(),
             spec: Box::new(spec),
         },
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: app_id.clone(),
-            placements: vec![Placement {
-                node_id: NodeId::new("worker"),
-                resources: Resources::new(500, 1024, 0),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: app_id.clone(),
+                placements: vec![Placement {
+                    node_id: NodeId::new("worker"),
+                    resources: Resources::new(500, 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     ] {
         assert!(!matches!(
             write_admission_fixture(&council, request).await.unwrap(),
@@ -10357,7 +10360,10 @@ async fn place(council: &crate::council::CouncilNode, app: &str, nodes: &[&str])
     assert!(!matches!(
         write_admission_fixture(
             council,
-            crate::council::RaftRequest::SchedulingDecision(decision)
+            crate::council::RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: vec![decision]
+            }
         )
         .await
         .unwrap(),
@@ -13038,8 +13044,9 @@ async fn hung_failed_hook_settlement_is_bounded_and_preserves_the_exact_failure_
     assert_stalled_settlement_is_bounded(StalledSettlement::FailedHook).await;
 }
 
-/// Commit `request` the way the planner does, against the log position read
-/// just before it. The router's task-array loop commits its cron clock on
+/// Commit `request` the way the planner does: a placement pass goes in
+/// against the log position read just before it, whatever position it
+/// carried. The router's task-array loop commits its cron clock on
 /// its own timer, and an entry landing in between makes the state machine
 /// refuse the plan with "admission revision changed" (#735, #1331), so the
 /// fixture plans again, as `tests/suite/admission_fixture.rs` does. Every
@@ -13054,10 +13061,10 @@ pub(super) async fn write_admission_fixture(
         plans += 1;
         let previous = council.desired_state().await.last_applied_log;
         let planned = match request.clone() {
-            crate::council::RaftRequest::SchedulingDecision(decision) => {
+            crate::council::RaftRequest::SchedulingDecisions { decisions, .. } => {
                 crate::council::RaftRequest::SchedulingDecisions {
                     expected_log_id: previous,
-                    decisions: vec![decision],
+                    decisions,
                 }
             }
             other => other,
@@ -15931,14 +15938,17 @@ async fn a_forced_drains_first_answer_lists_the_replica_as_stopping_not_blocked(
             app_id: db.clone(),
             spec: Box::new(spec),
         },
-        crate::council::RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: db.clone(),
-            placements: vec![Placement {
-                node_id: NodeId::new("node-2"),
-                resources: Resources::new(500, 1024, 0),
-                ordinal: 0,
+        crate::council::RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![Placement {
+                    node_id: NodeId::new("node-2"),
+                    resources: Resources::new(500, 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     ] {
         assert!(!matches!(
             write_admission_fixture(&council, request).await.unwrap(),

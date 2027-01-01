@@ -1670,11 +1670,11 @@ mod tests {
         mut request: crate::council::RaftRequest,
     ) -> Result<crate::council::CouncilResponse, crate::council::CouncilError> {
         let previous = council.desired_state().await.last_applied_log;
-        if let crate::council::RaftRequest::SchedulingDecision(decision) = &request {
-            request = crate::council::RaftRequest::SchedulingDecisions {
-                expected_log_id: previous,
-                decisions: vec![decision.clone()],
-            }
+        if let crate::council::RaftRequest::SchedulingDecisions {
+            expected_log_id, ..
+        } = &mut request
+        {
+            *expected_log_id = previous;
         }
         council.write(request).await
     }
@@ -2171,9 +2171,15 @@ mod tests {
                 ordinal: 0,
             }],
         };
-        write_admission_fixture(leader, RaftRequest::SchedulingDecision(decision))
-            .await
-            .unwrap();
+        write_admission_fixture(
+            leader,
+            RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: vec![decision],
+            },
+        )
+        .await
+        .unwrap();
 
         assert!(
             wait_for_all_states(&nodes, Duration::from_secs(3), |state| {

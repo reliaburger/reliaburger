@@ -112,14 +112,17 @@ async fn stop_must_not_claim_cleanup_before_any_worker_has_seen_it() {
     let leader = initialized_leader(&network).await;
     write_admission_fixture(
         &leader,
-        RaftRequest::SchedulingDecision(meat::types::SchedulingDecision {
-            app_id: AppId::new("web", "default"),
-            placements: vec![Placement {
-                node_id: NodeId::new("unreachable-worker"),
-                resources: Resources::default(),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![meat::types::SchedulingDecision {
+                app_id: AppId::new("web", "default"),
+                placements: vec![Placement {
+                    node_id: NodeId::new("unreachable-worker"),
+                    resources: Resources::default(),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     )
     .await
     .unwrap();

@@ -170,14 +170,17 @@ async fn scale_change_reapply_clears_rollout_failed() {
 async fn place_web_on(council: &CouncilNode, node: &str) {
     let response = write_admission_fixture(
         council,
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: AppId::new("web", "default"),
-            placements: vec![Placement {
-                node_id: NodeId::new(node),
-                resources: Resources::new(100, 64 * 1024 * 1024, 0),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: AppId::new("web", "default"),
+                placements: vec![Placement {
+                    node_id: NodeId::new(node),
+                    resources: Resources::new(100, 64 * 1024 * 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     )
     .await
     .unwrap();

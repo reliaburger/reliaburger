@@ -990,14 +990,17 @@ async fn follow_entry(tag: &str, gossip: &Gossip) -> SocketAddr {
     let council = super::tests::seeded_council(tag).await;
     let placed = super::tests::write_admission_fixture(
         &council,
-        crate::council::RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: AppId::new("web", "default"),
-            placements: vec![Placement {
-                node_id: crate::meat::NodeId::new("peer"),
-                resources: Resources::new(100, 64 * 1024 * 1024, 0),
-                ordinal: 0,
+        crate::council::RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: AppId::new("web", "default"),
+                placements: vec![Placement {
+                    node_id: crate::meat::NodeId::new("peer"),
+                    resources: Resources::new(100, 64 * 1024 * 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     )
     .await
     .unwrap();

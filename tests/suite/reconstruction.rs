@@ -144,14 +144,17 @@ async fn reconstruction_matching_state_no_corrections() {
     // Write scheduling decisions to Raft.
     write_admission_fixture(
         leader,
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: AppId::new("web", "prod"),
-            placements: vec![Placement {
-                node_id: NodeId::new("worker-1"),
-                resources: Resources::new(100, 128 * 1024 * 1024, 0),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: AppId::new("web", "prod"),
+                placements: vec![Placement {
+                    node_id: NodeId::new("worker-1"),
+                    resources: Resources::new(100, 128 * 1024 * 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     )
     .await
     .unwrap();
@@ -207,27 +210,33 @@ async fn reconstruction_missing_app_detected() {
     // Desired: web/prod on worker-1, api/prod on worker-2.
     write_admission_fixture(
         leader,
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: AppId::new("web", "prod"),
-            placements: vec![Placement {
-                node_id: NodeId::new("worker-1"),
-                resources: Resources::new(100, 128 * 1024 * 1024, 0),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: AppId::new("web", "prod"),
+                placements: vec![Placement {
+                    node_id: NodeId::new("worker-1"),
+                    resources: Resources::new(100, 128 * 1024 * 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     )
     .await
     .unwrap();
     write_admission_fixture(
         leader,
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: AppId::new("api", "prod"),
-            placements: vec![Placement {
-                node_id: NodeId::new("worker-2"),
-                resources: Resources::new(200, 256 * 1024 * 1024, 0),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: AppId::new("api", "prod"),
+                placements: vec![Placement {
+                    node_id: NodeId::new("worker-2"),
+                    resources: Resources::new(200, 256 * 1024 * 1024, 0),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     )
     .await
     .unwrap();

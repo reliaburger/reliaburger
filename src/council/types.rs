@@ -169,8 +169,6 @@ pub enum RaftRequest {
     /// Scale an application to zero, keeping its specification, until it is
     /// applied again.
     AppStop { app_id: AppId },
-    /// Record where replicas of an app should run.
-    SchedulingDecision(SchedulingDecision),
     /// Set a cluster-wide configuration key.
     ConfigSet { key: String, value: String },
     /// Commit an image manifest to the Pickle registry catalog.
@@ -1847,14 +1845,17 @@ mod tests {
             RaftRequest::AppDelete {
                 app_id: AppId::new("old-app", "default"),
             },
-            RaftRequest::SchedulingDecision(SchedulingDecision {
-                app_id: AppId::new("web", "production"),
-                placements: vec![Placement {
-                    node_id: crate::meat::types::NodeId::new("node-1"),
-                    resources: crate::meat::types::Resources::new(500, 256 * 1024 * 1024, 0),
-                    ordinal: 0,
+            RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: vec![SchedulingDecision {
+                    app_id: AppId::new("web", "production"),
+                    placements: vec![Placement {
+                        node_id: crate::meat::types::NodeId::new("node-1"),
+                        resources: crate::meat::types::Resources::new(500, 256 * 1024 * 1024, 0),
+                        ordinal: 0,
+                    }],
                 }],
-            }),
+            },
             RaftRequest::ConfigSet {
                 key: "max_apps".to_string(),
                 value: "100".to_string(),
@@ -2262,6 +2263,28 @@ mod tests {
             id: Some(RecoveryId(2)),
         };
         assert!(!known.conflicts_with(&other_epoch));
+    }
+
+    // -- The log and snapshot formats (#3403) -------------------------------
+
+    /// One log entry, decoded from the JSON the log holds.
+    fn decode(entry: serde_json::Value) -> Result<RaftRequest, serde_json::Error> {
+        serde_json::from_value(entry)
+    }
+
+    /// Nothing proposed these kinds, so the log no longer knows them.
+    #[test]
+    fn the_kinds_nothing_proposed_no_longer_decode() {
+        let removed = [
+            serde_json::json!({"SchedulingDecision": crate::meat::types::SchedulingDecision {
+                app_id: AppId::new("web", "production"),
+                placements: vec![],
+            }}),
+        ];
+        for entry in removed {
+            let error = decode(entry.clone()).expect_err(&entry.to_string());
+            assert!(error.to_string().contains("unknown variant"), "{error}");
+        }
     }
 
     /// Helper to create a minimal AppSpec for tests.

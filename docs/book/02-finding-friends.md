@@ -1255,8 +1255,11 @@ fn apply_request(&mut self, request: &RaftRequest) {
 This early version committed one placement at a time. The current scheduler
 commits a complete `SchedulingDecisions` pass with the log revision it used to
 plan. Raft refuses stale plans and publishes the whole validated pass atomically,
-so app placements and batch reservations share a capacity budget. The original
-unguarded variant is refused; [batch scheduling](08-breaking-things-on-purpose.md#batch-scheduling)
+so app placements and batch reservations share a capacity budget. For a while
+the state machine kept the original unguarded variant and refused it. Nothing
+proposed it any more, so we took it out of the enum before 1.0
+([#3403](https://github.com/reliaburger/reliaburger/issues/3403)): a kind the
+log can't hold needs no refusal. [Batch scheduling](08-breaking-things-on-purpose.md#batch-scheduling)
 explains the admission boundary.
 
 Exhaustive `match`: add a new variant and the compiler forces you to handle it everywhere. Compare that to a `switch` in Go, where a forgotten `case` silently falls through to nothing.
@@ -3942,7 +3945,7 @@ Wiring it up is the structural heart of the whole cluster, so it's worth being p
 
 The obvious way to place a replica on another node is to call it: "start this container." That's a push RPC, and it drags a tail of problems behind it. What if the call times out: did it start or not? What if the target dies mid-deploy? What if the leader that issued the call loses leadership before the replica is healthy? Every one of those needs bookkeeping, retries, idempotency keys.
 
-Reliaburger already has a machine that solves exactly these problems: Raft. So placement is desired state, not a command. `relish apply` commits the `AppSpec` to Raft. The leader runs the scheduler and commits a `SchedulingDecision` (a list of `(node, replica)` placements), also to Raft. Every node polls the leader for "what is assigned to me" and reconciles its local instances to match: start what's missing, stop what's no longer listed.
+Reliaburger already has a machine that solves exactly these problems: Raft. So placement is desired state, not a command. `relish apply` commits the `AppSpec` to Raft. The leader runs the scheduler and commits its pass, one `SchedulingDecision` per app (a list of `(node, replica)` placements), also to Raft. Every node polls the leader for "what is assigned to me" and reconciles its local instances to match: start what's missing, stop what's no longer listed.
 
 The word that earns its keep here is *reconcile*. The node isn't told "start this container" once and expected to remember; it's told "you should be running these apps" over and over, and it makes reality match. A node that crashes and restarts re-reads its assignments and rebuilds. A reconcile that half-fails just runs again next tick. A new leader inherits the same desired state and keeps going. There is no per-instance RPC whose failure needs a bespoke recovery path, because there is no per-instance RPC. Kubernetes users will recognise the shape: it's the controller pattern, and it's popular for exactly this reason.
 

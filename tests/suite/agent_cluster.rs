@@ -436,14 +436,17 @@ async fn a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue() {
         .unwrap();
     let placed = crate::admission_fixture::write_admission_fixture(
         &council,
-        RaftRequest::SchedulingDecision(SchedulingDecision {
-            app_id: api.clone(),
-            placements: vec![Placement {
-                node_id: NodeId::new("idle"),
-                resources: Resources::default(),
-                ordinal: 0,
+        RaftRequest::SchedulingDecisions {
+            expected_log_id: None,
+            decisions: vec![SchedulingDecision {
+                app_id: api.clone(),
+                placements: vec![Placement {
+                    node_id: NodeId::new("idle"),
+                    resources: Resources::default(),
+                    ordinal: 0,
+                }],
             }],
-        }),
+        },
     )
     .await
     .unwrap();
