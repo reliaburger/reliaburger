@@ -1100,7 +1100,11 @@ Builds reach Pickle through `relish build` (§5.8.1). One rule from the original
 
 #### 5.8.1 `relish build` as shipped
 
-The shipped path is `relish build` (`[build.*]` sections), not the socket in §5.8.2. The CLI uploads the context tarball to Pickle as a bare blob, and a node with Buildah builds it (`src/bun/build_runner.rs`):
+The shipped path is `relish build` (`[build.*]` sections), not the socket in §5.8.2. The CLI uploads the context tarball to Pickle as a bare blob, and a node with Buildah builds it (`src/bun/build_runner.rs`).
+
+`spec.context` in `POST /v1/build` is the client's path, and no node reads it (#3439). The client checks that it's a directory holding the Dockerfile before it uploads (`pickle::build::check_context`, for every section first). The node checks the destination, that `spec.dockerfile` stays inside the context, and `context_digest`, and answers 400 if one is wrong (`pickle::build::validate_build`). Config validation doesn't look for the context either: every council member runs it on an applied config, and each would answer for its own disk. A Dockerfile missing from the archive fails the build once it's unpacked.
+
+The steps:
 
 0. **Choose the platforms** (`src/bun/api/build_platforms.rs`, #3376), on the node that takes `POST /v1/build` and before it builds or delegates. A spec that names any keeps them. Otherwise the node collects every member's `runtime.architecture` from `/v1/capabilities` (the collection behind `GET /v1/capabilities/cluster`, 5 s for all of them) and builds for those. Members are the live ones, the ones the roster remembers as down, and the council's seats, less any retired. If one of them is down, silent or of an architecture no build targets, and the rest are all alike, the build covers `linux/amd64` and `linux/arm64`. The answer carries `platforms`, `platforms_from` (`config`, `cluster`, `fallback`) and `platforms_reason` beside `build_id`. The builder is always sent an explicit list.
 1. **Build and export** under a node-wide build lock, on Buildah storage the node owns (`--root <storage.data>/buildah/root`, `--runroot <storage.data>/buildah/run`). One platform: `buildah bud -t`, then `buildah push … oci:<dir>:<tag>`. Several: `buildah bud --manifest`, then `buildah manifest push --all … oci:<dir>:<tag>`. Plain `buildah push` of a manifest list exports only the builder's own platform.

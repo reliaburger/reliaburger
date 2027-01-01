@@ -394,8 +394,9 @@ fn validate_build(
     build: &super::build::BuildSpec,
     known_namespaces: Option<&[String]>,
 ) -> Result<(), ConfigError> {
-    // Destination syntax and context existence.
-    super::build::validate_build_namespace(name, build)?;
+    // The context is a path on the client's disk, so only a command that
+    // builds looks for it (`relish::commands::check_section`).
+    super::build::check_destination_namespace(build)?;
     // A build's namespace must exist. `default` is implicit.
     if let Some(ns) = &build.namespace {
         validate_label(ns, name, "namespace")?;
@@ -3774,6 +3775,17 @@ exec = "/usr/bin/python3""#,
         config
             .validate_against(&["prod".to_string()])
             .expect("validate_against sees the committed namespace");
+    }
+
+    /// Every council member checks an applied config for itself, and none of
+    /// them has the client's disk (#3439).
+    #[test]
+    fn a_build_context_is_never_looked_up_on_this_machine() {
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        let toml = format!("[build.web]\ncontext = {gone:?}\ndestination = \"pickle://web:v1\"\n");
+        let config = Config::parse(&toml).unwrap();
+        config.validate().unwrap();
+        config.validate_against(&[]).unwrap();
     }
 
     #[test]

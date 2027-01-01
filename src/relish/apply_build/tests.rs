@@ -367,7 +367,7 @@ async fn refusal(source: &ManifestSource) -> String {
     let stub = Stub::start(Answers::default()).await;
     let (value, exit) = run_json(source, false, &stub).await.unwrap_err();
     assert!(stub.seen().is_empty(), "{:?}", stub.seen());
-    assert_eq!(value["error"]["code"], "usage");
+    assert_eq!(value["error"]["code"], "usage", "{value}");
     assert_eq!(exit, 2);
     let planned = plan(source, &stub.client).await.unwrap_err();
     let message = value["error"]["message"].as_str().unwrap().to_string();
@@ -398,6 +398,66 @@ async fn a_build_with_no_context_is_refused_before_any_other_is_built() {
     ));
     let message = refusal(&source).await;
     assert!(message.contains("[build.worker]"), "{message}");
+}
+
+/// `relish build` and `relish apply --build` hold the context, so they check
+/// it, and nothing is uploaded when one section's isn't there (#3439).
+#[tokio::test]
+async fn a_missing_context_or_dockerfile_is_refused_before_anything_uploads() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let absolute = elsewhere.path().display();
+    std::fs::write(elsewhere.path().join("file"), "").unwrap();
+    std::fs::create_dir(elsewhere.path().join("empty")).unwrap();
+    for (context, missing) in [
+        ("gone".to_string(), "gone"),
+        (format!("{absolute}/gone"), "gone"),
+        (format!("{absolute}/file"), "file"),
+        (format!("{absolute}/empty"), "Dockerfile"),
+    ] {
+        // `web` is fine and comes first: it mustn't be uploaded either.
+        let (directory, source) = manifest(&format!(
+            "{BUILD}{APP}[build.worker]\ncontext = \"{context}\"\n\
+             destination = \"pickle://worker:v1\"\n"
+        ));
+        let message = refusal(&source).await;
+        assert!(message.contains("[build.worker]"), "{message}");
+        assert!(message.contains(missing), "{message}");
+
+        let stub = Stub::start(Answers::default()).await;
+        let ManifestSource::File(path) = &source else {
+            unreachable!("manifest() writes a file");
+        };
+        let config = Config::from_file(path).unwrap();
+        let error = BuildRun {
+            client: &stub.client,
+            builds: &config.build,
+            directory: directory.path(),
+            registry_port: None,
+            timeout: BUILD_WAIT,
+        }
+        .build_all(&mut BuildReport { images: Vec::new() }, |_| {})
+        .await
+        .unwrap_err();
+        assert!(stub.seen().is_empty(), "{context}: {:?}", stub.seen());
+        let message = error.to_string();
+        assert!(message.contains("[build.worker]"), "{message}");
+        assert!(message.contains(missing), "{message}");
+    }
+}
+
+/// A context named by its absolute path builds like any other.
+#[tokio::test]
+async fn an_absolute_context_is_uploaded_and_built() {
+    let (directory, _) = manifest("");
+    let path = directory.path().join("app.toml");
+    let context = directory.path().join("web");
+    let toml = BUILD.replace("\"web\"", &format!("\"{}\"", context.display()));
+    std::fs::write(&path, format!("{toml}{APP}")).unwrap();
+    let stub = Stub::start(Answers::default()).await;
+    run_json(&ManifestSource::File(path), false, &stub)
+        .await
+        .unwrap();
+    assert_eq!(stub.seen(), ["check", "upload", "build", "apply"]);
 }
 
 #[tokio::test]

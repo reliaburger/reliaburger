@@ -1225,7 +1225,8 @@ async fn buildah_build_lands_in_the_catalog() {
         .json(&serde_json::json!({
             "name": "hello",
             "context_digest": digest,
-            "spec": { "context": ".", "destination": "pickle://hello:v1" },
+            // A path only the client has: the node builds what was uploaded.
+            "spec": { "context": "/only/on/the/client", "destination": "pickle://hello:v1" },
         }))
         .send()
         .await
