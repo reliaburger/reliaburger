@@ -420,9 +420,12 @@ to five seconds for the answers. With `-o json`, each image has `platforms`,
 | a node is down, or didn't answer, and the rest are all alike | both, naming the node | `fallback` |
 
 A cordoned node counts like any other, since it comes back. A node that's down
-counts until you retire it with `relish decommission-node`. Without that, one
-that holds no council seat is forgotten after a day. An empty `platform = []`
-names nothing, so the cluster decides. If `relish` can't reach the cluster, nothing is built.
+counts until you retire it with `relish decommission-node` (give the other
+nodes a few seconds to hear of it). If you don't, it's forgotten after a day,
+except that a build sent to a council member still counts a node that holds a
+council seat. An empty `platform = []`
+names nothing, so the cluster decides. If `relish` can't reach the cluster,
+nothing is built.
 
 Write `platform` yourself when the nodes you have now aren't the ones the
 image is for. The usual case is a node of another architecture that you'll
@@ -437,10 +440,15 @@ destination = "pickle://api:v1.2.3"
 platform = ["linux/amd64", "linux/arm64"]
 ```
 
-A build fails if a platform it asked for is missing from the result. Buildah
-runs a `RUN` step for a foreign platform under emulation, which is slow or
-missing, so a Dockerfile that cross-compiles (as the demo's does) builds both
-platforms quickly.
+A build fails if a platform it asked for is missing from the result. That
+check goes by the label Buildah writes, and Buildah labels an image with the
+platform it was asked for. So don't pin the last stage to one architecture
+(`FROM --platform=linux/amd64 …`) in a build for another: the image passes
+every check and then can't start.
+
+Buildah runs a `RUN` step for a foreign platform under emulation, which is
+slow or missing, so a Dockerfile that cross-compiles (as the demo's does)
+builds both platforms quickly.
 
 A node builds one image at a time, in its own Buildah storage under
 `<storage.data>/buildah`. After every build it removes the build's containers
@@ -585,11 +593,21 @@ deploy fails, and `relish status` and `relish wtf` show why:
 image api:v1.2.3 has no build for linux/arm64, which this node runs (it has linux/amd64): build it for linux/arm64 too (`platform` in its [build.*] section, or `docker buildx build --platform`), or keep the app on other nodes with `placement.required`
 ```
 
-The instance stops there rather than restarting over and over. A single image
-is judged by the `architecture` in its config, so one whose config names the
-wrong architecture is refused too, and has to be rebuilt with the right one. A
-batch task is retried instead, up to its `max_attempts`, because a node of the
-right architecture may take the next attempt.
+The instance stops there rather than restarting over and over.
+
+A single image is judged by the `architecture` in its config, whatever the
+binary inside really is. The usual surprise is a right binary under a wrong
+label. On an Apple silicon Mac, a plain `docker build` of `FROM scratch` plus
+an amd64 binary you cross-compiled makes an image that says `arm64`. It used
+to run on amd64 nodes, and is now refused there. Say what you're building for
+and the label is right:
+
+```sh
+docker buildx build --platform linux/amd64 -t NODE:5050/api:v1.2.3 --push .
+```
+
+A batch task is retried instead, up to its `max_attempts`, because a node of
+the right architecture may take the next attempt.
 
 Multi-platform images from an upstream registry work the same way through the
 pull-through cache. The cache stores the upstream index under the tag, and

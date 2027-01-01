@@ -17,7 +17,7 @@ Not released yet: this is what the train carries.
 
 ### Upgrading
 
-- Nothing yet.
+- Check your images' labels before you upgrade. A node now refuses an image whose config names an architecture the node can't run, even if the binary inside would have run or an emulator would have run it. The usual case is an amd64 binary cross-compiled on an Apple silicon Mac and packed `FROM scratch` with a plain `docker build`, which labels the image `arm64`. Rebuild it with `docker buildx build --platform linux/amd64` ([#3376](https://github.com/reliaburger/reliaburger/issues/3376)).
 
 ### Added
 
