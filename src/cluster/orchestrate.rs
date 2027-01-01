@@ -7037,7 +7037,7 @@ mod tests {
     }
 
     fn leaders_rows(desired: &DesiredState) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
-        crate::bun::api::council_app_evidence(desired, None, &HashMap::new())
+        crate::bun::api::council_app_evidence(desired, None, &Default::default())
     }
 
     /// #3367 review: a forced drain stops a volume app where it is, as
