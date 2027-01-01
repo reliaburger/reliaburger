@@ -1321,6 +1321,9 @@ mod tests {
                 new_volume: None,
                 withheld: None,
                 failover_stuck: None,
+                home_silent_secs: None,
+                whole_copy: None,
+                no_failover: None,
             }),
             ..evidence("db", 1)
         };

@@ -827,7 +827,8 @@ fn failover_evidence_names_a_standby_that_cant_fence() {
     let state = current();
     let with = |fencing: TargetFencing| {
         let known = std::collections::HashMap::from([(NodeId::new("b"), fencing)]);
-        crate::standby::evidence::failover_evidence(&state, &db(), fresh_heard(), &known).0
+        crate::standby::evidence::failover_evidence(&state, &db(), fresh_heard(), &known, None)
+            .withheld
     };
     assert_eq!(with(TargetFencing::Fences), None);
     assert!(
@@ -841,6 +842,38 @@ fn failover_evidence_names_a_standby_that_cant_fence() {
             .contains("check its Bun")
     );
     assert_eq!(with(TargetFencing::NotReportedYet), None);
+
+    // What a failover by hand would be told, by the same rules.
+    let by_hand = |state: &DesiredState, fencing: TargetFencing, live: &[&str]| {
+        let known = std::collections::HashMap::from([(NodeId::new("b"), fencing)]);
+        let live = live.iter().map(ToString::to_string).collect();
+        crate::standby::evidence::failover_evidence(
+            state,
+            &db(),
+            fresh_heard(),
+            &known,
+            Some(&live),
+        )
+        .no_failover
+    };
+    assert_eq!(by_hand(&state, TargetFencing::Fences, &["b"]), None);
+    assert!(
+        by_hand(&state, TargetFencing::CannotFence, &["b"])
+            .unwrap()
+            .contains("b can't stop the app")
+    );
+    assert!(
+        by_hand(&state, TargetFencing::Fences, &["c"])
+            .unwrap()
+            .contains("b, which holds the copy, is out of the cluster")
+    );
+    let mut elsewhere = state.clone();
+    elsewhere.scheduling.get_mut(&db()).unwrap()[0].node_id = NodeId::new("c");
+    assert!(
+        by_hand(&elsewhere, TargetFencing::Fences, &["b", "c"])
+            .unwrap()
+            .contains("its standby copies a, not c")
+    );
 }
 
 /// `current()` after a planned move of `db` from `a` to `c` was cancelled:
@@ -982,9 +1015,15 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
         candidates(&state, false).is_empty(),
         "the move holds the replica"
     );
-    let (_, stuck) =
-        crate::standby::evidence::failover_evidence(&state, &db(), 2_000_000, &Default::default());
-    let stuck = stuck.unwrap();
+    let evidence = crate::standby::evidence::failover_evidence(
+        &state,
+        &db(),
+        2_000_000,
+        &Default::default(),
+        None,
+    );
+    assert!(evidence.no_failover.is_some());
+    let stuck = evidence.stuck.unwrap();
     assert_eq!(stuck.target, "b");
     assert!(stuck.reason.unwrap().contains("hasn't said it started"));
 }

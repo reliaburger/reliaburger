@@ -631,13 +631,16 @@ pub(crate) fn council_app_evidence(
                     home_heard_unix_ms,
                 )
                 .map(|mut standby| {
-                    (standby.withheld, standby.failover_stuck) =
-                        crate::standby::evidence::failover_evidence(
-                            desired,
-                            app_id,
-                            home_heard_unix_ms,
-                            &known.fencing,
-                        );
+                    let failover = crate::standby::evidence::failover_evidence(
+                        desired,
+                        app_id,
+                        home_heard_unix_ms,
+                        &known.fencing,
+                        live,
+                    );
+                    standby.withheld = failover.withheld;
+                    standby.failover_stuck = failover.stuck;
+                    standby.no_failover = failover.no_failover;
                     standby
                 }),
                 last_rehearsal: desired

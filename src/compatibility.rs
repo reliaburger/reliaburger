@@ -828,6 +828,9 @@ pub struct Compatibility {
 /// `max_failed_probes`.
 /// `DesiredAppEvidence` gains an optional `volume_home_unheard`, refused the
 /// same way, and `NodeStatus` an optional `labels_unheard` (#3454).
+/// `StandbyEvidence`, in `GET /v1/diagnostics/apps`, gains the optional
+/// `home_silent_secs`, `whole_copy` and `no_failover`, and its
+/// `copy_age_secs` stops when the app's node was last heard from (#3452).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

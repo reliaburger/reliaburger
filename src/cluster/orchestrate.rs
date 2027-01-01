@@ -180,7 +180,8 @@ pub(crate) fn withdrawal_backlog_warning(
     Some(format!(
         "endpoint withdrawal ledger is {:.0}% full; catalogue updates stop at 100%. \
          Receipts owed by: {owing}. If a node is permanently gone, run \
-         `relish decommission-node <node> --workloads-stopped --reason <why>`",
+         `relish decommission-node <node> --workloads-stopped --reason <why>` (an app with a \
+         [standby] starts empty then: see what `relish wtf` says first)",
         occupancy * 100.0
     ))
 }
@@ -6152,6 +6153,11 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("relish decommission-node"), "{warning}");
+        // Retiring the node starts a standby-protected app of its empty.
+        assert!(
+            warning.contains("[standby] starts empty then: see what `relish wtf` says first"),
+            "{warning}"
+        );
     }
 
     /// #3448: a pass that blocked for a while is followed by one poll at
