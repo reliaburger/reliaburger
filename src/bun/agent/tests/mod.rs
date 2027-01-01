@@ -7137,6 +7137,109 @@ async fn relish_signed_image_is_admitted_only_under_a_policy_trusting_its_key() 
     assert!(!message.contains("warning"), "{message}");
 }
 
+/// A council handle with no seat: nothing replicates to it, so its catalogue
+/// is empty. A worker past the council's seats runs with one of these.
+async fn seatless_council() -> Arc<CouncilNode> {
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use crate::council::state_machine::CouncilStateMachine;
+    use crate::council::types::CouncilConfig;
+
+    let node = CouncilNode::new(
+        8,
+        CouncilConfig::default(),
+        InMemoryRaftNetworkFactory::new(8, InMemoryRaftRouter::new()),
+        MemLogStore::new(),
+        CouncilStateMachine::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    Arc::new(node)
+}
+
+/// An image missing from an empty catalogue is unknown, not external: the
+/// pull asks the leader, finds it, and would run it unsigned.
+#[tokio::test]
+async fn a_node_without_a_seat_refuses_an_image_it_cannot_look_up() {
+    let mut agent = agent_with_council(seatless_council().await);
+    agent.set_trust_policy(require_signatures_policy());
+    let result = agent
+        .enforce_image_signature(app("unsigned:v1").image.as_deref())
+        .await;
+    assert!(result.is_err(), "image admitted unchecked: {result:?}");
+}
+
+/// A member whose copy is behind has the same gap: an image pushed since
+/// isn't in its catalogue yet, and the pull asks the leader.
+#[tokio::test]
+async fn a_member_that_is_behind_refuses_an_image_pushed_since() {
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    use crate::council::state_machine::CouncilStateMachine;
+    use crate::council::types::CouncilConfig;
+
+    let router = InMemoryRaftRouter::new();
+    let mut nodes = Vec::new();
+    for id in 1..=2u64 {
+        let node = CouncilNode::new(
+            id,
+            CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(id, router.clone()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        router.register(id, &node).await;
+        nodes.push(Arc::new(node));
+    }
+    let info = |id: u64| {
+        let port = 9320 + id as u16;
+        CouncilNodeInfo::new(
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            format!("node-{id}"),
+        )
+    };
+    nodes[0]
+        .initialize(std::collections::BTreeMap::from([(1u64, info(1))]))
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if nodes[0].is_leader().await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // A learner, so the leader still commits once the two are cut off.
+    nodes[0].add_learner(2, info(2)).await.unwrap();
+    push_manifest(&nodes[0], "before", "v1", &"1".repeat(64)).await;
+    let mut caught_up = false;
+    for _ in 0..100 {
+        caught_up = nodes[1]
+            .manifest_catalog()
+            .await
+            .get_manifest_by_tag("before", "v1")
+            .is_some();
+        if caught_up {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(caught_up, "the learner never caught up");
+
+    router.partition(1, 2).await;
+    push_manifest(&nodes[0], "unsigned", "v1", &"2".repeat(64)).await;
+
+    let mut agent = agent_with_council(Arc::clone(&nodes[1]));
+    agent.set_trust_policy(require_signatures_policy());
+    let result = agent
+        .enforce_image_signature(app("unsigned:v1").image.as_deref())
+        .await;
+    assert!(result.is_err(), "image admitted unchecked: {result:?}");
+}
+
 #[tokio::test]
 async fn moving_a_tag_after_signing_leaves_the_new_digest_unsigned() {
     let council = catalogue_council(9302).await;

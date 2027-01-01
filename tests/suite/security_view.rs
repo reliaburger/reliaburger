@@ -291,6 +291,111 @@ async fn a_node_without_a_seat_reads_the_leaders_view_and_follows_revocations() 
     outsider.shutdown().await.unwrap();
 }
 
+/// A node that lost its seat keeps the copy of the state it had, on disk.
+/// It must follow the leader's view from then on, or a token revoked after it
+/// left works there until it gets a seat again. It was away when the leader
+/// removed it, so its own membership still lists it: asking itself whether
+/// it's a member gives the wrong answer.
+#[tokio::test]
+async fn a_node_that_lost_its_seat_follows_later_revocations() {
+    let hierarchy = ca::generate_ca_hierarchy("view", &IKM).unwrap();
+    let network = InMemoryRaftRouter::new();
+    let mut nodes = Vec::new();
+    for id in 1..=2u64 {
+        let node = Arc::new(
+            CouncilNode::new(
+                id,
+                CouncilConfig {
+                    heartbeat_interval_ms: 50,
+                    election_timeout_min_ms: 150,
+                    election_timeout_max_ms: 300,
+                    ..Default::default()
+                },
+                InMemoryRaftNetworkFactory::new(id, network.clone()),
+                MemLogStore::new(),
+                CouncilStateMachine::new(),
+                Some(IKM),
+            )
+            .await
+            .unwrap(),
+        );
+        network.register(id, &node).await;
+        nodes.push(node);
+    }
+    let (leader, former) = (Arc::clone(&nodes[0]), Arc::clone(&nodes[1]));
+    leader
+        .initialize(BTreeMap::from([(
+            1,
+            CouncilNodeInfo::new("127.0.0.1:9000".parse().unwrap(), "leader"),
+        )]))
+        .await
+        .unwrap();
+    crate::cluster_support::wait_until_leading(&leader).await;
+    leader
+        .write(RaftRequest::SecurityStateInit(Box::new(SecurityState {
+            certificate_authorities: vec![
+                hierarchy.root.ca.clone(),
+                hierarchy.node.ca.clone(),
+                hierarchy.ingress.ca.clone(),
+            ],
+            api_tokens: vec![token("ops"), token("ci")],
+            next_serial: 100,
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+    leader
+        .add_learner(
+            2,
+            CouncilNodeInfo::new("127.0.0.1:9001".parse().unwrap(), "node-8"),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while names(&former.api_tokens().await) != ["ops", "ci"] {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the member never caught up"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // It goes away, loses its seat, and a token is revoked.
+    network.partition(1, 2).await;
+    leader.remove_learner(2).await.unwrap();
+    leader
+        .write(RaftRequest::RevokeApiToken {
+            name: "ci".into(),
+            now_unix_ms: 0,
+        })
+        .await
+        .unwrap();
+    network.heal().await;
+
+    // It's back, and does what the security refresh does on every tick.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, view) = get_view(
+            router(Arc::clone(&leader), Some(peer(&hierarchy, 10))),
+            Some("internal-token"),
+        )
+        .await;
+        former.adopt_leader_security_view(view.unwrap()).await;
+        let tokens = former.api_tokens().await;
+        if names(&tokens) == ["ops"] {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a revoked token still works on a node that lost its seat: {:?}",
+            names(&tokens)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    leader.shutdown().await.unwrap();
+    former.shutdown().await.unwrap();
+}
+
 /// #2538: a node with no Raft seat enforces a token's `[permission]` block as
 /// a voter does. Its replica holds no permissions, so the block has to come
 /// with the leader's view; without it, a token narrowed to `ns-a` deployed
