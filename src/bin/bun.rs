@@ -2468,7 +2468,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             gossip_address: m.address,
                             state: m.state,
                             incarnation: m.incarnation,
-                            labels: m.labels.clone(),
+                            labels: m.labels.heard().cloned().unwrap_or_default(),
                         })
                         .collect()
                 };

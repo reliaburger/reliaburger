@@ -21,7 +21,8 @@ fn node(name: &str, cpu: u64, labels: &[(&str, &str)]) -> SchedulerNodeState {
         labels: labels
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect(),
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into(),
         ready: true,
         cordoned: false,
         capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),

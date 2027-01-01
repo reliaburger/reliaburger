@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use tokio::sync::watch;
 
-use crate::meat::NodeId;
+use crate::meat::{NodeId, NodeLabels};
 
 use super::MustardError;
 use super::config::GossipConfig;
@@ -452,7 +452,13 @@ impl<T: MustardTransport> MustardNode<T> {
     pub fn new(node_id: NodeId, address: SocketAddr, config: GossipConfig, transport: T) -> Self {
         let mut membership = MembershipTable::new();
         // Register ourselves
-        membership.add_node(node_id.clone(), address, 1, BTreeMap::new(), Instant::now());
+        membership.add_node(
+            node_id.clone(),
+            address,
+            1,
+            NodeLabels::Unheard,
+            Instant::now(),
+        );
         let stats = super::stats::GossipStats::default();
 
         Self {
@@ -1060,7 +1066,7 @@ impl<T: MustardTransport> MustardNode<T> {
     /// Add a seed node to bootstrap cluster discovery.
     pub fn add_seed(&mut self, node_id: NodeId, address: SocketAddr) {
         self.membership
-            .add_node(node_id, address, 1, BTreeMap::new(), Instant::now());
+            .add_node(node_id, address, 1, NodeLabels::Unheard, Instant::now());
     }
 
     /// Announce graceful departure from the cluster.
@@ -1496,7 +1502,7 @@ impl<T: MustardTransport> MustardNode<T> {
             message.sender.clone(),
             from,
             message.incarnation,
-            BTreeMap::new(),
+            NodeLabels::Unheard,
             now,
         );
 
@@ -2754,7 +2760,15 @@ mod tests {
             &BTreeMap::from([("zone".to_string(), "b".to_string())]),
         );
         node.publish_membership();
-        assert_eq!(n2(&rx).labels.get("zone").map(String::as_str), Some("b"));
+        assert_eq!(
+            n2(&rx)
+                .labels
+                .heard()
+                .unwrap()
+                .get("zone")
+                .map(String::as_str),
+            Some("b")
+        );
 
         roles_tx.send_replace(super::super::membership::CouncilRoles {
             council: [NodeId::new("n2")].into(),
@@ -4869,7 +4883,12 @@ mod tests {
             .get(&NodeId::new("n2"))
             .expect("n1 should know n2");
         assert_eq!(
-            member.labels.get("zone").map(String::as_str),
+            member
+                .labels
+                .heard()
+                .unwrap()
+                .get("zone")
+                .map(String::as_str),
             Some("us-east"),
             "n1 must learn n2's advertised zone label from gossip"
         );
@@ -4883,6 +4902,29 @@ mod tests {
                 .map(String::as_str),
             Some("us-east")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_without_labels_says_so() {
+        // #3454: every datagram a node sends says what labels it has, none
+        // included, so an app that requires one doesn't wait for a node
+        // without labels for ever.
+        let net = InMemoryNetwork::new();
+        let t1 = net.register(addr(1)).await;
+        let t2 = net.register(addr(2)).await;
+        let mut node1 = MustardNode::new(NodeId::new("n1"), addr(1), fast_config(), t1);
+        let mut node2 = MustardNode::new(NodeId::new("n2"), addr(2), fast_config(), t2);
+        node2.set_advertised_endpoints(9117, 9445, BTreeMap::new());
+        node1.add_seed(NodeId::new("n2"), addr(2));
+        let labels = |node: &MustardNode<_>| {
+            let n2 = node.membership.get(&NodeId::new("n2"));
+            n2.expect("n1 should know n2").labels.clone()
+        };
+        assert_eq!(labels(&node1), NodeLabels::Unheard);
+
+        probe_answered_by(&mut node1, answer(&mut node2)).await;
+
+        assert_eq!(labels(&node1), NodeLabels::Heard(BTreeMap::new()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -4923,7 +4965,7 @@ mod tests {
             .find(|member| member.node_id == NodeId::new("n2"))
             .expect("n2 published");
         assert_eq!(
-            n2.labels.get("zone").map(String::as_str),
+            n2.labels.heard().unwrap().get("zone").map(String::as_str),
             Some("us-west"),
             "the snapshot kept n2's old labels"
         );
@@ -6183,7 +6225,10 @@ mod tests {
         }
         let me = node.membership.get(&NodeId::new("n1")).unwrap();
         assert_eq!(me.address, addr(1), "our own address moved");
-        assert!(me.labels.is_empty(), "our own labels were rolled back");
+        assert!(
+            me.labels.heard().is_none_or(BTreeMap::is_empty),
+            "our own labels were rolled back"
+        );
         assert!(!node.directory().disk_pressured.contains(&NodeId::new("n1")));
         assert!(reflector.try_recv().is_none(), "we answered our own ping");
     }

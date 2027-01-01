@@ -13469,7 +13469,7 @@ mod tests {
             node_id: crate::meat::NodeId::new("worker"),
             allocatable: crate::meat::Resources::new(8000, 8 << 30, 0),
             allocated: crate::meat::Resources::default(),
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),

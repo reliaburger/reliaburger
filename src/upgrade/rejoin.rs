@@ -288,7 +288,7 @@ mod tests {
                 NodeId::new(*name),
                 std::net::SocketAddr::from(([127, 0, 0, 1], port)),
                 1,
-                Default::default(),
+                std::collections::BTreeMap::new(),
                 std::time::Instant::now(),
             );
         }
@@ -319,7 +319,7 @@ mod tests {
                 NodeId::new(name),
                 std::net::SocketAddr::from(([127, 0, 0, 1], port)),
                 1,
-                Default::default(),
+                std::collections::BTreeMap::new(),
                 std::time::Instant::now(),
             );
         }
@@ -338,7 +338,7 @@ mod tests {
                 NodeId::new(name),
                 std::net::SocketAddr::from(([127, 0, 0, 1], port)),
                 1,
-                Default::default(),
+                std::collections::BTreeMap::new(),
                 std::time::Instant::now(),
             );
         }

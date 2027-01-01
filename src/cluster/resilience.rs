@@ -959,7 +959,7 @@ fn spread_verdict(
     let value_of = |node: &str| {
         cache
             .get_node(&NodeId::new(node))
-            .and_then(|state| state.labels.get(label))
+            .and_then(|state| state.labels.heard()?.get(label))
             .cloned()
     };
     let unlabelled: Vec<&str> = nodes
@@ -1002,7 +1002,9 @@ fn spread_verdict(
         .map(|value| {
             let mut members: Vec<String> = cache
                 .nodes()
-                .filter(|node| node.labels.get(label) == Some(value))
+                .filter(|node| {
+                    node.labels.heard().and_then(|labels| labels.get(label)) == Some(value)
+                })
                 .map(|node| node.node_id.0.clone())
                 .collect();
             members.sort();

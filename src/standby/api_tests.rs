@@ -528,7 +528,7 @@ fn member(
         incarnation: 1,
         is_council: false,
         is_leader: false,
-        labels: Default::default(),
+        labels: std::collections::BTreeMap::new().into(),
         first_seen: std::time::Instant::now(),
         resources: None,
     }

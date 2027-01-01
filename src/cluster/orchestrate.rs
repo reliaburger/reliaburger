@@ -24,6 +24,7 @@ use crate::config::app::AppSpec;
 use crate::config::{Config, Replicas};
 use crate::council::node::CouncilNode;
 use crate::council::types::{CouncilNodeInfo, CouncilResponse, RaftRequest};
+use crate::meat::LabelMatch;
 use crate::meat::cluster_state::{ClusterStateCache, SchedulerNodeState};
 use crate::meat::types::{NodeId, Resources};
 use crate::mustard::membership::MembershipSnapshot;
@@ -2982,6 +2983,10 @@ enum HomeWait {
     /// gossip. That's usually a restart or a reboot, with the data still on
     /// its disk (#423). Only decommissioning it says the data is gone.
     Away,
+    /// The node is back in the cluster but hasn't said what its labels are,
+    /// and the app requires one. Gossip relays that a node is alive before
+    /// the node's own first datagram brings its labels (#3454).
+    LabelsUnheard,
     /// The node is alive but this leader has no fresh report from it: a new
     /// leader, or a report worker that stalled long enough to go stale.
     Unreported,
@@ -2999,6 +3004,9 @@ impl std::fmt::Display for HomeWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             HomeWait::Away => "it is out of the cluster; decommission it to move the app",
+            HomeWait::LabelsUnheard => {
+                "it is back, but hasn't said yet whether it has the labels the app requires"
+            }
             HomeWait::Unreported => "it hasn't reported fresh state",
             HomeWait::NotReady => "it isn't ready",
             HomeWait::Cordoned => "it is cordoned",
@@ -3026,8 +3034,9 @@ impl VolumeHome<'_> {
     /// writes off its volumes, or by changing the app's required labels so
     /// the node no longer matches. Anything else makes the app wait, because
     /// its data is still there: the node being out of the cluster (a bun
-    /// restart announces Left, a reboot goes Suspect then Dead, #423), a
-    /// stale or missing report, not ready, cordoned, or full.
+    /// restart announces Left, a reboot goes Suspect then Dead, #423), its
+    /// labels not heard yet (#3454), a stale or missing report, not ready,
+    /// cordoned, or full.
     fn reserve(
         self,
         app_id: &crate::meat::types::AppId,
@@ -3064,8 +3073,10 @@ impl VolumeHome<'_> {
             let Some(node) = self.cache.get_node(node_id) else {
                 return wait(HomeWait::Unreported);
             };
-            if !node.matches_labels(&required) {
-                continue;
+            match node.labels.compare(&required) {
+                LabelMatch::Matches => {}
+                LabelMatch::Differs => continue,
+                LabelMatch::Unknown => return wait(HomeWait::LabelsUnheard),
             }
             if self.unheard.contains(node_id) {
                 return wait(HomeWait::Unreported);
@@ -3168,7 +3179,8 @@ impl Liveness<'_> {
     /// Whether a committed placement stays on its node this pass.
     ///
     /// A changed hard selector is the one spec change that moves a replica,
-    /// volume or not: the operator asked for other nodes. Otherwise a
+    /// volume or not: the operator asked for other nodes. Labels this leader
+    /// hasn't heard yet say nothing about that (#3454). Otherwise a
     /// managed-volume app stays on its home whatever its node is doing
     /// (#423), even when its new request no longer fits there, and a
     /// host-path app stays on a node an OS rollout is updating (#2120). Any other
@@ -3192,7 +3204,7 @@ impl Liveness<'_> {
             .unwrap_or_default();
         if cache
             .get_node(&placement.node_id)
-            .is_some_and(|node| !node.matches_labels(&required))
+            .is_some_and(|node| node.labels.compare(&required) == LabelMatch::Differs)
         {
             return false;
         }
@@ -10252,7 +10264,7 @@ image = "web:v1"
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             first_seen: Instant::now(),
             resources: None,
         }
@@ -11727,7 +11739,7 @@ image = "web:v1"
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -13528,6 +13540,217 @@ image = "web:v1"
 
         assert_eq!(decisions.len(), 1, "{decisions:?}");
         assert_eq!(nodes_of(&decisions[0]), ["busy"]);
+    }
+
+    /// What the leader `busy` sees when `home` is a member it has only heard
+    /// about: another node's gossip says `home` is alive, and no datagram of
+    /// `home`'s own, which carries its labels, has arrived. The leader has
+    /// `home`'s fresh report. That's a node back after gossip reaped it, and
+    /// it's every node to a leader whose own Bun has just restarted (#3454).
+    /// Both nodes carry `disk=ssd`.
+    async fn home_is_back_before_its_labels() -> (
+        Vec<MembershipSnapshot>,
+        AggregatedState,
+        crate::mustard::protocol::MustardNode<crate::mustard::transport::InMemoryTransport>,
+    ) {
+        use crate::mustard::message::{GossipMessage, GossipPayload, MembershipUpdate};
+
+        let address = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let net = crate::mustard::transport::InMemoryNetwork::new();
+        let mut leader = crate::mustard::protocol::MustardNode::new(
+            NodeId::new("busy"),
+            address(1),
+            crate::mustard::config::GossipConfig::default(),
+            net.register(address(1)).await,
+        );
+        leader.set_advertised_endpoints(9117, 9445, ssd());
+        let relayed = GossipMessage::new(
+            NodeId::new("relay"),
+            1,
+            GossipPayload::Ping {
+                updates: vec![MembershipUpdate {
+                    node_id: NodeId::new("home"),
+                    address: address(2),
+                    state: NodeState::Alive,
+                    incarnation: 7,
+                }],
+            },
+        );
+        assert!(leader.handle_message(address(3), relayed).await);
+
+        let mut reports = AggregatedState::default();
+        for name in ["busy", "home"] {
+            let node = NodeId::new(name);
+            reports.reports.insert(node.clone(), report(4000, 0));
+            reports
+                .readiness
+                .insert(node.clone(), readiness(name, true));
+            reports.capabilities.insert(
+                node.clone(),
+                crate::reporting::types::NodeCapabilityReport {
+                    node_id: node.clone(),
+                    capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
+                    egress_enforcement: Vec::new(),
+                    egress_degraded: false,
+                    egress_affected_workloads: Vec::new(),
+                },
+            );
+            reports
+                .receive_deadlines
+                .insert(node, tokio::time::Instant::now() + Duration::from_secs(30));
+        }
+        let members = leader.membership.snapshot();
+        assert!(members.iter().any(|m| m.node_id.0 == "home"), "{members:?}");
+        (members, reports, leader)
+    }
+
+    fn ssd() -> BTreeMap<String, String> {
+        BTreeMap::from([("disk".to_string(), "ssd".to_string())])
+    }
+
+    /// `home`'s own first datagram, which says what labels it has.
+    fn from_home(labels: BTreeMap<String, String>) -> crate::mustard::message::GossipMessage {
+        use crate::mustard::message::{DirectoryExtension, GossipMessage, GossipPayload};
+
+        let address = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut message = GossipMessage::new(
+            NodeId::new("home"),
+            7,
+            GossipPayload::Ping { updates: vec![] },
+        );
+        message.extension = Some(DirectoryExtension {
+            node_id: NodeId::new("home"),
+            api_address: address(9127),
+            reporting_address: address(9455),
+            leader: None,
+            leader_age_ms: 0,
+            labels,
+            disk_pressured: false,
+            recovery_epoch: None,
+            recovery_id: None,
+            jobs: None,
+            hmac: [0u8; 32],
+        });
+        message
+    }
+
+    fn requiring_ssd(mut spec: AppSpec) -> AppSpec {
+        spec.placement = Some(toml::from_str(r#"required = ["disk=ssd"]"#).unwrap());
+        spec
+    }
+
+    fn pass_over(
+        members: &[MembershipSnapshot],
+        reports: &AggregatedState,
+        desired: &DesiredState,
+    ) -> Vec<crate::meat::types::SchedulingDecision> {
+        let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
+        plan_scheduling_pass(
+            &mut build_cluster_cache(members, reports),
+            desired,
+            &alive,
+            &mut QuotaLedger::default(),
+        )
+    }
+
+    /// #3454: a volume app's node came back, and the leader's pass ran
+    /// before the node's labels arrived. It took "not heard yet" for "no
+    /// longer has the required label" and placed the app on the other
+    /// labelled node, on a new, empty volume.
+    #[tokio::test]
+    async fn a_placed_volume_app_stays_while_its_nodes_labels_are_unheard() {
+        let (members, reports, mut leader) = home_is_back_before_its_labels().await;
+        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+        desired
+            .scheduling
+            .insert(AppId::new("db", "default"), placed_on(&["home"]));
+
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        // Once the node has said it carries the label, nothing moves either.
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+        leader.handle_message(address, from_home(ssd())).await;
+        let members = leader.membership.snapshot();
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// The same gap for an app with no placement left (#3454): it waits,
+    /// then goes back to its data.
+    #[tokio::test]
+    async fn a_returning_volume_app_waits_for_its_nodes_labels() {
+        let (members, reports, mut leader) = home_is_back_before_its_labels().await;
+        let (desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+        leader.handle_message(address, from_home(ssd())).await;
+        let members = leader.membership.snapshot();
+        let decisions = pass_over(&members, &reports, &desired);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["home"]);
+    }
+
+    /// A node that says it has no labels is heard, not unknown: an app that
+    /// requires one doesn't wait for it for ever.
+    #[tokio::test]
+    async fn a_node_that_says_it_has_no_labels_is_known_to_have_none() {
+        let (_, reports, mut leader) = home_is_back_before_its_labels().await;
+        let (desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+        leader
+            .handle_message(address, from_home(BTreeMap::new()))
+            .await;
+        let members = leader.membership.snapshot();
+        let decisions = pass_over(&members, &reports, &desired);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["busy"]);
+    }
+
+    /// An ordinary app and a daemon set keep their copy on a node whose
+    /// labels haven't been heard (#3454): stopping a healthy one for a late
+    /// datagram helps nobody.
+    #[tokio::test]
+    async fn nothing_is_stopped_on_a_node_whose_labels_are_unheard() {
+        let (members, reports, _) = home_is_back_before_its_labels().await;
+        let mut daemon = requiring_ssd(app_spec(100, 1));
+        daemon.replicas = Replicas::DaemonSet;
+        for (name, spec, nodes) in [
+            ("web", requiring_ssd(app_spec(100, 1)), vec!["home"]),
+            ("agent", daemon, vec!["busy", "home"]),
+        ] {
+            let app = AppId::new(name, "default");
+            let mut desired = DesiredState::default();
+            desired.apps.insert(app.clone(), spec);
+            desired.scheduling.insert(app, placed_on(&nodes));
+            let decisions = pass_over(&members, &reports, &desired);
+            assert!(decisions.is_empty(), "{name}: {decisions:?}");
+        }
+    }
+
+    /// A new replica isn't placed on a node whose labels are unheard when
+    /// it requires one, and is when it requires none.
+    #[tokio::test]
+    async fn a_new_app_avoids_a_node_with_unheard_labels_only_if_it_requires_one() {
+        let (members, mut reports, _) = home_is_back_before_its_labels().await;
+        // `busy` has no room, so `home` is the only choice.
+        reports
+            .reports
+            .insert(NodeId::new("busy"), report(4000, 4000));
+        for (spec, expected) in [(requiring_ssd(app_spec(100, 1)), 0), (app_spec(100, 1), 1)] {
+            let mut desired = DesiredState::default();
+            desired.apps.insert(AppId::new("web", "default"), spec);
+            let placed: Vec<String> = pass_over(&members, &reports, &desired)
+                .iter()
+                .flat_map(|decision| &decision.placements)
+                .map(|placement| placement.node_id.0.clone())
+                .collect();
+            assert_eq!(placed, vec!["home".to_string(); expected]);
+        }
     }
 
     /// #211 made `relish stop` keep the spec; the app's ingress route must
@@ -17046,7 +17269,7 @@ mod audit_stale_endpoints {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: Instant::now(),
             resources: None,
         }];
@@ -17126,7 +17349,7 @@ mod audit_stale_endpoints {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: Instant::now(),
             resources: None,
         };
@@ -17175,7 +17398,7 @@ mod audit_pending_reservations {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -17237,7 +17460,7 @@ mod audit_daemon_self_reservation {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -17315,7 +17538,7 @@ mod reconstructed_daemon_reservations {
             node_id: NodeId::new(name),
             allocatable: Resources::new(1000, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -17401,7 +17624,7 @@ mod audit_placement_revalidation {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -17537,7 +17760,7 @@ mod revalidation_in_place {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels: BTreeMap::from([("zone".to_string(), zone.to_string())]),
+            labels: BTreeMap::from([("zone".to_string(), zone.to_string())]).into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -17656,7 +17879,7 @@ mod revalidation_in_place {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         };
@@ -17912,7 +18135,7 @@ mod scheduler_policy {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),

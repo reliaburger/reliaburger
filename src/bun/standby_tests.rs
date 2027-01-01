@@ -57,7 +57,7 @@ fn member(name: &str) -> MembershipSnapshot {
         incarnation: 1,
         is_council: false,
         is_leader: false,
-        labels: BTreeMap::new(),
+        labels: BTreeMap::new().into(),
         first_seen: Instant::now(),
         resources: None,
     }
@@ -244,4 +244,59 @@ async fn a_new_leader_without_capability_reports_keeps_the_standby() {
     )
     .await;
     assert_eq!(council.desired_state().await.standbys, before);
+}
+
+/// #3454: the standby's node came back (or this leader's own Bun just
+/// restarted), and the leader has its reports but hasn't heard its labels.
+/// That isn't "no longer carries the app's required labels": the standby
+/// stays, or a good copy would be dropped for a full send elsewhere.
+#[tokio::test]
+async fn a_standby_stays_on_a_node_whose_labels_are_unheard() {
+    use crate::mustard::membership::MembershipTable;
+    use crate::mustard::message::MembershipUpdate;
+
+    let council = council_with_db_on("a").await;
+    let app = AppId::new("db", "default");
+    let mut spec = council.desired_state().await.apps[&app].clone();
+    spec.placement = Some(toml::from_str("required = ['disk=ssd']").unwrap());
+    council
+        .write(RaftRequest::AppSpec {
+            app_id: app,
+            spec: Box::new(spec),
+        })
+        .await
+        .unwrap();
+    let ssd = BTreeMap::from([("disk".to_string(), "ssd".to_string())]);
+    let mut table = MembershipTable::new();
+    let hear_of = |table: &mut MembershipTable, name: &str, incarnation| {
+        table.apply_update(
+            &MembershipUpdate {
+                node_id: NodeId::new(name),
+                address: "127.0.0.1:1".parse().unwrap(),
+                state: NodeState::Alive,
+                incarnation,
+            },
+            Instant::now(),
+        );
+    };
+    for name in ["a", "b", "c"] {
+        hear_of(&mut table, name, 1);
+        table.set_labels(&NodeId::new(name), &ssd);
+    }
+    let reports = reports(&["a", "b", "c"], &[("a", true), ("b", true), ("c", true)]);
+    let mut memory = LeaderMemory::default();
+    leader_round(&council, &table.snapshot(), &reports, &mut memory).await;
+    assert_eq!(standby_node(&council).await, Some(NodeId::new("b")));
+    let before = council.desired_state().await.standbys;
+
+    table.declare_dead(&NodeId::new("b"));
+    table.reap_dead();
+    hear_of(&mut table, "b", 2);
+    leader_round(&council, &table.snapshot(), &reports, &mut memory).await;
+    assert_eq!(council.desired_state().await.standbys, before);
+
+    // Once it says it has no such label, the standby does go elsewhere.
+    table.set_labels(&NodeId::new("b"), &BTreeMap::new());
+    leader_round(&council, &table.snapshot(), &reports, &mut memory).await;
+    assert_eq!(standby_node(&council).await, Some(NodeId::new("c")));
 }
