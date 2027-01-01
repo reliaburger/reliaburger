@@ -2561,7 +2561,15 @@ impl StateMachineInner {
                         batch_id,
                     }) => return Some(CouncilResponse::TaskArrayRegistered { batch_id }),
                     Ok(crate::meat::task_array_store::TaskArrayApplied::Ticked { refused }) => {
-                        return Some(CouncilResponse::TaskArrayTicked { refused });
+                        return Some(CouncilResponse::TaskArrayTicked {
+                            refused: refused
+                                .into_iter()
+                                .map(|(batch_id, reason)| super::types::RefusedTaskArrayWrite {
+                                    batch_id,
+                                    reason,
+                                })
+                                .collect(),
+                        });
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -13208,7 +13216,7 @@ mod tests {
             panic!("expected a tick, got {:?}", responses[1]);
         };
         assert_eq!(refused.len(), 1);
-        assert_eq!(refused[0].0, 9);
+        assert_eq!(refused[0].batch_id, 9);
         let state = sm.desired_state().await;
         assert_eq!(state.task_arrays.get(1).unwrap().state.summary().held, 4);
     }

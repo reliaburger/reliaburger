@@ -935,7 +935,7 @@ pub enum CouncilResponse {
     TaskArrayRegistered { batch_id: u64 },
     /// A leader tick's task-array writes applied; these were refused, by
     /// array id, with the reason.
-    TaskArrayTicked { refused: Vec<(u64, String)> },
+    TaskArrayTicked { refused: Vec<RefusedTaskArrayWrite> },
     /// A `PolicyFenced` write was evaluated against an older policy set:
     /// the policies are now at `current`. Nothing applied; the leader
     /// evaluates the app again and retries (#1117).
@@ -951,6 +951,17 @@ pub enum CouncilResponse {
     AgentLease(Box<crate::proposal::lease::LeaseOutcome>),
     /// What a proposal entry did, or why it changed nothing (#1682).
     Proposal(Box<crate::proposal::ProposalOutcome>),
+}
+
+/// One write of a task-array tick that the state machine refused, in
+/// [`CouncilResponse::TaskArrayTicked`]. Like the response that carries it,
+/// it doesn't deny unknown fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefusedTaskArrayWrite {
+    /// The array the write was for.
+    pub batch_id: u64,
+    /// Why it was refused.
+    pub reason: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -2609,6 +2620,16 @@ mod tests {
             serde_json::to_value(&state).unwrap()["autoscale_overrides"],
             overrides
         );
+    }
+
+    /// A tick's answer names each refused write's array and reason.
+    #[test]
+    fn a_task_array_tick_names_what_it_refused() {
+        let answer = serde_json::json!({"TaskArrayTicked": {"refused": [
+            {"batch_id": 7, "reason": "unknown array"},
+        ]}});
+        let response: CouncilResponse = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&response).unwrap(), answer);
     }
 
     /// Helper to create a minimal AppSpec for tests.

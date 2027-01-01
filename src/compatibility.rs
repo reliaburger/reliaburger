@@ -827,6 +827,9 @@ pub struct Compatibility {
 /// reason}` objects, with the app as an `AppId` and the autoscaler's
 /// reason kept, where it was a list of `["namespace/name", replicas]`
 /// pairs (state).
+/// `CouncilResponse::TaskArrayTicked::refused` is a list of `{batch_id,
+/// reason}` objects, where it was a list of pairs: the answer a follower
+/// forwards from the leader (protocol).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
