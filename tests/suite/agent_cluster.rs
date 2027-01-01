@@ -714,6 +714,140 @@ async fn an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_
     );
 }
 
+/// A live member as the leader's gossip shows it, with no labels.
+fn live_member(node: &NodeId, port: u16) -> MembershipSnapshot {
+    MembershipSnapshot {
+        node_id: node.clone(),
+        address: addr(port),
+        state: NodeState::Alive,
+        incarnation: 1,
+        is_council: false,
+        is_leader: false,
+        labels: BTreeMap::new().into(),
+        first_seen: std::time::Instant::now(),
+        resources: None,
+    }
+}
+
+/// #3374 makes the leader act on a new spec at once. A leader that has just
+/// taken over still waits for the nodes it knows (the learning period):
+/// placed early, all of the app would land on the nodes that had reported.
+#[tokio::test]
+async fn a_new_leader_places_nothing_early_while_a_node_it_knows_has_not_reported() {
+    let council = lone_leader(9449).await;
+    let mut metrics = council.metrics();
+    let (heard, silent) = (NodeId::new("heard"), NodeId::new("silent"));
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    report_ready(&mut reports, &heard, 4000);
+    let (_members, membership_rx) =
+        watch::channel(vec![live_member(&heard, 7001), live_member(&silent, 7002)]);
+    let (reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    lead_with_reports(&council, membership_rx, reports_rx, &shutdown);
+
+    let router = crate::rollout_failed::api_router(&council);
+    let web = reliaburger::meat::AppId::new("web", "default");
+    crate::rollout_failed::apply(&router, "[app.web]\nimage = 'example:v1'\nreplicas = 2\n").await;
+    // Longer than the wake and the tick take, and far shorter than the
+    // learning period's own 15 s limit.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let early = placed_on(&council, &web).await;
+
+    reports.send_modify(|state| {
+        report_ready(state, &silent, 4000);
+        state.news += 1;
+    });
+    let placed = tokio::time::timeout(Duration::from_secs(30), async {
+        while placed_on(&council, &web).await.is_empty() {
+            metrics.changed().await.unwrap();
+        }
+        placed_on(&council, &web).await
+    })
+    .await;
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    assert!(early.is_empty(), "placed before silent reported: {early:?}");
+    let mut placed = placed.expect("web was never placed");
+    placed.sort();
+    assert_eq!(placed, ["heard", "silent"]);
+}
+
+/// What the manual says to do with an app applied before the other nodes
+/// joined: all of it stays on the first node, and scaling it down to one
+/// and back up spreads it.
+#[tokio::test]
+async fn scaling_down_and_up_spreads_an_app_that_landed_on_one_node() {
+    use tower::ServiceExt;
+
+    let council = lone_leader(9450).await;
+    let mut metrics = council.metrics();
+    let nodes = ["first", "second", "third"].map(NodeId::new);
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    report_ready(&mut reports, &nodes[0], 4000);
+    let (members, membership_rx) = watch::channel(vec![live_member(&nodes[0], 7001)]);
+    let (reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    lead_with_reports(&council, membership_rx, reports_rx, &shutdown);
+
+    let router = crate::rollout_failed::api_router(&council);
+    let web = reliaburger::meat::AppId::new("web", "default");
+    let spread = tokio::time::timeout(Duration::from_secs(60), async {
+        crate::rollout_failed::apply(&router, "[app.web]\nimage = 'example:v1'\nreplicas = 3\n")
+            .await;
+        while placed_on(&council, &web).await.len() != 3 {
+            metrics.changed().await.unwrap();
+        }
+        assert_eq!(placed_on(&council, &web).await, ["first"; 3]);
+
+        // The others join and report: nothing moves by itself.
+        members.send_replace(
+            (7001..)
+                .zip(&nodes)
+                .map(|(port, node)| live_member(node, port))
+                .collect(),
+        );
+        reports.send_modify(|state| {
+            report_ready(state, &nodes[1], 4000);
+            report_ready(state, &nodes[2], 4000);
+            state.news += 1;
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(placed_on(&council, &web).await, ["first"; 3]);
+
+        for replicas in [1, 3] {
+            let request = axum::http::Request::post("/v1/scale/web/default")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(format!(
+                    "{{\"replicas\":{replicas}}}"
+                )))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+            while placed_on(&council, &web).await.len() != replicas {
+                metrics.changed().await.unwrap();
+            }
+        }
+        let mut spread = placed_on(&council, &web).await;
+        spread.sort();
+        spread
+    })
+    .await;
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    assert_eq!(
+        spread.expect("web never reached its count"),
+        ["first", "second", "third"]
+    );
+}
+
 /// The leader's tick publishes the endpoint catalogue before it plans. The
 /// pass must be planned from state read after that write: planned from the
 /// state read before it, the council refuses it ("admission revision

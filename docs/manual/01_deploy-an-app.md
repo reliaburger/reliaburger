@@ -120,6 +120,19 @@ workloads. Neither strategy puts two replicas of one app on a node while
 another eligible node runs fewer, and changing it doesn't move replicas that
 are already running. Until 0.3.6 every app packed.
 
+The leader places an app as soon as you apply it, and only on nodes that have
+reported to it. Apply one in the first seconds after a cluster forms and all
+its replicas can land on the first node, where they stay after the others join.
+So wait until `relish nodes` shows every node before the first apply.
+`relish inspect web` shows which node each replica is on. If they're all on one,
+scale the app down to one and up again (for an app without a volume):
+
+```sh
+relish scale web --replicas 1
+relish inspect web                # wait until one replica is left
+relish scale web --replicas 3     # the new ones go to the other nodes
+```
+
 CPU follows Kubernetes: a bare number is cores (`cpu = "2"`, `cpu = "0.5-2"`)
 and the `m` suffix is millicores (`"250m"` is a quarter of a core). Memory takes
 `Ki`/`Mi`/`Gi`/`Ti`, and a bare number is bytes. A single value sets the request

@@ -2652,6 +2652,8 @@ Our tests for all this were green while the thing didn't work. They wrote an app
 
 ### What's left
 
+Being quick also took away some luck we didn't know we had. One of our tests applied an app with three replicas as soon as a leader was elected, before the other two nodes had joined. The old tick was usually slow enough to let them in. The new leader wasn't: it put all three replicas on the only node it knew, itself. Is that wrong? It's what the leader has always done with one node, and it can't wait for machines nobody has told it about. So we left it, made the test wait for its nodes, and put a warning in the manual. What mustn't happen is the same thing after an election in a cluster that's been running for months. There the new leader knows its nodes from gossip and holds off until they've reported, woken early or not, and `a_new_leader_places_nothing_early_while_a_node_it_knows_has_not_reported` keeps it that way.
+
 An edit still doesn't get faster by everything those waits used to cost, because they overlap. Get the report there early and have the leader act on it at once, and the edit waits for the node's next placement poll, which comes every two seconds too. The leader's tick and that poll had been running in step, so for a part of each edit we've only swapped one wait for the other. That poll is what an edit waits for most now.
 
 The stopwatch had something to learn too. It credits a stage to the last report before the leader acts. When the timer's own report happens to land just before a tick, that hides the early one that came well before it. So for the report's own delay we went back to the raw samples. Change what a tool measures, and it's worth checking that the tool still measures it.
