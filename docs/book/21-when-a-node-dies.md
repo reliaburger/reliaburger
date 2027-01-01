@@ -2915,7 +2915,17 @@ We changed it before 1.0
 ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)), and kept
 the `BTreeSet`: the struct derives `Ord`, which compares fields in the order
 they're declared, so the set still sorts by app, then node, and a snapshot
-lists the holds the same way on every replica. Doing this inside the state
+lists the holds the same way on every replica.
+
+There's a catch in that, and it's better seen now than found later. A set
+knows its members by the whole struct. `contains` and `remove` compare every
+field, because that's what the derived `Eq` and `Ord` do. Today the whole
+struct is the app and the node, so that's exactly the identity we want. The
+day a hold gains a `held_since`, it isn't. Two holds for one app and node,
+with different times, would both sit in the set, and a release that didn't
+know the time would remove neither. So the room to grow comes with a rule:
+once a hold has a third field, look it up by app and node, not by the whole
+value. Doing this inside the state
 machine, rather than as a later write from the leader, means every replica
 of the recovered council holds the same apps from the first entry on.
 

@@ -827,6 +827,13 @@ pub struct QuotaBlockedApp {
 /// and [`RaftRequest::VolumeHoldsReleased`] names the ones to end.
 ///
 /// The fields are in the order the set sorts by: app, then node.
+///
+/// The set knows a hold by the whole struct: `contains` and `remove`
+/// compare every field. Today that is the app and the node, which is the
+/// identity wanted. A hold that gains a field must be looked up and
+/// removed by app and node instead, or one app and node could be in the
+/// set twice, and a release that didn't know the new field's value would
+/// remove neither.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeHold {
