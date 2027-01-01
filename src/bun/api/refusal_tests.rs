@@ -57,6 +57,12 @@ const MARKER: &str = "p9-default-marker";
 /// The app in `default` named after the marker, and the one the seeded
 /// fault is on.
 const MARKER_APP: &str = "p9-default-marker-app";
+/// The node the catalogue says `api`'s service runs on, and the host of
+/// `api`'s ingress route. A service that isn't found is answered with the
+/// name that was asked for, so the marker is in where the service runs and
+/// not in what it is called.
+const MARKER_NODE: &str = "p9-default-marker-node";
+const MARKER_HOST: &str = "p9-default-marker.example";
 /// The neighbour's own app, in `default`. Nothing about it carries the
 /// marker, and no request in the matrix is about it.
 const OWN_APP: &str = "own";
@@ -262,11 +268,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         Scoped::NotTenantData(CLUSTER_FACTS),
     ),
     (Method::Get, "/ui/fragment/summary", Scoped::Filters),
-    (
-        Method::Get,
-        "/ui/fragment/alerts",
-        Scoped::NotSeeded("the harness runs no alert evaluator"),
-    ),
+    (Method::Get, "/ui/fragment/alerts", Scoped::Filters),
     (
         Method::Get,
         "/ui/fragment/app/{app}/{namespace}/instances",
@@ -379,15 +381,11 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (
         Method::Get,
         "/v1/addresses",
-        Scoped::NotSeeded("the harness has no failover address"),
+        Scoped::NotTenantData(ADDRESSES),
     ),
     (Method::Get, "/v1/resilience", Scoped::Refuses),
     (Method::Get, "/v1/moves", Scoped::NotSeeded("#3461")),
-    (
-        Method::Get,
-        "/v1/rehearsals",
-        Scoped::NotSeeded("a rehearsal needs a backup archive to restore from"),
-    ),
+    (Method::Get, "/v1/rehearsals", Scoped::Filters),
     (Method::Get, "/v1/gitops", Scoped::NotSeeded("#3461")),
     (
         Method::Get,
@@ -407,33 +405,17 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (
         Method::Get,
         "/v1/volumes",
-        Scoped::NotSeeded("the mock runtime keeps no volumes"),
+        Scoped::NotSeeded("the mock runtime makes no volumes; only runc does"),
     ),
     (Method::Get, "/v1/fault", Scoped::Filters),
     (
         Method::Get,
         "/v1/fault/attempts",
-        Scoped::NotSeeded("no fault attempt is recorded in the harness"),
+        Scoped::NotSeeded("an attempt is a job's task running, and the harness runs no task"),
     ),
-    (
-        Method::Get,
-        "/v1/resolve",
-        Scoped::NotSeeded(
-            "a service needs a port, and a port brings health checks that move the instance records the test compares",
-        ),
-    ),
-    (
-        Method::Get,
-        "/v1/resolve/{name}",
-        Scoped::NotSeeded(
-            "a service needs a port, and a port brings health checks that move the instance records the test compares",
-        ),
-    ),
-    (
-        Method::Get,
-        "/v1/routes",
-        Scoped::NotSeeded("no app in the harness has an ingress route"),
-    ),
+    (Method::Get, "/v1/resolve", Scoped::Filters),
+    (Method::Get, "/v1/resolve/{name}", Scoped::Filters),
+    (Method::Get, "/v1/routes", Scoped::Filters),
     (Method::Get, "/v1/metrics", Scoped::Refuses),
     (Method::Get, "/v1/metrics/summary", Scoped::Refuses),
     (Method::Get, "/v1/metrics/keys", Scoped::Refuses),
@@ -451,21 +433,13 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/metrics/app/{app}/{namespace}/chart",
         Scoped::Refuses,
     ),
-    (
-        Method::Get,
-        "/v1/alerts",
-        Scoped::NotSeeded("the harness runs no alert evaluator"),
-    ),
+    (Method::Get, "/v1/alerts", Scoped::Filters),
     (Method::Get, "/v1/logs/sql", Scoped::Refuses),
     (Method::Get, "/v1/deploys/active", Scoped::Filters),
     (Method::Get, "/v1/deploys/operations", Scoped::Filters),
     (Method::Get, "/v1/deploys/history/{app}", Scoped::Refuses),
     (Method::Get, "/v1/nodes/{node}/drain", Scoped::Refuses),
-    (
-        Method::Get,
-        "/v1/images",
-        Scoped::NotSeeded("the harness has no registry catalogue"),
-    ),
+    (Method::Get, "/v1/images", Scoped::Filters),
     (Method::Get, "/v1/batch/{id}", Scoped::Refuses),
     (Method::Get, "/v1/batch/summaries", Scoped::Filters),
     (Method::Get, "/v1/batch/{id}/results", Scoped::Refuses),
@@ -483,6 +457,8 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
 ];
 
 const CLUSTER_FACTS: &str = "the cluster's own facts, which belong to no tenant";
+const ADDRESSES: &str =
+    "a failover address is the cluster's: a name, a network and the node that holds it";
 const RELAYS: &str = "a relay: the node it forwards to answers, as the caller's own credential";
 const UPGRADE_FACTS: &str = "the cluster upgrade's versions and nodes, which belong to no tenant";
 
@@ -884,6 +860,7 @@ fn call_for(route: &Route, seeded: &Seeded) -> Call {
             "{name}",
             match route.path {
                 "/ui/node/{name}" => "node-1",
+                "/v1/resolve/{name}" => "api",
                 _ => "nightly",
             },
         )
@@ -1244,6 +1221,40 @@ impl Cluster {
             .await
             .unwrap();
         while progress.recv().await.is_some() {}
+        // What the leader tells every node about the rest of the cluster:
+        // `api` serves a port from another node, behind an ingress host.
+        let catalog = crate::onion::catalog::EndpointCatalog::rebuild([(
+            crate::onion::service_id::ServiceId::new(NAMESPACE, "api"),
+            8080,
+            vec![crate::onion::catalog::CatalogBackend {
+                execution: None,
+                node_id: MARKER_NODE.to_string(),
+                node_ip: "192.0.2.7".parse().unwrap(),
+                host_port: 30001,
+                healthy: true,
+            }],
+        )])
+        .unwrap();
+        let ingress: crate::config::app::IngressSpec =
+            toml::from_str(&format!("host = \"{MARKER_HOST}\"\ntls = \"disabled\"")).unwrap();
+        let (response, published) = oneshot::channel();
+        agent_tx
+            .send(AgentCommand::SyncClusterCatalog {
+                generation: 1,
+                catalog: Box::new(catalog),
+                ingress: vec![crate::cluster::orchestrate::IngressAssignment {
+                    name: "api".to_string(),
+                    namespace: NAMESPACE.to_string(),
+                    config: ingress,
+                }],
+                response,
+            })
+            .await
+            .unwrap();
+        published
+            .await
+            .unwrap()
+            .expect("the agent takes the catalogue");
         let agent_commands = Arc::new(AtomicU64::new(0));
         let (counted_tx, mut counted_rx) = mpsc::channel::<AgentCommand>(64);
         let (forward, counter, stopping) = (agent_tx.clone(), agent_commands.clone(), stop.clone());
@@ -1265,6 +1276,29 @@ impl Cluster {
             }
         });
 
+        // An alert firing on the marker app's own series. A rule fires on
+        // the second reading past its threshold.
+        let mut alerts =
+            crate::mayo::alert::AlertEvaluator::new(vec![crate::mayo::alert::AlertRule {
+                name: "p9_seeded_alert".to_string(),
+                metric_name: "p9_seeded_metric".to_string(),
+                threshold: 1.0,
+                operator: crate::mayo::alert::AlertOperator::GreaterThan,
+                for_duration: Duration::ZERO,
+                severity: crate::mayo::alert::AlertSeverity::Warning,
+                description: "seeded for promise 9".to_string(),
+            }]);
+        let reading = std::collections::HashMap::from([(
+            crate::mayo::types::MetricKey {
+                name: crate::mayo::types::MetricName::new("p9_seeded_metric"),
+                labels: BTreeMap::from([("app".to_string(), format!("{NAMESPACE}/{MARKER_APP}"))]),
+            },
+            2.0,
+        )]);
+        alerts.evaluate(&reading);
+        alerts.evaluate(&reading);
+        assert_eq!(alerts.firing_alerts().len(), 1, "the seeded alert fires");
+
         let logs = tempfile::tempdir().unwrap();
         let log_store = crate::ketchup::log_store::LogStore::new(logs.path().to_path_buf());
         let app = router_with_upgrade(
@@ -1275,7 +1309,7 @@ impl Cluster {
                 crate::bun::agent::DeployHistory::default(),
             ))),
             None,
-            None,
+            Some(Arc::new(RwLock::new(alerts))),
             Some(Arc::clone(&council)),
             Some(Arc::clone(&tokens)),
             Some(service_token.clone()),
@@ -1453,6 +1487,7 @@ impl Cluster {
             ..Seeded::nothing()
         };
         cluster.seed_deployment().await;
+        cluster.seed_image_and_address().await;
         // A policy the marker app breaks, so the policy audit has a tenant's
         // app to list, and a build that pushes to the marker app.
         for (name, spec) in crate::config::Config::parse(
@@ -1528,6 +1563,7 @@ impl Cluster {
             )
             .await;
         assert!(status.is_success(), "seeding a fault: {status} {body}");
+        cluster.seed_rehearsal(&deployer).await;
         let listed = cluster.faults().await;
         assert_eq!(listed.len(), 1, "one seeded fault: {listed:?}");
         cluster.seeded.fault = listed[0].to_string();
@@ -1580,6 +1616,108 @@ impl Cluster {
             .expect("node-1 holds the run's grant");
         self.seeded.run = runs[0].to_string();
         self.seeded.operation = operation;
+    }
+
+    /// An image pushed to the marker app's repository, and a failover
+    /// address.
+    async fn seed_image_and_address(&self) {
+        use crate::pickle::types::{Digest, ImageManifest, LayerDescriptor, ManifestCommit};
+        let commit = ManifestCommit {
+            observed_gc_generation: 0,
+            manifest: ImageManifest {
+                digest: Digest::from_sha256_hex(&"d".repeat(64)),
+                config: LayerDescriptor {
+                    digest: Digest::from_sha256_hex(&"c".repeat(64)),
+                    size: 100,
+                    media_type: "application/vnd.oci.image.config.v1+json".to_string(),
+                    platform: None,
+                },
+                layers: Vec::new(),
+                repository: format!("{NAMESPACE}/{MARKER_APP}"),
+                tags: std::collections::BTreeSet::new(),
+                total_size: 100,
+                pushed_at: SystemTime::UNIX_EPOCH,
+                pushed_by: 1,
+                signature: None,
+            },
+            tag: "v1".to_string(),
+            holder_nodes: std::collections::BTreeSet::from([1]),
+        };
+        self.write(
+            "an image",
+            crate::council::RaftRequest::ManifestCommit(commit),
+        )
+        .await;
+        let address = crate::address::AddressChange::Declare {
+            name: crate::address::AddressName::try_from("front".to_string())
+                .expect("a valid address name"),
+            spec: crate::address::AddressSpec {
+                network: crate::address::AddressNetwork {
+                    address: "192.0.2.80".parse().unwrap(),
+                    prefix: 24,
+                },
+                serves: crate::address::AddressPurpose::Ingress,
+            },
+        };
+        self.write(
+            "an address",
+            crate::council::RaftRequest::Address(Box::new(address)),
+        )
+        .await;
+    }
+
+    /// A rehearsal of the marker app's restore, still running, on a test
+    /// lease of its own. The record is written as the node that runs a
+    /// rehearsal writes it; no archive is read and no copy starts.
+    async fn seed_rehearsal(&self, owner: &Credential) {
+        let lease_id = self
+            .seed(
+                "/v1/test/leases",
+                owner,
+                serde_json::json!({"ttl_seconds": 60}),
+                "lease_id",
+            )
+            .await;
+        let lease = self.council.desired_state().await.test_leases[&lease_id].clone();
+        let record = crate::rehearsal::RehearsalRecord {
+            id: "0a0b0c0d".to_string(),
+            namespace: NAMESPACE.to_string(),
+            app: MARKER_APP.to_string(),
+            lease_id,
+            scratch_namespace: lease.namespace,
+            node: None,
+            requested_by: lease.owner_name,
+            owner_id: lease.owner_id,
+            lease_expires_at_unix_ms: lease.expires_at_unix_ms,
+            copy_digest: "0".repeat(64),
+            started_at_unix_ms: lease.issued_at_unix_ms,
+            finished_at_unix_ms: None,
+            from: "file:///nonexistent".to_string(),
+            archives: vec![crate::rehearsal::RehearsedArchive {
+                volume: "/data".to_string(),
+                manifest: format!("{NAMESPACE}/{MARKER_APP}/node-1/data/manifests/1.json"),
+                taken_at_unix_ms: 1,
+            }],
+            validation: crate::rehearsal::Validation::Health,
+            outcome: crate::rehearsal::Outcome::Running,
+            timings: Default::default(),
+            cleanup: crate::rehearsal::Cleanup::Pending,
+            untested: Vec::new(),
+        };
+        self.write(
+            "a rehearsal",
+            crate::council::RaftRequest::Rehearsal(Box::new(record)),
+        )
+        .await;
+    }
+
+    /// Write `request` to the council, which must not refuse it.
+    async fn write(&self, what: &str, request: crate::council::RaftRequest) {
+        let answer = self.council.write(request).await.unwrap();
+        assert!(
+            !matches!(answer, crate::council::CouncilResponse::Refused { .. }),
+            "seeding {what}: {answer:?}"
+        );
     }
 
     async fn run_ids(&self) -> Vec<u64> {
@@ -2063,7 +2201,6 @@ const CONTROL_STOPS: &[(Method, &str, u16, Stop)] = &[
         400,
         Stop::RequestIncomplete,
     ),
-    (Method::Post, "/v1/addresses/move", 409, Stop::NoSuchObject),
     (
         Method::Post,
         "/v1/addresses/{name}/delete",
@@ -2181,7 +2318,6 @@ const CONTROL_STOPS: &[(Method, &str, u16, Stop)] = &[
         409,
         Stop::StateForbidsIt,
     ),
-    (Method::Get, "/v1/resolve/{name}", 404, Stop::NoSuchObject),
     (
         Method::Get,
         "/v1/metrics/rollup/owned",

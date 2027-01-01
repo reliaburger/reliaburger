@@ -1281,7 +1281,9 @@ A read that answers a scoped token mustn't show it another tenant's things.
 Everything the harness seeds in `default` carries the string
 `p9-default-marker` somewhere: an app's name, image and environment, a
 proposal's reason, a fault's reason, a task array's name, the job of a
-deployment in flight. `SCOPED_READS` has
+deployment in flight, an image's repository, a firing alert's series, a
+rehearsal's app, and the node and ingress host of a service the leader's
+catalogue says runs elsewhere. `SCOPED_READS` has
 one entry for every row any token may read, saying what a token scoped
 elsewhere gets:
 
@@ -1324,9 +1326,14 @@ new read is made to choose.
 - **The dashboard's decision forms** (`BROWSER_FORMS`). They need a browser
   session, so every bearer gets the same refusal page. `proposal_tests`
   covers them.
-- **The `NotSeeded` rows**, as above, and the rows whose own caller
-  can't succeed here (`CONTROL_STOPS`): for those the request is shown to
-  pass the access checks, not to work.
+- **The `NotSeeded` rows**, as above. Two need what the portable suite
+  doesn't have: `GET /v1/volumes` lists volumes only runc makes, and
+  `GET /v1/fault/attempts` lists a job's tasks while they run. They belong
+  in the Linux suite. `GET /ui/gitops` needs GitOps configured, and
+  `GET /v1/test/leases/{id}` answers only the lease's owner. The rest carry
+  an issue's number.
+- **The rows whose own caller can't succeed here** (`CONTROL_STOPS`): for
+  those the request is shown to pass the access checks, not to work.
 
 ### Reading its numbers
 
