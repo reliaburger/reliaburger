@@ -210,13 +210,6 @@ pub struct ImageCopyConfirmation {
     pub observed_at_unix_ms: u64,
 }
 
-/// Update which nodes hold copies of specific layers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UpdateLayerLocations {
-    /// Layer digest → set of node IDs that hold it.
-    pub updates: Vec<(Digest, BTreeSet<u64>)>,
-}
-
 /// Report that a node has deleted layers during GC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GcReport {
@@ -864,13 +857,6 @@ impl ManifestCatalog {
         true
     }
 
-    /// Apply an UpdateLayerLocations.
-    pub fn apply_update_locations(&mut self, update: &UpdateLayerLocations) {
-        for (digest, nodes) in &update.updates {
-            self.layer_locations.insert(digest.0.clone(), nodes.clone());
-        }
-    }
-
     /// Apply a GcReport, arbitrating which deletions are safe.
     ///
     /// The report is a *proposal*: the node nominates layers it wants
@@ -1514,12 +1500,10 @@ mod tests {
         let path = dir.path().join("catalog.json");
 
         let mut catalog = ManifestCatalog::default();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(
-                Digest(format!("sha256:{:0>64}", "cafe")),
-                BTreeSet::from([3, 9]),
-            )],
-        });
+        catalog.layer_locations.insert(
+            Digest(format!("sha256:{:0>64}", "cafe")).0,
+            BTreeSet::from([3, 9]),
+        );
         catalog.persist_to(&path).unwrap();
 
         let reloaded = ManifestCatalog::load_from(&path).unwrap();
@@ -1538,12 +1522,10 @@ mod tests {
         let path = dir.path().join("catalog.json");
 
         let mut catalog = ManifestCatalog::default();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(
-                Digest(format!("sha256:{:0>64}", "feed")),
-                BTreeSet::from([1, 2]),
-            )],
-        });
+        catalog.layer_locations.insert(
+            Digest(format!("sha256:{:0>64}", "feed")).0,
+            BTreeSet::from([1, 2]),
+        );
         catalog.persist_to(&path).unwrap();
 
         // No stray temp files alongside the catalogue.
@@ -1570,9 +1552,10 @@ mod tests {
         let path = dir.path().join("catalog.json");
 
         let mut catalog = ManifestCatalog::default();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(Digest(format!("sha256:{:0>64}", "aa")), BTreeSet::from([1]))],
-        });
+        catalog.layer_locations.insert(
+            Digest(format!("sha256:{:0>64}", "aa")).0,
+            BTreeSet::from([1]),
+        );
         catalog.persist_to(&path).unwrap();
 
         // Simulate an interrupted re-persist: a stray temp alongside.
@@ -1645,9 +1628,9 @@ mod tests {
         let mut catalog = ManifestCatalog::default();
         let manifest = test_manifest("ordinary", "mfst1");
         let layer = manifest.layers[0].digest.clone();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(layer.clone(), BTreeSet::from([1, 2]))],
-        });
+        catalog
+            .layer_locations
+            .insert(layer.0.clone(), BTreeSet::from([1, 2]));
         let report = GcReport {
             node_id: 1,
             deleted_layers: vec![layer.clone()],
@@ -1680,9 +1663,9 @@ mod tests {
         let mut catalog = ManifestCatalog::default();
         let tracked = Digest(format!("sha256:{:0>64}", "aa"));
         let orphan = Digest(format!("sha256:{:0>64}", "bb"));
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(tracked.clone(), BTreeSet::from([1]))],
-        });
+        catalog
+            .layer_locations
+            .insert(tracked.0.clone(), BTreeSet::from([1]));
 
         let approved = catalog.apply_gc_report(&GcReport {
             node_id: 1,
@@ -2516,9 +2499,9 @@ mod tests {
         // the REG7 catalogue recheck doesn't protect it and the holder
         // bookkeeping is exercised on its own.
         let orphan = test_digest("looselayer");
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(orphan.clone(), BTreeSet::from([1, 2, 3]))],
-        });
+        catalog
+            .layer_locations
+            .insert(orphan.0.clone(), BTreeSet::from([1, 2, 3]));
 
         catalog.apply_gc_report(&GcReport {
             node_id: 2,
@@ -2558,31 +2541,6 @@ mod tests {
         assert!(catalog.get_manifest(m.digest.as_str()).is_some());
         // Still tagged, so no expiry clock.
         assert_eq!(catalog.untagged_since("myapp", &m.digest), None);
-    }
-
-    #[test]
-    fn manifest_catalog_update_layer_locations() {
-        let mut catalog = ManifestCatalog::default();
-        let digest = test_digest("layer1");
-
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(digest.clone(), BTreeSet::from([1, 2]))],
-        });
-
-        assert_eq!(
-            catalog.layer_holders(digest.as_str()),
-            BTreeSet::from([1, 2])
-        );
-
-        // Overwrite with new set
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: vec![(digest.clone(), BTreeSet::from([3, 4]))],
-        });
-
-        assert_eq!(
-            catalog.layer_holders(digest.as_str()),
-            BTreeSet::from([3, 4])
-        );
     }
 
     #[test]

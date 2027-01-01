@@ -8511,15 +8511,16 @@ mod tests {
 
         // First: set up layer locations
         let digest = test_digest("layer1");
-        let update = crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(digest.clone(), std::collections::BTreeSet::from([1, 2, 3]))],
-        };
         sm.inner
             .write()
             .await
             .state
             .manifest_catalog
-            .apply_update_locations(&update);
+            .layer_locations
+            .insert(
+                digest.0.clone(),
+                std::collections::BTreeSet::from([1, 2, 3]),
+            );
 
         // Then: GC report removes node 2
         let report = crate::pickle::types::GcReport {
@@ -8551,15 +8552,13 @@ mod tests {
         let mut sm = CouncilStateMachine::new();
 
         let digest = test_digest("precious");
-        let update = crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(digest.clone(), std::collections::BTreeSet::from([1, 2]))],
-        };
         sm.inner
             .write()
             .await
             .state
             .manifest_catalog
-            .apply_update_locations(&update);
+            .layer_locations
+            .insert(digest.0.clone(), std::collections::BTreeSet::from([1, 2]));
 
         // Both nodes nominate the layer, in log order.
         let report_from_1 = crate::pickle::types::GcReport {

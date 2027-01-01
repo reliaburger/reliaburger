@@ -926,8 +926,6 @@ impl crate::grill::image::ClusterImageSource for ClusterSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pickle::types::UpdateLayerLocations;
-    use std::collections::BTreeSet;
 
     fn digest(i: u64) -> Digest {
         Digest::new(&format!("sha256:{i:064x}")).unwrap()
@@ -943,12 +941,11 @@ mod tests {
     /// Catalog whose layer i is held by the given node sets.
     fn catalog_with(holders: &[(u64, &[u64])]) -> ManifestCatalog {
         let mut catalog = ManifestCatalog::default();
-        catalog.apply_update_locations(&UpdateLayerLocations {
-            updates: holders
-                .iter()
-                .map(|(i, nodes)| (digest(*i), nodes.iter().copied().collect::<BTreeSet<u64>>()))
-                .collect(),
-        });
+        for (i, nodes) in holders {
+            catalog
+                .layer_locations
+                .insert(digest(*i).0, nodes.iter().copied().collect());
+        }
         catalog
     }
 

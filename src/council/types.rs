@@ -2320,9 +2320,7 @@ mod tests {
                 app_id: AppId::new("web", "production"),
                 placements: vec![],
             }}),
-            serde_json::json!({"UpdateLayerLocations": crate::pickle::types::UpdateLayerLocations {
-                updates: vec![],
-            }}),
+            serde_json::json!({"UpdateLayerLocations": {"updates": []}}),
             serde_json::json!({"GitOpsCoordinatorElection": crate::lettuce::types::CoordinatorElection {
                 node_id: "node-1".into(),
                 reason: crate::lettuce::types::CoordinatorElectionReason::Initial,

@@ -581,9 +581,9 @@ mod tests {
         write_fake_blob(&store, &orphan);
 
         // Set up layer_locations: only this node holds it
-        catalog.apply_update_locations(&crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(orphan.clone(), BTreeSet::from([1]))],
-        });
+        catalog
+            .layer_locations
+            .insert(orphan.0.clone(), BTreeSet::from([1]));
 
         let result = gc_candidates(&store, &catalog, &HashSet::new(), &default_config()).unwrap();
         assert!(result.candidates.is_empty());
@@ -598,9 +598,9 @@ mod tests {
         let mut catalog = ManifestCatalog::default();
         let digest = test_digest("extra1");
         write_fake_blob(&store, &digest);
-        catalog.apply_update_locations(&crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(digest.clone(), BTreeSet::from([2]))],
-        });
+        catalog
+            .layer_locations
+            .insert(digest.0.clone(), BTreeSet::from([2]));
         let result = gc_candidates(&store, &catalog, &HashSet::new(), &default_config()).unwrap();
         assert_eq!(result.candidates, vec![digest]);
         assert_eq!(result.sole_copy_protected, 0);
@@ -616,9 +616,9 @@ mod tests {
         write_fake_blob(&store, &orphan);
 
         // Two nodes hold this layer
-        catalog.apply_update_locations(&crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(orphan.clone(), BTreeSet::from([1, 2]))],
-        });
+        catalog
+            .layer_locations
+            .insert(orphan.0.clone(), BTreeSet::from([1, 2]));
 
         let result = gc_candidates(&store, &catalog, &HashSet::new(), &default_config()).unwrap();
         assert_eq!(result.candidates.len(), 1);
@@ -636,9 +636,9 @@ mod tests {
         write_fake_blob(&store, &orphan);
 
         // Multiple holders so sole-copy doesn't protect
-        catalog.apply_update_locations(&crate::pickle::types::UpdateLayerLocations {
-            updates: vec![(orphan.clone(), BTreeSet::from([1, 2]))],
-        });
+        catalog
+            .layer_locations
+            .insert(orphan.0.clone(), BTreeSet::from([1, 2]));
 
         let result = gc_candidates(&store, &catalog, &HashSet::new(), &default_config()).unwrap();
         let report = result.report(1).unwrap();
