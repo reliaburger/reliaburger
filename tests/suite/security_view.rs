@@ -291,14 +291,13 @@ async fn a_node_without_a_seat_reads_the_leaders_view_and_follows_revocations() 
     outsider.shutdown().await.unwrap();
 }
 
-/// A node that lost its seat keeps the copy of the state it had, on disk.
-/// It must follow the leader's view from then on, or a token revoked after it
-/// left works there until it gets a seat again. It was away when the leader
-/// removed it, so its own membership still lists it: asking itself whether
-/// it's a member gives the wrong answer.
-#[tokio::test]
-async fn a_node_that_lost_its_seat_follows_later_revocations() {
-    let hierarchy = ca::generate_ca_hierarchy("view", &IKM).unwrap();
+/// A leader, and a member (`node-8`) that holds its state. Both tokens work
+/// on the member, so a test that revokes one later starts from a token that
+/// worked there.
+async fn leader_and_member(
+    hierarchy: &ca::CaHierarchy,
+    tokens: Vec<ApiToken>,
+) -> (InMemoryRaftRouter, Arc<CouncilNode>, Arc<CouncilNode>) {
     let network = InMemoryRaftRouter::new();
     let mut nodes = Vec::new();
     for id in 1..=2u64 {
@@ -338,7 +337,7 @@ async fn a_node_that_lost_its_seat_follows_later_revocations() {
                 hierarchy.node.ca.clone(),
                 hierarchy.ingress.ca.clone(),
             ],
-            api_tokens: vec![token("ops"), token("ci")],
+            api_tokens: tokens,
             next_serial: 100,
             ..Default::default()
         })))
@@ -359,20 +358,78 @@ async fn a_node_that_lost_its_seat_follows_later_revocations() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    (network, leader, former)
+}
 
-    // It goes away, loses its seat, and a token is revoked.
+/// Whether the council's membership, as `node` knows it, names node 2.
+fn lists_node_2(node: &CouncilNode) -> bool {
+    let metrics = node.metrics().borrow().clone();
+    metrics
+        .membership_config
+        .membership()
+        .get_node(&2)
+        .is_some()
+}
+
+/// Cut the member off, take its seat away while it can't hear about it, and
+/// connect it again. Checks that it really was evicted: the leader no longer
+/// lists it, and the member, which missed that, still lists itself.
+async fn evict_while_away(
+    network: &InMemoryRaftRouter,
+    leader: &CouncilNode,
+    former: &CouncilNode,
+    meanwhile: Vec<RaftRequest>,
+) {
+    assert!(lists_node_2(leader), "setup: node 2 was never a member");
     network.partition(1, 2).await;
     leader.remove_learner(2).await.unwrap();
-    leader
-        .write(RaftRequest::RevokeApiToken {
+    for request in meanwhile {
+        leader.write(request).await.unwrap();
+    }
+    network.heal().await;
+    // Long enough for several heartbeats, had the leader still sent any.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!lists_node_2(leader), "setup: node 2 was not evicted");
+    assert!(
+        lists_node_2(former),
+        "setup: node 2 heard about its own removal"
+    );
+}
+
+/// A node that lost its seat keeps the copy of the state it had, on disk.
+/// It must follow the leader's view from then on, or a token revoked after it
+/// left works there until it gets a seat again. It was away when the leader
+/// removed it, so its own membership still lists it: asking itself whether
+/// it's a member gives the wrong answer.
+#[tokio::test]
+async fn a_node_that_lost_its_seat_follows_later_revocations() {
+    use reliaburger::sesame::token::{create_token, find_valid_token};
+
+    let hierarchy = ca::generate_ca_hierarchy("view", &IKM).unwrap();
+    let ci = create_token("ci", ApiRole::Admin, TokenScope::default(), None).unwrap();
+    let (network, leader, former) =
+        leader_and_member(&hierarchy, vec![token("ops"), ci.token.clone()]).await;
+    assert!(
+        find_valid_token(&ci.plaintext, &former.api_tokens().await).is_ok(),
+        "setup: the token didn't work on the member before it was revoked"
+    );
+    evict_while_away(
+        &network,
+        &leader,
+        &former,
+        vec![RaftRequest::RevokeApiToken {
             name: "ci".into(),
             now_unix_ms: 0,
-        })
-        .await
-        .unwrap();
-    network.heal().await;
+        }],
+    )
+    .await;
+    assert_eq!(
+        names(&leader.api_tokens().await),
+        ["ops"],
+        "setup: the leader didn't revoke the token"
+    );
 
-    // It's back, and does what the security refresh does on every tick.
+    // It does what the security refresh does on every tick.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let (_, view) = get_view(
@@ -380,18 +437,86 @@ async fn a_node_that_lost_its_seat_follows_later_revocations() {
             Some("internal-token"),
         )
         .await;
-        former.adopt_leader_security_view(view.unwrap()).await;
+        let view = view.expect("setup: the leader serves its view");
+        assert_eq!(names(&view.security.api_tokens), ["ops"]);
+        former.adopt_leader_security_view(view).await;
         let tokens = former.api_tokens().await;
-        if names(&tokens) == ["ops"] {
+        if find_valid_token(&ci.plaintext, &tokens).is_err() {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "a revoked token still works on a node that lost its seat: {:?}",
+            "a revoked token still works on a node that lost its seat; it holds {:?}",
             names(&tokens)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    leader.shutdown().await.unwrap();
+    former.shutdown().await.unwrap();
+}
+
+/// The same node's `[appliance]` settings: it must ask the leader, or say it
+/// can't, and never answer with the setting it had when it left. No leader
+/// address is known to this router, so the right answer here is a refusal.
+#[tokio::test]
+async fn a_node_that_lost_its_seat_does_not_serve_old_appliance_settings() {
+    use reliaburger::appliance::settings::ApplianceSettings;
+
+    async fn settings(council: &Arc<CouncilNode>) -> (StatusCode, String) {
+        let response = router(Arc::clone(council), None)
+            .oneshot(
+                Request::get("/v1/os/settings")
+                    .header("authorization", "Bearer internal-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+    fn set(console_chaos: bool) -> Vec<RaftRequest> {
+        ApplianceSettings { console_chaos }
+            .council_entries()
+            .into_iter()
+            .map(|(key, value)| RaftRequest::ConfigSet { key, value })
+            .collect()
+    }
+
+    let hierarchy = ca::generate_ca_hierarchy("view", &IKM).unwrap();
+    let (network, leader, former) =
+        leader_and_member(&hierarchy, vec![token("ops"), token("ci")]).await;
+    for request in set(true) {
+        leader.write(request).await.unwrap();
+    }
+    let on = serde_json::to_string(&ApplianceSettings {
+        console_chaos: true,
+    })
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while settings(&former).await != (StatusCode::OK, on.clone()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "setup: the member never served the setting: {:?}",
+            settings(&former).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    evict_while_away(&network, &leader, &former, set(false)).await;
+    let (status, body) = settings(&leader).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(body, on, "setup: the leader didn't change the setting");
+
+    let answer = settings(&former).await;
+    assert_ne!(
+        answer,
+        (StatusCode::OK, on),
+        "a node that lost its seat still serves the setting it had when it left"
+    );
     leader.shutdown().await.unwrap();
     former.shutdown().await.unwrap();
 }

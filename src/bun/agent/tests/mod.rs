@@ -7162,6 +7162,16 @@ async fn seatless_council() -> Arc<CouncilNode> {
 /// pull asks the leader, finds it, and would run it unsigned.
 #[tokio::test]
 async fn a_node_without_a_seat_refuses_an_image_it_cannot_look_up() {
+    // The control: a node that holds the catalogue refuses the same image.
+    let leader = catalogue_council(9304).await;
+    push_manifest(&leader, "unsigned", "v1", &"2".repeat(64)).await;
+    let mut control = agent_with_council(leader);
+    control.set_trust_policy(require_signatures_policy());
+    let refused = control
+        .enforce_image_signature(app("unsigned:v1").image.as_deref())
+        .await;
+    assert!(refused.is_err(), "setup: the leader admits it: {refused:?}");
+
     let mut agent = agent_with_council(seatless_council().await);
     agent.set_trust_policy(require_signatures_policy());
     let result = agent
@@ -7231,6 +7241,23 @@ async fn a_member_that_is_behind_refuses_an_image_pushed_since() {
 
     router.partition(1, 2).await;
     push_manifest(&nodes[0], "unsigned", "v1", &"2".repeat(64)).await;
+
+    assert!(
+        nodes[1]
+            .manifest_catalog()
+            .await
+            .get_manifest_by_tag("unsigned", "v1")
+            .is_none(),
+        "setup: the member heard about the image after all"
+    );
+
+    // The control: the leader, which has the entry, refuses the image.
+    let mut control = agent_with_council(Arc::clone(&nodes[0]));
+    control.set_trust_policy(require_signatures_policy());
+    let refused = control
+        .enforce_image_signature(app("unsigned:v1").image.as_deref())
+        .await;
+    assert!(refused.is_err(), "setup: the leader admits it: {refused:?}");
 
     let mut agent = agent_with_council(Arc::clone(&nodes[1]));
     agent.set_trust_policy(require_signatures_policy());

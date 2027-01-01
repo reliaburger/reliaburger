@@ -1300,6 +1300,10 @@ async fn a_node_that_lost_its_seat_asks_a_leader_its_old_voters_name() {
     )
     .unwrap();
 
+    // The control: a voter it does know passes the check.
+    let error = client.fetch(&former, "n1", addr(1)).await.unwrap_err();
+    assert!(!error.contains("not a council voter"), "setup: {error}");
+
     // Nothing listens at the address, so the fetch fails either way. What
     // matters is that the node tried, rather than refusing the leader.
     let error = client.fetch(&former, "n4", addr(1)).await.unwrap_err();
