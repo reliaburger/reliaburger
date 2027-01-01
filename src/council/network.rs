@@ -282,6 +282,10 @@ const FRAME_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_RAFT_CONNECTIONS: usize = 64;
 
 /// Raft RPC request envelope, serialised over TCP.
+///
+/// It doesn't deny unknown fields, on purpose, like [`RaftRpcEnvelope`]
+/// that carries it. What's inside an `AppendEntries` is strict: every log
+/// entry is a `RaftRequest` (see `src/replicated.rs`).
 #[derive(Serialize, Deserialize)]
 pub enum RaftRpc {
     AppendEntries(AppendEntriesRequest<TypeConfig>),
@@ -372,6 +376,14 @@ mod snapshot_chunk_wire {
 /// node that refuses an RPC says which epoch it knows, so the news reaches
 /// every old voter that tries to talk to the recovered council or to an
 /// already fenced peer.
+///
+/// It stays lenient on purpose: no `deny_unknown_fields` (#3403). This is
+/// where two releases first meet. Each reads the other's formats here
+/// before anything else, and refuses the peer by them, so a node must be
+/// able to read the envelope of a release that has added a field to it.
+/// A strict envelope would fail to decode first, and the node would drop
+/// the connection without knowing why. Strictness belongs to what the
+/// envelope carries, which the formats check has admitted by then.
 #[derive(Serialize, Deserialize)]
 pub struct RaftRpcEnvelope {
     /// Protocol and state formats required before this RPC may reach Raft.
@@ -436,6 +448,14 @@ async fn decode_frame(payload: Vec<u8>) -> Option<(RecoveryClaim, RaftRpc)> {
 }
 
 /// Raft RPC response envelope, serialised over TCP.
+///
+/// It stays lenient on purpose: no `deny_unknown_fields` (#3403). A sender
+/// on an older recovery epoch fences itself when it reads `Fenced`. If a
+/// newer release added a field there and the sender refused to decode it,
+/// the sender would see a failed RPC, not a fence, and keep acting as a
+/// member of a council that has been replaced. So a response this node
+/// can't fully read has to fail in the safe direction: it takes the fields
+/// it knows and fences.
 #[derive(Serialize, Deserialize)]
 pub enum RaftRpcResponse {
     AppendEntries(AppendEntriesResponse<u64>),
@@ -455,6 +475,8 @@ pub enum RaftRpcResponse {
     CouncilVoters(CouncilRoster),
 }
 
+/// A response with the responder's formats. Lenient on purpose, for the
+/// reasons on [`RaftRpcEnvelope`] and [`RaftRpcResponse`].
 #[derive(Serialize, Deserialize)]
 struct RaftResponseEnvelope {
     compatibility: crate::compatibility::Compatibility,
