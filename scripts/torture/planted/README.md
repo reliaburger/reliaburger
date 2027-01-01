@@ -35,7 +35,8 @@ table has the new results.
 | | | `moves::lease_model_tests::a_zombie_home_stops_itself_before_the_standby_starts` | missed [3] |
 | `05-rollout-skips-health-check` | 5 | `bun::agent::tests::rolling_redeploy_rolls_back_when_the_probe_fails` | caught |
 | `07-leader-gives-up-after-one-miss` | 7 | `council::node::tests::settled_leader_confirms_after_its_quorum_misses_a_heartbeat_round` | caught |
-| `07-lost-report-never-resent` | 7 | `reporting_tree::reporting_tree_failover` | **missed** [4] |
+| `07-lost-report-never-resent` | 7 | `reporting_tree::reporting_tree_failover` | missed [4] |
+| | | `reporting::worker::tests::reports_resume_within_an_interval_after_a_cut_heals` | caught [4] |
 | `08-unknown-outcome-retried` | 8 | `meat::job::tests::loss_of_an_ordinary_owner_requires_acknowledged_replay` | caught |
 | `09-agent-keeps-its-role` | 9 | `bun::api::proposal_tests::agents_never_mutate_or_approve_and_nobody_approves_their_own` | caught |
 | `09-volume-removal-skips-scope` | 9 | `bun::api::tests::a_volume_removal_needs_a_deployer_in_the_volumes_namespace` | caught |
@@ -55,7 +56,7 @@ and 6), [#3437](https://github.com/reliaburger/reliaburger/issues/3437) (note 2)
 [#3436](https://github.com/reliaburger/reliaburger/issues/3436) (note 4) and
 [#3435](https://github.com/reliaburger/reliaburger/issues/3435) (note 5).
 
-Why each miss was missed:
+Why each miss was missed (note 4 is a test that misses what another catches):
 
 1. The bug answers early for an app or config change. The first test writes only
    a `Noop`, and the second never asks the smaller side to accept a write,
@@ -71,6 +72,10 @@ Why each miss was missed:
    `OwnerLease::verdict`, which the model never calls.
 4. The test loses no report. It removes a council member, and that gives
    every worker a new address, which hides the bug.
+   The second test came later, with #3374's early reports, and catches it. We
+   ran it on 1 January 2027 with the bug fitted to the new code. Its `Reason`
+   was corrected after that run: the test says "the node went silent", one
+   step before the message we had expected.
 5. The test seals a state it made itself. `backup_tick`, which picks what goes
    into a real backup, isn't called by any test. The council-loss test in
    `tests/council_disaster_recovery.rs` seals its own state too, and the

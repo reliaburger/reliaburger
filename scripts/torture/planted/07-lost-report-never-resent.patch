@@ -6,7 +6,7 @@ Expect: after a short network fault ends, a healthy node stays silent, the leade
 Test: suite reporting_tree::reporting_tree_failover
 Reason: timed out waiting
 Test: lib reporting::worker::tests::reports_resume_within_an_interval_after_a_cut_heals
-Reason: the node never reported again after the cut healed
+Reason: the node went silent
 Soak: none confirmed: qualify-failover-recovery.sh cuts a node off from the others and may catch it; the partition in qualify-sustained.sh is between two apps
 
 diff --git a/src/reporting/worker.rs b/src/reporting/worker.rs
