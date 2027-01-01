@@ -783,23 +783,26 @@ promises more, each with its issue.
   [plan](plans/2026-12-29-plan-after-0.4.2.md#044-changes-that-prove-themselves)).
   A change carries a check: the cluster measures the app before and after,
   answers `held`, `failed` or `inconclusive`, and undoes a change that fails.
-  It's designed only after three people outside the project have been watched
-  using what exists.
+  A check can also inject a fault, so a change has to hold while a replica is
+  killed or a database is slow. Planned for 1.0.0, so its design starts now.
+  The smaller 0.4.5 below ships in the same release.
 - [ ] **0.4.5: "Your own copy"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/43),
   [plan](plans/2026-12-29-plan-after-0.4.2.md#045-your-own-copy)).
   `relish fork` makes a private copy of a namespace with an expiry, started
   from seed data and stand-in secrets, which an agent may change freely once
   that has passed a security review. Everywhere else an agent still only
-  proposes. Copies of production's data come later.
+  proposes. Copies of production's data come later. A
+  [smaller version](plans/2026-12-29-plan-after-0.4.2.md#what-goes-into-100)
+  goes into 0.4.4, and so into 1.0.0, as Beta if it's ready by 22 January 2027.
 - [ ] **0.4.6: "Stronger walls"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/20),
   [research](plans/2026-10-19-research-vm-runtime.md)). A `vm` runtime: change
   an app to `runtime = "vm"` and it runs as a Linux VM on Cloud Hypervisor,
   from the same OCI image, scheduled on the same hosts as containers, with
   service discovery, logs, exec, secrets, volumes and egress rules
-  ([#1176](https://github.com/reliaburger/reliaburger/issues/1176)) working as they do for runc. Its spikes come first and can
-  start during 0.4.3. Exit test: one Redis config switches from runc to vm on
+  ([#1176](https://github.com/reliaburger/reliaburger/issues/1176)) working as they do for runc. It comes after 1.0.0
+  (maintainer, 1 January 2027); its spikes start before. Exit test: one Redis config switches from runc to vm on
   the quickstart and keeps its data, discovery, logs, exec and health checks.
 - [ ] **0.4.7: "Plug into what you have"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/18),
@@ -828,9 +831,9 @@ promises more, each with its issue.
   ([plan](plans/2026-12-31-plan-upgrades-across-formats.md)), and the first
   whose promises are published with what we did to break them
   ([plan](plans/2026-12-31-plan-torture-report.md)). The candidate is due on
-  12 February 2027. It needs 0.4.2 and 0.4.3; 0.4.4 to 0.4.7 go in if they're
-  ready by 5 February, and otherwise follow it (maintainer, 31 December
-  2026). VMs that move, live moves, GPUs, LLMs and groups follow it too.
+  29 January 2027, and 1.0.0 from 12 February. It needs 0.4.2 and 0.4.3. 0.4.4 is planned in, and a
+  small 0.4.5 as Beta if it's ready by 22 January; 0.4.6 and 0.4.7 follow it
+  (maintainer, 1 January 2027). VMs that move, live moves, GPUs, LLMs and groups follow it too.
 - [ ] **VMs that move** (after 1.0.0, no version yet;
   [milestone](https://github.com/reliaburger/reliaburger/milestone/21),
   [research](plans/2026-10-19-research-vm-runtime.md)). VM apps go through the
