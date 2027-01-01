@@ -1557,8 +1557,41 @@ RolloutFailed on node-1: default__web-g2-0 exited with code 1 before it was read
 That covers every kind of check, the implicit TCP one included. One exit is
 enough, so a new version that exits while it waits for a dependency rolls
 back: have it retry inside the process, or [wait in an init
-container](#init-containers). Once a version has been ready, an exit restarts it like
-any other.
+container](#init-containers).
+
+Passing its check isn't the end of it. Until the rollout finishes, nothing
+restarts a new instance, so one that exits seconds after it was ready stays
+down. The deploy fails then too, and no further old instance is stopped:
+
+```text
+RolloutFailed on node-1: default__web-g2-0 exited with code 1 after it was ready, before its rollout finished, rolling back; rolled back — 1 instance(s) restarted on the previous spec beside 1 old instance(s)
+```
+
+Old instances that had already stopped start again on the old version. So an
+app that exits once on purpose just after starting, to reload its
+configuration say, fails its deploy. Only the app's own process counts: init
+containers end before it starts, and a sidecar has its own restarts. Once the
+rollout has finished, an exit restarts the instance like any other.
+
+An old instance that's already draining when the new one exits finishes
+stopping first, and isn't put back into routing. What that costs depends on
+what else serves:
+
+- **Rolling, several replicas**: one old instance fewer until it's back, or
+  more if `max_unavailable` is above 1. The others keep serving.
+- **Rolling, one replica**: nothing serves until the old instance has drained
+  and stopped and the old version has started and passed its health check.
+  The drain lasts until its last request ends, `drain_timeout` at most (30 s
+  by default). A process that ignores its stop signal then adds its stop
+  grace, which is `drain_timeout` again unless the app sets its own.
+- **Blue-green**: the same gap, whatever the number of replicas, if every new
+  instance exits just after the switch, because all the old ones on that node
+  drain together. They then come back one at a time (`max_surge`), each after
+  its health check. Above 16 replicas on a node they drain 16 at a time, so
+  count the drain and the stop once for each 16.
+
+With the defaults that's up to 30 s, or 60 s if the old process ignores its
+signal, plus the time the old version takes to start.
 
 > **Changed in 0.4.3.** In 0.4.0 to 0.4.2 a deploy waited out its
 > `health_timeout` (five minutes for an app with a `port` and no `[health]`)

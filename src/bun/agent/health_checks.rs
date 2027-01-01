@@ -164,7 +164,7 @@ pub(super) async fn process_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option
 
 /// [`process_exit`], for a caller with more to do than wait: a runtime that
 /// hasn't answered in [`EXIT_ANSWER_LIMIT`] hasn't said that it exited.
-pub(super) async fn answered_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option<ProcessExit> {
+async fn answered_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option<ProcessExit> {
     tokio::time::timeout(EXIT_ANSWER_LIMIT, process_exit(grill, id))
         .await
         .ok()

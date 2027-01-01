@@ -1,7 +1,7 @@
 //! The deploy worker: the task that drives one deploy's runtime steps off
 //! the loop, asking the loop through [`DeployOps`] for every change of state.
 
-use super::health_checks::{answered_exit, exited_since_ready, watch_passed};
+use super::health_checks::{exited_since_ready, watch_passed};
 use super::*;
 
 /// How many instances of one batch retire at once (#1440). Each one's
@@ -1492,7 +1492,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         }
 
         if new_failed {
-            self.drop_exited(&mut started, &deploy_config).await;
             self.abort_rollout(
                 AbortedRollout {
                     app_name,
@@ -1841,6 +1840,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
     ///   on the previous spec, and only then do the replacements go. If the
     ///   previous spec can't come back, the healthy replacements stay and the
     ///   result is `Halted` with the reason (#692).
+    ///
+    /// A replacement that exited after its gate counts as healthy here
+    /// (#3451). Kept, it's supervised again and restarts, so an abort that
+    /// can't bring its old instance back doesn't leave the app short.
     pub(super) async fn abort_rollout(
         &self,
         rollout: AbortedRollout<'_>,
@@ -2276,31 +2279,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .map_or(Ok(()), Err)
     }
 
-    /// Take the replacements that have exited out of the healthy ones before
-    /// an abort that rolls back, so it discards them and brings their old
-    /// instances back first. An abort that can't bring any back keeps them:
-    /// once it's over they're supervised again and restart. That's one
-    /// without `auto_rollback`, and a cancelled one, whose restorations stop
-    /// at their first health wait.
-    async fn drop_exited(
-        &self,
-        started: &mut Replacements,
-        config: &crate::meat::deploy_types::DeployConfig,
-    ) {
-        let cancelled = self
-            .operation
-            .as_ref()
-            .is_some_and(|operation| operation.cancellation_requested());
-        if !config.auto_rollback || cancelled {
-            return;
-        }
-        for id in started.healthy.clone() {
-            if answered_exit(&self.grill, &id).await.is_some() {
-                started.healthy.retain(|healthy| *healthy != id);
-            }
-        }
-    }
-
     /// Tell the deploy's caller why it failed.
     async fn report_failure(&self, events: &mpsc::Sender<ApplyEvent>, message: String) {
         let _ = events
@@ -2694,7 +2672,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             started_at,
         };
         if new_failed {
-            self.drop_exited(&mut green, &deploy_config).await;
             self.abort_rollout(aborted(&green, &existing, 0), events)
                 .await;
             return std::ops::ControlFlow::Break(());
@@ -2768,7 +2745,6 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         .await;
                 }
             }
-            self.drop_exited(&mut green, &deploy_config).await;
             self.abort_rollout(aborted(&green, &existing[retired..], retired), events)
                 .await;
             return std::ops::ControlFlow::Break(());

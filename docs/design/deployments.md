@@ -1397,7 +1397,7 @@ health_timeout = "60s"
 
 ### 7.1 Health Check Failure During Rollout
 
-**Trigger:** A new instance doesn't pass its health check within `health_timeout`, fails `max_failed_probes` probes in a row when the app sets it, or exits before it's ready, with any exit code (#3444).
+**Trigger:** A new instance doesn't pass its health check within `health_timeout`, fails `max_failed_probes` probes in a row when the app sets it, or exits before the rollout has finished, with any exit code: before it's ready (#3444) or after (#3451). The worker looks before every start and retirement, during later health waits and the routing wait, before blue-green's cut-over and before finalising. A retirement that has begun finishes first. A runtime that doesn't answer within 2 s isn't an exit.
 
 **Behaviour:** The failed instance is stopped immediately (it never entered the routing pool, so no drain is needed). The deploy transitions based on `auto_rollback`:
 
