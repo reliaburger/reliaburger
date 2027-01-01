@@ -116,7 +116,7 @@ mod tests {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: std::collections::BTreeMap::new(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         };
@@ -170,7 +170,7 @@ mod tests {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         };
@@ -197,7 +197,7 @@ mod tests {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         };

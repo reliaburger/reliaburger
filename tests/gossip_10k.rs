@@ -298,7 +298,7 @@ async fn rounds_for_a_refutation_behind_a_failure_backlog(
                     peer_name.clone(),
                     address(peer),
                     1,
-                    Default::default(),
+                    std::collections::BTreeMap::new(),
                     now,
                 );
             }
@@ -429,7 +429,7 @@ async fn rounds_until_a_correlated_failure_is_known(
                     peer_name.clone(),
                     address(peer),
                     1,
-                    Default::default(),
+                    std::collections::BTreeMap::new(),
                     now,
                 );
             }

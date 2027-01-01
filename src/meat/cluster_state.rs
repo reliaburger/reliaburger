@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::node_labels::{LabelMatch, NodeLabels};
 use super::types::{AppId, NodeId, Resources};
 
 /// Live node capabilities that affect placement correctness.
@@ -103,8 +104,8 @@ pub struct SchedulerNodeState {
     pub allocatable: Resources,
     /// Resources currently allocated to running workloads.
     pub allocated: Resources,
-    /// Node labels (zone, gpu_model, etc.).
-    pub labels: BTreeMap<String, String>,
+    /// Node labels (zone, gpu_model, etc.), or that they're unheard.
+    pub labels: NodeLabels,
     /// Whether the node is ready to accept new workloads.
     pub ready: bool,
     /// Whether the cordon record holds the node (#2106): it takes no new
@@ -134,11 +135,12 @@ impl SchedulerNodeState {
         self.available().fits(required)
     }
 
-    /// Whether this node matches all required labels.
+    /// Whether this node is known to match all required labels, which is
+    /// what placing something new on it needs. A `false` also covers a node
+    /// whose labels are unheard, so nothing may be stopped or moved for it:
+    /// compare [`labels`](Self::labels) for that (#3454).
     pub fn matches_labels(&self, required: &BTreeMap<String, String>) -> bool {
-        required
-            .iter()
-            .all(|(k, v)| self.labels.get(k).is_some_and(|lv| lv == v))
+        self.labels.compare(required) == LabelMatch::Matches
     }
 
     /// How many replicas of `app_id` this node runs.
@@ -148,9 +150,12 @@ impl SchedulerNodeState {
 
     /// Count how many of the preferred labels this node matches.
     pub fn preferred_label_matches(&self, preferred: &BTreeMap<String, String>) -> usize {
+        let Some(labels) = self.labels.heard() else {
+            return 0;
+        };
         preferred
             .iter()
-            .filter(|(k, v)| self.labels.get(*k).is_some_and(|lv| lv == *v))
+            .filter(|(k, v)| labels.get(*k).is_some_and(|lv| lv == *v))
             .count()
     }
 }
@@ -553,7 +558,7 @@ mod tests {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, mem, 0),
             allocated: Resources::default(),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             ready: true,
             cordoned: false,
             capabilities: NodeCapabilities::container_runtime(),
@@ -618,10 +623,11 @@ mod tests {
     #[test]
     fn matches_labels_all_required() {
         let mut state = node_state("n1", 1000, 1024);
-        state
-            .labels
-            .insert("zone".to_string(), "us-east".to_string());
-        state.labels.insert("ssd".to_string(), "true".to_string());
+        state.labels = BTreeMap::from([
+            ("zone".to_string(), "us-east".to_string()),
+            ("ssd".to_string(), "true".to_string()),
+        ])
+        .into();
 
         let mut required = BTreeMap::new();
         required.insert("zone".to_string(), "us-east".to_string());

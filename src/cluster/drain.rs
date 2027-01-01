@@ -2442,7 +2442,7 @@ mod tests {
             node_id: NodeId::new(name),
             allocatable: crate::meat::types::Resources::new(8000, 1 << 34, 0),
             allocated: Default::default(),
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),

@@ -5514,7 +5514,7 @@ async fn cluster_nodes_prefer_gossips_live_entry_over_a_remembered_one() {
             incarnation: 2,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         }]);
@@ -18833,7 +18833,7 @@ async fn council_partition_heals_after_its_peers_leave_the_membership() {
         incarnation: 1,
         is_council: true,
         is_leader: false,
-        labels: Default::default(),
+        labels: std::collections::BTreeMap::new().into(),
         first_seen: std::time::Instant::now(),
         resources: None,
     };
