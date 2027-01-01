@@ -3832,16 +3832,57 @@ impl std::fmt::Display for GitopsChange<'_> {
     }
 }
 
-/// Rotate or finalise a secret encryption key; the node answers in a
-/// sentence, which `-o json` prints as `{"message": ...}`.
+/// Rotate or finalise a namespace's secret encryption key; the node answers
+/// in a sentence, which `-o json` prints as `message` beside the `namespace`.
+///
+/// With no `namespace` it's the `default` namespace's key, and the answer
+/// says so: every namespace has its own, and one rotation covers one.
 pub async fn secret_rotate(
     finalize: bool,
     namespace: Option<&str>,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
     let client = BunClient::default_local();
-    let message = client.secret_rotate(finalize, namespace).await?;
-    print_output(&super::output::Message { message }, output)
+    let rotated = namespace.unwrap_or(crate::sesame::types::DEFAULT_NAMESPACE);
+    let message = client.secret_rotate(finalize, Some(rotated)).await?;
+    print_output(&SecretRotation::new(namespace, message), output)
+}
+
+/// What `relish secret rotate` did, start or finalise: the namespace whose
+/// key it was, the node's sentence (which names it too), and a reminder
+/// when nobody named a namespace.
+#[derive(Debug, serde::Serialize)]
+pub struct SecretRotation<'a> {
+    pub namespace: &'a str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// The reminder under a rotation that named no namespace.
+const OTHER_NAMESPACES_ROTATE_SEPARATELY: &str = "Only the default namespace's key: other \
+     namespaces have keys of their own, and each rotates separately (--namespace).";
+
+impl<'a> SecretRotation<'a> {
+    fn new(asked: Option<&'a str>, message: String) -> Self {
+        Self {
+            namespace: asked.unwrap_or(crate::sesame::types::DEFAULT_NAMESPACE),
+            message,
+            note: asked
+                .is_none()
+                .then_some(OTHER_NAMESPACES_ROTATE_SEPARATELY),
+        }
+    }
+}
+
+impl std::fmt::Display for SecretRotation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "{}", self.message)?;
+        if let Some(note) = self.note {
+            writeln!(f, "{note}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Sign a Pickle-hosted image with the operator's key and attach the
@@ -5496,20 +5537,22 @@ async fn token_rotate_with_client(
     )
 }
 
-/// Print the cluster's age public key, or one namespace's, for encrypting
-/// `ENC[AGE:...]` values.
+/// Print a namespace's age public key, for encrypting its `ENC[AGE:...]`
+/// values. With no namespace it's `default`'s.
 ///
 /// With no directory, asks the configured cluster (`GET
-/// /v1/secret/public-key`) for its active key, so a quickstart user, or
-/// anyone after a rotation, gets the key that will actually decrypt. With
-/// a directory, reads the security bootstrap `relish init` wrote there,
-/// which works offline but only knows the cluster key. With a namespace,
-/// asks for that namespace's own key (F05 I4).
+/// /v1/secret/public-key?namespace=`) for the namespace's active key, so a
+/// quickstart user, or anyone after a rotation, gets the key that will
+/// actually decrypt. With a directory, reads the security bootstrap
+/// `relish init` wrote there, which works offline but only knows the
+/// `default` namespace's first key. It never prints the cluster's own key:
+/// that one opens no workload's values (#3409).
 pub async fn secret_pubkey(
     dir: Option<&Path>,
     namespace: Option<&str>,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
+    let namespace = namespace.unwrap_or(crate::sesame::types::DEFAULT_NAMESPACE);
     let key = match dir {
         Some(dir) => resolve_secret_pubkey(dir)?,
         None => fetch_secret_pubkey(&BunClient::default_local(), namespace).await?,
@@ -5523,11 +5566,11 @@ pub async fn secret_pubkey(
     )
 }
 
-/// The age public key `relish secret pubkey` found: the cluster's, or a
-/// namespace's (`namespace` is then set).
+/// The age public key `relish secret pubkey` found, and the namespace it
+/// belongs to.
 #[derive(Debug, serde::Serialize)]
 pub struct PublicKey<'a> {
-    pub namespace: Option<&'a str>,
+    pub namespace: &'a str,
     pub public_key: String,
 }
 
@@ -5537,16 +5580,13 @@ impl std::fmt::Display for PublicKey<'_> {
     }
 }
 
-/// Ask the cluster for its active age public key, or `namespace`'s.
-async fn fetch_secret_pubkey(
-    client: &BunClient,
-    namespace: Option<&str>,
-) -> Result<String, RelishError> {
-    Ok(client.secret_public_key(namespace).await?.public_key)
+/// Ask the cluster for `namespace`'s active age public key.
+async fn fetch_secret_pubkey(client: &BunClient, namespace: &str) -> Result<String, RelishError> {
+    Ok(client.secret_public_key(Some(namespace)).await?.public_key)
 }
 
-/// Find the `*-security-bootstrap.json` in `dir` and return its cluster-wide
-/// age public key.
+/// Find the `*-security-bootstrap.json` in `dir` and return the `default`
+/// namespace's age public key.
 fn resolve_secret_pubkey(dir: &Path) -> Result<String, RelishError> {
     use crate::sesame::types::SecurityState;
 
@@ -5573,9 +5613,13 @@ fn resolve_secret_pubkey(dir: &Path) -> Result<String, RelishError> {
         RelishError::InitFailed(format!("failed to parse {}: {e}", bootstrap.display()))
     })?;
 
-    let keypair = state.cluster_age_keypair().ok_or_else(|| {
-        RelishError::InitFailed("no cluster-wide age key in security bootstrap".to_string())
-    })?;
+    let keypair = state
+        .namespace_age_keypair(crate::sesame::types::DEFAULT_NAMESPACE)
+        .ok_or_else(|| {
+            RelishError::InitFailed(
+                "no key for the default namespace in security bootstrap".to_string(),
+            )
+        })?;
 
     Ok(keypair.public_key.clone())
 }
@@ -5645,7 +5689,7 @@ pub fn secret_encrypt(pubkey: &str, value: &str, output: OutputFormat) -> Result
             flag: "pubkey".to_string(),
             reason: format!(
                 "{pubkey:?} isn't an age public key (age1…); `relish secret pubkey` prints \
-                 the cluster's"
+                 a namespace's"
             ),
         });
     }
@@ -7582,10 +7626,13 @@ mod tests {
                 if !authorised {
                     return Err(axum::http::StatusCode::UNAUTHORIZED);
                 }
-                let public_key = match params.get("namespace") {
-                    Some(namespace) => format!("age1{namespace}key"),
-                    None => "age1quickstartkey".to_string(),
+                // The command always names a namespace: with none, it
+                // would be asking for the cluster's key, which opens no
+                // workload's values.
+                let Some(namespace) = params.get("namespace") else {
+                    return Err(axum::http::StatusCode::BAD_REQUEST);
                 };
+                let public_key = format!("age1{namespace}key");
                 Ok(axum::Json(serde_json::json!({
                     "public_key": public_key,
                     "generation": 2,
@@ -7597,18 +7644,23 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let base = format!("http://{address}");
         let client = BunClient::new_with_token(&base, Some("rbt_test"));
-        let key = fetch_secret_pubkey(&client, None).await;
-        let team_a = fetch_secret_pubkey(&client, Some("team-a")).await;
-        let anonymous = fetch_secret_pubkey(&BunClient::new_with_token(&base, None), None).await;
+        let key = fetch_secret_pubkey(&client, "default").await;
+        let team_a = fetch_secret_pubkey(&client, "team-a").await;
+        let anonymous =
+            fetch_secret_pubkey(&BunClient::new_with_token(&base, None), "default").await;
         server.abort();
-        assert_eq!(key.unwrap(), "age1quickstartkey");
+        assert_eq!(key.unwrap(), "age1defaultkey");
         assert_eq!(team_a.unwrap(), "age1team-akey");
         assert!(anonymous.is_err(), "an HTTP 401 must surface as an error");
     }
 
     #[tokio::test]
     async fn secret_pubkey_errors_when_cluster_unreachable() {
-        assert!(fetch_secret_pubkey(&bogus_client(), None).await.is_err());
+        assert!(
+            fetch_secret_pubkey(&bogus_client(), "default")
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -9802,12 +9854,37 @@ mod json_shapes {
         );
     }
 
+    /// `relish secret rotate` names the namespace, and run without
+    /// `--namespace` it says the other namespaces' keys are separate.
+    #[test]
+    fn a_rotation_says_which_namespace_and_that_others_rotate_separately() {
+        let message = "namespace default secret key rotated to generation 1".to_string();
+        let unnamed = SecretRotation::new(None, message.clone());
+        assert_eq!(unnamed.namespace, "default");
+        assert_eq!(
+            unnamed.to_string(),
+            "namespace default secret key rotated to generation 1\n\
+             Only the default namespace's key: other namespaces have keys of their own, and \
+             each rotates separately (--namespace).\n"
+        );
+        let named = SecretRotation::new(Some("team-a"), "namespace team-a ...".to_string());
+        assert_eq!(named.namespace, "team-a");
+        assert_eq!(named.to_string(), "namespace team-a ...\n");
+        let default_named = SecretRotation::new(Some("default"), message);
+        assert!(
+            default_named.note.is_none(),
+            "asked for by name: no reminder"
+        );
+        insta::assert_snapshot!("secret_rotate", json(&unnamed));
+        insta::assert_snapshot!("secret_rotate_named", json(&named));
+    }
+
     #[test]
     fn secrets_and_snapshots_as_json() {
         insta::assert_snapshot!(
             "pubkey",
             json(&PublicKey {
-                namespace: Some("shop"),
+                namespace: "shop",
                 public_key: "age1xyz".to_string(),
             })
         );

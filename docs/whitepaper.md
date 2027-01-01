@@ -361,9 +361,9 @@ DATABASE_URL = "ENC[AGE:YWdlLWVuY3J5cHRpb24...]"
 NODE_ENV = "production"
 ```
 
-`relish secret rotate` handles key rotation of the cluster-wide keypair with graceful transition periods (both old and new ciphertexts decrypt during the overlap).
+`relish secret rotate` handles key rotation of a namespace's keypair with graceful transition periods (both old and new ciphertexts decrypt during the overlap).
 
-**Namespace-scoped keypairs:** `secret_key = true` on a `[namespace.*]` gives that namespace its own age keypair. The leader generates it, re-seals the namespace's existing secrets to it, and from then on its values decrypt only with the namespace's keys. Every node still holds the cluster master key that wraps those keys, so the boundary holds against other tenants' tokens and workloads, not against a compromised node (see the [security manual](manual/10_security.md)).
+**A keypair per namespace:** every namespace has its own age keypair, created in the same Raft entry as the namespace, and its values decrypt only with that namespace's keys. There's no setting to turn on and no fallback to a cluster-wide key. Every node still holds the cluster master key that wraps those keys, so the boundary holds against other tenants' tokens and workloads, not against a compromised node (see the [security manual](manual/10_security.md)).
 
 > For encryption implementation details, see [design/security-sesame.md](design/security-sesame.md).
 

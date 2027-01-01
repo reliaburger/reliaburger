@@ -88,6 +88,24 @@ fn fenced_view(mut metrics: RaftMetrics, fence: &FenceSnapshot) -> RaftMetrics {
 // CouncilNode
 // ---------------------------------------------------------------------------
 
+/// A namespace's first secret key, as the node that proposed it saw the
+/// state machine adopt it (#3409).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceKeyCreated {
+    /// The namespace.
+    pub namespace: String,
+    /// Whether the key rode on the write that first named the namespace.
+    /// `false` for one the catch-up loop made afterwards.
+    pub with_namespace: bool,
+}
+
+/// The least time between two requests for an early security refresh
+/// ([`CouncilNode::request_security_refresh`]).
+pub const SECURITY_REFRESH_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many adopted keys wait to be recorded before new ones are dropped.
+const NAMESPACE_KEY_NOTICES: usize = 1024;
+
 /// High-level wrapper around an openraft Raft instance.
 ///
 /// Provides a clean API for writing desired state, querying
@@ -139,6 +157,22 @@ pub struct CouncilNode {
     /// When this node last adopted the leader's view, or when it started if
     /// it never has. Only a node with no Raft seat adopts one.
     leader_view_adopted: watch::Sender<std::time::Instant>,
+    /// Wakes the security refresh before its tick, for a node that was
+    /// asked to open a value with a key it hasn't seen yet (#3409).
+    security_refresh_wanted: tokio::sync::Notify,
+    /// When a refresh was last asked for, in milliseconds since
+    /// `refresh_clock`; `u64::MAX` until the first. An atomic, so every
+    /// waiter on the node shares one limit without a lock.
+    security_refresh_asked_ms: std::sync::atomic::AtomicU64,
+    /// What `security_refresh_asked_ms` counts from.
+    refresh_clock: std::time::Instant,
+    /// First keys this node proposed that the state machine adopted, for
+    /// whoever records them as audit events (#3409). Bounded: with nobody
+    /// reading, the newest are dropped.
+    namespace_keys_created: (
+        tokio::sync::mpsc::Sender<NamespaceKeyCreated>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<NamespaceKeyCreated>>,
+    ),
     /// Test hook: writes and linearizable reads never return, as they don't
     /// on a leader that has lost its quorum and not yet stepped down.
     #[cfg(test)]
@@ -263,6 +297,13 @@ impl CouncilNode {
             leadership_proof: super::proof::SharedProof::new(),
             leader_security_view: tokio::sync::RwLock::new(None),
             leader_view_adopted: watch::Sender::new(std::time::Instant::now()),
+            security_refresh_wanted: tokio::sync::Notify::new(),
+            security_refresh_asked_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
+            refresh_clock: std::time::Instant::now(),
+            namespace_keys_created: {
+                let (sender, receiver) = tokio::sync::mpsc::channel(NAMESPACE_KEY_NOTICES);
+                (sender, tokio::sync::Mutex::new(receiver))
+            },
             state_machine,
             node_fault_membership: tokio::sync::Mutex::new(()),
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
@@ -464,6 +505,21 @@ impl CouncilNode {
         }
         #[cfg(test)]
         self.quorum_waits.send_modify(|waits| *waits += 1);
+        // A key the caller attached itself is one made after its namespace.
+        let with_namespace = !matches!(request, RaftRequest::WithNamespaceKeys { .. });
+        let request = self.with_namespace_keys(request).await?;
+        let carried: Vec<(String, String)> = match &request {
+            RaftRequest::WithNamespaceKeys { keys, .. } => keys
+                .iter()
+                .filter_map(|keypair| match &keypair.scope {
+                    crate::sesame::types::AgeKeyScope::Namespace(namespace) => {
+                        Some((namespace.clone(), keypair.public_key.clone()))
+                    }
+                    crate::sesame::types::AgeKeyScope::ClusterWide => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         // An entry no AppendEntries frame can carry would never replicate,
         // and every later commit would wait behind it (#2370).
         let bytes = super::types::json_len(&request);
@@ -483,7 +539,12 @@ impl CouncilNode {
         };
         let result = self.raft.client_write(request).await;
         match result {
-            Ok(resp) => Ok(resp.data),
+            Ok(resp) => {
+                if !carried.is_empty() {
+                    self.report_namespace_keys(carried, with_namespace).await;
+                }
+                Ok(resp.data)
+            }
             Err(e) => match e {
                 openraft::error::RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
                     Err(CouncilError::ForwardToLeader {
@@ -493,6 +554,139 @@ impl CouncilNode {
                 other => Err(CouncilError::WriteFailed(other.to_string())),
             },
         }
+    }
+
+    /// `request`, carrying the first secret key of each namespace it names
+    /// that has none yet (#3409).
+    ///
+    /// Every namespace has a key of its own from the entry that first
+    /// names it, so there's never a moment in which its values could only
+    /// be sealed for some other key. Apply must be deterministic and can't
+    /// roll a key, so the proposer does it here, on the way into the log.
+    /// The check reads this node's applied state, which can trail what's
+    /// committed; a second key for a namespace is dropped at apply.
+    ///
+    /// A node without the wrapping key can't wrap a private key. It leaves
+    /// the request alone, and [`crate::bun::namespace_keys`] catches up.
+    async fn with_namespace_keys(&self, request: RaftRequest) -> Result<RaftRequest, CouncilError> {
+        let Some(ikm) = self.wrapping_ikm() else {
+            return Ok(request);
+        };
+        if matches!(request, RaftRequest::WithNamespaceKeys { .. }) {
+            return Ok(request);
+        }
+        // One look at the applied state: which namespaces the write names
+        // (a proposal's, by its id), and which of them have no key.
+        let named = self
+            .state_machine
+            .read_desired(|state| {
+                let mut named = request.namespaces_named_in(state);
+                named.retain(|namespace| !state.security_state.has_namespace_key(namespace));
+                named
+            })
+            .await;
+        if named.is_empty() {
+            return Ok(request);
+        }
+        let mut keys = Vec::with_capacity(named.len());
+        for namespace in named {
+            let scope = crate::sesame::types::AgeKeyScope::Namespace(namespace.clone());
+            let (keypair, _identity) = crate::sesame::secret::generate_age_keypair(scope, ikm, 0)
+                .map_err(|error| {
+                CouncilError::WriteFailed(format!(
+                    "creating namespace {namespace}'s secret key failed: {error}"
+                ))
+            })?;
+            keys.push(keypair);
+        }
+        Ok(RaftRequest::WithNamespaceKeys {
+            keys,
+            change: Box::new(request),
+        })
+    }
+
+    /// Note each of `carried` (namespace, public key) that the state machine
+    /// adopted, for the audit log.
+    ///
+    /// Only the node that proposed a key gets here, and only a key that won
+    /// is noted, so each namespace's first key is recorded once however
+    /// many council members apply it. A write whose caller stopped waiting
+    /// (`WriteTimedOut`) never gets here, and a key it committed goes
+    /// unrecorded.
+    async fn report_namespace_keys(&self, carried: Vec<(String, String)>, with_namespace: bool) {
+        let security = self.local_security_state().await;
+        for (namespace, public_key) in carried {
+            let scope = crate::sesame::types::AgeKeyScope::Namespace(namespace.clone());
+            let adopted = security
+                .age_keypairs
+                .iter()
+                .any(|keypair| keypair.scope == scope && keypair.public_key == public_key);
+            if adopted {
+                // Full only when nobody records them: drop, don't wait.
+                let _ = self.namespace_keys_created.0.try_send(NamespaceKeyCreated {
+                    namespace,
+                    with_namespace,
+                });
+            }
+        }
+    }
+
+    /// The next first key this node proposed and the state machine adopted.
+    /// Waits until there is one.
+    pub async fn next_namespace_key_created(&self) -> Option<NamespaceKeyCreated> {
+        self.namespace_keys_created.1.lock().await.recv().await
+    }
+
+    /// Every such key noted so far and not yet taken, without waiting.
+    pub async fn take_namespace_keys_created(&self) -> Vec<NamespaceKeyCreated> {
+        let mut receiver = self.namespace_keys_created.1.lock().await;
+        let mut taken = Vec::new();
+        while let Ok(created) = receiver.try_recv() {
+            taken.push(created);
+        }
+        taken
+    }
+
+    /// Ask for the security refresh to run now instead of at its next tick.
+    /// It's a request, not a wait: the caller carries on. Returns whether
+    /// this call asked.
+    ///
+    /// At most one request every [`SECURITY_REFRESH_REQUEST_INTERVAL`] gets
+    /// through, for the whole node. A launch waiting for a key looks again
+    /// four times a second, and an app with an instance on every node does
+    /// that from every node at once: each refresh is a request to the
+    /// leader, and the key isn't there any sooner for being asked for
+    /// more often.
+    pub fn request_security_refresh(&self) -> bool {
+        self.request_security_refresh_at(std::time::Instant::now())
+    }
+
+    fn request_security_refresh_at(&self, now: std::time::Instant) -> bool {
+        use std::sync::atomic::Ordering;
+        let now_ms = u64::try_from(
+            now.saturating_duration_since(self.refresh_clock)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX - 1);
+        let interval_ms =
+            u64::try_from(SECURITY_REFRESH_REQUEST_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        // One atomic step, so two waiters asking at once get one request.
+        let asked = self
+            .security_refresh_asked_ms
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                (last == u64::MAX || now_ms.saturating_sub(last) >= interval_ms).then_some(now_ms)
+            })
+            .is_ok();
+        if asked {
+            self.security_refresh_wanted.notify_one();
+        }
+        asked
+    }
+
+    /// What wakes the security refresh early (see
+    /// [`Self::request_security_refresh`]).
+    pub fn security_refresh_wanted(&self) -> &tokio::sync::Notify {
+        &self.security_refresh_wanted
     }
 
     /// Return the current leader's node ID, if known.
@@ -1681,6 +1875,34 @@ mod tests {
     // -----------------------------------------------------------------------
     // Bootstrap tests
     // -----------------------------------------------------------------------
+
+    /// #3409: a launch waiting for a namespace's key looks again every
+    /// 250 ms, and each look asks for a refresh. The node lets one request
+    /// through a second, whoever asks.
+    #[tokio::test]
+    async fn many_requests_within_a_second_ask_for_one_security_refresh() {
+        let (nodes, _router) = create_cluster(1).await;
+        let node = &nodes[0];
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        let asked: Vec<bool> = [0, 250, 500, 750, 999]
+            .into_iter()
+            .map(|ms| node.request_security_refresh_at(at(ms)))
+            .collect();
+        assert_eq!(asked, [true, false, false, false, false]);
+        // The one request is there for the refresh loop to find.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            node.security_refresh_wanted().notified(),
+        )
+        .await
+        .expect("the first request woke the refresh");
+
+        assert!(node.request_security_refresh_at(at(1000)), "a second later");
+        assert!(!node.request_security_refresh_at(at(1250)));
+        assert!(node.request_security_refresh_at(at(2000)));
+    }
 
     #[tokio::test]
     async fn single_node_becomes_leader() {

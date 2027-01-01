@@ -237,6 +237,15 @@ pub(super) enum DeployOp {
         spec: Box<AppSpec>,
         reply: oneshot::Sender<Result<Option<u16>, BunError>>,
     },
+    /// Whether the key of `spec`'s namespace is on this node, for a spec
+    /// with sealed values: `Err(SecretKeyPending)` when it isn't yet. It
+    /// touches nothing, so a rollout can ask before it stops anything.
+    CheckSecretKey {
+        app_name: String,
+        namespace: String,
+        spec: Box<AppSpec>,
+        reply: oneshot::Sender<Result<(), BunError>>,
+    },
     /// Fast pre-create bookkeeping for a rolling-redeploy instance: fail closed
     /// on undecryptable secrets, prepare its identity dir, build the OCI spec.
     PrepareRollingInstance {
@@ -375,6 +384,7 @@ impl DeployOp {
             DeployOp::FinishFreshInstance { .. } => "finish_fresh_instance",
             DeployOp::ProvisionIdentity { .. } => "provision_identity",
             DeployOp::ReserveRollingInstance { .. } => "reserve_rolling_instance",
+            DeployOp::CheckSecretKey { .. } => "check_secret_key",
             DeployOp::PrepareRollingInstance { .. } => "prepare_rolling_instance",
             DeployOp::RegisterRollingInstance { .. } => "register_rolling_instance",
             DeployOp::RetainRollingInstance { .. } => "retain_rolling_instance",
@@ -581,6 +591,93 @@ where
             }
             outcome => return outcome,
         }
+    }
+}
+
+/// How often a deploy worker asks again while a namespace's secret key
+/// hasn't reached this node.
+pub(super) const KEY_PENDING_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long it keeps asking. A node outside the council reads the leader's
+/// security view every five seconds, and the loop asks for it at once when
+/// it finds the key missing, so three of those intervals is generous.
+#[cfg(not(test))]
+pub(super) const KEY_PENDING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+/// Under test, long enough for a key that arrives and short enough to wait
+/// out one that never does.
+#[cfg(test)]
+pub(super) const KEY_PENDING_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Ask the loop for a launch step until the namespace's secret key is on
+/// this node, or `patience` runs out (#3409). The loop can't wait for the
+/// key without stalling; the worker can. What comes back after `patience`
+/// is still [`BunError::SecretKeyPending`], for the caller to word.
+pub(super) async fn retry_while_key_pending<T, F, Fut>(
+    patience: std::time::Duration,
+    mut attempt: F,
+) -> Result<T, BunError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BunError>>,
+{
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        match attempt().await {
+            Err(BunError::SecretKeyPending { .. })
+                if tokio::time::Instant::now() + KEY_PENDING_RECHECK < deadline =>
+            {
+                tokio::time::sleep(KEY_PENDING_RECHECK).await;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// A first start whose key never came. The placement reconciler retries a
+/// failed first deploy (`cluster::orchestrate`, with `DeployBackoff`), and
+/// only the reconciler starts an app on a node that has a council, so the
+/// message can promise it.
+pub(super) fn fresh_start_without_its_key(
+    error: BunError,
+    waited: std::time::Duration,
+) -> BunError {
+    match error {
+        BunError::SecretKeyPending {
+            app_name,
+            namespace,
+        } => BunError::DeployFailed {
+            app_name,
+            reason: format!(
+                "{} after {} s; the launch will be retried",
+                crate::sesame::secret::key_not_here(&namespace),
+                waited.as_secs()
+            ),
+        },
+        other => other,
+    }
+}
+
+/// A rolling replacement whose key never came. Nothing retries it: the
+/// failure aborts the rollout, so the message promises nothing.
+pub(super) fn replacement_without_its_key(
+    error: BunError,
+    instance_id: &InstanceId,
+    waited: std::time::Duration,
+) -> BunError {
+    match error {
+        BunError::SecretKeyPending {
+            app_name,
+            namespace,
+        } => BunError::DeployFailed {
+            app_name,
+            reason: format!(
+                "cannot start {}: {} after {} s",
+                instance_id.0,
+                crate::sesame::secret::key_not_here(&namespace),
+                waited.as_secs()
+            ),
+        },
+        other => other,
     }
 }
 
@@ -914,21 +1011,24 @@ impl DeployOps {
         namespace: &str,
         spec: &AppSpec,
     ) -> Result<PreparedInstance, BunError> {
-        retry_while_still_running(|| {
-            self.call(
-                |reply| DeployOp::PrepareFreshInstance {
-                    instance_id: instance_id.clone(),
-                    app_name: app_name.to_string(),
-                    namespace: namespace.to_string(),
-                    spec: Box::new(spec.clone()),
-                    reply,
-                },
-                Err(BunError::InstanceNotFound {
-                    instance_id: instance_id.clone(),
-                }),
-            )
+        retry_while_key_pending(KEY_PENDING_PATIENCE, || {
+            retry_while_still_running(|| {
+                self.call(
+                    |reply| DeployOp::PrepareFreshInstance {
+                        instance_id: instance_id.clone(),
+                        app_name: app_name.to_string(),
+                        namespace: namespace.to_string(),
+                        spec: Box::new(spec.clone()),
+                        reply,
+                    },
+                    Err(BunError::InstanceNotFound {
+                        instance_id: instance_id.clone(),
+                    }),
+                )
+            })
         })
         .await
+        .map_err(|error| fresh_start_without_its_key(error, KEY_PENDING_PATIENCE))
     }
 
     pub(super) async fn store_oci_spec(
@@ -1157,6 +1257,31 @@ impl DeployOps {
         .await
     }
 
+    /// Wait, up to [`KEY_PENDING_PATIENCE`], for the key of `spec`'s
+    /// namespace to reach this node, before anything is stopped for the
+    /// spec's sake. `Err(SecretKeyPending)` when it never came; any other
+    /// trouble with the keys is left for the launch itself to report.
+    pub(super) async fn await_secret_key(
+        &self,
+        app_name: &str,
+        namespace: &str,
+        spec: &AppSpec,
+    ) -> Result<(), BunError> {
+        retry_while_key_pending(KEY_PENDING_PATIENCE, || {
+            self.call(
+                |reply| DeployOp::CheckSecretKey {
+                    app_name: app_name.to_string(),
+                    namespace: namespace.to_string(),
+                    spec: Box::new(spec.clone()),
+                    reply,
+                },
+                // The loop has gone: the launch finds that out for itself.
+                Ok(()),
+            )
+        })
+        .await
+    }
+
     pub(super) async fn prepare_rolling_instance(
         &self,
         instance_id: &InstanceId,
@@ -1165,22 +1290,25 @@ impl DeployOps {
         spec: &AppSpec,
         host_port: Option<u16>,
     ) -> Result<crate::grill::oci::OciSpec, BunError> {
-        retry_while_still_running(|| {
-            self.call(
-                |reply| DeployOp::PrepareRollingInstance {
-                    instance_id: instance_id.clone(),
-                    app_name: app_name.to_string(),
-                    namespace: namespace.to_string(),
-                    spec: Box::new(spec.clone()),
-                    host_port,
-                    reply,
-                },
-                Err(BunError::InstanceNotFound {
-                    instance_id: instance_id.clone(),
-                }),
-            )
+        retry_while_key_pending(KEY_PENDING_PATIENCE, || {
+            retry_while_still_running(|| {
+                self.call(
+                    |reply| DeployOp::PrepareRollingInstance {
+                        instance_id: instance_id.clone(),
+                        app_name: app_name.to_string(),
+                        namespace: namespace.to_string(),
+                        spec: Box::new(spec.clone()),
+                        host_port,
+                        reply,
+                    },
+                    Err(BunError::InstanceNotFound {
+                        instance_id: instance_id.clone(),
+                    }),
+                )
+            })
         })
         .await
+        .map_err(|error| replacement_without_its_key(error, instance_id, KEY_PENDING_PATIENCE))
     }
 
     pub(super) async fn register_rolling_instance(
@@ -1999,6 +2127,23 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // A rollout that can't start one replacement rolls back, so
                 // none of the new spec's replicas can run here.
                 self.note_admission(&app_name, &namespace, spec.replica_ordinals(), &result);
+                let _ = reply.send(result);
+            }
+            DeployOp::CheckSecretKey {
+                app_name,
+                namespace,
+                spec,
+                reply,
+            } => {
+                let result = match self.identities_for(&namespace, &spec).await {
+                    Err(super::launch::SealedLaunchRefusal::KeyNotHere) => {
+                        Err(BunError::SecretKeyPending {
+                            app_name,
+                            namespace,
+                        })
+                    }
+                    _ => Ok(()),
+                };
                 let _ = reply.send(result);
             }
             DeployOp::PrepareRollingInstance {

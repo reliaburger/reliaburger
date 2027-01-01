@@ -49,7 +49,7 @@ pub struct InitResult {
     pub security_state: SecurityState,
     /// The first node's certificate (private key stays on this node).
     pub node_certificate: NodeCertificate,
-    /// The age public key (for encrypting secrets).
+    /// The `default` namespace's age public key (for encrypting its secrets).
     pub age_public_key: String,
     /// The cluster name.
     pub cluster_name: String,
@@ -77,10 +77,17 @@ pub fn initialize_cluster(cluster_name: &str, node_id: &str) -> Result<InitResul
     // Step 2: Generate the full CA hierarchy
     let hierarchy: CaHierarchy = ca::generate_ca_hierarchy(cluster_name, &master_secret)?;
 
-    // Step 3: Generate an age keypair for secret encryption
+    // Step 3: Generate the age keypairs for secret encryption: the
+    // cluster's, and the `default` namespace's, which exists from the start
+    // and like every namespace has a key of its own (#3409).
     let (age_keypair, _age_identity) =
         secret::generate_age_keypair(AgeKeyScope::ClusterWide, &master_secret, 0)?;
-    let age_public_key = age_keypair.public_key.clone();
+    let (default_keypair, _default_identity) = secret::generate_age_keypair(
+        AgeKeyScope::Namespace(super::types::DEFAULT_NAMESPACE.to_string()),
+        &master_secret,
+        0,
+    )?;
+    let age_public_key = default_keypair.public_key.clone();
 
     // Step 3b: Generate OIDC Ed25519 signing keypair
     let oidc_issuer = format!("https://{cluster_name}.reliaburger.dev");
@@ -133,7 +140,7 @@ pub fn initialize_cluster(cluster_name: &str, node_id: &str) -> Result<InitResul
             hierarchy.workload.ca,
             hierarchy.ingress.ca,
         ],
-        age_keypairs: vec![age_keypair],
+        age_keypairs: vec![age_keypair, default_keypair],
         api_tokens: vec![],
         join_tokens: vec![],
         next_serial: 6, // Next available serial after root(1), node(2), workload(3), ingress(4), first-node(5)
@@ -304,11 +311,27 @@ mod tests {
     fn initialize_cluster_generates_age_keypair() {
         let result = initialize_cluster("test", "node-01").unwrap();
 
-        assert!(!result.age_public_key.is_empty());
-        assert_eq!(result.security_state.age_keypairs.len(), 1);
+        let scopes: Vec<&AgeKeyScope> = result
+            .security_state
+            .age_keypairs
+            .iter()
+            .map(|keypair| &keypair.scope)
+            .collect();
         assert_eq!(
-            result.security_state.age_keypairs[0].scope,
-            AgeKeyScope::ClusterWide
+            scopes,
+            [
+                &AgeKeyScope::ClusterWide,
+                &AgeKeyScope::Namespace("default".into())
+            ]
+        );
+        assert_eq!(
+            result.age_public_key,
+            result
+                .security_state
+                .namespace_age_keypair("default")
+                .unwrap()
+                .public_key,
+            "the key init reports is the default namespace's, not the cluster's"
         );
     }
 

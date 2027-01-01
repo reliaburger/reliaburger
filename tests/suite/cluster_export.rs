@@ -2,10 +2,11 @@
 //!
 //! Two clusters, each a one-voter council behind a real API on a loopback
 //! port, with its own wrapping key and secret keys. The first holds every
-//! kind the export carries: two namespaces (one with a quota and its own
-//! secret key), an app of the same name in each with a sealed secret, a
-//! permission, a policy and a scheduled job. Exporting it, importing into
-//! the empty second cluster and exporting that gives the same export.
+//! kind the export carries: two namespaces, each with its own secret key
+//! as every namespace has (#3409), an app of the same name in each with a
+//! secret sealed for it, a permission, a policy and a scheduled job.
+//! Exporting it, importing into the empty second cluster and exporting
+//! that gives the same export.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -79,22 +80,9 @@ impl TestCluster {
             .await
             .unwrap();
 
+        // No namespace-key loop runs here: each key has to arrive in the
+        // entry that makes its namespace.
         let shutdown = CancellationToken::new();
-        // The leader's namespace-key loop, as `bun` runs it.
-        let keys_council = Arc::clone(&council);
-        let keys_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            while !keys_shutdown.is_cancelled() {
-                reliaburger::bun::namespace_keys::provision_namespace_keys_once(
-                    &keys_council,
-                    None,
-                    "node-1",
-                )
-                .await
-                .ok();
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        });
 
         let (tx, rx) = mpsc::channel(64);
         let api = reliaburger::bun::api::router(
@@ -146,14 +134,23 @@ impl TestCluster {
             .unwrap_or_else(|error| panic!("{error}\n{manifest}"));
     }
 
-    async fn public_key(&self, namespace: Option<&str>) -> String {
-        for _ in 0..200 {
-            if let Ok(key) = self.client.secret_public_key(namespace).await {
-                return key.public_key;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("no secret key for {namespace:?}");
+    /// `namespace`'s key, asked for once: it's there as soon as the
+    /// namespace is.
+    async fn public_key(&self, namespace: &str) -> String {
+        self.client
+            .secret_public_key(Some(namespace))
+            .await
+            .unwrap_or_else(|error| panic!("no secret key for {namespace}: {error}"))
+            .public_key
+    }
+
+    /// The cluster's own key, which opens no workload's values.
+    async fn cluster_key(&self) -> String {
+        self.client
+            .secret_public_key(None)
+            .await
+            .unwrap()
+            .public_key
     }
 
     /// The value the cluster stores for `app`'s `key`, opened with the
@@ -213,17 +210,18 @@ async fn fill(cluster: &TestCluster) {
     cluster
         .apply(
             "[namespace.prod]\ncpu = '8000m'\nmemory = '16Gi'\nmax_apps = 10\n\
-             max_replicas = 20\nsecret_key = true\n\
+             max_replicas = 20\n\
              [namespace.staging]\ncpu = '2000m'\n\
              [permission.deployers]\nactions = ['deploy', 'scale']\nnamespaces = ['staging']\n\
              [policy.no-latest]\ndeny = \"app.image.endsWith(':latest')\"\n\
              message = 'pin a version'\n",
         )
         .await;
-    let prod_key = cluster.public_key(Some("prod")).await;
-    let cluster_key = cluster.public_key(None).await;
+    let prod_key = cluster.public_key("prod").await;
+    let staging_key = cluster.public_key("staging").await;
+    assert_ne!(prod_key, staging_key);
     let prod_secret = secret::encrypt_secret(SECRET, &prod_key).unwrap();
-    let staging_secret = secret::encrypt_secret(SECRET, &cluster_key).unwrap();
+    let staging_secret = secret::encrypt_secret(SECRET, &staging_key).unwrap();
     cluster
         .apply(&format!(
             "[app.web]\nimage = 'web:v1'\nnamespace = 'prod'\nreplicas = 2\n\
@@ -332,6 +330,62 @@ async fn an_export_imported_into_an_empty_cluster_exports_the_same() {
             .values()
             .any(|contents| contents.contains(operator.to_string().expose_secret()))
     );
+
+    old.stop().await;
+    new.stop().await;
+}
+
+/// #3409: a namespace no config declares (its apps just name it) has a key
+/// on the old cluster from its first app. The new cluster has no such
+/// namespace yet, so the import declares it to get a key to seal for,
+/// rather than sealing for the cluster's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_seals_an_undeclared_namespaces_values_for_its_own_key() {
+    let old = TestCluster::start(3, *b"cluster-c-wrapping-material-32b!").await;
+    let new = TestCluster::start(4, *b"cluster-d-wrapping-material-32b!").await;
+    old.apply("[app.seed]\nimage = 'seed:v1'\nnamespace = 'edge'\n")
+        .await;
+    let edge_key = old.public_key("edge").await;
+    assert_ne!(edge_key, old.cluster_key().await);
+    let sealed = secret::encrypt_secret(SECRET, &edge_key).unwrap();
+    old.apply(&format!(
+        "[app.cache]\nimage = 'cache:v1'\nnamespace = 'edge'\n\
+         [app.cache.env]\nTOKEN = '{sealed}'\n"
+    ))
+    .await;
+    assert!(old.council.desired_state().await.namespaces.is_empty());
+
+    let work = tempfile::tempdir().unwrap();
+    let key_path = work.path().join("export.key");
+    let operator_key = cluster_export::keygen(&key_path).unwrap().public_key;
+    let export = work.path().join("export");
+    cluster_export::export(&old.client, &export, Some(&operator_key))
+        .await
+        .unwrap();
+
+    let imported = cluster_export::import(&new.client, &export, Some(&key_path))
+        .await
+        .unwrap();
+
+    assert_eq!(imported.secrets, 1);
+    assert_eq!(imported.imported.namespaces, 1, "it declared edge");
+    let cache = AppId::new("cache", "edge");
+    assert_eq!(new.stored_secret(&cache, "TOKEN").await, SECRET);
+    let desired = new.council.desired_state().await;
+    assert_eq!(
+        desired.namespaces.get("edge"),
+        Some(&reliaburger::config::NamespaceSpec::default())
+    );
+    // Nothing on the new cluster opens with its cluster key.
+    let stored = desired.apps[&cache].env["TOKEN"].as_str().to_string();
+    let cluster_ids: Vec<_> = desired
+        .security_state
+        .age_keypairs_for_scope(&AgeKeyScope::ClusterWide)
+        .into_iter()
+        .filter_map(|keypair| secret::unwrap_age_identity(keypair, &new.ikm).ok())
+        .collect();
+    assert_eq!(cluster_ids.len(), 1);
+    assert!(secret::decrypt_secret(&stored, &cluster_ids[0]).is_err());
 
     old.stop().await;
     new.stop().await;

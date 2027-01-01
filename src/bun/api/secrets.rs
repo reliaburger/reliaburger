@@ -36,16 +36,45 @@ fn scope_label(scope: &crate::sesame::types::AgeKeyScope) -> String {
     }
 }
 
-/// Read the active public encryption recipient from locally applied state:
-/// the cluster's, or with `?namespace=` that namespace's own.
+/// The answer to someone asking for a namespace's key when it has none:
+/// never the cluster's key in its place (#3409).
+fn no_namespace_key(namespace: &str, in_use: bool) -> Response {
+    if in_use {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "namespace {namespace}'s secret key isn't ready yet: ask again in a few seconds"
+            ),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        format!(
+            "namespace {namespace} doesn't exist yet, so it has no secret key: apply a config \
+             with a [namespace.{namespace}] section (an empty one will do), then ask again"
+        ),
+    )
+        .into_response()
+}
+
+/// Read the active public encryption recipient: with `?namespace=` that
+/// namespace's own, the key its values are sealed with; without, the
+/// cluster's, which opens no workload's values.
 ///
 /// Publishing a recipient grants no decryption authority. Scoped read-only
 /// users may encrypt new values without gaining access to any private key.
 /// A token scoped to other namespaces still can't ask about this one.
+///
+/// A namespace has its key from the entry that first names it. This node's
+/// replica can trail that entry by a moment, so when it finds no key it
+/// doesn't say there is none on its own word (#3389): a follower asks the
+/// leader, and the leader confirms it still leads and looks again.
 pub(super) async fn secret_public_key_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     State(state): State<ApiState>,
     Query(query): Query<PublicKeyQuery>,
+    headers: HeaderMap,
 ) -> Response {
     if let Err(response) =
         crate::sesame::auth::authorize(auth.as_deref(), crate::sesame::types::ApiRole::ReadOnly)
@@ -69,34 +98,48 @@ pub(super) async fn secret_public_key_handler(
         Some(namespace) => crate::sesame::types::AgeKeyScope::Namespace(namespace.clone()),
         None => crate::sesame::types::AgeKeyScope::ClusterWide,
     };
-    let security = council.security_state().await;
-    let Some(keypair) = security
-        .age_keypairs
-        .iter()
-        .filter(|key| key.scope == scope && !key.read_only)
-        .max_by_key(|key| key.generation)
-    else {
-        return match &query.namespace {
-            Some(namespace) => (
-                StatusCode::NOT_FOUND,
-                format!(
-                    "namespace {namespace} has no secret key of its own: its values use the \
-                     cluster key, unless [namespace.{namespace}] sets secret_key = true"
-                ),
-            )
-                .into_response(),
-            None => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no active cluster encryption key available",
-            )
-                .into_response(),
-        };
+    let active = |security: &crate::sesame::types::SecurityState| {
+        security
+            .age_keypairs
+            .iter()
+            .filter(|key| key.scope == scope && !key.read_only)
+            .max_by_key(|key| key.generation)
+            .map(|keypair| crate::sesame::types::SecretPublicKey {
+                public_key: keypair.public_key.clone(),
+                generation: keypair.generation,
+            })
     };
-    Json(crate::sesame::types::SecretPublicKey {
-        public_key: keypair.public_key.clone(),
-        generation: keypair.generation,
-    })
-    .into_response()
+    if let Some(key) = active(council.security_state().await.as_ref()) {
+        return Json(key).into_response();
+    }
+    let Some(namespace) = &query.namespace else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no active cluster encryption key available",
+        )
+            .into_response();
+    };
+    // Not here: perhaps not here yet. Only the leader can say for sure.
+    if let Some(leader) = crate::bun::leadership::council_to_forward_to(&state).await {
+        let path = format!(
+            "/v1/secret/public-key?{}",
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("namespace", namespace)
+                .finish()
+        );
+        return crate::bun::batch::forward_get_to_leader(&state, leader, &path, &headers).await;
+    }
+    // This node has just proved it leads, so what it has applied is all
+    // there is: look once more, for an entry that landed since the first look.
+    if let Some(key) = active(council.security_state().await.as_ref()) {
+        return Json(key).into_response();
+    }
+    let in_use = council
+        .read_desired(|desired| {
+            crate::bun::namespace_keys::namespaces_in_use(desired).contains(namespace)
+        })
+        .await;
+    no_namespace_key(namespace, in_use)
 }
 
 /// Rotate or finalise a secret encryption key via Raft: the cluster's, or
@@ -185,8 +228,8 @@ pub(super) async fn secret_rotate_handler(
         Some(namespace) => crate::sesame::types::AgeKeyScope::Namespace(namespace.clone()),
         None => crate::sesame::types::AgeKeyScope::ClusterWide,
     };
-    // A namespace gets its first key by opting in, which also re-seals its
-    // values; rotating can't stand in for that.
+    // A namespace's first key comes with the namespace, never from a
+    // rotation: one with no key doesn't exist yet.
     if let Some(namespace) = &req.namespace
         && !council.security_state().await.has_namespace_key(namespace)
     {
@@ -194,8 +237,7 @@ pub(super) async fn secret_rotate_handler(
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "error": format!(
-                    "namespace {namespace} has no secret key to rotate: set secret_key = true \
-                     in [namespace.{namespace}] and apply it first"
+                    "namespace {namespace} has no secret key to rotate: it doesn't exist yet"
                 )
             })),
         )
@@ -280,7 +322,6 @@ pub(super) async fn secret_rotate_handler(
             .write(crate::council::RaftRequest::RotateSecretKey {
                 scope: scope.clone(),
                 new_keypair,
-                resealed: Vec::new(),
             })
             .await
         {

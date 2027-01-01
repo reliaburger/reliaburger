@@ -4,11 +4,12 @@
 /// The cluster uses a single default namespace unless others are created.
 use serde::{Deserialize, Serialize};
 
-/// Resource quotas and secret isolation for a namespace.
+/// Resource quotas for a namespace.
 ///
 /// All quota fields are optional — omitted fields mean no quota for that
-/// resource.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// resource. Every namespace has its own secret encryption key, declared
+/// or not, so there's no setting for it (#3409).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamespaceSpec {
     /// Total CPU budget, e.g. "8000m".
@@ -21,13 +22,6 @@ pub struct NamespaceSpec {
     pub max_apps: Option<u32>,
     /// Maximum total replica count across all apps.
     pub max_replicas: Option<u32>,
-    /// Whether this namespace has its own secret encryption key (F05 I4).
-    ///
-    /// Once the leader has created the key, the namespace's `ENC[AGE:...]`
-    /// values decrypt only with it, never with the cluster-wide key.
-    /// Turning the flag off again doesn't remove the key.
-    #[serde(default)]
-    pub secret_key: bool,
 }
 
 #[cfg(test)]
@@ -60,15 +54,19 @@ mod tests {
         assert_eq!(ns.gpu, None);
         assert_eq!(ns.max_apps, None);
         assert_eq!(ns.max_replicas, None);
-        assert!(
-            !ns.secret_key,
-            "a namespace shares the cluster key by default"
-        );
     }
 
     #[test]
-    fn a_namespace_opts_in_to_its_own_secret_key() {
-        let ns: NamespaceSpec = toml::from_str("secret_key = true").unwrap();
-        assert!(ns.secret_key);
+    fn a_namespace_that_sets_nothing_is_still_a_namespace() {
+        let ns: NamespaceSpec = toml::from_str("").unwrap();
+        assert_eq!(ns.cpu, None);
+    }
+
+    /// #3409: every namespace has its own key, so the old opt-in is gone
+    /// and a config that still sets it is told so by the parser.
+    #[test]
+    fn the_secret_key_setting_is_gone() {
+        let error = toml::from_str::<NamespaceSpec>("secret_key = true").unwrap_err();
+        assert!(error.to_string().contains("secret_key"), "{error}");
     }
 }

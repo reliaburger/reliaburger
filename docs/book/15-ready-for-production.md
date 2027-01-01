@@ -983,12 +983,14 @@ status. What's left is the alert's real history, and its last word has to be `re
 
 The secrets feature was the first to need something the layer doesn't hand it: a
 manifest that can't exist until the cluster does. An `ENC[AGE:...]` value is sealed to
-*this* cluster's public key, and the cluster's key is born at `relish init`. So
-`features/secrets.toml` holds only the namespace (`[namespace.soak-secret]` with
-`secret_key = true`), and the `applied` hook writes the two apps itself. `soak-secret` runs
-one instance per node in `default`, with `SOAK_SECRET` sealed to the cluster key and
+a public key of *this* cluster, and its keys are born with it. So
+`features/secrets.toml` holds only the namespace (`[namespace.soak-secret]`), and the
+`applied` hook writes the two apps itself. `soak-secret` runs
+one instance per node in `default`, with `SOAK_SECRET` sealed to `default`'s key and
 `SOAK_PROVIDED = "PROVIDER[soak:value]"`, which a little shell script on each node answers
-from a root-only file. `soak-secret-ns` runs in the opted-in namespace, sealed to its key.
+from a root-only file. `soak-secret-ns` runs in the `soak-secret` namespace, sealed to its key.
+(Until every namespace got its own key, in chapter 10, the first of those was the cluster's
+key and the namespace had to opt in.)
 
 The awkward part is proving a secret arrived without writing it down. The record is a
 public document, and the evidence directory gets copied around. So the plaintexts are
@@ -1004,8 +1006,8 @@ whichever node's endpoint you gave it. Fine for a person; useless for "every ins
 
 Then the feature makes the values move. Every cycle slot gives all three values new
 plaintexts, writes the provider's file on each node, rolls both apps and times how long
-the new digests take to reach every instance (300 s at most). Once a tier it rotates the
-cluster key and the namespace's key together, finalises too early (refused, and the
+the new digests take to reach every instance (300 s at most). Once a tier it rotates
+`default`'s key and the namespace's key together, finalises too early (refused, and the
 refusal has to name the app), re-seals the same plaintexts, rolls, finalises and rolls
 again, so the last start happens with only the new keys left. Once a tier it checks the
 other direction: a value sealed for one namespace mustn't start in the other, a read-only

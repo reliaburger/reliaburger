@@ -520,10 +520,10 @@ pub struct AgeKeypair {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AgeKeyScope {
-    /// Cluster-wide default keypair.
+    /// The cluster's own keypair. It opens no workload's values (§5.5).
     ClusterWide,
 
-    /// Namespace-scoped keypair, for a namespace with `secret_key = true` (§5.5).
+    /// A namespace's keypair, the only kind that opens its values (§5.5).
     Namespace(String),
 }
 ```
@@ -1284,7 +1284,7 @@ $ relish secret encrypt --pubkey age1qy8m5kz... "my-secret-value"
 ENC[AGE:YWdlLWVuY3J5cHRpb24...]
 ```
 
-> **Status:** `relish secret pubkey`, `relish secret encrypt` and `relish secret rotate` (start and `--finalize`) are all implemented. Rotation drives `RaftRequest::RotateSecretKey` / `FinalizeSecretRotation` through the council state machine. `--namespace` rotates and finalises one namespace's own key instead of the cluster-wide one (F05 I4, see the namespace-scoped keys note below).
+> **Status:** `relish secret pubkey`, `relish secret encrypt` and `relish secret rotate` (start and `--finalize`) are all implemented. Rotation drives `RaftRequest::RotateSecretKey` / `FinalizeSecretRotation` through the council state machine. Each takes `--namespace` and means the `default` namespace without it: every namespace has its own key, and the CLI never prints or rotates the cluster-wide one (F05 I4, #3409, see the namespace keys note below).
 
 The `relish` CLI uses the age public key to encrypt. No cluster access required. The ciphertext is embedded in the TOML app configuration and checked into git.
 
@@ -1292,14 +1292,34 @@ The `relish` CLI uses the age public key to encrypt. No cluster access required.
 
 1. Bun reads the app configuration (from Lettuce/git or direct deploy).
 2. For each env var value matching `ENC[AGE:...]`, Bun requests decryption from the council.
-3. The council decrypts using the age private key (cluster-wide or namespace-scoped).
+3. The council decrypts using the namespace's age private key, never the cluster-wide one.
 4. The plaintext is returned over the mTLS channel.
 5. Bun injects the plaintext as an environment variable. The runtime needs the full launch spec on disk to start and adopt the instance, so plaintext reaches disk only in root-only files (mode 0600, in owner-only directories): the runc bundle's `config.json`, deleted when the instance retires; the agent's adoption record, removed with the instance; and the runtime's own launch intent. Retiring the intent cuts every environment entry down to its variable name, so a retired intent keeps no value (`OciSpec::without_environment_values`); recovery compares a spec with an intent's copy through `OciSpec::matches_journal`, which accepts the scrubbed form.
 6. A decryption audit event is logged: which secret, which app, which node, timestamp.
 
 **Reading a spec back (#1322, #2857):** the spec read (`GET /v1/apps/{app}/{namespace}/spec`, `bun::spec_read`), the deploy history route, the dashboard's env page (`brioche::types::safe_env`) and a proposal's diff never return a secret, whatever the token's role, and all decide by `spec_read::why_secret`. An env value is replaced with `[redacted]` when it is `ENC[AGE:...]` (reason `encrypted`); when `redact::is_secret_env_name` matches its name, a rule wider than the log redactor's: `pass`, `secret`, `credential`, `auth`, `dsn`, `webhook`, `salt`, `pepper`, `signature`, `cookie`, `session`, `private` or a connection string anywhere in the name, or a word `pw`, `pwd`, `sig`, `token` or one ending in `key` unless `id`, `file` or `path` follows (`secret_name`); or when `redact::looks_like_credential` matches its value: anything `redact_secrets` would change, a vendor token prefix, a Slack or Discord webhook, `AccountKey=`, `Pwd=`, `sig=`, `X-Amz-Signature=`, a JSON `"pass"` or `"auth"` field, or one random-looking token of 24+ mixed-case base64 characters at 3.5+ bits per character, or 32+ hex digits (`credential`). Plain config is shown. Inline config file content always goes (`config_file`), and command, argument and script words lose what the rules recognise. `[security] spec_redaction = "all"` hides every env value (`strict`). The strictest setting among the nodes an answer passes through wins: the view carries the `mode` it applied, a follower re-redacts the leader's answer with `spec_read::reredact`, and the history answer carries each node's setting so the collecting node redacts every entry with the strictest. A proposal's diff takes its changed paths from the specs as they are and its values from both specs run through `redact_spec` with the building node's setting (#2861), so sidecar, init and config file secrets are hidden too; the dashboard uses its own node's setting. A `PROVIDER[...]` reference always stays. The answer lists each hidden path in `redacted` and why in `reasons`. A proposal's shown revisions (`revisions` in its view, and the revision a rollback summary names an end by) hash the spec after `redact_spec` under `"all"`, never the raw spec (#2865): the raw hash's 48-bit prefix let a reader, who sees every other byte, test guesses at a weak secret offline. The raw-spec revision stays internal, for the approval's conflict check; a compacted proposal shows empty revisions. **Limitation:** a secret kept as plain text under a bland name with no recognisable shape is shown in the default mode; encrypt it, take it from a provider, or set `"all"` on every node.
 
-**Namespace-scoped keys (F05 I4, opt-in):** `secret_key = true` in `[namespace.X]` gives the namespace its own age keypair, wrapped with HKDF like the cluster key. Raft apply must be deterministic, so the state machine can't generate it: the leader's `bun::namespace_keys` loop finds opted-in namespaces with no key, generates generation 0, decrypts the namespace's stored `ENC[AGE:...]` app values with the cluster-wide keys, seals them again to the new key, and proposes key and values as one `RaftRequest::RotateSecretKey { scope: Namespace(X), resealed, .. }`. Each `ResealedSecret` carries the ciphertext the leader read; the state machine refuses the whole entry if any value changed since, belongs to another namespace, or the scope already has a key, and the leader retries on its next tick. Once a namespace has a key, its values decrypt **only** with that namespace's keys (`SecurityState::decryption_keypairs`): there is no fallback to the cluster-wide key, or a cluster-sealed value would still open there. A namespace without a key uses the cluster-wide keys only. Rotation and finalise are per namespace (`relish secret rotate [--finalize] --namespace X`, `POST /v1/secret/rotate {"namespace": "X"}`), refused for a namespace with no key, and limited to unscoped Admins; `GET /v1/secret/public-key?namespace=X` serves its active public key. Job specs aren't stored desired state, so they aren't re-sealed. **Limitation:** until the master key is split (F03b), every node holds the master key and can unwrap every namespace's key, so the boundary is against other tenants' tokens and workloads, not against a compromised node.
+**A key per namespace (F05 I4, by default since #3409):** every namespace has its own age keypair, wrapped with HKDF like the cluster key, and its values decrypt **only** with that namespace's keys (`SecurityState::decryption_keypairs`). There is no fallback to the cluster-wide key, or a cluster-sealed value would open in every namespace; a namespace with no key opens nothing. There's no setting: `NamespaceSpec::secret_key` is gone.
+
+*Where the key comes from.* Raft apply must be deterministic, so the state machine can't generate a key. The proposer does. `CouncilNode::write` asks the request which namespaces it declares or puts a workload in (`RaftRequest::namespaces_named_in`: namespace, app and job writes, bare or inside a GitOps write or a fence, and the apps of a proposal being applied or undone, which the request names only by id and the proposer reads from its applied state), generates generation 0 for each one that has no key in its applied state, and proposes `RaftRequest::WithNamespaceKeys { keys, change }` in place of the request. The state machine adopts each key whose namespace still has none, then applies `change`, so the namespace and its key commit in one entry and no replica ever holds one without the other. Two entries can carry a key for the same namespace, because the proposer's applied state can trail the log: the first applied wins on every replica and the second is dropped. A `change` that changes nothing (a refusal, or a policy, lease or revision fence that moved) leaves no key behind. `relish init` creates the `default` namespace's key beside the cluster's.
+
+*The catch-up.* A node with no wrapping key can't wrap a private key, and a new kind of write could be missing from `namespaces_named`. So the leader's `bun::namespace_keys` loop still runs every five seconds: it looks for namespaces in use (`default`, declared ones, and those an app or a job definition lives in) with no key, and gives each one its key on a `Noop`. It re-seals nothing: a value applied before the key existed can't have been sealed for it, and translating a cluster-sealed value would be the fallback under another name. 
+
+*The audit event.* Each first key records `secret.namespace_key_created` once, with principal `system` and a `created` detail: `with the namespace` or `after the namespace` (the catch-up). The state machine records nothing, since every member applies the entry. The node that proposed the key does: after its write returns, `CouncilNode` checks that the key it carried is the one adopted and queues a `NamespaceKeyCreated`, and `bun::namespace_keys` turns each into an event. A proposer whose caller stopped waiting for the write (`WriteTimedOut`) never queues it, so that key goes unrecorded.
+
+*A node that hasn't seen the key.* A voter's replica trails the log by a moment, and a node with no Raft seat reads the leader's security view every five seconds. `sesame::secret::namespace_keys` tells three cases apart: the namespace has no key in this node's security state (`Missing`), it has one that this node's master key doesn't unwrap (`Unwrappable`), or there are identities to try. The launch-spec check runs on the agent loop and can't wait there, so on `Missing` it calls `CouncilNode::request_security_refresh`, which wakes the security refresh at once, and answers `BunError::SecretKeyPending`. The deploy worker, off the loop, asks again every 250 ms for up to 15 s (`retry_while_key_pending`), for a first start and a rolling replacement alike. Every look asks for a refresh, so `request_security_refresh` lets one request through a second for the whole node (`SECURITY_REFRESH_REQUEST_INTERVAL`): an app with an instance on every node would otherwise have every node asking the leader four times a second. A rollout that stops instances before it starts their replacements does the waiting first (`DeployOps::await_secret_key`, a check that touches nothing), so the old instances serve while it waits and a key that never comes stops nothing. A share change doesn't wait: the replicas that leave a node retire whatever happens to the ones that arrive, and an arriving replica waits for its key where it starts. After that a first start fails with `namespace X's secret key hasn't reached this node after 15 s; the launch will be retried`, and the placement reconciler retries it (`cluster::orchestrate`, `DeployBackoff`: 5 s, doubling to 300 s). A rolling replacement fails with `cannot start ID: namespace X's secret key hasn't reached this node after 15 s`, which aborts the rollout as any failed replacement does: the node keeps its old instances and the leader marks the version `RolloutFailed`, which holds until the spec changes or is rolled back (the same spec applied again isn't retried). That is too harsh for a late key, and is left as it is for now: it takes a node that got its assignment but no security view for 15 s. A job task waits the same 15 s in `bun::namespace_keys::wait_for_namespace_keys` and then fails the attempt as a launch failure, retried only within the job's `max_attempts`. A restart after a crash reuses the instance's stored launch spec and never reaches this check. `Unwrappable` is refused at once, with its own words, and never says "retried".
+
+*Asking for the key.* `GET /v1/secret/public-key?namespace=X` serves the namespace's active public key. A node that finds none doesn't answer on its own replica's word: a follower forwards to the leader, and the leader confirms it leads and looks again (#3389). Then it answers 404 for a namespace nothing has named ("apply a config with a `[namespace.X]` section") or 503 for one in use whose key the catch-up hasn't made yet. It never answers with the cluster's key. Without `?namespace=` the route still serves the cluster's key; `relish secret pubkey` always names a namespace.
+
+*What a refusal says.* A value that none of the namespace's keys opens fails the deploy closed, with `failed to decrypt secret "NAME": it isn't sealed for namespace X's key (a value sealed for the cluster's key or another namespace's doesn't open here); seal it again with the key from relish secret pubkey --namespace X` (`sesame::secret::not_sealed_for`). Age ciphertext doesn't name its recipient, and nothing tries the cluster-wide key to find out, so the message names every cause. An app and a job get the same words. The check is at launch, on the node; apply and GitOps sync don't decrypt.
+
+*Rotation.* Rotation and finalise are per namespace (`relish secret rotate [--finalize] --namespace X`, `POST /v1/secret/rotate {"namespace": "X"}`), refused for a namespace with no key, and limited to unscoped Admins.
+
+*What still uses the cluster-wide key.* Nothing decrypts with it. `relish init` still creates it, `POST /v1/secret/rotate` with no `namespace` still rotates it, and `GET /v1/secret/public-key` with no `namespace` still serves it. It's kept until the pre-1.0 format review decides whether to remove it.
+
+*Export and import.* `relish cluster export --seal-to` opens each value with its namespace's keys; `relish cluster import --key` seals each to its namespace's key on the new cluster. A namespace the export's `cluster.toml` doesn't declare has no key there until something names it, so the import declares it (an empty `[namespace.X]`, no quota) before sealing.
+
+**Limitation:** until the master key is split (F03b), every node holds the master key and can unwrap every namespace's key, so the boundary is against other tenants' tokens and workloads, not against a compromised node.
 
 **Key rotation (`relish secret rotate`):**
 
@@ -1804,11 +1824,10 @@ setting, and per-token rate limiting is not part of F05.
 ### 6.4 Secret Encryption
 
 ```toml
-# Namespace-scoped secret keys (opt-in per namespace, F05 I4).
-# The leader creates the namespace's key and re-seals its stored app values
-# (§5.5). From then on its values decrypt only with its own key.
+# Every namespace has its own secret key (F05 I4, #3409); there's no setting.
+# Declaring the namespace, even with nothing in it, creates the key in the
+# same Raft entry (§5.5). Its values decrypt only with its own key.
 [namespace.team-payments]
-secret_key = true    # a separate age keypair for this namespace
 ```
 
 ### 6.5 Network Security
@@ -2023,7 +2042,7 @@ council_size = 3
 
 **Response:** Rebuild the cluster. Neither the master key nor the service token can be rotated yet (§5.12), and rotating the keys that can be rotated doesn't help while the master key unwraps their replacements.
 1. Create a new cluster: `relish init` on fresh or reinstalled machines, or `relish machines claim --create` for appliances. It gets a new master key, CA, age key and OIDC key.
-2. Seal every secret again for the new cluster: `relish secret pubkey` gives its age public key for `relish secret encrypt`. Values sealed to the old cluster's key are readable by whoever holds the old master key.
+2. Seal every secret again for the new cluster: `relish secret pubkey --namespace X` gives each namespace's age public key for `relish secret encrypt`. Values sealed to the old cluster's key are readable by whoever holds the old master key.
 3. Apply your configs to the new cluster and move traffic to it.
 4. Shut down every node of the old cluster and wipe its disks. A node left running still accepts the leaked key.
 
@@ -2063,7 +2082,7 @@ The threat model assumes:
 
 - Obtain certificates for workloads on other nodes (CSR validation checks Meat's scheduling state — this *is* enforced).
 - Forge certificates for arbitrary workloads — **not yet guaranteed:** CA private keys are currently derivable on every node.
-- Decrypt secrets for other namespaces — **not yet guaranteed:** a namespace with `secret_key = true` has its own age key (§5.5), but every node can still unwrap every namespace's key until the master key is split (F03b).
+- Decrypt secrets for other namespaces — **not yet guaranteed:** every namespace has its own age key (§5.5), but every node can still unwrap every namespace's key until the master key is split (F03b).
 - Access the age private key, CA private keys, or OIDC signing key — **not yet guaranteed** (see the note above).
 - Modify the Raft log or cluster state through Raft (requires council consensus — this *is* enforced: the Raft listener serves only RPCs that a council voter sends under its own certificate, so a compromised non-member node can neither append entries, collect votes nor move the recovery epoch fence over Raft; see the transport contract in §5.1 and `council::admission`). It still holds the master key and the bootstrap state, so this doesn't stop it reading or decrypting what those protect, and a fresh node joining the council trusts the first node that replicates to it.
 - Bypass nftables perimeter rules on other nodes.
@@ -2245,7 +2264,7 @@ Decrypted values are held in memory and injected as env vars. There is no per-re
 ### 10.5 Secret Encryption Round-Trip
 
 - **Encrypt/decrypt test:** Encrypt a value with the cluster's public key. Deploy an app referencing the encrypted value. Verify that the workload receives the correct plaintext as an env var.
-- **Namespace isolation test:** Encrypt a value with namespace A's public key. Attempt to use it in namespace B's app. Verify decryption failure. Implemented as `a_value_sealed_for_one_namespace_fails_closed_in_another` and `after_opting_in_a_cluster_sealed_value_fails_closed_in_that_namespace` (`src/bun/agent/tests/namespace_secrets.rs`).
+- **Namespace isolation test:** Encrypt a value with namespace A's public key. Attempt to use it in namespace B's app. Verify decryption failure. Implemented as `a_value_sealed_for_one_namespace_fails_closed_in_another` and `a_value_sealed_with_the_clusters_key_is_refused_and_says_to_seal_it_for_the_namespace` (`src/bun/agent/tests/namespace_secrets.rs`), and at the council as `a_value_sealed_for_one_namespace_never_opens_in_another_that_says_nothing_about_keys` (`src/bun/namespace_keys.rs`).
 - **Key rotation test:** Encrypt values with key generation N. Run `relish secret rotate`. Verify that old ciphertexts still decrypt (old key is read-only). Encrypt new values with generation N+1. Run `relish secret rotate --finalize`. Verify that old ciphertexts no longer decrypt.
 
 ### 10.6 CRL Distribution

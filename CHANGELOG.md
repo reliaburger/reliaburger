@@ -11,6 +11,23 @@ This file is the short version. The longer records are:
 - [docs/releasing.md](docs/releasing.md#compatibility-before-100), for the full upgrade steps between each pair of releases;
 - the [GitHub release pages](https://github.com/reliaburger/reliaburger/releases), for the binaries and every merged pull request.
 
+## [Unreleased] - 0.4.4
+
+Not released yet, and not numbered yet: this is for the release after 0.4.3.
+
+### Upgrading
+
+- Every secret has to be sealed again for its namespace's key: a value sealed with the cluster's key no longer decrypts anywhere, and its app refuses to start, saying so. `relish cluster import --key` does it for what an export carries; re-encrypt anything else, and everything in a GitOps repository, with `relish secret pubkey --namespace X`. This changes the cluster formats, so it needs a fresh cluster, as [upgrading to the release after 0.4.3](docs/releasing.md#upgrading-to-the-release-after-043) describes ([#3409](https://github.com/reliaburger/reliaburger/issues/3409)).
+
+### Changed
+
+- Every namespace has its own secret key, created with the namespace, and its values decrypt with that key only ([#3409](https://github.com/reliaburger/reliaburger/issues/3409)).
+- `relish secret pubkey` and `relish secret rotate` mean the `default` namespace without `--namespace`; they no longer print or rotate the cluster's key.
+
+### Removed
+
+- `secret_key` in `[namespace.X]`: there's nothing left to turn on, and a config that sets it no longer parses.
+
 ## [0.4.2] - 2026-12-31
 
 When a node dies: a standby copy of a one-replica volume app on a second node, with failover onto it when its node dies, losing no more than the app's stated window; restore from the object store onto any node; recovery rehearsals; and `relish inspect` saying what losing each node would do to an app. [Release page](https://github.com/reliaburger/reliaburger/releases/tag/v0.4.2), [release log](docs/release-log.md#042-when-a-node-dies).

@@ -481,6 +481,352 @@ fn clustered_agent(
     (agent, tx, shutdown)
 }
 
+/// A node can be asked to start a sealed app before it has seen the
+/// namespace's key: a node with no Raft seat reads the leader's view, which
+/// trails a new namespace by a few seconds. The loop can't wait, so it asks
+/// for the view now and tells the deploy worker the key is pending.
+#[tokio::test]
+async fn a_sealed_launch_before_the_namespaces_key_arrives_asks_for_it_and_says_it_is_pending() {
+    let council = council().await;
+    let (mut agent, _tx, _shutdown) = clustered_agent(Arc::clone(&council));
+    let spec = sealed_shop_app("ENC[AGE:c2VhbGVk]");
+    let ids = agent
+        .supervisor
+        .deploy_app("web", "shop", &spec, Instant::now())
+        .await
+        .unwrap();
+
+    let Err(error) = agent
+        .prepare_fresh_instance(&ids[0], "web", "shop", &spec)
+        .await
+    else {
+        panic!("a sealed value launched with no key to open it");
+    };
+
+    assert!(
+        matches!(&error, BunError::SecretKeyPending { namespace, .. } if namespace == "shop"),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "namespace shop's secret key hasn't reached this node yet"
+    );
+    // It asked for the leader's view now, rather than at the next tick.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        council.security_refresh_wanted().notified(),
+    )
+    .await
+    .expect("the refused launch asked for a security refresh");
+}
+
+/// The key never comes. A first start says so and that it will be retried,
+/// which the placement reconciler does. A rolling replacement promises
+/// nothing: its failure aborts the rollout.
+#[tokio::test]
+async fn a_key_that_never_arrives_fails_a_first_start_with_a_retry_and_a_replacement_without() {
+    use super::deploy_ops::{
+        fresh_start_without_its_key, replacement_without_its_key, retry_while_key_pending,
+    };
+    let patience = std::time::Duration::from_millis(600);
+    let asks = std::sync::atomic::AtomicUsize::new(0);
+    let pending = || async {
+        asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err::<(), _>(BunError::SecretKeyPending {
+            app_name: "web".into(),
+            namespace: "shop".into(),
+        })
+    };
+
+    let error = retry_while_key_pending(patience, pending)
+        .await
+        .unwrap_err();
+
+    assert!(
+        asks.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "it asked again before giving up"
+    );
+    let waited = std::time::Duration::from_secs(15);
+    let BunError::DeployFailed { reason, .. } = fresh_start_without_its_key(error, waited) else {
+        panic!("a first start that gave up is a failed deploy");
+    };
+    assert_eq!(
+        reason,
+        "namespace shop's secret key hasn't reached this node after 15 s; \
+         the launch will be retried"
+    );
+    let pending = BunError::SecretKeyPending {
+        app_name: "web".into(),
+        namespace: "shop".into(),
+    };
+    let id = InstanceId("shop__web-g2-0".into());
+    let BunError::DeployFailed { reason, .. } = replacement_without_its_key(pending, &id, waited)
+    else {
+        panic!("a replacement that gave up is a failed deploy");
+    };
+    assert_eq!(
+        reason,
+        "cannot start shop__web-g2-0: namespace shop's secret key hasn't reached this node \
+         after 15 s"
+    );
+}
+
+/// A key for `namespace` wrapped with `ikm`, and a value sealed for it.
+fn namespace_key_and_sealed_value(
+    namespace: &str,
+    ikm: &[u8],
+) -> (crate::sesame::types::AgeKeypair, String) {
+    let (keypair, _) = crate::sesame::secret::generate_age_keypair(
+        crate::sesame::types::AgeKeyScope::Namespace(namespace.to_string()),
+        ikm,
+        0,
+    )
+    .unwrap();
+    let sealed = crate::sesame::secret::encrypt_secret("db-password", &keypair.public_key).unwrap();
+    (keypair, sealed)
+}
+
+fn sealed_shop_app(sealed: &str) -> AppSpec {
+    toml::from_str(&format!(
+        "image = \"web:v1\"\nnamespace = \"shop\"\n[env]\nDB_PASSWORD = \"{sealed}\"\n"
+    ))
+    .unwrap()
+}
+
+/// An agent whose node holds the cluster's security state but not yet the
+/// key of `shop`, an instance of a sealed app there, and the key to arrive.
+async fn agent_before_shops_key() -> (
+    Arc<CouncilNode>,
+    BunAgent<MockGrill>,
+    tempfile::TempDir,
+    AppSpec,
+    InstanceId,
+    crate::sesame::types::AgeKeypair,
+) {
+    let council = council().await;
+    let (mut agent, _tx, _shutdown) = clustered_agent(Arc::clone(&council));
+    let volumes = tempfile::tempdir().unwrap();
+    agent.set_volumes_dir(volumes.path().to_path_buf());
+    let (cluster, _) = crate::sesame::secret::generate_age_keypair(
+        crate::sesame::types::AgeKeyScope::ClusterWide,
+        &[7; 32],
+        0,
+    )
+    .unwrap();
+    council
+        .write(crate::council::RaftRequest::SecurityStateInit(Box::new(
+            crate::sesame::types::SecurityState {
+                age_keypairs: vec![cluster],
+                ..Default::default()
+            },
+        )))
+        .await
+        .unwrap();
+    let (keypair, sealed) = namespace_key_and_sealed_value("shop", &[7; 32]);
+    let spec = sealed_shop_app(&sealed);
+    let ids = agent
+        .supervisor
+        .deploy_app("web", "shop", &spec, Instant::now())
+        .await
+        .unwrap();
+    (council, agent, volumes, spec, ids[0].clone(), keypair)
+}
+
+/// Play the agent loop for a deploy worker: answer its first ask (the key
+/// isn't here), let the key arrive, then answer until the worker is done.
+async fn answer_until_the_key_arrives(
+    agent: &mut BunAgent<MockGrill>,
+    ops: &mut mpsc::Receiver<DeployOp>,
+    council: &CouncilNode,
+    keypair: crate::sesame::types::AgeKeypair,
+) {
+    let first = ops.recv().await.expect("the worker asks the loop");
+    agent.handle_deploy_op(first).await;
+    council
+        .write(crate::council::RaftRequest::RotateSecretKey {
+            scope: keypair.scope.clone(),
+            new_keypair: keypair,
+        })
+        .await
+        .unwrap();
+    while let Some(op) = ops.recv().await {
+        agent.handle_deploy_op(op).await;
+    }
+}
+
+/// The retry that makes "the launch will be retried" true, at its first
+/// level: the deploy worker asks the loop again, off the loop, and the
+/// launch goes ahead as soon as the namespace's key is on the node.
+#[tokio::test]
+async fn a_sealed_launch_waits_for_the_namespaces_key_and_goes_ahead_once_it_arrives() {
+    let (council, mut agent, _volumes, spec, id, keypair) = agent_before_shops_key().await;
+    let (ops_tx, mut ops_rx) = mpsc::channel(8);
+    let worker = tokio::spawn({
+        let (spec, id) = (spec.clone(), id.clone());
+        async move {
+            DeployOps { tx: ops_tx }
+                .prepare_fresh_instance(&id, "web", "shop", &spec)
+                .await
+        }
+    });
+
+    answer_until_the_key_arrives(&mut agent, &mut ops_rx, &council, keypair).await;
+
+    let prepared = match worker.await.unwrap() {
+        Ok(prepared) => prepared,
+        Err(error) => panic!("the launch didn't wait for the key: {error}"),
+    };
+    assert!(
+        prepared
+            .oci_spec
+            .process
+            .env
+            .contains(&"DB_PASSWORD=db-password".to_string()),
+        "{:?}",
+        prepared.oci_spec.process.env
+    );
+}
+
+/// A rolling replacement that fails aborts its rollout, and the leader
+/// marks the version failed. A key that is a moment late mustn't do that:
+/// the replacement waits for it like a first start does.
+#[tokio::test]
+async fn a_rolling_replacement_waits_for_the_namespaces_key_instead_of_failing_the_rollout() {
+    let (council, mut agent, _volumes, spec, id, keypair) = agent_before_shops_key().await;
+    let (ops_tx, mut ops_rx) = mpsc::channel(8);
+    let worker = tokio::spawn({
+        let (spec, id) = (spec.clone(), id.clone());
+        async move {
+            DeployOps { tx: ops_tx }
+                .prepare_rolling_instance(&id, "web", "shop", &spec, None)
+                .await
+        }
+    });
+
+    answer_until_the_key_arrives(&mut agent, &mut ops_rx, &council, keypair).await;
+
+    let oci_spec = match worker.await.unwrap() {
+        Ok(oci_spec) => oci_spec,
+        Err(error) => panic!("the replacement didn't wait for the key: {error}"),
+    };
+    assert!(
+        oci_spec
+            .process
+            .env
+            .contains(&"DB_PASSWORD=db-password".to_string()),
+        "{:?}",
+        oci_spec.process.env
+    );
+}
+
+/// An app that stops its old instance before it starts the new one
+/// (`max_surge = 0`) has nothing running between the two. The wait for a
+/// late key has to fall before the stop, while the old instance still
+/// serves, and a key that never comes has to leave the old instance alone.
+#[tokio::test]
+async fn a_stop_first_rollout_waits_for_the_key_before_it_stops_the_old_instance() {
+    let (_council, mut agent, _volumes, sealed_spec, _id, _keypair) =
+        agent_before_shops_key().await;
+    // `agent_before_shops_key` leaves a Pending instance behind; start from
+    // a running, unsealed version instead.
+    let grill = agent.supervisor.grill().clone();
+    let rollout =
+        "[app.shopfront.deploy]\nmax_surge = 0\nmax_unavailable = 1\ndrain_timeout = \"0s\"\n";
+    let first = Config::parse(&format!(
+        "[app.shopfront]\nimage = \"web:v1\"\nnamespace = \"shop\"\n{rollout}"
+    ))
+    .unwrap();
+    let (events, mut stream) = mpsc::channel(256);
+    agent.deploy(first, &events).await;
+    drop(events);
+    let mut started = Vec::new();
+    while let Some(event) = stream.recv().await {
+        started.push(event);
+    }
+    assert!(
+        started
+            .iter()
+            .any(|event| matches!(event, ApplyEvent::Complete { .. })),
+        "the first version runs: {started:?}"
+    );
+    let sealed = sealed_spec.env["DB_PASSWORD"].as_str().to_string();
+    let second = Config::parse(&format!(
+        "[app.shopfront]\nimage = \"web:v2\"\nnamespace = \"shop\"\n{rollout}\
+         [app.shopfront.env]\nDB_PASSWORD = \"{sealed}\"\n"
+    ))
+    .unwrap();
+    let calls_before = grill.calls().len();
+
+    let (events, mut stream) = mpsc::channel(256);
+    agent.deploy(second, &events).await;
+    drop(events);
+    let mut rolled = Vec::new();
+    while let Some(event) = stream.recv().await {
+        rolled.push(event);
+    }
+
+    assert!(
+        rolled.iter().any(|event| matches!(
+            event,
+            ApplyEvent::Error { message, .. } if message.contains("hasn't reached this node after")
+        )),
+        "the rollout failed for its key: {rolled:?}"
+    );
+    let stopped: Vec<(String, InstanceId)> = grill
+        .calls()
+        .split_off(calls_before)
+        .into_iter()
+        .filter(|(call, _)| call == "stop" || call == "kill")
+        .collect();
+    assert!(
+        stopped.is_empty(),
+        "the old instance was stopped before the key was here: {stopped:?}"
+    );
+}
+
+/// The key is on the node, but it was wrapped with another master key, so
+/// this node can't open it. Waiting won't help, and saying the key hasn't
+/// arrived would send the operator looking in the wrong place.
+#[tokio::test]
+async fn a_namespace_key_this_node_cannot_unwrap_is_its_own_refusal() {
+    let council = council().await;
+    let (mut agent, _tx, _shutdown) = clustered_agent(Arc::clone(&council));
+    // The agent's wrapping key is [7; 32]; this key was wrapped with [8; 32].
+    let (keypair, sealed) = namespace_key_and_sealed_value("shop", &[8; 32]);
+    council
+        .write(crate::council::RaftRequest::SecurityStateInit(Box::new(
+            crate::sesame::types::SecurityState {
+                age_keypairs: vec![keypair],
+                ..Default::default()
+            },
+        )))
+        .await
+        .unwrap();
+    let spec = sealed_shop_app(&sealed);
+    let ids = agent
+        .supervisor
+        .deploy_app("web", "shop", &spec, Instant::now())
+        .await
+        .unwrap();
+
+    let Err(error) = agent
+        .prepare_fresh_instance(&ids[0], "web", "shop", &spec)
+        .await
+    else {
+        panic!("a sealed value launched with no key that opens");
+    };
+
+    let BunError::DeployFailed { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        reason.contains("doesn't open with this node's master key"),
+        "{reason}"
+    );
+    assert!(!reason.contains("hasn't reached"), "{reason}");
+    assert!(!reason.contains("retried"), "{reason}");
+}
+
 /// `Box` stands in for the test agent wrapper: `start` wants something that
 /// derefs to the agent and can move into a task.
 fn boxed(agent: BunAgent<MockGrill>) -> Box<BunAgent<MockGrill>> {

@@ -1091,6 +1091,11 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             ),
         };
         let _ = events.send(ApplyEvent::Progress { message }).await;
+        // No wait for a late namespace key here, unlike a rollout (#3409,
+        // review): the replicas that leave do so because the leader gave
+        // them to another node or scaled the app down, and they retire
+        // whatever happens to the arrivals. An arriving replica waits for
+        // its key where it starts.
         let drain_timeout = crate::meat::deploy_types::DeployConfig::for_app(spec).drain_timeout;
         for old_id in &retire {
             let _ = events
@@ -1275,6 +1280,32 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let mut started = Replacements::default();
         let mut new_failed = false;
 
+        // A rollout that stops an old instance before it starts the new one
+        // (no surge) has nothing running in between. So the wait for a
+        // namespace key that hasn't reached this node falls here, while
+        // every old instance still serves, not after the first stop
+        // (#3409). A key that never comes fails the rollout as a failed
+        // replacement does, with nothing stopped.
+        if let Some(first) = ordinals.first()
+            && let Err(error) = self.ops.await_secret_key(app_name, namespace, spec).await
+        {
+            let first_id =
+                crate::grill::InstanceIdentity::canary(namespace, app_name, deploy_gen, *first)
+                    .instance_id();
+            let _ = events
+                .send(ApplyEvent::Error {
+                    status: None,
+                    message: super::deploy_ops::replacement_without_its_key(
+                        error,
+                        &first_id,
+                        super::deploy_ops::KEY_PENDING_PATIENCE,
+                    )
+                    .to_string(),
+                })
+                .await;
+            new_failed = true;
+        }
+
         // M7: drive the rollout through `plan_rolling_step` rather than
         // "start everything, then retire everything". The planner decides
         // whether the next move is a replacement or a retirement based on
@@ -1288,6 +1319,9 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         let mut retired: usize = 0;
         let mut next_replica_index: usize = 0;
         loop {
+            if new_failed {
+                break;
+            }
             if self.report_cancellation(events).await {
                 new_failed = true;
                 break;

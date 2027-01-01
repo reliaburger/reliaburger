@@ -264,7 +264,6 @@ fn a_quota_that_blocks_the_app_blocks_its_replacement() {
             gpu: None,
             max_apps: None,
             max_replicas: None,
-            secret_key: false,
         },
     );
     cluster.run("web", with_goals(spec(1000, 3), true, None), &["n1", "n2"]);

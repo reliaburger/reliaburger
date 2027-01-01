@@ -9,11 +9,17 @@
 # because their ciphertexts only exist once the cluster's keys do:
 #
 #   soak-secret     one instance per node, in `default`. SOAK_SECRET is
-#                   ENC[AGE:...] sealed to the cluster key, and SOAK_PROVIDED
+#                   ENC[AGE:...] sealed to `default`'s key, and SOAK_PROVIDED
 #                   is PROVIDER[soak:value], which each node's provider
 #                   answers from a root-only file the harness writes
-#   soak-secret-ns  one instance, in the soak-secret namespace, which has a
-#                   key of its own (secrets.toml); SOAK_SECRET is sealed to it
+#   soak-secret-ns  one instance, in the soak-secret namespace
+#                   (secrets.toml); SOAK_SECRET is sealed to its key
+#
+# Every namespace has its own key (#3409). Up to 0.4.3 `default` shared the
+# cluster's key, which is why these hooks, the checker's items and the
+# record's rows call `default`'s key the `cluster` scope. The names stay so
+# that records compare across releases; `relish secret pubkey` and `rotate`
+# with no --namespace now mean `default`.
 #
 # Every value is 24 random bytes in hex, made by the harness. The plaintexts
 # live in the isolated home ($home/soak-secrets, mode 0700), never in the
@@ -24,7 +30,7 @@
 # At each heavy check the hooks read every instance; at the end of each cycle
 # they give all three values new plaintexts and roll the apps, and the new
 # digests must reach every instance within secrets_update_bound seconds. Once
-# a tier they rotate the cluster key and the namespace's key, finalise too
+# a tier they rotate `default`'s key and the namespace's key, finalise too
 # early (refused, naming the app), re-encrypt, roll, finalise and roll again;
 # and once a tier they check that a value sealed for one namespace doesn't
 # decrypt in another and that the API refuses an exec without the right
@@ -124,7 +130,7 @@ secrets_on_leader() {
     rel_on "$leader" "$@"
 }
 
-# SCOPE's public key: cluster, or the soak-secret namespace's.
+# SCOPE's public key: cluster (`default`'s), or the soak-secret namespace's.
 secrets_pubkey() {
     if [ "$1" = cluster ]; then rel secret pubkey; else rel secret pubkey --namespace "$secrets_namespace"; fi
 }
@@ -320,7 +326,8 @@ secrets_wait() {
     done
 }
 
-# The namespace gets its key a few seconds after its apply.
+# The namespace's key arrives with its apply; this waits for a node that
+# has not applied it yet.
 secrets_wait_namespace_key() {
     local deadline=$(( $(date +%s) + $1 ))
     until secrets_pubkey namespace > /dev/null 2>&1; do
@@ -337,7 +344,7 @@ secrets_setup() {
     secrets_wait_namespace_key 120 \
         || { secrets_problem="namespace $secrets_namespace has no key of its own 120 s after its apply"; return 1; }
     [ -s "$public/enc.enc" ] || secrets_encrypt enc cluster \
-        || { secrets_problem='could not seal a value to the cluster key (secrets/encrypt.log)'; return 1; }
+        || { secrets_problem="could not seal a value to default's key (secrets/encrypt.log)"; return 1; }
     [ -s "$public/namespace.enc" ] || secrets_encrypt namespace namespace \
         || { secrets_problem="could not seal a value to namespace $secrets_namespace's key (secrets/encrypt.log)"; return 1; }
     secrets_write_expected
@@ -422,7 +429,7 @@ secrets_update_failed() {
 # The step results of a rotation, one file each in secrets/rotation/.
 secrets_step() { echo "$3" > "$(secrets_public)/rotation/$1-$2"; }
 
-# Rotate the cluster key and the namespace's, both at once, so the soak pays
+# Rotate `default`'s key and the namespace's, both at once, so the soak pays
 # for two rolls rather than four.
 secrets_rotate() {
     local index=$1 public log scope step old new output offender started finalised status=0

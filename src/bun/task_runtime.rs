@@ -222,6 +222,40 @@ impl<G: Grill + Clone> OwnedRunner<G> {
         #[cfg(not(all(feature = "ebpf", target_os = "linux")))]
         false
     }
+    /// [`Self::resolve_template`] for a task about to launch: it first
+    /// waits, up to [`JOB_KEY_PATIENCE`], for a namespace key that hasn't
+    /// reached this node, and says which thing is wrong when it can't go on
+    /// (#3409). The reasons name the variable and the namespace, never a
+    /// value.
+    async fn resolve_for_launch(
+        &self,
+        template: &crate::config::job::JobSpec,
+    ) -> Result<crate::config::job::JobSpec, Attempt> {
+        if template.env.values().any(|value| value.is_encrypted()) {
+            let namespace = template
+                .namespace
+                .as_deref()
+                .unwrap_or(crate::sesame::types::DEFAULT_NAMESPACE);
+            let Some((council, ikm)) = &self.secrets else {
+                return Err(Attempt::refused(
+                    "encrypted secrets require cluster security state (unavailable here)",
+                ));
+            };
+            let keys = crate::bun::namespace_keys::wait_for_namespace_keys(
+                council,
+                ikm,
+                namespace,
+                JOB_KEY_PATIENCE,
+            )
+            .await;
+            if let Some(attempt) = attempt_without_keys(&keys, namespace, JOB_KEY_PATIENCE) {
+                return Err(attempt);
+            }
+        }
+        self.resolve_template(template)
+            .await
+            .map_err(Attempt::refused)
+    }
     async fn resolve_template(
         &self,
         template: &crate::config::job::JobSpec,
@@ -758,11 +792,9 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
         let Some(template) = task.template.as_ref() else {
             return Attempt::refused("owned tasks require a runtime template");
         };
-        let resolved = match self.resolve_template(template).await {
+        let resolved = match self.resolve_for_launch(template).await {
             Ok(resolved) => resolved,
-            Err(_) => {
-                return Attempt::refused("cannot decrypt this job's namespace secrets");
-            }
+            Err(attempt) => return attempt,
         };
         let backend = match resolved.runtime {
             crate::config::job::JobRuntime::Process => crate::grill::records::RuntimeKind::Process,
@@ -1363,16 +1395,54 @@ pub(crate) fn allow_from(template: &crate::config::job::JobSpec) -> Option<Vec<S
         .map(|firewall| firewall.allow_from.clone())
 }
 
+/// How long a task waits for its namespace's secret key to reach this node
+/// before its attempt fails.
+const JOB_KEY_PATIENCE: Duration = Duration::from_secs(15);
+
+/// The attempt a task ends with when there's nothing to open its sealed
+/// values with, or `None` when there are identities to try.
+///
+/// A key that hasn't arrived is a launch failure, which is retried within
+/// the job's `max_attempts`, and the message promises no more than that. A
+/// key that doesn't unwrap is refused: no retry fixes a wrong master key.
+fn attempt_without_keys(
+    keys: &crate::sesame::secret::NamespaceKeys,
+    namespace: &str,
+    waited: Duration,
+) -> Option<Attempt> {
+    use crate::sesame::secret::NamespaceKeys;
+    match keys {
+        NamespaceKeys::Identities(_) => None,
+        NamespaceKeys::Missing => Some(Attempt::launch_failed(format!(
+            "{} after {} s",
+            crate::sesame::secret::key_not_here(namespace),
+            waited.as_secs()
+        ))),
+        NamespaceKeys::Unwrappable => Some(Attempt::refused(
+            crate::sesame::secret::key_does_not_unwrap(namespace),
+        )),
+    }
+}
+
 fn decrypt_template(
     mut spec: crate::config::job::JobSpec,
     identities: Vec<age::x25519::Identity>,
 ) -> Result<crate::config::job::JobSpec, String> {
+    let namespace = spec
+        .namespace
+        .clone()
+        .unwrap_or_else(|| crate::sesame::types::DEFAULT_NAMESPACE.to_string());
     for (key, value) in &mut spec.env {
         if let crate::config::types::EnvValue::Encrypted(sealed) = value {
             let plain = identities
                 .iter()
                 .find_map(|identity| crate::sesame::secret::decrypt_secret(sealed, identity).ok())
-                .ok_or_else(|| format!("no live namespace key can decrypt {key}"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "failed to decrypt secret {key:?}: {}",
+                        crate::sesame::secret::not_sealed_for(&namespace)
+                    )
+                })?;
             *value = crate::config::types::EnvValue::Plain(plain);
         }
     }
@@ -1682,6 +1752,41 @@ mod tests {
         assert_eq!(record.namespace, "tenant-a");
     }
 
+    /// A job's task on a node that hasn't seen its namespace's key: the
+    /// attempt fails as a launch failure (retried within `max_attempts`),
+    /// never as "not sealed for this namespace", and a key that doesn't
+    /// unwrap is refused outright.
+    #[test]
+    fn a_task_without_its_namespaces_key_says_which_thing_is_wrong() {
+        use crate::sesame::secret::NamespaceKeys;
+        let waited = Duration::from_secs(15);
+
+        let late = attempt_without_keys(&NamespaceKeys::Missing, "team-a", waited).unwrap();
+        let AttemptOutcome::LaunchFailed { reason } = &late.outcome else {
+            panic!("{:?}", late.outcome);
+        };
+        assert_eq!(
+            reason,
+            "namespace team-a's secret key hasn't reached this node after 15 s"
+        );
+        assert!(late.outcome.is_retryable());
+
+        let wrong = attempt_without_keys(&NamespaceKeys::Unwrappable, "team-a", waited).unwrap();
+        let AttemptOutcome::Refused { reason } = &wrong.outcome else {
+            panic!("{:?}", wrong.outcome);
+        };
+        assert!(
+            reason.contains("doesn't open with this node's master key"),
+            "{reason}"
+        );
+        assert!(!wrong.outcome.is_retryable());
+
+        assert!(
+            attempt_without_keys(&NamespaceKeys::Identities(Vec::new()), "team-a", waited)
+                .is_none()
+        );
+    }
+
     #[test]
     fn encrypted_templates_decrypt_only_with_the_execution_namespaces_keys() {
         let identity = crate::sesame::age_classic::generate_identity();
@@ -1697,7 +1802,12 @@ mod tests {
             "TOKEN".into(),
             crate::config::types::EnvValue::Encrypted(sealed),
         );
-        assert!(decrypt_template(spec.clone(), vec![other]).is_err());
+        let refusal = decrypt_template(spec.clone(), vec![other]).unwrap_err();
+        assert!(refusal.contains("\"TOKEN\""), "{refusal}");
+        assert!(
+            refusal.contains("relish secret pubkey --namespace team-a"),
+            "{refusal}"
+        );
         assert!(decrypt_template(spec.clone(), vec![]).is_err());
         let resolved = decrypt_template(spec.clone(), vec![identity]).unwrap();
         assert_eq!(

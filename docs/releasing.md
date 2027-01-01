@@ -1374,6 +1374,47 @@ reason, the app's `required` labels. Such a replica used to be listed in
 the list has anything in it
 ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
+### Upgrading to the release after 0.4.3
+
+<!-- Renumber when the release is named: this heading, "the release after
+0.4.3" below, and the protocol and state numbers (#3409). -->
+
+The release after 0.4.3 can't roll onto an older cluster. Every namespace now
+has its own secret key ([#3409](https://github.com/reliaburger/reliaburger/issues/3409)),
+which changes the wire protocol and the state format (the numbers are in
+`CURRENT` in `src/compatibility.rs`, and are set when the release is
+numbered): start a fresh cluster, and carry your configuration over as
+[above](#carrying-your-configuration-to-a-fresh-cluster).
+
+If you keep your config in a GitOps repository, every value in it that was
+sealed with the cluster's key must be sealed again, for the key of the
+namespace its app or job runs in. Nothing decrypts with the cluster's key any
+more, so an old value still syncs, and then its app refuses to start and says
+why. For each value, on the new cluster:
+
+```sh
+relish secret encrypt --pubkey "$(relish secret pubkey --namespace team-a)" --value-file db-password.txt
+```
+
+Commit the new `ENC[AGE:...]` values before you point the new cluster at the
+repository. A namespace has its key once something has named it, so apply its
+`[namespace.team-a]` section first (an empty one will do) if it isn't there
+yet.
+
+- **`relish cluster import --key` does this for what it carries.** It seals
+  each value to its namespace's key. Anything you apply yourself has to be
+  encrypted again the same way ([security](manual/10_security.md#secrets)).
+- **`secret_key` is gone.** A config with `secret_key = true` (or `false`) in
+  a `[namespace.X]` section no longer parses: delete the line. An export
+  that 0.4.3 or earlier wrote has it in every namespace, and the import
+  leaves it out.
+- **`relish secret pubkey` and `relish secret rotate` mean the `default`
+  namespace** when you don't pass `--namespace`. They used to mean the
+  cluster's key, which no workload's values use any more.
+- **The import may declare a namespace.** If the export has secrets in a
+  namespace that no `[namespace.X]` section declared, the import adds an
+  empty one, with no quota, so that the namespace has a key to seal to.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub

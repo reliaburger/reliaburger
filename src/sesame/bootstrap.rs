@@ -180,11 +180,12 @@ mod tests {
         let path = write_secret("state.json", &json);
 
         let loaded = load_bootstrap_state(&path).unwrap();
-        // Four CAs (Root, Node, Workload, Ingress) and the cluster age key survive.
+        // Four CAs (Root, Node, Workload, Ingress) and both age keys survive:
+        // the cluster's and the default namespace's.
         assert_eq!(loaded.certificate_authorities.len(), 4);
         assert!(loaded.cluster_age_keypair().is_some());
         assert_eq!(
-            loaded.cluster_age_keypair().unwrap().public_key,
+            loaded.namespace_age_keypair("default").unwrap().public_key,
             init.age_public_key
         );
         assert!(loaded.oidc_signing_config.is_some());

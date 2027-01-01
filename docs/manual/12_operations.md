@@ -326,9 +326,11 @@ policy defaults and image digests are filled in again on the new cluster.
 
 Secrets travel sealed to the key you pass with `--seal-to`: never to the old
 cluster's keys and never in plaintext, so the directory is safe to keep in
-git. The import opens them with the private key and seals each one to the new
-cluster's key before it applies it, and it refuses the wrong key before
-applying anything. Without `--seal-to` the export drops every secret, names
+git. The import opens them with the private key and seals each one to its
+namespace's key on the new cluster before it applies it, and it refuses the
+wrong key before applying anything. A namespace with secrets that no
+`[namespace.X]` section declared gets one from the import, empty, so that it
+has a key. Without `--seal-to` the export drops every secret, names
 each one, and says how to export again with a key. `age-keygen` makes a key
 just as well. A sealed export isn't for `relish
 apply` on its own: its secrets open with your key, not a cluster's.

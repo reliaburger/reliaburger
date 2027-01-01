@@ -2322,7 +2322,6 @@ mod properties {
                     gpu: None,
                     max_apps: None,
                     max_replicas: None,
-                    secret_key: false,
                 },
             );
             for (index, shape) in apps.iter().enumerate() {

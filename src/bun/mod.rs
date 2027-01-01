@@ -209,6 +209,13 @@ pub enum BunError {
     #[error("{work} is still running; try again shortly")]
     StillRunning { work: String },
 
+    /// A sealed value can't be opened yet: the key of the workload's
+    /// namespace isn't on this node. The agent loop answers this at once,
+    /// and the deploy worker asks again, off the loop, until the key is
+    /// here or its patience runs out (#3409).
+    #[error("namespace {namespace}'s secret key hasn't reached this node yet")]
+    SecretKeyPending { app_name: String, namespace: String },
+
     /// A stop this request joined, or was waiting on, did not complete.
     #[error("stop did not complete: {reason}")]
     StopIncomplete { reason: String },

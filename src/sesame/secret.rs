@@ -10,7 +10,7 @@ use age::secrecy::ExposeSecret;
 use base64::Engine as _;
 
 use super::crypto;
-use super::types::{AgeKeyScope, AgeKeypair, ResealedSecret, SecurityState};
+use super::types::{AgeKeyScope, AgeKeypair, SecurityState};
 
 /// Errors from secret operations.
 #[derive(Debug, thiserror::Error)]
@@ -181,11 +181,10 @@ pub fn is_encrypted(s: &str) -> bool {
 /// Every age identity that may decrypt a value stored in `namespace`,
 /// newest generation first.
 ///
-/// A namespace with a key of its own gets only its own identities; one
-/// without gets the cluster-wide ones (see
-/// [`SecurityState::decryption_keypairs`]). A key that won't unwrap with
-/// `wrapping_ikm` is left out, so the caller fails closed on the value it
-/// can't open rather than on the whole set.
+/// These are the namespace's own identities only, never the cluster-wide
+/// ones (see [`SecurityState::decryption_keypairs`]). A key that won't
+/// unwrap with `wrapping_ikm` is left out, so the caller fails closed on
+/// the value it can't open rather than on the whole set.
 pub fn namespace_identities(
     state: &SecurityState,
     namespace: &str,
@@ -198,45 +197,64 @@ pub fn namespace_identities(
         .collect()
 }
 
-/// Seal each encrypted environment value in `apps` again under
-/// `public_key`, the namespace's new key (F05 I4).
-///
-/// `identities` are the keys that opened the values until now: the
-/// cluster-wide ones. A value none of them opens is left alone, since it
-/// didn't decrypt before the namespace opted in either, and it still fails
-/// its deploy closed afterwards. Plaintext lives only inside this call.
-pub fn reseal_namespace_values<'a>(
-    apps: impl IntoIterator<
-        Item = (
-            &'a crate::meat::types::AppId,
-            &'a crate::config::app::AppSpec,
-        ),
-    >,
-    identities: &[age::x25519::Identity],
-    public_key: &str,
-) -> Result<Vec<ResealedSecret>, SecretError> {
-    let mut resealed = Vec::new();
-    for (app_id, spec) in apps {
-        for (env_key, value) in &spec.env {
-            if !value.is_encrypted() {
-                continue;
-            }
-            let previous = value.as_str();
-            let Some(plaintext) = identities
-                .iter()
-                .find_map(|id| decrypt_secret(previous, id).ok())
-            else {
-                continue;
-            };
-            resealed.push(ResealedSecret {
-                app_id: app_id.clone(),
-                env_key: env_key.clone(),
-                previous: previous.to_string(),
-                sealed: encrypt_secret(&plaintext, public_key)?,
-            });
-        }
+/// What a node holds to open `namespace`'s values with.
+pub enum NamespaceKeys {
+    /// No key for the namespace in this node's security state. A namespace
+    /// has its key from the entry that first names it, so the key exists
+    /// and hasn't reached this node: its replica, or the leader's view it
+    /// reads, trails that entry.
+    Missing,
+    /// Keys are here, and none unwraps with this node's wrapping key.
+    /// Waiting doesn't change that.
+    Unwrappable,
+    /// The identities to try, newest generation first.
+    Identities(Vec<age::x25519::Identity>),
+}
+
+/// [`namespace_identities`], telling a namespace with no key here apart
+/// from one whose keys this node can't unwrap.
+pub fn namespace_keys(
+    state: &SecurityState,
+    namespace: &str,
+    wrapping_ikm: &[u8],
+) -> NamespaceKeys {
+    if state.decryption_keypairs(namespace).is_empty() {
+        return NamespaceKeys::Missing;
     }
-    Ok(resealed)
+    let identities = namespace_identities(state, namespace, wrapping_ikm);
+    if identities.is_empty() {
+        NamespaceKeys::Unwrappable
+    } else {
+        NamespaceKeys::Identities(identities)
+    }
+}
+
+/// What a refusal says when `namespace`'s key isn't on this node. The
+/// caller adds how long it waited and whether anything tries again.
+pub fn key_not_here(namespace: &str) -> String {
+    format!("namespace {namespace}'s secret key hasn't reached this node")
+}
+
+/// What a refusal says when `namespace`'s key is on this node and this
+/// node's master key doesn't unwrap it.
+pub fn key_does_not_unwrap(namespace: &str) -> String {
+    format!(
+        "namespace {namespace}'s secret key is on this node but doesn't open with this node's \
+         master key ([security] master_key_path)"
+    )
+}
+
+/// Why an encrypted value didn't open in `namespace`, and what to do: the
+/// same words wherever a workload is refused for it.
+///
+/// Age ciphertext doesn't say who it was sealed for, and nothing tries the
+/// cluster's key to find out, so this names every cause it could be.
+pub fn not_sealed_for(namespace: &str) -> String {
+    format!(
+        "it isn't sealed for namespace {namespace}'s key (a value sealed for the cluster's key \
+         or another namespace's doesn't open here); seal it again with the key from \
+         `relish secret pubkey --namespace {namespace}`"
+    )
 }
 
 /// Seal data with an age public key (used for sealing the root CA backup).
@@ -389,62 +407,6 @@ mod tests {
         assert_eq!(unsealed, data);
     }
 
-    fn app_with_env(env: &[(&str, &str)]) -> crate::config::app::AppSpec {
-        let mut text = String::from("image = \"web:v1\"\n[env]\n");
-        for (key, value) in env {
-            text.push_str(&format!("{key} = \"{value}\"\n"));
-        }
-        toml::from_str(&text).unwrap()
-    }
-
-    #[test]
-    fn resealing_moves_a_cluster_sealed_value_under_the_namespace_key() {
-        let ikm = b"test-wrapping-material";
-        let (cluster, cluster_id) = generate_age_keypair(AgeKeyScope::ClusterWide, ikm, 0).unwrap();
-        let (team_a, team_a_id) =
-            generate_age_keypair(AgeKeyScope::Namespace("team-a".into()), ikm, 0).unwrap();
-        let sealed = encrypt_secret("db-password", &cluster.public_key).unwrap();
-        let app_id = crate::meat::types::AppId::new("web", "team-a");
-        let spec = app_with_env(&[("DB_PASSWORD", &sealed), ("MODE", "plain")]);
-
-        let resealed = reseal_namespace_values(
-            [(&app_id, &spec)],
-            std::slice::from_ref(&cluster_id),
-            &team_a.public_key,
-        )
-        .unwrap();
-
-        assert_eq!(resealed.len(), 1, "plain values aren't touched");
-        assert_eq!(resealed[0].app_id, app_id);
-        assert_eq!(resealed[0].env_key, "DB_PASSWORD");
-        assert_eq!(resealed[0].previous, sealed);
-        assert_eq!(
-            decrypt_secret(&resealed[0].sealed, &team_a_id).unwrap(),
-            "db-password"
-        );
-        assert!(
-            decrypt_secret(&resealed[0].sealed, &cluster_id).is_err(),
-            "the cluster key no longer opens the re-sealed value"
-        );
-    }
-
-    #[test]
-    fn resealing_leaves_a_value_no_cluster_key_opens() {
-        let ikm = b"test-wrapping-material";
-        let (_, cluster_id) = generate_age_keypair(AgeKeyScope::ClusterWide, ikm, 0).unwrap();
-        let (team_a, _) =
-            generate_age_keypair(AgeKeyScope::Namespace("team-a".into()), ikm, 0).unwrap();
-        let (_, stranger) = test_keypair();
-        let foreign = encrypt_secret("not ours", &stranger).unwrap();
-        let app_id = crate::meat::types::AppId::new("web", "team-a");
-        let spec = app_with_env(&[("TOKEN", &foreign)]);
-
-        let resealed =
-            reseal_namespace_values([(&app_id, &spec)], &[cluster_id], &team_a.public_key).unwrap();
-
-        assert!(resealed.is_empty());
-    }
-
     #[test]
     fn namespace_identities_follow_the_namespaces_own_keys() {
         let ikm = b"test-wrapping-material";
@@ -465,12 +427,36 @@ mod tests {
         );
         assert!(decrypt_secret(&cluster_sealed, &team_a_ids[0]).is_err());
 
-        let team_b_ids = namespace_identities(&state, "team-b", ikm);
-        assert_eq!(team_b_ids.len(), 1);
-        assert_eq!(
-            decrypt_secret(&cluster_sealed, &team_b_ids[0]).unwrap(),
-            "shared"
+        assert!(
+            namespace_identities(&state, "team-b", ikm).is_empty(),
+            "team-b has no key, and the cluster's is no substitute"
         );
+    }
+
+    #[test]
+    fn a_key_that_does_not_unwrap_is_told_apart_from_one_that_is_missing() {
+        let ikm = b"test-wrapping-material";
+        let (team_a, _) =
+            generate_age_keypair(AgeKeyScope::Namespace("team-a".into()), ikm, 0).unwrap();
+        let state = SecurityState {
+            age_keypairs: vec![team_a],
+            ..SecurityState::default()
+        };
+
+        assert!(matches!(
+            namespace_keys(&state, "team-a", ikm),
+            NamespaceKeys::Identities(identities) if identities.len() == 1
+        ));
+        assert!(matches!(
+            namespace_keys(&state, "team-a", b"another-clusters-material"),
+            NamespaceKeys::Unwrappable
+        ));
+        assert!(matches!(
+            namespace_keys(&state, "team-b", ikm),
+            NamespaceKeys::Missing
+        ));
+        assert!(key_does_not_unwrap("team-a").contains("master_key_path"));
+        assert!(!key_not_here("team-b").contains("retried"));
     }
 
     /// PKI8: a secret sealed under generation N must still decrypt after a

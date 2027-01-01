@@ -10824,7 +10824,6 @@ image = "web:v1"
                 gpu: None,
                 max_apps: None,
                 max_replicas: None,
-                secret_key: false,
             },
         );
         desired.apps.insert(web.clone(), app_spec(800, 2));
@@ -15049,7 +15048,6 @@ image = "web:v1"
                 gpu: None,
                 max_apps: None,
                 max_replicas: None,
-                secret_key: false,
             },
         );
         let a = AppId::new("greedy", "prod");
@@ -15142,7 +15140,6 @@ image = "web:v1"
             gpu: None,
             max_apps: None,
             max_replicas: None,
-            secret_key: false,
         }
     }
 
@@ -15278,7 +15275,6 @@ image = "web:v1"
                 gpu: None,
                 max_apps: None,
                 max_replicas: None,
-                secret_key: false,
             },
         );
         let a = AppId::new("modest", "prod");
@@ -15386,7 +15382,6 @@ image = "web:v1"
                 gpu: None,
                 max_apps: Some(2),
                 max_replicas: None,
-                secret_key: false,
             },
         );
         let (a, b, c) = (

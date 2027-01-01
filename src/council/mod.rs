@@ -32,7 +32,7 @@ pub mod term_contacts;
 pub mod types;
 
 pub use apply::{config_to_desired_writes, config_to_leased_writes};
-pub use node::{CouncilNode, LEADER_CONFIRMATION};
+pub use node::{CouncilNode, LEADER_CONFIRMATION, NamespaceKeyCreated};
 pub use selection::{
     CouncilSelectionConfig, CouncilSize, CouncilSizeError, select_council_candidates,
 };
