@@ -852,6 +852,11 @@ pub struct UnschedulableApp {
 /// [`DesiredState::autoscale_overrides`]: what
 /// [`RaftRequest::AutoscaleOverride`] last set, clamped to the app's
 /// `[autoscale]` bounds.
+///
+/// The request's `reason` isn't stored. Nothing reads it from the state,
+/// and it would go stale: an apply that narrows the bounds clamps the count
+/// here, and the autoscaler's reason for the old count would still be
+/// beside it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AutoscaleOverride {
@@ -859,8 +864,6 @@ pub struct AutoscaleOverride {
     pub app: AppId,
     /// How many replicas the scheduler targets in place of the spec's count.
     pub replicas: u32,
-    /// Why the autoscaler last moved it, in its words.
-    pub reason: String,
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -2603,22 +2606,27 @@ mod tests {
         assert_eq!(serde_json::to_value(&state).unwrap()["volume_holds"], holds);
     }
 
-    /// An override names its app as an `AppId` and keeps the autoscaler's
-    /// reason.
+    /// An override names its app as an `AppId` and holds the count, nothing
+    /// else: the reason the autoscaler gave isn't stored.
     #[test]
     fn a_snapshot_names_each_autoscale_override() {
         let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
         let overrides = serde_json::json!([{
             "app": AppId::new("web", "default"),
             "replicas": 5,
-            "reason": "cpu above target",
         }]);
         snapshot["autoscale_overrides"] = overrides.clone();
-        let state: DesiredState = serde_json::from_value(snapshot).unwrap();
+        let state: DesiredState = serde_json::from_value(snapshot.clone()).unwrap();
         assert_eq!(state.autoscale_overrides.len(), 1);
         assert_eq!(
             serde_json::to_value(&state).unwrap()["autoscale_overrides"],
             overrides
+        );
+        snapshot["autoscale_overrides"][0]["reason"] = "cpu above target".into();
+        let error = serde_json::from_value::<DesiredState>(snapshot).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `reason`"),
+            "{error}"
         );
     }
 

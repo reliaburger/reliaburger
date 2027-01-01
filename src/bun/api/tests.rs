@@ -9860,7 +9860,6 @@ fn council_app_evidence_carries_the_cpu_autoscaler() {
         .push(crate::council::types::AutoscaleOverride {
             app: cpu.clone(),
             replicas: 2,
-            reason: "test".into(),
         });
     assert_eq!(
         council_app_evidence(&desired, None, &Default::default())[0].cpu_autoscale,
@@ -9895,7 +9894,6 @@ fn council_app_evidence_desires_the_autoscalers_count() {
         .push(crate::council::types::AutoscaleOverride {
             app: web.clone(),
             replicas: 3,
-            reason: "test".into(),
         });
     assert_eq!(
         council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
@@ -9921,7 +9919,6 @@ fn council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app() {
         .push(crate::council::types::AutoscaleOverride {
             app: web.clone(),
             replicas: 3,
-            reason: "test".into(),
         });
     desired.stopped_apps.insert(web);
 

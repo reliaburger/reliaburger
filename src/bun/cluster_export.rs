@@ -565,7 +565,6 @@ mod tests {
             .push(crate::council::types::AutoscaleOverride {
                 app: AppId::new("web", "default"),
                 replicas: 5,
-                reason: "cpu above target".into(),
             });
         let export = export(&desired, &[]);
         assert_eq!(items(&export, LeftOutKind::StoppedApp), ["app default/web"]);

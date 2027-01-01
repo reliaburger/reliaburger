@@ -226,7 +226,6 @@ fn bench_converged_extras(c: &mut Criterion) {
                 .push(reliaburger::council::types::AutoscaleOverride {
                     app: app.clone(),
                     replicas: 1,
-                    reason: "bench".into(),
                 });
         }
         many.apps.insert(app, spec);

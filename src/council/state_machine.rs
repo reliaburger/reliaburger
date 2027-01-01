@@ -1763,7 +1763,8 @@ impl StateMachineInner {
             RaftRequest::AutoscaleOverride {
                 app_id,
                 replicas,
-                reason,
+                // For whoever reads the log; the state keeps only the count.
+                reason: _,
             } => {
                 // The autoscaler read a spec, decided, then wrote: a deploy
                 // that removed `[autoscale]` or narrowed it may have
@@ -1786,14 +1787,12 @@ impl StateMachineInner {
                     .find(|existing| &existing.app == app_id)
                 {
                     existing.replicas = replicas;
-                    existing.reason.clone_from(reason);
                 } else {
                     self.state
                         .autoscale_overrides
                         .push(super::types::AutoscaleOverride {
                             app: app_id.clone(),
                             replicas,
-                            reason: reason.clone(),
                         });
                 }
             }
