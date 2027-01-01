@@ -677,23 +677,28 @@ look the same to gossip, and the data is usually still there. While it waits,
 `relish wtf` reports it as critical. An app with a
 [standby](#standby-copies) fails over onto its copy, by itself
 or with `relish volumes failover`. Do that first: nothing else keeps its data.
-Without one, only two things move it: decommissioning the node with `relish decommission-node <node> --workloads-stopped --reason
-<why>`, which writes its volumes off, or changing the app's
-`placement.required` labels so that node no longer matches. Either way the app
-starts elsewhere on a new, empty volume (restore a snapshot into it if you have
-one). Taking a required label out of the node's own `[node] labels` and
-restarting its Bun counts as the second: the node no longer matches, so the app
-leaves its data behind
-([#3457](https://github.com/reliaburger/reliaburger/issues/3457)).
+Without one, only decommissioning the node gives the volume up. `relish decommission-node <node> --workloads-stopped --reason <why>`
+writes its volumes off, and the app starts elsewhere on a new, empty one
+(restore a snapshot into it if you have one).
 
-In both cases, move the app first ([moving a
-replica](12_operations.md#moving-a-replica-to-another-node)) to a node that
-matches before and after the change, and only then change the label or
-`placement.required`. The other order doesn't work. The
-scheduler starts the app on a matching node, empty, within a second or so, and
-a move there is then refused: `default/db-0 is already on node-2`. The data is
-still on the old node ([getting it
-back](#getting-back-a-volume-left-on-another-node)).
+Labels never move an app off its volume. If you change the app's
+`placement.required`, or take a label out of the node's own `[node] labels`,
+and the two no longer match, the app stays with its data:
+
+- A running app keeps running where it is. `relish wtf` warns with
+  `placement-label-mismatch`, naming the app, the node and the missing label.
+- An app with no placement (you stopped it, and applied it again) waits for
+  that node, and `relish wtf` reports `volume-home-mislabelled` as critical.
+  With several replicas on different nodes, the whole app waits if one of those
+  nodes doesn't match.
+
+New replicas still go only to nodes that match. To put a running app on a node
+that matches, [move it](12_operations.md#moving-a-replica-to-another-node),
+which takes the volume along: `relish move default/db --to node-3`. The target
+has to have every label the app requires; a move to one that doesn't is refused.
+To leave the app where it is, change `placement.required` to match its node, or
+put the label back. An app that's waiting has no replica to move, so do one of
+those first, and move it once it runs.
 
 A node that comes back is listed before it has said which labels it has. For
 those few seconds an app that requires a label waits for it too, and
@@ -746,14 +751,17 @@ An app that started on a new, empty volume has lost nothing yet: its old volume
 is still on the node it came from, and only `relish volumes delete` removes it.
 Until the app runs on its old volume again, don't remove any of its volumes
 with `relish volumes delete`, and don't decommission either node. To start the
-app on the old volume, steer it to that node with a label no other node has:
+app on the old volume, delete the app, which keeps its volumes but forgets
+where it ran, and steer it to that node with a label no other node has:
 
-1. Stop the app: `relish stop db`. What it wrote on the new volume stays on the
-   node it just ran on, in `/var/lib/reliaburger/volumes/default/db/data` (the
-   node's volumes directory, then namespace, app and path). Nothing merges it
-   with the old data, so if it matters, copy it out first.
-2. Find the old volume: `relish volumes --orphaned` lists it, with its node.
-3. On that node, add a label of its own to `[node] labels` in
+1. Find the old volume: `relish volumes --orphaned` lists it, with its node.
+2. Delete the app: `relish delete db`. What it wrote on the new volume stays on
+   the node it just ran on, in `/var/lib/reliaburger/volumes/default/db/data`
+   (the node's volumes directory, then namespace, app and path). Nothing merges
+   it with the old data, so if it matters, copy it out first. `relish stop`
+   isn't enough: a stopped app goes back to the node it last ran on, whatever
+   its labels say.
+3. On the old volume's node, add a label of its own to `[node] labels` in
    `/etc/reliaburger/node.toml`, such as `holds = "db"`, and restart Bun:
    `sudo systemctl restart reliaburger`.
 4. Add `"holds=db"` to the app's `placement.required` and apply it. It starts on
@@ -768,12 +776,13 @@ it.
 
 **An app with a `[standby]`** has one more copy of the old data. The leader
 refuses copies of the new volume, so the standby keeps the last copy of the old
-one, and `relish wtf` reports `standby-new-volume`. Leave `[standby]` in the
-app's config through all five steps: dropping it deletes that copy 10 minutes
-later. Between steps 4 and 5 `relish apps` says `no standby`, because no other
-node has the label, and the app can't fail over. Once the label is out of the
-app, the other node becomes the standby again and copies the right volume. The
-app can't fail over by itself until the first copy is complete.
+one, and `relish wtf` reports `standby-new-volume`. Deleting the app deletes
+that copy 10 minutes later. So don't go past step 1 unless it listed the old
+volume, and [copy the standby's files out](#standby-copies) first if you want
+to keep both. Between steps 4 and 5 `relish apps` says `no standby`, because no
+other node has the label, and the app can't fail over. Once the label is out of
+the app, another node becomes the standby and copies the right volume. The app
+can't fail over by itself until the first copy is complete.
 
 ### Removing a volume
 
@@ -1698,10 +1707,9 @@ standby 10 minutes after it stops being the app's node. A node that
 restarts (a power cut, say) counts those 10 minutes again from its start,
 and looks for such copies even when it no longer takes part in any standby.
 
-If the app's node is written off (decommissioned, or the app's labels
-changed so it no longer matches) and the scheduler starts the app afresh on
-another node, the standby node included, the new volume starts empty. The
-standby doesn't copy from it: that would replace the last copy of the old
+If the app's node is written off (decommissioned) and the scheduler starts
+the app afresh on another node, the standby node included, the new volume
+starts empty. The standby doesn't copy from it: that would replace the last copy of the old
 volume with copies of an empty one. The leader keeps the newest complete
 copy, and the node holding it, whether that node is still the standby, a
 new standby is still seeding, or none can hold one. `relish inspect` says

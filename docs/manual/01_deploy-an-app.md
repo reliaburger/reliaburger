@@ -1526,9 +1526,10 @@ A changed `cpu` or `memory` request rolls in place too, on every node that
 still has room for it once the old instance's share is counted as freed. A
 replica whose node no longer has room moves to one that does. A changed
 `placement.required` moves the replicas on nodes that no longer match and
-leaves the rest where they are. An app with a managed volume starts on its new
-node with an empty one: move it first, then change the labels ([volumes stay on
-their node](11_images-and-volumes.md#volumes)).
+leaves the rest where they are. An app with a managed volume stays with its
+data instead: `relish wtf` says which node no longer matches, and `relish move`
+takes the app and its volume to one that does ([volumes stay on their
+node](11_images-and-volumes.md#volumes)).
 
 An app with a managed volume always rolls stop-first: Bun stops the old
 instance before it starts the new one, whatever `strategy` and `max_surge`

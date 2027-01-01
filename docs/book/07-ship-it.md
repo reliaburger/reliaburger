@@ -1722,7 +1722,7 @@ struct VolumeHome<'a> {
 
 A struct that holds references needs a lifetime parameter, `'a`, which tells the compiler the struct can't outlive the cache and sets it borrows. Go would let you keep a pointer to the cache for as long as you liked. Here, `VolumeHome` is built inside one scheduling pass and gone by the end of it, and the compiler checks that. Its `reserve` method takes `self` by value, so calling it consumes the struct and releases the mutable borrow of the cache, and the rest of the pass can use the cache again.
 
-`reserve` sorts each home node into one of three outcomes. A home that's alive, ready and still matches the app's required labels gets the replica. A home that could run it but has no room makes the app wait, because starting it elsewhere is exactly the bug. A home that's gone, or that the operator has excluded with new labels, is dropped, and that replica goes through the normal scheduler: losing a local volume with its node is the documented trade-off of local storage. It checks every home before reserving any of them, so an app that ends up waiting doesn't leave phantom reservations behind for the apps after it in the same pass. Checking each home on its own wasn't enough, though (#2052): two replicas can share a home, and a node with room for one passed both checks, took both, and then refused one replica for good. `reserve` now adds up what each node is asked for as it goes, and waits when the total doesn't fit.
+`reserve` sorts each home node into one of three outcomes. A home that's alive, ready and still matches the app's required labels gets the replica. A home that could run it but has no room makes the app wait, because starting it elsewhere is exactly the bug. A home that's gone, or that the operator has excluded with new labels, is dropped (we've since tightened both, as you'll see below), and that replica goes through the normal scheduler: losing a local volume with its node is the documented trade-off of local storage. It checks every home before reserving any of them, so an app that ends up waiting doesn't leave phantom reservations behind for the apps after it in the same pass. Checking each home on its own wasn't enough, though (#2052): two replicas can share a home, and a node with room for one passed both checks, took both, and then refused one replica for good. `reserve` now adds up what each node is asked for as it goes, and waits when the total doesn't fit.
 
 The gated cluster test `a_stopped_volume_app_starts_again_on_the_node_that_holds_its_volume` reproduces the soak deterministically. Three nodes carry zone labels; the app is pinned to zone `b` and lands on `v2`. Then it's stopped and applied again without the pin, so every node is empty and the scheduler, left to itself, picks `v1`, the lowest node id. Before the fix, it came back on `v1`. The new field changes the durable state format, so `compatibility::CURRENT` moved to state 44.
 
@@ -1734,7 +1734,7 @@ Look at how the leader decides a node isn't ready. Each node's report worker sen
 
 The pinned apps were only lucky: a label pin leaves the scheduler nowhere else to go. An unpinned app with a volume was worse off than the test. `placement_holds` decides whether a *running* placement can stay, and it said no for a stale or not-ready node, so a running database would have been restarted elsewhere on an empty volume. The upgrade cordon sets `ready: false` on the node being upgraded, so every `relish upgrade` walk would have done it on purpose.
 
-So the rule is now stricter, and it matches what the manual already promised. Only two things release a volume's node: gossip no longer having it alive, and the operator's `placement.required` labels excluding it. Everything else is a reason to wait, and the waits say why:
+So the rule is now stricter, and it matches what the manual already promised. Only two things released a volume's node at that point (neither does today, and the next sections say why): gossip no longer having it alive, and the operator's `placement.required` labels excluding it. Everything else is a reason to wait, and the waits say why:
 
 ```rust
 enum HomeOutcome {
@@ -1764,7 +1764,7 @@ cache
 
 `Option::is_none_or` is true for `None`, and otherwise calls the closure on the value inside. It replaces a `let ... else` with an early return: a node the leader has no report for keeps its placements, and a reported one keeps them only if it can run the app.
 
-We did think about keeping the old behaviour for "reported, fresh and not ready", which is real evidence of trouble, and moving only on silence. It doesn't help. A node that reports not ready still has the data, and a stateful app that's down until its node recovers is a better outcome than one that's up with nothing in it. Kubernetes makes the same call for local persistent volumes: the pod stays pending, bound to its node. An operator who really wants the app elsewhere changes its labels, or retires the node.
+We did think about keeping the old behaviour for "reported, fresh and not ready", which is real evidence of trouble, and moving only on silence. It doesn't help. A node that reports not ready still has the data, and a stateful app that's down until its node recovers is a better outcome than one that's up with nothing in it. Kubernetes makes the same call for local persistent volumes: the pod stays pending, bound to its node. An operator who really wants the app elsewhere moves it, or retires the node.
 
 The first test builds the scheduler's view the way the leader does, from an `AggregatedState` with node `home` listed stale, through `build_cluster_cache` and `unheard_nodes`. Before the fix, it placed the app on `busy`. A second test does the same for a running app, and checks that a node gossip has declared dead still releases it.
 
@@ -1796,6 +1796,59 @@ The cost is availability. A three-replica volume app that loses a node runs two 
 
 The gated test `restarting_bun_on_a_volume_apps_node_never_moves_the_app` restarts the home node's agent the way systemd does: it cancels that node's shutdown token, keeps it down for fifteen seconds (well past the suspicion timeout), and checks that no other node runs the app or provisions a volume for it in that time. Then it starts the node again on the same data directory and checks the app comes back there, with the marker it wrote before the restart. Before the fix it failed about two seconds after the stop, with the app running on the other zone-`b` node.
 
+### Labels say where to start, not where the data is
+
+After all that, one thing besides a decommission still released a volume's home: labels. If the node no longer carried what the app's `placement.required` asked for, the scheduler let go of it. We'd kept that on purpose. An operator who edits `required` is asking for other nodes, aren't they?
+
+They are, but what do they expect to happen to the database? We tried it on a three-node cluster on 1 January 2027. We changed `required` on an app with a volume, then asked for a move. Too late: the app had already started on the matching node, on a new, empty volume, and the move was refused because the app was already there. The old data sat on the old node, orphaned.
+
+The other direction was worse (#3457). Take the label out of the *node's* `[node] labels`, restart its Bun, and the scheduler sees exactly the same thing: a node and an app that don't match. Nobody had touched the app, and it left its data behind all the same.
+
+Our first idea was to tell the two apart. Record the `required` list each app was placed with, release the home only when the app's list has changed since, and keep it when only the node has. It needs a new field in council state, written by every decision, move, failover and restore. It also has to be refreshed when `required` changes and the node still matches, or a label removed months later looks like the app's doing. That's a lot of bookkeeping to preserve a behaviour that loses data when it works as designed.
+
+So we dropped the behaviour instead. A label says where a replica may *start*. It says nothing about where its data is, and the scheduler never gives a home up over one, whoever changed it. In `Liveness::keeps` that's a matter of order, because the volume rule now comes before the labels are even read:
+
+```rust
+if keeps_volume_home(placement, spec, self.retired) {
+    return true;
+}
+```
+
+In `VolumeHome::reserve`, for an app with no placement left, it's one arm of a `match`:
+
+```rust
+match node.labels.compare(&required) {
+    LabelMatch::Matches => {}
+    LabelMatch::Differs => return wait(HomeWait::LabelsDiffer),
+    LabelMatch::Unknown => return wait(HomeWait::LabelsUnheard),
+}
+```
+
+`Differs` used to be `continue`, which skips to the next home. `wait` isn't a keyword: it's a closure a few lines up that wraps a reason in `HomeOutcome::Wait` with the node's name. And `HomeWait` gaining a variant meant its `Display` didn't compile until we'd written the words for it, which is the compiler doing our proofreading.
+
+One home that doesn't match holds back the whole app, even if the other replicas' homes do. Can't we start the ones that match? We'd like to, but the state machine records the nodes of each non-empty decision as *the* homes. Placing replica 0 alone would forget where replica 1's data is, and the next pass would start replica 1 somewhere empty.
+
+What do we give up? Editing `required` no longer relocates a volume app by itself. `relish move` does that, with the data. And an app that quietly ignores its own config would be a bug report, so `relish wtf` says it. A running app gets a warning, `placement-label-mismatch`, and a waiting one is down, so `volume-home-mislabelled` is critical. Both name the node, the missing label and the way out, and the ways out differ: `relish move` needs a placed replica, so a waiting app has to match its home and start before it can move.
+
+`wtf` works this out without a new field on the wire. The leader already lists each app's `volume_homes`, `/v1/cluster/nodes` has every node's labels, and the app's spec can be read back with its secrets left out. `read_mislabelled_homes` joins the three, reading eight specs at a time:
+
+```rust
+let specs: Vec<_> = futures_util::stream::iter(volume_apps)
+    .map(|app| async move {
+        let spec = read_spec(client, &app.app, &app.namespace).await;
+        (app, spec)
+    })
+    .buffered(SPEC_READS_AT_ONCE)
+    .collect()
+    .await;
+```
+
+`map` turns each app into a future, and a Rust future does nothing until something polls it. `buffered(8)` is what polls: at most eight at a time, handing the results back in the original order. In Go you'd write a worker pool and a slice indexed by job. A spec that can't be read makes the check unknown, because "couldn't look" isn't "nothing wrong".
+
+Two tests promised the old rule, and both now promise the new one. `a_volume_app_keeps_a_home_that_restarted_without_its_label` uses a real gossip node that restarts and says it has no labels. `a_failover_moves_a_volume_app_and_labels_dont_move_it_on` checks the other side: a failover still changes the home, even onto a standby that has since lost the label. `changed_required_labels_must_move_a_placement`, for an app without a volume, didn't change. That app has nothing to leave behind, so it still moves.
+
+The manual's recipe for getting back a volume left on another node leaned on the old rule too: stop the app, then steer it with a label. A stopped app remembers its home, so now it would wait. `relish delete` forgets the home and keeps the volumes, so the recipe starts with that.
+
 ## Changing a running app
 
 An audit of the scheduler after 0.1.3 found three holes, all in what a pass believes about placements it committed earlier.
@@ -1809,20 +1862,20 @@ The third was a spec change slipping past admission. Raise an app's request from
 So the pass revalidates each placement where it runs instead, in `Liveness::keeps`:
 
 ```rust
-if cache
-    .get_node(&placement.node_id)
-    .is_some_and(|node| !node.matches_labels(&required))
-{
-    return false;
-}
 if keeps_volume_home(placement, spec, self.retired) {
     return true;
+}
+if cache
+    .get_node(&placement.node_id)
+    .is_some_and(|node| node.labels.compare(&required) == LabelMatch::Differs)
+{
+    return false;
 }
 placement_holds(placement, spec, cache, self.alive, self.suspect,
     self.unheard, self.dns_required) && admits_in_place(placement, spec, cache)
 ```
 
-The order is the policy. A changed hard selector is the one spec change that moves a replica, volume or not, because the operator asked for other nodes. After that, a managed-volume app stays on its home whatever else is going on, a new request included, since its data is there. Everything else must also fit: `admits_in_place` credits back the footprint the placement was committed with and checks the new request against what's left, because the resized replica replaces the old one rather than running beside it. A replica that passes keeps its node, and the decision records its new footprint, so a resize rolls in place. One that doesn't fit is placed elsewhere.
+The order is the policy. A managed-volume app stays on its home whatever else is going on, a new request or a new selector included, since its data is there. For any other app, a changed hard selector is the one spec change that moves a replica, because the operator asked for other nodes. (Until #3457 the selector came first, and moved volume apps too.) What's left must also fit: `admits_in_place` credits back the footprint the placement was committed with and checks the new request against what's left, because the resized replica replaces the old one rather than running beside it. A replica that passes keeps its node, and the decision records its new footprint, so a resize rolls in place. One that doesn't fit is placed elsewhere.
 
 The daemon credit had to learn the same lesson. Crediting the copy at the *new* request would let a daemon grown from 600m to 900m claim 900m of room it never had, so the scheduler gets the footprints the copies were committed with (`with_daemon_credit`) and trades each one for the new request. A copy that runs without a committed placement (one on its way out) earns no credit at all.
 

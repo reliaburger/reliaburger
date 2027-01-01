@@ -1461,8 +1461,9 @@ home dies, can the scheduler start the app somewhere else with an empty
 volume, so that the standby re-seeds from nothing and prunes the last good
 copy? Not by itself: a replica with a managed volume stays placed on its
 node, dead or not (`keeps_volume_home` in the scheduler), and waits for it.
-But an operator can write the node off, by decommissioning it or changing
-the app's labels, and then the scheduler does start it afresh. The leader
+But an operator can write the node off by decommissioning it, and then the
+scheduler does start it afresh. (Changing the app's labels did the same until
+#3457; chapter 7 has that story.) The leader
 can tell, because a move that carries a volume always hands the replica a
 new ownership epoch: a replica on another node at no later epoch is on a
 new volume.
