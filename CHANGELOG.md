@@ -37,6 +37,7 @@ Not released yet: this is what the train carries.
 - While an app's node is down, `relish wtf` and `relish inspect` judge its standby copy as the leader does, by its age when that node was last heard from. They used the age now, so during the leader's two-minute wait they could tell you to fail the app over by hand just before the leader did ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
 - An app's node whose clock runs ahead no longer makes its standby copy look fresher than it is: the standby reports each cut as taken no later than it first asked for it. Keep the nodes' clocks within about 3 s of each other ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
 - A standby starts its next copy half of `max_loss` after it asked for the last one, not after the last one arrived, so a slow send no longer makes every copy older ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
+- The `reliaburger` skill and the MCP server's instructions and tool descriptions are shorter, so an agent spends fewer tokens on every turn: about 90 fewer of 900 in Claude Code's default setup, 230 fewer of 4,100 in a client that sends every tool's definition, and 880 fewer of 5,900 there once it has loaded the skill. No tool was removed or renamed. The skill names the `relish agent` commands, and `relish agent --help` says what each does ([#3380](https://github.com/reliaburger/reliaburger/issues/3380)).
 
 ### Fixed
 
