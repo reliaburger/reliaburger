@@ -12,6 +12,9 @@ use sysinfo::{Disks, Networks, Pid, System};
 use super::job_metrics::{CgroupCpu, CgroupReading};
 use super::types::MetricKey;
 
+/// How often an instance has restarted since this Bun took it on.
+pub const INSTANCE_RESTARTS_METRIC: &str = "app_instance_restarts_total";
+
 /// Counter of an instance's CFS bandwidth periods (`cpu.stat` `nr_periods`).
 pub const CPU_PERIODS_METRIC: &str = "process_cpu_periods_total";
 /// Counter of the periods in which an instance ran out of CPU quota
@@ -245,7 +248,9 @@ impl SystemCollector {
                 cgroup: cgroup.as_deref(),
             })
             .collect();
-        self.collect_instance_metrics(&instances, node, cgroups)
+        let mut metrics = self.collect_instance_metrics(&instances, node, cgroups);
+        metrics.extend(instance_restarts(&statuses, node));
+        metrics
     }
 
     /// CPU (percent of one core) and resident memory of one process, or
@@ -280,6 +285,36 @@ impl SystemCollector {
             },
         ]
     }
+}
+
+/// How often each instance has restarted, as a counter with the labels of
+/// [`SystemCollector::collect_instance_metrics`].
+///
+/// An instance waiting to start again has no process, and that's when its
+/// count matters, so this doesn't skip one without a pid. A new instance
+/// starts at zero, and so does one Bun adopts after its own restart.
+fn instance_restarts(
+    statuses: &[crate::bun::agent::InstanceStatus],
+    node: &str,
+) -> Vec<CollectedMetric> {
+    statuses
+        .iter()
+        .map(|status| CollectedMetric {
+            key: MetricKey::with_labels(
+                INSTANCE_RESTARTS_METRIC,
+                BTreeMap::from([
+                    (
+                        "app".to_string(),
+                        format!("{}/{}", status.namespace, status.app_name),
+                    ),
+                    ("namespace".to_string(), status.namespace.clone()),
+                    ("instance".to_string(), status.id.clone()),
+                    ("node".to_string(), node.to_string()),
+                ]),
+            ),
+            value: f64::from(status.restart_count),
+        })
+        .collect()
 }
 
 /// The cgroup Bun gives an app instance on Linux, or `None` elsewhere and
@@ -335,6 +370,37 @@ impl Default for SystemCollector {
 
 #[cfg(test)]
 mod tests {
+    /// An instance in its restart backoff has no process, and still reports.
+    #[test]
+    fn a_crashed_instance_reports_its_restarts_without_a_pid() {
+        let status = crate::bun::agent::InstanceStatus {
+            id: "shop__web-0".into(),
+            app_name: "web".into(),
+            namespace: "shop".into(),
+            state: "stopped".into(),
+            restart_count: 3,
+            host_port: None,
+            exit_code: Some(1),
+            pid: None,
+            runtime_unknown: false,
+            status_age_ms: None,
+            age_seconds: None,
+            image: None,
+            data_on_node: false,
+            sidecars: Vec::new(),
+            reason: None,
+            health: None,
+            runtime_state: None,
+        };
+        let metrics = super::instance_restarts(&[status], "n1");
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].value, 3.0);
+        let labels = &metrics[0].key.labels;
+        assert_eq!(labels["app"], "shop/web");
+        assert_eq!(labels["instance"], "shop__web-0");
+        assert_eq!(labels["node"], "n1");
+    }
+
     /// The collection loop refreshed sysinfo on a runtime worker every
     /// tick: a read of several `/proc/<pid>` files for every process on the
     /// host, and a `statvfs` of every mount. A node running host jobs has

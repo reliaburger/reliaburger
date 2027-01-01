@@ -236,6 +236,27 @@ doesn't answer becomes a `warning:` line rather than an error:
 relish top                       # every node's workloads, with CPU and memory
 ```
 
+### Requests at the ingress
+
+Every node that serves ingress counts each app's requests, errors and latency
+by itself. The app needs no metrics of its own:
+
+| Metric | Meaning |
+|---|---|
+| `ingress_app_requests_total` | Requests that got an answer. A 502, 503 or 504 that the ingress gives because the app couldn't answer counts too |
+| `ingress_app_errors_total` | The 5xx answers among them |
+| `ingress_app_request_duration_seconds` | A histogram of the time until the response starts. An upload under 1 MiB isn't part of it |
+| `ingress_app_abandoned_total` | Requests whose client gave up while the app was still working |
+| `ingress_app_left_out_total` | Redirects to HTTPS, and requests over the route's rate limit. The app never saw them, so they're not in the other counts |
+| `ingress_app_cut_off_total` | Responses that broke after they'd started |
+
+Each node stores its own counts, for up to 256 apps. `relish metrics web` asks
+only the nodes that run `web`, so it misses requests that came in through a
+node that doesn't. Traffic between apps doesn't pass the ingress, and isn't
+counted here.
+
+`app_instance_restarts_total` counts each instance's restarts.
+
 ### CPU throttling
 
 An app with a CPU limit gets that much CPU in every 100 ms period. Once it has
@@ -473,7 +494,8 @@ and Bun logs the reason. The limits are fixed, not settings.
 An app can't use the names the node writes for itself: anything starting
 `node_`, `ingress_`, `ketchup_`, `bun_`, `mayo_` or
 `discovery_withdrawal_`, plus `up`, `process_cpu_percent`,
-`process_memory_bytes`, the CPU throttling names above and the `job_*` names the
+`process_memory_bytes`, `app_instance_restarts_total`, the CPU throttling names
+above and the `job_*` names the
 [batch jobs chapter](14_batch-jobs.md#job-history-metrics-and-events) lists.
 A scraped sample with one of those names is stored as `exported_<name>`
 (`exported_node_cpu_usage_percent`), the way a clashing `app`, `namespace`,

@@ -3021,6 +3021,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         });
     }
 
+    // For the metrics collection loop, which starts after the agent has
+    // moved into its own task. Only a node that serves ingress counts
+    // requests per app.
+    let collection_routes = config.ingress.enabled.then(|| agent.routing_table_handle());
+
     // Wrapper ingress: bind the HTTP(S) listeners when [ingress] enables
     // them, sharing the routing table the agent rebuilds on deploys.
     if config.ingress.enabled {
@@ -3315,6 +3320,18 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             key: reliaburger::mayo::types::MetricKey::simple(name),
                             value: value as f64,
                         });
+                    }
+
+                    // The same per app, for the apps this node routes to.
+                    if let Some(routes) = &collection_routes {
+                        let routed = routes.read().await.routed_apps();
+                        samples.extend(
+                            reliaburger::wrapper::app_metrics::global_app_metrics().samples(
+                                &collection_node,
+                                &routed,
+                                std::time::Instant::now(),
+                            ),
+                        );
                     }
 
                     // Log lines the log store dropped because its buffer

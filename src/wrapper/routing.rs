@@ -483,6 +483,15 @@ impl RoutingTable {
         routes.iter().find(|r| r.matches_path(path))
     }
 
+    /// The namespace and name of every app with a route.
+    pub fn routed_apps(&self) -> std::collections::BTreeSet<(String, String)> {
+        self.routes
+            .values()
+            .flatten()
+            .map(|route| (route.namespace.clone(), route.app_name.clone()))
+            .collect()
+    }
+
     /// List all routes as summary info.
     ///
     /// `node_cap` is this node's `[ingress] max_request_body_bytes`, when it
