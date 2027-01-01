@@ -2235,15 +2235,12 @@ pub fn within_window(taken_unix_ms: u64, heard_unix_ms: u64, max_loss_ms: u64) -
 ```
 
 It's three lines of arithmetic, and it's worth being fussy about them. The
-three times come from three clocks. The cut is stamped by the home, *before*
-it takes the snapshot, and clamped to the leader's clock when it's recorded, so
-a home whose clock runs behind only makes its copy look older. The lease runs
-from when the home *sent* its renewal, which is before the leader heard it.
-And the owner kills the app five seconds before the lease ends, yet we count
-all sixty. Those five seconds are for what the sum can't see: a clock drifting
-over the lease, a kill that takes a moment, and wall clocks on two nodes that
-NTP keeps close but not equal. We assume they're within about three seconds of
-each other. If yours aren't, fix NTP first.
+lease runs from when the home *sent* its renewal, which is before the leader
+heard it. And the owner kills the app five seconds before the lease ends, yet
+we count all sixty. Those five seconds are for what the sum can't see: a clock
+drifting over the lease, a kill that takes a moment, and wall clocks on two
+nodes that NTP keeps close but not equal. We assume they're within about three
+seconds of each other. If yours aren't, fix NTP first.
 
 `withheld_all` asks `within_window` before the leader decides. The council
 asks again in `admit`, for automatic failovers only: someone may have lowered
@@ -2293,22 +2290,62 @@ the *first* ask when one fails, because the home hands a retry the cut it
 already took:
 
 ```rust
-fn ask(&mut self, app: &AppId, now: Instant) {
-    self.asked_at.entry(app.clone()).or_insert(now);
-}
+.unanswered
+.get_or_insert(asked);
 ```
 
-`entry(...).or_insert(now)` writes only if there's nothing there yet, the
-map's version of Python's `setdefault`.
+`Option::get_or_insert` fills the option only if it's empty and leaves it alone
+otherwise: Python's `setdefault`, for one value.
 
 The warning had to move as well. It used to say a copy was stale once it was
 older than `max_loss`, which is now a minute after the app has already lost
-its automatic failover. `late_copy_ms` picks an age between a healthy copy's
-and the oldest usable one, at least 70 seconds before the latter where the
-window has room, because that's how long an alert can take to fire: ten
-seconds to collect, then two evaluations thirty seconds apart. At three
-minutes there's no room. The gap is ten seconds, and we'd rather say so in the
-manual than pretend.
+its automatic failover. `late_copy_ms` picks an age at least 70 seconds before
+that, because that's how long an alert can take to fire: ten seconds to
+collect, then two evaluations thirty seconds apart. Under five minutes there
+isn't room. Seventy seconds before a three-minute window's copy is too old,
+a healthy copy is only 50 seconds old. We first split the difference, at 110
+seconds against 120, and the review asked what that bought. Nothing: an alert
+ten seconds early is still a minute late, and a send of 16 seconds would have
+put a note under `relish apps` at every copy. So with a short window, late
+means too old, and the manual says so.
+
+The review found two more things, and both were about *whose clock*.
+
+The leader clamps a cut's time to its own clock when it records it, so we'd
+written that a home with a fast clock could only gain the seconds a copy takes
+to arrive. True, unless the home is the leader. Then both stamps come from
+the same wrong clock. Say it's ten minutes fast, its copies have failed for
+nine minutes, and it dies. The next leader reads a cut dated a minute into
+the future, works out a loss of under a minute, and fails over, losing nine.
+There's a third clock to ask, though. The standby knows when it asked for
+that cut, and it asked *before* the home took it. So it reports the earlier of
+the two:
+
+```rust
+pub fn reported_taken_ms(home_unix_ms: u64, first_asked_unix_ms: Option<u64>) -> u64 {
+    first_asked_unix_ms.map_or(home_unix_ms, |asked| asked.min(home_unix_ms))
+}
+```
+
+`map_or` takes the value for `None` first and the function for `Some` second.
+It reads backwards until you've seen it a few times. The minimum can only make
+a copy look older, which is the safe way to be wrong. "First asked for *that*
+cut" took some care: the home hands out the same cut again for up to an
+interval and then takes a new one, so the schedule remembers which name the
+home answered with, and starts afresh when the name changes. One fast clock
+can't hide a loss now. Two can, if they're the home's and the standby's. So can
+a new leader whose clock is slow, and so can a standby whose Bun restarted in
+the middle of the copy and forgot when it asked. We wrote those down in the
+manual rather than add a clock protocol.
+
+The other was ours to find, and we found it writing the test for the notice.
+`relish wtf` judged a copy by its age *now*. While the home is up that's the
+same thing. Once it's dead, nothing is being written, yet the copy goes on
+ageing, and within a minute or two of the crash wtf announced that the leader
+wouldn't fail the app over and suggested doing it by hand, while the leader sat
+there about to do it. A stricter limit made the false alarm more likely.
+It's the leader that answers that question, so now it gives its own number:
+when it last heard from the home.
 
 What does it cost? Lose the home, and then lose the leader while it's waiting
 out the two minutes, and the new leader counts from its own takeover, up to two
@@ -2333,6 +2370,11 @@ satisfies the first, and one that always does satisfies the second.
   the model has, with random windows and sending times.
 - `a_healthy_standby_always_fails_over_at_the_shortest_window` is the other
   property.
+- `one_clock_minutes_ahead_never_hides_a_loss` is I4 again with one node's
+  clock up to twenty minutes fast, leading or not, and
+  `a_leading_home_with_a_fast_clock_cant_pass_off_an_old_copy_as_fresh` is the
+  review's example. Without the standby's own time it loses 600 seconds
+  against a record of 70.
 - `a_minute_of_slack_loses_more_than_the_window` puts 0.4.2's slack back and
   checks that the model objects. `the_window_is_reached_and_held` checks that
   the runs have failovers, withheld ones, and losses near the limit, so the
@@ -3672,12 +3714,12 @@ standby. It has a shell on every VM, so every fault is the real thing:
 | Hung Bun | `SIGSTOP` |
 | Late answer | `tc` netem holding the home's traffic to the leader's API back 1.5 s |
 
-`failover_recovery.py` lists the twelve scenarios and says what each one
+`failover_recovery.py` lists the fourteen scenarios and says what each one
 proves, and it judges what the script records. The scenarios run back to
 back on one cluster, each from wherever the last one left the app, so the
 home and the standby swap sides as it goes.
 
-### Twelve ways to break one failover
+### Fourteen ways to break one failover
 
 The phases are few, because the failover is one Raft entry. Before it, the
 leader waits: two minutes of gossip calling the home dead, 80 seconds of
@@ -3697,6 +3739,15 @@ each, on each node that has a part in it:
   didn't see, so the check is a number: the failover must come at least
   `failover_after` after the crash. A leader that carried the old count
   over would decide within seconds.
+- **`home-leads` and `leader-lost-waiting`.** Both came with the
+  [three-minute window](#one-number-not-one-number-and-a-minute). The home
+  loses power while it leads, and the app must still fail over by itself:
+  that's the ten seconds the sum allows for a takeover, so the record also
+  says how long each one really took. Then the leader is lost during the wait,
+  at the same window, and the app must *not* fail over. It waits for a
+  person, and `relish wtf` has to say so with the sum. No command hands the
+  lead to a node, so the script crashes whoever else leads until the home
+  wins an election.
 - **`leader-crash-committing`.** The leader dies the moment its entry is in
   the log, before it learns the outcome. The next leader reads the entry and
   writes no second one: the scenario counts the app's failover records.
@@ -3815,8 +3866,8 @@ copy is still there with its writes.
 
 ### Twelve out of twelve, twice
 
-With the fix, the whole profile passed on both platforms on 29 December
-2026, against development binaries from the train: on the Mac, where the
+With the fix, the whole profile (twelve scenarios then) passed on both
+platforms on 29 December 2026, against development binaries from the train: on the Mac, where the
 quickstart's VMs run under Apple's Virtualization framework, and on Linux,
 where they run under QEMU with KVM (inside a Lima VM, with nested
 virtualisation). Each run took about 40 minutes. The numbers agree to

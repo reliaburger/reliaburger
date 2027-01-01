@@ -1292,6 +1292,16 @@ app with a `max_loss` under about `8m` may then be left to you, although its
 copy was fresh. If you want failovers to survive losing two nodes one after
 the other, give the app a longer window.
 
+All of this compares times from different nodes, so keep their clocks within
+about three seconds of each other, as NTP does. One node whose clock runs
+ahead can't make an old copy look fresh, even when it's the app's node and
+the leader: the standby reports a cut as taken no later than it first asked
+for it, by its own clock. What can still hide a loss is a new leader whose
+clock runs slow, an app's node and standby that both run fast, or a fast
+app's node whose standby restarted its Bun in the middle of that copy. An
+automatic failover may then lose more than `max_loss`, by about as much as
+the clocks are out.
+
 A leader that has just taken over hears each node's capability report
 afresh, within a few seconds. Until the standby's node has reported, the
 leader waits and says so in its log (`failover: default/db waits to fail
@@ -1428,22 +1438,24 @@ replica](#moving-a-replica-to-another-node)).
 **Breaking a failover on purpose.** Every release is checked by the
 `failover-recovery` profile, and you can run it yourself from a source
 checkout, on a Mac or on a Linux machine with `/dev/kvm`. It builds a
-throwaway three-node quickstart cluster of its own (it never touches
-yours), puts two nodes' volumes on Btrfs, runs a standby-protected app that
-writes a numbered line a second to its volume, and breaks its failover in
-twelve ways: the home losing power; Bun killed on the standby while the
-leader waits, and again the moment the failover commits; the leader's Bun
-killed just before it decides, and again just after; the new home's Bun
-killed once the app serves there; the old home's Bun killed while it
-becomes the standby again; the home back before two minutes, and back the
-moment the failover commits; the home cut off from both peers with its Bun
-running, and again with its Bun hung; and a home whose Bun freezes with a
-lease renewal in flight and wakes up after the failover. After each, it
-reads the app's own ledger in every copy on the two nodes that can run it
-and checks that no two writers' runs overlapped, that nothing reached a
-copy set aside after the failover was decided, that the loss was within
-`max_loss`, that the app ended up on exactly one node, and that the old home
-became the standby again.
+throwaway three-node quickstart cluster of its own (it never touches yours),
+puts two nodes' volumes on Btrfs, runs a standby-protected app that writes a
+numbered line a second to its volume, and breaks its failover in fourteen
+ways: the home losing power, and again while it's also the leader; Bun
+killed on the standby while the leader waits, and again the moment the
+failover commits; the leader's Bun killed just before it decides, with a
+window wide enough for that and again at the shortest, where the app must
+wait for a person, and once more just after it decides; the new home's Bun
+killed once the app serves there; the old home's Bun killed while it becomes
+the standby again; the home back before two minutes, and back the moment the
+failover commits; the home cut off from both peers with its Bun running, and
+again with its Bun hung; and a home whose Bun freezes with a lease renewal
+in flight and wakes up after the failover. After each, it reads the app's
+own ledger in every copy on the two nodes that can run it and checks that no
+two writers' runs overlapped, that nothing reached a copy set aside after
+the failover was decided, that the loss was within `max_loss`, that the app
+ended up on exactly one node, and that the old home became the standby
+again.
 
 ```sh
 scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \
@@ -1452,12 +1464,12 @@ scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
   --only zombie-partitioned,zombie-hung-bun
 ```
 
-All twelve take about 40 minutes, and the record says what each
-one proves and what it saw. These are real faults, a `kill -9`, a power
-cut, an nftables partition, a `SIGSTOP`, which is why it's a script with a
-shell on each VM and not part of `relish test --chaos`: the chaos suite
-works through Bun's API, under the cluster's own test policy, and its
-node-kill fault leaves Bun running.
+All fourteen take about 55 minutes, and the record says what each one
+proves, what it saw and how long each new leader took to take over. These
+are real faults, a `kill -9`, a power cut, an nftables partition, a
+`SIGSTOP`, which is why it's a script with a shell on each VM and not part
+of `relish test --chaos`: the chaos suite works through Bun's API, under the
+cluster's own test policy, and its node-kill fault leaves Bun running.
 
 ## Sizing a node's disk
 
