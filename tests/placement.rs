@@ -5006,9 +5006,7 @@ async fn every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown() {
 }
 
 /// Whether the leader of `nodes` hears a report that `reporter` sent after
-/// `since`, in time. Gossip and Raft coming back don't say the node reports
-/// again: a report that failed during a cut has to be followed by another
-/// one, with no change of leader to prompt it (#3436).
+/// `since`, in time. Gossip and Raft coming back don't say that it reports.
 async fn leader_hears_from(nodes: &[&Node], reporter: &str, since: tokio::time::Instant) -> bool {
     let stale_after = Duration::from_secs(NodeSetup::default().stale_report_timeout_secs);
     let reporter = reliaburger::meat::NodeId::new(reporter);
@@ -5211,6 +5209,10 @@ async fn partition_isolates_a_node_for_real() {
         "q3 never recovered to Alive after healing; saw {:?}",
         peer_state(&n1, "q3")
     );
+    // Only that reports still arrive. This fault cuts gossip and Raft, never
+    // the reporting link, so it can't tell whether a lost report is sent
+    // again: `authenticated_node_kill_fails_and_restores_a_real_cluster_member`
+    // and the report worker's own tests do.
     assert!(
         leader_hears_from(&nodes, "q3", tokio::time::Instant::now()).await,
         "the leader heard no new report from q3 after the heal"

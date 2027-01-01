@@ -2526,10 +2526,8 @@ The first attempt at that passed with the old rule, which was a surprise. The an
 
 Look for the clock in your own model when you test something distributed. If everything arrives at once in there, you've tested the easy half.
 
-### What it bought
+### What's left
 
-Four fresh clusters of one runc node each way, five edits on each, on a host that was busy with other builds: the median edit went from 11.3 s to 7.5 s. The leader used to hear about a healthy replacement 3.5 s after the fact, and now hears within a tenth of a second. The new version answers through the service after 3.3 s, where it took 5.7.
+A node now reports its news at once, instead of at its next five-second report. But an edit doesn't get faster by everything the two reports used to cost, because the waits overlap. Get the report there early, and it waits for the leader's next tick, and after that for the node's next placement poll. Those two are what an edit waits for now. They need each other: a leader that acts at once has still to be asked.
 
-Why not more, if two reports cost 5.3 s between them? Because the waits overlap. Get the report there early, and it waits for the leader's next tick instead. That tick, every two seconds, is now the longest wait of an edit, and the next one to get a wake-up of its own.
-
-The stopwatch had something to learn too. It credits a stage to the last report before the leader acts. When the timer's own report happens to land just before a tick, that hides the early one that came a second and a half before it. So for the report's own delay we went back to the raw samples. Change what a tool measures, and it's worth checking that the tool still measures it.
+The stopwatch had something to learn too. It credits a stage to the last report before the leader acts. When the timer's own report happens to land just before a tick, that hides the early one that came well before it. So for the report's own delay we went back to the raw samples. Change what a tool measures, and it's worth checking that the tool still measures it.

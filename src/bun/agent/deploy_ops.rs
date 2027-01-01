@@ -522,8 +522,9 @@ pub(super) const REMOTE_WITHDRAWAL_RETRY: std::time::Duration =
 /// Green reaches the catalogue through this node's state report (early,
 /// since green is news, or else within `report_interval_secs`, 5 s by
 /// default), the leader's next reconcile tick (2 s) and this node's next
-/// placement poll, so a healthy cluster answers in well under ten seconds. A leader that can't commit
-/// anything holds the cut-over up for this long, no longer.
+/// placement poll, so a healthy cluster answers in well under ten seconds.
+/// A leader that can't commit anything holds the cut-over up for this long,
+/// no longer.
 pub(super) const REPLACEMENT_ROUTING_PATIENCE: std::time::Duration =
     std::time::Duration::from_secs(30);
 
