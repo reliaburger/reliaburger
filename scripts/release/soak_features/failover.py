@@ -127,15 +127,17 @@ def slot_problems(record, app="soak-standby", serve_bound=SERVE_BOUND, lost="los
         else:
             last_old = max(run["last_t"] for run in before)
             last_seq = max(run["last"] for run in before)
+            # Time the app was down before the cut isn't time it lost.
+            held_to = node_loss.complete_to(node_loss.parse_summary(record.get("ledger_before")), last_seq, last_old)
             cut_at = record.get("cut_at")
             if isinstance(cut_at, int):
-                loss = cut_at - last_old
+                loss = cut_at - held_to
                 if max_loss and loss > max_loss + node_loss.CLOCK_SKEW:
                     problems.append(f"the failover lost {loss} s of writes, past the app's {max_loss} s max_loss")
                 if loss > cut_age + node_loss.CLOCK_SKEW + node_loss.LINE_EVERY:
                     problems.append(f"the failover lost {loss} s of writes, more than the {cut_age} s its record "
                                     f"names")
-            if taken and last_old < taken - node_loss.LINE_EVERY - node_loss.CLOCK_SKEW:
+            if taken and held_to < taken - node_loss.LINE_EVERY - node_loss.CLOCK_SKEW:
                 problems.append(f"the cut taken at {taken} holds writes only up to {last_old}")
             pre = record.get("pre") or {}
             if (isinstance(pre.get("seq"), int) and isinstance(pre.get("t"), int) and taken
