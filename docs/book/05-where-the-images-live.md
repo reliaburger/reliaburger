@@ -2039,7 +2039,16 @@ The cure was already in the building. To pick the platforms, the node asks every
 pub buildah: Option<bool>,
 ```
 
-Why not a plain `bool`? Because there are three answers. `Some(true)` and `Some(false)` come from a Buildah that replied or wasn't there. `None` means `buildah --version` was still running after three seconds. In Go you'd reach for a `*bool` and hope nobody forgets the nil check. With an `Option` the compiler doesn't let you forget. The value comes out of one expression: `tokio::time::timeout` returns a `Result`, and `.ok()` turns `Ok(answer)` into `Some(answer)` and an expired timer into `None`.
+Why not a plain `bool`? Because there are three answers. `Some(true)` and `Some(false)` come from a Buildah that replied or wasn't there. `None` means `buildah --version` was still running after three seconds. In Go you'd reach for a `*bool` and hope nobody forgets the nil check. With an `Option` the compiler doesn't let you forget. The probe is two lines:
+
+```rust
+let answer = tokio::time::timeout(deadline, output).await.ok()?;
+Some(answer.is_ok_and(|out| out.status.success()))
+```
+
+`timeout` returns a `Result`, and `.ok()` turns it into an `Option`, with an expired timer as `None`. We've used `?` to hand an error back to the caller. It works on an `Option` too: on `None`, the function returns `None` there and then. `a_hanging_buildah_is_given_up_on` runs it on a script that sleeps for 30 seconds.
+
+Anyone with a token can ask for a node's capabilities, and each request now started a process. So the node keeps its last answer for 15 seconds, which is how long a capability report is valid anyway. The answer sits behind a `tokio::sync::Mutex`, and a request holds the lock while it probes. Ten requests at once therefore start one `buildah`, and nine of them wait for its answer.
 
 The same distinction decides what the error may claim. "No node in this cluster has Buildah" is only true if every node said so. When `node-3` is down or silent, it may be the builder, so the error says that no node *that answered* has Buildah, and names `node-3`.
 

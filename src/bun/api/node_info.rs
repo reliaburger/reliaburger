@@ -136,10 +136,7 @@ pub(super) async fn local_capability_report(
             max_cpu_percentage: policy.max_node_pressure_cpu_percent,
             max_memory_percentage: policy.max_node_pressure_memory_percent,
         }),
-        tokio::time::timeout(
-            crate::bun::capabilities::BUILDAH_PROBE_TIMEOUT,
-            crate::bun::build_runner::local_buildah_available(),
-        ),
+        crate::bun::build_runner::reported_buildah(),
     );
     crate::bun::capabilities::ClusterCapabilities::derive_with_observations(
         &state.static_capabilities,
@@ -150,7 +147,7 @@ pub(super) async fn local_capability_report(
             cluster_id,
             council_quorum,
             node_pressure: Some(node_pressure),
-            buildah: buildah.ok(),
+            buildah,
         },
     )
 }

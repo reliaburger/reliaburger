@@ -29,6 +29,7 @@ use crate::meat::batch_ids::epoch_now_secs;
 
 use super::api::ApiState;
 use super::api::build_platforms::{PlatformChoice, ask_nodes, platforms_for};
+use super::capabilities::{BUILDAH_PROBE_TIMEOUT, CAPABILITY_TTL_MILLIS};
 
 /// How long a terminal build record is kept before registration-time
 /// pruning removes it.
@@ -991,18 +992,57 @@ pub fn no_builder_error(unheard: &[&str]) -> String {
     format!("no builder available: {why}. {NO_BUILDER_WAYS_OUT}")
 }
 
-/// Whether this node can build (probed per call — cheap, and the
-/// submit path is rare).
-pub async fn local_buildah_available() -> bool {
-    tokio::process::Command::new("buildah")
+/// Whether `program --version` succeeds, or `None` when it hasn't answered
+/// within `deadline`.
+async fn probe_buildah(program: &std::path::Path, deadline: std::time::Duration) -> Option<bool> {
+    let output = tokio::process::Command::new(program)
         .arg("--version")
         .stdin(std::process::Stdio::null())
-        // A caller that gives up waiting mustn't leave it running.
+        // Giving up on it mustn't leave it running.
         .kill_on_drop(true)
-        .output()
+        .output();
+    let answer = tokio::time::timeout(deadline, output).await.ok()?;
+    Some(answer.is_ok_and(|out| out.status.success()))
+}
+
+/// Whether this node can build, probed now. A Buildah that doesn't answer in
+/// time can't.
+pub async fn local_buildah_available() -> bool {
+    probe_buildah("buildah".as_ref(), BUILDAH_PROBE_TIMEOUT)
         .await
-        .map(|out| out.status.success())
         .unwrap_or(false)
+}
+
+/// The last answer a probe gave, and when.
+type LastAnswer = tokio::sync::Mutex<Option<(std::time::Instant, Option<bool>)>>;
+
+/// What this node's capability report says of Buildah. Any token may ask for
+/// the report, so the answer is kept for as long as the report is.
+pub(crate) async fn reported_buildah() -> Option<bool> {
+    static LAST: LastAnswer = LastAnswer::const_new(None);
+    last_answer_or(
+        &LAST,
+        probe_buildah("buildah".as_ref(), BUILDAH_PROBE_TIMEOUT),
+    )
+    .await
+}
+
+/// The answer in `last` while it's fresh, or else `probe`'s. Holding the lock
+/// while it runs keeps it to one probe at a time.
+async fn last_answer_or(
+    last: &LastAnswer,
+    probe: impl Future<Output = Option<bool>>,
+) -> Option<bool> {
+    let fresh_for = std::time::Duration::from_millis(CAPABILITY_TTL_MILLIS);
+    let mut last = last.lock().await;
+    if let Some((at, answer)) = *last
+        && at.elapsed() < fresh_for
+    {
+        return answer;
+    }
+    let answer = probe.await;
+    *last = Some((std::time::Instant::now(), answer));
+    answer
 }
 
 // ---------------------------------------------------------------------------
@@ -1969,7 +2009,7 @@ pub async fn build_run_handler(
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
-                "error": "buildah is not on this node's PATH"
+                "error": "buildah is not on this node's PATH, or didn't answer"
             })),
         )
             .into_response();
@@ -2884,6 +2924,39 @@ mod tests {
             Some(&BuildState::Running),
             "a build an hour old keeps running"
         );
+    }
+
+    /// A Buildah that hangs can't hold the request that asked about it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hanging_buildah_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("buildah");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let answer = probe_buildah(&program, std::time::Duration::from_millis(200)).await;
+        assert_eq!(answer, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        let missing = directory.path().join("gone");
+        assert_eq!(
+            probe_buildah(&missing, BUILDAH_PROBE_TIMEOUT).await,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_buildah_answer_is_reused_and_an_old_one_is_not() {
+        let last = LastAnswer::new(None);
+        assert_eq!(last_answer_or(&last, async { None }).await, None);
+        let answer = last_answer_or(&last, async { Some(true) }).await;
+        assert_eq!(answer, None, "the last answer stands, a timeout included");
+        let ttl = std::time::Duration::from_millis(CAPABILITY_TTL_MILLIS);
+        let old = std::time::Instant::now().checked_sub(ttl).unwrap();
+        *last.lock().await = Some((old, None));
+        let answer = last_answer_or(&last, async { Some(true) }).await;
+        assert_eq!(answer, Some(true));
     }
 
     #[test]

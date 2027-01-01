@@ -868,10 +868,11 @@ fn member(name: &str, address: std::net::SocketAddr) -> NodeMembershipInfo {
     }
 }
 
-/// An address nothing listens on: bound and dropped.
-fn unused_address() -> std::net::SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+/// An address every connection to is refused. Port 1 is below every
+/// ephemeral range, so no parallel test can be handed it, as it could a port
+/// bound and dropped (#3394).
+fn refused_address() -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([127, 0, 0, 1], 1))
 }
 
 /// Submit a build to a cluster of one node per architecture in
@@ -901,7 +902,7 @@ async fn submit_to_cluster_of(
         membership.push(peer);
         shutdowns.push(shutdown);
     }
-    let refused = unused_address();
+    let refused = refused_address();
     membership.extend(silent.iter().map(|name| member(name, refused)));
     let harness = Harness::start(HarnessOptions {
         node_name: Some("node-1".to_string()),
@@ -1061,8 +1062,8 @@ async fn a_cluster_where_every_node_lacks_buildah_says_so() {
 async fn a_node_that_did_not_answer_is_named_when_no_other_can_build() {
     let built = BuiltPlatforms::default();
     let (plain, _plain) = mock_peer("node-2", "aarch64", false, &built).await;
-    let silent = member("node-3", unused_address());
-    let down = member("node-4", unused_address());
+    let silent = member("node-3", refused_address());
+    let down = member("node-4", refused_address());
     let (status, answer) = submit_without_local_buildah(&[plain, silent], &[down]).await;
     assert_eq!(status, 503);
     let error = answer["error"].as_str().unwrap();
