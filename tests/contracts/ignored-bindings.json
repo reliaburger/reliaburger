@@ -462,6 +462,12 @@
     "test": "runc_autoscaler_scales_up_on_real_memory_growth"
   },
   {
+    "source": "tests/runc_scoped_reads.rs",
+    "function": "runc_a_scoped_token_is_shown_no_other_tenants_volume_or_running_attempt",
+    "binary": "reliaburger::runc_scoped_reads",
+    "test": "runc_a_scoped_token_is_shown_no_other_tenants_volume_or_running_attempt"
+  },
+  {
     "source": "tests/runc_cron.rs",
     "function": "runc_a_one_node_clusters_minute_cron_job_succeeds",
     "binary": "reliaburger::runc_cron",

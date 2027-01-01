@@ -1486,6 +1486,12 @@ takes the follower's word for who is asking.
   `a_scoped_token_is_not_shown_another_tenants_running_attempts` asks a node
   that has one, with an attempt listed on it by hand: the unscoped reader is
   shown it and the four scoped callers aren't. No task really runs there.
+  `runc_a_scoped_token_is_shown_no_other_tenants_volume_or_running_attempt`
+  ([`tests/runc_scoped_reads.rs`](../tests/runc_scoped_reads.rs), `make
+  test-linux`) is the real thing for this read and for `GET /v1/volumes`: a
+  one-node runc cluster runs an app with a volume and a job that sleeps, an
+  unscoped reader is shown both, and a reader scoped to another namespace
+  is shown neither. It has one scoped caller, not four.
   `GET /v1/test/leases/{id}` answers only the lease's owner. The rest carry
   an issue's number.
 - **The `ThisNodeOnly` and `Unanswered` reads through a worker or a

@@ -3708,6 +3708,33 @@
       ]
     },
     {
+      "id": "issue-3420-runc_a_scoped_token_is_shown_no_other_tenants_volume_or_running_attempt",
+      "issue": 3420,
+      "promise": "A token scoped to another namespace is shown no volume runc provisioned and no job attempt runc is running for a tenant, and an unscoped reader is shown both.",
+      "supported_paths": [
+        "GET /v1/volumes and GET /v1/fault/attempts on a one-node rootful runc cluster."
+      ],
+      "refused_paths": [
+        "Rootless runc, and a token scoped to an app."
+      ],
+      "boundaries": [
+        "Needs root, runc and the pinned BusyBox image."
+      ],
+      "cases": [
+        {
+          "id": "runc_a_scoped_token_is_shown_no_other_tenants_volume_or_running_attempt",
+          "binary": "reliaburger::runc_scoped_reads",
+          "test": "runc_a_scoped_token_is_shown_no_other_tenants_volume_or_running_attempt",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_scoped_reads.rs"
+          ]
+        }
+      ]
+    },
+    {
       "id": "issue-3451-runc_a_replacement_that_exits_after_its_gate_rolls_back",
       "issue": 3451,
       "promise": "A replacement that exits after its health check, before its rollout has finished, is rolled back on runc.",
