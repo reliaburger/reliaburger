@@ -911,13 +911,26 @@ a cluster snapshots every volume it holds.
 
 A stopped app isn't placed anywhere, so the sweeps leave it alone. Instead its
 node takes one last snapshot when `relish stop` has stopped the replica, and
-uploads it straight away, so the archive holds everything the app wrote. If
-Bun restarts or loses the leader in between, it takes the snapshot once it's
-back. Applying the app again puts it back on the schedule. The last snapshot
-needs a schedule on that node (`interval_secs` above 0), and has these limits:
+uploads it straight away, so the archive holds everything the app wrote. A
+replica that `relish drain --force` stopped on its data leaves one too, on the
+node you're draining, whether or not the app has replicas elsewhere. If Bun
+restarts or loses the leader before the snapshot, it takes it once it's back;
+if Bun restarts before the upload has finished, the next sweep uploads it.
+Applying the app again, or uncordoning the node, puts it back on the schedule.
 
-- An app that moved, failed over or was restored to another node leaves none
-  on the old one.
+If the snapshot fails (the disk is full, say), the node tries four more times,
+a minute apart, and stops trying if the app starts again or its home changes.
+After the fifth failure it records a `stop` event, and `relish wtf` warns with
+`last-snapshot-failed` until the app is deployed there again or you've run
+`relish snapshot create`. Keep the volume until then: it holds the only copy
+of what the app wrote last. The warning comes from the node's recent events, so
+a restart of Bun clears it.
+
+The last snapshot needs a schedule on that node (`interval_secs` above 0), and
+has these limits:
+
+- An app that moved (by `relish move` or `relish drain --move-volumes`), failed
+  over or was restored to another node leaves none on the old one.
 - `relish delete` takes none: once the app is gone, the cluster no longer
   knows which node held its current data. The volume stays on its node, but
   what the app wrote after the last sweep is in no archive. Run `relish stop`
@@ -1061,8 +1074,15 @@ matches the app's required labels. The records then don't say which archive is
 current. If the last move on record didn't go to the app's present home, the
 restore and the rehearsal refuse to choose, list what they skipped, and ask
 for `--archive`. That includes an app whose failover target you've
-decommissioned. It lasts until the app moves again, so give a scheduled
-rehearsal of such an app its `--archive`.
+decommissioned. It lasts until the app moves again.
+
+A scheduled rehearsal of such an app fails until then, and the failure is the
+honest answer. Don't silence it by writing an `--archive` into the schedule:
+that rehearses the same archive every week and reports success, however old it
+gets and whatever has happened to the newer ones. Either move the app
+(`relish move`, which leaves a record that leads to its present home), or
+rehearse it by hand for now: take the newest manifest key from the app's
+present node out of `relish snapshot list db --from URL`, and pass that one.
 
 `relish` lists the store with the credentials in its own environment, and
 the target opens it with the credentials in the target's environment, as the

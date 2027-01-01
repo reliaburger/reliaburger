@@ -2424,9 +2424,11 @@ snapshot between the two:
 
 ```rust
 if confirmations.is_empty()
-    && let Err(error) = self.final_snapshot(leader_url, &key).await?
+    && self
+        .final_snapshot(leader_url, &id(&key), last_snapshots)
+        .await?
+        == LastSnapshotStep::Unsettled
 {
-    // ... log it ...
     forget_convergence(applied, key, self.checkpoint_path).await;
     continue;
 }
@@ -2434,13 +2436,98 @@ let mut next = applied.clone();
 next.remove(&key);
 ```
 
-`final_snapshot` returns `Option<Result<(), String>>`. The `?` deals with the
-outer `Option`: `None` means Bun is shutting down, and the function returns.
-`if let Err(error)` then looks at the inner `Result`. An error means the
-leader couldn't be asked, so the app stays in the checkpoint and the next
-cycle retires it again, which does nothing to a stopped app and leads back
-here. A Bun that restarts finds the app still in its checkpoint and does the
-same. No new file, and no new field in an old one.
+`final_snapshot` returns `Option<LastSnapshotStep>`. The `?` deals with the
+`Option`: `None` means Bun is shutting down, and the function returns. What's
+left is one of two values. `Unsettled` means the leader couldn't be asked, or
+the snapshot failed, so the app stays in the checkpoint and a later cycle
+retires it again, which does nothing to a stopped app and leads back here. A
+Bun that restarts finds the app still in its checkpoint and does the same. No
+new file, and no new field in an old one.
+
+#### The stop that wasn't called one
+
+`relish stop` isn't the only way to stop an app where it is. `relish drain
+--force` does it to every app whose data can't leave the node, and the second
+review found that those had lost their archive altogether. The scheduler drops
+the placement, so the sweep skips the app, and the council doesn't call it
+stopped, so there was no last snapshot either. Before our fix the sweep had
+still taken it.
+
+Dropping the `stopped` test wouldn't have been enough. Take an app with two
+replicas and drain one of their nodes by force. The app's placements and homes
+then name the other node only, and from the drained node that looks exactly
+like having been moved away. The council does know better: the drain's record
+lists each replica it stopped. So the leader's row for an app gained a field,
+`force_stopped_on`, and the node checks that as well.
+
+A drain can stop a replica for more than one reason, and only data left on the
+node deserves a snapshot. `Blocker`, the enum that names the reason, answers
+that itself:
+
+```rust
+pub fn leaves_data(self) -> bool {
+    match self {
+        Blocker::ManagedVolume | Blocker::HostPath => true,
+    }
+}
+```
+
+There's no `_ =>` arm, on purpose. Rust refuses a `match` that doesn't cover
+every variant, so whoever adds a third blocker can't build until they've said
+which kind it is. A wildcard would have answered for them.
+
+The drain's record has a blind spot of its own. It says what the drain did,
+and keeps saying it until the node is uncordoned, even if an operator has
+restored the app onto another node meanwhile. The copy here is then an old
+one, so the leader leaves out a node that a later move took the replica from.
+
+One more order of events needed care. `relish drain --move-volumes` stops a
+replica to carry its data away, and the operator may lose patience and add
+`--force`, which cancels the move. The node had looked once, seen a move, and
+forgotten the app. Now a move that holds the copy means "not settled": the
+node looks again each minute until the move has ended one way or the other.
+
+#### When the last snapshot fails
+
+A failed sweep is no great matter: the next one tries again. A stopped app has
+no next one. Our first version logged the error and forgot the app, so a disk
+that was full for a minute cost everything since the last sweep.
+
+`LastSnapshots` in `bun/last_snapshot.rs` now keeps the apps that wait, each
+with its count of failed tries, the volumes still to do and the time it's due.
+Five tries, a minute apart. Only the volumes that failed are tried again, as a
+second snapshot of the others would use the space the failed one needs. A
+volume that isn't on Btrfs is tried once, since no number of tries will help.
+
+What matters more is when *not* to try. Between two tries the operator may
+have started the app again, or restored it on another node. The first puts the
+app back in the node's assignments, which drops it from the list. For the
+second we ask the leader again before every try, not just the first.
+
+A snapshot can also hang, on a disk that has stopped answering. The work runs
+in `spawn_blocking`, which can't be cancelled, so timing out and starting
+another would leave two at once on a sick disk. Instead we keep the task:
+
+```rust
+let error = match tokio::time::timeout(patience, &mut running).await {
+    // ...
+    Err(_) => {
+        waiting.running = Some(running);
+        "it is still running".to_string()
+    }
+};
+```
+
+`timeout` takes ownership of the future you give it, and drops it when the
+time is up. Passing `&mut running` lends it instead: a mutable reference to a
+`JoinHandle` is a future too, so `timeout` drops only the reference, and we
+still hold the handle to look at next time.
+
+After the fifth failure the node gives up and records an event, which
+`relish wtf` turns into a warning that names the node and what to run. The
+count lives in memory, so a Bun that restarts starts again from five. We could
+have put it in the checkpoint, but a restart is often what an operator does
+after fixing the disk, and then five fresh tries are what they want.
 
 A deleted app leaves no last snapshot. The council forgets an app's homes and
 moves when it's deleted, so nobody can say whether this node's copy was the
@@ -2500,7 +2587,9 @@ move on record didn't lead there, it refuses to choose and asks for
 `--archive`. We thought about guessing from the times instead, and didn't: a
 restore that stops and asks costs a minute, and one that picks wrong costs the
 data. The price is that a scheduled rehearsal of such an app needs its
-archives named until the app next moves.
+archives named by hand until the app next moves. Naming one in the schedule
+itself would be worse than the failure: it would rehearse the same archive for
+ever, and pass.
 
 A handover counts from its request, not from activation, because the record
 keeps only the request time and the time of the last phase change. That can
