@@ -1550,7 +1550,7 @@ mod tests {
         let node = |id: &str| NodeObservation {
             unreachable_since_unix_ms: None,
             node_id: id.to_string(),
-            membership_state: "Alive".to_string(),
+            membership_state: "alive".to_string(),
             agent_reachable: true,
         };
         WtfInputs {
@@ -2504,13 +2504,13 @@ mod tests {
         inputs.cluster.nodes = available(vec![
             NodeObservation {
                 node_id: "node-1".to_string(),
-                membership_state: "Alive".to_string(),
+                membership_state: "alive".to_string(),
                 agent_reachable: true,
                 unreachable_since_unix_ms: None,
             },
             NodeObservation {
                 node_id: "node-3".to_string(),
-                membership_state: "Dead".to_string(),
+                membership_state: "dead".to_string(),
                 agent_reachable: false,
                 unreachable_since_unix_ms: None,
             },
@@ -3015,7 +3015,7 @@ mod tests {
     /// own role, and two have reasons of their own.
     fn node_loss_inputs(ledger: bool) -> WtfInputs {
         let node = |id: &str, state: &str| NodeObservation {
-            unreachable_since_unix_ms: (state == "Dead").then_some(NOW * 1000 - 60_000),
+            unreachable_since_unix_ms: (state == "dead").then_some(NOW * 1000 - 60_000),
             node_id: id.to_string(),
             membership_state: state.to_string(),
             agent_reachable: true,
@@ -3050,9 +3050,9 @@ mod tests {
         let mut inputs = inputs();
         inputs.cluster_name = "default".to_string();
         inputs.cluster.nodes = available(vec![
-            node("gym-1", "Alive"),
-            node("gym-2", "Alive"),
-            node("gym-3", "Dead"),
+            node("gym-1", "alive"),
+            node("gym-2", "alive"),
+            node("gym-3", "dead"),
         ]);
         inputs.cluster.faults = unknown_on_gym_3("faults");
         inputs.cluster.disks = unknown_on_gym_3("diagnostics");

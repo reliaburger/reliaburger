@@ -3,7 +3,7 @@ source: src/relish/wtf/diagnose.rs
 assertion_line: 5566
 expression: report_rows(&report)
 ---
-CRITICAL [node-dead] node node-3 is Dead
+CRITICAL [node-dead] node node-3 is dead
 CRITICAL [unreachable-nodes] node node-3 did not answer its Bun API
 WARNING [version-skew] nodes run 2 different bun builds
     node-1: bun v0.1.2 (3fcb1fd), sha256 aaaa
