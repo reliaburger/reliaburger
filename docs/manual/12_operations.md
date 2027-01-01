@@ -1480,7 +1480,9 @@ committed; don't ask again until it says.
 
 A failover is refused, by name, when no node holds a whole copy of the
 volume the app runs on, when the copy is on a retired node, and while a
-move of the app is in flight. A copy taken before a move that was then
+move of the app is in flight. That includes a copy kept from before the app was
+started afresh on another node, even once the app is back on its old one
+([standby copies](images-and-volumes#standby-copies)). A copy taken before a move that was then
 cancelled (a drain that gave up, say) still counts: the replica never left.
 While a replacement standby seeds, the last whole copy, on the node that
 held it, is still used by hand.
