@@ -203,6 +203,56 @@ class Statistics(unittest.TestCase):
         self.assertEqual(timeline.summarise_cell(edits)["longest_wait"], 9)
 
 
+class ReportPeriods(unittest.TestCase):
+    def test_the_gap_runs_from_the_routing_report_to_the_finishing_one(self):
+        stages = timeline.stages_of(timeline.marks_from(surge_first_samples()))
+        cell = timeline.summarise_cell([{"seconds": 20.0, "stages": stages}])
+        self.assertAlmostEqual(cell["report_gap"]["median"], 16.5 - 6.0)
+        # And everything that waits for one of the two.
+        self.assertAlmostEqual(cell["report_paced"]["median"], 16.5 - 3.0)
+        self.assertIn("The report that named the new instance and the one that finished",
+                      timeline.render_cell("runc", cell))
+
+    def test_a_stop_first_rollout_needs_one_report_and_has_no_gap(self):
+        stages = timeline.stages_of(timeline.marks_from(stop_first_samples()))
+        cell = timeline.summarise_cell([{"seconds": 10.0, "stages": stages}])
+        self.assertIsNone(cell["report_gap"])
+
+    def test_an_edit_whose_report_was_not_seen_has_no_gap(self):
+        samples = surge_first_samples()
+        samples["reports"] = {}
+        cell = timeline.summarise_cell([{"seconds": 20.0, "stages": timeline.stages_of(
+            timeline.marks_from(samples))}])
+        self.assertIsNone(cell["report_gap"])
+
+
+class Service(unittest.TestCase):
+    SEEN = {
+        "node-1": {"6": [9.0, 14.0, 90], "7": [13.0, 19.0, 80]},
+        "node-2": {"6": [9.0, 15.0, 90], "7": [14.5, 19.0, 80], "error TimeoutError": [14.1, 14.2, 2]},
+    }
+
+    def test_it_is_timed_to_the_first_new_answer_and_the_last_old_one(self):
+        self.assertEqual(timeline.service_of(self.SEEN, 10.0, "7", "6"), {
+            "first_new": 3.0, "new_everywhere": 4.5, "last_old": 5.0, "failed": 2})
+
+    def test_a_node_that_never_gave_the_new_answer_leaves_it_unknown(self):
+        seen = {**self.SEEN, "node-3": {"6": [9.0, 15.0, 90]}}
+        self.assertIsNone(timeline.service_of(seen, 10.0, "7", "6")["new_everywhere"])
+
+    def test_no_old_answer_after_the_edit_is_unknown_not_negative(self):
+        seen = {"node-1": {"6": [9.0, 9.9, 9], "7": [13.0, 19.0, 80]}}
+        self.assertIsNone(timeline.service_of(seen, 10.0, "7", "6")["last_old"])
+
+    def test_the_record_says_what_each_time_proves(self):
+        edits = [{"seconds": 10.0, "stages": [], "service": timeline.service_of(
+            self.SEEN, 10.0, "7", "6")}]
+        text = timeline.render_cell("runc", timeline.summarise_cell(edits))
+        self.assertRegex(text, r"\| First answer from the new version, from any node \| 1 \| 3\.00")
+        self.assertRegex(text, r"\| Last answer from the old version, from any node \| 1 \| 5\.00")
+        self.assertIn("2 requests got no answer from either version", text)
+
+
 class Rendering(unittest.TestCase):
     def test_the_table_shows_n_a_for_a_wait_that_never_happens(self):
         stages = timeline.stages_of(timeline.marks_from(stop_first_samples()))
@@ -222,7 +272,21 @@ class Rendering(unittest.TestCase):
         text = timeline.render_cell("runc", timeline.summarise_cell(
             [{"seconds": 20.0, "style": "surge-first", "stages": stages}]))
         self.assertRegex(text, r"\| 6\. [^|]*; at most: part shared with wait 5 \|")
-        self.assertNotRegex(text, r"\| 1\. [^|]*at most")
+
+    def test_the_first_wait_is_an_upper_bound_while_it_holds_the_health_check(self):
+        for samples, bounded in ((surge_first_samples(), True), (stop_first_samples(), False)):
+            stages = timeline.stages_of(timeline.marks_from(samples))
+            style = timeline.style_of(timeline.marks_from(samples))
+            text = timeline.render_cell("x", timeline.summarise_cell(
+                [{"seconds": 20.0, "style": style, "stages": stages}]))
+            self.assertEqual("at most: from the new instance's start" in text, bounded)
+
+    def test_the_stages_come_first_and_the_waits_are_said_to_overlap(self):
+        stages = timeline.stages_of(timeline.marks_from(surge_first_samples()))
+        text = timeline.render_cell("runc", timeline.summarise_cell(
+            [{"seconds": 20.0, "stages": stages}]))
+        self.assertLess(text.index("| Stage, in order"), text.index("The waits overlap"))
+        self.assertLess(text.index("The waits overlap"), text.index("| Wait |"))
 
     def test_a_stage_is_described_as_its_own_kind_of_rollout_runs_it(self):
         stages = timeline.stages_of(timeline.marks_from(stop_first_samples()))

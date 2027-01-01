@@ -39,6 +39,8 @@ class Manifests(unittest.TestCase):
         self.assertIn(f"periodSeconds: {app['health']['interval']}", text)
         self.assertIn(f"replicas: {app['replicas']}", text)
         self.assertIn('{name: EDIT, value: "7"}', text)
+        # It serves the value, so an answer says which version gave it.
+        self.assertIn("echo $EDIT >/tmp/index.html", app["command"][2])
 
     def test_the_built_app_runs_the_image_the_build_pushes(self):
         document = tomllib.loads(verdict.container_manifest("verdict:dev", "7", build="/work/b"))
@@ -84,16 +86,16 @@ class Readers(unittest.TestCase):
             {"instance_id": "verdict-0", "healthy": True}]}]), [{"verdict-0": True}])
         self.assertEqual(read([]), [{}])
 
-    def test_a_reports_arrival_comes_from_the_time_it_has_left(self):
-        arrivals = verdict.Arrivals(stale_after=30.0)
-        arrivals.see(100.0, {"nodes": [{"node": "gym-1", "report_stale_in_ms": 28_000}]})
-        arrivals.see(100.5, {"nodes": [{"node": "gym-1", "report_stale_in_ms": 27_500}]})
-        arrivals.see(103.1, {"nodes": [{"node": "gym-1", "report_stale_in_ms": 29_900}]})
+    def test_a_reports_arrival_comes_from_its_age(self):
+        arrivals = verdict.Arrivals()
+        arrivals.see(100.0, {"nodes": [{"node": "gym-1", "report_age_ms": 2_000}]})
+        arrivals.see(100.5, {"nodes": [{"node": "gym-1", "report_age_ms": 2_500}]})
+        arrivals.see(103.1, {"nodes": [{"node": "gym-1", "report_age_ms": 100}]})
         self.assertEqual([round(at, 3) for at in arrivals.seen["gym-1"]], [98.0, 103.0])
         self.assertTrue(arrivals.known)
 
     def test_a_leader_that_does_not_say_leaves_the_arrivals_unknown(self):
-        arrivals = verdict.Arrivals(stale_after=30.0)
+        arrivals = verdict.Arrivals()
         arrivals.see(100.0, {"nodes": [{"node": "gym-1"}]})
         self.assertEqual(arrivals.seen, {})
         self.assertFalse(arrivals.known)
@@ -115,7 +117,19 @@ class Kubernetes(unittest.TestCase):
     def test_the_guests_own_clock_times_both_commands(self):
         timed = verdict.read_k3s_times("noise\nT start 1000000000\nT applied 1200000000\n"
                                        "T done 3500000000 0\n")
-        self.assertEqual(timed, {"apply": 0.2, "seconds": 2.5, "exit": 0})
+        self.assertEqual(timed, {"start": 1.0, "apply": 0.2, "seconds": 2.5, "exit": 0})
+
+    def test_the_labs_other_nodes_need_no_shells_named(self):
+        options = verdict.parse(["k3s", "--out", "x", "--nodes", "3"])
+        self.assertEqual([shell[2] for shell in verdict.k3s_shells(options, 3)],
+                         ["gymk8s-1", "gymk8s-2", "gymk8s-3"])
+
+    def test_another_cluster_names_a_shell_for_each_node(self):
+        options = verdict.parse(["k3s", "--out", "x", "--nodes", "2", "--guest", "ssh server"])
+        with self.assertRaisesRegex(verdict.VerdictError, "--node-shell"):
+            verdict.k3s_shells(options, 2)
+        options.node_shell = ["ssh agent"]
+        self.assertEqual(verdict.k3s_shells(options, 2), [["ssh", "server"], ["ssh", "agent"]])
 
     def test_a_run_cut_short_is_an_error(self):
         with self.assertRaisesRegex(verdict.VerdictError, "done"):
@@ -168,6 +182,112 @@ class Clients(unittest.TestCase):
             verdict.must(client, "/v1/version")
 
 
+class ServiceProbes(unittest.TestCase):
+    def serve(self, answers):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                status, body = answers["now"]
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = no_lookup_http.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/"
+
+    def until(self, probe, answer):
+        deadline = time.monotonic() + 10
+        while answer not in probe.seen() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return probe.seen()
+
+    def test_each_answer_has_its_first_and_last_time_by_this_machines_clock(self):
+        answers = {"now": (200, b"6\n")}
+        probe = verdict.ServiceProbe([], self.serve(answers))
+        self.addCleanup(probe.stop)
+        begun = time.monotonic()
+        probe.go()
+        self.until(probe, "6")
+        changed = time.monotonic()
+        answers["now"] = (200, b"7\n")
+        seen = self.until(probe, "7")
+        answers["now"] = (503, b"")
+        seen = self.until(probe, "status 503")
+        slack = probe.error + 0.05
+        self.assertGreaterEqual(seen["6"][0], begun - slack)
+        self.assertGreaterEqual(seen["7"][0], changed - slack)
+        self.assertLessEqual(seen["6"][1], seen["7"][0] + slack)
+        self.assertGreaterEqual(seen["6"][2], 1)
+        self.assertIn("status 503", seen)
+
+    def test_it_asks_nothing_while_paused_and_forgets_when_it_goes_again(self):
+        answers = {"now": (200, b"6")}
+        probe = verdict.ServiceProbe([], self.serve(answers))
+        self.addCleanup(probe.stop)
+        probe.go()
+        self.until(probe, "6")
+        probe.pause()
+        count = probe.seen()["6"][2]
+        time.sleep(0.2)
+        self.assertEqual(probe.seen()["6"][2], count)
+        answers["now"] = (200, b"7")
+        probe.go()
+        self.assertNotIn("6", self.until(probe, "7"))
+
+    def test_it_waits_for_the_new_answer_as_well_as_the_end_of_the_old(self):
+        # k3s can say "done", and the old pod be gone, before the Service
+        # leads to the new one.
+        class Probe:
+            error, asked = 0.0, 0
+
+            def seen(self):
+                self.asked += 1
+                answers = {"6": [0.0, time.monotonic() - 5, 9]}
+                if self.asked > 3:
+                    answers["7"] = [time.monotonic(), time.monotonic(), 1]
+                return answers
+
+            def pause(self):
+                pass
+
+        service = verdict.Service([])
+        service.probes = {"node 1": Probe()}
+        self.assertIsNotNone(service.times(0.0, "7", "6")["new_everywhere"])
+
+    def test_a_probe_whose_shell_fails_is_an_error(self):
+        with self.assertRaisesRegex(verdict.VerdictError, "never started"):
+            verdict.ServiceProbe(["false"], "http://127.0.0.1:1/")
+
+
+class OneAtATime(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "lock"
+
+    def test_a_quiet_run_waits_for_every_other_and_they_for_it(self):
+        for first, second in ((True, True), (True, False), (False, True)):
+            with verdict.one_at_a_time(first, self.path, wait=False):
+                with self.assertRaisesRegex(verdict.VerdictError, "another measurement"):
+                    with verdict.one_at_a_time(second, self.path, wait=False):
+                        pass
+            with verdict.one_at_a_time(second, self.path, wait=False):
+                pass
+
+    def test_provisional_runs_may_overlap(self):
+        with verdict.one_at_a_time(False, self.path, wait=False), \
+                verdict.one_at_a_time(False, self.path, wait=False):
+            pass
+
+
 class LogFollowers(unittest.TestCase):
     def test_a_follower_stops_when_its_command_left_a_child_behind(self):
         # limactl shell runs ssh, which outlives it and holds the pipe open.
@@ -192,6 +312,7 @@ class Records(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as out, \
                 unittest.mock.patch.dict(verdict.RUNNERS, {"runc": runner}), \
+                unittest.mock.patch.object(verdict, "LOCK", Path(out) / "lock"), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(verdict.VerdictError):
                 verdict.main(["runc", "--out", out])

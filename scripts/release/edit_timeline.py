@@ -32,6 +32,17 @@ WAITS = {
 # Waits made of other waits: never "the longest", or a timer counts twice.
 COMPOSED = {4, 8}
 
+# A surge-first rollout's wait for the report that names the new instance
+# starts before the instance has passed its check, which can't be seen.
+UNSEEN_CHECK = "routed-report"
+
+# What the times through the service prove. Each is seconds from the edit.
+SERVICE = {
+    "first_new": "First answer from the new version, from any node",
+    "new_everywhere": "The new version has answered on every node",
+    "last_old": "Last answer from the old version, from any node",
+}
+
 # A stage ends at `mark`. `waits` is empty for work, as opposed to waiting.
 Stage = namedtuple("Stage", "name mark waits what")
 
@@ -228,6 +239,41 @@ def waits_of(stages):
     return totals
 
 
+def report_times(stages):
+    """(gap, paced): how far apart an edit's two reports were, and all the
+    time that waited for one of them. None when it didn't need two.
+
+    The first report names the new instance; the second finishes the step.
+    Everything between them happens inside that gap, so taking a wait out
+    from between doesn't bring the second one forward.
+    """
+    names = [stage["name"] for stage in stages]
+    if UNSEEN_CHECK not in names or "report" not in names:
+        return None
+    first, last = names.index(UNSEEN_CHECK), names.index("report")
+    seconds = [stage["seconds"] for stage in stages[first:last + 1]]
+    return sum(seconds[1:]), sum(seconds)
+
+
+def service_of(seen, start, new, old):
+    """When the service itself changed version, as its callers saw it.
+
+    `seen` is {node: {answer: [first time, last time, count]}}, asked from
+    every node. The first new answer proves the new version serves; the last
+    old one proves the old version no longer does. None when it wasn't seen.
+    """
+    firsts = [answers[new][0] - start if new in answers else None for answers in seen.values()]
+    lasts = [answers[old][1] - start for answers in seen.values()
+             if old in answers and answers[old][1] >= start]
+    return {
+        "first_new": min((at for at in firsts if at is not None), default=None),
+        "new_everywhere": None if None in firsts else max(firsts, default=None),
+        "last_old": max(lasts, default=None),
+        "failed": sum(count for answers in seen.values()
+                      for answer, (_, _, count) in answers.items() if answer not in (new, old)),
+    }
+
+
 def summarise(values):
     """n, median, p95 (nearest rank, so a value that was measured), range and mean."""
     ordered = sorted(values)
@@ -264,7 +310,14 @@ def summarise_cell(edits):
     waited = {wait: shared(values) for wait, values in sorted(waits.items())}
     ranked = [wait for wait in waited if wait not in COMPOSED]
     styles = sorted({edit["style"] for edit in edits if edit.get("style")})
+    reports = [times for times in (report_times(edit["stages"]) for edit in edits) if times]
+    service = [edit["service"] for edit in edits if edit.get("service")]
     return {
+        "report_gap": summarise([gap for gap, _ in reports]),
+        "report_paced": summarise([paced for _, paced in reports]),
+        "service": {key: summarise([times[key] for times in service if times[key] is not None])
+                    for key in SERVICE} if service else {},
+        "service_failed": sum(times["failed"] for times in service),
         "styles": styles,
         "loop": summarise([edit["seconds"] for edit in edits]),
         "stages": {name: {**shared(values), "waits": carries[name]}
@@ -282,6 +335,18 @@ def _row(label, summary, share=True):
     return "| " + " | ".join(cells) + " |"
 
 
+def _service_lines(cell):
+    """The times through the service, when they were taken."""
+    if not cell["service"]:
+        return []
+    lines = ["", "| Through the service | Edits | Median (s) | p95 (s) | Range (s) |", "|---|---|---|---|---|"]
+    lines += [_row(what, cell["service"][key], share=False) if cell["service"][key]
+              else f"| {what} | not seen | | | |" for key, what in SERVICE.items()]
+    if cell["service_failed"]:
+        lines += ["", f"{cell['service_failed']} requests got no answer from either version."]
+    return lines
+
+
 def render_cell(title, cell):
     """One cell as Markdown: the loop and its stages, then the nine waits."""
     what = {stage.name: stage.what for style in cell["styles"] or STAGES for stage in STAGES[style]}
@@ -293,9 +358,17 @@ def render_cell(title, cell):
         described = "; ".join(what[part] for part in name.split("+") if part in what)
         waits = ", ".join(str(wait) for wait in summary["waits"])
         lines.append(_row(name + (f": {described}" if described else "") + (f" (wait {waits})" if waits else ""), summary))
+    lines += _service_lines(cell)
     if not cell["waits"]:
         return "\n".join(lines) + "\n"
-    lines += ["", "| Wait | Edits | Median (s) | p95 (s) | Range (s) | Share |",
+    gap, paced = cell["report_gap"], cell["report_paced"]
+    if gap:
+        lines += ["", f"The report that named the new instance and the one that finished the step were "
+                  f"{gap['min']:.2f} to {gap['max']:.2f} s apart ({gap['n']} edits). Everything up to the "
+                  f"second report, from the new instance's start, took a median of {paced['median']:.2f} s "
+                  f"of the loop's {cell['loop']['median']:.2f}."]
+    lines += ["", "The waits overlap: a stage counts in each wait it's part of, so these rows can add up "
+              "to more than the loop, and none can be subtracted from it.", "", "| Wait | Edits | Median (s) | p95 (s) | Range (s) | Share |",
               "|---|---|---|---|---|---|"]
     shared = {}
     for summary in cell["stages"].values():
@@ -307,6 +380,8 @@ def render_cell(title, cell):
         label = f"{wait}. {described}"
         if shared.get(wait):
             label += "; at most: part shared with wait " + " and ".join(map(str, sorted(shared[wait])))
+        if wait in (1, 4) and UNSEEN_CHECK in cell["stages"]:
+            label += "; at most: from the new instance's start, before its first good probe"
         lines.append(_row(label, summary) if summary else f"| {label} | n/a | | | | |")
     if cell["longest_wait"]:
         lines += ["", f"Longest wait: {cell['longest_wait']}, {WAITS[cell['longest_wait']]}."]
