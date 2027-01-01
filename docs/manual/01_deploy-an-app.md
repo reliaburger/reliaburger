@@ -1063,8 +1063,12 @@ how long it gets. A new instance in a rolling deploy gets the deploy's
 the old version still serves (`1/1 running`), so there's time to look.
 
 The lines after a `|` are the app's own, its last five, shown once for each
-way an instance fails. Reliaburger takes out control characters and anything
-that looks like a secret.
+way an instance fails. They come a second or so after the line that names the
+check, because nothing waits for them. Reliaburger takes out control
+characters and anything that looks like a secret. It finds secrets by their
+pattern, so it can miss one. In CI these lines land in the job's log, where
+more people may read them than can run `relish logs`, so keep secrets out of
+what your app logs.
 
 "Failing" isn't "failed". A slow starter fails its first probes too, so
 `--wait` doesn't stop early and the exit code doesn't change: if the check
