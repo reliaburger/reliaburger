@@ -1434,7 +1434,7 @@ async fn build_and_time(
 /// how long each took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Buildah and RELIABURGER_BUILDAH_TESTS=1; run with make test-linux"]
-async fn a_build_on_a_cluster_of_one_architecture_lands_as_one_signed_image() {
+async fn a_buildah_build_for_one_architecture_lands_as_one_signed_image() {
     assert!(
         std::env::var("RELIABURGER_BUILDAH_TESTS").is_ok(),
         "set RELIABURGER_BUILDAH_TESTS=1 after installing Buildah"
@@ -1467,13 +1467,16 @@ async fn a_build_on_a_cluster_of_one_architecture_lands_as_one_signed_image() {
     let spec = serde_json::json!({ "context": ".", "destination": "pickle://hello:v1" });
     let mut both = spec.clone();
     both["platform"] = serde_json::json!(["linux/amd64", "linux/arm64"]);
+    // Once untimed, so the first timed build doesn't pay to set up storage.
+    build_and_time(&harness, &digest, both.clone()).await;
     let (_, before) = build_and_time(&harness, &digest, both).await;
     let index = council.manifest_catalog().await;
     assert!(index.get_manifest_by_tag("hello", "v1").unwrap().is_index());
 
     let (accepted, after) = build_and_time(&harness, &digest, spec).await;
-    println!("both platforms took {before:?}, the node's own {after:?}");
     let own = format!("linux/{}", host_oci_architecture());
+    println!("BUILD TIME before, linux/amd64 + linux/arm64: {before:.2?}");
+    println!("BUILD TIME after, {own} alone: {after:.2?}");
     assert_eq!(accepted["platforms"], serde_json::json!([own]));
     assert_eq!(accepted["platforms_reason"], "the only node");
 

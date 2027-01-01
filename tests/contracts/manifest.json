@@ -4923,9 +4923,9 @@
           ]
         },
         {
-          "id": "build-a_build_on_a_cluster_of_one_architecture_lands_as_one_signed_image",
+          "id": "build-a_buildah_build_for_one_architecture_lands_as_one_signed_image",
           "binary": "reliaburger::build",
-          "test": "a_build_on_a_cluster_of_one_architecture_lands_as_one_signed_image",
+          "test": "a_buildah_build_for_one_architecture_lands_as_one_signed_image",
           "requires": [
             "linux-root-storage"
           ],

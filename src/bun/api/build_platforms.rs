@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{ApiState, KnownMembers};
 use crate::bun::capabilities::CollectedNodeCapability;
 use crate::config::build::BuildSpec;
+use crate::council::CouncilNode;
 
 /// How many node names a reason lists before it counts the rest.
 const MAX_NAMED_NODES: usize = 3;
@@ -101,12 +102,7 @@ async fn node_architectures(
                 .into_iter()
                 .map(|name| (name, NodeArchitecture::Silent)),
         );
-        retired = council
-            .read_desired(|desired| {
-                let retired = &desired.security_state.crl.retired_nodes;
-                retired.keys().cloned().collect()
-            })
-            .await;
+        retired = retired_nodes(council).await;
     }
     if let Some(known) = known {
         for (member, gossip) in known.members().await {
@@ -136,6 +132,13 @@ async fn node_architectures(
     }
     nodes.retain(|name, _| !retired.contains(name));
     nodes
+}
+
+/// The nodes the operator has retired. A node with no council seat knows
+/// them from the leader's view of the security state.
+async fn retired_nodes(council: &CouncilNode) -> HashSet<String> {
+    let security = council.security_state().await;
+    security.crl.retired_nodes.keys().cloned().collect()
 }
 
 /// The platforms that cover `nodes`. When some node's architecture isn't
@@ -278,6 +281,51 @@ mod tests {
         assert_eq!(
             choice.to_string(),
             "linux/amd64, linux/arm64 (1 amd64 node and 1 arm64 node)"
+        );
+    }
+
+    /// A node with no council seat has no replica of its own to read, only
+    /// the leader's view of the security state. A node retired there must
+    /// not count as one that is down.
+    #[tokio::test]
+    async fn a_node_outside_the_council_knows_which_nodes_are_retired() {
+        use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+        use crate::council::{log_store::MemLogStore, state_machine::CouncilStateMachine};
+        let worker = CouncilNode::new(
+            9,
+            crate::council::types::CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(9, InMemoryRaftRouter::new()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut security = crate::sesame::types::SecurityState::default();
+        security.crl.retired_nodes.insert(
+            "node-3".to_string(),
+            crate::cluster::retirement::NodeRetirement {
+                node_id: "node-3".to_string(),
+                retired_by: "ops".to_string(),
+                reason: "gone".to_string(),
+                retired_at_unix_ms: 1,
+                released_placements: Default::default(),
+                released_registry_writers: Default::default(),
+                released_node_fault: None,
+                released_endpoint_consumer: false,
+            },
+        );
+        worker
+            .adopt_leader_security_view(crate::sesame::security_view::SecurityView {
+                compatibility: crate::compatibility::CURRENT,
+                security,
+                permissions: Default::default(),
+                acme: None,
+            })
+            .await;
+        assert_eq!(
+            retired_nodes(&worker).await,
+            HashSet::from(["node-3".to_string()])
         );
     }
 

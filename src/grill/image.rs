@@ -946,6 +946,13 @@ impl ImageStore {
         // store. This isn't only a bandwidth win — the external client
         // below speaks HTTPS only, so cluster-pushed (plain-HTTP)
         // images can't be deployed any other way.
+        let no_build = |platform, offered| {
+            ImageError::NoBuild(NoBuildForNode {
+                image: image.to_string(),
+                platform,
+                offered,
+            })
+        };
         if let Some(source) = self.cluster_source.get() {
             for (repo, tag) in cluster_candidates(&image_ref) {
                 match source.fetch_cluster_image(&repo, &tag).await {
@@ -954,11 +961,7 @@ impl ImageStore {
                     }
                     Ok(None) => continue,
                     Err(ClusterFetchError::NoBuild { platform, offered }) => {
-                        return Err(ImageError::NoBuild(NoBuildForNode {
-                            image: image.to_string(),
-                            platform,
-                            offered,
-                        }));
+                        return Err(no_build(platform, offered));
                     }
                     // The catalog knows the image but its layers are
                     // unreachable. Do NOT fall through: `web:v1` on an
@@ -972,14 +975,19 @@ impl ImageStore {
                 }
             }
 
-            // Not a cluster image — try the pull-through cache. Errors
-            // fall through to the direct pull: the upstream identity is
-            // the same either way, so degrading is safe (and logged).
+            // Not a cluster image — try the pull-through cache. A failure
+            // falls through to the direct pull: the upstream identity is
+            // the same either way, so degrading is safe (and logged). An
+            // index without this node isn't a failure, and upstream's own
+            // copy would say the same.
             match source.fetch_pull_through(&image_ref).await {
                 Ok(Some(blobs)) => {
                     return self.unpack_local(image, &image_ref, blobs, rootfs).await;
                 }
                 Ok(None) => {}
+                Err(ClusterFetchError::NoBuild { platform, offered }) => {
+                    return Err(no_build(platform, offered));
+                }
                 Err(reason) => {
                     crate::diag!(
                         "warning: pull-through cache failed for {image}: {reason} — \
@@ -995,6 +1003,8 @@ impl ImageStore {
         let (layers, config) = match self.mirrors.mirror_for(&image_ref) {
             Some(mirror) => match self.fetch_external(&image_ref, &mirror).await {
                 Ok(fetched) => fetched,
+                // The digest pins the index, so the origin's is the same.
+                Err(refused @ ImageError::NoBuild(_)) => return Err(refused),
                 Err(reason) => {
                     crate::diag!(
                         "warning: mirror {} failed for {image}: {reason} — \
@@ -1360,36 +1370,47 @@ fn node_platform() -> String {
     format!("linux/{name}")
 }
 
-/// Refuse an image whose config says it was built for an architecture this
-/// node can't run (#3376). An index is matched against the node before it
-/// gets here; a single-platform image has only its config to go by, and
-/// would otherwise unpack and then fail every `exec`.
-///
-/// A config that names no architecture passes, and so does the 32-bit half
-/// of a node's own family, which its kernel may well run.
-fn check_architecture(config: &[u8], image: &str) -> Result<(), ImageError> {
+/// The architecture an image's config declares, as an image index spells it
+/// (`amd64`, not `x86_64`). `None` when it declares none.
+pub(crate) fn declared_architecture(config: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Declared {
         #[serde(default)]
         architecture: String,
     }
-    let Ok(Declared { architecture }) = serde_json::from_slice(config) else {
-        return Ok(());
-    };
+    let Declared { architecture } = serde_json::from_slice(config).ok()?;
+    let name = super::oci_pull::linux_architecture(&architecture).unwrap_or(&architecture);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Whether a node of architecture `node` runs an image that declares
+/// `declared`. A node asks this of every image before it unpacks it, and a
+/// build asks it of its own result (#3376).
+///
+/// The 32-bit half of a node's own family passes, since its kernel may well
+/// run it.
+pub(crate) fn architecture_runs_on(declared: &str, node: &str) -> bool {
+    declared == node || matches!((node, declared), ("amd64", "386") | ("arm64", "arm"))
+}
+
+/// Refuse an image whose config says it was built for an architecture this
+/// node can't run (#3376). An index is matched against the node before it
+/// gets here; a single-platform image has only its config to go by, and
+/// would otherwise unpack and then fail every `exec`. A config that names no
+/// architecture passes.
+fn check_architecture(config: &[u8], image: &str) -> Result<(), ImageError> {
     let platform = node_platform();
-    let declared = super::oci_pull::linux_architecture(&architecture).unwrap_or(&architecture);
-    let runs = match (platform.as_str(), declared) {
-        (_, "") | ("linux/amd64", "386") | ("linux/arm64", "arm") => true,
-        (platform, declared) => platform.strip_prefix("linux/") == Some(declared),
-    };
-    if runs {
-        return Ok(());
+    let node = platform.trim_start_matches("linux/");
+    match declared_architecture(config) {
+        Some(declared) if !architecture_runs_on(&declared, node) => {
+            Err(ImageError::NoBuild(NoBuildForNode {
+                image: image.to_string(),
+                platform,
+                offered: offered_platforms([("linux", declared.as_str())]),
+            }))
+        }
+        _ => Ok(()),
     }
-    Err(ImageError::NoBuild(NoBuildForNode {
-        image: image.to_string(),
-        platform,
-        offered: offered_platforms([("linux", declared)]),
-    }))
 }
 
 /// Repository/tag candidates to try against the Pickle catalog for a
@@ -5187,6 +5208,42 @@ mod tests {
 
         let result = store.pull_and_unpack(&missing).await;
         assert!(result.is_err());
+    }
+
+    /// #3376: the cached index already says there is nothing for this node,
+    /// and the upstream registry serves the same one. Asking it anyway turned
+    /// a refusal into a failed pull, which is retried, when it was down.
+    #[tokio::test]
+    async fn a_cached_or_mirrored_index_without_this_node_needs_no_upstream() {
+        struct NothingForThisNode;
+        impl ClusterImageSource for NothingForThisNode {
+            fn fetch_cluster_image<'a>(&'a self, _: &'a str, _: &'a str) -> ClusterFetchFuture<'a> {
+                Box::pin(std::future::ready(Ok(None)))
+            }
+            fn fetch_pull_through<'a>(&'a self, _: &'a ImageReference) -> ClusterFetchFuture<'a> {
+                Box::pin(std::future::ready(Err(ClusterFetchError::NoBuild {
+                    platform: node_platform(),
+                    offered: vec!["linux/s390x".to_string()],
+                })))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(tmp.path().to_path_buf());
+        store.set_cluster_source(std::sync::Arc::new(NothingForThisNode));
+        let error = store
+            .pull_and_unpack("127.0.0.1:1/web:v1")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ImageError::NoBuild(_)), "{error}");
+
+        let fixture =
+            start_registry_fixture_with_options(None, Some(RegistryIntegrityCase::ForeignIndex))
+                .await;
+        let (image, mirrors) = mirrored(&fixture, "127.0.0.1:1", registry_host(&fixture));
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(tmp.path().to_path_buf()).with_mirrors(mirrors);
+        let error = store.pull_and_unpack(&image).await.unwrap_err();
+        assert!(matches!(error, ImageError::NoBuild(_)), "{error}");
     }
 
     /// `fixture`'s image under another registry host, and a mirror map
