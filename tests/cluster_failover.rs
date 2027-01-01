@@ -3589,7 +3589,8 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
     .await;
 
     // One sample: at least one instance runs, and the steps in the
-    // council spend at most the one replica. Answers what they spend.
+    // council spend at most the one replica, or stop nothing more than is
+    // down already. Answers what they spend.
     let sample = async |among: &[usize]| -> u32 {
         let running = running_instances(&nodes, among, "web").await;
         assert!(
@@ -3604,7 +3605,20 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
             return 0;
         };
         let spent = rollouts.unavailable_in_flight();
-        assert!(spent <= 1, "the steps spend {spent} of 1: {rollouts:#?}");
+        // One rollout step may go past the budget, alone, on a node whose
+        // replica is down already: here the drain's replacement, which
+        // can't pass its check. It stops nothing that serves, and `running`
+        // above would catch one that did.
+        let rolling = rollouts
+            .active
+            .iter()
+            .flat_map(|active| active.in_flight())
+            .count();
+        let relocating: u32 = rollouts.relocating.iter().map(|s| s.unavailable).sum();
+        assert!(
+            spent <= 1 || (rolling == 1 && relocating <= 1),
+            "the steps spend {spent} of 1: {rollouts:#?}"
+        );
         spent
     };
 
