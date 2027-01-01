@@ -7798,6 +7798,93 @@ async fn logs_export_ships_parquet_and_persists_the_checkpoint() {
     assert_eq!(outcome["files_exported"], 0, "{outcome}");
 }
 
+/// With log files in the store, a scoped Admin's export is refused before
+/// anything happens: nothing reaches the destination and no export
+/// checkpoint is saved, so the refusal can't license a prune either. An
+/// unscoped Admin's export of the same store to the same place then writes
+/// the file and saves the checkpoint.
+#[tokio::test]
+async fn a_refused_log_export_writes_nothing_and_saves_no_checkpoint() {
+    let (cmd_tx, _cmd_rx) = mpsc::channel(32);
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut store = crate::ketchup::log_store::LogStore::new(store_dir.path().to_path_buf());
+    store.append(
+        "web",
+        "team-b",
+        crate::ketchup::types::LogStream::Stdout,
+        "hello",
+    );
+    store.flush().await.unwrap();
+    let log_store = Some(Arc::new(RwLock::new(store)));
+
+    let (unscoped, unscoped_plaintext) =
+        named_user_token("ops", crate::sesame::types::ApiRole::Admin);
+    let scoped = crate::sesame::token::create_token(
+        "team-a-admin",
+        crate::sesame::types::ApiRole::Admin,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
+    let tokens = crate::sesame::auth::new_token_store();
+    *tokens.write().await = vec![unscoped, scoped.token];
+    let app = router(
+        cmd_tx,
+        None,
+        log_store,
+        None,
+        None,
+        None,
+        None,
+        Some(tokens),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let body = serde_json::json!({ "destination": destination.path() }).to_string();
+    let checkpoint = store_dir
+        .path()
+        .join(crate::ketchup::export::CHECKPOINT_FILENAME);
+
+    let (status, answer) =
+        post_authenticated(app.clone(), "/v1/logs/export", &scoped.plaintext, &body, None).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(
+        std::fs::read_dir(destination.path()).unwrap().count(),
+        0,
+        "a refused export wrote to its destination"
+    );
+    assert!(!checkpoint.exists(), "a refused export saved a checkpoint");
+
+    let (status, answer) =
+        post_authenticated(app, "/v1/logs/export", &unscoped_plaintext, &body, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(outcome["files_exported"], 1, "{outcome}");
+    let shipped = std::fs::read_dir(destination.path().join("local"))
+        .unwrap()
+        .count();
+    assert_eq!(shipped, 1);
+    assert!(checkpoint.exists());
+}
+
 /// The log archive hands every tenant's logs to whoever asks, so like the
 /// export it is Admin-only.
 #[tokio::test]
