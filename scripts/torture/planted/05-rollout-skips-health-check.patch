@@ -8,18 +8,18 @@ Reason: a probe-failing redeploy must produce an error event
 Soak: none yet: #3417 counts failed requests during deploys
 
 diff --git a/src/bun/agent/deploy_worker.rs b/src/bun/agent/deploy_worker.rs
-index 9a8fe38e5..fe92cdd9b 100644
+index e5063d93c..72264f6a4 100644
 --- a/src/bun/agent/deploy_worker.rs
 +++ b/src/bun/agent/deploy_worker.rs
-@@ -1766,7 +1766,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
+@@ -1796,7 +1796,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
          // and only published as a backend below — once it answers the
          // health check the operator configured, not merely because its
          // process came up.
--        self.wait_for_deploy_health(new_id, spec, container_ip, gate)
+-        self.wait_for_deploy_health(new_id, spec, container_ip, gate, passed)
 +        let mut unprobed = spec.clone();
 +        unprobed.health = None;
 +        unprobed.port = None;
-+        self.wait_for_deploy_health(new_id, &unprobed, container_ip, gate)
++        self.wait_for_deploy_health(new_id, &unprobed, container_ip, gate, passed)
              .await?;
          let _ = events
              .send(ApplyEvent::Progress {
