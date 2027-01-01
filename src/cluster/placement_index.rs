@@ -48,7 +48,7 @@ pub struct PlacementInputs {
     pub rollouts: Shared<HashMap<AppId, AppRollouts>>,
     /// The apps a council recovery holds, and on which nodes (#3309).
     /// Almost always empty, so copying it per poll costs nothing.
-    pub volume_holds: BTreeSet<(AppId, NodeId)>,
+    pub volume_holds: BTreeSet<crate::council::types::VolumeHold>,
 }
 
 impl PlacementInputs {

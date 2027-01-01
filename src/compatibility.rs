@@ -821,6 +821,8 @@ pub struct Compatibility {
 /// Raft messages carry the same entries and snapshots between members
 /// (protocol). An older node can't decode the new entries, and a newer one
 /// can't decode the removed and renamed ones: it needs both numbers bumped.
+/// `DesiredState::volume_holds` is a list of `{app, node}` objects, sorted
+/// by app then node, where it was a list of pairs (state).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

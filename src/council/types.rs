@@ -496,7 +496,7 @@ pub enum RaftRequest {
     /// End these recovery holds (#3309): each node has run its app since
     /// the recovery, so it holds the volume, or is no longer the app's
     /// home. The leader proposes it; applying only removes holds.
-    VolumeHoldsReleased { holds: Vec<ReleasedVolumeHold> },
+    VolumeHoldsReleased { holds: Vec<VolumeHold> },
     /// Replace the set of fixed-size apps the leader's scheduling pass placed
     /// only part of, each with how many and why (#702). Proposed only when
     /// the set changes, like `QuotaBlocked`.
@@ -822,14 +822,17 @@ pub struct QuotaBlockedApp {
     pub error: crate::meat::quota::QuotaError,
 }
 
-/// One hold in [`RaftRequest::VolumeHoldsReleased`]: `node` no longer has
-/// to prove it holds `app`'s volume before it starts the app.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// One recovery hold (#3309): `node` starts `app` only on volumes it
+/// already has. [`DesiredState::volume_holds`] keeps the holds in force,
+/// and [`RaftRequest::VolumeHoldsReleased`] names the ones to end.
+///
+/// The fields are in the order the set sorts by: app, then node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
-pub struct ReleasedVolumeHold {
+pub struct VolumeHold {
     /// The held app.
     pub app: AppId,
-    /// The node the hold was on.
+    /// The node the hold is on.
     pub node: NodeId,
 }
 
@@ -1077,8 +1080,9 @@ pub struct DesiredState {
     /// it already has, so a home that came back by name on an empty disk
     /// doesn't serve an empty volume. `relish stop` and deleting the app
     /// lift the hold, and the leader ends it once the node runs the app or
-    /// the app leaves that node.
-    pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
+    /// the app leaves that node. A set, so a snapshot lists the holds in one
+    /// order (by app, then node) whatever order they were made in.
+    pub volume_holds: std::collections::BTreeSet<VolumeHold>,
     /// The nodes each app's replicas were last placed on, kept after a stop
     /// empties its placements. A managed volume lives on its node, so an app
     /// that starts again goes back to where its data is.
@@ -2550,6 +2554,25 @@ mod tests {
                 .contains("unknown field `gitops_coordinator`"),
             "{error}"
         );
+    }
+
+    /// A hold is an object with `app` and `node`, so it can gain a field.
+    #[test]
+    fn a_snapshot_names_each_volume_hold() {
+        let mut snapshot = serde_json::to_value(DesiredState::default()).unwrap();
+        let holds = serde_json::json!([
+            {"app": AppId::new("cache", "default"), "node": "node-02"},
+            {"app": AppId::new("db", "default"), "node": "node-01"},
+        ]);
+        snapshot["volume_holds"] = holds.clone();
+        let state: DesiredState = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(state.volume_holds.len(), 2);
+        // Written in the set's order, whatever order they were read in.
+        assert_eq!(serde_json::to_value(&state).unwrap()["volume_holds"], holds);
+        let mut reversed = serde_json::to_value(DesiredState::default()).unwrap();
+        reversed["volume_holds"] = serde_json::json!([holds[1], holds[0]]);
+        let state: DesiredState = serde_json::from_value(reversed).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap()["volume_holds"], holds);
     }
 
     /// Helper to create a minimal AppSpec for tests.

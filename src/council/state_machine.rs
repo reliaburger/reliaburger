@@ -1482,9 +1482,7 @@ impl StateMachineInner {
             }
             RaftRequest::VolumeHoldsReleased { holds } => {
                 for hold in holds {
-                    self.state
-                        .volume_holds
-                        .remove(&(hold.app.clone(), hold.node.clone()));
+                    self.state.volume_holds.remove(hold);
                 }
             }
             RaftRequest::AppStop { app_id } => {
@@ -1507,7 +1505,7 @@ impl StateMachineInner {
                 // A stop is the operator taking charge of the app, so it
                 // lifts a recovery's hold: the next apply starts it on
                 // whatever volume its node has, restored or empty (#3309).
-                self.state.volume_holds.retain(|(held, _)| held != app_id);
+                self.state.volume_holds.retain(|hold| &hold.app != app_id);
             }
             RaftRequest::AppDelete { app_id } => {
                 // A live lease's apps leave only through its cleanup, which
@@ -4449,7 +4447,7 @@ impl StateMachineInner {
         self.state.declared_apps.remove(app_id);
         self.state.stopped_apps.remove(app_id);
         self.state.rehearsals.forget(app_id);
-        self.state.volume_holds.retain(|(held, _)| held != app_id);
+        self.state.volume_holds.retain(|hold| &hold.app != app_id);
         self.state.rollouts.remove(app_id);
         self.state.scheduling.remove(app_id);
         self.state.last_placed_nodes.remove(app_id);

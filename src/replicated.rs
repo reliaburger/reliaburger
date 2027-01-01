@@ -778,7 +778,7 @@ const SAMPLES: &[Sample] = &[
     ),
     sample!(
         "src/council/types.rs",
-        crate::council::types::ReleasedVolumeHold,
+        crate::council::types::VolumeHold,
         r#"{"surprise":1}"#
     ),
     sample!(
