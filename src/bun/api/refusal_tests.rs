@@ -457,11 +457,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         Scoped::NotSeeded("the harness runs no alert evaluator"),
     ),
     (Method::Get, "/v1/logs/sql", Scoped::Refuses),
-    (
-        Method::Get,
-        "/v1/deploys/active",
-        Scoped::NotSeeded("no rollout is in flight in the harness"),
-    ),
+    (Method::Get, "/v1/deploys/active", Scoped::Filters),
     (Method::Get, "/v1/deploys/operations", Scoped::Filters),
     (Method::Get, "/v1/deploys/history/{app}", Scoped::Refuses),
     (Method::Get, "/v1/nodes/{node}/drain", Scoped::Refuses),
@@ -536,9 +532,6 @@ enum ExceptionReason {
     /// every_system_route_requires_the_system_principal` reads the
     /// handler's source for the check instead.
     NodeMessageNotBuilt,
-    /// The object the row acts on can't be made in this harness, so every
-    /// caller with the role gets the same 404, whatever its scope.
-    NoSuchObject,
     /// A gap with an issue, whose number is the text.
     KnownGap(&'static str),
     /// The row refuses this caller because the object is somebody else's,
@@ -574,33 +567,9 @@ const EXCEPTIONS: &[(Method, &str, Option<CallerKind>, ExceptionReason)] = &[
     ),
     (
         Method::Post,
-        "/v1/jobs/runs/{id}/replay",
-        Some(CallerKind::NeighbourApp),
-        ExceptionReason::NoSuchObject,
-    ),
-    (
-        Method::Post,
-        "/v1/deploys/operations/{id}/cancel",
-        Some(CallerKind::NeighbourApp),
-        ExceptionReason::NoSuchObject,
-    ),
-    (
-        Method::Post,
         "/v1/test/leases/{id}/renew",
         Some(CallerKind::NeighbourApp),
         ExceptionReason::RefusedByOwnership,
-    ),
-    (
-        Method::Post,
-        "/v1/jobs/runs/{id}/replay",
-        Some(CallerKind::NeighbourAppOnly),
-        ExceptionReason::NoSuchObject,
-    ),
-    (
-        Method::Post,
-        "/v1/deploys/operations/{id}/cancel",
-        Some(CallerKind::NeighbourAppOnly),
-        ExceptionReason::NoSuchObject,
     ),
     (
         Method::Post,
@@ -619,18 +588,6 @@ const EXCEPTIONS: &[(Method, &str, Option<CallerKind>, ExceptionReason)] = &[
         "/v1/discovery/retire",
         None,
         ExceptionReason::NodeMessageNotBuilt,
-    ),
-    (
-        Method::Post,
-        "/v1/jobs/runs/{id}/replay",
-        Some(CallerKind::OtherNamespace),
-        ExceptionReason::NoSuchObject,
-    ),
-    (
-        Method::Post,
-        "/v1/deploys/operations/{id}/cancel",
-        Some(CallerKind::OtherNamespace),
-        ExceptionReason::NoSuchObject,
     ),
     (
         Method::Post,
@@ -655,6 +612,29 @@ struct Seeded {
     test_lease: String,
     fault: String,
     build: String,
+    /// A job run whose owner's outcome is unknown, and the digest of that
+    /// owner's grants, which a replay has to name.
+    run: String,
+    replay_digest: String,
+    /// A deployment waiting for its hook.
+    operation: String,
+}
+
+impl Seeded {
+    /// Ids nothing has, for a cluster that is still being seeded.
+    fn nothing() -> Self {
+        let none = || "7".to_string();
+        Self {
+            proposal: none(),
+            batch: none(),
+            test_lease: none(),
+            fault: none(),
+            build: none(),
+            run: none(),
+            replay_digest: "none".to_string(),
+            operation: none(),
+        }
+    }
 }
 
 /// What a 401 from the auth middleware says. A refusal with anything else
@@ -724,9 +704,6 @@ fn body_for(route: &Route) -> Option<(String, Option<&'static str>)> {
                 "cron": {"expression": "0 3 * * *"},
             },
         }),
-        "/v1/jobs/runs/{id}/replay" => {
-            json!({"acknowledged": true, "node": "node-1", "grant_digest": "none"})
-        }
         "/v1/scale/{app}/{namespace}" => json!({"replicas": 2}),
         "/v1/env/{app}/{namespace}" => json!({"set": {"KEY": "VALUE"}, "unset": []}),
         "/v1/exec/{app}/{namespace}" => json!({"command": ["true"]}),
@@ -878,6 +855,10 @@ fn body_for(route: &Route) -> Option<(String, Option<&'static str>)> {
 fn call_for(route: &Route, seeded: &Seeded) -> Call {
     let id = if route.path == "/v1/fault/{id}" {
         seeded.fault.as_str()
+    } else if route.path == "/v1/jobs/runs/{id}/replay" {
+        seeded.run.as_str()
+    } else if route.path == "/v1/deploys/operations/{id}/cancel" {
+        seeded.operation.as_str()
     } else if route.path == "/v1/build/{id}" {
         seeded.build.as_str()
     } else if route.path.contains("/proposal") {
@@ -923,7 +904,17 @@ fn call_for(route: &Route, seeded: &Seeded) -> Call {
         (Method::Delete, "/v1/fault") => "?service=api&namespace=default",
         _ => "",
     };
-    let (body, content_type) = body_for(route).unwrap_or_default();
+    let (body, content_type) = match route.path {
+        // A replay names the grants it accepts running again.
+        "/v1/jobs/runs/{id}/replay" => (
+            serde_json::json!({
+                "acknowledged": true, "node": "node-1", "grant_digest": seeded.replay_digest,
+            })
+            .to_string(),
+            JSON,
+        ),
+        _ => body_for(route).unwrap_or_default(),
+    };
     Call {
         method: match route.method {
             Method::Get => reqwest::Method::GET,
@@ -1397,13 +1388,7 @@ impl Cluster {
             ),
         ]);
         let mut cluster = Self {
-            seeded: Seeded {
-                proposal: "7".to_string(),
-                batch: "7".to_string(),
-                test_lease: "7".to_string(),
-                fault: "7".to_string(),
-                build: "7".to_string(),
-            },
+            seeded: Seeded::nothing(),
             _logs: logs,
             address,
             council,
@@ -1465,10 +1450,9 @@ impl Cluster {
                     "batch_id",
                 )
                 .await,
-            test_lease: "7".to_string(),
-            fault: "7".to_string(),
-            build: "7".to_string(),
+            ..Seeded::nothing()
         };
+        cluster.seed_deployment().await;
         // A policy the marker app breaks, so the policy audit has a tenant's
         // app to list, and a build that pushes to the marker app.
         for (name, spec) in crate::config::Config::parse(
@@ -1548,6 +1532,73 @@ impl Cluster {
         assert_eq!(listed.len(), 1, "one seeded fault: {listed:?}");
         cluster.seeded.fault = listed[0].to_string();
         cluster
+    }
+
+    /// A deployment of the marker app that waits for a job to run first,
+    /// which nothing here runs, so it stays in flight. Its job's run is
+    /// granted to `node-1`, and then the outcome on that node is recorded
+    /// as unknown, which is what a replay is for.
+    async fn seed_deployment(&mut self) {
+        use crate::meat::task_array_store::TaskArrayWrite;
+        let operation = "9".repeat(32);
+        let config = crate::config::Config::parse(&format!(
+            "[app.{MARKER_APP}]\nimage = \"{MARKER}-image:2\"\n\n\
+             [job.{MARKER}-migrate]\nimage = \"{MARKER}-migrate:1\"\n\
+             run_before = ['app.{MARKER_APP}']\n"
+        ))
+        .unwrap();
+        let runs_before: Vec<u64> = self.run_ids().await;
+        self.write_task_array(TaskArrayWrite::DeployBegin {
+            operation_id: operation.clone(),
+            config: Box::new(config),
+            declared_images: BTreeMap::new(),
+            now_epoch_secs: crate::meat::batch_ids::epoch_now_secs(),
+        })
+        .await;
+        let mut runs = self.run_ids().await;
+        runs.retain(|id| !runs_before.contains(id));
+        assert_eq!(runs.len(), 1, "the deployment admitted its one job");
+        let node = crate::meat::NodeId::new("node-1");
+        self.write_task_array(TaskArrayWrite::Sync {
+            now_epoch_secs: crate::meat::batch_ids::epoch_now_secs(),
+            batch_id: runs[0],
+            results: Vec::new(),
+            grants: vec![(
+                node.clone(),
+                crate::meat::index_set::IndexRangeSet::from_range(0..=0),
+            )],
+        })
+        .await;
+        self.write_task_array(TaskArrayWrite::Unknown {
+            batch_id: runs[0],
+            node: node.clone(),
+        })
+        .await;
+        let arrays = self.council.desired_state().await.task_arrays;
+        self.seeded.replay_digest = arrays
+            .owner_fingerprint(runs[0], &node)
+            .expect("node-1 holds the run's grant");
+        self.seeded.run = runs[0].to_string();
+        self.seeded.operation = operation;
+    }
+
+    async fn run_ids(&self) -> Vec<u64> {
+        let arrays = self.council.desired_state().await.task_arrays;
+        arrays.jobs().runs().map(|(id, _)| id).collect()
+    }
+
+    async fn write_task_array(&self, write: crate::meat::task_array_store::TaskArrayWrite) {
+        let what = format!("{write:?}");
+        let answer = self
+            .council
+            .write(crate::council::RaftRequest::TaskArray(Box::new(write)))
+            .await
+            .unwrap();
+        assert!(
+            !matches!(answer, crate::council::CouncilResponse::Refused { .. }),
+            "seeding {}: {answer:?}",
+            what.chars().take(60).collect::<String>()
+        );
     }
 
     /// The ids of the faults an unscoped reader is shown.
@@ -1879,12 +1930,6 @@ const CONTROL_STOPS: &[(Method, &str, u16, Stop)] = &[
     (Method::Get, "/v1/readiness", 503, Stop::NotRunningHere),
     (
         Method::Post,
-        "/v1/jobs/runs/{id}/replay",
-        404,
-        Stop::NoSuchObject,
-    ),
-    (
-        Method::Post,
         "/v1/release/{app}/{namespace}",
         409,
         Stop::StateForbidsIt,
@@ -2154,12 +2199,6 @@ const CONTROL_STOPS: &[(Method, &str, u16, Stop)] = &[
         "/v1/logs/archive/{name}",
         400,
         Stop::RequestIncomplete,
-    ),
-    (
-        Method::Post,
-        "/v1/deploys/operations/{id}/cancel",
-        404,
-        Stop::NoSuchObject,
     ),
     (
         Method::Post,

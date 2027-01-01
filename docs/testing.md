@@ -1265,12 +1265,23 @@ starts the same. It must get past the access checks, and succeed unless
 subsystem isn't running in the harness. That's what shows the request was one
 worth refusing.
 
+A row that names an object needs the object. Without it every caller with the
+role gets the same 404, and the refusal shows nothing about scope. So the
+harness seeds a person's pending proposal, a task array, a test lease, a
+workload fault and a build, and two things nothing here finishes: a
+deployment of the marker app that waits for a job to run first, and that
+job's run, granted to a node whose outcome is then recorded as unknown.
+`POST /v1/deploys/operations/{id}/cancel` and `POST /v1/jobs/runs/{id}/replay`
+name those, so a token scoped elsewhere is refused by the scope check and the
+row's own caller cancels and replays.
+
 ### What a scoped token reads
 
 A read that answers a scoped token mustn't show it another tenant's things.
 Everything the harness seeds in `default` carries the string
 `p9-default-marker` somewhere: an app's name, image and environment, a
-proposal's reason, a fault's reason, a task array's name. `SCOPED_READS` has
+proposal's reason, a fault's reason, a task array's name, the job of a
+deployment in flight. `SCOPED_READS` has
 one entry for every row any token may read, saying what a token scoped
 elsewhere gets:
 
