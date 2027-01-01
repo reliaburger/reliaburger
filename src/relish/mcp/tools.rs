@@ -112,6 +112,25 @@ pub const NARROWED: &[Narrowed] = &[Narrowed {
     quotes_workload_text: true,
 }];
 
+/// Arguments whose name and default say everything their help does, so the
+/// tool list carries no description for them (#3380). A client without tool
+/// search sends the list on every turn; `relish agent COMMAND --help` still
+/// explains them.
+pub const SELF_EXPLANATORY: &[(&str, &str)] = &[
+    ("source grep", "ignore_case"),
+    ("logs", "namespace"),
+    ("spec", "app"),
+    ("spec", "namespace"),
+    ("explain", "namespace"),
+    ("fault list", "namespace"),
+    ("report", "title"),
+    ("report", "what_happened"),
+    ("report", "expected"),
+    ("report", "not_tested"),
+    ("report", "namespace"),
+    ("report", "fixed_in"),
+];
+
 /// The narrowing for `command`, if there is one.
 pub fn narrowed(command: &str) -> Option<&'static Narrowed> {
     NARROWED.iter().find(|entry| entry.command == command)
@@ -359,6 +378,7 @@ fn tool_spec(words: &[String], command: &clap::Command, data: Value) -> ToolSpec
     let mut input = input_schema(command);
     with_budget_default(&mut input, &name);
     without_refused_values(&mut input, &name);
+    without_self_explanatory_text(&mut input, &name);
     let mut tool = Tool::new(tool_name(&name), description, Arc::new(input));
     tool.title = Some(format!("relish agent {name}"));
     tool.output_schema = Some(Arc::new(output_schema(data)));
@@ -473,6 +493,21 @@ fn without_refused_values(schema: &mut JsonObject, command: &str) {
             && let Some(Value::Array(choices)) = property.get_mut("enum")
         {
             choices.retain(|choice| choice != value);
+        }
+    }
+}
+
+/// Take the description off a command's [`SELF_EXPLANATORY`] arguments.
+fn without_self_explanatory_text(schema: &mut JsonObject, command: &str) {
+    let Some(Value::Object(properties)) = schema.get_mut("properties") else {
+        return;
+    };
+    for (_, property) in SELF_EXPLANATORY
+        .iter()
+        .filter(|(listed, _)| *listed == command)
+    {
+        if let Some(Value::Object(property)) = properties.get_mut(*property) {
+            property.remove("description");
         }
     }
 }
