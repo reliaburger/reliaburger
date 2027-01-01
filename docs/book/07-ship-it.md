@@ -654,6 +654,25 @@ A first deploy keeps its restarts, because there's nothing to go back to. What i
 
 `exit_while_starting.rs` in the agent's tests runs every kind of check against real processes, exiting early and late, with 0 and with 7, one replica and two. Before the fix all 28 rollouts took the full `health_timeout`; now they take under three seconds. `a_slow_starter_that_is_alive_still_deploys` opens its port two seconds late and must still pass.
 
+#### And after the gate?
+
+Fixing that left a question: who watches a replacement *between* its gate and the end of the rollout? Nobody did (#3451). With two replicas, the first could pass, exit a second later and stay down while the rollout retired the second old instance, called itself complete and only then noticed.
+
+So every replacement that has passed is watched until the rollout is over. A later gate has to wait for its own instance *and* for an exit of any earlier one, and we don't know how many there are until we run. `select!` takes a fixed list of branches. For a list built at run time there's `FuturesUnordered`, a collection of futures that yields each one's result as it finishes:
+
+```rust
+let mut exits: FuturesUnordered<_> = passed
+    .iter()
+    .map(|id| async move { (id, watch_for_exit(grill, id).await) })
+    .collect();
+```
+
+One trap: an empty `FuturesUnordered` yields `None` at once, which would read as "something exited" before any replacement had passed. With nothing to watch, `watch_passed` waits on `std::future::pending()`, a future that never finishes.
+
+Waiting isn't enough, because between two waits the loop also *acts*. It looks again just before it takes each old instance out of routing, so in a rolling deploy one exit costs at most the retirement already under way. We let that one finish. Putting a draining instance back into routing would need every node that has dropped it to take it up again, for an instance that may already have its stop signal. Starting the old version afresh is slower, but we already had it and its tests.
+
+Blue-green pays most for that choice. Blue drains all at once, so if green dies just after the switch, nothing serves until blue has drained, stopped and started again. `blue_green_serves_nothing_until_blue_has_drained_and_started_again` measures it. If you can't afford that gap, use rolling.
+
 ### Stop must wait for the process to actually exit
 
 The second problem is subtler and it bit the ordinary `relish stop` too. The agent sent SIGTERM, then immediately marked the instance `Stopped` and moved on. But SIGTERM is a *request*. A process can take a moment to flush and exit, or ignore the signal entirely. Recording `Stopped` before the process is gone lets two sources of truth drift apart: the supervisor says "stopped", the container says "still running, still serving". That divergence is exactly the kind of lie that makes an orchestrator untrustworthy.

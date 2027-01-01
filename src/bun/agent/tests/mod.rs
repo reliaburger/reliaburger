@@ -11,6 +11,7 @@ use crate::grill::mock::{MockGrill, listening_port};
 mod cgroup_faults;
 mod cutover;
 mod exec_target;
+mod exit_after_ready;
 mod exit_while_starting;
 mod fault_coverage;
 mod finalise_inventory;
