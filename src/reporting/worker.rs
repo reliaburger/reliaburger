@@ -1038,7 +1038,10 @@ mod tests {
         council: &crate::reporting::transport::InMemoryReportingTransport,
     ) -> (StateReport, tokio::time::Instant) {
         loop {
-            let (_, _, message) = council.recv().await.unwrap();
+            let (_, _, message) = tokio::time::timeout(INTERVAL * 4, council.recv())
+                .await
+                .expect("the node went silent")
+                .unwrap();
             if let ReportingMessage::Report(report) = message {
                 return (report, tokio::time::Instant::now());
             }
