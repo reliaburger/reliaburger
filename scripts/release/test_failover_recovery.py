@@ -101,6 +101,25 @@ class Catalogue(unittest.TestCase):
 
     def test_the_script_is_valid_bash_and_explains_itself(self):
         subprocess.run(["bash", "-n", str(SCRIPT)], check=True)
+
+    def test_each_scenario_keeps_the_failover_lines_of_every_node_that_is_up(self):
+        source = SCRIPT.read_text()
+        start = source.index("save_failover_log() {")
+        function = source[start:source.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as evidence:
+            stubs = """
+evidence=$1 s_name=home-leads s_t=1000
+vm=(none node-1 node-2 node-3) down=(0 0 1 0)
+gsh() { [[ $2 == *"--since @995"* ]] || echo "failover: no start time"
+        [[ $1 != 3 ]] || return 1
+        echo "failover: counting how long node-2 has been dead, from now"; }
+"""
+            subprocess.run(["bash", "-euo", "pipefail", "-c", stubs + function + "save_failover_log", "bash", evidence],
+                           check=True)
+            log = Path(evidence, "home-leads-failover.log").read_text()
+        self.assertEqual(log, "node-1: failover: counting how long node-2 has been dead, from now\n"
+                              "node-2: off, its log wasn't read\n"
+                              "node-3: its log couldn't be read\n")
         result = subprocess.run(["bash", str(SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("failover-recovery", result.stdout)

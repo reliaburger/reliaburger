@@ -700,6 +700,22 @@ finish_failover() { # [RESTORE-COMMAND...]
         "$s_boots" "$s_home" "$(boot_of "$home_index")")
     wait_rejoined 480 "$back_from" || say "  $s_home isn't the standby 480 s after it came back"
 }
+# What each node's Bun said about failovers during the scenario, so that a slow
+# takeover can be explained afterwards (#3440).
+save_failover_log() {
+    local index lines log="$evidence/$s_name-failover.log"
+    : >"$log"
+    for index in 1 2 3; do
+        if [[ ${down[index]} == 1 ]]; then
+            echo "${vm[index]}: off, its log wasn't read" >>"$log"
+        elif lines=$(gsh "$index" "journalctl -u reliaburger.service --no-pager -q -o short-iso-precise \
+            --since @$((s_t - 5)) | grep 'failover: ' || true" 2>/dev/null); then
+            [[ -z $lines ]] || sed "s/^/${vm[index]}: /" <<<"$lines" >>"$log"
+        else
+            echo "${vm[index]}: its log couldn't be read" >>"$log"
+        fi
+    done
+}
 record_scenario() {
     local home_index standby_index ledger_text copies standby_copies serving_end failovers new_home
     home_index=$(index_of "$s_home" 2>/dev/null || echo 0)
@@ -720,6 +736,7 @@ record_scenario() {
     standby_copies='{}'
     [[ $standby_index == 0 || ${down[standby_index]} == 1 ]] || standby_copies=$(copies_json "$standby_index")
     [[ -n $standby_copies ]] || standby_copies='{}'
+    save_failover_log
     failovers=$(failovers_since "$s_since_ms")
     [[ $s_move != null ]] || s_move=$(failover_since "$s_since_ms")
     S_NAME=$s_name S_T=$s_t S_HOME=$s_home S_STANDBY=$s_standby S_BYSTANDER=$s_bystander S_LEADER=$s_leader \
