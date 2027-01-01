@@ -830,6 +830,8 @@ pub struct Compatibility {
 /// `CouncilResponse::TaskArrayTicked::refused` is a list of `{batch_id,
 /// reason}` objects, where it was a list of pairs: the answer a follower
 /// forwards from the leader (protocol).
+/// `DrainRecord::move_volumes` is always written and required, no longer
+/// defaulted and left out when false, in `DesiredState::drains` (state).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

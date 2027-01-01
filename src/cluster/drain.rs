@@ -94,7 +94,6 @@ pub struct DrainRecord {
     /// Whether it moves volume apps cold (`--move-volumes`, #657): each
     /// replica with a managed volume stops, its volume travels, and it
     /// starts on another node. Off, they block the drain, as before.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub move_volumes: bool,
 }
 
@@ -3260,6 +3259,26 @@ mod tests {
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
         let done = status(&desired, "n1", 120, running(&[])).unwrap();
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+    }
+
+    /// A stored drain always says whether it moves volumes: the key is
+    /// written when it's false, and a record without it doesn't decode.
+    #[test]
+    fn a_stored_drain_always_says_whether_it_moves_volumes() {
+        let record = DrainRecord {
+            set_by: "alice".into(),
+            owner: DrainOwner::Operator,
+            started_at_unix_secs: 1,
+            timeout_secs: 2,
+            force: false,
+            forced_stops: vec![],
+            move_volumes: false,
+        };
+        let mut json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["move_volumes"], false);
+        json.as_object_mut().unwrap().remove("move_volumes");
+        let error = serde_json::from_value::<DrainRecord>(json).unwrap_err();
+        assert!(error.to_string().contains("move_volumes"), "{error}");
     }
 
     #[test]
