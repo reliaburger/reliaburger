@@ -994,6 +994,8 @@ struct Cluster {
     /// node.
     node: Credential,
     seeded: Seeded,
+    /// This node's record of what it deployed, which a rollback reads.
+    history: Arc<RwLock<crate::bun::agent::DeployHistory>>,
     _logs: tempfile::TempDir,
 }
 
@@ -1301,13 +1303,12 @@ impl Cluster {
 
         let logs = tempfile::tempdir().unwrap();
         let log_store = crate::ketchup::log_store::LogStore::new(logs.path().to_path_buf());
+        let history = Arc::new(RwLock::new(crate::bun::agent::DeployHistory::default()));
         let app = router_with_upgrade(
             counted_tx,
             None,
             Some(Arc::new(RwLock::new(log_store))),
-            Some(Arc::new(RwLock::new(
-                crate::bun::agent::DeployHistory::default(),
-            ))),
+            Some(Arc::clone(&history)),
             None,
             Some(Arc::new(RwLock::new(alerts))),
             Some(Arc::clone(&council)),
@@ -1423,6 +1424,7 @@ impl Cluster {
         ]);
         let mut cluster = Self {
             seeded: Seeded::nothing(),
+            history,
             _logs: logs,
             address,
             council,
@@ -3532,12 +3534,15 @@ async fn a_token_for_another_namespace_cannot_clear_or_see_a_fault() {
 /// The writes whose break-lease header takes over a namespace-wide lease
 /// for a caller `POST /v1/leases/break` refuses. Known as #3469: the test
 /// fails once a write listed here leaves the lease alone, or one not
-/// listed starts breaking it. Release and rollback aren't listed because
-/// they stop before the lease in this harness: the app has no owner to
-/// release and no earlier deploy to roll back to.
+/// listed starts breaking it. Every write that reads the header is listed:
+/// each one reaches the lease, because the caller's token owns the app
+/// (so a release has an owner to release) and the node has deployed an
+/// earlier version of it (so a rollback has somewhere to go).
 const HEADER_BREAKS_A_NAMESPACE_LEASE: (ExceptionReason, &[&str]) = (
     ExceptionReason::KnownGap("#3469"),
-    &["scale", "env", "apply", "stop", "delete"],
+    &[
+        "scale", "env", "apply", "release", "rollback", "stop", "delete",
+    ],
 );
 
 /// A Deployer scoped to one app sends each write that reads the
@@ -3548,18 +3553,30 @@ const HEADER_BREAKS_A_NAMESPACE_LEASE: (ExceptionReason, &[&str]) = (
 async fn the_break_lease_header_and_a_lease_an_app_scoped_token_owns() {
     const TEAM: &str = "team-x";
     let cluster = Cluster::start("p9-break-lease").await;
-    let spec: crate::config::app::AppSpec = toml::from_str(&format!(
-        "image = \"solo:1\"\nreplicas = 1\nnamespace = \"{TEAM}\""
-    ))
-    .unwrap();
+    // The caller's token owns the app, so there is an owner to release, and
+    // the node deployed an earlier version, so there is one to roll back to.
+    let version = |image: &str| -> crate::config::app::AppSpec {
+        toml::from_str(&format!(
+            "image = \"{image}\"\nreplicas = 1\nnamespace = \"{TEAM}\"\nowner = \"p9-solo\""
+        ))
+        .unwrap()
+    };
+    let solo = crate::meat::AppId::new("solo", TEAM);
     cluster
-        .council
-        .write(crate::council::RaftRequest::AppSpec {
-            app_id: crate::meat::AppId::new("solo", TEAM),
-            spec: Box::new(spec),
-        })
+        .history
+        .write()
         .await
-        .unwrap();
+        .record(crate::meat::deploy_types::DeployHistoryEntry {
+            id: crate::meat::deploy_types::DeployId(1),
+            app_id: solo.clone(),
+            image: "solo:0".to_string(),
+            result: crate::meat::deploy_types::DeployResult::Completed,
+            created_at: SystemTime::UNIX_EPOCH,
+            completed_at: SystemTime::UNIX_EPOCH,
+            steps_completed: 1,
+            steps_total: 1,
+            spec: Some(Box::new(version("solo:0"))),
+        });
     let caller = cluster
         .mint_with("p9-solo", |token| {
             token.scope = TokenScope {
@@ -3576,7 +3593,8 @@ async fn the_break_lease_header_and_a_lease_an_app_scoped_token_owns() {
             .to_string()
             .contains(&format!("namespace:{TEAM}"))
     };
-    let manifest = format!("[app.solo]\nimage = \"solo:2\"\nnamespace = \"{TEAM}\"\n");
+    let manifest =
+        format!("[app.solo]\nimage = \"solo:2\"\nnamespace = \"{TEAM}\"\nowner = \"p9-solo\"\n");
     // Delete goes last: it takes the app away.
     let writes: [(&str, String, String, bool); 7] = [
         (
@@ -3620,6 +3638,17 @@ async fn the_break_lease_header_and_a_lease_an_app_scoped_token_owns() {
     let mut broke = Vec::new();
     let mut seen = Vec::new();
     for (name, path, body, json) in writes {
+        // Every write starts from the same app, whatever the one before it
+        // left.
+        cluster
+            .write(
+                "the app",
+                crate::council::RaftRequest::AppSpec {
+                    app_id: solo.clone(),
+                    spec: Box::new(version("solo:1")),
+                },
+            )
+            .await;
         let (status, answer) = cluster
             .post("/v1/leases", &cluster.admin, namespace_lease.clone())
             .await;
@@ -3650,11 +3679,23 @@ async fn the_break_lease_header_and_a_lease_an_app_scoped_token_owns() {
         if json {
             request = request.header("content-type", "application/json");
         }
-        let status = request.send().await.unwrap().status();
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        // An apply answers with its progress; the write is done when the
+        // answer ends.
+        let said = tokio::time::timeout(Duration::from_secs(5), response.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         let after = cluster.snapshot().await;
         seen.push(format!(
-            "{name}: {status}, lease still held: {}",
-            held(&after)
+            "{name}: {status}, lease still held: {}: {}",
+            held(&after),
+            said.chars()
+                .take(200)
+                .collect::<String>()
+                .replace('\n', " ")
         ));
         if !held(&after) {
             broke.push(name);

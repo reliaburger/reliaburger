@@ -1413,10 +1413,14 @@ whose test policy allows them and on one whose policy doesn't.
 `the_break_lease_header_and_a_lease_an_app_scoped_token_owns` holds a lease on
 a whole namespace as an Admin, and has a Deployer scoped to one app there send
 each write that reads the break-lease header, after `POST /v1/leases/break`
-has refused it. The writes whose header takes the lease over are a known gap
+has refused it: scale, set env, apply, release, rollback, stop and delete.
+Each has to get as far as the lease, so the caller's token owns the app,
+which gives a release an owner to release, and the node's deploy history
+holds an earlier version, which gives a rollback somewhere to go. The writes
+whose header takes the lease over are a known gap
 ([#3469](https://github.com/reliaburger/reliaburger/issues/3469)), listed in
-`HEADER_BREAKS_A_NAMESPACE_LEASE`; the test fails when that list and what
-happened disagree. It then has an app-scoped token renew and release a test
+`HEADER_BREAKS_A_NAMESPACE_LEASE`: today that is all seven. The test fails
+when the list and what happened disagree, in either direction. It then has an app-scoped token renew and release a test
 lease it took ([#3465](https://github.com/reliaburger/reliaburger/issues/3465)).
 
 ### The proposals
