@@ -3459,13 +3459,14 @@ impl BunClient {
     ///
     /// The registry destination is server-owned (JOB2): the node uses
     /// its own `[images] registry_port`, so the CLI does not (and must
-    /// not) send one in the body.
+    /// not) send one in the body. The answer says which platforms the build
+    /// targets, which the cluster chooses when `spec` names none.
     pub async fn submit_build(
         &self,
         name: &str,
         context_digest: &str,
         spec: &crate::config::build::BuildSpec,
-    ) -> Result<u64, RelishError> {
+    ) -> Result<crate::bun::build_runner::BuildAccepted, RelishError> {
         let url = format!("{}/v1/build", self.base_url);
         let response = self
             .http()?
@@ -3485,16 +3486,10 @@ impl BunClient {
             return Err(RelishError::ApiError { status, body });
         }
 
-        let json: serde_json::Value = response.json().await.map_err(|e| RelishError::ApiError {
+        response.json().await.map_err(|e| RelishError::ApiError {
             status: 0,
             body: format!("failed to parse response: {e}"),
-        })?;
-        json["build_id"]
-            .as_u64()
-            .ok_or_else(|| RelishError::ApiError {
-                status,
-                body: format!("no build_id in response: {json}"),
-            })
+        })
     }
 
     /// Progress of a submitted build (`GET /v1/build/{id}`).

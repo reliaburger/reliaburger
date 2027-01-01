@@ -49,6 +49,7 @@ mod agent_faults;
 pub(crate) mod apply;
 mod apps;
 pub(crate) mod audit;
+pub mod build_platforms;
 mod ca;
 mod deploys;
 mod discovery;

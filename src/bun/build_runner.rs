@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::meat::batch_ids::epoch_now_secs;
 
 use super::api::ApiState;
+use super::api::build_platforms::{PlatformChoice, platforms_for};
 
 /// How long a terminal build record is kept before registration-time
 /// pruning removes it.
@@ -94,6 +95,16 @@ pub struct BuildSubmitRequest {
     pub name: String,
     pub context_digest: String,
     pub spec: crate::config::build::BuildSpec,
+}
+
+/// Answer to `/v1/build` and `/v1/build/run`: the build was accepted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildAccepted {
+    /// The id to poll with `GET /v1/build/{id}`.
+    pub build_id: u64,
+    /// The platforms it builds for, and why those (#3376).
+    #[serde(flatten)]
+    pub platforms: PlatformChoice,
 }
 
 /// Lifecycle of one tracked build.
@@ -1614,10 +1625,13 @@ fn parse_build_request(body: &str) -> Result<BuildSubmitRequest, Response> {
 
 /// `POST /v1/build`: run locally when buildah is present, else
 /// delegate to a peer that reported the capability (transferring the
-/// context blob and retrying across candidates, D18/JOB5), else 503.
+/// context blob and retrying across candidates, D18/JOB5), else 503. A
+/// spec that names no platform gets the cluster's here, so whichever node
+/// builds is told which.
 pub async fn build_submit_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    known: Option<axum::Extension<super::api::KnownMembers>>,
     body: String,
 ) -> Response {
     // Submitting a build is a Deployer action (AUTH2).
@@ -1626,7 +1640,7 @@ pub async fn build_submit_handler(
     {
         return resp;
     }
-    let request = match parse_build_request(&body) {
+    let mut request = match parse_build_request(&body) {
         Ok(request) => request,
         Err(resp) => return resp,
     };
@@ -1725,7 +1739,7 @@ pub async fn build_submit_handler(
     }
 
     if local_buildah_available().await {
-        return accept_build(&state, request).await;
+        return accept_build(&state, known.as_deref(), request).await;
     }
 
     // Delegate to a capable peer, trying each candidate in turn (D18).
@@ -1749,6 +1763,9 @@ pub async fn build_submit_handler(
         )
             .into_response();
     }
+
+    let platforms = platforms_for(&state, known.as_deref(), &request.spec).await;
+    request.spec.platform.clone_from(&platforms.platforms);
 
     let mut last_error = String::new();
     for candidate in candidates {
@@ -1819,11 +1836,7 @@ pub async fn build_submit_handler(
             repository: crate::pickle::build::destination_repository(&request.spec).ok(),
         };
         return match register_build_record(&state, record).await {
-            Ok(build_id) => (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "build_id": build_id })),
-            )
-                .into_response(),
+            Ok(build_id) => accepted(build_id, platforms),
             Err(e) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -1848,6 +1861,7 @@ pub async fn build_submit_handler(
 pub async fn build_run_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    known: Option<axum::Extension<super::api::KnownMembers>>,
     body: String,
 ) -> Response {
     let request = match parse_build_request(&body) {
@@ -1880,7 +1894,7 @@ pub async fn build_run_handler(
         )
             .into_response();
     }
-    accept_build(&state, request).await
+    accept_build(&state, known.as_deref(), request).await
 }
 
 /// `POST /v1/build/track`: leader-side durable tracking for builds
@@ -1932,8 +1946,25 @@ pub async fn build_track_handler(
     }
 }
 
-/// Register + spawn a local build; answer 202 with the id.
-async fn accept_build(state: &ApiState, request: BuildSubmitRequest) -> Response {
+/// 202 with the build's id and the platforms it builds for.
+fn accepted(build_id: u64, platforms: PlatformChoice) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(BuildAccepted {
+            build_id,
+            platforms,
+        }),
+    )
+        .into_response()
+}
+
+/// Register + spawn a local build; answer 202 with the id and the
+/// platforms, which the cluster chooses when the spec names none.
+async fn accept_build(
+    state: &ApiState,
+    known: Option<&super::api::KnownMembers>,
+    mut request: BuildSubmitRequest,
+) -> Response {
     // Validate the context digest before it is ever used to build a path
     // (JOB2): `context_digest` reaches `run_build` from a peer over
     // `/v1/build/run` and is interpolated into a temp directory. A digest
@@ -1958,6 +1989,9 @@ async fn accept_build(state: &ApiState, request: BuildSubmitRequest) -> Response
         )
             .into_response();
     }
+
+    let platforms = platforms_for(state, known, &request.spec).await;
+    request.spec.platform.clone_from(&platforms.platforms);
 
     let record = BuildRecord {
         name: request.name.clone(),
@@ -1986,11 +2020,7 @@ async fn accept_build(state: &ApiState, request: BuildSubmitRequest) -> Response
         build_id,
         BuildRunnerContext { api: state.clone() },
     ));
-    (
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "build_id": build_id })),
-    )
-        .into_response()
+    accepted(build_id, platforms)
 }
 
 /// Hold a scoped caller to the build's destination repository: a token
