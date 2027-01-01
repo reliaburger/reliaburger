@@ -1687,11 +1687,14 @@ async fn an_unchanged_page_built_again_still_ends_ready() {
     std::fs::copy("/usr/bin/busybox", context.join("busybox")).unwrap();
     std::fs::write(context.join("Dockerfile"), "FROM scratch\nCOPY busybox /\n").unwrap();
     let manifest = directory.path().join("app.toml");
+    // PID 1 has no default handler for SIGTERM, so a bare `sleep` would sit
+    // out the rollout's whole grace period.
     std::fs::write(
         &manifest,
         "[build.rbtest-rebuilt]\ncontext = \"web\"\ndestination = \"pickle://rebuilt:dev\"\n\
          [app.rbtest-rebuilt]\nimage = \"rebuilt:dev\"\n\
-         command = [\"/busybox\", \"sleep\", \"600\"]\n",
+         command = [\"/busybox\", \"sh\", \"-c\", \
+         \"trap 'exit 0' TERM; /busybox sleep 600 & wait\"]\n",
     )
     .unwrap();
     let source = ManifestSource::File(manifest);
