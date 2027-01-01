@@ -408,9 +408,10 @@ pub const FLAPPING_WITHDRAWALS_PER_HOUR: u32 = 4;
 const WITHDRAWAL_MEMORY: Duration = Duration::from_secs(3600);
 
 /// Where an instance is in its health lifecycle, as `relish`, `wtf` and the
-/// dashboard name it (#634, decision 11). The runtime's states keep their
+/// dashboard name it. The runtime's states keep their
 /// names (`health-wait`, `running`, `unhealthy`); these are what they mean
 /// for traffic.
+// #634, decision 11.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
