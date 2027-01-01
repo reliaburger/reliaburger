@@ -19,11 +19,14 @@ in [#3413](https://github.com/reliaburger/reliaburger/issues/3413).
 
 A patch is caught when one of its tests catches it. The tests and the
 expected failures were written down before any patch ran, except the one
-marked below.
+marked below. After a review we took `Noop` out of `01-answer-before-commit`
+and made five patches' `Reason`s stricter, using the first run's output for
+the ones that had been caught. We ran those six again on 1 January 2027; the
+table has the new results.
 
 | Patch | Promise | Named test | Result |
 |---|---|---|---|
-| `01-answer-before-commit` | 1, 2 | `council::node::tests::a_write_without_quorum_gives_up_at_the_write_timeout` | caught |
+| `01-answer-before-commit` | 1, 2 | `council::node::tests::a_write_without_quorum_gives_up_at_the_write_timeout` | **missed** [1] |
 | | | `council::node::tests::partition_majority_continues_minority_cannot_write` | missed [1] |
 | `03-moved-file-not-flushed` | 3 | `moves::volume::tests::a_crash_at_any_step_leaves_one_home` | **missed** [2] |
 | `03-raft-append-not-flushed` | 1, 3 | `council::durable_log::tests::durable_log_round_trips_across_reopen` | missed [2] |
@@ -49,27 +52,44 @@ marked below.
 
 Why each miss was missed:
 
-1. The test never asks the smaller side to accept a write, despite its name.
-   It only checks that the smaller side hasn't got the larger side's one.
+1. The bug answers early for an app or config change. The first test writes only
+   a `Noop`, and the second never asks the smaller side to accept a write,
+   despite its name. The missing test: a leader that has lost its quorum is
+   asked to write an `AppSpec`, or a `ConfigSet`, and must answer
+   `WriteTimedOut`, never `Ok`. The patch first included `Noop` too, and that
+   version was caught. We took it out because no promise is about a `Noop`: it
+   was there only to suit the test.
 2. The test drops the process, not the power, so the kernel still holds the
-   unflushed bytes. A power cut would show it. No power-cut run cuts just
-   after a volume move.
+   unflushed bytes. A power cut would show it. No power-cut script
+   moves a volume.
 3. The model asks `WriterLease::allows`, but the real owner decides with
    `OwnerLease::verdict`, which the model never calls.
 4. The test loses no report. It removes a council member, and that gives
    every worker a new address, which hides the bug.
 5. The test seals a state it made itself. `backup_tick`, which picks what goes
    into a real backup, isn't called by any test. The council-loss test in
-   `tests/council_disaster_recovery.rs` seals its own state too.
-6. Neither fixture has an empty file.
+   `tests/council_disaster_recovery.rs` seals its own state too, and the
+   clean-restore drill's cluster has no `[permission]` block to lose.
+6. Neither fixture has an empty file, so this is a gap in the portable tests
+   only. The clean-restore drill (`qualify-clean-restore.sh`) should catch it:
+   its `cr-files` volume has an empty `/data/.written`, and the drill compares
+   the whole tree before and after. That's from reading it; it hasn't run with
+   the bug in.
 
-**Does anything else notice the misses?** We put those five bugs in together and
-ran the whole portable suite (`--lib --test suite`). One test failed:
-`store_reopens_after_a_power_cut_while_redb_grew_the_file` sees the unflushed
-Raft append, because it copies the store's file while the store is open. So
-that bug was a miss of our prediction, not of the suite, and the test is now
-in its header. The other four pass everything. The gated suites and the other
-binaries in `tests/` weren't run.
+**Does anything else notice the misses?** We ran the whole portable suite
+(`--lib --test suite`) with them in. The gated suites and the other binaries in
+`tests/` weren't run.
+
+- `01-answer-before-commit`, on its own: 23 other tests fail. They write, then
+  read straight back or build on the write, and the change isn't there yet. So
+  the suite would notice this bug on a healthy council. None of the failures
+  shows a leader without a quorum saying yes, which is the promise, and a bug
+  that waited for its own disk but not for a majority could pass them all.
+- The other five, together: one test fails,
+  `store_reopens_after_a_power_cut_while_redb_grew_the_file`. It sees the
+  unflushed Raft append, because it copies the store's file while the store is
+  open. So that was a miss of our prediction, not of the suite, and the test is
+  now in the patch's header. The other four pass everything.
 
 ## What isn't covered yet
 

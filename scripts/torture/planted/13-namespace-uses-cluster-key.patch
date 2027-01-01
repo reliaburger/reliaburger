@@ -4,7 +4,7 @@ Promise: 13
 Bug: Asking for a namespace's public key returns the cluster's, and the namespace accepts values sealed with either. Everything works, so nobody notices.
 Expect: a value sealed for one team's namespace opens in another namespace.
 Test: lib sesame::types::tests::a_namespace_with_its_own_key_never_falls_back_to_the_cluster_key
-Reason: ClusterWide
+Reason: left: \[\(Namespace\("team-a"\), 1\), \(Namespace\("team-a"\), 0\), \(ClusterWide, 0\)\]
 Test: lib sesame::secret::tests::namespace_identities_follow_the_namespaces_own_keys
 Reason: left: 2\s+right: 1
 Soak: none yet: #3420 opens one namespace's values from another

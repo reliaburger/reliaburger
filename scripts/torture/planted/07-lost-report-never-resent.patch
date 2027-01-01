@@ -5,7 +5,7 @@ Bug: When a state report can't be delivered, the node drops the leader's address
 Expect: after a short network fault ends, a healthy node stays silent, the leader moves its apps away, and the cluster never recovers by itself.
 Test: suite reporting_tree::reporting_tree_failover
 Reason: timed out waiting
-Soak: scripts/release/qualify-sustained.sh
+Soak: none confirmed: qualify-failover-recovery.sh cuts a node off from the others and may catch it; the partition in qualify-sustained.sh is between two apps
 
 diff --git a/src/reporting/worker.rs b/src/reporting/worker.rs
 index 44b0d9237..b129dbf67 100644

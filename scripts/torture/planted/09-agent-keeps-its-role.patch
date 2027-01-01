@@ -4,7 +4,7 @@ Promise: 9
 Bug: Authentication gives an agent token its own role instead of lowering it to read-only, so a deployer agent can deploy, stop and delete directly.
 Expect: a change made with an agent's token happens with no approved proposal.
 Test: lib bun::api::proposal_tests::agents_never_mutate_or_approve_and_nobody_approves_their_own
-Reason: right: 403
+Reason: failed: \{"status":"stopping"\}\s+left: 202\s+right: 403
 Soak: none yet: #3420 calls every route
 
 diff --git a/src/sesame/auth.rs b/src/sesame/auth.rs

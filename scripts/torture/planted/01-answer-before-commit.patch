@@ -7,13 +7,13 @@ Test: lib council::node::tests::a_write_without_quorum_gives_up_at_the_write_tim
 Reason: expected WriteTimedOut, got Ok
 Test: lib council::node::tests::partition_majority_continues_minority_cannot_write
 Reason: minority should not have post-partition writes
-Soak: scripts/release/qualify-sustained.sh
+Soak: none confirmed: qualify-sustained.sh kills leaders, but its history check covers only test leases; #3413's checker is meant for this
 
 diff --git a/src/council/node.rs b/src/council/node.rs
 index 64d019dda..eb66e9a6c 100644
 --- a/src/council/node.rs
 +++ b/src/council/node.rs
-@@ -481,6 +481,28 @@ impl CouncilNode {
+@@ -481,6 +481,26 @@ impl CouncilNode {
          } else {
              None
          };
@@ -22,9 +22,7 @@ index 64d019dda..eb66e9a6c 100644
 +                RaftRequest::PolicyFenced { change, .. }
 +                | RaftRequest::LeaseFenced { change, .. }
 +                | RaftRequest::RevisionFenced { change, .. } => app_or_config(change),
-+                RaftRequest::AppSpec { .. } | RaftRequest::ConfigSet { .. } | RaftRequest::Noop => {
-+                    true
-+                }
++                RaftRequest::AppSpec { .. } | RaftRequest::ConfigSet { .. } => true,
 +                _ => false,
 +            }
 +        }
