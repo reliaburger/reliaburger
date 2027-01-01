@@ -327,6 +327,7 @@ async fn start_node_with(
             raft_metrics_rx: None,
             council: Some(Arc::clone(&wired.council)),
             snapshot_rx: mpsc::channel(1).1,
+            report_wake: Default::default(),
             wrapping_ikm: None,
             partition_blocklists: wired.partition_blocklists.clone(),
             crl_handle: Default::default(),
@@ -5004,6 +5005,30 @@ async fn every_reader_calls_an_app_pinned_to_a_partitioned_node_unknown() {
     }
 }
 
+/// Whether the leader of `nodes` hears a report that `reporter` sent after
+/// `since`, in time. Gossip and Raft coming back don't say the node reports
+/// again: a report that failed during a cut has to be followed by another
+/// one, with no change of leader to prompt it (#3436).
+async fn leader_hears_from(nodes: &[&Node], reporter: &str, since: tokio::time::Instant) -> bool {
+    let stale_after = Duration::from_secs(NodeSetup::default().stale_report_timeout_secs);
+    let reporter = reliaburger::meat::NodeId::new(reporter);
+    // These nodes report every second. The rest is the sender's reconnect
+    // backoff and a busy host.
+    wait_until(Duration::from_secs(15), || {
+        nodes
+            .iter()
+            .filter(|node| *node.thinks_leader.borrow())
+            .any(|leader| {
+                let reports = leader._wired.aggregated_rx.borrow();
+                reports
+                    .receive_deadlines
+                    .get(&reporter)
+                    .is_some_and(|deadline| *deadline > since + stale_after)
+            })
+    })
+    .await
+}
+
 /// W11 (L15): a chaos partition populates the real gossip + Raft
 /// transport blocklists, so the isolated node stops answering SWIM
 /// probes and its peers mark it Dead. Healing clears the blocklists and
@@ -5186,6 +5211,10 @@ async fn partition_isolates_a_node_for_real() {
         "q3 never recovered to Alive after healing; saw {:?}",
         peer_state(&n1, "q3")
     );
+    assert!(
+        leader_hears_from(&nodes, "q3", tokio::time::Instant::now()).await,
+        "the leader heard no new report from q3 after the heal"
+    );
 
     shutdown.cancel();
     for n in nodes {
@@ -5323,6 +5352,13 @@ async fn authenticated_node_kill_fails_and_restores_a_real_cluster_member() {
     assert!(
         recovered,
         "{} did not rejoin after node fault reversal",
+        target.name
+    );
+    // The kill closed the reporting link too, unlike a partition, and the
+    // leader is the one the node reported to before.
+    assert!(
+        leader_hears_from(&nodes, &target.name, tokio::time::Instant::now()).await,
+        "the leader heard no new report from {} after the reversal",
         target.name
     );
 
