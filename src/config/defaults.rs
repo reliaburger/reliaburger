@@ -82,6 +82,7 @@ fn merge_deploy(
                 .clone()
                 .or_else(|| inherited.health_timeout.clone()),
             auto_rollback: explicit.auto_rollback.or(inherited.auto_rollback),
+            max_failed_probes: explicit.max_failed_probes.or(inherited.max_failed_probes),
         }),
     }
 }

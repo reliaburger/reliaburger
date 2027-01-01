@@ -1389,7 +1389,12 @@ pub enum PickleError {
     MissingLayer(Digest),
     /// A multi-platform image offers nothing this node can run.
     #[error("image index has no manifest for linux/{architecture}")]
-    NoPlatformManifest { architecture: String },
+    NoPlatformManifest {
+        /// The OCI name of the architecture asked for.
+        architecture: String,
+        /// The platforms the index does name.
+        offered: Vec<String>,
+    },
     #[error("upload session not found: {0}")]
     UploadNotFound(String),
     #[error("invalid upload id: {0}")]

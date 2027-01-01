@@ -134,6 +134,62 @@ async fn a_cluster_apply_stores_the_bound_reference_and_prints_the_binding() {
     council.raft().shutdown().await.unwrap();
 }
 
+/// The manifest of a one-layer image that `relish build` pushed as `web:v1`.
+async fn push_web_v1(council: &crate::council::CouncilNode, built: u64) {
+    use crate::pickle::types::{ImageManifest, LayerDescriptor, ManifestCommit};
+    let commit = ManifestCommit {
+        observed_gc_generation: 0,
+        manifest: ImageManifest {
+            digest: digest(built),
+            config: LayerDescriptor {
+                digest: digest(built + 1000),
+                size: 512,
+                media_type: String::new(),
+                platform: None,
+            },
+            layers: vec![],
+            repository: "web".to_string(),
+            tags: Default::default(),
+            total_size: 512,
+            pushed_at: SystemTime::UNIX_EPOCH,
+            pushed_by: 1,
+            signature: None,
+        },
+        tag: "v1".to_string(),
+        holder_nodes: std::collections::BTreeSet::from([1]),
+    };
+    let request = crate::council::types::RaftRequest::ManifestCommit(commit);
+    council.write(request).await.unwrap();
+}
+
+/// #3377: a tag built again with new content gives the unchanged manifest a
+/// new desired spec, so it rolls out. Pushed again with the same digest, it
+/// gives the spec the cluster already runs.
+#[tokio::test]
+async fn a_rebuilt_tag_changes_the_desired_spec_only_when_its_digest_changed() {
+    let council = seeded_council("bind-rebuilt-tag").await;
+    let (app, shutdown) = router_with(Some(council.clone()), None, Some(binder(None)));
+    let mut specs = Vec::new();
+    for built in [7, 8, 8] {
+        push_web_v1(&council, built).await;
+        let manifest = "[app.web]\nimage = \"web:v1\"\n";
+        let (status, body) = post(app.clone(), "/v1/apply", manifest).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let image = desired_image(&council, "web").await;
+        assert_eq!(
+            image,
+            Some(format!("web:v1@{}", digest(built).as_str())),
+            "{body}"
+        );
+        let desired = council.desired_state().await;
+        specs.push(desired.apps[&AppId::new("web", "default")].clone());
+    }
+    assert_ne!(specs[0], specs[1], "new content is a new spec");
+    assert_eq!(specs[1], specs[2], "the same content is the same spec");
+    shutdown.cancel();
+    council.raft().shutdown().await.unwrap();
+}
+
 /// Decision 2: with the registry down and nothing cached, the apply fails
 /// and Raft keeps no unbound tag.
 #[tokio::test]

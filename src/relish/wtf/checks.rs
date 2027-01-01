@@ -189,14 +189,23 @@ pub const CHECKS: &[CheckKind] = &[
     },
     CheckKind {
         id: "volumes",
-        findings: &["volume-orphaned", "volume-owed-copy"],
-        sources: &["orphan_volumes"],
+        findings: &["volume-orphaned", "move-tombstone-kept", "volume-owed-copy"],
+        sources: &["orphan_volumes", "move_tombstones"],
         tests: "Lists every node's managed volumes and asks the desired state which app \
                 still claims each. A volume whose app was deleted, no longer declares it, or \
                 keeps its volume on another node now holds disk until someone removes it, so \
-                each is a warning naming its node, size and the command that removes it. A \
-                volume a move still owes its node a copy of keeps its app from starting there, \
-                so it's critical, naming the move.",
+                each is a warning naming its node, size and the command that removes it; a \
+                copy a move left half-moved on its target is one, and its reason names the \
+                move. A volume a move still owes its node a copy of keeps its app from \
+                starting there, so it's critical, naming the move. A move's tombstone isn't \
+                orphaned, but one whose move was released or needs recovery, as the \
+                cluster's list of moves has it, stays until someone removes it and may be \
+                the replica's last good copy, so it's a warning naming the move and the \
+                volume, unless its node's drain already names it. The warning asks you to \
+                check the replica has its data before you remove the tombstone, since a \
+                replica runs healthy on an empty volume, and says when a failover or a \
+                restore set it aside, since that tombstone may hold writes the new copy \
+                doesn't have.",
         docs: "11_images-and-volumes.md#removing-a-volume",
         manual: "images-and-volumes",
     },
@@ -376,6 +385,18 @@ pub const CHECKS: &[CheckKind] = &[
         manual: "diagnostics",
     },
     CheckKind {
+        id: "last-snapshots",
+        findings: &["last-snapshot-failed"],
+        sources: &["last_snapshot_failures"],
+        tests: "Reads every node's `stop` events. An app that stopped on a node with a \
+                snapshot schedule, by `relish stop` or a forced drain, and whose last \
+                snapshot failed every time is a warning, until a later event on that node \
+                says the app deployed there again or somebody ran `relish snapshot \
+                create`. With no such app there's no row.",
+        docs: "11_images-and-volumes.md#snapshots",
+        manual: "images-and-volumes",
+    },
+    CheckKind {
         id: "services",
         findings: &["no-backends"],
         sources: &["services"],
@@ -398,8 +419,9 @@ pub const CHECKS: &[CheckKind] = &[
         // The app evidence is the replicas check's; this one adds the
         // nodes that upload archives.
         sources: &["archiving_nodes"],
-        tests: "For every app with [standby], reads the leader's record of its copy: older \
-                than the app's max_loss is a warning, and so is no node holding one, a \
+        tests: "For every app with [standby], reads the leader's record of its copy: late \
+                (too old for an automatic failover inside the app's max_loss, or soon to \
+                be) is a warning, and so is no node holding one, a \
                 first copy still on its way an hour past max_loss, and an app started \
                 afresh on another node while its standby keeps the old volume. An app \
                 with one replica, a managed volume and no standby, on a node whose snapshot \
@@ -417,6 +439,7 @@ pub const CHECKS: &[CheckKind] = &[
             "quota-blocked",
             "volume-held-after-recovery",
             "volume-home-away",
+            "volume-home-unheard",
             "replicas-unknown",
             "unschedulable",
             "under-replicated",
@@ -424,7 +447,8 @@ pub const CHECKS: &[CheckKind] = &[
         sources: &["replicas"],
         tests: "Compares each app's desired replicas with the instances every node reports \
                 running. Fewer running is a finding that names why: the runtime refused \
-                the launch or the volume's home node is away (critical), or the namespace \
+                the launch or the volume's home node is away (critical), that node hasn't said \
+                which labels it has (a warning, critical after a minute), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
                 are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \

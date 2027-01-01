@@ -451,12 +451,21 @@ pub fn render(inspection: &Inspection) -> String {
                         "  Waiting:   for {home}, which holds its volume and is out of the cluster"
                     );
                 }
+                if let Some(home) = &app.volume_home_unheard {
+                    let _ = writeln!(out, "  Waiting:   for {}", home.describe());
+                }
                 if let Some(standby) = &app.standby {
                     let _ = writeln!(out, "  Standby:   {}", standby.describe());
                     // Review of #3292: say when the leader wouldn't fail
                     // the app over by itself, and a failover that's stuck.
                     if let Some(why) = &standby.withheld {
-                        let _ = writeln!(out, "  Failover:  by hand only now: {why}");
+                        let _ = match &standby.no_failover {
+                            None => writeln!(out, "  Failover:  by hand only now: {why}"),
+                            Some(refused) => writeln!(
+                                out,
+                                "  Failover:  not now, by itself or by hand: {refused}"
+                            ),
+                        };
                     }
                     if let Some(stuck) = &standby.failover_stuck {
                         let _ = writeln!(
@@ -682,6 +691,7 @@ mod tests {
     fn member(node_id: &str, state: &str, is_leader: bool) -> NodeStatus {
         NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: node_id.to_string(),
             address: "127.0.0.1:7946".to_string(),
             api_address: None,
@@ -696,6 +706,7 @@ mod tests {
     fn desired(replicas: u32, placements: &[(&str, u32)]) -> DesiredAppEvidence {
         DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             owner: None,
             app: "hello".to_string(),
@@ -710,6 +721,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -1175,6 +1187,7 @@ mod tests {
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
                 volume_home_away: Some("node-2".to_string()),
+                volume_home_unheard: None,
                 ..desired(1, &[("node-2", 1)])
             }]),
             nodes: vec![NodeReport {
@@ -1190,6 +1203,82 @@ mod tests {
             ),
             "{output}"
         );
+    }
+
+    /// #3454: one waiting to hear its home's labels says that.
+    #[test]
+    fn a_volume_app_waiting_for_its_homes_labels_says_so() {
+        let inspection = Inspection {
+            name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
+            resilience: None,
+            desired: Ok(vec![DesiredAppEvidence {
+                volume_home_unheard: Some(crate::bun::diagnostics::UnheardVolumeHome {
+                    node: "node-2".to_string(),
+                    for_secs: 4,
+                }),
+                ..desired(1, &[])
+            }]),
+            nodes: vec![NodeReport {
+                node: "node-1".to_string(),
+                answer: NodeAnswer::Answered(Vec::new()),
+            }],
+        };
+        let output = render(&inspection);
+        assert!(
+            output.contains(
+                "  Waiting:   for node-2, which holds its volume, to say which labels it has \
+                 (4 s so far)\n"
+            ),
+            "{output}"
+        );
+    }
+
+    /// A failover the leader leaves to a person is "by hand only"; one
+    /// `relish volumes failover` would refuse as well says that instead.
+    #[test]
+    fn a_failover_refused_by_hand_too_is_not_called_by_hand_only() {
+        let with = |no_failover: Option<&str>| {
+            render(&Inspection {
+                name: "hello".to_string(),
+                unreachable: BTreeMap::new(),
+                desired: Ok(vec![DesiredAppEvidence {
+                    standby: Some(crate::standby::evidence::StandbyEvidence {
+                        node: Some("node-2".to_string()),
+                        state: crate::standby::StandbyState::Current,
+                        max_loss_secs: 300,
+                        copy_age_secs: Some(130),
+                        reason: None,
+                        fits: true,
+                        seeding_for_secs: None,
+                        new_volume: None,
+                        withheld: Some("node-1 is cordoned".to_string()),
+                        failover_stuck: None,
+                        home_silent_secs: Some(90),
+                        whole_copy: None,
+                        no_failover: no_failover.map(str::to_string),
+                    }),
+                    ..desired(1, &[("node-1", 1)])
+                }]),
+                nodes: Vec::new(),
+                resilience: None,
+            })
+        };
+        let by_hand = with(None);
+        assert!(
+            by_hand.contains("Failover:  by hand only now: node-1 is cordoned"),
+            "{by_hand}"
+        );
+        assert!(
+            by_hand.contains("copy 2m 10s old when its node was last heard from"),
+            "{by_hand}"
+        );
+        let refused = with(Some("node-2 can't stop the app"));
+        assert!(
+            refused.contains("Failover:  not now, by itself or by hand: node-2 can't stop the app"),
+            "{refused}"
+        );
+        assert!(!refused.contains("by hand only"), "{refused}");
     }
 
     /// #2114: an app with a standby says where its copy is and how old,
@@ -1211,6 +1300,9 @@ mod tests {
                     new_volume: None,
                     withheld: None,
                     failover_stuck: None,
+                    home_silent_secs: None,
+                    whole_copy: None,
+                    no_failover: None,
                 }),
                 ..desired(1, &[("node-1", 1)])
             }]),

@@ -36,7 +36,7 @@ fn cluster(nodes: usize) -> ClusterStateCache {
             node_id: NodeId::new(format!("node-{index:05}")),
             allocatable: Resources::new(8000, 16 * GIB, 0),
             allocated: Resources::new(2000 + used * 500, (4 + used * 2) * GIB, 0),
-            labels: BTreeMap::from([("zone".to_string(), format!("z{}", index % 3))]),
+            labels: BTreeMap::from([("zone".to_string(), format!("z{}", index % 3))]).into(),
             ready: true,
             cordoned: false,
             // The benchmark's apps run images, which only a node with a

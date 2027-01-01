@@ -764,6 +764,23 @@ a cluster-wide grant. A token with no block is untouched, since permissions
 are opt-in. The rule fits in one sentence: you see a fault exactly when you
 could clear it.
 
+Injecting took longer to catch up with that sentence. Listing and clearing a
+node fault both asked for an unscoped token, and `POST /v1/fault` didn't. Its
+node branch checked the role, the `[permission]` block, the server's grant and
+the acknowledgement, and never the scope. In a one-node test, an Admin token
+scoped to one namespace passed every one of those access checks and stopped
+only at the safety check behind them, which wanted council evidence the test
+router didn't have. A node runs everyone's apps, so a check that isn't about
+access shouldn't be what stands in the way. The branch
+now calls `require_unscoped` first. It sits after the two places the handler
+swaps in a wider context for one request (the console's kill and an agent
+token's grant), so neither can carry a scoped caller past it; in practice
+neither reaches it, since the console only kills one instance and an agent
+token is refused node faults outright. `scoped_admin_is_refused_every_node_fault`
+runs a namespace-scoped and an app-scoped Admin against `node-kill`, a council
+partition and `node-pressure`, and its neighbour checks that an unscoped Admin
+stops exactly where it did before.
+
 Network faults raised a question. A partition has two ends, the target and
 the `--from` source. Should a token scoped to the source see it? We said no:
 a fault belongs to its target. The source is always in the target's

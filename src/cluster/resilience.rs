@@ -529,8 +529,9 @@ pub enum DataOutcome {
         /// How old the copy is now, on the leader's clock, in seconds: what
         /// starting from it would lose, were the node to die now. The
         /// leader itself counts the age to when it last heard from the
-        /// home, and allows `max_loss` plus [`failover::FRESHNESS_SLACK`],
-        /// so a copy near that edge can be judged either way by the two.
+        /// home, so a copy near the edge of its window
+        /// ([`failover::within_window`]) can be judged either way by the
+        /// two.
         copy_age_secs: u64,
     },
 }
@@ -958,9 +959,35 @@ fn spread_verdict(
     let value_of = |node: &str| {
         cache
             .get_node(&NodeId::new(node))
-            .and_then(|state| state.labels.get(label))
+            .and_then(|state| state.labels.heard()?.get(label))
             .cloned()
     };
+    let unheard: Vec<&str> = nodes
+        .iter()
+        .filter(|node| {
+            cache
+                .get_node(&NodeId::new(node.as_str()))
+                .is_some_and(|state| state.labels.heard().is_none())
+        })
+        .map(String::as_str)
+        .collect();
+    if !unheard.is_empty() {
+        let (has, is) = if unheard.len() == 1 {
+            ("hasn't", "it's")
+        } else {
+            ("haven't", "they're")
+        };
+        return (
+            Verdict::Unknown {
+                reason: format!(
+                    "{} {has} said yet what labels {} has, so which {label} {is} in is unknown",
+                    unheard.join(", "),
+                    if unheard.len() == 1 { "it" } else { "each" },
+                ),
+            },
+            Vec::new(),
+        );
+    }
     let unlabelled: Vec<&str> = nodes
         .iter()
         .filter(|node| value_of(node).is_none())
@@ -1001,7 +1028,9 @@ fn spread_verdict(
         .map(|value| {
             let mut members: Vec<String> = cache
                 .nodes()
-                .filter(|node| node.labels.get(label) == Some(value))
+                .filter(|node| {
+                    node.labels.heard().and_then(|labels| labels.get(label)) == Some(value)
+                })
                 .map(|node| node.node_id.0.clone())
                 .collect();
             members.sort();

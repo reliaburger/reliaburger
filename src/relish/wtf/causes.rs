@@ -382,7 +382,11 @@ pub(super) fn relate_to_forced_drains(inputs: &WtfInputs, report: &mut WtfReport
                 .extend(stops.iter().map(|stop| forced_stop_line(drain, stop)));
         }
         let nodes: Vec<&str> = drains.iter().map(|(node, _, _)| *node).collect();
-        finding.suggestion = forced_drain_remedy(&nodes);
+        let no_data = drains
+            .iter()
+            .flat_map(|(_, _, stops)| stops)
+            .all(|stop| stop.runs_short());
+        finding.suggestion = forced_drain_remedy(&nodes, no_data);
         // A cause names one finding: the first drain's. The details and
         // the suggestion name them all.
         finding.cause = Some(WtfCause {
@@ -410,8 +414,10 @@ fn covers(id: &str, app: Option<&ReplicaObservation>, stopped: usize) -> bool {
     desired.saturating_sub(running) <= stopped
 }
 
-/// What to do about an app forced drains of `nodes` stopped.
-fn forced_drain_remedy(nodes: &[&str]) -> String {
+/// What to do about an app forced drains of `nodes` stopped. `no_data`
+/// when every replica they stopped is one no other node could take
+/// (#3227): it left no data on its node, so the words don't mention any.
+fn forced_drain_remedy(nodes: &[&str], no_data: bool) -> String {
     let each = |text: fn(&str) -> String| {
         nodes
             .iter()
@@ -419,6 +425,21 @@ fn forced_drain_remedy(nodes: &[&str]) -> String {
             .collect::<Vec<_>>()
             .join(" and ")
     };
+    if let ([node], true) = (nodes, no_data) {
+        return format!(
+            "the app isn't broken, a forced drain stopped a replica no other node could \
+             take: `relish uncordon {node}` starts it again once the maintenance is done \
+             (`relish drain status {node}` shows the drain)"
+        );
+    }
+    if no_data {
+        return format!(
+            "the app isn't broken, forced drains stopped replicas no other node could take: \
+             {} start them again once the maintenance is done ({} show the drains)",
+            each(|node| format!("`relish uncordon {node}`")),
+            each(|node| format!("`relish drain status {node}`"))
+        );
+    }
     if let [node] = nodes {
         return format!(
             "the app isn't broken, a forced drain stopped it: its data is still on {node}, and \

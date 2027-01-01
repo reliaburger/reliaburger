@@ -63,6 +63,11 @@ impl<K: Ord, V: Answered> TermContacts<K, V> {
         true
     }
 
+    /// The term last observed, if any.
+    pub fn term(&self) -> Option<u64> {
+        self.term
+    }
+
     /// When this term began, if one has been observed.
     pub fn leader_since(&self) -> Option<Instant> {
         self.leader_since

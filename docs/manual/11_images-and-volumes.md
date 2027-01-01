@@ -105,6 +105,9 @@ mirror, `mirrors` now covers every image you apply.
 
 - **Apply again to move.** Applying the same file re-resolves the tag, which
   is how you pick up a new `nginx:1.27` on purpose. The binding line shows it.
+- **Rebuilt under the same tag?** Applying again binds the new digest, so the
+  app rolls out, even if nothing in the image changed: the build's time is part
+  of it. `relish apply --build` builds and applies in one go.
 - **Already pinned?** An image you write as `name@sha256:…` or
   `name:tag@sha256:…` is stored as written.
 - **Registry down?** The apply fails with the registry's error and stores
@@ -341,7 +344,7 @@ loopback registry and needs none of this.
 
 ```toml
 [build.api]
-context = "./api"               # relative to this file
+context = "./api"               # relative to this file, or absolute
 dockerfile = "Dockerfile"       # default
 destination = "pickle://api:v1.2.3"
 args = { RUST_VERSION = "1.97" }
@@ -356,13 +359,42 @@ relish build app.toml
 relish apply app.toml
 ```
 
+Or do both, and wait for the verdict, with one command:
+
+```sh
+relish apply app.toml --build --wait
+```
+
+It applies only if every image built
+([trying a code change](01_deploy-an-app.md#trying-a-code-change---build)).
+
+`context` is a directory on the machine you run `relish` on: relative to the
+file, or an absolute path. Before it uploads anything, `relish` checks that
+every `[build.*]` section's context is a directory and holds its Dockerfile.
+If one doesn't, nothing is built, and the error names the section:
+
+```text
+invalid [build.api]: dockerfile "Dockerfile" not found in context
+```
+
+`relish apply app.toml --build` checks the same things. `relish lint` and a
+plain `relish apply` don't, since they don't need the context. The node builds
+from what was uploaded and never looks at your path, so it can be on another
+machine.
+
 Relish uploads the context to the registry: through the quickstart's registry
 forward (`127.0.0.1:15050`) on a laptop cluster, otherwise at `localhost:5050`,
 so run it on a node or through a forward to one (`--registry-port` names the
 port on this host). A node then builds it with Buildah, which must be installed
-there (the quickstart's VMs and the bare-metal appliance have it). A node without
-Buildah hands the build to one that has it, and with none the build stops
-with `no builder available` and these two ways out. The five-minute tour builds
+there (the quickstart's VMs and the bare-metal appliance have it). It doesn't
+matter which node you ask: one without Buildah asks the others, for up to five
+seconds, and hands the build to one that has it. With none, the build stops
+with `no builder available` and two ways out: build the image elsewhere and
+[push it](#pushing-with-docker-podman-skopeo-or-crane), or add a node with
+Buildah. If a node is down or didn't answer, the error names it, because it may
+be the one that can build; try again once it's back. The API gives the same
+errors, as a 503 from `POST /v1/build`. To see who can build, look at `buildah`
+under each node in `GET /v1/capabilities/cluster`. The five-minute tour builds
 `examples/demo/burger` this way. A build has 15 minutes per stage
 (`[images] build_timeout_secs`) and a 256 MiB context. Refer to the result by
 its bare name, as `api:v1.2.3`, and nodes find it in Pickle. Built images are
@@ -401,13 +433,54 @@ image under a bare name. That still takes a token that may push it: an
 unscoped one, since a token scoped with `--namespaces` can't push a bare name
 at all.
 
-A build targets `linux/amd64` and `linux/arm64` unless `platform` says
-otherwise (`platform = ["linux/arm64"]`). Pickle stores every platform under
-the one tag, and each node pulls the one that matches its own architecture. A
-build fails if a platform it asked for is missing from the result. Buildah
-runs a `RUN` step for a foreign platform under emulation, which is slow or
-missing, so a Dockerfile that cross-compiles (as the demo's does) builds both
-platforms quickly.
+A build targets the architectures your nodes have, and says which it chose
+and why:
+
+```
+  building linux/arm64 (all 3 nodes)
+```
+
+The node that takes the build asks every other node what it is, and waits up
+to five seconds for the answers. With `-o json`, each image has `platforms`,
+`platforms_from` and `platforms_reason`:
+
+| The cluster | What it builds | `platforms_from` |
+|---|---|---|
+| `platform` is set in `[build.*]` | exactly those | `config` |
+| every node is of one architecture | that one | `cluster` |
+| nodes of both | `linux/amd64` and `linux/arm64` | `cluster` |
+| a node is down, or didn't answer, and the rest are all alike | both, naming the node | `fallback` |
+
+A cordoned node counts like any other, since it comes back. A node that's down
+counts until you retire it with `relish decommission-node` (give the other
+nodes a few seconds to hear of it). If you don't, it's forgotten after a day,
+except that a build sent to a council member still counts a node that holds a
+council seat. An empty `platform = []`
+names nothing, so the cluster decides. If `relish` can't reach the cluster,
+nothing is built.
+
+Write `platform` yourself when the nodes you have now aren't the ones the
+image is for. The usual case is a node of another architecture that you'll
+add later: an image built before it joined has nothing for it, so either name
+both platforms from the start, or run `relish build` and `relish apply` again
+once it's in.
+
+```toml
+[build.api]
+context = "./api"
+destination = "pickle://api:v1.2.3"
+platform = ["linux/amd64", "linux/arm64"]
+```
+
+A build fails if a platform it asked for is missing from the result. That
+check goes by the label Buildah writes, and Buildah labels an image with the
+platform it was asked for. So don't pin the last stage to one architecture
+(`FROM --platform=linux/amd64 …`) in a build for another: the image passes
+every check and then can't start.
+
+Buildah runs a `RUN` step for a foreign platform under emulation, which is
+slow or missing, so a Dockerfile that cross-compiles (as the demo's does)
+builds both platforms quickly.
 
 A node builds one image at a time, in its own Buildah storage under
 `<storage.data>/buildah`. After every build it removes the build's containers
@@ -537,20 +610,36 @@ repositories, so a client offering a mount gets an ordinary upload instead.
 A multi-platform image (an OCI image index or Docker manifest list) in Pickle
 runs on every node whose platform it offers. The node reads the index, picks
 `linux/amd64` or `linux/arm64` to match its own architecture, and pulls only
-that platform's layers. A node whose platform the index doesn't list refuses
-the image and names the architecture it looked for, rather than running the
-wrong one.
+that platform's layers.
 
 That covers `docker buildx build --platform linux/amd64,linux/arm64 --push`
-and `relish build`, which builds both platforms by default and stores all of
-them under one tag. To build just one, name it:
+and a `relish build` for both platforms
+([what a build targets](#building-images)). Both store every platform under
+one tag.
 
-```toml
-[build.api]
-context = "./api"
-destination = "pickle://api:v1.2.3"
-platform = ["linux/arm64"]
+A node refuses an image that has nothing for it, whether that's an index
+without its platform or a single image built for the other architecture. The
+deploy fails, and `relish status` and `relish wtf` show why:
+
 ```
+image api:v1.2.3 has no build for linux/arm64, which this node runs (it has linux/amd64): build it for linux/arm64 too (`platform` in its [build.*] section, or `docker buildx build --platform`), or keep the app on other nodes with `placement.required`
+```
+
+The instance stops there rather than restarting over and over.
+
+A single image is judged by the `architecture` in its config, whatever the
+binary inside really is. The usual surprise is a right binary under a wrong
+label. On an Apple silicon Mac, a plain `docker build` of `FROM scratch` plus
+an amd64 binary you cross-compiled makes an image that says `arm64`. It used
+to run on amd64 nodes, and is now refused there. Say what you're building for
+and the label is right:
+
+```sh
+docker buildx build --platform linux/amd64 -t NODE:5050/api:v1.2.3 --push .
+```
+
+A batch task is retried instead, up to its `max_attempts`, because a node of
+the right architecture may take the next attempt.
 
 Multi-platform images from an upstream registry work the same way through the
 pull-through cache. The cache stores the upstream index under the tag, and
@@ -585,14 +674,37 @@ middle of an upgrade. A running app stays put for the same reasons, and also
 while its node is out of the cluster: restarting Bun, rebooting or a crash all
 look the same to gossip, and the data is usually still there. While it waits,
 `relish apps` and `relish inspect` say which node it's waiting for, and
-`relish wtf` reports it as critical. Only two things move it: decommissioning
-the node with `relish decommission-node <node> --workloads-stopped --reason
+`relish wtf` reports it as critical. An app with a
+[standby](#standby-copies) fails over onto its copy, by itself
+or with `relish volumes failover`. Do that first: nothing else keeps its data.
+Without one, only two things move it: decommissioning the node with `relish decommission-node <node> --workloads-stopped --reason
 <why>`, which writes its volumes off, or changing the app's
 `placement.required` labels so that node no longer matches. Either way the app
 starts elsewhere on a new, empty volume (restore a snapshot into it if you have
-one). A bigger `cpu` or `memory` request doesn't move it, even when its node is
-now short of room. A host-path volume is never chowned: make it readable (or writable) by
-the container's mapped user yourself.
+one). Taking a required label out of the node's own `[node] labels` and
+restarting its Bun counts as the second: the node no longer matches, so the app
+leaves its data behind
+([#3457](https://github.com/reliaburger/reliaburger/issues/3457)).
+
+In both cases, move the app first ([moving a
+replica](12_operations.md#moving-a-replica-to-another-node)) to a node that
+matches before and after the change, and only then change the label or
+`placement.required`. The other order doesn't work. The
+scheduler starts the app on a matching node, empty, within a second or so, and
+a move there is then refused: `default/db-0 is already on node-2`. The data is
+still on the old node ([getting it
+back](#getting-back-a-volume-left-on-another-node)).
+
+A node that comes back is listed before it has said which labels it has. For
+those few seconds an app that requires a label waits for it too, and
+`relish inspect` says `Waiting: for node-2, which holds its volume, to say
+which labels it has (3 s so far)`. `relish wtf` reports `volume-home-unheard`,
+a warning that turns critical after a minute, because by then the node's own
+gossip (UDP, port 9443) isn't reaching the leader.
+
+A bigger `cpu` or `memory` request doesn't move it, even when its node is
+now short of room. A host-path volume is never chowned: make it readable (or
+writable) by the container's mapped user yourself.
 
 Every volume, managed or host path, is mounted `nosuid,nodev`: a set-uid
 binary in it gains nothing, and a device node in it can't be opened (see
@@ -627,6 +739,41 @@ fails the deploy, rather than run it unbounded; leave `size` out there. The
 size is fixed when the volume is created: a deploy that changes it on an
 existing volume is refused, with a message naming the volume, because
 resizing isn't supported yet.
+
+### Getting back a volume left on another node
+
+An app that started on a new, empty volume has lost nothing yet: its old volume
+is still on the node it came from, and only `relish volumes delete` removes it.
+Until the app runs on its old volume again, don't remove any of its volumes
+with `relish volumes delete`, and don't decommission either node. To start the
+app on the old volume, steer it to that node with a label no other node has:
+
+1. Stop the app: `relish stop db`. What it wrote on the new volume stays on the
+   node it just ran on, in `/var/lib/reliaburger/volumes/default/db/data` (the
+   node's volumes directory, then namespace, app and path). Nothing merges it
+   with the old data, so if it matters, copy it out first.
+2. Find the old volume: `relish volumes --orphaned` lists it, with its node.
+3. On that node, add a label of its own to `[node] labels` in
+   `/etc/reliaburger/node.toml`, such as `holds = "db"`, and restart Bun:
+   `sudo systemctl restart reliaburger`.
+4. Add `"holds=db"` to the app's `placement.required` and apply it. It starts on
+   that node, on the volume that's already there.
+5. Check the data. Then take `"holds=db"` out of the app's config again and
+   apply it: the app stays where it is. Only after that take the label off the
+   node and restart its Bun.
+
+Now the volume with the writes from the meantime is the orphaned one. Once
+you don't need them, `relish volumes delete db /data --node NEW-NODE` removes
+it.
+
+**An app with a `[standby]`** has one more copy of the old data. The leader
+refuses copies of the new volume, so the standby keeps the last copy of the old
+one, and `relish wtf` reports `standby-new-volume`. Leave `[standby]` in the
+app's config through all five steps: dropping it deletes that copy 10 minutes
+later. Between steps 4 and 5 `relish apps` says `no standby`, because no other
+node has the label, and the app can't fail over. Once the label is out of the
+app, the other node becomes the standby again and copies the right volume. The
+app can't fail over by itself until the first copy is complete.
 
 ### Removing a volume
 
@@ -671,16 +818,28 @@ default (`relish volumes` names the node). Copy the files you need out by
 hand, or copy the whole directory and start a throwaway app on the copy
 through a host-path `source` (the node's allowlist must name it), then remove
 the tombstone. Either way its line names the move, for
-`relish move status m4`. It isn't orphaned, so `--orphaned` and `relish wtf`
-leave it out, but you may remove it sooner. A tombstone isn't one of the
-app's volumes: the snapshot schedule and `relish snapshot create` leave it
+`relish move status m4`. It isn't orphaned, so `--orphaned` leaves it out,
+and `relish wtf` says nothing while its move completed or is still
+finishing. Once the move was released or needs recovery, nothing removes the
+tombstone but you, and `relish wtf` warns with `move-tombstone-kept`, naming
+the move and, for a failover or a restore, saying so: keep it until you've
+checked the replica has its data. A replica can run healthy on an empty
+volume. A failover's tombstone may hold writes the failover lost, and a
+restore's may hold writes newer than the archive, so copy those out first
+too. The steps above for reading a tombstone's files get the data back. A
+tombstone whose move completed you may remove sooner. A tombstone isn't one
+of the app's volumes: the snapshot schedule and `relish snapshot create` leave it
 out, and so do the copies named `.move-orphan-` and `.move-displaced-` that
 a move sets aside. A restore from archives (`relish snapshot restore --from`)
 never writes to a tombstone either: it restores the volumes the app declares,
-and a mount path named like one of these copies can't be declared. A volume shown as `owed a moved copy`, with no disk, is one a
+and a mount path named like one of these copies can't be declared. A volume
+named like `/data.move-orphan-m4` is the other thing a move can leave: a copy
+it was bringing to this node and never switched in. It's `orphaned`, its line
+names the move, and it may be incomplete, so check it before you rely on it.
+A volume shown as `owed a moved copy`, with no disk, is one a
 move or a failover handed to the node whose copy isn't live there yet: its app
 doesn't start there until it is (see "Moving a replica" in
-[Operations](12_operations.md)). Remove one with:
+[Operations](12_operations.md)). Remove a volume with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1
@@ -895,6 +1054,53 @@ keeping) and ship once the store is back. Change `upload_url` and the new
 destination receives every retained snapshot. `relish snapshot list` shows
 which destinations hold each one.
 
+On a node in a cluster, a sweep snapshots only the apps the leader places on
+that node, and an app with a standby only while the node holds the app's
+writer lease ([Standby copies](#standby-copies)). A home cut
+off from the cluster stops snapshotting an app with a standby when its lease
+runs out, at most a minute after the cut and before the leader may fail the
+app over, so it never archives a copy that someone else has since taken over.
+A Bun that has just started snapshots nothing until the leader has answered
+it. Bun logs each app it leaves out and why (`not snapshotting default/db: it
+has a standby, and this node holds no writer lease for it; trying again every
+minute`). An app left out only because the leader was out of reach is tried
+again every minute, so a short outage at the wrong moment doesn't cost a day's
+archive. Snapshots taken before any of that still upload. A Bun that isn't in
+a cluster snapshots every volume it holds.
+
+A stopped app isn't placed anywhere, so the sweeps leave it alone. Instead its
+node takes one last snapshot when `relish stop` has stopped the replica, and
+uploads it straight away, so the archive holds everything the app wrote. A
+replica that `relish drain --force` stopped on its data leaves one too, on the
+node you're draining, whether or not the app has replicas elsewhere. If Bun
+restarts or loses the leader before the snapshot, it takes it once it's back;
+if Bun restarts before the upload has finished, the next sweep uploads it.
+Applying the app again, or uncordoning the node, puts it back on the schedule.
+
+If the snapshot fails (the disk is full, say), the node tries four more times,
+a minute apart, and stops trying if the app starts again or its home changes.
+One that takes longer than a minute counts as failed, but is left to finish; a
+node with several apps to snapshot waits a minute for all of them together, so
+a disk that hangs doesn't keep its other apps waiting.
+After the fifth failure it records a `stop` event, and `relish wtf` warns with
+`last-snapshot-failed` until the app is deployed there again or you've run
+`relish snapshot create`. Keep the volume until then: it holds the only copy
+of what the app wrote last. The warning comes from the node's recent events, so
+a restart of Bun clears it.
+
+The last snapshot needs a schedule on that node (`interval_secs` above 0), and
+has these limits:
+
+- An app that moved (by `relish move` or `relish drain --move-volumes`), failed
+  over or was restored to another node leaves none on the old one.
+- `relish delete` takes none: once the app is gone, the cluster no longer
+  knows which node held its current data. The volume stays on its node, but
+  what the app wrote after the last sweep is in no archive. Run `relish stop`
+  first, and delete the app once `relish snapshot list` shows the snapshot.
+- A replica a scale-down retires leaves none, even one `relish drain --force`
+  had stopped: scale down after `relish snapshot list` shows its snapshot.
+- A stopped daemon set leaves none, because it has no home node.
+
 Archives are streamed to a spool file in `<volumes>/.snapshot-spool` and
 uploaded in 8 MiB parts, so a large volume doesn't need its size in memory.
 The spool always leaves 5% of the volumes filesystem free, or 10 GiB on a
@@ -1004,25 +1210,51 @@ declares, so the volumes come back from one moment; if no snapshot covers
 them all, name archives with `--archive`, once per volume, using the manifest
 keys `relish snapshot list --from` prints. Archives of any other volume, such
 as one the app no longer declares, are ignored, and naming one is refused.
+It also skips any archive a node took after the app had moved off that node,
+by a move, a failover or an earlier restore that the council still keeps a
+record of, and prints each newer archive it skipped, with the reason. So
+after a failover, a restore takes the new home's newest archive, or, if
+the new home hasn't taken one yet, the newest one the old home took while it
+was still the home. You can still name a skipped archive with `--archive`.
+`relish snapshot rehearse` picks its archives the same way.
 
-Shortly after a failover, "newest" can be the wrong archive. A home cut off
-from the cluster (as opposed to powered off) goes on taking scheduled
-snapshots of a volume it no longer owns, and uploads them once it's back, so
-the newest archive in the store can be the old home's stale copy rather than
-the new home's
-([#3367](https://github.com/reliaburger/reliaburger/issues/3367), fixed in
-0.4.3). Until the new home has taken and uploaded its first snapshot, name
-its archive with `--archive`, or wait for that snapshot. `relish snapshot
-list db --from s3://backups/volumes` shows when each archive was taken and on
-which node, so pick the newest one from the node the app runs on now
-(`relish inspect db` names it). `relish snapshot rehearse` picks the newest
-archive the same way, and takes `--archive` too.
+Read what it skipped before you rely on the choice, because the records have
+limits:
+
+- The app counts as moved from the moment the move was asked for, not from
+  when it changed node. The old home can go on writing until then, so its last
+  archives from that time are skipped although they were current. The time
+  includes pulling the image on the target, so it can be minutes.
+- An archive carries its node's clock and a move the leader's. If a home's
+  clock is wrong, an archive taken near the move can land on the wrong side of
+  it.
+- The council keeps the last 50 finished moves. Deleting an app drops its
+  records, and a council recovered from a backup has only those the backup
+  had. Without a record, the newest archive wins, whichever node took it.
+
+An app can also change node without a move: the scheduler places it afresh
+once its home is decommissioned, or, after a stop, once the home no longer
+matches the app's required labels. The records then don't say which archive is
+current. If the last move on record didn't go to the app's present home, the
+restore and the rehearsal refuse to choose, list what they skipped, and ask
+for `--archive`. That includes an app whose failover target you've
+decommissioned. It lasts until the app moves again.
+
+A scheduled rehearsal of such an app fails until then, and the failure is the
+honest answer. Don't silence it by writing an `--archive` into the schedule:
+that rehearses the same archive every week and reports success, however old it
+gets and whatever has happened to the newer ones. Either move the app
+(`relish move`, which leaves a record that leads to its present home), or
+rehearse it by hand for now: take the newest manifest key from the app's
+present node out of `relish snapshot list db --from URL`, and pass that one.
 
 `relish` lists the store with the credentials in its own environment, and
 the target opens it with the credentials in the target's environment, as the
 snapshot schedule does. A `file://` store must be at the same path on both.
 The store URL takes no user, password, query or fragment (no presigned URLs):
-it's kept in the move's record, which any token can read.
+it's kept in the move's record, which any unscoped token can read.
+`relish move status` shows a scoped token its own apps' moves without the
+store or the archive keys; the app's own events still name the store.
 
 A restore is refused while the app runs on a node gossip can see: stop it
 first, so nothing writes to the copy being replaced. "Dead" to gossip only
@@ -1274,14 +1506,27 @@ max_loss = "5m"          # the data-loss window this app accepts
 ```
 
 `max_loss` is the most recent data the app accepts to lose if its node dies:
-from `1m` to `24h`, written like the other durations (`"90s"`, `"5m"`,
+from `3m` to `24h`, written like the other durations (`"200s"`, `"5m"`,
 `"1h"`). The copy is asynchronous. There's no synchronous replication, so a
 failover loses whatever was written since the last complete copy, and the
 promise is that this is bounded, stated in advance, and visible when it's at
-risk. Declaring a standby, or removing it, restarts the app once, because
+risk. `max_loss` is the whole of it: the leader never fails an app over by
+itself when it may lose more, and leaves that to you instead
+([failing over](12_operations.md#failing-over-onto-a-standby)). Declaring a standby, or removing it, restarts the app once, because
 a standby-protected app runs under a lease that keeps its node from writing
 after a failover, and it has to start that way; changing `max_loss`
 restarts nothing.
+
+Why not shorter than three minutes? A new copy starts every half of
+`max_loss`, and a node cut off from the cluster may go on writing for up to
+a minute before its app is stopped. So half the window, the minute, and 30
+seconds to send the copy and to notice that the node has gone have to fit
+in it, and three minutes is the shortest window they do. `relish apply`
+refuses a shorter one and says so. An app that writes more than its nodes
+can send in about 15 seconds, or a cluster under heavy load, needs a longer
+window: every extra minute gives the copy another 30 seconds. If sending one
+copy takes longer than half the window, the next one is due before it has
+arrived and the app copies without a break, so raise `max_loss`.
 
 The leader picks the standby node and records it in the council, the
 standby pulls each copy from the app's node, as below, and when the app's
@@ -1336,8 +1581,8 @@ A policy `default` can't add `[standby]`: declare it on the app. An app with
 a standby is placed only on nodes with Btrfs volumes, and when none can take
 it, `relish apps` says so.
 
-Every half of `max_loss`, counted on the standby's own clock from its last
-complete copy, the standby node asks the app's node for a new copy. That
+Every half of `max_loss`, counted on the standby's own clock from when it
+asked for its last complete copy, the standby node asks the app's node for a new copy. That
 node takes a read-only Btrfs snapshot of each managed volume and sends each
 with `btrfs send`. The first copy is the whole volume; every later one sends
 only what changed since the last copy both nodes hold. The standby receives
@@ -1386,31 +1631,49 @@ move does. Each volume sent is recorded in the audit log as
   Standby:   standby on node-2, copy 2m 10s old (max_loss 5m)
 ```
 
-The line says `seeding its first copy for ...` before the first copy
-lands, `older than its window` once the copy is older than `max_loss`, `no
-standby: ...` with the reason when no node can hold one, and `the app
-wouldn't fit there today` when the standby node lacks the room to run the
-app if it took over. A first copy sends the whole volume, so it may take
-`max_loss` and an hour more before it counts as slow. `relish apps` and
-`relish status` add the same line as a note under their tables for every
-app whose copy is past its window, which has no standby, or whose first copy
-is slow, and `relish wtf` reports them as `standby-stale`, `standby-lost`
-and `standby-seeding-slow` warnings.
+The line says `seeding its first copy for ...` before the first copy lands,
+`late: soon too old to fail over by itself` when the next copy should have
+replaced this one, `too old to fail over by itself` once a failover might
+lose more than `max_loss`, `no standby: ...` with the reason when no node
+can hold one, and `the app wouldn't fit there today` when the standby node
+lacks the room to run the app if it took over. A first copy sends the whole
+volume, so it may take `max_loss` and an hour more before it counts as slow.
+`relish apps` and `relish status` add the same line as a note under their
+tables for every app whose copy is late, which has no standby, or whose
+first copy is slow, and `relish wtf` reports them as `standby-stale`,
+`standby-lost` and `standby-seeding-slow` warnings.
+
+A copy is too old one minute before `max_loss`, because the app's node may
+write for that minute after it was last heard from. From a `max_loss` of
+`5m` up it's late some time before that, so you hear of it while the app
+still fails over by itself. A shorter window has no room for an early
+warning, and there a copy is late only once it's too old:
+
+| `max_loss` | A copy starts every | Late after | Too old after |
+|---|---|---|---|
+| `3m` | 1m 30s | 2m | 2m |
+| `5m` | 2m 30s | 2m 50s | 4m |
+| `10m` | 5m | 7m | 9m |
+| `1h` | 30m | 44m 30s | 59m |
 
 The app's node writes into its own metrics, every collection tick and for
 each app it's the home of, labelled `app="namespace/name"`:
-`reliaburger_standby_copy_age_seconds` and
-`reliaburger_standby_copy_age_ratio` (the age over `max_loss`) once a copy is
-recorded; `reliaburger_standby_seeding_ratio` while a first copy is on its
-way (how long, over `max_loss` plus an hour); `reliaburger_standby_lost`,
-1 while no node can hold one; and `reliaburger_standby_new_volume`, 1 while
-the app runs on a new volume and its standby keeps the old one (below). It computes the ages as it writes them, so
-they keep growing while it can't reach the leader. It's the app's node, not
-the standby, because the alerts matter most when the standby is the node
-that's cut off. Four built-in alerts read them, each once its value has
-held for a minute: `standby_stale` (the age ratio above 1),
-`standby_seeding_slow` (the seeding ratio above 1), `standby_lost` and
-`standby_new_volume` (see `observability`).
+`reliaburger_standby_copy_age_seconds`, `reliaburger_standby_copy_age_ratio`
+(the age over `max_loss`) and `reliaburger_standby_copy_late_ratio` (the age
+over the one at which it's late) once a copy is recorded;
+`reliaburger_standby_seeding_ratio` while a first copy is on its way (how
+long, over `max_loss` plus an hour); `reliaburger_standby_lost`, 1 while no
+node can hold one; and `reliaburger_standby_new_volume`, 1 while the app
+runs on a new volume and its standby keeps the old one (below). It computes
+the ages as it writes them, so they keep growing while it can't reach the
+leader. It's the app's node, not the standby, because the alerts matter most
+when the standby is the node that's cut off. Four built-in alerts read them:
+`standby_stale` (the late ratio above 1), as soon as it's evaluated;
+`standby_seeding_slow` (the seeding ratio above 1) and `standby_lost`, once
+they've held for a minute; and `standby_new_volume`, after five (see
+`observability`). An alert can take 70 seconds to fire, so `standby_stale`
+comes before the copy is too old from a `max_loss` of `5m` up, and up to 70
+seconds after it with a shorter one.
 
 A series the node stops writing ends with one sample of 0: after a failover
 the old home, back on the network, is no longer the app's home, and its
@@ -1447,8 +1710,42 @@ holding the copy is down too), and the app's new node writes
 `reliaburger_standby_new_volume`, which raises the `standby_new_volume`
 alert after five minutes (a move's placement can reach a node a moment
 before the epoch it hands the replica). The standby stops copying from the
-written-off node. The new volume has no standby until you drop `[standby]` from the
-app, which releases the old copy, and apply it again.
+written-off node.
+
+The old copy then stays until you drop `[standby]` from the app or delete the
+app. Moving the app, draining its node, restarting a node and restoring a
+snapshot leave it alone, and it stays when the app goes back to its old node
+too, since that node may have come back with an empty disk. All that time **the
+volume the app runs on has no standby: if its node dies, neither copy takes
+over by itself**, and `relish volumes failover` is refused, because starting
+from the old copy would throw away what the app wrote since. To give the
+volume a standby:
+
+1. Copy the old volume's files out (below).
+2. Only then drop `[standby]` from the app, which deletes the old copy.
+3. Apply the app with `[standby]` again.
+
+Retiring the node that holds the old copy takes the copy with it: `relish
+decommission-node` names each app that lost one, and the files are then only on
+that node's disk.
+
+One case holds a copy that isn't the last: you restore a stopped app onto
+another node, 50 or more other moves finish, and only then do you start it. The
+leader has forgotten the restore by then and can't tell it from an empty start,
+so it keeps the old copy and the app runs without a standby. The same three
+steps give it one
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)).
+
+So when an app's node dies for good, mind the order:
+
+1. Fail the app over, or wait until the leader has. Once the node is powered
+   off, `relish volumes failover db -n default --yes` starts the app from its
+   copy.
+2. Then decommission the node.
+
+The other way round, the app starts empty, and `relish volumes failover`
+refuses the copy from then on. You can only take the files out by hand, as
+below.
 
 The same goes for a volume made again in place, on the app's own node: a
 replaced disk, a wiped volumes directory, or a node reinstalled under the
@@ -1459,9 +1756,12 @@ to record a copy of a volume with another identity at the same ownership
 epoch, so the last copy of the old volume stays the recorded one, and notes
 it: `relish inspect` and `relish wtf` (`standby-new-volume`) say `new volume
 in place at <node>`, `reliaburger_standby_new_volume` carries
-`in_place_at="<node>"`, and the standby stops copying. Drop `[standby]` and
-apply it again to start copying the new volume. A move carries the volume
-and hands the replica a new epoch, so it isn't refused. The leader also
+`in_place_at="<node>"`, and the standby stops copying. To start copying the new
+volume, copy the old one's files out first, then drop `[standby]`, which
+deletes the old copy, and apply it again. A move carries the volume
+and hands the replica a new epoch, so it isn't refused. `relish volumes
+failover` is still accepted here, and throws away what the app wrote since the
+volume was made again. The leader also
 refuses a copy that leaves out a volume the last complete one has, unless
 the app no longer declares it.
 

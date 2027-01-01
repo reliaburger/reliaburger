@@ -21,7 +21,8 @@ fn node(name: &str, cpu: u64, labels: &[(&str, &str)]) -> SchedulerNodeState {
         labels: labels
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect(),
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into(),
         ready: true,
         cordoned: false,
         capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -363,6 +364,23 @@ fn replicas_in_two_zones_survive_losing_either_zone() {
         }
     );
     assert!(zone_a.describe().starts_with("if zone=a (a1, a2) dies"));
+}
+
+/// #3454: a node that hasn't said which labels it has may well have the one,
+/// so nobody is told to add it.
+#[test]
+fn a_node_whose_labels_are_unheard_is_not_called_unlabelled() {
+    let mut silent = node("silent", 4000, &[]);
+    silent.labels = crate::meat::NodeLabels::Unheard;
+    let mut cluster = Cluster::new(vec![node("a1", 4000, &[("zone", "a")]), silent]);
+    let spec = with_goals(spec(500, 2), false, Some("zone"));
+    cluster.run("web", spec, &["a1", "silent"]);
+    let web = app(&cluster.assess(), "web").clone();
+    let Verdict::Unknown { reason } = &web.goals[0].verdict else {
+        panic!("expected unknown, got {:?}", web.goals[0].verdict);
+    };
+    assert!(reason.contains("silent hasn't said yet"), "{reason}");
+    assert!(!reason.contains("has no `zone` label"), "{reason}");
 }
 
 /// A node without the label gives "unknown", never a zone of its own.
@@ -1157,12 +1175,26 @@ fn a_standby_still_seeding_leaves_the_app_waiting_for_its_home() {
     );
 }
 
-/// #3305: a copy older than the window (past the leader's minute of slack)
-/// is the operator's call, not the leader's.
+/// #3305, #3385: a copy too old to keep the whole loss inside the window,
+/// the lease the dead node may have written under included, is the
+/// operator's call, not the leader's. In a 5m window that's past 4m.
 #[test]
 fn a_copy_older_than_its_window_leaves_the_app_waiting() {
     let mut cluster = standby_nodes();
     cluster.settled_db(STANDBY_DB, "n1", "n2");
+    cluster.now_unix_ms = 1_000_000 + 4 * 60 * 1000;
+    let assessed = cluster.assess();
+    let outcome = on_node(app(&assessed, "db"), "n1");
+    assert!(
+        outcome.describe().contains("its standby, starts it"),
+        "{}",
+        outcome.describe()
+    );
+    cluster.now_unix_ms += 1;
+    assert_eq!(
+        waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1")).len(),
+        1
+    );
     cluster.now_unix_ms = 1_000_000 + 7 * 60 * 1000;
     let outcome = on_node(app(&cluster.assess(), "db"), "n1").clone();
     let reasons = waiting_reasons(&outcome);
@@ -1254,6 +1286,36 @@ fn a_held_back_standby_leaves_the_app_waiting() {
     let reasons = waiting_reasons(on_node(app(&cluster.assess(), "db"), "n1"));
     assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert!(reasons[0].contains("no longer runs on"), "{reasons:?}");
+}
+
+/// #3453: a copy kept from before the app was started afresh isn't of the
+/// volume it runs on now, back on its old home included: losing its node
+/// loses the only copy, and nothing offers to start it from the old one.
+#[test]
+fn a_copy_from_before_a_fresh_start_covers_nothing() {
+    for home in ["n1", "n3"] {
+        let mut cluster = standby_nodes();
+        let db = cluster.settled_db(STANDBY_DB, "n1", "n2");
+        let n3 = NodeId::new("n3");
+        cluster
+            .desired
+            .standbys
+            .note_placement(&db, &n3, 0, &cluster.desired.moves);
+        cluster.desired.scheduling.get_mut(&db).unwrap()[0].node_id = NodeId::new(home);
+        let outcome = on_node(app(&cluster.assess(), "db"), home).clone();
+        assert_eq!(outcome.data, DataOutcome::OnlyCopy { node: home.into() });
+        let Replacement::WaitsForVolume {
+            no_failover,
+            by_hand,
+            ..
+        } = &outcome.replacement
+        else {
+            panic!("on {home}: {outcome:?}");
+        };
+        assert_eq!(by_hand, &None);
+        assert_eq!(no_failover.len(), 1, "{no_failover:?}");
+        assert!(no_failover[0].contains("has no standby"), "{no_failover:?}");
+    }
 }
 
 /// #3305: a home cordoned by hand, draining, or held by an OS rollout or an

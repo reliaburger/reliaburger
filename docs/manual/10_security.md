@@ -244,11 +244,51 @@ scope; a scoped token can't push or pull a bare name like `api` at all (see
 `images-and-volumes`). Some
 operations need cluster-wide authority, so only an *unscoped* admin can manage
 tokens and join tokens, rotate secrets, sign images, decommission nodes, clear
-every fault, or apply `[namespace]` and `[permission]` declarations. A
+every fault, inject a node fault, copy or export a node's logs
+(`relish logs-export`), or apply `[namespace]` and `[permission]`
+declarations. A
 `deployer` scoped to one namespace is what a controller runs with
 (`writing-a-controller`). It can't take an ingress host that another
 namespace's app serves (see `networking`), and it clears faults by naming a
 service and a namespace in its scope.
+
+A scoped token's reads are narrowed the same way. Routes that name an app
+refuse it outside its scope, and the listings that name none show its own
+share:
+
+- `relish move status` lists the moves of its own apps. A restore shows as
+  one, with its nodes, volumes and phase; the list leaves out its object
+  store, archive keys and recorded reason. The app's own events
+  (`relish events`, `relish timeline`) still name the store
+  ([#3475](https://github.com/reliaburger/reliaburger/issues/3475)).
+
+- `relish wtf` reads CPU throttling and latency for its own apps'
+  instances, so its `cpu-throttling` and `latency-knee` rows speak for those
+  apps and no others.
+
+- `relish gitops status -o json` gives it how the sync is going (phase,
+  times, failures in a row, change counts) and the apps and namespaces
+  GitOps owns in its scope. The repository, the other resources GitOps
+  owns, and the sync's commits, errors, warnings and history are for
+  unscoped tokens: they come from one repository that holds every tenant's
+  files. The dashboard's GitOps page shows it the phase, the coordinator
+  and the failure count, and `relish status` says its GitOps section needs
+  an unscoped token. `relish gitops status` without `-o json` prints "GitOps
+  is on; its configuration is not visible to a scoped token", and `relish
+  wtf` gives `gitops` an UNKNOWN row. Both tell from the answering node
+  having compared its own `[gitops]` with the cluster's; on a node that
+  hasn't yet, a scoped token reads "GitOps is off for this cluster" and gets
+  no `gitops` row.
+
+- `relish acme -o json` gives it the hosts its own apps route with `tls =
+  "acme"`, each with its certificate dates and last failure. The account
+  (its contact email and URL, and why it can't be created), the CA's
+  rate-limit pause and hosts no app routes any more are for unscoped
+  tokens. `relish acme` prints "settings:   not visible to a scoped token"
+  above its hosts, and `relish wtf` judges those hosts and gives `acme` an
+  UNKNOWN row in place of its OK, since it can't see whether the account is
+  well. A scoped token whose apps have no `acme` route reads "ACME is not
+  set up", whether or not the cluster has set it up.
 
 `create` prints the plaintext token once, on stdout, and the cluster keeps
 only a hash, so `TOKEN="$(relish token create ...)"` captures it. Its expiry

@@ -254,6 +254,7 @@ fn a_failover_without_a_usable_cut_is_refused() {
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         state
@@ -467,14 +468,65 @@ fn a_failover_is_in_flight_until_it_ends_and_is_kept_while_latest() {
 /// it's never mistaken for one, before or after the hand-over.
 #[test]
 fn a_failover_is_not_a_new_volume_elsewhere() {
-    let state = current();
-    let before = state.standbys.get(&db()).unwrap();
-    assert!(!before.new_volume_elsewhere(&node("b"), 1));
-    assert!(before.new_volume_elsewhere(&node("b"), 0));
-    let mut state = state;
+    let mut state = current();
     apply(&mut state, &change()).unwrap();
-    let after = state.standbys.get(&db()).unwrap();
-    assert!(!after.new_volume_elsewhere(&node("b"), 1));
+    state
+        .standbys
+        .note_placement(&db(), &node("b"), 1, &state.moves);
+    assert!(!state.standbys.get(&db()).unwrap().held_back());
+}
+
+/// #3453: while the record holds the copy of a volume the app was started
+/// afresh without, nobody fails it over onto that copy, back on its old
+/// home included: not the leader, not an operator, and the council refuses
+/// an entry that says otherwise. The refusal says the current volume has no
+/// standby, and how to give it one, in order.
+#[test]
+fn a_failover_onto_a_copy_from_before_a_fresh_start_is_refused() {
+    for (home, epoch) in [("c", 0), ("a", 0)] {
+        let mut state = current();
+        state
+            .standbys
+            .note_placement(&db(), &node("c"), 0, &state.moves);
+        state.scheduling.get_mut(&db()).unwrap()[0].node_id = node(home);
+        state
+            .standbys
+            .note_placement(&db(), &node(home), epoch, &state.moves);
+        let refused = manual(&state, &db(), None).unwrap_err();
+        assert!(
+            matches!(refused, FailoverRefusal::StartedAfresh { .. }),
+            "on {home}: {refused}"
+        );
+        let said = refused.to_string();
+        for part in [
+            "started afresh on c",
+            "has no standby",
+            "neither copy takes over",
+            "with root on b",
+        ] {
+            assert!(said.contains(part), "no {part:?}: {said}");
+        }
+        let out = said.find("copy the old volume's files out").expect(&said);
+        assert!(out < said.find("drop `[standby]`").expect(&said), "{said}");
+        assert!(candidates(&state, false).is_empty());
+        for automatic in [false, true] {
+            let entry = FailoverChange {
+                from: node(home),
+                automatic,
+                ..change()
+            };
+            assert_eq!(admit(&state, &entry).unwrap_err(), refused);
+        }
+        // What `wtf` and `inspect` ask.
+        let evidence = crate::standby::evidence::failover_evidence(
+            &state,
+            &db(),
+            fresh_heard(),
+            &Default::default(),
+            None,
+        );
+        assert_eq!(evidence.no_failover.as_deref(), Some(said.as_str()));
+    }
 }
 
 /// `relish volumes failover` names the app, and the node when it wants to
@@ -553,49 +605,82 @@ fn fresh_heard() -> u64 {
     1_120_000
 }
 
-/// Review of #3292, item 2: the leader fails over by itself only onto a
-/// copy that was within the window when the home was last heard from, give
-/// or take [`FRESHNESS_SLACK`]; a week-old copy is the operator's to use.
+/// #3385: `max_loss` is the limit. The leader fails over by itself only
+/// when the copy's age at the home's last word plus the minute the home may
+/// go on writing under its lease fit the window; a second past it, or a
+/// week, is the operator's to use.
 #[test]
-fn the_leader_fails_over_only_onto_a_copy_within_its_window() {
+fn the_leader_fails_over_only_when_the_whole_possible_loss_fits_the_window() {
     let state = current();
     let change = candidates(&state, true).remove(0);
-    assert_eq!(
-        withheld(&state, &change, fresh_heard(), TargetFencing::Fences),
-        None
-    );
-    let window = 300_000;
-    let slack = FRESHNESS_SLACK.as_millis() as u64;
-    assert_eq!(
-        withheld(
-            &state,
-            &change,
-            1_000_000 + window + slack,
-            TargetFencing::Fences
-        ),
-        None
-    );
-    let week = 7 * 24 * 3600 * 1000;
-    let refused = withheld(&state, &change, 1_000_000 + week, TargetFencing::Fences).unwrap();
+    let judged = |heard| withheld(&state, &change, heard, TargetFencing::Fences);
+    let (taken, window) = (1_000_000, 300_000);
+    let lease = LEASE.as_millis() as u64;
+    assert_eq!(judged(fresh_heard()), None);
+    assert_eq!(judged(taken + window - lease), None);
+    assert!(matches!(
+        judged(taken + window - lease + 1),
+        Some(Withheld::CopyTooOld { .. })
+    ));
+    let refused = judged(taken + window).unwrap();
     assert_eq!(
         refused,
         Withheld::CopyTooOld {
-            age_ms: week,
+            age_ms: window,
             max_loss_ms: window
         }
     );
-    assert!(refused.to_string().contains("168h"), "{refused}");
-    assert!(matches!(
-        withheld(
-            &state,
-            &change,
-            1_000_000 + window + slack + 1,
-            TargetFencing::Fences
-        ),
-        Some(Withheld::CopyTooOld { .. })
-    ));
+    // The words carry the sum, so an operator can check it.
+    let said = refused.to_string();
+    for part in ["5m old", "1m more", "up to 6m of writes", "max_loss of 5m"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let week = 7 * 24 * 3600 * 1000;
+    assert!(
+        judged(taken + week).unwrap().to_string().contains("168h"),
+        "a week-old copy"
+    );
     // An operator may still.
     assert!(manual(&state, &db(), None).is_ok());
+}
+
+/// #3385: the council holds the limit too, whatever the leader judged: a
+/// window lowered while the failover was on its way, or a leader that got
+/// it wrong. An operator's failover is taken, and its record says it's past
+/// the window.
+#[test]
+fn the_council_refuses_an_automatic_failover_that_may_lose_more_than_the_window() {
+    let edge = 1_000_000 + 240_000;
+    let at = |heard, automatic| FailoverChange {
+        home_heard_unix_ms: heard,
+        at_unix_ms: 1_500_000,
+        automatic,
+        ..change()
+    };
+    assert_eq!(admit(&current(), &at(Some(edge), true)), Ok(false));
+    let refused = admit(&current(), &at(Some(edge + 1), true)).unwrap_err();
+    assert_eq!(
+        refused,
+        FailoverRefusal::OverWindow {
+            app: "default/db".into(),
+            loss_ms: 300_001,
+            max_loss_ms: 300_000,
+        }
+    );
+    assert!(refused.to_string().contains("up to 5m 1s"), "{refused}");
+    // Nobody knows when the home was last heard from: it counts to now.
+    assert!(matches!(
+        admit(&current(), &at(None, true)),
+        Err(FailoverRefusal::OverWindow {
+            loss_ms: 500_000,
+            ..
+        })
+    ));
+    let mut state = current();
+    let by_hand = at(Some(edge + 1), false);
+    apply(&mut state, &by_hand).unwrap();
+    let record = state.moves.latest_for(&replica()).unwrap();
+    assert!(record.failover.as_ref().unwrap().over_window());
 }
 
 /// A week-old copy the standby that just came back briefly still holds,
@@ -794,7 +879,8 @@ fn failover_evidence_names_a_standby_that_cant_fence() {
     let state = current();
     let with = |fencing: TargetFencing| {
         let known = std::collections::HashMap::from([(NodeId::new("b"), fencing)]);
-        crate::standby::evidence::failover_evidence(&state, &db(), fresh_heard(), &known).0
+        crate::standby::evidence::failover_evidence(&state, &db(), fresh_heard(), &known, None)
+            .withheld
     };
     assert_eq!(with(TargetFencing::Fences), None);
     assert!(
@@ -808,6 +894,38 @@ fn failover_evidence_names_a_standby_that_cant_fence() {
             .contains("check its Bun")
     );
     assert_eq!(with(TargetFencing::NotReportedYet), None);
+
+    // What a failover by hand would be told, by the same rules.
+    let by_hand = |state: &DesiredState, fencing: TargetFencing, live: &[&str]| {
+        let known = std::collections::HashMap::from([(NodeId::new("b"), fencing)]);
+        let live = live.iter().map(ToString::to_string).collect();
+        crate::standby::evidence::failover_evidence(
+            state,
+            &db(),
+            fresh_heard(),
+            &known,
+            Some(&live),
+        )
+        .no_failover
+    };
+    assert_eq!(by_hand(&state, TargetFencing::Fences, &["b"]), None);
+    assert!(
+        by_hand(&state, TargetFencing::CannotFence, &["b"])
+            .unwrap()
+            .contains("b can't stop the app")
+    );
+    assert!(
+        by_hand(&state, TargetFencing::Fences, &["c"])
+            .unwrap()
+            .contains("b, which holds the copy, is out of the cluster")
+    );
+    let mut elsewhere = state.clone();
+    elsewhere.scheduling.get_mut(&db()).unwrap()[0].node_id = NodeId::new("c");
+    assert!(
+        by_hand(&elsewhere, TargetFencing::Fences, &["b", "c"])
+            .unwrap()
+            .contains("its standby copies a, not c")
+    );
 }
 
 /// `current()` after a planned move of `db` from `a` to `c` was cancelled:
@@ -949,9 +1067,15 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
         candidates(&state, false).is_empty(),
         "the move holds the replica"
     );
-    let (_, stuck) =
-        crate::standby::evidence::failover_evidence(&state, &db(), 2_000_000, &Default::default());
-    let stuck = stuck.unwrap();
+    let evidence = crate::standby::evidence::failover_evidence(
+        &state,
+        &db(),
+        2_000_000,
+        &Default::default(),
+        None,
+    );
+    assert!(evidence.no_failover.is_some());
+    let stuck = evidence.stuck.unwrap();
     assert_eq!(stuck.target, "b");
     assert!(stuck.reason.unwrap().contains("hasn't said it started"));
 }
@@ -989,9 +1113,7 @@ fn the_loss_is_judged_up_to_the_homes_last_contact_not_the_activation() {
         .unwrap();
     // Up to the home's last word, plus what it may still have written
     // under its last lease before its owner killed the app.
-    let tail = (crate::moves::writer_lease::LEASE - crate::moves::writer_lease::KILL_BUDGET)
-        .as_millis() as u64;
-    assert_eq!(facts.loss_bound_ms, 60_000 + tail);
+    assert_eq!(facts.loss_bound_ms, 60_000 + LEASE.as_millis() as u64);
     assert_eq!(facts.cut_age_ms, 300_000);
     assert!(!facts.over_window());
     // Without a last contact (a leader that never heard the home), the

@@ -19,7 +19,7 @@ standby = checker.feature_modules()["standby"]
 
 
 def sample(at, age=30, state="current", window=False, alert="inactive", home="rb-a-1"):
-    evidence = None if state is None else {"node": "rb-a-3", "state": state, "copy_age_secs": age, "max_loss_secs": 120}
+    evidence = None if state is None else {"node": "rb-a-3", "state": state, "copy_age_secs": age, "max_loss_secs": 180}
     return json.dumps({"t": at, "window": window, "home": home, "standby": evidence, "alert": alert}) + "\n"
 
 
@@ -76,6 +76,19 @@ class Samples(unittest.TestCase):
         text = (sample(NOW, age=400, alert="firing") + sample(NOW + 100, state=None)
                 + sample(NOW + 500, age=400, alert="firing"))
         self.assertEqual(self.judge(text), [])
+
+
+class Late(unittest.TestCase):
+    def test_a_copy_is_late_when_the_product_says_so(self):
+        # src/standby/spec.rs's test asserts the same table for late_copy_ms.
+        spec = (RELEASE.parent.parent / "src/standby/spec.rs").read_text()
+        for max_loss, late in ((180, 120), (300, 170), (600, 420), (3600, 2670)):
+            self.assertEqual(standby.late_after(max_loss), late)
+            self.assertIn(f"late_copy_ms({max_loss * 1000:_}), {late * 1000:_})", spec)
+
+    def test_the_lanes_window_is_the_apps_and_the_hooks(self):
+        hooks = HOOKS.read_text()
+        self.assertIn(f"standby_max_loss={standby.MAX_LOSS}\n", hooks)
 
 
 class Probes(unittest.TestCase):

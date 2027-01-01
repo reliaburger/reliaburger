@@ -481,14 +481,19 @@ pub fn select_platform_manifest(
         manifests: Vec<Entry>,
     }
 
-    let wanted = crate::grill::oci_pull::linux_architecture(architecture).map_err(|_| {
-        PickleError::NoPlatformManifest {
-            architecture: architecture.to_string(),
-        }
-    })?;
     let index: Index = serde_json::from_slice(index_bytes).map_err(|error| {
         PickleError::ReplicationFailed(format!("image index is not valid json: {error}"))
     })?;
+    // BuildKit's attestations are entries for `unknown/unknown`.
+    let offered = crate::grill::image::offered_platforms(
+        index
+            .manifests
+            .iter()
+            .filter_map(|entry| entry.platform.as_ref())
+            .filter(|platform| platform.os != "unknown")
+            .map(|platform| (platform.os.as_str(), platform.architecture.as_str())),
+    );
+    let wanted = crate::grill::oci_pull::linux_architecture(architecture).unwrap_or(architecture);
     let entry = index
         .manifests
         .into_iter()
@@ -500,6 +505,7 @@ pub fn select_platform_manifest(
         })
         .ok_or_else(|| PickleError::NoPlatformManifest {
             architecture: wanted.to_string(),
+            offered,
         })?;
     Digest::new(&entry.digest)
 }
@@ -894,28 +900,35 @@ fn local_blobs(
     }
 }
 
+impl From<PickleError> for crate::grill::image::ClusterFetchError {
+    fn from(error: PickleError) -> Self {
+        match error {
+            PickleError::NoPlatformManifest {
+                architecture,
+                offered,
+            } => Self::NoBuild {
+                platform: format!("linux/{architecture}"),
+                offered,
+            },
+            error => Self::Failed(error.to_string()),
+        }
+    }
+}
+
 impl crate::grill::image::ClusterImageSource for ClusterSource {
     fn fetch_cluster_image<'a>(
         &'a self,
         repository: &'a str,
         tag: &'a str,
     ) -> crate::grill::image::ClusterFetchFuture<'a> {
-        Box::pin(async move {
-            self.ensure_image_local(repository, tag)
-                .await
-                .map_err(|e| e.to_string())
-        })
+        Box::pin(async move { Ok(self.ensure_image_local(repository, tag).await?) })
     }
 
     fn fetch_pull_through<'a>(
         &'a self,
         image: &'a crate::grill::image::ImageReference,
     ) -> crate::grill::image::ClusterFetchFuture<'a> {
-        Box::pin(async move {
-            self.ensure_external_image(image)
-                .await
-                .map_err(|e| e.to_string())
-        })
+        Box::pin(async move { Ok(self.ensure_external_image(image).await?) })
     }
 }
 
@@ -1002,6 +1015,21 @@ mod tests {
                 Err(PickleError::NoPlatformManifest { .. })
             ));
         }
+    }
+
+    /// #3376: an index without the node's architecture reaches the image
+    /// store as that, with what it does offer, not as a failed pull.
+    #[test]
+    fn a_missing_platform_reaches_the_image_store_with_what_the_index_offers() {
+        let index = index_of(&[("linux", "amd64", 1), ("unknown", "unknown", 2)]);
+        let error = select_platform_manifest(&index, "aarch64").unwrap_err();
+        assert_eq!(
+            crate::grill::image::ClusterFetchError::from(error),
+            crate::grill::image::ClusterFetchError::NoBuild {
+                platform: "linux/arm64".to_string(),
+                offered: vec!["linux/amd64".to_string()],
+            }
+        );
     }
 
     #[test]

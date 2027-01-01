@@ -34,7 +34,7 @@ use crate::council::types::DesiredState;
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
 use crate::moves::types::FailoverFacts;
-use crate::moves::writer_lease::{FailoverTimings, FailoverView, should_fail_over};
+use crate::moves::writer_lease::{FailoverTimings, FailoverView, LEASE, should_fail_over};
 use crate::moves::{MovePhase, Replica};
 
 /// The most failovers in flight at once, across the cluster: committed
@@ -89,6 +89,16 @@ impl FailoverChange {
         }
     }
 
+    /// The most it may lose, starting from a cut taken at `taken_unix_ms`:
+    /// [`loss_bound_ms`], and never more than the cut's age now, since the
+    /// home has stopped by the time the council takes a failover.
+    fn loss_bound_ms(&self, taken_unix_ms: u64) -> u64 {
+        let age_ms = self.at_unix_ms.saturating_sub(taken_unix_ms);
+        self.home_heard_unix_ms.map_or(age_ms, |heard| {
+            loss_bound_ms(taken_unix_ms, heard).min(age_ms)
+        })
+    }
+
     /// Whether it's in `state` already: the replica was handed to `to` at
     /// `epoch + 1` by a failover. What a leader that doesn't know a write's
     /// outcome reads once it has proved it leads.
@@ -128,6 +138,24 @@ pub enum FailoverRefusal {
         /// What the record says instead, with a leading `: `.
         why: String,
     },
+    /// The app was started afresh with a new volume, and its standby keeps
+    /// the last copy of the old one (#3453): no one may fail it over onto
+    /// that copy until the operator drops `[standby]`.
+    #[error(
+        "{app} was started afresh on {node} with a new volume, and its standby on {holder} keeps \
+         the last copy of the one before, so a failover would throw away what the app wrote \
+         since. {}. To give it one, {}",
+        super::advice::NO_STANDBY_MEANWHILE,
+        super::advice::start_over(holder)
+    )]
+    StartedAfresh {
+        /// The app.
+        app: String,
+        /// The node it was first started afresh on.
+        node: String,
+        /// The node holding the old volume's copy.
+        holder: String,
+    },
     /// The change names another node, generation or cut than the record.
     #[error(
         "{app}'s standby holds cut {held} of generation {generation} on {node}; the failover named {named}"
@@ -151,6 +179,22 @@ pub enum FailoverRefusal {
         replica: String,
         /// The move.
         id: String,
+    },
+    /// The leader decided it, and it may lose more than the app's window
+    /// (#3385). Only an operator may.
+    #[error(
+        "{app} may lose up to {} of writes, past its max_loss of {}, so only an operator may \
+         fail it over (`relish volumes failover`)",
+        super::evidence::short_duration(loss_ms.div_ceil(1000)),
+        super::evidence::short_duration(max_loss_ms / 1000)
+    )]
+    OverWindow {
+        /// The app.
+        app: String,
+        /// The most it may lose, in milliseconds.
+        loss_ms: u64,
+        /// Its `max_loss`, in milliseconds.
+        max_loss_ms: u64,
     },
     /// The standby node is retired.
     #[error("{0} is retired, so nothing may start there")]
@@ -211,14 +255,16 @@ pub fn bridged_by_cancels(
 /// at `epoch`), and be on another node. The cut's epoch is `epoch`, or an
 /// earlier one the replica only left through cancelled moves
 /// ([`bridged_by_cancels`]): a home that dies during a drain whose move it
-/// cancelled still has its copy.
+/// cancelled still has its copy. None once the app was started afresh
+/// with a new volume, back on its old home or not: the copy isn't of the
+/// volume it runs on (#3453).
 pub fn usable_for<'a>(
     state: &DesiredState,
     record: &'a StandbyRecord,
     home: &NodeId,
     epoch: u64,
 ) -> Option<&'a WholeCut> {
-    if &record.home != home || record.epoch > epoch {
+    if record.new_volume_on.is_some() || &record.home != home || record.epoch > epoch {
         return None;
     }
     let whole = record.last_whole_cut.as_ref()?;
@@ -239,6 +285,18 @@ fn no_usable_cut(
     home: &NodeId,
     epoch: u64,
 ) -> FailoverRefusal {
+    if let Some((first, whole)) = record.and_then(|record| {
+        record
+            .new_volume_on
+            .as_ref()
+            .zip(record.last_whole_cut.as_ref())
+    }) {
+        return FailoverRefusal::StartedAfresh {
+            app: app.to_string(),
+            node: first.to_string(),
+            holder: whole.node.to_string(),
+        };
+    }
     let why = match record {
         None => ": it has no standby record".to_string(),
         Some(record) if &record.home != home => format!(
@@ -350,6 +408,21 @@ pub fn admit(state: &DesiredState, change: &FailoverChange) -> Result<bool, Fail
     {
         return Err(FailoverRefusal::Retired(change.to.to_string()));
     }
+    // The limit is the council's to hold, not only the leader's to judge:
+    // the window may have been lowered since it did.
+    let loss_ms = change.loss_bound_ms(whole.cut.taken_at_unix_ms);
+    let max_loss_ms = state
+        .apps
+        .get(&change.app)
+        .and_then(|spec| spec.standby.as_ref())
+        .map_or(0, |standby| standby.max_loss.as_millis());
+    if change.automatic && loss_ms > max_loss_ms {
+        return Err(FailoverRefusal::OverWindow {
+            app: change.app.to_string(),
+            loss_ms,
+            max_loss_ms,
+        });
+    }
     Ok(false)
 }
 
@@ -395,15 +468,7 @@ pub fn apply(
         automatic: change.automatic,
         max_loss_ms,
         cut_age_ms: change.at_unix_ms.saturating_sub(cut.taken_at_unix_ms),
-        // Up to the home's last word, plus what it may have written under
-        // its last lease before its owner killed the app: a cut-off home
-        // goes on writing until then (re-check of #3292).
-        loss_bound_ms: change
-            .home_heard_unix_ms
-            .map(|heard| heard.saturating_add(lease_tail_ms()))
-            .unwrap_or(change.at_unix_ms)
-            .min(change.at_unix_ms)
-            .saturating_sub(cut.taken_at_unix_ms),
+        loss_bound_ms: change.loss_bound_ms(cut.taken_at_unix_ms),
         home_dead_for_ms: change.home_dead_for_ms,
     };
     state.moves.record_failover(
@@ -432,33 +497,36 @@ pub fn apply(
     })
 }
 
-/// How much older than `max_loss` the copy may have been when the home was
-/// last heard from, and still be failed over to by the leader alone. The
-/// leader learns of a cut only once the standby has received it and
-/// reported it on its next placement pass (seconds to half a minute), and
-/// it hears from the home only every renewal (10 s), so a copy that was
-/// within the window at the home's last renewal can read up to about that
-/// much older here. A minute covers both with room to spare; anything older
-/// is the operator's call. What the failover loses can be more than the
-/// copy's age at that renewal: a home cut off then goes on writing under
-/// its last lease, up to [`lease_tail_ms`] more, and
-/// [`crate::moves::types::FailoverFacts::loss_bound_ms`] counts it. So an
-/// automatic failover's loss is bounded by `max_loss` + this slack + the
-/// lease's tail, and `relish timeline` says when it was past `max_loss`.
-/// How long after its last renewal a home cut off from the leader may go
-/// on writing: its lease runs from when it sent the renewal, and its owner
-/// kills the app [`crate::moves::writer_lease::KILL_BUDGET`] before the
-/// lease ends.
-pub fn lease_tail_ms() -> u64 {
-    u64::try_from(
-        crate::moves::writer_lease::LEASE
-            .saturating_sub(crate::moves::writer_lease::KILL_BUDGET)
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
+/// The most an app may lose when it fails over onto a cut taken at
+/// `taken_unix_ms` and its home was last heard from at `heard_unix_ms`, in
+/// milliseconds: what the home wrote from the cut to its last word, and
+/// what it may have written after it, cut off but still under its last
+/// writer lease.
+///
+/// The whole [`LEASE`] counts, although the home's owner kills the app
+/// [`KILL_BUDGET`](crate::moves::writer_lease::KILL_BUDGET) sooner. Those
+/// seconds pay for what the sum can't see: a clock running slow over the
+/// lease, a kill that takes a moment, and the home's and the leaders' wall
+/// clocks disagreeing by a few seconds.
+pub fn loss_bound_ms(taken_unix_ms: u64, heard_unix_ms: u64) -> u64 {
+    let lease_ms = u64::try_from(LEASE.as_millis()).unwrap_or(u64::MAX);
+    heard_unix_ms
+        .saturating_add(lease_ms)
+        .saturating_sub(taken_unix_ms)
 }
 
-pub const FRESHNESS_SLACK: Duration = Duration::from_secs(60);
+/// [`loss_bound_ms`] in whole seconds, rounded up, as every line that shows
+/// it says it.
+pub fn loss_bound_secs(taken_unix_ms: u64, heard_unix_ms: u64) -> u64 {
+    loss_bound_ms(taken_unix_ms, heard_unix_ms).div_ceil(1000)
+}
+
+/// Whether the leader may fail an app over by itself onto that cut: only
+/// when all it may lose ([`loss_bound_ms`]) is inside its `max_loss`. An
+/// operator may fail over past it.
+pub fn within_window(taken_unix_ms: u64, heard_unix_ms: u64, max_loss_ms: u64) -> bool {
+    loss_bound_ms(taken_unix_ms, heard_unix_ms) <= max_loss_ms
+}
 
 /// Why the leader leaves an app's failover to an operator, when it does
 /// (review of #3292): each is a case where failing over by itself would
@@ -474,8 +542,9 @@ pub enum Withheld {
     /// No standby of the current assignment holds a whole copy: the one
     /// there is an older standby's, kept while a new one seeds.
     NotSettled,
-    /// The copy was older than the window when the home was last heard
-    /// from.
+    /// The copy was so old when the home was last heard from that what the
+    /// home wrote since the cut, with what it may write under its last
+    /// lease, is past the window ([`within_window`]).
     CopyTooOld {
         /// Its age then, in milliseconds.
         age_ms: u64,
@@ -624,9 +693,12 @@ impl std::fmt::Display for Withheld {
                 max_loss_ms,
             } => write!(
                 f,
-                "its copy was {} old when its node was last heard from, past its max_loss of \
-                 {}",
+                "its copy was {} old when its node was last heard from (or this leader took \
+                 over), and the node may have gone on writing for {} more under its writer \
+                 lease: up to {} of writes, past its max_loss of {}",
                 secs(*age_ms),
+                secs(loss_bound_ms(0, 0)),
+                super::evidence::short_duration(loss_bound_secs(0, *age_ms)),
                 secs(*max_loss_ms)
             ),
             Withheld::HomeCordoned(node) => write!(
@@ -695,7 +767,7 @@ pub fn withheld_all(
     let Some(record) = state.standbys.get(&change.app) else {
         return reasons;
     };
-    if record.held_back(&change.from, change.epoch) {
+    if record.held_back() {
         reasons.push(Withheld::HeldBack);
     }
     // Settled, or re-seeding only because a cancelled move handed the
@@ -711,8 +783,7 @@ pub fn withheld_all(
     }
     let age_ms = home_heard_unix_ms.saturating_sub(whole.cut.taken_at_unix_ms);
     let max_loss_ms = standby.max_loss.as_millis();
-    let slack_ms = u64::try_from(FRESHNESS_SLACK.as_millis()).unwrap_or(u64::MAX);
-    if age_ms > max_loss_ms.saturating_add(slack_ms) {
+    if !within_window(whole.cut.taken_at_unix_ms, home_heard_unix_ms, max_loss_ms) {
         reasons.push(Withheld::CopyTooOld {
             age_ms,
             max_loss_ms,
@@ -829,7 +900,7 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
         // longer runs on: failing over onto it would throw away the new
         // one. That's an operator's call (`relish volumes failover`), never
         // the leader's ([`withheld`] says so too).
-        if automatic_only && record.held_back(&home, epoch) {
+        if automatic_only && record.held_back() {
             continue;
         }
         let Some(whole) = usable_for(state, record, &home, epoch) else {

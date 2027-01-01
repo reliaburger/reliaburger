@@ -21,6 +21,24 @@ use crate::moves::fence::{self, Binding, MoveFence};
 use crate::moves::node::{self, MoveOrder, MoveReport, NodeMoves, Observed};
 use crate::moves::types::Replica;
 
+/// The most one stale answer adds to the time a node has been hearing its
+/// council: two polls' worth, so an answer that comes a little late still
+/// counts in full, and a stall counts for next to nothing (#3448).
+const STALE_GAP_CAP: std::time::Duration =
+    crate::cluster::orchestrate::RECONCILE_INTERVAL.saturating_mul(2);
+
+/// Answers in a row that named one council the fence has left.
+#[derive(Debug)]
+struct StaleRun {
+    council: String,
+    /// When the last one arrived, on
+    /// [`boot_clock_ns`](crate::onion::lease::boot_clock_ns).
+    last_ns: u64,
+    /// How long the node has been hearing them: the gaps between them, each
+    /// at most [`STALE_GAP_CAP`].
+    heard: std::time::Duration,
+}
+
 /// The node's fence, and where it lives.
 #[derive(Default)]
 pub struct MoveGuard {
@@ -66,8 +84,8 @@ pub struct MoveGuard {
     tombstones_saved: Option<std::time::Instant>,
     /// The node whose fence problems `relish wtf` hears of, once set.
     node: Option<String>,
-    /// Answers in a row that named a council the fence has left.
-    stale_answers: u32,
+    /// The stale answers since the last one the fence could follow.
+    stale: Option<StaleRun>,
 }
 
 impl MoveGuard {
@@ -123,11 +141,44 @@ impl MoveGuard {
         &self.fence
     }
 
+    /// Count an answer that named `council`, which the fence has left, and
+    /// say how long the node has been hearing that council now. Another
+    /// council starts from nothing.
+    ///
+    /// The clock runs through a suspend, as the writer lease's does, so a
+    /// suspend looks like any other stall and adds one capped gap.
+    fn hear_stale(&mut self, council: &str, now_ns: u64) -> std::time::Duration {
+        let heard = match &self.stale {
+            Some(run) if run.council == council => {
+                let gap = std::time::Duration::from_nanos(now_ns.saturating_sub(run.last_ns));
+                run.heard + gap.min(STALE_GAP_CAP)
+            }
+            _ => std::time::Duration::ZERO,
+        };
+        self.stale = Some(StaleRun {
+            council: council.to_string(),
+            last_ns: now_ns,
+            heard,
+        });
+        heard
+    }
+
     /// Write the fences the assignment's moves ask for, then strip what the
     /// fence no longer lets this node run. An error leaves the assignment
     /// untouched and must stop the pass: the node can't act on a move it
     /// couldn't fence.
     pub async fn admit(&mut self, assignments: &mut NodeAssignments) -> std::io::Result<()> {
+        self.admit_at(assignments, crate::onion::lease::boot_clock_ns())
+            .await
+    }
+
+    /// [`admit`](Self::admit), for an answer that arrived at `now_ns` on
+    /// [`boot_clock_ns`](crate::onion::lease::boot_clock_ns).
+    async fn admit_at(
+        &mut self,
+        assignments: &mut NodeAssignments,
+        now_ns: u64,
+    ) -> std::io::Result<()> {
         let mut next = self.fence.clone();
         let mut binding = if assignments.move_generation.is_empty() {
             Binding::Same
@@ -135,7 +186,7 @@ impl MoveGuard {
             next.bind(&assignments.move_generation)
         };
         if binding == Binding::Stale {
-            self.stale_answers = self.stale_answers.saturating_add(1);
+            let heard = self.hear_stale(&assignments.move_generation, now_ns);
             // An earlier generation of the council the fence follows comes
             // only from a leader whose state lags, however long it lags:
             // following it could start a replica the fence gave up while
@@ -150,30 +201,30 @@ impl MoveGuard {
                     next.generation().unwrap_or("-")
                 )));
             }
-            if self.stale_answers < fence::STALE_REBIND_AFTER {
+            if heard < fence::STALE_REBIND_AFTER {
                 self.record_problem(Some(fence::FenceProblem::StaleCouncil));
                 return Err(std::io::Error::other(format!(
                     "the answer names council {}, which this node's move fence has already left; \
-                     it came from older state, so the node waits for a fresh one ({} of {} in a \
-                     row before it follows that council anyway)",
+                     it came from older state, so the node waits for a fresh one (heard for {} s; \
+                     after {} s it follows that council anyway)",
                     assignments.move_generation,
-                    self.stale_answers,
-                    fence::STALE_REBIND_AFTER
+                    heard.as_secs(),
+                    fence::STALE_REBIND_AFTER.as_secs()
                 )));
             }
             // No lagging answer lasts this long: the cluster runs that
             // council now (#694's two recoveries at one epoch, say).
             crate::diag!(
-                "moves: {} answers in a row named council {}, which this node's move fence had \
-                 left; following it, and dropping the fence's entries",
-                self.stale_answers,
-                assignments.move_generation
+                "moves: the answers have named council {}, which this node's move fence had \
+                 left, for {} s; following it, and dropping the fence's entries",
+                assignments.move_generation,
+                heard.as_secs()
             );
             binding = Binding::Bound {
                 dropped: next.rebind(&assignments.move_generation),
             };
         }
-        self.stale_answers = 0;
+        self.stale = None;
         self.record_problem(None);
         match binding {
             Binding::Stale => {}
@@ -1903,6 +1954,7 @@ mod tests {
             7,
             Some(&uploader),
             std::time::SystemTime::UNIX_EPOCH,
+            &crate::bun::snapshot_scope::SettledScope::Everything,
             &tokio_util::sync::CancellationToken::new(),
         )
         .await;
@@ -3337,9 +3389,9 @@ mod tests {
 
     /// #3099 review F1: answers that keep naming a council the fence left
     /// aren't lagging state. Two recoveries landed on one epoch and the
-    /// node polled the loser first, say. After `STALE_REBIND_AFTER` in a
-    /// row the node follows that council, and `relish wtf` saw the problem
-    /// meanwhile. A later recovery binds at once.
+    /// node polled the loser first, say. After `STALE_REBIND_AFTER` of them, two
+    /// seconds apart, the node follows that council, and `relish wtf` saw the
+    /// problem meanwhile. A later recovery binds at once.
     #[tokio::test]
     async fn answers_that_keep_naming_a_council_the_fence_left_are_followed_in_the_end() {
         let node = "stale-then-recovery-node";
@@ -3352,10 +3404,10 @@ mod tests {
         guard.admit(&mut loser).await.unwrap();
         assert_eq!(guard.fence().retired_at(&web(1)), Some(0));
 
-        for _ in 1..fence::STALE_REBIND_AFTER {
+        for poll in 0..30 {
             let mut again = assigned(vec![0, 1], None);
             again.move_generation = "r:1:w:c".into();
-            assert!(guard.admit(&mut again).await.is_err());
+            assert!(guard.admit_at(&mut again, secs(poll * 2)).await.is_err());
         }
         assert_eq!(
             fence::problem(node).map(|(problem, _)| problem),
@@ -3363,7 +3415,7 @@ mod tests {
         );
         let mut followed = assigned(vec![0, 1], None);
         followed.move_generation = "r:1:w:c".into();
-        guard.admit(&mut followed).await.unwrap();
+        guard.admit_at(&mut followed, secs(60)).await.unwrap();
         assert_eq!(
             followed.apps[0].ordinals,
             vec![0, 1],
@@ -3380,8 +3432,88 @@ mod tests {
         let mut recovered = assigned(vec![0, 1], None);
         recovered.move_generation = "r:2:r:c".into();
         guard.admit(&mut recovered).await.unwrap();
-        assert_eq!(guard.stale_answers, 0);
+        assert!(guard.stale.is_none());
         assert_eq!(fence::problem(node), None);
+    }
+
+    /// Seconds on the node's boot clock, in nanoseconds.
+    fn secs(secs: u64) -> u64 {
+        secs * 1_000_000_000
+    }
+
+    /// A guard bound to council `r:1:l:c` after leaving `r:1:w:c`, whose
+    /// fence has given up web's ordinal 1.
+    async fn bound_after_leaving() -> MoveGuard {
+        let mut guard = MoveGuard::load(None).unwrap();
+        for (council, phase) in [("r:1:w:c", None), ("r:1:l:c", Some(MovePhase::Prepared))] {
+            let mut answer = assigned(vec![0, 1], phase);
+            answer.move_generation = council.into();
+            guard.admit_at(&mut answer, 0).await.unwrap();
+        }
+        assert_eq!(guard.fence().retired_at(&web(1)), Some(0));
+        guard
+    }
+
+    /// Whether `guard` still refuses an answer naming `council` at `at_ns`.
+    async fn refuses(guard: &mut MoveGuard, council: &str, at_ns: u64) -> bool {
+        let mut answer = assigned(vec![0, 1], None);
+        answer.move_generation = council.into();
+        guard.admit_at(&mut answer, at_ns).await.is_err()
+    }
+
+    /// #3448: the minute is time, not a number of answers. A poll that
+    /// catches up after a stall gets 30 of them from one moment of a
+    /// lagging leader.
+    #[tokio::test]
+    async fn a_burst_of_stale_answers_does_not_drop_the_fence() {
+        let mut guard = bound_after_leaving().await;
+        for answer in 0..60 {
+            let at = secs(1) + answer * 33_000_000;
+            assert!(refuses(&mut guard, "r:1:w:c", at).await, "answer {answer}");
+        }
+        assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "kept");
+    }
+
+    /// #3448: a minute in which the node heard nothing (it stalled, or the
+    /// machine slept) says nothing of what the leader would have answered.
+    #[tokio::test]
+    async fn a_stall_between_stale_answers_does_not_count_as_hearing_them() {
+        let mut guard = bound_after_leaving().await;
+        assert!(refuses(&mut guard, "r:1:w:c", secs(1)).await);
+        for answer in 0..60 {
+            let at = secs(61) + answer * 33_000_000;
+            assert!(refuses(&mut guard, "r:1:w:c", at).await, "answer {answer}");
+        }
+        assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "kept");
+    }
+
+    /// #3448: a node whose polls are slow still gets there. Answers ten
+    /// seconds apart count for two polls, four seconds, each.
+    #[tokio::test]
+    async fn stale_answers_far_apart_count_for_two_polls_each() {
+        let mut guard = bound_after_leaving().await;
+        for poll in 0..15 {
+            assert!(refuses(&mut guard, "r:1:w:c", secs(poll * 10)).await);
+        }
+        assert!(!refuses(&mut guard, "r:1:w:c", secs(150)).await);
+        assert_eq!(guard.fence().generation(), Some("r:1:w:c"));
+    }
+
+    /// #3448: each council has to keep being named on its own. Two lagging
+    /// leaders answering in turn are no evidence for either.
+    #[tokio::test]
+    async fn two_councils_named_in_turn_are_never_followed() {
+        let mut guard = bound_after_leaving().await;
+        // Leave a second council, for a third.
+        let mut third = assigned(vec![0, 1], Some(MovePhase::Prepared));
+        third.move_generation = "r:1:t:c".into();
+        guard.admit_at(&mut third, 0).await.unwrap();
+        for poll in 0..90 {
+            let council = ["r:1:w:c", "r:1:l:c"][(poll % 2) as usize];
+            assert!(refuses(&mut guard, council, secs(poll * 2)).await, "{poll}");
+        }
+        assert_eq!(guard.fence().generation(), Some("r:1:t:c"));
+        assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "kept");
     }
 
     /// #3099 review round 2: answers from an earlier state of the same
@@ -3398,10 +3530,11 @@ mod tests {
             let mut bound = assigned(vec![0, 1], Some(MovePhase::Prepared));
             bound.move_generation = "root:2:id:c1".into();
             guard.admit(&mut bound).await.unwrap();
-            for _ in 0..fence::STALE_REBIND_AFTER * 2 {
+            for poll in 0..60 {
                 let mut lagging = assigned(vec![0, 1], None);
                 lagging.move_generation = older.into();
-                assert!(guard.admit(&mut lagging).await.is_err(), "{older}");
+                let refused = guard.admit_at(&mut lagging, secs(poll * 2)).await;
+                assert!(refused.is_err(), "{older}");
             }
             assert_eq!(guard.fence().generation(), Some("root:2:id:c1"));
             assert_eq!(guard.fence().retired_at(&web(1)), Some(0), "{older}");

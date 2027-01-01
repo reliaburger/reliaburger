@@ -38,8 +38,9 @@ pub const MIN_LINE_BYTES_MAX: usize = 64;
 /// quoting one (`event_message`), a health check's answer (`probe_body`), a
 /// release's notes (`release_metadata`), a GitHub issue (`github_issue`), a
 /// lease's purpose (`lease_purpose`), a proposal's reason
-/// (`proposal_reason`), a fault's `--reason` (`fault_reason`) or an archive
-/// manifest (`archive_manifest`).
+/// (`proposal_reason`), a fault's `--reason` (`fault_reason`), an archive
+/// manifest (`archive_manifest`) or an image build's output
+/// (`build_output`).
 // A closed list, like the error codes: a new source of outside text is a
 // deliberate change to the contract. The variants have `//` comments, not
 // `///`: doc comments on them would make the schema a `oneOf` with a
@@ -66,6 +67,8 @@ pub enum Origin {
     // A volume archive manifest, or a key, read from an object store
     // without the master key (#2115).
     ArchiveManifest,
+    // What an image build printed: a Dockerfile's commands, or Buildah.
+    BuildOutput,
 }
 
 // #2829.

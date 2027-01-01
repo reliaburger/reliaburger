@@ -726,6 +726,12 @@ impl CouncilNode {
         self.state_machine.api_token_updates()
     }
 
+    /// Watch for app specs this node's replica applies (#3374): the number
+    /// changes with each one.
+    pub fn app_spec_updates(&self) -> watch::Receiver<u64> {
+        self.state_machine.app_spec_updates()
+    }
+
     /// Observe the ACME state this node's replica has applied (#1667): the
     /// challenges its ingress answers and the certificates it serves.
     pub fn acme_updates(&self) -> watch::Receiver<std::sync::Arc<crate::wrapper::acme::AcmeState>> {

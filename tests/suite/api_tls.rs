@@ -279,6 +279,7 @@ async fn consumer_reconciler_retries_lost_receipts_after_tls_leader_change() {
             raft_metrics_rx: None,
             council: None,
             snapshot_rx,
+            report_wake: Default::default(),
             wrapping_ikm: None,
             partition_blocklists: Default::default(),
             crl_handle: Default::default(),
@@ -374,6 +375,7 @@ async fn consumer_reconciler_retries_lost_receipts_after_tls_leader_change() {
         http,
         Some(root.path().join("placements")),
         reliaburger::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+        None,
     );
     // A hang guard under nextest's 60 s kill, not a verdict: mTLS, journal
     // retries and the leader switch are slow on a busy host (#2955).

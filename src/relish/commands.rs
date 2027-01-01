@@ -15,6 +15,7 @@ use super::output::{OutputFormat, format_output, print_output};
 use super::plan::generate_plan;
 
 use crate::bun::agent::CouncilStatus;
+use crate::bun::api::build_platforms::PlatformChoice;
 
 /// Parse, validate, and deploy a config file.
 ///
@@ -93,7 +94,7 @@ pub async fn rerun_jobs(
 /// The last line of `relish apply`. A single node starts the instances
 /// before it answers and names them; a cluster commits the apps and lets
 /// the scheduler place them, so there are no instances to name yet.
-fn apply_summary(created: usize, instances: &[String]) -> String {
+pub(crate) fn apply_summary(created: usize, instances: &[String]) -> String {
     if instances.is_empty() {
         format!(
             "applied {created} app(s); the scheduler places them now (watch with `relish apps`)"
@@ -125,6 +126,32 @@ pub(crate) fn plan_policies(
     }
 }
 
+/// What applying `config` would change, for `--dry-run`.
+///
+/// Diffs against the live agent's current state when one answers, so
+/// updates and unchanged resources render as such instead of every
+/// resource claiming to be a create. No agent → the all-create plan.
+pub(crate) async fn live_plan(
+    config: &Config,
+    client: &BunClient,
+) -> Result<super::plan::ApplyPlan, RelishError> {
+    let (current, committed_policies) = match client.health().await {
+        Ok(()) => (
+            Some(client.current_resources().await?),
+            // A standalone node has no council and so no policies.
+            client
+                .policies()
+                .await
+                .map(|listing| listing.policies)
+                .unwrap_or_default(),
+        ),
+        Err(_) => (None, Default::default()),
+    };
+    let mut plan = generate_plan(config, current.as_deref());
+    plan.policy = plan_policies(&committed_policies, config);
+    Ok(plan)
+}
+
 async fn apply_with_client(
     source: &super::manifest::ManifestSource,
     output: OutputFormat,
@@ -134,23 +161,7 @@ async fn apply_with_client(
     let config = load_manifest(source).await?;
 
     if dry_run {
-        // Diff against the live agent's current state when one answers, so
-        // updates and unchanged resources render as such instead of every
-        // resource claiming to be a create. No agent → the all-create plan.
-        let (current, committed_policies) = match client.health().await {
-            Ok(()) => (
-                Some(client.current_resources().await?),
-                // A standalone node has no council and so no policies.
-                client
-                    .policies()
-                    .await
-                    .map(|listing| listing.policies)
-                    .unwrap_or_default(),
-            ),
-            Err(_) => (None, Default::default()),
-        };
-        let mut plan = generate_plan(&config, current.as_deref());
-        plan.policy = plan_policies(&committed_policies, &config);
+        let plan = live_plan(&config, client).await?;
         let formatted = format_output(&plan, output)?;
         println!("{formatted}");
         // Human-only trailer: appending it to --output json|yaml would
@@ -1786,6 +1797,9 @@ pub async fn decommission_node(
                 "retired node {} (operator: {}); resolved {released} placement and {registry_released} registry obligations",
                 retirement.node_id, retirement.retired_by
             );
+            for lost in retirement.lost_copies() {
+                println!("{lost}");
+            }
             println!("return requires fresh state and enrolment under a new node identity");
         }
         OutputFormat::Json => println!(
@@ -2857,7 +2871,8 @@ fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> Strin
             format!(
                 "rollout {} waits on {node}, which is out of the cluster (step granted {}): \
                  bring it back, or `relish decommission-node {node} --workloads-stopped \
-                 --reason <why>` so its replicas move and the step ends\n",
+                 --reason <why>` so its replicas move and the step ends (an app with a \
+                 [standby] starts empty then: see what `relish wtf` says first)\n",
                 wait.rollout,
                 rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
             )
@@ -3558,7 +3573,21 @@ fn render_gitops_status(status: &crate::lettuce::types::GitOpsStatus) -> String 
 
     let mut out = String::new();
     let Some(config) = &status.config else {
-        out.push_str("GitOps is off for this cluster\n");
+        // A node that compared its own `[gitops]` with the cluster's found
+        // a cluster configuration: the answer left it out, as it does for
+        // a token scoped to some apps or namespaces.
+        let hidden = matches!(
+            status.local,
+            LocalConfigCheck::NoLocalConfig
+                | LocalConfigCheck::Matches
+                | LocalConfigCheck::Differs { .. }
+                | LocalConfigCheck::Unreadable { .. }
+        );
+        if !hidden {
+            out.push_str("GitOps is off for this cluster\n");
+            return out;
+        }
+        out.push_str("GitOps is on; its configuration is not visible to a scoped token\n");
         return out;
     };
     let _ = writeln!(out, "repository:   {}", config.repo);
@@ -3633,23 +3662,32 @@ fn render_acme_status(status: &crate::wrapper::acme::status::AcmeStatus, now_uni
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let Some(settings) = &status.settings else {
-        out.push_str(
-            "ACME is not set up: set [ingress] acme_contact on a council node, or run \
-             `relish acme --set <file>`\n",
-        );
-        return out;
-    };
-    let _ = writeln!(out, "directory:  {}", settings.directory);
-    let _ = writeln!(out, "contact:    {}", settings.contact);
-    if settings.extra_roots {
-        let _ = writeln!(out, "roots:      the public roots and acme_ca_root");
+    match &status.settings {
+        Some(settings) => {
+            let _ = writeln!(out, "directory:  {}", settings.directory);
+            let _ = writeln!(out, "contact:    {}", settings.contact);
+            if settings.extra_roots {
+                let _ = writeln!(out, "roots:      the public roots and acme_ca_root");
+            }
+            let _ = writeln!(
+                out,
+                "account:    {}",
+                status.account_url.as_deref().unwrap_or("none yet")
+            );
+        }
+        // Hosts without settings: the answer to a token scoped to some
+        // apps or namespaces, which leaves the account out.
+        None if !status.hosts.is_empty() => {
+            out.push_str("settings:   not visible to a scoped token\n");
+        }
+        None => {
+            out.push_str(
+                "ACME is not set up: set [ingress] acme_contact on a council node, or run \
+                 `relish acme --set <file>`\n",
+            );
+            return out;
+        }
     }
-    let _ = writeln!(
-        out,
-        "account:    {}",
-        status.account_url.as_deref().unwrap_or("none yet")
-    );
     if let Some(failing) = &status.account_failing {
         let _ = writeln!(
             out,
@@ -4252,12 +4290,8 @@ pub async fn wait_for_build(
                 return Ok(status["image"].as_str().unwrap_or("?").to_string());
             }
             Some("failed") => {
-                return Err(RelishError::ApiError {
-                    status: 0,
-                    body: format!(
-                        "build failed: {}",
-                        status["reason"].as_str().unwrap_or("unknown")
-                    ),
+                return Err(RelishError::BuildFailed {
+                    reason: status["reason"].as_str().unwrap_or("unknown").to_string(),
                 });
             }
             other => last_state = other.unwrap_or("unknown").to_string(),
@@ -4314,10 +4348,14 @@ pub async fn wait_for_batch(
     }
 }
 
-/// What `relish build` prints about a job before submitting it: where the
-/// image goes and the Buildah command the node runs.
-fn build_plan_lines(job: &crate::pickle::build::BuildahJob) -> Vec<String> {
+/// What `relish build` prints about an accepted build: the platforms and why
+/// those, where the image goes and the Buildah command the node runs.
+fn build_plan_lines(
+    platforms: &PlatformChoice,
+    job: &crate::pickle::build::BuildahJob,
+) -> Vec<String> {
     vec![
+        format!("  building {platforms}"),
         format!(
             "  destination: pickle://{}:{}",
             job.destination.name, job.destination.tag
@@ -4325,6 +4363,10 @@ fn build_plan_lines(job: &crate::pickle::build::BuildahJob) -> Vec<String> {
         format!("  build:  {}", job.build_cmd.join(" ")),
     ]
 }
+
+/// How long a build is waited for when `relish build --timeout` isn't given.
+/// The server gives up after 900 s; the margin covers queueing.
+pub const BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(960);
 
 /// Build OCI images and push to Pickle.
 ///
@@ -4339,61 +4381,151 @@ pub async fn build(
     timeout_secs: u64,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
-    use super::output::progress;
-    use crate::config::Config;
-    use crate::pickle::build::{cli_context_upload_url, digest_of, execute_build, tar_context};
-
     let config = Config::from_file(path)?;
     let mut report = BuildReport { images: Vec::new() };
     if config.build.is_empty() {
         eprintln!("no [build.*] sections found in {}", path.display());
-        if output != OutputFormat::Human {
-            print_output(&report, output)?;
+    } else {
+        let run = BuildRun {
+            client: &BunClient::default_local(),
+            builds: &config.build,
+            directory: path.parent().unwrap_or(Path::new(".")),
+            registry_port,
+            timeout: std::time::Duration::from_secs(timeout_secs),
+        };
+        run.build_all(&mut report, |line| super::output::progress(output, line))
+            .await?;
+    }
+    if output != OutputFormat::Human {
+        print_output(&report, output)?;
+    }
+    Ok(())
+}
+
+/// The `[build.*]` sections of one manifest, and where to build them.
+/// `relish build` and `relish apply --build` share it; it prints nothing.
+pub(crate) struct BuildRun<'a> {
+    pub client: &'a BunClient,
+    pub builds: &'a std::collections::BTreeMap<String, crate::config::build::BuildSpec>,
+    /// The manifest's directory, which a relative `context` starts from.
+    pub directory: &'a Path,
+    /// The registry's port on this host, when it isn't the context's own.
+    pub registry_port: Option<u16>,
+    /// How long each build may take.
+    pub timeout: std::time::Duration,
+}
+
+/// Where `spec`'s build context is for a manifest in `directory`.
+pub(crate) fn context_path(directory: &Path, spec: &crate::config::build::BuildSpec) -> PathBuf {
+    // Joining an absolute path replaces the directory.
+    directory.join(&spec.context)
+}
+
+/// Check a build section of a manifest in `directory` on this machine: its
+/// spec, its context and its Dockerfile. The node never sees the last two.
+pub(crate) fn check_section(
+    directory: &Path,
+    spec: &crate::config::build::BuildSpec,
+) -> Result<(), crate::pickle::build::BuildError> {
+    crate::pickle::build::validate_build(spec)?;
+    crate::pickle::build::check_context(&context_path(directory, spec), &spec.dockerfile)
+}
+
+impl BuildRun<'_> {
+    /// Check every section on this machine, then build each in turn and stop
+    /// at the first that fails. Each image goes into `report` as it's pushed,
+    /// so after an error the report holds the ones that made it. `narrate`
+    /// hears each step.
+    pub async fn build_all(
+        &self,
+        report: &mut BuildReport,
+        mut narrate: impl FnMut(&str),
+    ) -> Result<(), RelishError> {
+        for (name, spec) in self.builds {
+            check_section(self.directory, spec).map_err(|error| RelishError::InvalidArgument {
+                argument: format!("[build.{name}]"),
+                reason: error.to_string(),
+            })?;
         }
-        return Ok(());
+        for (name, spec) in self.builds {
+            narrate(&format!("Building {name}..."));
+            let image = self.build_one(name, spec, &mut narrate).await?;
+            report.images.push(image);
+        }
+        Ok(())
     }
 
-    let client = BunClient::default_local();
+    async fn build_one(
+        &self,
+        name: &str,
+        spec: &crate::config::build::BuildSpec,
+        narrate: &mut impl FnMut(&str),
+    ) -> Result<BuiltImage, RelishError> {
+        use crate::pickle::build::{digest_of, execute_build, tar_context};
 
-    for (name, spec) in &config.build {
-        progress(output, format_args!("Building {name}..."));
-
-        // Tar the context
-        let context_path = if spec.context.is_relative() {
-            path.parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join(&spec.context)
-        } else {
-            spec.context.clone()
-        };
+        let context_path = context_path(self.directory, spec);
         let tar_bytes = tar_context(&context_path).map_err(|e| RelishError::ApiError {
             status: 0,
             body: format!("failed to tar context: {e}"),
         })?;
         let digest = digest_of(&tar_bytes);
-        progress(
-            output,
-            format_args!(
-                "  context: {} ({} bytes, {digest})",
-                context_path.display(),
-                tar_bytes.len()
-            ),
-        );
+        narrate(&format!(
+            "  context: {} ({} bytes, {digest})",
+            context_path.display(),
+            tar_bytes.len()
+        ));
+        self.upload_context(&digest, tar_bytes).await?;
+        narrate("  context uploaded to Pickle");
 
-        // Upload context blob to the Pickle registry (X1: this used to
-        // target the Bun API port, which has no /v2 routes). Route through the
-        // authenticated client (M21): a bare client carried no bearer/CA, so it
-        // 401'd or failed TLS against a secured registry.
-        // O2: address the registry the way it actually serves. Hardcoding
-        // `http://` failed outright against a TLS registry, and where it
-        // worked it pushed the context — the caller's source tree — in clear.
-        let upload_url = cli_context_upload_url(
-            client.scheme(),
-            registry_port,
-            client.declared_registry(),
-            &digest,
+        // Submit and poll: builds run async on the builder node —
+        // minutes-long buildah runs must not hold an HTTP request open.
+        // The wait is bounded (JOB6): a stuck build ends with a
+        // non-zero exit and the last known state, not an infinite loop.
+        let accepted = self.client.submit_build(name, &digest, spec).await?;
+        let (build_id, platforms) = (accepted.build_id, accepted.platforms);
+
+        // The job the node runs, for display: the agent derives it with its
+        // own registry port, which a host forward doesn't change.
+        let mut submitted = spec.clone();
+        submitted.platform.clone_from(&platforms.platforms);
+        let job = execute_build(&submitted, &digest, None).map_err(|e| RelishError::ApiError {
+            status: 0,
+            body: format!("build preparation failed: {e}"),
+        })?;
+        for line in build_plan_lines(&platforms, &job) {
+            narrate(&line);
+        }
+        narrate(&format!(
+            "  build {build_id} accepted; waiting (up to {}s)...",
+            self.timeout.as_secs()
+        ));
+        let image = wait_for_build(self.client, build_id, self.timeout).await?;
+        narrate(&format!("  built and pushed {image}"));
+        Ok(BuiltImage {
+            name: name.to_string(),
+            context_digest: digest,
+            build_id,
+            image,
+            platforms,
+        })
+    }
+
+    /// Upload a context blob to the Pickle registry (X1: this used to
+    /// target the Bun API port, which has no /v2 routes). Route through the
+    /// authenticated client (M21): a bare client carried no bearer/CA, so it
+    /// 401'd or failed TLS against a secured registry.
+    /// O2: address the registry the way it actually serves. Hardcoding
+    /// `http://` failed outright against a TLS registry, and where it
+    /// worked it pushed the context — the caller's source tree — in clear.
+    async fn upload_context(&self, digest: &str, tar_bytes: Vec<u8>) -> Result<(), RelishError> {
+        let upload_url = crate::pickle::build::cli_context_upload_url(
+            self.client.scheme(),
+            self.registry_port,
+            self.client.declared_registry(),
+            digest,
         );
-        let resp = client
+        let resp = self
+            .client
             .http()?
             .post(&upload_url)
             .body(tar_bytes)
@@ -4403,55 +4535,16 @@ pub async fn build(
                 status: 0,
                 body: format!("failed to upload context: {e}"),
             })?;
-        let upload_status = resp.status();
-        if !upload_status.is_success() {
+        let status = resp.status();
+        if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(RelishError::ApiError {
-                status: upload_status.as_u16(),
+                status: status.as_u16(),
                 body: format!("context upload failed: {body}"),
             });
         }
-        progress(output, "  context uploaded to Pickle");
-
-        // Prepare the build job (for display; the agent re-derives it with
-        // its own registry port, which a host forward doesn't change).
-        let job = execute_build(spec, &digest, None).map_err(|e| RelishError::ApiError {
-            status: 0,
-            body: format!("build preparation failed: {e}"),
-        })?;
-
-        for line in build_plan_lines(&job) {
-            progress(output, line);
-        }
-
-        // Submit and poll: builds run async on the builder node —
-        // minutes-long buildah runs must not hold an HTTP request open.
-        // The wait is bounded (JOB6): a stuck build ends with a
-        // non-zero exit and the last known state, not an infinite loop.
-        let build_id = client.submit_build(name, &digest, spec).await?;
-        progress(
-            output,
-            format_args!("  build {build_id} accepted; waiting (up to {timeout_secs}s)..."),
-        );
-        let image = wait_for_build(
-            &client,
-            build_id,
-            std::time::Duration::from_secs(timeout_secs),
-        )
-        .await?;
-        progress(output, format_args!("  built and pushed {image}"));
-        report.images.push(BuiltImage {
-            name: name.clone(),
-            context_digest: digest,
-            build_id,
-            image,
-        });
+        Ok(())
     }
-
-    if output != OutputFormat::Human {
-        print_output(&report, output)?;
-    }
-    Ok(())
 }
 
 /// What `relish build -o json` built.
@@ -4461,15 +4554,19 @@ pub struct BuildReport {
 }
 
 /// One `[build.*]` section that built and pushed.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 pub struct BuiltImage {
     /// The `[build.NAME]` section.
     pub name: String,
     /// The uploaded context's digest.
     pub context_digest: String,
+    /// The build's id.
     pub build_id: u64,
     /// The image reference it pushed.
     pub image: String,
+    /// The platforms it was built for, and why those.
+    #[serde(flatten)]
+    pub platforms: PlatformChoice,
 }
 
 impl std::fmt::Display for BuildReport {
@@ -6281,19 +6378,24 @@ pub async fn snapshot_list_from(
 /// is no volume of the app's (a tombstone an older build uploaded, or a
 /// volume the app no longer declares, #3350): it's ignored, and naming one
 /// is refused. A named manifest that can't be read fails with the reader's
-/// code.
+/// code. With none named, an archive a node took after it had handed the
+/// app on (by `history`, #3367) is never chosen: it holds a copy nobody
+/// writes to any more. If the history doesn't lead to the app's present
+/// home, the choice is refused. Naming an archive is the operator's call,
+/// and is allowed.
 pub fn choose_archives(
     listed: Vec<crate::grill::archive::ListedArchive>,
     named: &[String],
     declared: &[String],
-) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
+    history: &AppHistory,
+) -> Result<ChosenArchives, RelishError> {
     if declared.is_empty() {
         return Err(RelishError::SnapshotRestore(
             "the app declares no managed volume, so there's nothing to restore".to_string(),
         ));
     }
     if named.is_empty() {
-        return newest_whole_snapshot(listed, declared);
+        return newest_whole_snapshot(listed, declared, history);
     }
     let mut chosen: Vec<crate::moves::RestoreChoice> = Vec::new();
     let mut listed = listed;
@@ -6342,35 +6444,72 @@ pub fn choose_archives(
             manifest: archive.manifest_key,
         });
     }
-    Ok(chosen)
+    Ok(ChosenArchives {
+        archives: chosen,
+        skipped: Vec::new(),
+    })
 }
 
 /// The newest snapshot with a readable archive for every volume in
 /// `declared`, so the volumes come back from one moment (#3265 review). A
 /// snapshot is one node's name for one sweep: every volume's archive from
 /// that node under that name. `listed` is newest first; archives of any
-/// other volume are left out (#3350).
+/// other volume are left out (#3350), and so are archives a node took after
+/// it had handed the app on (#3367); the skipped ones newer than the choice
+/// come back with it, so the operator hears of them.
 fn newest_whole_snapshot(
     listed: Vec<crate::grill::archive::ListedArchive>,
     declared: &[String],
-) -> Result<Vec<crate::moves::RestoreChoice>, RelishError> {
-    let readable: Vec<_> = listed
-        .into_iter()
-        .filter_map(|archive| archive.manifest.ok().map(|m| (archive.manifest_key, m)))
-        .filter(|(_, manifest)| declared.contains(&manifest.volume_path))
-        .collect();
+    history: &AppHistory,
+) -> Result<ChosenArchives, RelishError> {
+    let mut readable = Vec::new();
+    let mut skipped = Vec::new();
+    for archive in listed {
+        let Ok(manifest) = archive.manifest else {
+            continue;
+        };
+        if !declared.contains(&manifest.volume_path) {
+            continue;
+        }
+        match handed_on_before(&history.handovers, &manifest) {
+            Some(left) => skipped.push(SkippedArchive {
+                manifest: archive.manifest_key,
+                node: manifest.node,
+                taken_at: manifest.created_at,
+                left: left.clone(),
+            }),
+            None => readable.push((archive.manifest_key, manifest)),
+        }
+    }
     let mut volumes: Vec<&str> = declared.iter().map(String::as_str).collect();
     volumes.sort_unstable();
     volumes.dedup();
-    if readable.is_empty() {
+    if readable.is_empty() && skipped.is_empty() {
         return Err(RelishError::SnapshotRestore(format!(
             "the store holds no readable archive of the app's volumes ({}); `relish snapshot \
              list --from` says why",
             volumes.join(", ")
         )));
     }
+    if let Some(gap) = history.gap() {
+        return Err(RelishError::SnapshotRestore(format!(
+            "the cluster's records don't say which archive holds the app's newest data: {gap}; \
+             name one archive per volume with --archive (`relish snapshot list --from` lists \
+             them){}",
+            skipped_lines(&skipped)
+        )));
+    }
+    if readable.is_empty() {
+        return Err(RelishError::SnapshotRestore(format!(
+            "every readable archive of the app's volumes ({}) was taken by a node after the \
+             app had moved off it; name one with --archive if you mean to restore it{}",
+            volumes.join(", "),
+            skipped_lines(&skipped)
+        )));
+    }
     let mut tried: Vec<(&str, &str)> = Vec::new();
     for (_, newest) in &readable {
+        let taken_at = newest.created_at;
         let snapshot = (newest.node.as_str(), newest.snapshot.as_str());
         if tried.contains(&snapshot) {
             continue;
@@ -6389,14 +6528,228 @@ fn newest_whole_snapshot(
             }
         }
         if chosen.len() == volumes.len() {
-            return Ok(chosen);
+            skipped.retain(|archive| archive.taken_at > taken_at);
+            return Ok(ChosenArchives {
+                archives: chosen,
+                skipped,
+            });
         }
     }
     Err(RelishError::SnapshotRestore(format!(
         "no snapshot in the store has a readable archive for every volume ({}); name one \
-         archive per volume with --archive",
-        volumes.join(", ")
+         archive per volume with --archive{}",
+        volumes.join(", "),
+        skipped_lines(&skipped)
     )))
+}
+
+/// The archives a restore or a rehearsal takes, and the ones it passed over
+/// to take them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChosenArchives {
+    /// One archive per volume.
+    pub archives: Vec<crate::moves::RestoreChoice>,
+    /// The archives newer than those that were skipped as stale, newest
+    /// first (#3367).
+    pub skipped: Vec<SkippedArchive>,
+}
+
+impl ChosenArchives {
+    /// Say on stderr which newer archives were skipped, and why.
+    pub fn report_skipped(&self) {
+        if !self.skipped.is_empty() {
+            eprintln!(
+                "relish: a newer archive isn't the app's own data and was skipped; name it with \
+                 --archive if you want it{}",
+                skipped_lines(&self.skipped)
+            );
+        }
+    }
+}
+
+/// An archive its node took after it had handed the app on (#3367).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedArchive {
+    /// The manifest's key, which `--archive` takes.
+    pub manifest: String,
+    /// The node that took it.
+    pub node: String,
+    /// When, on that node's clock.
+    pub taken_at: std::time::SystemTime,
+    /// The handover that took the app off that node.
+    pub left: Handover,
+}
+
+impl std::fmt::Display for SkippedArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let taken = self
+            .taken_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let node = cleaned(&from_bucket(&self.node));
+        write!(
+            f,
+            "{}: {node} took it at {}, after the app had moved from {node} to {} at {}",
+            cleaned(&from_bucket(&self.manifest)),
+            utc_seconds(taken.as_secs()),
+            self.left.to,
+            utc_seconds(self.left.at_unix_ms / 1000),
+        )
+    }
+}
+
+/// A time to the second, as `relish snapshot list --from` prints it.
+fn utc_seconds(unix_seconds: u64) -> String {
+    rfc3339(unix_seconds).unwrap_or_else(|| unix_seconds.to_string())
+}
+
+/// How many skipped archives a message lists; a store keeps every archive
+/// ever uploaded, and a home cut off for a day can add hundreds.
+const SKIPPED_ARCHIVES_LISTED: usize = 10;
+
+/// The newest of `skipped`, one per line, to end a message with; empty when
+/// nothing was skipped.
+fn skipped_lines(skipped: &[SkippedArchive]) -> String {
+    let mut lines: String = skipped
+        .iter()
+        .take(SKIPPED_ARCHIVES_LISTED)
+        .map(|archive| format!("\n  skipped {archive}"))
+        .collect();
+    if skipped.len() > SKIPPED_ARCHIVES_LISTED {
+        lines.push_str(&format!(
+            "\n  and {} older ones",
+            skipped.len() - SKIPPED_ARCHIVES_LISTED
+        ));
+    }
+    lines
+}
+
+/// Where an app has been, as far as the cluster has it on record (#3367).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppHistory {
+    /// Its moves, failovers and restores past activation.
+    pub handovers: Vec<Handover>,
+    /// The nodes that hold its managed volumes now, or for a stopped app,
+    /// where it last ran.
+    pub homes: Vec<String>,
+}
+
+impl AppHistory {
+    /// How the handovers fail to lead to the app's present homes, if they
+    /// do. Not every change of node is a move: the scheduler places a
+    /// volume app afresh once its home is decommissioned, or stops matching
+    /// the app's required labels. After that the handovers don't say whose
+    /// archive is stale, and the last one may name the present home as a
+    /// node the app left.
+    fn gap(&self) -> Option<String> {
+        let latest = self.handovers.iter().max_by_key(|h| h.at_unix_ms)?;
+        let homes = match self.homes.as_slice() {
+            [] => "no node holds its volumes now".to_string(),
+            homes => format!("its home is {} now", homes.join(", ")),
+        };
+        let left_a_home = self.homes.iter().any(|home| {
+            self.handovers
+                .iter()
+                .filter(|h| h.involves(home))
+                .max_by_key(|h| h.at_unix_ms)
+                .is_some_and(|h| h.took_it_off(home))
+        });
+        (left_a_home || !self.homes.contains(&latest.to)).then(|| {
+            format!(
+                "its last move on record went to {} at {}, but {homes}",
+                latest.to,
+                utc_seconds(latest.at_unix_ms / 1000)
+            )
+        })
+    }
+}
+
+/// Read `namespace/app`'s history from the leader, through whichever node
+/// `client` talks to.
+pub async fn app_history(
+    client: &BunClient,
+    app: &str,
+    namespace: &str,
+) -> Result<AppHistory, RelishError> {
+    let handovers = handovers_of(&client.moves().await?.moves, namespace, app);
+    let homes = client
+        .desired_apps()
+        .await?
+        .into_iter()
+        .find(|row| row.namespace == namespace && row.app == app)
+        .map(|row| row.volume_homes)
+        .unwrap_or_default();
+    Ok(AppHistory { handovers, homes })
+}
+
+/// One handover of an app between nodes, as the council recorded it: a
+/// move, a failover or a restore that got past activation (#3367).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handover {
+    /// The node the app left.
+    pub from: String,
+    /// The node it went to.
+    pub to: String,
+    /// When it was asked for, on the leader's clock, in milliseconds since
+    /// the Unix epoch: the failover's decision, or the request of a move or
+    /// a restore. The record doesn't keep the time of activation, so the
+    /// old home counts as left, and the new one as current, from the
+    /// request.
+    pub at_unix_ms: u64,
+}
+
+impl Handover {
+    fn involves(&self, node: &str) -> bool {
+        self.from == node || self.to == node
+    }
+
+    /// Whether it left `node` without the app. (A restore in place goes
+    /// from a node to itself.)
+    fn took_it_off(&self, node: &str) -> bool {
+        self.from == node && self.to != node
+    }
+}
+
+/// `namespace/app`'s handovers among the moves the cluster keeps.
+pub fn handovers_of(
+    moves: &[crate::moves::MoveRecord],
+    namespace: &str,
+    app: &str,
+) -> Vec<Handover> {
+    moves
+        .iter()
+        .filter(|record| {
+            record.replica.app.namespace == namespace
+                && record.replica.app.name == app
+                && record.phase.past_activation()
+        })
+        .map(|record| Handover {
+            from: record.source.0.clone(),
+            to: record.target.0.clone(),
+            at_unix_ms: record.requested_at_unix_ms,
+        })
+        .collect()
+}
+
+/// The handover that took the app off the node that took `manifest`'s
+/// snapshot, if it had by then: the last one before the snapshot that
+/// involves the node. `None` for a node that never handed the app on, or
+/// got it back: its snapshot is of the app's current data.
+fn handed_on_before<'a>(
+    handovers: &'a [Handover],
+    manifest: &crate::grill::archive::manifest::ArchiveManifest,
+) -> Option<&'a Handover> {
+    let taken_ms = manifest
+        .created_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|taken| u64::try_from(taken.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    handovers
+        .iter()
+        .filter(|handover| handover.at_unix_ms <= taken_ms)
+        .filter(|handover| handover.involves(&manifest.node))
+        .max_by_key(|handover| handover.at_unix_ms)
+        .filter(|last| last.took_it_off(&manifest.node))
 }
 
 /// The archive key a listed manifest names, so `--archive` takes either.
@@ -6493,11 +6846,19 @@ pub async fn restore_from_store(
         .map_err(|e| RelishError::SnapshotRestore(format!("{}: {e}", e.code())))?;
     require_a_readable_archive(&listed)?;
     let declared = declared_volumes(client, request.app, request.namespace).await?;
+    // Naming the archives is the operator's word for which data they want.
+    let history = if request.archives.is_empty() {
+        app_history(client, request.app, request.namespace).await?
+    } else {
+        AppHistory::default()
+    };
+    let chosen = choose_archives(listed, request.archives, &declared, &history)?;
+    chosen.report_skipped();
     let command = crate::moves::RestoreCommand {
         app: request.app.to_string(),
         namespace: request.namespace.to_string(),
         from: request.from.to_string(),
-        archives: choose_archives(listed, request.archives, &declared)?,
+        archives: chosen.archives,
         to: request.to.map(str::to_string),
         node_is_off: request.node_is_off.map(str::to_string),
     };
@@ -6647,14 +7008,24 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
+            &super::AppHistory::default(),
         )
         .unwrap();
         let picked: Vec<_> = chosen
+            .archives
             .iter()
             .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
             .collect();
         assert_eq!(picked, [("/data", "m2"), ("/logs", "m3")]);
-        assert!(super::choose_archives(Vec::new(), &[], &declared(&["/data"])).is_err());
+        assert!(
+            super::choose_archives(
+                Vec::new(),
+                &[],
+                &declared(&["/data"]),
+                &super::AppHistory::default()
+            )
+            .is_err()
+        );
         let torn = super::choose_archives(
             vec![
                 taken("m1", "/data", "a", "300"),
@@ -6662,6 +7033,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6676,13 +7048,15 @@ mod tests {
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m3".into()],
             &declared(&["/data"]),
+            &super::AppHistory::default(),
         )
         .unwrap();
-        assert_eq!(chosen[0].manifest, "m3");
+        assert_eq!(chosen.archives[0].manifest, "m3");
         let missing = super::choose_archives(
             vec![listed("m1", "/data")],
             &["nope".into()],
             &declared(&["/data"]),
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6691,6 +7065,7 @@ mod tests {
             vec![listed("m1", "/data"), listed("m3", "/data")],
             &["m1".into(), "m3".into()],
             &declared(&["/data"]),
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6702,9 +7077,14 @@ mod tests {
                 problem: crate::grill::archive::ManifestProblem::BeforeSealing,
             }),
         };
-        let error = super::choose_archives(vec![unreadable], &["m9".into()], &declared(&["/data"]))
-            .unwrap_err()
-            .to_string();
+        let error = super::choose_archives(
+            vec![unreadable],
+            &["m9".into()],
+            &declared(&["/data"]),
+            &super::AppHistory::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("manifest_unreadable"), "{error}");
     }
 
@@ -6762,9 +7142,11 @@ mod tests {
             ],
             &[],
             &declared(&["/data"]),
+            &super::AppHistory::default(),
         )
         .unwrap();
         let picked: Vec<_> = chosen
+            .archives
             .iter()
             .map(|choice| (choice.volume.as_str(), choice.manifest.as_str()))
             .collect();
@@ -6779,6 +7161,7 @@ mod tests {
             ],
             &["t1".into()],
             &declared(&["/data"]),
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6793,6 +7176,7 @@ mod tests {
             ],
             &[],
             &declared(&["/data", "/logs"]),
+            &super::AppHistory::default(),
         )
         .unwrap_err()
         .to_string();
@@ -6802,10 +7186,315 @@ mod tests {
                 && !missing.contains("tombstone"),
             "{missing}"
         );
-        let none = super::choose_archives(vec![taken("m2", "/data", "a", "1")], &[], &[])
+        let none = super::choose_archives(
+            vec![taken("m2", "/data", "a", "1")],
+            &[],
+            &[],
+            &super::AppHistory::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(none.contains("declares no managed volume"), "{none}");
+    }
+
+    /// A snapshot `node` took at `secs` past the epoch, of `/data`.
+    fn taken_at(key: &str, node: &str, secs: u64) -> crate::grill::archive::ListedArchive {
+        let mut archive = taken(key, "/data", node, &secs.to_string());
+        if let Ok(manifest) = archive.manifest.as_mut() {
+            manifest.created_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        }
+        archive
+    }
+
+    fn handover(from: &str, to: &str, secs: u64) -> super::Handover {
+        super::Handover {
+            from: from.into(),
+            to: to.into(),
+            at_unix_ms: secs * 1000,
+        }
+    }
+
+    /// `handovers`, of an app whose home is `home` now.
+    fn history(handovers: &[super::Handover], home: &str) -> super::AppHistory {
+        super::AppHistory {
+            handovers: handovers.to_vec(),
+            homes: vec![home.into()],
+        }
+    }
+
+    fn skipped(chosen: &super::ChosenArchives) -> Vec<&str> {
+        chosen
+            .skipped
+            .iter()
+            .map(|archive| archive.manifest.as_str())
+            .collect()
+    }
+
+    fn picked(chosen: &super::ChosenArchives) -> Vec<&str> {
+        chosen
+            .archives
+            .iter()
+            .map(|choice| choice.manifest.as_str())
+            .collect()
+    }
+
+    /// #3367: a home cut off from the cluster kept snapshotting after the
+    /// leader failed its app over to `b` at 1000 s, and uploaded those
+    /// archives once its link was back. With no `--archive`, a restore
+    /// skips them, even when one is newer than the new home's: `a` took it
+    /// after it had handed the app on.
+    #[test]
+    fn a_restore_skips_a_stale_home_archive_newer_than_the_current_homes() {
+        let failover = history(&[handover("a", "b", 1000)], "b");
+        let data = declared(&["/data"]);
+        let store = || {
+            vec![
+                taken_at("stale", "a", 1100),
+                taken_at("new-home", "b", 1050),
+                taken_at("before", "a", 900),
+            ]
+        };
+        let chosen = super::choose_archives(store(), &[], &data, &failover).unwrap();
+        assert_eq!(picked(&chosen), ["new-home"]);
+        assert_eq!(skipped(&chosen), ["stale"], "the operator hears of it");
+
+        // Before the new home's first snapshot, the newest archive taken
+        // while `a` was the home.
+        let early = vec![taken_at("stale", "a", 1100), taken_at("before", "a", 900)];
+        let chosen = super::choose_archives(early, &[], &data, &failover).unwrap();
+        assert_eq!(picked(&chosen), ["before"]);
+        assert_eq!(skipped(&chosen), ["stale"]);
+
+        // Once the app has moved back to `a`, its archives are current again.
+        let back = history(&[handover("a", "b", 1000), handover("b", "a", 1080)], "a");
+        let chosen = super::choose_archives(store(), &[], &data, &back).unwrap();
+        assert_eq!(picked(&chosen), ["stale"]);
+
+        // With no handover on record, the newest wins, as before.
+        let chosen = super::choose_archives(store(), &[], &data, &history(&[], "b")).unwrap();
+        assert_eq!(picked(&chosen), ["stale"]);
+
+        // Naming the stale archive is the operator's call.
+        let chosen = super::choose_archives(store(), &["stale".into()], &data, &failover).unwrap();
+        assert_eq!(picked(&chosen), ["stale"]);
+
+        // Only stale archives: the restore says so, and how to take one.
+        let only_stale = vec![taken_at("stale", "a", 1100)];
+        let error = super::choose_archives(only_stale, &[], &data, &failover)
             .unwrap_err()
             .to_string();
-        assert!(none.contains("declares no managed volume"), "{none}");
+        assert!(
+            error.contains("after the app had moved off it") && error.contains("--archive"),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "skipped stale: a took it at 1970-01-01T00:18:20Z, after the app had moved \
+                 from a to b at 1970-01-01T00:16:40Z"
+            ),
+            "{error}"
+        );
+    }
+
+    /// #3367 review: the scheduler places a volume app afresh once its home
+    /// is decommissioned, with no move to record it. The app failed over
+    /// from `a` to `b`, `b` died for good, and `a` runs it again: the last
+    /// handover still says `a` gave it away, so `a`'s new archives would be
+    /// skipped, and `b`'s old one restored over everything written since.
+    /// The restore refuses to choose instead, and lists what it can't vouch
+    /// for.
+    #[test]
+    fn a_restore_wont_choose_when_the_app_changed_node_without_a_move() {
+        let handovers = [handover("a", "b", 1000)];
+        let data = declared(&["/data"]);
+        let store = || {
+            vec![
+                taken_at("a-again", "a", 3000),
+                taken_at("b-last", "b", 2000),
+                taken_at("a-before", "a", 900),
+            ]
+        };
+        let refused = |history: &super::AppHistory| {
+            super::choose_archives(store(), &[], &data, history)
+                .unwrap_err()
+                .to_string()
+        };
+        let error = refused(&history(&handovers, "a"));
+        assert!(
+            error.contains("its last move on record went to b at 1970-01-01T00:16:40Z")
+                && error.contains("its home is a now")
+                && error.contains("--archive")
+                && error.contains("skipped a-again: a took it at"),
+            "{error}"
+        );
+        assert!(!error.contains("a-before"), "{error}");
+
+        // Placed on a node no move names, or with no home left at all.
+        assert!(refused(&history(&handovers, "c")).contains("its home is c now"));
+        let homeless = super::AppHistory {
+            handovers: handovers.to_vec(),
+            homes: Vec::new(),
+        };
+        assert!(refused(&homeless).contains("no node holds its volumes now"));
+
+        // One replica moved from `a` to `c`, and a scale-up put another on
+        // `a`: `a`'s archives are current, whatever the move says.
+        let scaled = super::AppHistory {
+            handovers: vec![handover("a", "c", 1000)],
+            homes: vec!["a".into(), "c".into()],
+        };
+        assert!(refused(&scaled).contains("its home is a, c now"));
+
+        // Naming an archive settles it.
+        let named = ["a-again".to_string()];
+        let chosen =
+            super::choose_archives(store(), &named, &data, &history(&handovers, "a")).unwrap();
+        assert_eq!(picked(&chosen), ["a-again"]);
+    }
+
+    /// A store keeps every archive, so the message lists the newest few.
+    #[test]
+    fn a_long_list_of_skipped_archives_is_cut_short() {
+        let stale = (0..14)
+            .rev()
+            .map(|n| taken_at(&format!("s{n}"), "a", 1100 + n))
+            .collect();
+        let error = super::choose_archives(
+            stale,
+            &[],
+            &declared(&["/data"]),
+            &history(&[handover("a", "b", 1000)], "b"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error.matches("skipped s").count(), 10, "{error}");
+        assert!(error.contains("skipped s13:"), "{error}");
+        assert!(error.ends_with("and 4 older ones"), "{error}");
+    }
+
+    /// #3367: the handovers are the app's own moves, failovers and
+    /// restores that got past activation; a cancelled one handed nothing
+    /// on.
+    #[test]
+    fn handovers_are_the_apps_moves_past_activation() {
+        use crate::meat::NodeId;
+        use crate::meat::types::AppId;
+        use crate::moves::{MoveCause, MoveId, MoveMode, MovePhase, MoveRecord, Replica};
+        let record = |id: u64, app: &str, phase: MovePhase, at: u64| MoveRecord {
+            id: MoveId(id),
+            replica: Replica {
+                app: AppId::new(app, "default"),
+                ordinal: 0,
+            },
+            source: NodeId("a".into()),
+            target: NodeId("b".into()),
+            mode: MoveMode::Cold,
+            epoch: 0,
+            spec_fingerprint: String::new(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            sized_volumes: false,
+            requested_by: "test".into(),
+            cause: MoveCause::default(),
+            requested_at_unix_ms: at,
+            changed_at_unix_ms: at,
+            imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
+            reason: None,
+            stopped_in: None,
+            failover: None,
+            restore: None,
+        };
+        let moves = [
+            record(1, "db", MovePhase::Completed, 10),
+            record(2, "db", MovePhase::Cancelled, 20),
+            record(3, "web", MovePhase::Completed, 30),
+            record(4, "db", MovePhase::Released, 40),
+        ];
+        let handovers = super::handovers_of(&moves, "default", "db");
+        assert_eq!(
+            handovers,
+            [handover_ms("a", "b", 10), handover_ms("a", "b", 40)]
+        );
+        assert!(super::handovers_of(&moves, "other", "db").is_empty());
+    }
+
+    fn handover_ms(from: &str, to: &str, at_unix_ms: u64) -> super::Handover {
+        super::Handover {
+            from: from.into(),
+            to: to.into(),
+            at_unix_ms,
+        }
+    }
+
+    /// A token scoped to some apps is answered without the cluster's
+    /// configuration. `relish gitops status` must not call that "off": the
+    /// answering node compared its own `[gitops]` with a cluster
+    /// configuration, so there is one.
+    #[test]
+    fn gitops_status_for_a_scoped_token_doesnt_say_gitops_is_off() {
+        use super::render_gitops_status;
+        use crate::lettuce::types::{GitOpsStatus, LocalConfigCheck, SyncState};
+        let mut status = GitOpsStatus {
+            sync: Some(SyncState {
+                consecutive_failures: 2,
+                ..SyncState::default()
+            }),
+            local: LocalConfigCheck::NoLocalConfig,
+            ..GitOpsStatus::default()
+        };
+        status
+            .owned
+            .apps
+            .insert(crate::meat::AppId::new("web", "team-a"));
+        status.owned.namespaces.insert("team-a".to_string());
+        assert_eq!(
+            render_gitops_status(&status),
+            "GitOps is on; its configuration is not visible to a scoped token\n"
+        );
+        // No cluster configuration, as the node itself found: off.
+        for local in [LocalConfigCheck::NoClusterConfig, LocalConfigCheck::Unknown] {
+            let off = GitOpsStatus {
+                local,
+                ..GitOpsStatus::default()
+            };
+            assert_eq!(
+                render_gitops_status(&off),
+                "GitOps is off for this cluster\n"
+            );
+        }
+    }
+
+    /// A token scoped to some apps is answered with its own hosts and no
+    /// settings. Hosts with `tls = "acme"` routes mean ACME is set up, so
+    /// `relish acme` lists them and doesn't say "not set up".
+    #[test]
+    fn acme_status_for_a_scoped_token_lists_its_hosts() {
+        use super::render_acme_status;
+        use crate::wrapper::acme::status::{AcmeCertificateReport, AcmeHostReport, AcmeStatus};
+        let day = 86_400;
+        let status = AcmeStatus {
+            hosts: vec![AcmeHostReport {
+                host: "shop.example.com".to_string(),
+                routed: true,
+                certificate: Some(AcmeCertificateReport {
+                    not_before_unix: 0,
+                    not_after_unix: 90 * day,
+                    renewal_due_unix: 60 * day,
+                    renewal_window: None,
+                    directory: "https://ca.example/dir".to_string(),
+                }),
+                failing: None,
+            }],
+            ..AcmeStatus::default()
+        };
+        assert_eq!(
+            render_acme_status(&status, 0),
+            "settings:   not visible to a scoped token\n\
+             shop.example.com: valid for 90 more day(s), renews in 60 day(s)\n"
+        );
     }
 
     /// #1667: what `relish acme` prints, without keys or roots.
@@ -7222,7 +7911,8 @@ mod tests {
     }
 
     #[test]
-    fn build_plan_shows_the_destination_and_build_but_no_push() {
+    fn build_plan_shows_the_platforms_destination_and_build_but_no_push() {
+        use crate::bun::api::build_platforms::PlatformSource;
         let spec = crate::config::build::BuildSpec {
             context: ".".into(),
             dockerfile: "Dockerfile".into(),
@@ -7232,12 +7922,21 @@ mod tests {
             platform: vec!["linux/amd64".into(), "linux/arm64".into()],
         };
         let job = crate::pickle::build::execute_build(&spec, "sha256:abc", None).unwrap();
-        let lines = build_plan_lines(&job);
-        assert_eq!(lines[0], "  destination: pickle://burger:v1");
-        assert!(lines[1].starts_with("  build:  buildah bud"), "{lines:?}");
+        let platforms = PlatformChoice {
+            platforms: spec.platform.clone(),
+            source: PlatformSource::Cluster,
+            reason: "1 amd64 node and 2 arm64 nodes".into(),
+        };
+        let lines = build_plan_lines(&platforms, &job);
+        assert_eq!(
+            lines[0],
+            "  building linux/amd64, linux/arm64 (1 amd64 node and 2 arm64 nodes)"
+        );
+        assert_eq!(lines[1], "  destination: pickle://burger:v1");
+        assert!(lines[2].starts_with("  build:  buildah bud"), "{lines:?}");
         // The node exports an OCI layout and uploads it; it never runs a
         // `buildah push` to `docker://`, so the plan doesn't claim one.
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines.iter().all(|line| !line.contains("push")), "{lines:?}");
     }
 
@@ -9898,6 +10597,7 @@ mod json_shapes {
 
     #[test]
     fn image_commands_as_json() {
+        use crate::bun::api::build_platforms::PlatformSource;
         insta::assert_snapshot!(
             "sign",
             json(&SignReport {
@@ -9928,6 +10628,11 @@ mod json_shapes {
                     context_digest: super::tests::MYAPP_V1.to_string(),
                     build_id: 7,
                     image: "team/web:v1".to_string(),
+                    platforms: PlatformChoice {
+                        platforms: vec!["linux/arm64".to_string()],
+                        source: PlatformSource::Cluster,
+                        reason: "all 3 nodes".to_string(),
+                    },
                 }],
             })
         );

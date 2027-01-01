@@ -795,7 +795,7 @@ class HarnessShell(unittest.TestCase):
     temporary directory, the way the shared power functions' tests do.
     """
 
-    FUNCTIONS = ("with_timeout", "now", "endurance", "run_get", "run_set", "rel", "read_resumes", "starts_in",
+    FUNCTIONS = ("with_timeout", "now", "endurance", "run_get", "run_set", "rel", "exec_read", "read_resumes", "starts_in",
                  "acked_now", "read_acked", "acked_problems", "abort_run", "take_baseline", "power_back", "await_start",
                  "verify", "one_cut", "cuts_done", "cleanup", "hold_guest_updates", "start_vm", "cap_log",
                  "cap_power_logs")
@@ -828,6 +828,8 @@ class HarnessShell(unittest.TestCase):
                 local n; n=$(grep -c "$2" "$FAKE/calls")
                 if [ -f "$FAKE/$1-$n" ]; then cat "$FAKE/$1-$n"; else answer "$1"; fi
             }
+            # The real one says on stderr where a command runs (#2682).
+            [ "$1" != exec ] || echo "exec: default__$2-0 on node-a" >&2
             case "$*" in
                 "--output json apps --instances")
                     n=$(grep -c 'apps --instances' "$FAKE/calls")
@@ -894,6 +896,22 @@ class HarnessShell(unittest.TestCase):
             echo "seed=$(run_get seed) off_min=$(run_get off_min) paused=$(run_get paused_at) none=$(run_get nothing)"
             """, run={})
         self.assertEqual(result.stdout.strip(), "seed=0 off_min=0 paused= none=", result.stderr)
+
+    # exec_read
+
+    def test_a_read_keeps_where_the_command_ran_out_of_the_data(self):
+        self.answer("resumes-writer", "0\n90\n")
+        out = self.path / "out"
+        self.run_shell(f'read_resumes writer {out}')
+        self.assertEqual(out.read_text(), "0\n90\n")
+        self.assertFalse((self.path / "out.stderr").exists())
+
+    def test_a_failed_read_says_why_in_the_file(self):
+        out = self.path / "out"
+        self.fake("relish", 'echo "error: no such app" >&2; exit 1')
+        result = self.run_shell(f'read_resumes writer {out}; echo "starts=[$(starts_in {out})]"')
+        self.assertIn("error: no such app", out.read_text())
+        self.assertIn("starts=[]", result.stdout)
 
     # power_back (finding 1)
 

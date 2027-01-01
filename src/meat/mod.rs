@@ -13,6 +13,7 @@ pub mod filter;
 pub mod index_set;
 pub mod job_capability;
 pub mod latency_histogram;
+pub mod node_labels;
 pub mod quota;
 pub mod scheduler;
 pub mod score;
@@ -22,6 +23,7 @@ pub mod task_array_store;
 pub mod types;
 
 pub use cluster_state::{ClusterStateCache, SchedulerNodeState};
+pub use node_labels::{LabelMatch, NodeLabels};
 pub use quota::{NamespaceQuota, NamespaceUsage, QuotaError, check_quota};
 pub use scheduler::{ScheduleError, Scheduler};
 pub use types::{AppId, NodeCapacity, NodeId, Placement, Resources, SchedulingDecision};

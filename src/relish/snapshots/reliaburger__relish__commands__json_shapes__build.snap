@@ -1,6 +1,6 @@
 ---
 source: src/relish/commands.rs
-expression: "json(&BuildReport\n{\n    images:\n    vec![BuiltImage\n    {\n        name: \"web\".to_string(), context_digest:\n        super::tests::MYAPP_V1.to_string(), build_id: 7, image:\n        \"team/web:v1\".to_string(),\n    }],\n})"
+expression: "json(&BuildReport\n{\n    images:\n    vec![BuiltImage\n    {\n        name: \"web\".to_string(), context_digest:\n        super::tests::MYAPP_V1.to_string(), build_id: 7, image:\n        \"team/web:v1\".to_string(), platforms: PlatformChoice\n        {\n            platforms: vec![\"linux/arm64\".to_string()], source:\n            PlatformSource::Cluster, reason: \"all 3 nodes\".to_string(),\n        },\n    }],\n})"
 ---
 {
   "images": [
@@ -8,7 +8,12 @@ expression: "json(&BuildReport\n{\n    images:\n    vec![BuiltImage\n    {\n    
       "name": "web",
       "context_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
       "build_id": 7,
-      "image": "team/web:v1"
+      "image": "team/web:v1",
+      "platforms": [
+        "linux/arm64"
+      ],
+      "platforms_from": "cluster",
+      "platforms_reason": "all 3 nodes"
     }
   ]
 }

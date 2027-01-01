@@ -160,7 +160,8 @@ a one-node cluster from a checkout, with
 memory and CPU as they go. `relish apply --wait` returns once every app in the
 file runs its replicas, passes its health checks and has finished rolling
 out, and, for an app with a port, once every node routes to every replica. It
-exits 1 naming each app that wasn't ready in time.
+exits 1 naming each app that wasn't ready in time. `--build` builds the file's
+`[build.*]` images first, and applies only if they all built.
 
 **Policies.** `[policy.*]` rules in CEL, such as "apps in `prod` need a memory
 limit", are kept in the council and checked on the leader before an app is
@@ -234,7 +235,8 @@ moves the protocol to 61, so a 0.3.1 cluster starts afresh on 0.3.2;
 0.3.6 moves the state format to 79, so a 0.3.5 cluster starts afresh on 0.3.6,
 0.4.0 moves both to 64/80, so a 0.3.6 cluster starts afresh on 0.4.0,
 0.4.1 moves both to 65/81, so a 0.4.0 cluster starts afresh on 0.4.1,
-and 0.4.2 moves both to 66/82, so a 0.4.1 cluster starts afresh on 0.4.2
+0.4.2 moves both to 66/82, so a 0.4.1 cluster starts afresh on 0.4.2,
+and 0.4.3 moves both to 67/83, so a 0.4.2 cluster starts afresh on 0.4.3
 ([compatibility before 1.0.0](releasing.md#compatibility-before-100)). A release with other cluster formats, or a
 rollback to a version some node doesn't hold, is refused before anything is
 recorded. To start afresh without re-applying everything by hand,
@@ -1206,8 +1208,10 @@ with who set it, from the council's one cordon record); both filter with
 empties it for maintenance: each replica's replacement starts on another node
 before the old one stops, so no app drops below its replica count less its
 `max_unavailable` (counted in one ledger with the app's rolling deploys), while
-an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). `relish drain status NODE`
-says what's moving, blocked or stopped, and `relish uncordon NODE` puts the
+an app whose data lives on the node blocks the drain by name (`--force` stops it and leaves its data). A replica no
+other node can take is listed as waiting, with the scheduler's reason; `--force` stops it too, and its app runs short
+until the node is uncordoned. `relish drain status NODE`
+says what's moving, waiting, blocked or stopped, and `relish uncordon NODE` puts the
 node back. A timed-out drain leaves the node cordoned and stops nothing.
 `relish wtf` names every cordon and who set it, warns about a drain that's
 blocked or timed out, and says so on an app a forced drain stopped.
@@ -1903,7 +1907,7 @@ The bun agent exposes a local HTTP API on port 9117:
 | `POST` | `/v1/exec/{app}/{namespace}` | Execute a command (JSON body: `{"command":["..."]}`, optional `"timeout_seconds"`, at most 300) |
 | `GET` | `/v1/cluster/nodes` | List cluster nodes (gossip membership, dead members included with state `dead`) |
 | `GET` | `/v1/cluster/summary` | The whole cluster at a glance: counts per section (nodes, council, gossip, versions, capacity, usage, apps, instances, jobs, logs, faults, alerts, certs, GitOps, agents: leases held and proposals waiting), each marked `complete`, `partial` or `missing` with the nodes that answered. A scoped token sees its own apps and jobs; the cluster-wide sections come back `missing` |
-| `GET` | `/v1/cluster/capacity` | Requested CPU, memory and GPUs against schedulable capacity per node, from the leader's state reports; unscoped tokens only |
+| `GET` | `/v1/cluster/capacity` | Requested CPU, memory and GPUs against schedulable capacity per node, from the leader's state reports, and how long ago each report arrived (`report_age_ms`); unscoped tokens only |
 | `GET` | `/v1/cluster/council` | Council (Raft) status |
 | `POST` | `/v1/cluster/join` | Join with a single-use token, node ID, CSR and format compatibility |
 | `POST` | `/v1/cluster/renew` | Renew the authenticated TLS node’s CSR on the leader; requires the service token, current peer certificate and format compatibility |

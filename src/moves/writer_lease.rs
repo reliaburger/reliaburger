@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::app::AppSpec;
 use crate::council::term_contacts::TermContacts;
 use crate::meat::NodeId;
+use crate::meat::types::AppId;
 
 use super::node::ReplicaGrant;
 use super::types::Replica;
@@ -832,6 +833,18 @@ impl WriterContacts {
             .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
     }
 
+    /// [`silence`](Self::silence) for a reader that mustn't start the count:
+    /// zero unless these contacts already count in `term`. Only the leader's
+    /// own rounds observe a term, since a failover waits from that moment
+    /// (review of #3385).
+    pub fn silence_in_term(&self, term: u64, replica: &Replica, now: Instant) -> Duration {
+        if self.granted.term() == Some(term) {
+            self.silence(replica, now)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Start committing a failover of `replica`, if it has been silent for
     /// at least `bound` at `now`, and refuse its renewals from here until
     /// [`finish_failover`](Self::finish_failover). Returns whether the
@@ -1443,6 +1456,20 @@ impl LeaseBook {
         self.entries()
             .retain(|replica, entry| entry.placed || !answered.contains(replica));
         pushes
+    }
+
+    /// Whether a replica of `app` placed here holds a lease that lets it
+    /// run at `now_ns`: what a scheduled snapshot of the app's volumes
+    /// needs, so that a home cut off from the cluster stops taking them
+    /// when it stops writing (#3367).
+    pub fn leases_app(&self, app: &AppId, now_ns: u64) -> bool {
+        self.entries().iter().any(|(replica, entry)| {
+            &replica.app == app
+                && entry.placed
+                && entry
+                    .lease
+                    .is_some_and(|lease| lease.allows(entry.epoch, now_ns, STOP_BUDGET))
+        })
     }
 
     /// Whether `replica` is protected and placed here.

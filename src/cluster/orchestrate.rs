@@ -24,6 +24,7 @@ use crate::config::app::AppSpec;
 use crate::config::{Config, Replicas};
 use crate::council::node::CouncilNode;
 use crate::council::types::{CouncilNodeInfo, CouncilResponse, RaftRequest};
+use crate::meat::LabelMatch;
 use crate::meat::cluster_state::{ClusterStateCache, SchedulerNodeState};
 use crate::meat::types::{NodeId, Resources};
 use crate::mustard::membership::MembershipSnapshot;
@@ -32,7 +33,7 @@ use crate::reporting::aggregator::AggregatedState;
 
 /// How often the leader re-evaluates scheduling and nodes poll their
 /// assignments.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const RECONCILE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one scheduler or autoscaler write may wait to commit before
 /// the loop moves on. The loop replans from committed state next tick, so a
@@ -179,7 +180,8 @@ pub(crate) fn withdrawal_backlog_warning(
     Some(format!(
         "endpoint withdrawal ledger is {:.0}% full; catalogue updates stop at 100%. \
          Receipts owed by: {owing}. If a node is permanently gone, run \
-         `relish decommission-node <node> --workloads-stopped --reason <why>`",
+         `relish decommission-node <node> --workloads-stopped --reason <why>` (an app with a \
+         [standby] starts empty then: see what `relish wtf` says first)",
         occupancy * 100.0
     ))
 }
@@ -302,6 +304,10 @@ pub struct LeaderSchedulerSettings {
     /// How long an alive node whose reports went stale keeps its placements
     /// before they move (`[reporting_tree] stale_node_grace_secs`, D28).
     pub stale_node_grace: Duration,
+    /// How often nodes report on their timers (`[reporting_tree]
+    /// report_interval_secs`): the spacing two reports need before they
+    /// count as evidence about a carried rollout step (#3374).
+    pub report_interval: Duration,
     /// The members and job chunks the loop judges a drain by (#659). `bun`
     /// passes a handle it fills once its API exists; a default one is never
     /// filled.
@@ -344,6 +350,7 @@ pub fn spawn_leader_scheduler(
         dns_required,
         reconstruction: reconstruction_config,
         stale_node_grace,
+        report_interval,
         drain_view,
         volume_transport,
     } = settings;
@@ -367,7 +374,8 @@ pub fn spawn_leader_scheduler(
         // Which reports each node with a carried rollout step has sent
         // since this leader first saw the step (#3081). Leader-local: a new
         // leader starts it empty.
-        let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
+        let mut carried_reports =
+            super::rollout::CarriedReports::for_report_interval(report_interval);
         // Why each replica a drain would move cold waits, as last logged.
         let mut cold_move_waits: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
@@ -377,12 +385,24 @@ pub fn spawn_leader_scheduler(
         // The resilience assessment in flight, if any (#631).
         let assessing = super::resilience::InFlight::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+        // Runs a pass sooner when there's news (#3374). The tick is the
+        // safety net, and keeps its own time.
+        let mut wake =
+            super::leader_wake::LeaderWake::new(aggregated_rx.clone(), council.app_spec_updates());
         'tick: loop {
+            // Here rather than at the bottom: a pass has many ways to end.
+            wake.end_pass();
             let capacity_request = tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => None,
                 Some(request) = capacity_requests.recv() => Some(request),
+                () = wake.woken() => None,
             };
+            wake.begin_pass();
+            // A question's pass answers it and places nothing.
+            if capacity_request.is_none() {
+                wake.take_news();
+            }
 
             let is_leader = council.is_leader().await;
             // Leadership edges drive the reconstruction state machine.
@@ -393,12 +413,15 @@ pub fn spawn_leader_scheduler(
                     .filter(|m| m.state == NodeState::Alive)
                     .count();
                 reconstruction.on_leader_elected(alive_count);
+                wake.elected();
             } else if !is_leader && was_leader {
                 reconstruction.on_leader_lost();
+                wake.deposed();
             }
             was_leader = is_leader;
             if !is_leader {
-                carried_reports = super::rollout::CarriedReports::default();
+                carried_reports =
+                    super::rollout::CarriedReports::for_report_interval(report_interval);
                 rollout_observer = super::rollout::RolloutObserver::default();
                 seen_cordons = None;
                 seen_drains.forget();
@@ -719,7 +742,7 @@ pub fn spawn_leader_scheduler(
                 };
                 // A forecast (#1682) plans from the view the real pass starts
                 // from, and costs this tick one pass: the real one runs on the
-                // next tick, a second later.
+                // next tick.
                 let admit = match capacity_request.take() {
                     Some(super::capacity::SchedulerRequest::Forecast(request)) => {
                         let forecast = forecast_pass(
@@ -2256,8 +2279,8 @@ pub fn plan_pass(
         } else {
             // A replica a forced drain stopped isn't started again
             // anywhere until the drain ends (#656).
-            effective_replicas(spec, override_replicas, alive.len())
-                .saturating_sub(crate::cluster::drain::forced_stop_count(desired, app_id))
+            let replicas = effective_replicas(spec, override_replicas, alive.len());
+            replicas - crate::cluster::drain::held_stop_count(desired, app_id, replicas)
         };
         let requested = scheduler_resources(spec);
         let converged = desired
@@ -2384,10 +2407,13 @@ pub fn plan_pass(
             Replicas::Fixed(_) if crate::cluster::drain::surges(spec) => {
                 // A drained node that has died or lapsed loses its replicas
                 // the way any such node does: they're replaced, not waited for.
+                // One a forced drain stopped, because no other node could
+                // take it, isn't leaving for anywhere: it stops now (#3227).
                 previous
                     .iter()
                     .filter(|p| drained.contains(&p.node_id) && !collided.contains(&p.ordinal))
                     .filter(|p| !liveness.lost(&p.node_id))
+                    .filter(|p| !liveness.forced.contains(&(app_id.clone(), p.ordinal)))
                     .cloned()
                     .collect()
             }
@@ -2558,7 +2584,16 @@ pub fn plan_pass(
             .iter()
             .map(|p| p.node_id.clone())
             .collect();
-        let (placements, added_ordinals) = number_placements(previous, kept, decision.placements);
+        // A replica a forced drain holds stopped keeps its ordinal while
+        // the drain lasts (#3227).
+        let stopped_ordinals: HashSet<u32> = liveness
+            .forced
+            .iter()
+            .filter(|(app, _)| app == app_id)
+            .map(|(_, ordinal)| *ordinal)
+            .collect();
+        let (placements, added_ordinals) =
+            number_placements(previous, kept, decision.placements, &stopped_ordinals);
         // A short app plans the same placements tick after tick; committing
         // them again would only grow the Raft log.
         if !same_placements(previous, &placements) {
@@ -2803,14 +2838,24 @@ fn same_placements(
 /// whole. Any other takes the lowest free ordinal: the one a lost replica
 /// gave up, or the next one up on a scale-up.
 ///
+/// `reserved` ordinals are never free: they belong to replicas a forced
+/// drain holds stopped (#3227). The pass never keeps a placement under such
+/// an ordinal, so a new replica given one would be dropped and placed again
+/// every tick, under the stopped replica's name.
+///
 /// Also returns the ordinal each of `added` got, in `added`'s order, so the
 /// scheduler's reasons can be matched to the instances they name.
 fn number_placements(
     previous: &[crate::meat::types::Placement],
     kept: Vec<crate::meat::types::Placement>,
     added: Vec<crate::meat::types::Placement>,
+    reserved: &HashSet<u32>,
 ) -> (Vec<crate::meat::types::Placement>, Vec<u32>) {
-    let mut taken: HashSet<u32> = kept.iter().map(|p| p.ordinal).collect();
+    let mut taken: HashSet<u32> = kept
+        .iter()
+        .map(|p| p.ordinal)
+        .chain(reserved.iter().copied())
+        .collect();
     let mut placements = kept;
     let mut ordinals = vec![0u32; added.len()];
     let mut unnumbered = Vec::new();
@@ -2941,6 +2986,10 @@ enum HomeWait {
     /// gossip. That's usually a restart or a reboot, with the data still on
     /// its disk (#423). Only decommissioning it says the data is gone.
     Away,
+    /// The node is back in the cluster but hasn't said what its labels are,
+    /// and the app requires one. Gossip relays that a node is alive before
+    /// the node's own first datagram brings its labels (#3454).
+    LabelsUnheard,
     /// The node is alive but this leader has no fresh report from it: a new
     /// leader, or a report worker that stalled long enough to go stale.
     Unreported,
@@ -2958,6 +3007,9 @@ impl std::fmt::Display for HomeWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             HomeWait::Away => "it is out of the cluster; decommission it to move the app",
+            HomeWait::LabelsUnheard => {
+                "it is back, but hasn't said yet whether it has the labels the app requires"
+            }
             HomeWait::Unreported => "it hasn't reported fresh state",
             HomeWait::NotReady => "it isn't ready",
             HomeWait::Cordoned => "it is cordoned",
@@ -2985,8 +3037,9 @@ impl VolumeHome<'_> {
     /// writes off its volumes, or by changing the app's required labels so
     /// the node no longer matches. Anything else makes the app wait, because
     /// its data is still there: the node being out of the cluster (a bun
-    /// restart announces Left, a reboot goes Suspect then Dead, #423), a
-    /// stale or missing report, not ready, cordoned, or full.
+    /// restart announces Left, a reboot goes Suspect then Dead, #423), its
+    /// labels not heard yet (#3454), a stale or missing report, not ready,
+    /// cordoned, or full.
     fn reserve(
         self,
         app_id: &crate::meat::types::AppId,
@@ -3023,8 +3076,10 @@ impl VolumeHome<'_> {
             let Some(node) = self.cache.get_node(node_id) else {
                 return wait(HomeWait::Unreported);
             };
-            if !node.matches_labels(&required) {
-                continue;
+            match node.labels.compare(&required) {
+                LabelMatch::Matches => {}
+                LabelMatch::Differs => continue,
+                LabelMatch::Unknown => return wait(HomeWait::LabelsUnheard),
             }
             if self.unheard.contains(node_id) {
                 return wait(HomeWait::Unreported);
@@ -3127,7 +3182,8 @@ impl Liveness<'_> {
     /// Whether a committed placement stays on its node this pass.
     ///
     /// A changed hard selector is the one spec change that moves a replica,
-    /// volume or not: the operator asked for other nodes. Otherwise a
+    /// volume or not: the operator asked for other nodes. Labels this leader
+    /// hasn't heard yet say nothing about that (#3454). Otherwise a
     /// managed-volume app stays on its home whatever its node is doing
     /// (#423), even when its new request no longer fits there, and a
     /// host-path app stays on a node an OS rollout is updating (#2120). Any other
@@ -3151,7 +3207,7 @@ impl Liveness<'_> {
             .unwrap_or_default();
         if cache
             .get_node(&placement.node_id)
-            .is_some_and(|node| !node.matches_labels(&required))
+            .is_some_and(|node| node.labels.compare(&required) == LabelMatch::Differs)
         {
             return false;
         }
@@ -3247,6 +3303,37 @@ pub(crate) fn volume_home_away(
     volume_homes(desired, app_id, spec)
         .into_iter()
         .find(|node| !live.contains(&node.0))
+}
+
+/// The node holding `app_id`'s managed volume while the leader waits to hear
+/// that node's labels, because the app requires some (#3454): the first of the
+/// nodes it last ran on that is in `unheard`, which maps a live node to how
+/// many seconds its labels have been missing. `None` while the app has its
+/// placements, which stay where they are, and for a stopped app.
+pub(crate) fn volume_home_unheard(
+    desired: &crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+    spec: &AppSpec,
+    unheard: &HashMap<NodeId, u64>,
+) -> Option<crate::bun::diagnostics::UnheardVolumeHome> {
+    let requires_a_label = spec.placement.as_ref().is_some_and(|placement| {
+        !crate::meat::scheduler::parse_label_list(&placement.required).is_empty()
+    });
+    let placed = desired
+        .scheduling
+        .get(app_id)
+        .is_some_and(|placements| !placements.is_empty());
+    if !requires_a_label || placed || desired.stopped_apps.contains(app_id) {
+        return None;
+    }
+    volume_homes(desired, app_id, spec)
+        .into_iter()
+        .find_map(|node| {
+            Some(crate::bun::diagnostics::UnheardVolumeHome {
+                for_secs: *unheard.get(&node)?,
+                node: node.0,
+            })
+        })
 }
 
 /// Every node that holds `app_id`'s managed volumes, live or not: its
@@ -4538,6 +4625,8 @@ pub fn spawn_placement_reconciler(
     // The agent's `[runtime] stop_confirmation_timeout_secs`, which bounds
     // how long a retirement may take.
     stop_confirmation_timeout: Duration,
+    // Where it records a last snapshot it gave up on (#3367).
+    events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) -> tokio::task::JoinHandle<()> {
     spawn_placement_reconciler_with_io_timeout(
         node_name,
@@ -4553,6 +4642,7 @@ pub fn spawn_placement_reconciler(
         retire_timeout(RECONCILE_IO_TIMEOUT, stop_confirmation_timeout),
         super::deploy_backoff::DeployBackoff::default(),
         stop_confirmation_timeout,
+        events,
     )
 }
 
@@ -4579,9 +4669,12 @@ fn spawn_placement_reconciler_with_io_timeout(
     // being redeployed on every poll.
     mut backoff: super::deploy_backoff::DeployBackoff,
     stop_confirmation_timeout: Duration,
+    events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+        // One poll after a pass that blocked says all the missed ones would.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let checkpoint_path = state_dir
             .as_deref()
             .map(crate::cluster::applied::checkpoint_path);
@@ -4664,7 +4757,10 @@ fn spawn_placement_reconciler_with_io_timeout(
             io_timeout,
             retire_timeout,
             stop_confirmation_timeout,
+            final_snapshot_budget: FINAL_SNAPSHOT_BUDGET,
+            events: events.as_ref(),
         };
+        let mut last_snapshots = crate::bun::last_snapshot::LastSnapshots::default();
 
         loop {
             tokio::select! {
@@ -4753,6 +4849,13 @@ fn spawn_placement_reconciler_with_io_timeout(
                 ),
                 crate::onion::lease::boot_clock_ns(),
             );
+            // What the snapshot sweep may take: what's placed here, and
+            // what has a standby, which it takes only under the writer
+            // lease (#3367).
+            crate::bun::snapshot_scope::note_placed(
+                &node_name,
+                snapshot_placements(&assignments, crate::moves::writer_lease::standby_protected),
+            );
             // Pull the standby cuts that are due, report the whole ones and
             // prune what the record no longer needs (#2114).
             standby_worker
@@ -4769,7 +4872,13 @@ fn spawn_placement_reconciler_with_io_timeout(
             // deploys: that costs no availability, and a deploy may take
             // minutes (a lease's cleanup bound can't include them).
             if retirer
-                .retire_departed(&mut applied, &leader_url, &assignments, None)
+                .retire_departed(
+                    &mut applied,
+                    &mut last_snapshots,
+                    &leader_url,
+                    &assignments,
+                    None,
+                )
                 .await
                 .is_none()
             {
@@ -4984,6 +5093,16 @@ fn spawn_placement_reconciler_with_io_timeout(
                             if move_guard.admit(&mut fresh).await.is_err() {
                                 continue;
                             }
+                            // An app the leader has moved on isn't this
+                            // node's to snapshot, however long the deploy
+                            // runs (#3367).
+                            crate::bun::snapshot_scope::note_withdrawn(
+                                &node_name,
+                                &snapshot_placements(
+                                    &fresh,
+                                    crate::moves::writer_lease::standby_protected,
+                                ),
+                            );
                             withdrawn.extend(seen.difference(&assigned_keys(&fresh)).cloned());
                             for app in &fresh.apps {
                                 let spec = node_share_spec(app);
@@ -4994,7 +5113,13 @@ fn spawn_placement_reconciler_with_io_timeout(
                             }
                             // A retirement must not wait out a deploy of some other app.
                             let retired = retirer
-                                .retire_departed(&mut applied, &fresh_url, &fresh, Some(&key))
+                                .retire_departed(
+                                    &mut applied,
+                                    &mut last_snapshots,
+                                    &fresh_url,
+                                    &fresh,
+                                    Some(&key),
+                                )
                                 .await;
                             if retired.is_none() {
                                 terminal.abort();
@@ -5355,6 +5480,28 @@ fn writer_lease_placements(
     placed
 }
 
+/// The apps `assignments` places on this node, each marked with whether
+/// it has a standby (`protected`), for the snapshot sweep (#3367).
+fn snapshot_placements(
+    assignments: &NodeAssignments,
+    protected: impl Fn(&AppSpec) -> bool,
+) -> crate::bun::snapshot_scope::PlacedApps {
+    use crate::bun::snapshot_scope::{PlacedApps, Protection};
+    let mut placed = PlacedApps::default();
+    for assignment in &assignments.apps {
+        let protection = if protected(&assignment.spec) {
+            Protection::Standby
+        } else {
+            Protection::Plain
+        };
+        placed.insert(
+            crate::meat::types::AppId::new(&assignment.name, &assignment.namespace),
+            protection,
+        );
+    }
+    placed
+}
+
 /// Why `assignment` can't deploy yet, if it's standby-protected and a
 /// replica of it has no writer lease to start under (#2114).
 fn awaits_writer_lease(
@@ -5387,6 +5534,22 @@ fn assigned_keys(assignments: &NodeAssignments) -> HashSet<(String, String)> {
         .collect()
 }
 
+/// How long one pass of the reconciler waits for the last snapshots of the
+/// apps that stopped (#3367), all of them together. A Btrfs snapshot takes
+/// milliseconds once the volume's dirty pages are written out; a disk that
+/// needs longer than this mustn't hold up the node's other apps, and a forced
+/// drain can stop many on the same disk at once.
+const FINAL_SNAPSHOT_BUDGET: Duration = Duration::from_secs(60);
+
+/// Where a stopped app's last snapshot stands after one look at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastSnapshotStep {
+    /// Taken, given up on, or not owed: the node may forget the app.
+    Settled,
+    /// The node keeps the app and looks again later.
+    Unsettled,
+}
+
 /// What one node's placement reconciler needs to retire the placements that
 /// have left the node. It only borrows the reconciler's own values.
 struct Retirer<'a> {
@@ -5402,6 +5565,10 @@ struct Retirer<'a> {
     /// The runtime's stop confirmation timeout, which a sidecar's stop
     /// adds to the deadline.
     stop_confirmation_timeout: Duration,
+    /// How long one pass waits for last snapshots, all apps together.
+    final_snapshot_budget: Duration,
+    /// Where it records a last snapshot it gave up on (#3367).
+    events: Option<&'a Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 }
 
 impl Retirer<'_> {
@@ -5415,6 +5582,7 @@ impl Retirer<'_> {
     async fn retire_departed(
         &self,
         applied: &mut AppliedMap,
+        last_snapshots: &mut crate::bun::last_snapshot::LastSnapshots,
         leader_url: &str,
         assignments: &NodeAssignments,
         busy: Option<&(String, String)>,
@@ -5422,9 +5590,16 @@ impl Retirer<'_> {
         let seen = assigned_keys(assignments);
         // The leader retains owners across rescheduling and local journal
         // loss. Its instructions therefore supplement our local inventory.
+        let id = |key: &(String, String)| crate::meat::types::AppId::new(&key.0, &key.1);
+        for key in &seen {
+            last_snapshots.forget(&id(key));
+        }
+        // One that has stopped and waits to be snapshotted isn't stopped
+        // again meanwhile.
         let mut removed: BTreeMap<_, Vec<LeaseRetirement>> = applied
             .keys()
             .filter(|key| !seen.contains(*key) && Some(*key) != busy)
+            .filter(|key| !last_snapshots.waits(&id(key)))
             .map(|key| (key.clone(), Vec::new()))
             .collect();
         for retirement in &assignments.retirements {
@@ -5490,6 +5665,7 @@ impl Retirer<'_> {
             },
         ))
         .buffer_unordered(MAX_CONCURRENT_RETIREMENTS);
+        let mut budget = self.final_snapshot_budget;
         loop {
             let next = tokio::select! {
                 _ = self.shutdown.cancelled() => return None,
@@ -5501,6 +5677,19 @@ impl Retirer<'_> {
             let key = (name, namespace);
             match retired {
                 Ok(Ok(Ok(()))) => {
+                    // Before the checkpoint forgets the app: a Bun that
+                    // restarts here still owns it, retires it again and
+                    // comes back to this. A test lease's resources go with
+                    // the lease, so they leave nothing to keep.
+                    if confirmations.is_empty()
+                        && self
+                            .final_snapshot(leader_url, &id(&key), last_snapshots, &mut budget)
+                            .await?
+                            == LastSnapshotStep::Unsettled
+                    {
+                        forget_convergence(applied, key, self.checkpoint_path).await;
+                        continue;
+                    }
                     let mut next = applied.clone();
                     next.remove(&key);
                     if let Err(error) = persist_placements(self.checkpoint_path, &next).await {
@@ -5538,6 +5727,145 @@ impl Retirer<'_> {
                 }
             }
         }
+    }
+
+    /// Take the last snapshot of an app whose replica has just stopped here,
+    /// if it was stopped in place (#3367): what it wrote since the sweep
+    /// before is on no other disk. The leader's own record says why it left
+    /// ([`last_snapshot`](crate::bun::snapshot_scope::last_snapshot)), and is
+    /// asked before every try. Nothing to do on a node with no snapshot
+    /// schedule, or for an app with no volume here. The wait comes out of
+    /// `budget`, the pass's; with none left, a snapshot is still started, and
+    /// looked at again on a later pass. Returns `None` if shutdown
+    /// interrupted it.
+    async fn final_snapshot(
+        &self,
+        leader_url: &str,
+        app: &crate::meat::types::AppId,
+        last_snapshots: &mut crate::bun::last_snapshot::LastSnapshots,
+        budget: &mut Duration,
+    ) -> Option<LastSnapshotStep> {
+        use crate::bun::last_snapshot::Attempt;
+        use crate::bun::snapshot_scope::LastSnapshot;
+        let Some(snapshots) = crate::bun::last_snapshot::final_snapshots(self.node_name) else {
+            return Some(LastSnapshotStep::Settled);
+        };
+        if !snapshots.has_volumes(app).await {
+            last_snapshots.forget(app);
+            return Some(LastSnapshotStep::Settled);
+        }
+        let apps = match self.desired_apps(leader_url).await? {
+            Ok(apps) => apps,
+            Err(error) => {
+                crate::diag!(
+                    "orchestrator: {app} has stopped, but the leader can't say yet whether it \
+                     needs a last snapshot; will ask again: {error}"
+                );
+                return Some(LastSnapshotStep::Unsettled);
+            }
+        };
+        match crate::bun::snapshot_scope::last_snapshot(&apps, self.node_name, app) {
+            LastSnapshot::NotDue => {
+                last_snapshots.forget(app);
+                return Some(LastSnapshotStep::Settled);
+            }
+            LastSnapshot::AfterMove => {
+                if last_snapshots.hold(&snapshots, app) {
+                    crate::diag!(
+                        "orchestrator: {app} has stopped here for a move; it leaves a last \
+                         snapshot only if the move is cancelled and the app stays stopped"
+                    );
+                }
+                return Some(LastSnapshotStep::Unsettled);
+            }
+            LastSnapshot::Due => {}
+        }
+        let began = tokio::time::Instant::now();
+        let attempt = tokio::select! {
+            _ = self.shutdown.cancelled() => return None,
+            attempt = last_snapshots.attempt(&snapshots, app, *budget) => attempt,
+        };
+        *budget = budget.saturating_sub(began.elapsed());
+        match attempt {
+            Attempt::Done => Some(LastSnapshotStep::Settled),
+            Attempt::Again(error) => {
+                crate::diag!(
+                    "orchestrator: the last snapshot of {app} failed, will retry: {error}"
+                );
+                Some(LastSnapshotStep::Unsettled)
+            }
+            Attempt::GaveUp(error) => {
+                self.record_failed_last_snapshot(app, &error).await;
+                Some(LastSnapshotStep::Settled)
+            }
+        }
+    }
+
+    /// The leader's desired apps, or why there's no answer. Returns `None`
+    /// if shutdown interrupted it.
+    async fn desired_apps(
+        &self,
+        leader_url: &str,
+    ) -> Option<Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String>> {
+        let mut request = self
+            .cluster_http
+            .client()
+            .get(format!("{leader_url}/v1/diagnostics/apps"));
+        if let Some(token) = self.service_token {
+            request = request.bearer_auth(token);
+        }
+        let answer = async {
+            request
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Vec<crate::bun::diagnostics::DesiredAppEvidence>>()
+                .await
+        };
+        let answered = tokio::select! {
+            _ = self.shutdown.cancelled() => return None,
+            answered = tokio::time::timeout(self.io_timeout, answer) => answered,
+        };
+        Some(match answered {
+            Ok(Ok(apps)) => Ok(apps),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("the leader didn't answer in time".to_string()),
+        })
+    }
+
+    /// Say that `app` stopped here and its last snapshot can't be taken: an
+    /// event, which `relish wtf` turns into a warning.
+    async fn record_failed_last_snapshot(&self, app: &crate::meat::types::AppId, error: &str) {
+        let tries = crate::bun::last_snapshot::LAST_SNAPSHOT_TRIES;
+        let message = format!(
+            "{app} stopped on {}, and its last snapshot failed {tries} times: {error}",
+            self.node_name
+        );
+        crate::diag!("orchestrator: {message}");
+        let Some(events) = self.events else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        events.write().await.record_with_details(
+            now,
+            crate::bun::events::EventKind::Stop,
+            crate::bun::events::EventSeverity::Warning,
+            Some(app.name.clone()),
+            Some(app.namespace.clone()),
+            Some(self.node_name.to_string()),
+            message,
+            BTreeMap::from([
+                (
+                    crate::bun::last_snapshot::EVENT_DETAIL.to_string(),
+                    "failed".to_string(),
+                ),
+                ("error".to_string(), error.to_string()),
+                ("tries".to_string(), tries.to_string()),
+            ]),
+        );
     }
 
     /// Tell the leader this node has confirmed one lease retirement. A lost
@@ -5827,6 +6155,76 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("relish decommission-node"), "{warning}");
+        // Retiring the node starts a standby-protected app of its empty.
+        assert!(
+            warning.contains("[standby] starts empty then: see what `relish wtf` says first"),
+            "{warning}"
+        );
+    }
+
+    /// #3448: a pass that blocked for a while is followed by one poll at
+    /// once and then the usual interval, not by every poll it missed.
+    #[tokio::test]
+    async fn a_blocked_pass_is_not_followed_by_a_burst_of_polls() {
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        let root = tempfile::tempdir().unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        let (_, metrics_rx) = watch::channel(openraft::RaftMetrics::new_initial(1));
+        let (_, directory_rx) = watch::channel(crate::mustard::directory::NodeDirectory {
+            leader: Some(crate::mustard::message::LeaderHint {
+                node_id: NodeId::new("leader"),
+                term: 1,
+                recovery_epoch: 0,
+                api_address: leader.address,
+                reporting_address: leader.address,
+            }),
+            ..Default::default()
+        });
+        // With the production deadlines: the pass blocks without giving up.
+        let reconciler = spawn_placement_reconciler(
+            "worker".into(),
+            metrics_rx,
+            directory_rx,
+            0,
+            None,
+            commands,
+            CancellationToken::new(),
+            crate::cluster::ClusterHttp::plaintext(),
+            Some(root.path().to_path_buf()),
+            crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
+        );
+        let mut polled_at = Vec::new();
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            while let Some(command) = received.recv().await {
+                match command {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(Vec::new());
+                    }
+                    AgentCommand::SyncClusterConsumer { response, .. } => {
+                        if polled_at.is_empty() {
+                            tokio::time::sleep(RECONCILE_INTERVAL.mul_f32(2.25)).await;
+                        }
+                        polled_at.push(tokio::time::Instant::now());
+                        let _ = response.send(Ok(crate::bun::agent::ConsumerUpdate {
+                            published: true,
+                            receipts: vec![],
+                            requires_allocations: false,
+                        }));
+                        if polled_at.len() == 3 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the reconciler stopped polling");
+        reconciler.abort();
+        leader.server.abort();
+        let gap = polled_at[2] - polled_at[1];
+        assert!(gap > RECONCILE_INTERVAL / 2, "polled again after {gap:?}");
     }
 
     fn reconciler_for_deadline_test(
@@ -5859,6 +6257,17 @@ mod tests {
         retire_timeout: Duration,
         backoff: crate::cluster::deploy_backoff::DeployBackoff,
     ) -> tokio::task::JoinHandle<()> {
+        reconciler_with_events(address, directory, commands, retire_timeout, backoff, None)
+    }
+
+    fn reconciler_with_events(
+        address: std::net::SocketAddr,
+        directory: &std::path::Path,
+        commands: mpsc::Sender<AgentCommand>,
+        retire_timeout: Duration,
+        backoff: crate::cluster::deploy_backoff::DeployBackoff,
+        events: Option<Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
+    ) -> tokio::task::JoinHandle<()> {
         let (_, metrics_rx) = watch::channel(openraft::RaftMetrics::new_initial(1));
         let (_, directory_rx) = watch::channel(crate::mustard::directory::NodeDirectory {
             leader: Some(crate::mustard::message::LeaderHint {
@@ -5888,6 +6297,7 @@ mod tests {
             retire_timeout,
             backoff,
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            events,
         )
     }
 
@@ -6303,6 +6713,9 @@ mod tests {
         rollout_failures: Arc<std::sync::atomic::AtomicUsize>,
         /// Every move report a node posted (#657).
         move_reports: Arc<std::sync::Mutex<Vec<crate::moves::node::MoveReport>>>,
+        /// The desired apps it answers; a 503 while `None`.
+        desired_apps:
+            Arc<std::sync::Mutex<Option<Vec<crate::bun::diagnostics::DesiredAppEvidence>>>>,
         address: std::net::SocketAddr,
         server: tokio::task::JoinHandle<()>,
     }
@@ -6319,7 +6732,19 @@ mod tests {
             let polled = polls.clone();
             let move_reports = Arc::new(std::sync::Mutex::new(Vec::new()));
             let moved = move_reports.clone();
+            let desired_apps = Arc::new(std::sync::Mutex::new(None));
+            let desired = desired_apps.clone();
             let router = axum::Router::new()
+                .route(
+                    "/v1/diagnostics/apps",
+                    axum::routing::get(move || {
+                        let rows: Option<Vec<_>> = desired.lock().unwrap().clone();
+                        async move {
+                            rows.map(axum::Json)
+                                .ok_or(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                        }
+                    }),
+                )
                 .route(
                     "/v1/moves/report",
                     axum::routing::post(
@@ -6360,6 +6785,7 @@ mod tests {
                 polls,
                 rollout_failures,
                 move_reports,
+                desired_apps,
                 address,
                 server,
             }
@@ -6483,6 +6909,728 @@ mod tests {
             std::collections::BTreeMap::from([(replica(0), 0), (replica(2), 5)])
         );
         assert!(writer_lease_placements(&assignments, |_| false).is_empty());
+    }
+
+    /// #3367: the snapshot sweep takes what the leader places here, and
+    /// knows which of it has a standby, so it takes those only under the
+    /// writer lease.
+    #[test]
+    fn the_snapshot_sweep_sees_every_app_placed_here_and_which_has_a_standby() {
+        use crate::bun::snapshot_scope::Protection;
+        let db = assigned("db", "default", "[app.db]\nimage = 'postgres:17'");
+        let web = assigned("web", "shop", "[app.web]\nimage = 'nginx'");
+        let assignments = NodeAssignments {
+            apps: vec![db, web],
+            ..Default::default()
+        };
+        let only_db = |spec: &AppSpec| spec.image.as_deref() == Some("postgres:17");
+        let placed = snapshot_placements(&assignments, only_db);
+        let app = crate::meat::types::AppId::new;
+        assert_eq!(
+            placed.protection(&app("db", "default")),
+            Some(Protection::Standby)
+        );
+        assert_eq!(
+            placed.protection(&app("web", "shop")),
+            Some(Protection::Plain)
+        );
+        assert_eq!(placed.protection(&app("web", "default")), None);
+    }
+
+    /// The snapshot scope's record for the test reconciler's node, once
+    /// `wanted` holds of it.
+    async fn snapshot_placement(
+        wanted: impl Fn(&crate::bun::snapshot_scope::PlacedApps) -> bool,
+    ) -> crate::bun::snapshot_scope::PlacedApps {
+        loop {
+            if let Some(placed) = crate::bun::snapshot_scope::placed_on("worker")
+                && wanted(&placed)
+            {
+                return placed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    const PROTECTED_DB: &str = "[app.db]\nimage = 'postgres:17'\n[[app.db.volumes]]\n\
+         path = '/data'\n[app.db.standby]\nmax_loss = '5m'";
+
+    /// #3367 review: the snapshot sweep reads what the reconciler records,
+    /// so a reconciler that stopped recording it would end every scheduled
+    /// snapshot in the cluster. One placement poll is enough to know what's
+    /// here, and which of it has a standby.
+    #[tokio::test]
+    async fn a_placement_poll_tells_the_snapshot_sweep_what_is_placed_here() {
+        use crate::bun::snapshot_scope::{PlacedApps, Protection};
+        use crate::meat::types::AppId;
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![
+                assigned("db", "default", PROTECTED_DB),
+                assigned("web", "shop", "[app.web]\nimage = 'nginx'"),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let root = crate::process_scratch::ScratchDir::new();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let mut wanted = PlacedApps::default();
+        wanted.insert(AppId::new("db", "default"), Protection::Standby);
+        wanted.insert(AppId::new("web", "shop"), Protection::Plain);
+        let recorded = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            tokio::select! {
+                placed = snapshot_placement(|placed| *placed == wanted) => placed,
+                () = async {
+                    let mut unanswered = Vec::new();
+                    while let Some(command) = received.recv().await {
+                        unanswered.extend(answer_housekeeping(command));
+                    }
+                    std::future::pending().await
+                } => unreachable!("the pending future never ends"),
+            }
+        })
+        .await;
+        reconciler.abort();
+        let _ = reconciler.await;
+        assert_eq!(recorded.expect("the poll was never recorded"), wanted);
+    }
+
+    /// What a node did about `db`, which its checkpoint says it owns and the
+    /// leader no longer places on it.
+    struct Departure {
+        /// The last snapshots it tried.
+        last_snapshots: usize,
+        /// Whether it tried one before the replica's stop was confirmed.
+        before_the_stop: bool,
+        /// Whether it still owned `db` while the leader couldn't say why.
+        owned_meanwhile: bool,
+        /// Whether it owned `db` at the end.
+        owned: bool,
+    }
+
+    /// Run a node that has just started and owns `db`, from a checkpoint a
+    /// Bun before it wrote, until the leader has answered `desired` for
+    /// several cycles. At first the leader answers 503.
+    async fn departure(desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>) -> Departure {
+        departure_after(None, desired).await
+    }
+
+    /// [`departure`], with what the leader answers at first.
+    async fn departure_after(
+        first: Option<Vec<crate::bun::diagnostics::DesiredAppEvidence>>,
+        desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
+    ) -> Departure {
+        use std::sync::atomic::Ordering::SeqCst;
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        *leader.desired_apps.lock().unwrap() = first;
+        let root = crate::process_scratch::ScratchDir::new();
+        let volumes = crate::process_scratch::ScratchDir::new();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+            .unwrap();
+        let mut taken = crate::bun::last_snapshot::FinalSnapshots::register_with(
+            "worker",
+            volumes.path().to_path_buf(),
+            Arc::new(|dir, app, volume, now| {
+                crate::grill::snapshot::SnapshotManager::new(dir)
+                    .create(&app.namespace, &app.name, volume, None, now)
+                    .map(|_| ())
+            }),
+            Duration::from_millis(50),
+        );
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("db".to_string(), "default".to_string());
+        crate::cluster::applied::save(
+            &checkpoint,
+            &[(key.clone(), AssignmentState::Pending)]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let owned = || {
+            crate::cluster::applied::load(&checkpoint)
+                .unwrap()
+                .contains_key(&key)
+        };
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let mut departure = Departure {
+            last_snapshots: 0,
+            before_the_stop: false,
+            owned_meanwhile: false,
+            owned: true,
+        };
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            let mut answered_at = None;
+            let mut stopped_at = None;
+            loop {
+                let polls = leader.polls.load(SeqCst);
+                if answered_at.is_some_and(|at| polls > at + 4) {
+                    return;
+                }
+                if answered_at.is_none() && stopped_at.is_some_and(|at| polls > at + 2) {
+                    departure.owned_meanwhile = owned();
+                    *leader.desired_apps.lock().unwrap() = Some(desired.clone());
+                    answered_at = Some(polls);
+                }
+                tokio::select! {
+                    command = received.recv() => match answer_housekeeping(command.unwrap()) {
+                        Some(AgentCommand::Retire { response, .. }) => {
+                            stopped_at.get_or_insert(polls);
+                            let _ = response.send(Ok(()));
+                        }
+                        Some(other) => drop(other),
+                        None => {}
+                    },
+                    Some(report) = taken.recv() => {
+                        // A plain directory can't be snapshotted, so the try
+                        // shows as an error.
+                        departure.last_snapshots += report.created + report.errors.len();
+                        departure.before_the_stop |= stopped_at.is_none();
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the reconciler stopped polling");
+        reconciler.abort();
+        let _ = reconciler.await;
+        departure.owned = owned();
+        departure
+    }
+
+    /// #3367: an app stopped at home leaves exactly one last snapshot, taken
+    /// after its replica has stopped. Bun restarted in between here, and the
+    /// leader was out of reach at first: the checkpoint keeps the app until
+    /// the snapshot has been taken, so neither loses it.
+    #[tokio::test]
+    async fn a_stopped_app_leaves_one_last_snapshot_after_its_replica_has_stopped() {
+        let stopped = crate::bun::snapshot_worker::tests::stopped_app("db", "worker");
+        let departure = departure(vec![stopped]).await;
+        assert!(departure.owned_meanwhile, "db was forgotten unsnapshotted");
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.before_the_stop);
+        assert!(!departure.owned, "db is settled once its snapshot is taken");
+    }
+
+    /// #3367: a home that was cut off comes back to find the app failed over
+    /// and then stopped on its new home. Its own copy is stale, so it
+    /// archives nothing.
+    #[tokio::test]
+    async fn an_app_stopped_on_another_home_leaves_no_last_snapshot_here() {
+        let stopped = crate::bun::snapshot_worker::tests::stopped_app("db", "elsewhere");
+        let departure = departure(vec![stopped]).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// #3367: nobody can say any more where a deleted app lived last, so it
+    /// leaves no last snapshot; and it doesn't stay owned for want of one.
+    #[tokio::test]
+    async fn a_deleted_app_leaves_no_last_snapshot() {
+        let departure = departure(Vec::new()).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// The council's state once `db`, a volume app with a replica on each of
+    /// `nodes`, has had `worker` drained by force and the pass after it has
+    /// been committed.
+    fn worker_drained_by_force(nodes: &[&str]) -> DesiredState {
+        let db = AppId::new("db", "default");
+        let mut desired = DesiredState::default();
+        let mut spec = app_with_volume(100);
+        spec.replicas = Replicas::Fixed(nodes.len() as u32);
+        desired.apps.insert(db.clone(), spec);
+        desired.scheduling.insert(db.clone(), placed_on(nodes));
+        desired.last_placed_nodes.insert(
+            db.clone(),
+            nodes.iter().map(|node| NodeId::new(*node)).collect(),
+        );
+        drain_node(&mut desired, "worker", true);
+        commit_pass(&mut desired);
+        let left: Vec<&str> = desired.scheduling[&db]
+            .iter()
+            .map(|placement| placement.node_id.0.as_str())
+            .collect();
+        let others: Vec<&str> = nodes.iter().copied().filter(|n| *n != "worker").collect();
+        assert_eq!(left, others, "the pass drops only the forced replica");
+        desired
+    }
+
+    /// Run the scheduler's pass over `desired` on two nodes and commit it as
+    /// the council does.
+    fn commit_pass(desired: &mut DesiredState) {
+        let mut cache = ClusterStateCache::new();
+        for node in ["worker", "n2"] {
+            cache.set_node(sched_node(node, 4000, BTreeMap::new()));
+        }
+        for decision in plan_with_cordons(&mut cache, desired, &["worker", "n2"]) {
+            if !decision.placements.is_empty() {
+                desired.last_placed_nodes.insert(
+                    decision.app_id.clone(),
+                    decision
+                        .placements
+                        .iter()
+                        .map(|placement| placement.node_id.clone())
+                        .collect(),
+                );
+            }
+            desired
+                .scheduling
+                .insert(decision.app_id, decision.placements);
+        }
+    }
+
+    fn leaders_rows(desired: &DesiredState) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
+        crate::bun::api::council_app_evidence(desired, None, &Default::default())
+    }
+
+    /// #3367 review: a forced drain stops a volume app where it is, as
+    /// `relish stop` does, so what it wrote since the last sweep needs a
+    /// last snapshot just as much. Bun restarted between the stop and the
+    /// snapshot here (see [`departure`]), and still takes exactly one.
+    #[tokio::test]
+    async fn a_forced_drain_of_a_one_replica_app_leaves_one_last_snapshot() {
+        let departure = departure(leaders_rows(&worker_drained_by_force(&["worker"]))).await;
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.before_the_stop);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: with a replica left on another node, the app's
+    /// placements and homes name only that node, so the leader has to say
+    /// that this one holds a replica the drain stopped.
+    #[tokio::test]
+    async fn a_forced_drain_of_one_of_two_replicas_leaves_one_last_snapshot() {
+        let desired = worker_drained_by_force(&["worker", "n2"]);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.before_the_stop);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: a cold move stops its source's replica, and then the
+    /// drain is forced, which cancels the move and leaves the data here. The
+    /// node waits for the move to end one way or the other before it decides.
+    #[tokio::test]
+    async fn a_replica_stopped_for_a_move_the_drain_then_cancelled_leaves_one_last_snapshot() {
+        let mut moving = leaders_rows(&worker_drained_by_force(&["worker"]));
+        let forced = moving.clone();
+        let mut moving_row = serde_json::to_value(&moving[0]).unwrap();
+        moving_row
+            .as_object_mut()
+            .unwrap()
+            .remove("force_stopped_on");
+        moving_row["moving_copies"] = serde_json::json!(["n2", "worker"]);
+        moving[0] = serde_json::from_value(moving_row).unwrap();
+        let departure = departure_after(Some(moving), forced).await;
+        assert!(departure.owned_meanwhile, "db was forgotten mid-move");
+        assert_eq!(departure.last_snapshots, 1);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: a completed `--move-volumes` move takes the app's data
+    /// with it, and the copy left here is an old one.
+    #[tokio::test]
+    async fn an_app_a_drain_moved_with_its_volumes_leaves_no_last_snapshot() {
+        let mut desired = worker_drained_by_force(&["worker"]);
+        drain_node(&mut desired, "worker", false);
+        let db = AppId::new("db", "default");
+        desired.scheduling.insert(db.clone(), placed_on(&["n2"]));
+        desired
+            .last_placed_nodes
+            .insert(db, vec![NodeId::new("n2")]);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: an app with no managed volume moves off by an ordinary
+    /// drain. A volume of its name still here is from an older spec.
+    #[tokio::test]
+    async fn an_app_an_ordinary_drain_moved_leaves_no_last_snapshot() {
+        let db = AppId::new("db", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), app_spec(100, 1));
+        desired.scheduling.insert(db.clone(), placed_on(&["n2"]));
+        desired
+            .last_placed_nodes
+            .insert(db, vec![NodeId::new("n2")]);
+        drain_node(&mut desired, "worker", false);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// #3367 review: the node is uncordoned before it has asked. The app is
+    /// coming back here, where the schedule takes it again, so there's no
+    /// last snapshot, and it's free to start.
+    #[tokio::test]
+    async fn an_uncordon_before_the_last_snapshot_leaves_none() {
+        let mut desired = worker_drained_by_force(&["worker"]);
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("worker", crate::cluster::cordon::CordonReason::Drain);
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+        commit_pass(&mut desired);
+        assert_eq!(
+            desired.scheduling[&AppId::new("db", "default")],
+            placed_on(&["worker"])
+        );
+    }
+
+    /// Follow-up to #3367 and #3227: a scale-down takes the replica the
+    /// forced drain holds stopped before a running one, and then that
+    /// replica is gone for good. Like any replica a scale-down retires, it
+    /// leaves no last snapshot.
+    #[tokio::test]
+    async fn a_force_stopped_replica_a_scale_down_retires_leaves_no_last_snapshot() {
+        let mut desired = worker_drained_by_force(&["worker", "n2"]);
+        let db = AppId::new("db", "default");
+        assert_eq!(leaders_rows(&desired)[0].force_stopped_on, ["worker"]);
+        desired.apps.get_mut(&db).unwrap().replicas = Replicas::Fixed(1);
+        // The council does this in the entry that changes the count.
+        crate::cluster::drain::settle_forced_stops(&mut desired);
+        commit_pass(&mut desired);
+        let placed = &desired.scheduling[&db];
+        assert_eq!((placed.len(), placed[0].node_id.0.as_str()), (1, "n2"));
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// Follow-up to #3367: on a disk that hangs, every snapshot outlasts the
+    /// reconciler's patience. The wait is for the pass, not for each app, so
+    /// five stopped apps hold the node up no longer than one, and each has
+    /// its snapshot started. The next pass waits for none of them.
+    #[tokio::test]
+    async fn a_hanging_disk_holds_a_pass_up_once_not_once_for_each_app() {
+        const BUDGET: Duration = Duration::from_secs(2);
+        const APPS: usize = 5;
+        let names: Vec<String> = (0..APPS).map(|n| format!("db{n}")).collect();
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        let row = crate::bun::snapshot_worker::tests::stopped_app;
+        let rows = names.iter().map(|name| row(name, "hung-disk")).collect();
+        *leader.desired_apps.lock().unwrap() = Some(rows);
+        let volumes = crate::process_scratch::ScratchDir::new();
+        for name in &names {
+            crate::grill::volume::VolumeManager::new(volumes.path())
+                .create_managed_volume("default", name, std::path::Path::new("/data"), None)
+                .unwrap();
+        }
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = started.clone();
+        // Dropped at the end, which lets every snapshot finish.
+        let (disk, hung) = std::sync::mpsc::channel::<()>();
+        let hung = std::sync::Mutex::new(hung);
+        let _reports = crate::bun::last_snapshot::FinalSnapshots::register_with(
+            "hung-disk",
+            volumes.path().to_path_buf(),
+            Arc::new(move |_, _, _, _| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = hung.lock().unwrap().recv();
+                Ok(())
+            }),
+            Duration::ZERO,
+        );
+        let (commands, mut received) = mpsc::channel::<AgentCommand>(8);
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                if let AgentCommand::Retire { response, .. } = command {
+                    let _ = response.send(Ok(()));
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let shutdown = CancellationToken::new();
+        let retirer = Retirer {
+            node_name: "hung-disk",
+            cmd_tx: &commands,
+            cluster_http: &http,
+            service_token: &None,
+            checkpoint_path: None,
+            shutdown: &shutdown,
+            io_timeout: Duration::from_secs(10),
+            retire_timeout: Duration::from_secs(10),
+            stop_confirmation_timeout: Duration::from_secs(1),
+            final_snapshot_budget: BUDGET,
+            events: None,
+        };
+        let mut applied: AppliedMap = names
+            .iter()
+            .map(|name| ((name.clone(), "default".into()), AssignmentState::Pending))
+            .collect();
+        let mut waiting = crate::bun::last_snapshot::LastSnapshots::default();
+        let url = format!("http://{}", leader.address);
+        let mut passes = Vec::new();
+        for _ in 0..2 {
+            let began = std::time::Instant::now();
+            retirer
+                .retire_departed(
+                    &mut applied,
+                    &mut waiting,
+                    &url,
+                    &NodeAssignments::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            passes.push(began.elapsed());
+        }
+        drop(disk);
+        agent.abort();
+        assert!(passes[0] >= BUDGET, "{passes:?}");
+        assert!(passes[0] < 2 * BUDGET, "one wait for them all: {passes:?}");
+        assert!(passes[1] < BUDGET, "they've had their wait: {passes:?}");
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), APPS);
+        assert_eq!(applied.len(), APPS, "none is settled, so none is forgotten");
+    }
+
+    /// What changes for `db` once its last snapshot has failed for the first
+    /// time.
+    #[derive(Clone, Copy, PartialEq)]
+    enum ThenDb {
+        StaysStopped,
+        StartsHereAgain,
+        IsRestoredElsewhere,
+    }
+
+    /// How a node got on with a last snapshot that fails.
+    struct FailedSnapshots {
+        /// How many times it tried.
+        tries: usize,
+        /// Whether it still owned `db` after the first failure.
+        owned_meanwhile: bool,
+        /// Whether it owned `db` at the end.
+        owned: bool,
+        /// The warnings it recorded.
+        warnings: Vec<crate::bun::events::ClusterEvent>,
+    }
+
+    /// Run a node that owns `db`, which `relish stop` has stopped, and whose
+    /// disk is full for the first `failures` last snapshots, until `db` is
+    /// settled and some cycles more.
+    async fn failed_last_snapshots(failures: usize, then: ThenDb) -> FailedSnapshots {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let row = crate::bun::snapshot_worker::tests::stopped_app;
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        *leader.desired_apps.lock().unwrap() = Some(vec![row("db", "worker")]);
+        let root = crate::process_scratch::ScratchDir::new();
+        let volumes = crate::process_scratch::ScratchDir::new();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume("default", "db", std::path::Path::new("/data"), None)
+            .unwrap();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        let _reports = crate::bun::last_snapshot::FinalSnapshots::register_with(
+            "worker",
+            volumes.path().to_path_buf(),
+            Arc::new(move |_, _, _, _| {
+                if counted.fetch_add(1, SeqCst) < failures {
+                    return Err(crate::grill::snapshot::SnapshotError::Btrfs(
+                        "No space left on device".into(),
+                    ));
+                }
+                Ok(())
+            }),
+            Duration::from_millis(50),
+        );
+        let checkpoint = crate::cluster::applied::checkpoint_path(root.path());
+        let key = ("db".to_string(), "default".to_string());
+        let owns = AppliedMap::from([(key.clone(), AssignmentState::Pending)]);
+        crate::cluster::applied::save(&checkpoint, &owns).unwrap();
+        let owned = || {
+            crate::cluster::applied::load(&checkpoint)
+                .unwrap()
+                .contains_key(&key)
+        };
+        let events = Arc::new(tokio::sync::RwLock::new(
+            crate::bun::events::EventStore::new(),
+        ));
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_with_events(
+            leader.address,
+            root.path(),
+            commands,
+            Duration::from_secs(2),
+            crate::cluster::deploy_backoff::DeployBackoff::default(),
+            Some(events.clone()),
+        );
+        let mut owned_meanwhile = false;
+        let mut deploying = None;
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            let mut changed = false;
+            let mut settled_at = None;
+            loop {
+                let polls = leader.polls.load(SeqCst);
+                if tries.load(SeqCst) > 0 && !changed {
+                    changed = true;
+                    match then {
+                        ThenDb::StaysStopped => {}
+                        ThenDb::StartsHereAgain => leader.assign(NodeAssignments {
+                            apps: vec![assigned("db", "default", "[app.db]\nimage = 'db:v1'")],
+                            ..Default::default()
+                        }),
+                        ThenDb::IsRestoredElsewhere => {
+                            *leader.desired_apps.lock().unwrap() = Some(vec![row("db", "n2")]);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    owned_meanwhile = owned();
+                }
+                if settled_at.is_none() && changed && (!owned() || deploying.is_some()) {
+                    settled_at = Some(polls);
+                }
+                if settled_at.is_some_and(|at| polls > at + 3 || deploying.is_some()) {
+                    return;
+                }
+                tokio::select! {
+                    command = received.recv() => match answer_housekeeping(command.unwrap()) {
+                        Some(AgentCommand::Retire { response, .. }) => {
+                            let _ = response.send(Ok(()));
+                        }
+                        Some(AgentCommand::AdoptedPlacementMatches { response, .. }) => {
+                            let _ = response.send(false);
+                        }
+                        // Held open: the deploy doesn't end during the test.
+                        Some(AgentCommand::Deploy { events, .. }) => deploying = Some(events),
+                        _ => {}
+                    },
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await
+        .expect("db was never settled");
+        if deploying.is_some() {
+            // Long past the next try's time.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        reconciler.abort();
+        let _ = reconciler.await;
+        FailedSnapshots {
+            tries: tries.load(SeqCst),
+            owned_meanwhile,
+            owned: owned(),
+            warnings: events.read().await.recent(
+                100,
+                None,
+                Some(crate::bun::events::EventSeverity::Warning),
+            ),
+        }
+    }
+
+    /// #3367 review: a last snapshot that fails is tried again, since no
+    /// later sweep takes a stopped app. One that works ends it.
+    #[tokio::test]
+    async fn a_last_snapshot_that_failed_is_tried_again_until_it_works() {
+        let run = failed_last_snapshots(2, ThenDb::StaysStopped).await;
+        assert_eq!(run.tries, 3);
+        assert!(run.owned_meanwhile, "db was forgotten unsnapshotted");
+        assert!(!run.owned);
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+    }
+
+    /// #3367 review: a disk that stays full doesn't keep the node trying for
+    /// ever, and the operator hears of it.
+    #[tokio::test]
+    async fn a_last_snapshot_that_keeps_failing_is_given_up_with_an_event() {
+        let run = failed_last_snapshots(usize::MAX, ThenDb::StaysStopped).await;
+        assert_eq!(
+            run.tries,
+            crate::bun::last_snapshot::LAST_SNAPSHOT_TRIES as usize
+        );
+        assert!(!run.owned);
+        let [warning] = run.warnings.as_slice() else {
+            panic!("{:?}", run.warnings);
+        };
+        assert_eq!(warning.app.as_deref(), Some("db"));
+        assert_eq!(warning.namespace.as_deref(), Some("default"));
+        assert_eq!(warning.node.as_deref(), Some("worker"));
+        assert_eq!(warning.details["last_snapshot"], "failed");
+        assert!(warning.message.contains("No space left"), "{warning:?}");
+    }
+
+    /// #3367 review: once the app runs again its schedule takes it, and a
+    /// try would snapshot a running app as its last word.
+    #[tokio::test]
+    async fn a_failed_last_snapshot_is_not_tried_again_once_the_app_has_started() {
+        let run = failed_last_snapshots(usize::MAX, ThenDb::StartsHereAgain).await;
+        assert_eq!(run.tries, 1);
+        assert!(run.owned, "db is this node's to run");
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+    }
+
+    /// #3367 review: once the app's home has changed, the copy here is an
+    /// old one.
+    #[tokio::test]
+    async fn a_failed_last_snapshot_is_not_tried_again_once_the_home_has_changed() {
+        let run = failed_last_snapshots(usize::MAX, ThenDb::IsRestoredElsewhere).await;
+        assert_eq!(run.tries, 1);
+        assert!(!run.owned);
+        assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+    }
+
+    /// #3367 review: while `api`'s deploy runs, the leader moves `db` on and
+    /// a move brings `cache` here. The sweep must stop taking `db` at once,
+    /// not when the deploy ends, and mustn't take `cache` yet: its copy
+    /// isn't switched in until the next cycle.
+    #[tokio::test]
+    async fn an_app_moved_on_during_a_long_deploy_is_no_longer_snapshotted_here() {
+        use crate::meat::types::AppId;
+        let api = || assigned("api", "default", "[app.api]\nimage = 'api:v1'");
+        let db = AppId::new("db", "default");
+        let leader = ScriptedLeader::serve(NodeAssignments {
+            apps: vec![
+                api(),
+                assigned("db", "default", "[app.db]\nimage = 'db:v1'"),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let root = crate::process_scratch::ScratchDir::new();
+        let (commands, mut received) = mpsc::channel(8);
+        let reconciler = reconciler_for_deadline_test(leader.address, root.path(), commands);
+        let outcome = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            // Held open: api's deploy never ends during the test.
+            let mut deploying = None;
+            loop {
+                tokio::select! {
+                    command = received.recv() => match answer_housekeeping(command.unwrap()) {
+                        Some(AgentCommand::AdoptedPlacementMatches { response, .. }) => {
+                            let _ = response.send(false);
+                        }
+                        Some(AgentCommand::Deploy { config, events }) => {
+                            assert_eq!(deployed_app(&config), "api");
+                            let placed = crate::bun::snapshot_scope::placed_on("worker").unwrap();
+                            assert!(placed.protection(&db).is_some(), "{placed:?}");
+                            deploying = Some(events);
+                            leader.assign(NodeAssignments {
+                                apps: vec![
+                                    api(),
+                                    assigned("cache", "default", "[app.cache]\nimage = 'c:v1'"),
+                                ],
+                                ..Default::default()
+                            });
+                        }
+                        _ => {}
+                    },
+                    placed = snapshot_placement(|placed| placed.protection(&db).is_none()),
+                        if deploying.is_some() => return placed,
+                }
+            }
+        })
+        .await;
+        reconciler.abort();
+        let _ = reconciler.await;
+        let placed = outcome.expect("db was still snapshotted here during api's deploy");
+        assert!(placed.protection(&AppId::new("api", "default")).is_some());
+        assert!(placed.protection(&AppId::new("cache", "default")).is_none());
     }
 
     /// #2114: a protected app deploys only once every replica placed here
@@ -8159,6 +9307,7 @@ command = ["false"]
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         // Watch two more polls after the first deploy: the next poll of the
         // old code redeployed, and the backoff holds off for a minute. The
@@ -8275,6 +9424,7 @@ image = "busybox:latest"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         let running = crate::bun::agent::InstanceStatus {
             id: "default__writer-0".into(),
@@ -8423,6 +9573,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         let (observed, events) = tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             loop {
@@ -8468,6 +9619,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         // Model a lost cleanup reply before allowing confirmed retirement.
         for attempt in 0..2 {
@@ -8538,6 +9690,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         tokio::time::timeout(RECONCILE_HANG_GUARD, async {
             let mut polls = 0;
@@ -8583,6 +9736,7 @@ namespace = "rbtest-interrupted"
             crate::cluster::ClusterHttp::plaintext(),
             Some(root.path().to_path_buf()),
             crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(2100), received.recv())
@@ -9149,7 +10303,7 @@ image = "web:v1"
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             first_seen: Instant::now(),
             resources: None,
         }
@@ -9241,6 +10395,8 @@ image = "web:v1"
         let members = vec![member("a", 1), dead, member("unreported", 3)];
 
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9290,6 +10446,8 @@ image = "web:v1"
         gpu.resource_usage.gpu_total = 4;
         gpu.resource_usage.gpu_used = 1;
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("gpu"), gpu)]),
@@ -9337,6 +10495,8 @@ image = "web:v1"
             egress_affected_workloads: Vec::new(),
         };
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("guarded"), guarded)]),
@@ -9392,6 +10552,8 @@ image = "web:v1"
             }],
         };
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::from([(NodeId::new("unsafe"), unsafe_report)]),
@@ -9421,6 +10583,8 @@ image = "web:v1"
     fn cache_skips_zero_capacity_reports() {
         let members = vec![member("zero", 1)];
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9605,6 +10769,8 @@ image = "web:v1"
         // the catalogue must carry both backends with each node's real IP.
         let members = vec![member("node-a", 5001), member("node-b", 5002)];
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9722,6 +10888,8 @@ image = "web:v1"
 
         let members = vec![member("node-a", 5001)];
         let reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -9959,6 +11127,8 @@ image = "web:v1"
         // both skipped — nothing to resolve.
         let members = vec![member("node-a", 5001)];
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -10414,6 +11584,8 @@ image = "web:v1"
     #[test]
     fn the_autoscaler_leaves_starting_instances_out_of_the_average() {
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -10606,7 +11778,7 @@ image = "web:v1"
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -11292,6 +12464,7 @@ image = "web:v1"
         let kept = homes[0].clone();
         let evidence = crate::bun::diagnostics::DesiredAppEvidence {
             drain_waiting: Vec::new(),
+            force_stopped_on: Vec::new(),
             moving_copies: Vec::new(),
             app: "db".into(),
             namespace: "default".into(),
@@ -11302,6 +12475,7 @@ image = "web:v1"
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -11582,6 +12756,7 @@ image = "web:v1"
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
     }
@@ -12408,6 +13583,286 @@ image = "web:v1"
         assert_eq!(nodes_of(&decisions[0]), ["busy"]);
     }
 
+    /// What the leader `busy` sees when `home` is a member it has only heard
+    /// about: another node's gossip says `home` is alive, and no datagram of
+    /// `home`'s own, which carries its labels, has arrived. The leader has
+    /// `home`'s fresh report. That's a node back after gossip reaped it, and
+    /// it's every node to a leader whose own Bun has just restarted (#3454).
+    /// Both nodes carry `disk=ssd`.
+    async fn home_is_back_before_its_labels() -> (
+        Vec<MembershipSnapshot>,
+        AggregatedState,
+        crate::mustard::protocol::MustardNode<crate::mustard::transport::InMemoryTransport>,
+    ) {
+        use crate::mustard::message::{GossipMessage, GossipPayload, MembershipUpdate};
+
+        let address = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let net = crate::mustard::transport::InMemoryNetwork::new();
+        let mut leader = crate::mustard::protocol::MustardNode::new(
+            NodeId::new("busy"),
+            address(1),
+            crate::mustard::config::GossipConfig::default(),
+            net.register(address(1)).await,
+        );
+        leader.set_advertised_endpoints(9117, 9445, ssd());
+        let relayed = GossipMessage::new(
+            NodeId::new("relay"),
+            1,
+            GossipPayload::Ping {
+                updates: vec![MembershipUpdate {
+                    node_id: NodeId::new("home"),
+                    address: address(2),
+                    state: NodeState::Alive,
+                    incarnation: 7,
+                }],
+            },
+        );
+        assert!(leader.handle_message(address(3), relayed).await);
+
+        let mut reports = AggregatedState::default();
+        for name in ["busy", "home"] {
+            let node = NodeId::new(name);
+            reports.reports.insert(node.clone(), report(4000, 0));
+            reports
+                .readiness
+                .insert(node.clone(), readiness(name, true));
+            reports.capabilities.insert(
+                node.clone(),
+                crate::reporting::types::NodeCapabilityReport {
+                    node_id: node.clone(),
+                    capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
+                    egress_enforcement: Vec::new(),
+                    egress_degraded: false,
+                    egress_affected_workloads: Vec::new(),
+                },
+            );
+            reports
+                .receive_deadlines
+                .insert(node, tokio::time::Instant::now() + Duration::from_secs(30));
+        }
+        let members = leader.membership.snapshot();
+        assert!(members.iter().any(|m| m.node_id.0 == "home"), "{members:?}");
+        (members, reports, leader)
+    }
+
+    fn ssd() -> BTreeMap<String, String> {
+        BTreeMap::from([("disk".to_string(), "ssd".to_string())])
+    }
+
+    /// `home`'s own first datagram, which says what labels it has.
+    fn from_home(labels: BTreeMap<String, String>) -> crate::mustard::message::GossipMessage {
+        use crate::mustard::message::{DirectoryExtension, GossipMessage, GossipPayload};
+
+        let address = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut message = GossipMessage::new(
+            NodeId::new("home"),
+            7,
+            GossipPayload::Ping { updates: vec![] },
+        );
+        message.extension = Some(DirectoryExtension {
+            node_id: NodeId::new("home"),
+            api_address: address(9127),
+            reporting_address: address(9455),
+            leader: None,
+            leader_age_ms: 0,
+            labels,
+            disk_pressured: false,
+            recovery_epoch: None,
+            recovery_id: None,
+            jobs: None,
+            hmac: [0u8; 32],
+        });
+        message
+    }
+
+    fn requiring_ssd(mut spec: AppSpec) -> AppSpec {
+        spec.placement = Some(toml::from_str(r#"required = ["disk=ssd"]"#).unwrap());
+        spec
+    }
+
+    fn pass_over(
+        members: &[MembershipSnapshot],
+        reports: &AggregatedState,
+        desired: &DesiredState,
+    ) -> Vec<crate::meat::types::SchedulingDecision> {
+        let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
+        plan_scheduling_pass(
+            &mut build_cluster_cache(members, reports),
+            desired,
+            &alive,
+            &mut QuotaLedger::default(),
+        )
+    }
+
+    /// #3454: a volume app's node came back, and the leader's pass ran
+    /// before the node's labels arrived. It took "not heard yet" for "no
+    /// longer has the required label" and placed the app on the other
+    /// labelled node, on a new, empty volume.
+    #[tokio::test]
+    async fn a_placed_volume_app_stays_while_its_nodes_labels_are_unheard() {
+        let (members, reports, mut leader) = home_is_back_before_its_labels().await;
+        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+        desired
+            .scheduling
+            .insert(AppId::new("db", "default"), placed_on(&["home"]));
+
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        // Once the node has said it carries the label, nothing moves either.
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+        leader.handle_message(address, from_home(ssd())).await;
+        let members = leader.membership.snapshot();
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// A council recovered from a backup leads with an empty member table, so
+    /// every node's labels are unheard (#3454). The app stays on the home the
+    /// recovery holds for it.
+    #[tokio::test]
+    async fn a_recovered_councils_volume_app_stays_while_labels_are_unheard() {
+        let (members, reports, _) = home_is_back_before_its_labels().await;
+        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+        let db = AppId::new("db", "default");
+        desired.scheduling.insert(db.clone(), placed_on(&["home"]));
+        desired.enter_recovery_epoch(0);
+
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+        assert!(desired.volume_holds.contains(&(db, NodeId::new("home"))));
+    }
+
+    /// The same gap for an app with no placement left (#3454): it waits,
+    /// then goes back to its data.
+    #[tokio::test]
+    async fn a_returning_volume_app_waits_for_its_nodes_labels() {
+        let (members, reports, mut leader) = home_is_back_before_its_labels().await;
+        let (desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+        leader.handle_message(address, from_home(ssd())).await;
+        let members = leader.membership.snapshot();
+        let decisions = pass_over(&members, &reports, &desired);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["home"]);
+    }
+
+    /// A node that says it has no labels is heard, not unknown: an app that
+    /// requires one doesn't wait for it for ever.
+    #[tokio::test]
+    async fn a_node_that_says_it_has_no_labels_is_known_to_have_none() {
+        let (_, reports, mut leader) = home_is_back_before_its_labels().await;
+        let (desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+        leader
+            .handle_message(address, from_home(BTreeMap::new()))
+            .await;
+        let members = leader.membership.snapshot();
+        let decisions = pass_over(&members, &reports, &desired);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["busy"]);
+    }
+
+    /// What a pass decides for one app placed on `nodes`, while `home` is
+    /// back and its labels are unheard.
+    async fn pass_over_placed(
+        spec: AppSpec,
+        nodes: &[&str],
+    ) -> Vec<crate::meat::SchedulingDecision> {
+        let (members, reports, _) = home_is_back_before_its_labels().await;
+        let app = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired.apps.insert(app.clone(), spec);
+        desired.scheduling.insert(app, placed_on(nodes));
+        pass_over(&members, &reports, &desired)
+    }
+
+    /// An ordinary app keeps its replica on a node whose labels haven't been
+    /// heard (#3454): stopping a healthy one for a late datagram helps
+    /// nobody.
+    #[tokio::test]
+    async fn an_ordinary_app_stays_on_a_node_whose_labels_are_unheard() {
+        let decisions = pass_over_placed(requiring_ssd(app_spec(100, 1)), &["home"]).await;
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// The same for a daemon set's copy.
+    #[tokio::test]
+    async fn a_daemon_set_keeps_its_copy_on_a_node_whose_labels_are_unheard() {
+        let mut daemon = requiring_ssd(app_spec(100, 1));
+        daemon.replicas = Replicas::DaemonSet;
+        let decisions = pass_over_placed(daemon, &["busy", "home"]).await;
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// A volume app that requires no label takes no notice of unheard ones,
+    /// placed or not (#3454).
+    #[tokio::test]
+    async fn a_volume_app_without_required_labels_never_waits_for_them() {
+        let (members, reports, _) = home_is_back_before_its_labels().await;
+        let (mut desired, _) = stopped_and_applied_again(app_with_volume(100));
+        let db = AppId::new("db", "default");
+        let decisions = pass_over(&members, &reports, &desired);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["home"]);
+
+        desired.scheduling.insert(db, placed_on(&["home"]));
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+    }
+
+    /// The reason an app that waits for its home's labels gives (#3454): only
+    /// while it has no placement, requires a label and isn't stopped.
+    #[test]
+    fn an_app_waiting_for_its_homes_labels_names_the_home() {
+        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+        let db = AppId::new("db", "default");
+        let unheard = HashMap::from([(NodeId::new("home"), 75), (NodeId::new("other"), 3)]);
+        let waits = |desired: &DesiredState, spec: &AppSpec| {
+            volume_home_unheard(desired, &db, spec, &unheard).map(|home| (home.node, home.for_secs))
+        };
+        let spec = desired.apps[&db].clone();
+        assert_eq!(waits(&desired, &spec), Some(("home".to_string(), 75)));
+        assert_eq!(
+            volume_home_unheard(&desired, &db, &spec, &HashMap::new()),
+            None
+        );
+        assert_eq!(waits(&desired, &app_with_volume(100)), None);
+        assert_eq!(waits(&desired, &requiring_ssd(app_spec(100, 1))), None);
+
+        let mut stopped = desired.clone();
+        stopped.stopped_apps.insert(db.clone());
+        assert_eq!(waits(&stopped, &spec), None);
+        desired.scheduling.insert(db.clone(), placed_on(&["home"]));
+        assert_eq!(waits(&desired, &spec), None);
+    }
+
+    /// A new replica isn't placed on a node whose labels are unheard when
+    /// it requires one, and is when it requires none.
+    #[tokio::test]
+    async fn a_new_app_avoids_a_node_with_unheard_labels_only_if_it_requires_one() {
+        let (members, mut reports, _) = home_is_back_before_its_labels().await;
+        // `busy` has no room, so `home` is the only choice.
+        reports
+            .reports
+            .insert(NodeId::new("busy"), report(4000, 4000));
+        for (spec, expected) in [(requiring_ssd(app_spec(100, 1)), 0), (app_spec(100, 1), 1)] {
+            let mut desired = DesiredState::default();
+            desired.apps.insert(AppId::new("web", "default"), spec);
+            let placed: Vec<String> = pass_over(&members, &reports, &desired)
+                .iter()
+                .flat_map(|decision| &decision.placements)
+                .map(|placement| placement.node_id.0.clone())
+                .collect();
+            assert_eq!(placed, vec!["home".to_string(); expected]);
+        }
+    }
+
     /// #211 made `relish stop` keep the spec; the app's ingress route must
     /// still go, or its host answers 503 instead of 404.
     #[test]
@@ -12977,6 +14432,7 @@ image = "web:v1"
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         let app = AppId::new("web", "default");
@@ -14131,6 +15587,8 @@ image = "web:v1"
     /// `app` listed for it as `(node, ordinal, healthy)`.
     fn reports_running(app: &AppId, running: &[(&str, u32, bool)]) -> AggregatedState {
         let mut reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
             reports: HashMap::new(),
@@ -14565,6 +16023,205 @@ image = "web:v1"
             .clear("n1", crate::cluster::cordon::CordonReason::Drain);
         let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
         assert_eq!(placed_pairs(&decisions, &db), vec![("n1".to_string(), 0)]);
+    }
+
+    /// #3227: a forced drain stops a replica no other node can take, and
+    /// the app runs one short on purpose until the node is uncordoned. The
+    /// scheduler's verdict comes a pass after the drain starts, so the
+    /// first `--force` finds nothing waiting and stops nothing; run again,
+    /// it stops exactly the stranded replica. A replica that has somewhere
+    /// to go still moves, replacement first.
+    #[test]
+    fn a_forced_drain_stops_the_replica_no_node_can_take_and_moves_the_rest() {
+        let web = AppId::new("web", "default");
+        let api = AppId::new("api", "default");
+        let mut desired = DesiredState::default();
+        // Two nodes of 4000m: web's 3000m replicas fill one each, so n2
+        // has no room for a second; api's fits anywhere.
+        let big = app_spec(3000, 2);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&big, &[("n1", 0), ("n2", 1)]));
+        desired.apps.insert(web.clone(), big);
+        desired.apps.insert(api.clone(), app_spec(100, 1));
+        desired.scheduling.insert(api.clone(), placed_on(&["n1"]));
+        let alive = || HashSet::from(["n1", "n2"].map(NodeId::new));
+        let fresh = |desired: &DesiredState, serving: &[(&str, &AppId, u32)]| {
+            let mut cache = ClusterStateCache::new();
+            for name in ["n1", "n2"] {
+                cache.set_node(sched_node(name, 4000, BTreeMap::new()));
+            }
+            for (node, app, ordinal) in serving {
+                cache.record_serving_instance(&NodeId::new(*node), app, *ordinal);
+            }
+            crate::meat::filter::apply_cordons(&mut cache, &desired.cordons);
+            cache
+        };
+        // Commit a pass as the leader does: its placements, and the apps
+        // it found short.
+        let commit = |desired: &mut DesiredState, plan: PassPlan| {
+            for decision in plan.decisions {
+                desired
+                    .scheduling
+                    .insert(decision.app_id, decision.placements);
+            }
+            desired.unschedulable = plan.unschedulable.into_iter().collect();
+        };
+        let everything = [("n1", &web, 0), ("n2", &web, 1), ("n1", &api, 0)];
+
+        // The first forced drain: nothing is known to wait yet.
+        drain_node(&mut desired, "n1", true);
+        assert!(desired.drains["n1"].forced_stops.is_empty());
+        let plan = provenance_of(&mut fresh(&desired, &everything), &desired, alive());
+        assert_eq!(
+            plan.unschedulable[&web].reason,
+            crate::meat::types::UnplacedReason::NoRoom
+        );
+        assert!(placed_pairs(&plan.decisions, &web).is_empty(), "it stays");
+        assert_eq!(
+            placed_pairs(&plan.decisions, &api),
+            vec![("n1".to_string(), 0), ("n2".to_string(), 1)],
+            "api surges"
+        );
+        commit(&mut desired, plan);
+        let drain = crate::cluster::drain::status(&desired, "n1", 10, None).unwrap();
+        assert_eq!(drain.waiting.len(), 1, "{drain:?}");
+
+        // Forced again: exactly web's replica on n1 is stopped.
+        drain_node(&mut desired, "n1", true);
+        let stops = desired.drains["n1"].forced_stops.clone();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!((&stops[0].app, stops[0].ordinal), (&web, 0));
+        assert_eq!(stops[0].blocker, crate::cluster::drain::Blocker::NoNode);
+        let plan = provenance_of(&mut fresh(&desired, &everything), &desired, alive());
+        assert_eq!(
+            placed_pairs(&plan.decisions, &web),
+            vec![("n2".to_string(), 1)],
+            "stopped at once, and started nowhere else"
+        );
+        assert!(
+            placed_pairs(&plan.decisions, &api).is_empty(),
+            "api's replacement doesn't serve yet, so its replica isn't stopped: {:?}",
+            plan.decisions
+        );
+        assert!(!plan.unschedulable.contains_key(&web), "short on purpose");
+        commit(&mut desired, plan);
+
+        // api moves as any drained replica does, once its replacement serves.
+        let moved = [("n2", &web, 1), ("n1", &api, 0), ("n2", &api, 1)];
+        let cache = fresh(&desired, &moved);
+        assert_eq!(grant_drain_steps(&mut desired, &cache), 1);
+        let plan = provenance_of(&mut fresh(&desired, &moved), &desired, alive());
+        assert_eq!(
+            placed_pairs(&plan.decisions, &api),
+            vec![("n2".to_string(), 1)]
+        );
+        commit(&mut desired, plan);
+        let settled = [("n2", &web, 1), ("n2", &api, 1)];
+        let plan = provenance_of(&mut fresh(&desired, &settled), &desired, alive());
+        assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+        assert!(plan.unschedulable.is_empty(), "{:?}", plan.unschedulable);
+
+        // Uncordon: web gets its second replica back.
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        let plan = provenance_of(&mut fresh(&desired, &settled), &desired, alive());
+        let back = placed_pairs(&plan.decisions, &web);
+        assert_eq!(back.len(), 2, "{back:?}");
+        assert!(back.iter().any(|(node, _)| node == "n1"), "{back:?}");
+    }
+
+    /// #3227: while a forced drain holds a replica stopped, its ordinal is
+    /// spoken for. A replica the app adds meanwhile (a scale-up, or a
+    /// replacement for one lost elsewhere) takes another one. Reusing it
+    /// would put a second replica under the stopped one's name, and the
+    /// pass, which never keeps a force-stopped ordinal, would drop and
+    /// place that replica again every tick.
+    #[test]
+    fn a_force_stopped_replicas_ordinal_is_not_reused_while_its_drain_lasts() {
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        // Four wanted, one of them stopped on n1: three run.
+        let spec = app_spec(100, 4);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&spec, &[("n2", 1), ("n3", 2)]));
+        desired.apps.insert(web.clone(), spec);
+        drain_node(&mut desired, "n1", true);
+        desired.drains.get_mut("n1").unwrap().forced_stops.push(
+            crate::cluster::drain::ForcedStop {
+                app: web.clone(),
+                ordinal: 0,
+                blocker: crate::cluster::drain::Blocker::NoNode,
+                reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+                replicas_at_stop: 1,
+            },
+        );
+
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        let ordinals: Vec<u32> = placed_pairs(&decisions, &web)
+            .into_iter()
+            .map(|(_, ordinal)| ordinal)
+            .collect();
+        assert_eq!(ordinals, [1, 2, 3], "not web-0, which is stopped on n1");
+        desired
+            .scheduling
+            .insert(web.clone(), decisions[0].placements.clone());
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &["n1", "n2", "n3"]);
+        assert!(decisions.is_empty(), "settled: {decisions:?}");
+    }
+
+    /// Review of #3227: an app of two, one replica stopped by a forced
+    /// drain and one serving, is scaled to one. The pass keeps the serving
+    /// replica (it wanted 1 - 1 = 0 and stopped it), and the uncordon
+    /// afterwards starts nothing: the stopped replica was the one retired.
+    #[test]
+    fn a_scale_down_during_a_forced_drain_keeps_the_serving_replica() {
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        let spec = app_spec(100, 2);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&spec, &[("n2", 1)]));
+        desired.apps.insert(web.clone(), spec);
+        drain_node(&mut desired, "n1", true);
+        desired.drains.get_mut("n1").unwrap().forced_stops.push(
+            crate::cluster::drain::ForcedStop {
+                app: web.clone(),
+                ordinal: 0,
+                blocker: crate::cluster::drain::Blocker::NoNode,
+                reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+                replicas_at_stop: 2,
+            },
+        );
+        let nodes = ["n1", "n2", "n3"];
+        assert!(plan_with_cordons(&mut three_nodes(), &desired, &nodes).is_empty());
+
+        // Scaled to one, by the spec and then by the autoscaler.
+        let one = app_spec(100, 1);
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&one, &[("n2", 1)]));
+        desired.apps.insert(web.clone(), one);
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &nodes);
+        assert!(decisions.is_empty(), "web-1 stays: {decisions:?}");
+        desired.apps.insert(web.clone(), app_spec(100, 2));
+        desired
+            .scheduling
+            .insert(web.clone(), placed_as(&app_spec(100, 2), &[("n2", 1)]));
+        desired.autoscale_overrides.push((web.to_string(), 1));
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &nodes);
+        assert!(decisions.is_empty(), "web-1 stays: {decisions:?}");
+
+        // The drain ends: the retired replica doesn't come back.
+        desired.drains.clear();
+        desired
+            .cordons
+            .clear("n1", crate::cluster::cordon::CordonReason::Drain);
+        let decisions = plan_with_cordons(&mut three_nodes(), &desired, &nodes);
+        assert!(decisions.is_empty(), "nothing starts: {decisions:?}");
     }
 
     /// The review of #3090 (H1): a leader that has no fresh report from the
@@ -15506,6 +17163,8 @@ image = "web:v1"
         train.port = None;
         gpu.running_apps.push(train);
         let reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(
                 NodeId::new("gpu"),
@@ -15545,6 +17204,8 @@ image = "web:v1"
         let mut gpu = report(4000, 0);
         gpu.resource_usage.gpu_total = 2;
         let reports = AggregatedState {
+            news: 0,
+            received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(
                 NodeId::new("gpu"),
@@ -15719,7 +17380,7 @@ mod audit_stale_endpoints {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: Instant::now(),
             resources: None,
         }];
@@ -15799,7 +17460,7 @@ mod audit_stale_endpoints {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: Instant::now(),
             resources: None,
         };
@@ -15848,7 +17509,7 @@ mod audit_pending_reservations {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -15910,7 +17571,7 @@ mod audit_daemon_self_reservation {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -15988,7 +17649,7 @@ mod reconstructed_daemon_reservations {
             node_id: NodeId::new(name),
             allocatable: Resources::new(1000, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -16074,7 +17735,7 @@ mod audit_placement_revalidation {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -16210,7 +17871,7 @@ mod revalidation_in_place {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels: BTreeMap::from([("zone".to_string(), zone.to_string())]),
+            labels: BTreeMap::from([("zone".to_string(), zone.to_string())]).into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
@@ -16329,7 +17990,7 @@ mod revalidation_in_place {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         };
@@ -16585,7 +18246,7 @@ mod scheduler_policy {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu, 8 * 1024 * 1024 * 1024, 0),
             allocated: Resources::default(),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),

@@ -17,6 +17,9 @@ pub fn lines(app: &TuiApp) -> Vec<Line<'static>> {
 
 /// `zone=a,rack=b`, or `-` for a node with no labels.
 fn labels_cell(row: &NodeRow) -> String {
+    if row.status.labels_unheard {
+        return "not heard yet".to_string();
+    }
     if row.status.labels.is_empty() {
         return "-".to_string();
     }
@@ -70,7 +73,7 @@ fn list(app: &TuiApp) -> Vec<Line<'static>> {
         .data
         .nodes
         .iter()
-        .any(|row| !row.status.labels.is_empty());
+        .any(|row| row.status.labels_unheard || !row.status.labels.is_empty());
     let mut table: Vec<Vec<String>> = vec![
         nodes_cmd::COLUMNS
             .iter()
@@ -311,6 +314,17 @@ mod tests {
     }
 
     // The TUI's nodes view shows what `relish nodes` shows (#2168).
+    #[test]
+    fn a_node_with_unheard_labels_is_not_shown_as_one_without_any() {
+        let data = crate::relish::tui::fixtures::TestScenario::HealthyCluster.data();
+        let mut row = data.nodes[0].clone();
+        assert_eq!(super::labels_cell(&row), "zone=z1");
+        row.status.labels.clear();
+        assert_eq!(super::labels_cell(&row), "-");
+        row.status.labels_unheard = true;
+        assert_eq!(super::labels_cell(&row), "not heard yet");
+    }
+
     #[test]
     fn nodes_view_has_the_relish_nodes_columns() {
         let screen = nodes_screen();

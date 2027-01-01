@@ -631,6 +631,7 @@ instance{instance=\"self-reported\"} 1
                 super::super::series::CPU_THROTTLED_PERCENT,
                 crate::standby::gauge::AGE_METRIC,
                 crate::standby::gauge::RATIO_METRIC,
+                crate::standby::gauge::LATE_METRIC,
             ]
             .map(str::to_string),
         );

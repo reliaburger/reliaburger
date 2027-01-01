@@ -587,8 +587,9 @@ Some work can't move, and the drain names it instead of breaking it:
   the same way, whoever asked for it, with or without `--move-volumes`. A
   move that needs recovery holds the drain until you resolve it; a released
   one doesn't, but `relish drain status` names it first: don't wipe the
-  node until that replica runs healthy elsewhere, since its last good copy
-  may be the one the move set aside there. The status says where it was set
+  node until you've checked that replica has its data elsewhere, since its
+  last good copy may be the one the move set aside there. A replica can run
+  healthy on an empty volume, so its health isn't the test. The status says where it was set
   aside; `relish volumes` lists it if it's still there. A replica with no
   move yet says why: `no move yet:` and the reason, such as the app's budget,
   a rollout in flight, or that the leader is finding a node for it.
@@ -639,7 +640,8 @@ leader has no record of at all is waited for too; decommissioning it is how
 you say it has stopped.
 
 `relish drain` stops when the node is drained (exit 0), when the timeout passes, or when only
-blocked work is left (both exit 1). Either way the node stays cordoned, and a
+blocked work is left (both exit 1). A forced drain also stops, with exit 1,
+when only replicas waiting for a node are left (see below). In every case the node stays cordoned, and a
 timeout stops nothing: the moves carry on and `relish drain status` lists
 what's left. `--no-wait` starts the drain and returns.
 
@@ -653,8 +655,13 @@ only work that can't move is left: `relish drain node-2 --force` stops it and le
 
 `--force` stops the blocked workloads. Their data stays on the node, and they
 stay stopped (not started anywhere else on an empty volume) until you
-uncordon the node; then a volume app goes back to its data. The status lists
-each under `stopped`, never as moved. Until the node has finished stopping
+uncordon the node; then a volume app goes back to its data. On a node with a
+snapshot schedule, each leaves one last snapshot of its managed volumes
+([Snapshots](11_images-and-volumes.md#snapshots)). If you can't wait for the
+node, [restore the app's archive](11_images-and-volumes.md#restoring-onto-any-node)
+onto another one: `relish stop` the app, restore it, and apply it again. It
+runs there with the drain still on, and the uncordon leaves it there. The
+status lists each under `stopped`, never as moved. Until the node has finished stopping
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 
@@ -663,9 +670,9 @@ A replica that could move, but that no other node can take, is listed as
 label only this node has, when no other node has room, or when every other
 node is cordoned or down. The replica keeps running where it is, and moves by
 itself once a node can take it. Until then the drain can't finish, and
-`relish drain` keeps following it until the timeout. `--force` doesn't stop
-such a replica: give another node what the reason names (the label, or room),
-or `relish uncordon` the node.
+`relish drain` keeps following it until the timeout. You have three ways on:
+give another node what the reason names (the label, or room), stop the
+replica with `--force`, or `relish uncordon` the node.
 
 The scheduler finds that out a few seconds after the drain starts, so the
 timeline's `started` line counts such a replica with the ones that move: `2
@@ -675,8 +682,53 @@ follows names the ones that wait.
 ```text
 node-3: draining (started by alice, times out at unix 1765800000)
   waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
-a waiting replica keeps running on node-3 and moves once another node can take it: give one what the reason names, or cancel the drain with `relish uncordon node-3`
+a waiting replica keeps running on node-3 and moves once another node can take it. Give one what the reason names; or `relish drain node-3 --force` stops the 1 waiting replica, and default/web runs 1 replica short until uncordon; or cancel the drain with `relish uncordon node-3`
 ```
+
+`relish drain node-3 --force` stops a waiting replica where it is. It
+starts nowhere else, so its app runs below its replica count, on purpose,
+until you uncordon the node: an app that wants three runs two, and an app
+with one replica runs none. The app isn't reported as unschedulable
+meanwhile, since nothing is trying to place the replica. A replica that
+another node can take is never stopped this way: it still moves, its
+replacement first. If you scale the app down while a replica is stopped
+(or its autoscaler does), the stopped replica is the one that goes: an app
+of two with one stopped, scaled to one, keeps its running replica, and the
+uncordon starts nothing. Scale it up and it still runs one short.
+`relish stop` isn't a scale-down: start the app again during the drain and
+its stopped replica stays stopped until you uncordon. For an app with a
+volume, mind the order: scale it down and up again during the drain, and
+the new replica starts on another node with an empty volume, while the
+stopped one's data stays on the drained node. Delete
+the app and its stopped replicas are forgotten, so an app you apply again
+under the same name starts at its full count. The status lists the stopped
+replica with the scheduler's reason, and each app that runs short:
+
+```text
+node-3: drained (started by alice)
+  forced: what can't move is stopped, its data left in place, and so is what was waiting for a node
+  stopped  default/web replica 1: forced; it had no other node that could take it (no ready node has its required labels), and stays stopped until uncordon
+  short    default/web runs 1 replica short until uncordon: --force stopped what no other node could take
+  stays    system/ship replica 2: a daemon set runs on every node
+node-3 is drained and stays cordoned: do the maintenance, then `relish uncordon node-3`
+```
+
+`--force` stops the replicas that are listed as waiting when you run it.
+The scheduler finds that a replica has nowhere to go a few seconds after the
+drain starts, so `relish drain NODE --force` on a node that isn't draining
+yet stops the blocked workloads and no waiting replica. If one then comes to
+wait, `relish drain` stops following (exit 1) and the status tells you to
+run the same command again:
+
+```text
+a replica that came to wait after `--force` ran keeps running on node-3 and moves once another node can take it. Give one what the reason names; or run `relish drain node-3 --force` again: it stops the 1 waiting replica, and default/web runs 1 replica short until uncordon; or cancel the drain with `relish uncordon node-3`
+```
+
+Read the reason before you run it again. "No room" can pass by itself, when
+another app's deploy finishes and frees the space; a missing label won't.
+`relish uncordon` undoes a stop either way: the app goes back to its full
+count. An OS rollout's drain is never forced, so a waiting replica there
+stays on the node through the reboot.
 
 `relish wtf` shows all of it, so whoever looks at the cluster while you're
 at lunch sees why a node is quiet. A cordon, a drain that's moving work and a
@@ -791,6 +843,15 @@ decisions, and the drain's lines for as long as the drain touched it. A forced
 stop is always `placement.drain_forced`, never a move, so a search for what
 moved won't claim a volume app did.
 
+A replica with nowhere to go reads back the same way. The scheduler's
+verdict is a `placement.drain_waiting` line, and the forced stop says what
+it cost and why:
+
+```text
+2027-01-15 09:01:40   event   placement   placement.drain_forced    node-3        web                       forced drain of node-3 stops default__web-1, which no other node can take (no ready node has its required labels): default/web runs 1 replica short until uncordon
+2027-01-15 09:00:30   event   placement   placement.drain_waiting   node-3        web                       default/web holds the drain of node-3: no node can take a replacement for default__web-1 (no ready node has its required labels (zone=a)), so it stays until a node can, or until --force or uncordon
+```
+
 The leader records these as it sees them, once a second. A drain that starts
 and ends within one second leaves only its requests, and so does one whose
 leader changes at that moment: the new leader starts from what it finds and
@@ -890,7 +951,7 @@ one. The `drained` line is then a warning, and so is the drain's end, and
 both repeat what `relish drain status` says first:
 
 ```text
-node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
+node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until you've checked db#0 has its data elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
 ```
 
 `relish timeline --app db` finds all of it: the move, the leader's choice and
@@ -915,7 +976,9 @@ relish move resolve m4
 An app with more than one replica needs `--replica N` to say which. The
 command prints the move as the council recorded it, and `relish move status`
 follows it through its phases, leading with the outcome: where it goes from
-and to, the phase, and what it's waiting for.
+and to, the phase, and what it's waiting for. A token scoped to some apps or
+namespaces sees the moves of its own apps, so "no moves" there means none of
+its own.
 
 While a move carries a replica, the app runs one replica short, and `relish
 wtf` says so. Its `under-replicated` warning names the move and what it's
@@ -1069,7 +1132,17 @@ council no longer lists it), or a released move's tombstone after a later
 move of the replica completed. `relish volumes` lists them all, as
 `tombstone`, naming the move and saying whether a cold move or a failover set
 it aside; `relish wtf` doesn't count them as orphaned volumes, and the
-snapshot schedule doesn't archive them. Every kind of
+snapshot schedule doesn't archive them. `relish wtf` warns about one whose
+move the cluster still lists as released or waiting for recovery
+(`move-tombstone-kept`), with the move, the volume and the command that
+removes it, for once you've checked the replica has its data. A replica can
+run healthy on an empty volume, so its health isn't the test. A failover's
+or a restore's tombstone says so, since it may hold writes the new copy
+doesn't have: the ones the failover lost, or any newer than the archive. When
+the node is draining, its drain's warning names the tombstone and this one stays quiet. It can't tell
+about a tombstone whose move the cluster no longer lists, or one the node
+never recorded, so look at `relish volumes` before you wipe a node that was
+ever a move's source. Every kind of
 managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes
@@ -1095,8 +1168,10 @@ source whose volume it can't serve, or a target that can't take it, refuses
 the move and the council cancels it with the reason, while the replica keeps
 running where it was. A copy left half-moved by a move that ended oddly is
 kept as `<volume>.move-orphan-<id>`. It may be incomplete (an import can stop
-part-way), so check it before you rely on it: `relish volumes` lists it and `relish
-volumes delete` removes it once you're sure you don't need it.
+part-way), so check it before you rely on it: `relish volumes` lists it as
+`orphaned` with a line naming the move, `relish wtf` warns about it
+(`volume-orphaned`), and `relish volumes delete` removes it once you're sure
+you don't need it.
 
 The council refuses a move, and says why, for a volume app with another
 replica on the source or the target (a volume belongs to its app on each
@@ -1270,9 +1345,11 @@ The leader leaves the failover to you, and says why in its log, in
 is down, in `relish wtf` (`failover-withheld`), when:
 
 - the app says `failover = "manual"`;
-- the copy was older than the app's `max_loss`, plus a minute, when the
-  home was last heard from: failing over would lose more than the app
-  accepted, and only you can say that's better than waiting;
+- the failover might lose more than the app's `max_loss`: the copy's age when
+  the home was last heard from, plus the minute the home may have gone on
+  writing under its lease, is over it. Only you can say that losing more is
+  better than waiting. The leader's line has the sum, and the council refuses
+  such a failover too, whatever the leader thought;
 - the standby is still seeding and the only whole copy is an earlier
   standby's, or the standby is held back (its volume was made again);
 - the home is cordoned, by `relish cordon`, a drain, an OS rollout or an
@@ -1281,6 +1358,29 @@ is down, in `relish wtf` (`failover-withheld`), when:
 - the council was just recovered from a backup or with `--force`: it can't
   know what leases the lost council granted, so it fails nothing over for
   the lease and its margin.
+
+A new leader can't know when the last one heard from the home, so it counts
+to its own takeover. When the home was the leader itself, that's seconds
+later, and `max_loss` has room for it. When the leader is lost *after* the
+home, while it waits out the two minutes, it can be two minutes later, and an
+app with a `max_loss` under about `8m` may then be left to you, although its
+copy was fresh
+([#3446](https://github.com/reliaburger/reliaburger/issues/3446)). If you
+want failovers to survive losing two nodes one after the other, give the app
+a longer window.
+
+All of this compares times from different nodes, so keep their clocks within
+about three seconds of each other, as NTP does. One node whose clock runs
+ahead can't make an old copy look fresh, even when it's the app's node and
+the leader: the standby reports a cut as taken no later than it first asked
+for it, by its own clock. What can still hide a loss is a new leader whose
+clock runs slow, an app's node and standby that both run fast, or a fast
+app's node whose standby forgot when it asked for that copy: its Bun
+restarted in the middle of it, or the copy finished just as the standby was
+briefly told of no such app. An
+automatic failover may then lose more than `max_loss`, by about as much as
+the clocks are out. `relish wtf` doesn't compare the nodes' clocks yet
+([#3445](https://github.com/reliaburger/reliaburger/issues/3445)).
 
 A leader that has just taken over hears each node's capability report
 afresh, within a few seconds. Until the standby's node has reported, the
@@ -1328,11 +1428,12 @@ $ relish timeline --app db
 ```
 
 What the failover lost is at most the writes between the cut and the home's
-last contact with the leader, both on the leader's clock, plus the 55
-seconds a home cut off then could still write under its last lease before
-its owner killed the app. The two minutes spent waiting for gossip to call
-the home dead aren't in it beyond that. That event is a warning, and
-critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
+last contact with the leader, both on the leader's clock, plus the minute a
+home cut off then could still write under its last lease. The two minutes
+spent waiting for gossip to call the home dead aren't in it beyond that. An
+automatic failover's bound is never more than `max_loss`. That event is a
+warning, and critical when the bound was more than `max_loss`, which only a
+failover by hand can be. Its details carry the same numbers (`lost_ms`,
 `cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
 them under `failover` (`loss_bound_ms`).
 
@@ -1394,7 +1495,9 @@ committed; don't ask again until it says.
 
 A failover is refused, by name, when no node holds a whole copy of the
 volume the app runs on, when the copy is on a retired node, and while a
-move of the app is in flight. A copy taken before a move that was then
+move of the app is in flight. That includes a copy kept from before the app was
+started afresh on another node, even once the app is back on its old one
+([standby copies](images-and-volumes#standby-copies)). A copy taken before a move that was then
 cancelled (a drain that gave up, say) still counts: the replica never left.
 While a replacement standby seeds, the last whole copy, on the node that
 held it, is still used by hand.
@@ -1417,22 +1520,24 @@ replica](#moving-a-replica-to-another-node)).
 **Breaking a failover on purpose.** Every release is checked by the
 `failover-recovery` profile, and you can run it yourself from a source
 checkout, on a Mac or on a Linux machine with `/dev/kvm`. It builds a
-throwaway three-node quickstart cluster of its own (it never touches
-yours), puts two nodes' volumes on Btrfs, runs a standby-protected app that
-writes a numbered line a second to its volume, and breaks its failover in
-twelve ways: the home losing power; Bun killed on the standby while the
-leader waits, and again the moment the failover commits; the leader's Bun
-killed just before it decides, and again just after; the new home's Bun
-killed once the app serves there; the old home's Bun killed while it
-becomes the standby again; the home back before two minutes, and back the
-moment the failover commits; the home cut off from both peers with its Bun
-running, and again with its Bun hung; and a home whose Bun freezes with a
-lease renewal in flight and wakes up after the failover. After each, it
-reads the app's own ledger in every copy on the two nodes that can run it
-and checks that no two writers' runs overlapped, that nothing reached a
-copy set aside after the failover was decided, that the loss was within
-`max_loss`, that the app ended up on exactly one node, and that the old home
-became the standby again.
+throwaway three-node quickstart cluster of its own (it never touches yours),
+puts two nodes' volumes on Btrfs, runs a standby-protected app that writes a
+numbered line a second to its volume, and breaks its failover in fourteen
+ways: the home losing power, and again while it's also the leader; Bun
+killed on the standby while the leader waits, and again the moment the
+failover commits; the leader's Bun killed just before it decides, with a
+window wide enough for that and again at the shortest, where the app must
+wait for a person, and once more just after it decides; the new home's Bun
+killed once the app serves there; the old home's Bun killed while it becomes
+the standby again; the home back before two minutes, and back the moment the
+failover commits; the home cut off from both peers with its Bun running, and
+again with its Bun hung; and a home whose Bun freezes with a lease renewal
+in flight and wakes up after the failover. After each, it reads the app's
+own ledger in every copy on the two nodes that can run it and checks that no
+two writers' runs overlapped, that nothing reached a copy set aside after
+the failover was decided, that the loss was within `max_loss`, that the app
+ended up on exactly one node, that its ledger there continues the one it had
+before the fault, and that the old home became the standby again.
 
 ```sh
 scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \
@@ -1441,12 +1546,13 @@ scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
   --only zombie-partitioned,zombie-hung-bun
 ```
 
-All twelve take about 40 minutes, and the record says what each
-one proves and what it saw. These are real faults, a `kill -9`, a power
-cut, an nftables partition, a `SIGSTOP`, which is why it's a script with a
-shell on each VM and not part of `relish test --chaos`: the chaos suite
-works through Bun's API, under the cluster's own test policy, and its
-node-kill fault leaves Bun running.
+All fourteen take about 75 minutes, since the one that ends a race runs three
+times (`--only NAME:COUNT` repeats any of them), and the record says what each one
+proves, what it saw and how long each new leader took to take over. These
+are real faults, a `kill -9`, a power cut, an nftables partition, a
+`SIGSTOP`, which is why it's a script with a shell on each VM and not part
+of `relish test --chaos`: the chaos suite works through Bun's API, under the
+cluster's own test policy, and its node-kill fault leaves Bun running.
 
 ## Sizing a node's disk
 

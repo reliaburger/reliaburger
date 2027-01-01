@@ -105,6 +105,7 @@ async fn scheduler_repairs_a_catalogue_replaced_after_its_last_publication() {
             dns_required: false,
             reconstruction: Default::default(),
             stale_node_grace: Duration::from_secs(300),
+            report_interval: Duration::from_secs(5),
             drain_view: Default::default(),
             volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
         },
@@ -253,7 +254,7 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         })
@@ -309,6 +310,7 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
             dns_required: false,
             reconstruction: Default::default(),
             stale_node_grace: Duration::from_secs(300),
+            report_interval: Duration::from_secs(5),
             drain_view: Default::default(),
             volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
         },
@@ -382,6 +384,475 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
     shutdown.cancel();
     council.shutdown().await.unwrap();
     assert_eq!(placed.expect("the app was never placed"), ["idle"]);
+}
+
+/// A one-voter council that leads, for a test that runs the leader's loop
+/// without a node behind it.
+async fn lone_leader(port: u16) -> std::sync::Arc<CouncilNode> {
+    let router = InMemoryRaftRouter::new();
+    let council = std::sync::Arc::new(
+        CouncilNode::new(
+            1,
+            fast_council_config(),
+            InMemoryRaftNetworkFactory::new(1, router.clone()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    router.register(1, &council).await;
+    council
+        .initialize(BTreeMap::from([(1, node_info(1, port))]))
+        .await
+        .unwrap();
+    let mut metrics = council.metrics();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while metrics.borrow().current_leader != Some(1) {
+            metrics.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    council
+}
+
+/// Everything the leader wants to hear from `node` before it places an app
+/// there: a fresh report with room for `cpu_millicores`, what it can run,
+/// and that it's ready.
+fn report_ready(
+    reports: &mut reliaburger::reporting::aggregator::AggregatedState,
+    node: &NodeId,
+    cpu_millicores: u32,
+) {
+    let mut report = job_filled_report(&node.0, 0);
+    report.resource_usage.cpu_total_millicores = cpu_millicores;
+    reports.reports.insert(node.clone(), report);
+    reports.receive_deadlines.insert(
+        node.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(300),
+    );
+    reports.capabilities.insert(
+        node.clone(),
+        reliaburger::reporting::types::NodeCapabilityReport {
+            node_id: node.clone(),
+            capabilities: reliaburger::meat::cluster_state::NodeCapabilities {
+                containers: true,
+                ..Default::default()
+            },
+            egress_enforcement: Vec::new(),
+            egress_degraded: false,
+            egress_affected_workloads: Vec::new(),
+        },
+    );
+    reports.readiness.insert(
+        node.clone(),
+        reliaburger::reporting::types::NodeReadinessReport {
+            node_id: node.clone(),
+            evidence: reliaburger::bun::readiness::NodeReadinessEvidence {
+                ready: true,
+                observed_at_unix_ms: 1,
+                subsystems: Vec::new(),
+            },
+        },
+    );
+}
+
+/// Run the leader's loop over `members` and `reports` until `shutdown`.
+fn lead_with_reports(
+    council: &std::sync::Arc<CouncilNode>,
+    members: watch::Receiver<Vec<MembershipSnapshot>>,
+    reports: watch::Receiver<reliaburger::reporting::aggregator::AggregatedState>,
+    shutdown: &CancellationToken,
+) {
+    reliaburger::cluster::orchestrate::spawn_leader_scheduler(
+        council.clone(),
+        members,
+        reports,
+        reliaburger::cluster::orchestrate::LeaderSchedulerSettings {
+            dns_required: false,
+            reconstruction: Default::default(),
+            stale_node_grace: Duration::from_secs(300),
+            report_interval: Duration::from_secs(5),
+            drain_view: Default::default(),
+            volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
+        },
+        None,
+        None,
+        shutdown.clone(),
+    );
+}
+
+/// The nodes `app` is placed on.
+async fn placed_on(council: &CouncilNode, app: &reliaburger::meat::AppId) -> Vec<String> {
+    council
+        .desired_state()
+        .await
+        .scheduling
+        .get(app)
+        .map(|placements| placements.iter().map(|p| p.node_id.0.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// #3374: the leader acts on a new spec, and on a report with news, when
+/// they arrive. Each round needs one pass for the spec, which fits nowhere
+/// yet, and one for the report that makes room. On the tick alone that's
+/// two ticks of two seconds a round, and with only one of them working,
+/// one tick.
+#[tokio::test]
+async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick() {
+    const ROUNDS: u64 = 5;
+    let council = lone_leader(9447).await;
+    let mut metrics = council.metrics();
+
+    let node = NodeId::new("only");
+    let member = MembershipSnapshot {
+        node_id: node.clone(),
+        address: addr(7001),
+        state: NodeState::Alive,
+        incarnation: 1,
+        is_council: false,
+        is_leader: false,
+        labels: BTreeMap::new().into(),
+        first_seen: std::time::Instant::now(),
+        resources: None,
+    };
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    report_ready(&mut reports, &node, 1000);
+    let (_members, membership_rx) = watch::channel(vec![member]);
+    let (reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    lead_with_reports(&council, membership_rx, reports_rx, &shutdown);
+
+    let router = crate::rollout_failed::api_router(&council);
+    // A hang guard; the time is checked below. Round 0 only sees the
+    // leader past its learning period.
+    let took = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut rounds = Vec::new();
+        for round in 0..=ROUNDS {
+            let began = tokio::time::Instant::now();
+            let app = reliaburger::meat::AppId::new(format!("web-{round}"), "default");
+            // Through the API: what it commits isn't a bare app spec.
+            crate::rollout_failed::apply(
+                &router,
+                &format!("[app.web-{round}]\nimage = 'example:v1'\ncpu = '900m'\n"),
+            )
+            .await;
+            if round > 0 {
+                while !council
+                    .desired_state()
+                    .await
+                    .unschedulable
+                    .contains_key(&app)
+                {
+                    metrics.changed().await.unwrap();
+                }
+                reports.send_modify(|state| {
+                    let report = state.reports.get_mut(&node).unwrap();
+                    report.resource_usage.cpu_total_millicores += 1000;
+                    state.news += 1;
+                });
+            }
+            while council
+                .desired_state()
+                .await
+                .scheduling
+                .get(&app)
+                .is_none_or(|placements| placements.is_empty())
+            {
+                metrics.changed().await.unwrap();
+            }
+            if round > 0 {
+                rounds.push(began.elapsed());
+            } else {
+                // For ten seconds after its election, the leader leaves new
+                // specs to the tick.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+        rounds
+    })
+    .await;
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    let rounds = took.expect("an app was never placed");
+    // With either half broken, every round waits for a tick and takes about
+    // two seconds. So one quick round is proof enough, and a busy machine
+    // may be slow in the others.
+    let fastest = rounds.iter().min().unwrap();
+    assert!(
+        *fastest < Duration::from_secs(1),
+        "the leader waited for its tick in every round: {rounds:?}"
+    );
+}
+
+/// #3374 makes the leader act on news at once, and #3454 was about acting
+/// too soon. A node is back in the member list through another node's
+/// gossip, so its labels aren't known yet, but it has reported. Then news
+/// from a second node wakes the leader. That pass must leave a volume app on
+/// its home, though the second node has the label the app requires.
+///
+/// In each round the same pass has to place another app, so the test can't
+/// pass because no pass ran. The fastest round shows that the wake ran it,
+/// and not the tick.
+#[tokio::test]
+async fn an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_yet() {
+    use reliaburger::meat::AppId;
+
+    const ROUNDS: u32 = 5;
+    let council = lone_leader(9448).await;
+    let mut metrics = council.metrics();
+    let (home, spare) = (NodeId::new("home"), NodeId::new("spare"));
+    let label = |key: &str, value: &str| (key.to_string(), value.to_string());
+    let home_labels = BTreeMap::from([label("disk", "ssd")]);
+    let spare_labels = BTreeMap::from([label("disk", "ssd"), label("role", "web")]);
+
+    // Built by gossip's own table, as the leader's are: an update that
+    // another node relays brings a member without its labels.
+    let members_with = |known: &[(&NodeId, &BTreeMap<String, String>)], all: &[&NodeId]| {
+        let mut table = reliaburger::mustard::membership::MembershipTable::new();
+        for (port, node) in (7001..).zip(all) {
+            table.apply_update(
+                &reliaburger::mustard::message::MembershipUpdate {
+                    node_id: (*node).clone(),
+                    address: addr(port),
+                    state: NodeState::Alive,
+                    incarnation: 1,
+                },
+                std::time::Instant::now(),
+            );
+        }
+        for (node, labels) in known {
+            table.set_labels(node, labels);
+        }
+        table.snapshot()
+    };
+    let only_home = members_with(&[(&home, &home_labels)], &[&home]);
+    let both_known = members_with(
+        &[(&home, &home_labels), (&spare, &spare_labels)],
+        &[&home, &spare],
+    );
+    let home_unlabelled = members_with(&[(&spare, &spare_labels)], &[&home, &spare]);
+
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    report_ready(&mut reports, &home, 4000);
+    // Room for the volume app, and for none of the others. Each round
+    // leaves 100m spare, which mustn't add up to room for the next one.
+    report_ready(&mut reports, &spare, 400);
+    let (members, membership_rx) = watch::channel(only_home);
+    let (reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    lead_with_reports(&council, membership_rx, reports_rx, &shutdown);
+
+    let router = crate::rollout_failed::api_router(&council);
+    let db = AppId::new("db", "default");
+    let rounds = tokio::time::timeout(Duration::from_secs(60), async {
+        crate::rollout_failed::apply(
+            &router,
+            "[app.db]\nimage = 'example:v1'\ncpu = '100m'\n\n\
+             [[app.db.volumes]]\npath = '/data'\n\n\
+             [app.db.placement]\nrequired = ['disk=ssd']\n",
+        )
+        .await;
+        while placed_on(&council, &db).await != ["home"] {
+            metrics.changed().await.unwrap();
+        }
+
+        let mut rounds = Vec::new();
+        for round in 0..ROUNDS {
+            members.send_replace(both_known.clone());
+            let web = AppId::new(format!("web-{round}"), "default");
+            crate::rollout_failed::apply(
+                &router,
+                &format!(
+                    "[app.web-{round}]\nimage = 'example:v1'\ncpu = '900m'\n\n\
+                     [app.web-{round}.placement]\nrequired = ['role=web']\n"
+                ),
+            )
+            .await;
+            while !council
+                .desired_state()
+                .await
+                .unschedulable
+                .contains_key(&web)
+            {
+                metrics.changed().await.unwrap();
+            }
+
+            members.send_replace(home_unlabelled.clone());
+            let began = tokio::time::Instant::now();
+            reports.send_modify(|state| {
+                let report = state.reports.get_mut(&spare).unwrap();
+                report.resource_usage.cpu_total_millicores += 1000;
+                state.news += 1;
+            });
+            while placed_on(&council, &web).await.is_empty() {
+                metrics.changed().await.unwrap();
+            }
+            rounds.push(began.elapsed());
+            assert_eq!(
+                placed_on(&council, &db).await,
+                ["home"],
+                "round {round}: the volume app left its data"
+            );
+        }
+        rounds
+    })
+    .await;
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    let rounds = rounds.expect("an app was never placed");
+    let fastest = rounds.iter().min().unwrap();
+    assert!(
+        *fastest < Duration::from_secs(1),
+        "the tick ran every pass, and not the wake: {rounds:?}"
+    );
+}
+
+/// A live member as the leader's gossip shows it, with no labels.
+fn live_member(node: &NodeId, port: u16) -> MembershipSnapshot {
+    MembershipSnapshot {
+        node_id: node.clone(),
+        address: addr(port),
+        state: NodeState::Alive,
+        incarnation: 1,
+        is_council: false,
+        is_leader: false,
+        labels: BTreeMap::new().into(),
+        first_seen: std::time::Instant::now(),
+        resources: None,
+    }
+}
+
+/// #3374 makes the leader act on a new spec at once. A leader that has just
+/// taken over still waits for the nodes it knows (the learning period):
+/// placed early, all of the app would land on the nodes that had reported.
+#[tokio::test]
+async fn a_new_leader_places_nothing_early_while_a_node_it_knows_has_not_reported() {
+    let council = lone_leader(9449).await;
+    let mut metrics = council.metrics();
+    let (heard, silent) = (NodeId::new("heard"), NodeId::new("silent"));
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    report_ready(&mut reports, &heard, 4000);
+    let (_members, membership_rx) =
+        watch::channel(vec![live_member(&heard, 7001), live_member(&silent, 7002)]);
+    let (reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    lead_with_reports(&council, membership_rx, reports_rx, &shutdown);
+
+    let router = crate::rollout_failed::api_router(&council);
+    let web = reliaburger::meat::AppId::new("web", "default");
+    crate::rollout_failed::apply(&router, "[app.web]\nimage = 'example:v1'\nreplicas = 2\n").await;
+    // Wake the leader early too: a spec alone doesn't, right after an
+    // election.
+    reports.send_modify(|state| state.news += 1);
+    // Longer than the wake and the tick take, and far shorter than the
+    // learning period's own 15 s limit.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let early = placed_on(&council, &web).await;
+
+    reports.send_modify(|state| {
+        report_ready(state, &silent, 4000);
+        state.news += 1;
+    });
+    let placed = tokio::time::timeout(Duration::from_secs(30), async {
+        while placed_on(&council, &web).await.is_empty() {
+            metrics.changed().await.unwrap();
+        }
+        placed_on(&council, &web).await
+    })
+    .await;
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    assert!(early.is_empty(), "placed before silent reported: {early:?}");
+    let mut placed = placed.expect("web was never placed");
+    placed.sort();
+    assert_eq!(placed, ["heard", "silent"]);
+}
+
+/// What the manual says to do with an app applied before the other nodes
+/// joined: all of it stays on the first node, and scaling it down to one
+/// and back up spreads it.
+#[tokio::test]
+async fn scaling_down_and_up_spreads_an_app_that_landed_on_one_node() {
+    use tower::ServiceExt;
+
+    let council = lone_leader(9450).await;
+    let mut metrics = council.metrics();
+    let nodes = ["first", "second", "third"].map(NodeId::new);
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    report_ready(&mut reports, &nodes[0], 4000);
+    let (members, membership_rx) = watch::channel(vec![live_member(&nodes[0], 7001)]);
+    let (reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    lead_with_reports(&council, membership_rx, reports_rx, &shutdown);
+
+    let router = crate::rollout_failed::api_router(&council);
+    let web = reliaburger::meat::AppId::new("web", "default");
+    let spread = tokio::time::timeout(Duration::from_secs(60), async {
+        crate::rollout_failed::apply(&router, "[app.web]\nimage = 'example:v1'\nreplicas = 3\n")
+            .await;
+        while placed_on(&council, &web).await.len() != 3 {
+            metrics.changed().await.unwrap();
+        }
+        assert_eq!(placed_on(&council, &web).await, ["first"; 3]);
+
+        // The others join and report: nothing moves by itself.
+        members.send_replace(
+            (7001..)
+                .zip(&nodes)
+                .map(|(port, node)| live_member(node, port))
+                .collect(),
+        );
+        reports.send_modify(|state| {
+            report_ready(state, &nodes[1], 4000);
+            report_ready(state, &nodes[2], 4000);
+            state.news += 1;
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(placed_on(&council, &web).await, ["first"; 3]);
+
+        for replicas in [1, 3] {
+            let request = axum::http::Request::post("/v1/scale/web/default")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(format!(
+                    "{{\"replicas\":{replicas}}}"
+                )))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+            while placed_on(&council, &web).await.len() != replicas {
+                metrics.changed().await.unwrap();
+            }
+        }
+        let mut spread = placed_on(&council, &web).await;
+        spread.sort();
+        spread
+    })
+    .await;
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    assert_eq!(
+        spread.expect("web never reached its count"),
+        ["first", "second", "third"]
+    );
 }
 
 /// The leader's tick publishes the endpoint catalogue before it plans. The
@@ -469,7 +940,7 @@ async fn a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue() {
         incarnation: 1,
         is_council: false,
         is_leader: false,
-        labels: BTreeMap::new(),
+        labels: BTreeMap::new().into(),
         first_seen: std::time::Instant::now(),
         resources: None,
     }];
@@ -531,6 +1002,7 @@ async fn a_pass_is_admitted_in_the_tick_that_also_publishes_the_catalogue() {
             dns_required: false,
             reconstruction: Default::default(),
             stale_node_grace: Duration::from_secs(300),
+            report_interval: Duration::from_secs(5),
             drain_view: Default::default(),
             volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
         },
@@ -582,7 +1054,7 @@ async fn agent_nodes_returns_membership() {
             incarnation: 1,
             is_council: true,
             is_leader: true,
-            labels: BTreeMap::from([("zone".to_string(), "us-east".to_string())]),
+            labels: BTreeMap::from([("zone".to_string(), "us-east".to_string())]).into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         },
@@ -593,7 +1065,7 @@ async fn agent_nodes_returns_membership() {
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: BTreeMap::new(),
+            labels: BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         },
@@ -609,6 +1081,7 @@ async fn agent_nodes_returns_membership() {
         raft_metrics_rx: None,
         council: None,
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: None,
         partition_blocklists: Default::default(),
         crl_handle: Default::default(),
@@ -711,6 +1184,7 @@ async fn agent_council_returns_raft_state() {
         raft_metrics_rx: Some(raft_metrics_rx),
         council: Some(council.clone()),
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: None,
         partition_blocklists: Default::default(),
         crl_handle: Default::default(),
@@ -885,6 +1359,7 @@ async fn agent_snapshot_request_returns_instances() {
         raft_metrics_rx: None,
         council: None,
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: None,
         partition_blocklists: Default::default(),
         crl_handle: Default::default(),
@@ -945,6 +1420,7 @@ async fn worker_without_council_metrics_excludes_its_own_stale_endpoints() {
         raft_metrics_rx: None,
         council: None,
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: None,
         partition_blocklists: Default::default(),
         crl_handle: Default::default(),

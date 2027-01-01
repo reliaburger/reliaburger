@@ -266,7 +266,7 @@ mod tests {
             node_id: NodeId::new(name),
             allocatable: Resources::new(cpu_alloc, 4096, 0),
             allocated: Resources::new(cpu_used, 0, 0),
-            labels,
+            labels: labels.into(),
             ready: true,
             cordoned: false,
             capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
