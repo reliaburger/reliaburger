@@ -1052,7 +1052,7 @@ mod tests {
             "retired-worker": {
                 "node_id": "retired-worker", "retired_by": "token:operator",
                 "reason": "powered off for maintenance", "retired_at_unix_ms": 100,
-                "released_placements": {"run1": 2}
+                "released_placements": {"run1": 2}, "held_copies_lost": []
             }
         });
         assert!(handle.retired_node_ids().is_empty());

@@ -92,6 +92,28 @@ pub struct NodeRetirement {
     /// This fenced identity no longer retains cluster discovery publications.
     #[serde(default)]
     pub released_endpoint_consumer: bool,
+    /// Apps whose standby copy of an old volume, held back since the app
+    /// has a new one, was on this node: its last copy (#3453).
+    pub held_copies_lost: Vec<crate::meat::types::AppId>,
+}
+
+impl NodeRetirement {
+    /// What to tell the operator about [`Self::held_copies_lost`]: one line
+    /// for each app.
+    pub fn lost_copies(&self) -> Vec<String> {
+        let node = &self.node_id;
+        self.held_copies_lost
+            .iter()
+            .map(|app| {
+                format!(
+                    "{node} held the last copy of {app}'s old volume: Reliaburger can't reach it \
+                     any more, so it's only on that node's disk. {app} still has no standby: to \
+                     give it one, {}",
+                    crate::standby::advice::start_over(node)
+                )
+            })
+            .collect()
+    }
 }
 
 /// Accept only identities a node could have started with: one DNS label,
@@ -108,6 +130,44 @@ pub fn validate_node_id(node_id: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3453: the answer to a decommission names each old volume whose last
+    /// copy went with the node, and says how to give the app a standby.
+    #[test]
+    fn a_retirement_names_the_held_copies_that_went_with_the_node() {
+        let mut retirement = NodeRetirement {
+            node_id: "node-2".into(),
+            retired_by: "alice".into(),
+            reason: "gone".into(),
+            retired_at_unix_ms: 1,
+            released_placements: BTreeMap::new(),
+            released_registry_writers: BTreeMap::new(),
+            released_node_fault: None,
+            released_endpoint_consumer: false,
+            held_copies_lost: Vec::new(),
+        };
+        assert!(retirement.lost_copies().is_empty());
+        retirement.held_copies_lost = vec![crate::meat::types::AppId::new("db", "default")];
+        let said = retirement.lost_copies();
+        assert_eq!(said.len(), 1);
+        for part in [
+            "node-2 held the last copy of default/db's old volume",
+            "only on that node's disk",
+            "has no standby",
+        ] {
+            assert!(said[0].contains(part), "no {part:?}: {}", said[0]);
+        }
+        let out = said[0].find("copy the old volume's files out").unwrap();
+        assert!(
+            out < said[0].find("drop `[standby]`").unwrap(),
+            "{}",
+            said[0]
+        );
+        assert_eq!(
+            serde_json::to_value(&retirement).unwrap()["held_copies_lost"][0]["name"],
+            "db"
+        );
+    }
 
     #[test]
     fn the_retired_identity_list_is_nearly_full_from_ninety_percent() {

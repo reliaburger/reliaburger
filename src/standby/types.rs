@@ -665,6 +665,22 @@ impl Standbys {
             .filter(move |record| record.node.as_ref() == Some(node))
     }
 
+    /// The apps whose record holds back an old volume's last copy on `node`:
+    /// what's lost with it.
+    pub fn held_copies_on(&self, node: &str) -> Vec<AppId> {
+        self.records
+            .values()
+            .filter(|record| record.held_back())
+            .filter(|record| {
+                record
+                    .last_whole_cut
+                    .as_ref()
+                    .is_some_and(|whole| whole.node.0 == node)
+            })
+            .map(|record| record.app.clone())
+            .collect()
+    }
+
     /// Forget `app`'s record: the app is gone, or its spec has no
     /// `[standby]`. The generation counter keeps counting.
     pub fn forget(&mut self, app: &AppId) -> bool {

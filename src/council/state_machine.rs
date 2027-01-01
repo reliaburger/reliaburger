@@ -3717,6 +3717,7 @@ impl StateMachineInner {
                     released_registry_writers,
                     released_node_fault,
                     released_endpoint_consumer,
+                    held_copies_lost: self.state.standbys.held_copies_on(node_id),
                 };
                 self.state
                     .security_state
@@ -11095,6 +11096,7 @@ mod tests {
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         assert!(is_refused(inner.apply_request(&cordon(
@@ -17546,6 +17548,43 @@ mod tests {
                 next_standby(&inner.state, &db, false),
                 Some(crate::standby::StandbyChange::Assign { .. })
             ));
+        }
+    }
+
+    /// #3453: retiring the node that holds an old volume's last copy takes
+    /// the copy with it, and the answer, asked again too, names the app. A
+    /// standby's ordinary copy isn't the last of anything, so it's not
+    /// named.
+    #[test]
+    fn decommissioning_the_copys_node_names_the_app_that_lost_it() {
+        for held in [false, true] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            if held {
+                place_db(&mut inner, &db, "c");
+            }
+            let retire = |node: &str| RaftRequest::DecommissionNode {
+                node_id: node.into(),
+                retired_by: "operator".into(),
+                reason: "gone".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            };
+            let lost = |response| match response {
+                Some(CouncilResponse::NodeDecommissioned { retirement }) => {
+                    retirement.held_copies_lost
+                }
+                other => panic!("{other:?}"),
+            };
+            assert!(lost(inner.apply_request(&retire("d"))).is_empty());
+            let expected = if held { vec![db.clone()] } else { vec![] };
+            for _ in 0..2 {
+                assert_eq!(lost(inner.apply_request(&retire("b"))), expected);
+            }
+            // The hold is the operator's to end, lost copy or not.
+            assert_eq!(inner.state.standbys.get(&db).unwrap().held_back(), held);
         }
     }
 
