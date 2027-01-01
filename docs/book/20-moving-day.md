@@ -1660,12 +1660,190 @@ holds, the scheduler's first constraint, and stays a pure function. Naming
 each node is a follow-up (#3237), if the one reason turns out not to be
 enough.
 
-What we didn't change is what such a drain does. `relish drain` still
+What that fix didn't change is what such a drain does. `relish drain` still
 follows it to its timeout, since a node that gains the label lets it move.
-`--force` still doesn't stop the replica: `forced_stops` lists blocked
-workloads only. Whether it should is a policy question, so the messages
-stop offering `--force` for a drain that only waits, and offer what does
-end it: give another node what the reason names, or uncordon.
+And `--force` didn't stop the replica: `forced_stops` listed blocked
+workloads only. Whether it should was a policy question, so at first the
+messages stopped offering `--force` for a drain that only waits.
+
+### Forcing a replica that waits
+
+The answer to the policy question came with the next issue (#3227): yes. You
+drain a node because you need it empty. If the only thing left on it is a
+stateless replica that no other node can take, waiting for a label that
+will never arrive isn't maintenance. `relish drain NODE --force` now stops
+that replica too, and the app runs below its count, on purpose, until you
+uncordon the node.
+
+Most of the machinery was already there. A forced drain records a
+`ForcedStop` for each replica it stops, `wanted_replicas` subtracts those
+from the app's count, and the scheduler doesn't start a stopped replica
+anywhere while the drain lasts. That was built for volume apps, whose data
+is the reason they can't go elsewhere. A replica with nowhere to go needs
+the same three things, for a different reason. So `Blocker` gets a third
+variant, and the stop carries the scheduler's reason:
+
+```rust
+pub enum Blocker {
+    ManagedVolume,
+    HostPath,
+    /// It could move, but no other node can take it.
+    NoNode,
+}
+
+pub struct ForcedStop {
+    pub app: AppId,
+    pub ordinal: u32,
+    pub blocker: Blocker,
+    /// The scheduler's reason, for `Blocker::NoNode`; `None` otherwise.
+    pub reason: Option<UnplacedReason>,
+}
+```
+
+A Rust enum variant can carry data, so `NoNode(UnplacedReason)` was the
+first thing we wrote. We took it out for the JSON. serde writes a variant
+with no data as a string (`"managed_volume"`) and one with data as an
+object (`{"no_node": "no_room"}`), so `blocker` would have been a string in
+some rows of `relish drain status -o json` and an object in others. An
+agent reading that field shouldn't need to check its type first. The
+`Option` field keeps `blocker` a string everywhere, at the price of two
+fields that have to agree, and only `forced_stops` ever builds a stop.
+
+`forced_stops` runs inside the state machine, when it applies the
+`DrainStart` entry, so it may read nothing but the council's state: every
+node applies the same entry and must record the same stops. That's fine
+here, because the list of waiting replicas is itself a pure function of
+that state. `forced_stops` calls `waiting_for_a_node` for each app on the
+node and adds what it returns.
+
+That purity has a consequence you can see from the command line. The
+scheduler writes an app's shortfall a pass after the drain's cordon lands.
+So on a node that isn't draining yet, `relish drain NODE --force` finds no
+replica waiting, and stops none. A pass or two later the replica shows up
+as `waiting`. Now nothing more will happen by itself, so `relish drain`
+stops following and says so:
+
+```text
+node-3: draining (started by alice, times out 2027-01-15T08:30:00Z)
+  forced: what can't move is stopped, its data left in place, and so is what was waiting for a node
+  waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
+a replica that came to wait after `--force` ran keeps running on node-3 and moves once another node can take it. Give one what the reason names; or run `relish drain node-3 --force` again: it stops the 1 waiting replica, and default/web runs 1 replica short until uncordon; or cancel the drain with `relish uncordon node-3`
+```
+
+Run it again and the replica stops. Could the drain do that second step
+for you? There are two places it could. The state machine could add the
+stops when the shortfall record lands, which is deterministic and about ten
+lines. Or `relish drain --force` could send the request again when it sees
+a replica waiting. We built neither, for the same reason. A shortfall isn't
+always permanent. "No room" can be true for one pass, while another app's
+surge holds the last free CPU, and false on the next. A drain that stopped
+every replica the moment it was listed would take an app below its count
+for something that fixes itself in two seconds. With the explicit second
+run, a person has read the reason before anything stops. The stop is still
+only as fresh as the scheduler's last pass, a few seconds at most, and
+`relish uncordon` undoes it.
+
+The record being a pass old matters in the other direction too. Right
+after the stop is recorded, the council still says the app is one short,
+because the scheduler hasn't run since. Read naively, that makes the app's
+*next* replica on the node look stranded, and a second `--force` typed in
+that window would stop a replica whose replacement is already starting.
+`waiting_for_a_node` closes the window with what the council knows now:
+
+```rust
+let wanted = wanted_replicas(desired, app, spec)
+    .map_or(short.wanted as usize, |now| now.min(short.wanted as usize));
+let missing = wanted.saturating_sub(short.placed as usize);
+```
+
+`map_or` is `Option`'s "use this default for `None`, or apply this function
+to the value". The app wants one fewer than the record says, so it's
+missing one fewer, and nothing else waits.
+
+The scheduler needed one line. A drain's stateless replicas go into a
+`leaving` list, and a leaving replica stops only once its replacement
+serves. A forced one is left out of that list, so the pass drops it at
+once, the way it drops a forced volume replica. The app's count is already
+one lower, so the pass places nothing in its stead and the app stops being
+recorded as short: it runs fewer replicas because someone asked it to,
+which isn't the scheduler failing.
+
+One more thing turned up when we asked what happens next to an app that
+runs short. Replicas have ordinals, `web-0`, `web-1`, and a new replica
+takes the lowest free one. Suppose the drain stopped `web-0`, and then a
+node elsewhere dies and takes `web-2` with it. The replacement would be
+numbered 0. But the pass never keeps a placement whose ordinal a forced
+drain holds stopped, so it would drop the new `web-0`, place it again, and
+do that every tick. A volume app rarely got there, because its replicas go
+home to their data. A stateless app gets there the first time anything else
+changes. So `number_placements` now treats a stopped replica's ordinal as
+taken until the drain ends, and the test for it failed with `[0, 1, 2]`
+where it wanted `[1, 2, 3]` before the fix went in.
+
+The words had to change in more places than the code. Every message that
+talked about a forced stop assumed data: "its data left in place", "starts
+there again". A replica stopped for want of a node has no data, and what
+the operator needs to hear is the cost. So the status gets a line per app
+that runs short, the timeline's `placement.drain_forced` decision says
+"default/web runs 1 replica short until uncordon" with the scheduler's
+reason, and `relish wtf` names the drain as the cause of the app's
+`under-replicated` finding without mentioning data.
+
+The review found what we'd missed about the count. "Run one short" was
+written as the app's count minus the stops, on every pass. So take an app
+of two with `web-0` stopped and `web-1` serving, and scale it to one: the
+pass wanted one minus one, and stopped `web-1`. An autoscaler with a
+minimum of one could take its app to none. The same sum had been there for
+forced volume replicas since #656; nobody had scaled one down during a
+drain.
+
+What should a scale-down mean here? The operator asked for one replica,
+and one is running. So the stopped replica is the one to retire. Each stop
+now records the app's count when it was made, `replicas_at_stop`, and one
+function, `still_held`, answers how many stops still count:
+
+```rust
+fn still_held(stopped: usize, replicas_at_stop: usize, replicas: usize) -> usize {
+    let retired = replicas_at_stop.saturating_sub(replicas);
+    stopped.saturating_sub(retired).min(replicas)
+}
+```
+
+`saturating_sub` is subtraction that stops at zero instead of wrapping or
+panicking, which is what you want from a `usize` that mustn't go negative.
+A scale-down by one retires one stop. A scale-up retires none, so the app
+still runs short by every stop.
+
+The first version applied that sum when it read the state, against the
+largest count among the app's stops, and the reviewer broke it on paper in
+one message. Five wanted, one stopped, scaled to two, then another
+stopped: the big scale-down leaves credit of three, which cancels the new
+stop, so the replica we'd just stopped is wanted again. No single number
+over all the stops gets that right, because it depends on the order things
+happened in. So the order has to be in the state. After every entry it
+applies, the council calls `settle_forced_stops`: it drops the stops a
+scale-down has retired, the highest ordinals first, and stamps the rest
+with the count the app asks for now. A stop retired once stays retired,
+and when the next stop is recorded, all of an app's stops share one
+number. It runs on every entry so that no path to a new count is missed:
+an apply, the autoscaler, a rollback. With no forced stops, which is
+nearly always, it does nothing. The scheduler's pass and the drain's own
+planner both call it, through `held_stops`, and so does the status, so a
+retired stop isn't listed as stopped and no line says the app runs short
+of it. Two property tests cover it. One runs the sum over every count up to
+sixteen: an app that had a replica running at the stop, and still asks for
+one, never wants none. The other plays random sequences of stops and scale
+changes against the rule in words (a stop holds one more, a scale-down
+takes from the held stops first, a scale-up leaves them alone) and checks
+the count after every step.
+
+The second thing was smaller. Deleting an app left its stops in the
+drain's record, so an app applied again under the same name ran short
+until an uncordon nobody would connect with it. `remove_app` drops them
+now.
+
+An OS rollout's drain is never forced, so none of this applies to it. Its
+waiting replica stays on the node through the reboot, as before.
 
 We nearly did change one thing by accident. The OS rollout decides when a
 node may reboot from its own list of what the drain still waits for,
@@ -2662,6 +2840,19 @@ three-replica app, one node drained, the committed placements sampled every
 cordoned (a new daemon set skips it), and then uncordoned (the daemon set
 reaches it). It reads the status as the leader's API does, from the drained
 node's report too.
+
+`a_forced_drain_stops_the_replica_no_other_node_can_take_and_moves_the_rest`
+is #3227 on three real nodes, each with its own `rack` label. One app is
+pinned to the drained node's rack, the other runs anywhere. The test forces
+the drain twice, because that's what an operator has to do: after the first
+it waits for the pinned replica to be listed as `waiting`, checking on every
+sample that nothing was stopped; after the second it checks that the one
+forced stop is the pinned replica's, with `no_node` and the scheduler's
+reason, that the other app never has fewer than three placements, and that
+the pinned app isn't recorded as unschedulable. Then it uncordons the node
+and waits for the pinned replica to run there again. The unit tests beside
+`forced_stops`, in the state machine and in the scheduler's pass pin the
+same story without the cluster, with "no room" as the reason.
 
 `a_leader_killed_mid_drain_keeps_the_drained_replica_until_a_replacement_serves`
 is the review's case on three real nodes. A two-replica app with no budget to

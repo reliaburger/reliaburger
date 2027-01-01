@@ -560,15 +560,23 @@ fn fresh_heard() -> u64 {
 fn the_leader_fails_over_only_onto_a_copy_within_its_window() {
     let state = current();
     let change = candidates(&state, true).remove(0);
-    assert_eq!(withheld(&state, &change, fresh_heard(), Some(true)), None);
+    assert_eq!(
+        withheld(&state, &change, fresh_heard(), TargetFencing::Fences),
+        None
+    );
     let window = 300_000;
     let slack = FRESHNESS_SLACK.as_millis() as u64;
     assert_eq!(
-        withheld(&state, &change, 1_000_000 + window + slack, Some(true)),
+        withheld(
+            &state,
+            &change,
+            1_000_000 + window + slack,
+            TargetFencing::Fences
+        ),
         None
     );
     let week = 7 * 24 * 3600 * 1000;
-    let refused = withheld(&state, &change, 1_000_000 + week, Some(true)).unwrap();
+    let refused = withheld(&state, &change, 1_000_000 + week, TargetFencing::Fences).unwrap();
     assert_eq!(
         refused,
         Withheld::CopyTooOld {
@@ -578,7 +586,12 @@ fn the_leader_fails_over_only_onto_a_copy_within_its_window() {
     );
     assert!(refused.to_string().contains("168h"), "{refused}");
     assert!(matches!(
-        withheld(&state, &change, 1_000_000 + window + slack + 1, Some(true)),
+        withheld(
+            &state,
+            &change,
+            1_000_000 + window + slack + 1,
+            TargetFencing::Fences
+        ),
         Some(Withheld::CopyTooOld { .. })
     ));
     // An operator may still.
@@ -599,7 +612,7 @@ fn a_copy_kept_while_a_new_standby_seeds_is_left_to_the_operator() {
     }
     let change = candidates(&state, true).remove(0);
     assert_eq!(
-        withheld(&state, &change, fresh_heard(), Some(true)),
+        withheld(&state, &change, fresh_heard(), TargetFencing::Fences),
         Some(Withheld::NotSettled)
     );
     assert!(manual(&state, &db(), None).is_ok());
@@ -621,7 +634,7 @@ fn a_planned_downtime_waits_rather_than_fail_over() {
         state.cordons.set("a", reason, "someone", 1);
         let change = candidates(&state, true).remove(0);
         assert_eq!(
-            withheld(&state, &change, fresh_heard(), Some(true)),
+            withheld(&state, &change, fresh_heard(), TargetFencing::Fences),
             Some(Withheld::HomeCordoned("a".into())),
             "{reason:?}"
         );
@@ -629,7 +642,10 @@ fn a_planned_downtime_waits_rather_than_fail_over() {
     let mut state = current();
     state.cordons.set("a", CordonReason::Fault, "smoker", 1);
     let change = candidates(&state, true).remove(0);
-    assert_eq!(withheld(&state, &change, fresh_heard(), Some(true)), None);
+    assert_eq!(
+        withheld(&state, &change, fresh_heard(), TargetFencing::Fences),
+        None
+    );
 }
 
 /// #3291: never onto a node that can't stop the app if its owner dies, or
@@ -638,12 +654,20 @@ fn a_planned_downtime_waits_rather_than_fail_over() {
 fn the_leader_fails_over_only_onto_a_node_that_fences_and_never_a_manual_app() {
     let state = current();
     let change = candidates(&state, true).remove(0);
-    for fences in [None, Some(false)] {
-        assert_eq!(
-            withheld(&state, &change, fresh_heard(), fences),
-            Some(Withheld::TargetCannotFence("b".into()))
-        );
-    }
+    assert_eq!(
+        withheld(&state, &change, fresh_heard(), TargetFencing::CannotFence),
+        Some(Withheld::TargetCannotFence("b".into()))
+    );
+    // #3363: no report yet holds the failover back too, but as a wait.
+    assert_eq!(
+        withheld(
+            &state,
+            &change,
+            fresh_heard(),
+            TargetFencing::NotReportedYet
+        ),
+        Some(Withheld::TargetNotReported("b".into()))
+    );
     let mut manual_app = current();
     manual_app
         .apps
@@ -655,9 +679,135 @@ fn the_leader_fails_over_only_onto_a_node_that_fences_and_never_a_manual_app() {
         .failover = crate::standby::FailoverMode::Manual;
     let change = candidates(&manual_app, false).remove(0);
     assert_eq!(
-        withheld(&manual_app, &change, fresh_heard(), Some(true)),
+        withheld(&manual_app, &change, fresh_heard(), TargetFencing::Fences),
         Some(Withheld::Manual)
     );
+}
+
+/// #3363: a leader that hasn't heard the standby's node yet waits for its
+/// report and says so; only a node that says it can't fence, or a reason
+/// the report won't change, is an operator's to act on.
+#[test]
+fn a_standby_not_heard_from_yet_is_a_wait_not_a_refusal() {
+    let state = current();
+    let change = candidates(&state, true).remove(0);
+    let waiting = withheld(
+        &state,
+        &change,
+        fresh_heard(),
+        TargetFencing::NotReportedYet,
+    )
+    .unwrap();
+    assert!(waiting.waits_for_report());
+    let said = waiting.to_string();
+    assert!(said.contains("hasn't reported yet"), "{said}");
+    assert!(!said.contains("hasn't said it can"), "{said}");
+    let refused = withheld(&state, &change, fresh_heard(), TargetFencing::CannotFence).unwrap();
+    assert!(!refused.waits_for_report());
+    assert!(
+        refused.to_string().contains("b can't stop the app"),
+        "{refused}"
+    );
+    assert!(!Withheld::Manual.waits_for_report());
+}
+
+/// Review of #3363: a node alive in gossip whose reports never reach the
+/// leader isn't waited for silently forever. Past its grace it's a
+/// problem to look into, named as one, and still no failover onto it.
+#[test]
+fn a_standby_whose_reports_are_overdue_is_named_as_a_problem() {
+    let state = current();
+    let change = candidates(&state, true).remove(0);
+    let overdue = withheld(
+        &state,
+        &change,
+        fresh_heard(),
+        TargetFencing::Overdue { overdue_secs: 95 },
+    )
+    .unwrap();
+    assert_eq!(
+        overdue,
+        Withheld::TargetReportOverdue {
+            node: "b".into(),
+            overdue_secs: 95
+        }
+    );
+    assert!(!overdue.waits_for_report());
+    assert!(!overdue.by_hand_possible());
+    let said = overdue.to_string();
+    assert!(
+        said.contains("b hasn't sent the leader its capability report"),
+        "{said}"
+    );
+    assert!(said.contains("1m 35s"), "{said}");
+    assert!(said.contains("check its Bun"), "{said}");
+    // Every fencing reason holds the manual path back too; the others
+    // don't.
+    for blocks in [
+        Withheld::TargetCannotFence("b".into()),
+        Withheld::TargetNotReported("b".into()),
+    ] {
+        assert!(!blocks.by_hand_possible(), "{blocks}");
+    }
+    assert!(Withheld::Manual.by_hand_possible());
+    assert!(Withheld::HomeCordoned("a".into()).by_hand_possible());
+}
+
+/// Review of #3363: what the leader's reports say of each node's fencing.
+/// A capability report wins; a node with none past its deadline is
+/// overdue by how long; any other node hasn't reported yet.
+#[test]
+fn the_fencing_map_reads_reports_and_their_deadlines() {
+    let now = tokio::time::Instant::now();
+    let mut reports = crate::reporting::aggregator::AggregatedState::default();
+    for (node, fences) in [("a", true), ("b", false)] {
+        reports.capabilities.insert(
+            NodeId::new(node),
+            crate::reporting::types::NodeCapabilityReport {
+                node_id: NodeId::new(node),
+                capabilities: crate::meat::cluster_state::NodeCapabilities {
+                    writer_lease: fences,
+                    ..Default::default()
+                },
+                egress_enforcement: Vec::new(),
+                egress_degraded: false,
+                egress_affected_workloads: Vec::new(),
+            },
+        );
+    }
+    reports
+        .capability_overdue_since
+        .insert(NodeId::new("c"), now - Duration::from_secs(12));
+    let known = fencing_map(&reports, now);
+    let of = |node: &str| TargetFencing::of(&known, &NodeId::new(node));
+    assert_eq!(of("a"), TargetFencing::Fences);
+    assert_eq!(of("b"), TargetFencing::CannotFence);
+    assert_eq!(of("c"), TargetFencing::Overdue { overdue_secs: 12 });
+    assert_eq!(of("d"), TargetFencing::NotReportedYet);
+}
+
+/// Review of #3363: `relish wtf`'s `failover-withheld` reads this. A
+/// standby that can't fence, or whose reports are overdue, is named; one
+/// not heard from yet within its grace is a wait, and isn't.
+#[test]
+fn failover_evidence_names_a_standby_that_cant_fence() {
+    let state = current();
+    let with = |fencing: TargetFencing| {
+        let known = std::collections::HashMap::from([(NodeId::new("b"), fencing)]);
+        crate::standby::evidence::failover_evidence(&state, &db(), fresh_heard(), &known).0
+    };
+    assert_eq!(with(TargetFencing::Fences), None);
+    assert!(
+        with(TargetFencing::CannotFence)
+            .unwrap()
+            .contains("b can't stop the app")
+    );
+    assert!(
+        with(TargetFencing::Overdue { overdue_secs: 60 })
+            .unwrap()
+            .contains("check its Bun")
+    );
+    assert_eq!(with(TargetFencing::NotReportedYet), None);
 }
 
 /// `current()` after a planned move of `db` from `a` to `c` was cancelled:
@@ -730,7 +880,10 @@ fn a_cancelled_move_leaves_the_copy_usable() {
     assert_eq!(found.len(), 1, "{found:?}");
     let change = &found[0];
     assert_eq!((change.epoch, change.cut.as_str()), (1, "g1-2"));
-    assert_eq!(withheld(&state, change, fresh_heard(), Some(true)), None);
+    assert_eq!(
+        withheld(&state, change, fresh_heard(), TargetFencing::Fences),
+        None
+    );
     assert!(manual(&state, &db(), None).is_ok());
     let mut state = state;
     apply(&mut state, change).unwrap();
@@ -796,7 +949,8 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
         candidates(&state, false).is_empty(),
         "the move holds the replica"
     );
-    let (_, stuck) = crate::standby::evidence::failover_evidence(&state, &db(), 2_000_000);
+    let (_, stuck) =
+        crate::standby::evidence::failover_evidence(&state, &db(), 2_000_000, &Default::default());
     let stuck = stuck.unwrap();
     assert_eq!(stuck.target, "b");
     assert!(stuck.reason.unwrap().contains("hasn't said it started"));

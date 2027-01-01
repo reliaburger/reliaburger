@@ -681,10 +681,11 @@ impl<G: Grill> WorkloadSupervisor<G> {
         if requested == 0 {
             return Ok(());
         }
+        // GPU support is #359.
         Err(BunError::DeployFailed {
             app_name: app_name.to_string(),
             reason: format!(
-                "workload requests {requested} gpu(s), but GPU workloads aren't supported yet (#359)"
+                "workload requests {requested} gpu(s), but GPU workloads aren't supported yet"
             ),
         })
     }
@@ -2855,7 +2856,7 @@ mod tests {
             .deploy_app("trainer", "default", &spec, Instant::now())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("#359"), "{err}");
+        assert!(err.to_string().contains("aren't supported yet"), "{err}");
     }
 
     #[tokio::test]

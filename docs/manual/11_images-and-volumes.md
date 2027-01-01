@@ -1051,7 +1051,12 @@ from the leader's takeover if it has changed since), and refuses the home's
 renewals from then on. `relish move status` says how long is left ("waiting
 42s for node-1's writer lease to run out"), and the timeline records the
 wait. A home that keeps renewing isn't powered off: the restore never
-activates, and is cancelled after ten minutes saying so. If leaders keep
+activates, and is cancelled after ten minutes saying so. Meanwhile the
+leader notes the wait's new end only once the noted one has passed, about
+once a minute, so `relish move status` can show an end up to a minute
+early, and the wait costs the council a handful of log entries, not one
+per renewal
+([#3335](https://github.com/reliaburger/reliaburger/issues/3335)). If leaders keep
 changing (each counts from its own takeover) or a recovered council holds
 its grants for that long, the restore is cancelled with a reason that says
 so: run it again. The target of such
@@ -1407,6 +1412,14 @@ held for a minute: `standby_stale` (the age ratio above 1),
 `standby_seeding_slow` (the seeding ratio above 1), `standby_lost` and
 `standby_new_volume` (see `observability`).
 
+A series the node stops writing ends with one sample of 0: after a failover
+the old home, back on the network, is no longer the app's home, and its
+`standby_stale` (it went on counting the age while it was cut off) resolves
+at its next evaluation, within 30 seconds, rather than firing on for minutes
+(and showing in `relish wtf` as `alerts-firing`) while `relish inspect` shows
+a fresh copy
+([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
+
 `relish wtf` also warns, as `volume-unprotected`, about every app that runs
 one replica with a managed volume, has no `[standby]`, and whose node's
 snapshot schedule uploads no archives (`[storage.snapshots] interval_secs`
@@ -1418,7 +1431,9 @@ node holds a recorded complete copy: while the new node seeds, those copies
 may be the only ones there are. It deletes them 10 minutes after the leader
 releases them: another node now holds a complete copy, or the app or its
 `[standby]` is gone. The app's node deletes the snapshots it took for its
-standby 10 minutes after it stops being the app's node.
+standby 10 minutes after it stops being the app's node. A node that
+restarts (a power cut, say) counts those 10 minutes again from its start,
+and looks for such copies even when it no longer takes part in any standby.
 
 If the app's node is written off (decommissioned, or the app's labels
 changed so it no longer matches) and the scheduler starts the app afresh on

@@ -3804,6 +3804,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         if restored > 0 {
             reliaburger::diag_stdout!("bun: {restored} firing alert(s) restored");
         }
+        // A restored standby alert whose series this node no longer writes
+        // ends on a 0 at the first collection tick (review of #3364).
+        reliaburger::standby::gauge::remember_written(&node_name, evaluator.firing_series());
         Some(Arc::new(RwLock::new(evaluator)))
     } else {
         None
@@ -5489,6 +5492,13 @@ fn configure_workload_dns(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn no_help_text_cites_an_issue() {
+        use clap::CommandFactory;
+        let found = reliaburger::relish::command_reference::issue_citations(&mut Cli::command());
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
 
     #[tokio::test]
     async fn ephemeral_api_port_is_reserved_without_address_reuse() {

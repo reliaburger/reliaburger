@@ -2705,6 +2705,9 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
     let started = tokio::time::Instant::now();
     let deadline = Duration::from_millis(reliaburger::moves::plan::PREPARE_DEADLINE_MS);
     let mut last_renewal = None::<tokio::time::Instant>;
+    // Each change of the noted end is one Raft entry (#3335).
+    let mut noted = None;
+    let mut notes = 0u64;
     let record = loop {
         // Every ten seconds, as Bun renews.
         if last_renewal.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
@@ -2713,6 +2716,14 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
         }
         reliaburger::bun::moves::leader_round(&restore.council, &alive, &mut watch).await;
         let record = restore.record().await;
+        let until = record
+            .restore
+            .as_ref()
+            .and_then(|restore| restore.writer_lease_until_unix_ms);
+        if until != noted {
+            notes += 1;
+            noted = until;
+        }
         assert!(
             !record.phase.activated(),
             "activated while the home renews: {record:?}"
@@ -2726,6 +2737,13 @@ async fn a_restore_whose_home_keeps_renewing_is_cancelled_as_not_powered_off() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
+    // About one note a lease, not one a renewal (about 60).
+    let leases = reliaburger::moves::plan::PREPARE_DEADLINE_MS
+        / reliaburger::moves::writer_lease::SILENCE_BEFORE_FAILOVER.as_millis() as u64;
+    assert!(
+        notes <= leases + 2,
+        "the wait was noted {notes} times, for {leases} leases"
+    );
     let reason = record.reason.unwrap_or_default();
     assert!(reason.contains("isn't powered off"), "{reason}");
     assert!(reason.contains("a's writer lease"), "{reason}");

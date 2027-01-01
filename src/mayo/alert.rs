@@ -306,6 +306,25 @@ impl AlertEvaluator {
         }
     }
 
+    /// The metric series each firing alert reads: its rule's metric with
+    /// the alert's labels.
+    pub fn firing_series(&self) -> Vec<MetricKey> {
+        self.states
+            .iter()
+            .filter(|(_, state)| matches!(state, AlertState::Firing { .. }))
+            .filter_map(|(instance, _)| {
+                let rule = self
+                    .rules
+                    .iter()
+                    .find(|rule| rule.name == instance.rule_name)?;
+                Some(MetricKey::with_labels(
+                    &rule.metric_name,
+                    instance.labels.clone(),
+                ))
+            })
+            .collect()
+    }
+
     /// Save the firing alerts to `path` (#2478). Blocking file I/O.
     pub fn save_firing(&self, path: &Path) -> std::io::Result<()> {
         self.firing_records().save(path)

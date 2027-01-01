@@ -5685,6 +5685,66 @@ async fn secret_public_key_serves_a_namespaces_own_key() {
     assert_eq!(status, StatusCode::OK, "the cluster key is still public");
 }
 
+/// #3389: the leader creates an opted-in namespace's key a few seconds
+/// after the namespace commits. Asked in between, the answer is a 503 that
+/// says to retry, not the 404 for a namespace that never asked for a key.
+#[tokio::test]
+async fn a_namespace_key_not_created_yet_is_a_retryable_503() {
+    let council = seeded_council_with_ikm("public-key-not-ready").await;
+    council
+        .write(crate::council::RaftRequest::NamespaceSpec {
+            name: "shop".to_string(),
+            spec: Box::new(crate::config::NamespaceSpec {
+                cpu: None,
+                memory: None,
+                gpu: None,
+                max_apps: None,
+                max_replicas: None,
+                secret_key: true,
+            }),
+        })
+        .await
+        .unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    let app = router(
+        tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(council.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+    );
+    let (status, body) = get(app.clone(), "/v1/secret/public-key?namespace=shop").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["code"],
+        crate::sesame::types::SECRET_KEY_NOT_READY,
+        "{json}"
+    );
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("isn't ready yet; retry"),
+        "{json}"
+    );
+
+    let shop = give_namespace_a_key(&council, "shop").await;
+    let (status, body) = get(app, "/v1/secret/public-key?namespace=shop").await;
+    assert_eq!(status, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["public_key"], shop.public_key);
+}
+
 /// F05 I4: a namespace's key rotates and finalises on its own, without
 /// touching the cluster key or another namespace's, and both steps are
 /// audited with the namespace named.
@@ -9693,7 +9753,7 @@ fn council_app_evidence_carries_the_quota_block() {
     };
     desired.quota_blocked.insert(greedy, reason.clone());
 
-    let evidence = council_app_evidence(&desired, None);
+    let evidence = council_app_evidence(&desired, None, &Default::default());
     assert_eq!(evidence[0].app, "fine");
     assert_eq!(evidence[0].blocked, None);
     assert_eq!(evidence[1].app, "greedy");
@@ -9731,7 +9791,7 @@ fn council_app_evidence_carries_the_replicas_a_drain_cannot_replace() {
     );
     // Not draining yet: the shortfall is the app's own.
     assert!(
-        council_app_evidence(&desired, None)[0]
+        council_app_evidence(&desired, None, &Default::default())[0]
             .drain_waiting
             .is_empty()
     );
@@ -9748,7 +9808,7 @@ fn council_app_evidence_carries_the_replicas_a_drain_cannot_replace() {
             move_volumes: false,
         },
     );
-    let evidence = council_app_evidence(&desired, None);
+    let evidence = council_app_evidence(&desired, None, &Default::default());
     let waiting = &evidence[0].drain_waiting;
     let ordinals: Vec<u32> = waiting.iter().map(|wait| wait.ordinal).collect();
     assert_eq!(ordinals, [0, 1]);
@@ -9781,7 +9841,7 @@ fn council_app_evidence_carries_the_cpu_autoscaler() {
         .apps
         .insert(plain, toml::from_str(r#"image = "x:1""#).unwrap());
 
-    let evidence = council_app_evidence(&desired, None);
+    let evidence = council_app_evidence(&desired, None, &Default::default());
     assert_eq!(
         evidence[0].cpu_autoscale,
         Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
@@ -9794,7 +9854,7 @@ fn council_app_evidence_carries_the_cpu_autoscaler() {
 
     desired.autoscale_overrides.push((cpu.to_string(), 2));
     assert_eq!(
-        council_app_evidence(&desired, None)[0].cpu_autoscale,
+        council_app_evidence(&desired, None, &Default::default())[0].cpu_autoscale,
         Some(crate::bun::diagnostics::CpuAutoscaleEvidence {
             replicas: 2,
             max: 3
@@ -9816,10 +9876,16 @@ fn council_app_evidence_desires_the_autoscalers_count() {
     )
     .unwrap();
     desired.apps.insert(web.clone(), spec);
-    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 1);
+    assert_eq!(
+        council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
+        1
+    );
 
     desired.autoscale_overrides.push((web.to_string(), 3));
-    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 3);
+    assert_eq!(
+        council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
+        3
+    );
 }
 
 /// A stopped autoscaled app shows its file's `replicas` as its desired
@@ -9838,7 +9904,10 @@ fn council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app() {
     desired.autoscale_overrides.push((web.to_string(), 3));
     desired.stopped_apps.insert(web);
 
-    assert_eq!(council_app_evidence(&desired, None)[0].desired_replicas, 1);
+    assert_eq!(
+        council_app_evidence(&desired, None, &Default::default())[0].desired_replicas,
+        1
+    );
 }
 
 /// #423: a volume app whose home node is out of the cluster carries that
@@ -9862,20 +9931,20 @@ fn council_app_evidence_names_the_volume_home_an_app_waits_for() {
     let live: std::collections::HashSet<String> = ["node-1".to_string()].into();
 
     let away = |desired: &crate::council::types::DesiredState| {
-        council_app_evidence(desired, Some(&live))[0]
+        council_app_evidence(desired, Some(&live), &Default::default())[0]
             .volume_home_away
             .clone()
     };
     assert_eq!(away(&desired), Some("node-2".to_string()));
     assert_eq!(
-        council_app_evidence(&desired, None)[0].volume_home_away,
+        council_app_evidence(&desired, None, &Default::default())[0].volume_home_away,
         None
     );
 
     let mut back = live.clone();
     back.insert("node-2".to_string());
     assert_eq!(
-        council_app_evidence(&desired, Some(&back))[0].volume_home_away,
+        council_app_evidence(&desired, Some(&back), &Default::default())[0].volume_home_away,
         None
     );
 
@@ -9926,7 +9995,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     desired.scheduling.insert(web, vec![placement("node-2", 0)]);
 
     let homes = |desired: &crate::council::types::DesiredState| {
-        council_app_evidence(desired, None)
+        council_app_evidence(desired, None, &Default::default())
             .into_iter()
             .map(|app| (app.app, app.volume_homes))
             .collect::<Vec<_>>()
@@ -11731,6 +11800,41 @@ async fn the_chart_endpoint_draws_a_histogram_quantile_from_its_buckets() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
     }
+    shutdown.cancel();
+}
+
+/// #3369: `/v1/diagnostics` leaves out the stored throttling counters of
+/// an app with no instance on the node, so `relish wtf` doesn't keep
+/// naming an app after it's deleted.
+#[tokio::test]
+async fn diagnostics_leave_out_the_throttling_of_a_deleted_app() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut samples: Vec<LabelledSample<'_>> = Vec::new();
+    for (name, at, value) in [
+        ("process_cpu_periods_total", now - 70, 1000.0),
+        ("process_cpu_periods_total", now - 10, 1600.0),
+        ("process_cpu_throttled_periods_total", now - 70, 100.0),
+        ("process_cpu_throttled_periods_total", now - 10, 700.0),
+    ] {
+        samples.push((
+            name,
+            "default/ex-ledger",
+            "ex-ledger-0",
+            &[("namespace", "default")][..],
+            at,
+            value,
+        ));
+    }
+    let (app, shutdown, _dir) = test_setup_with_labelled_metrics(&samples).await;
+    let (status, body) = get(app, "/v1/diagnostics").await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot: crate::bun::diagnostics::LocalDiagnosticSnapshot =
+        serde_json::from_slice(&body).unwrap();
+    let throttling = snapshot
+        .cpu_throttling
+        .value()
+        .expect("throttling is available");
+    assert!(throttling.is_empty(), "{throttling:?}");
     shutdown.cancel();
 }
 
@@ -14207,6 +14311,157 @@ async fn a_follower_forwards_the_rollouts_read_to_the_leader() {
         marked.load(std::sync::atomic::Ordering::SeqCst),
         "the forward carries both forwarded marks"
     );
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// A stand-in leader for the public-key read: a 503 "not ready" for
+/// `shop`, a key for any other namespace. It counts the reads in `asked`
+/// and checks each carries the forwarding mark and the caller's token.
+async fn public_key_leader_stub(asked: Arc<std::sync::atomic::AtomicUsize>) -> u16 {
+    let leader_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader_port = leader_listener.local_addr().unwrap().port();
+    let leader = axum::Router::new().route(
+        "/v1/secret/public-key",
+        axum::routing::get(
+            move |headers: HeaderMap,
+                  axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let asked = Arc::clone(&asked);
+                async move {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert!(headers.contains_key(LEADER_FORWARDED_HEADER));
+                    assert!(headers.contains_key(axum::http::header::AUTHORIZATION));
+                    match query.get("namespace").map(String::as_str) {
+                        Some("shop") => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({
+                                "error": "namespace shop's secret key isn't ready yet; retry",
+                                "code": crate::sesame::types::SECRET_KEY_NOT_READY,
+                            })),
+                        )
+                            .into_response(),
+                        _ => Json(crate::sesame::types::SecretPublicKey {
+                            public_key: "age1teamkey".into(),
+                            generation: 0,
+                        })
+                        .into_response(),
+                    }
+                }
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(leader_listener, leader).await.unwrap() });
+    leader_port
+}
+
+/// #3389: a read another node already forwarded, reaching a node that
+/// can't confirm it leads, isn't forwarded again: a 503 whose code says the
+/// leader is unavailable, which relish waits on, since an election is the
+/// usual reason.
+#[tokio::test]
+async fn a_forwarded_key_read_reaching_a_non_leader_is_a_retryable_503() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leader_port = public_key_leader_stub(Arc::clone(&asked)).await;
+    let (follower, nodes) = follower_of_the_leader_api_on(admin, None, leader_port).await;
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/secret/public-key?namespace=team",
+        &admin_key,
+        "",
+        &[(LEADER_FORWARDED_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    let json: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        json["code"],
+        crate::sesame::types::LEADER_UNAVAILABLE,
+        "{json}"
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #3389: a token scoped to other namespaces is refused by the node it
+/// asks, before anything goes to the leader.
+#[tokio::test]
+async fn a_key_read_outside_the_tokens_namespaces_is_refused_before_any_forward() {
+    let scoped = crate::sesame::token::create_token(
+        "team-b-reader",
+        crate::sesame::types::ApiRole::ReadOnly,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-b".into()]),
+        },
+        None,
+    )
+    .unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leader_port = public_key_leader_stub(Arc::clone(&asked)).await;
+    let (follower, nodes) = follower_of_the_leader_api_on(scoped.token, None, leader_port).await;
+
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/secret/public-key?namespace=team-a",
+        &scoped.plaintext,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #3389: a follower that hasn't applied a namespace's commit yet knows
+/// nothing of it, so its own answer would be the 404 for a namespace that
+/// never opted in. It asks the leader instead, as the caller, and passes
+/// the leader's answer on: the key, or the "not ready yet" 503 with its
+/// code, which relish retries.
+#[tokio::test]
+async fn a_follower_asks_the_leader_for_a_namespace_key_it_lacks() {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let leader_port = public_key_leader_stub(Arc::clone(&asked)).await;
+    let (follower, nodes) = follower_of_the_leader_api_on(admin, None, leader_port).await;
+
+    let (status, reply) = send_bounded(
+        follower.clone(),
+        "GET",
+        "/v1/secret/public-key?namespace=shop",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(
+        reply.contains(crate::sesame::types::SECRET_KEY_NOT_READY),
+        "{reply}"
+    );
+    let (status, reply) = send_bounded(
+        follower,
+        "GET",
+        "/v1/secret/public-key?namespace=team",
+        &admin_key,
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply.contains("age1teamkey"), "{reply}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     for node in nodes {
         node.shutdown().await.unwrap();
     }

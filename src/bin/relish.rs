@@ -1009,9 +1009,11 @@ enum Command {
     /// one stops, so no app drops below its replica count less its
     /// `max_unavailable`. An app whose data is on the node (a managed
     /// volume or a host path) blocks the drain by name; `--force` stops it
-    /// and leaves its data where it is. Waits until the node is drained,
-    /// the timeout passes or only blocked work is left; only a drained
-    /// node exits 0. The node stays cordoned until `relish uncordon`. With
+    /// and leaves its data where it is. A replica no other node can take
+    /// is listed as waiting, with the scheduler's reason; `--force`, run
+    /// once it waits, stops it too, and its app runs short until `relish
+    /// uncordon`. Waits until the node is drained, the timeout passes or
+    /// only blocked work is left; only a drained node exits 0. The node stays cordoned until `relish uncordon`. With
     /// `--move-volumes`, apps with a managed volume move cold instead of
     /// blocking it.
     #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
@@ -1026,14 +1028,17 @@ enum Command {
         #[arg(long, default_value = "30m")]
         timeout: String,
         /// Stop the workloads that can't move, leaving their data on the
-        /// node. They stay stopped until `relish uncordon`.
+        /// node, and the replicas listed as waiting because no other node
+        /// can take them, whose apps then run short. They stay stopped
+        /// until `relish uncordon`.
         #[arg(long)]
         force: bool,
         /// Start the drain and return without following it.
         #[arg(long)]
         no_wait: bool,
+        // Cold volume moves are #657.
         /// Move apps with a managed volume cold: each stops, its volume
-        /// travels to another node, and it starts there (#657). Without it
+        /// travels to another node, and it starts there. Without it
         /// they block the drain. A host path still blocks it.
         #[arg(long)]
         move_volumes: bool,
@@ -3082,7 +3087,8 @@ enum FaultAction {
         #[command(flatten)]
         targeting: reliaburger::relish::fault::FaultTargeting,
     },
-    /// Throttle bandwidth to a service (not implemented yet: Bun refuses it, #366).
+    // Bandwidth faults are #366.
+    /// Throttle bandwidth to a service (not implemented yet: Bun refuses it).
     Bandwidth {
         /// Target service name.
         target: String,
@@ -9700,6 +9706,13 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn no_help_text_cites_an_issue() {
+        use clap::CommandFactory;
+        let found = reliaburger::relish::command_reference::issue_citations(&mut Cli::command());
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
     #[test]

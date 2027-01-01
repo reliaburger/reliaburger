@@ -254,8 +254,9 @@ pub struct DecisionData {
     pub related: Vec<RelatedEvent>,
 }
 
-/// Where an app's replicas are and why, for `explain --placement APP`
-/// (#2795): what the scheduler holds now, and each replica's newest
+// #2795.
+/// Where an app's replicas are and why, for `explain --placement APP`:
+/// what the scheduler holds now, and each replica's newest
 /// recorded placement.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct AppPlacement {
@@ -274,8 +275,9 @@ pub struct AppPlacement {
     /// only replicas missing sit on an unreachable node: see `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unplaced_reason: Option<String>,
+    // #2867.
     /// Replicas placed on nodes gossip calls suspect or dead: they may
-    /// still run there, but nobody can see them (#2867).
+    /// still run there, but nobody can see them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<UnseenReplicas>,
     /// When `unseen` is all the app is short of, its state is unknown, not

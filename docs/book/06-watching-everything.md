@@ -319,6 +319,8 @@ fn rises(points: &mut [(u64, f64)]) -> Vec<(u64, f64)> {
 web throttled 38% of periods in the last 5 m, 25% or more for 15 m; CPU limit 250m
 ```
 
+The store keeps a deleted app's counters for the whole twenty minutes, and the first version reported them: the 0.4.2 exit test deleted an app and `wtf` went on naming it (#3369). So the node now keeps only the apps it still runs an instance of. `drop_departed_apps` filters the evidence against the `(namespace, app)` pairs of the node's current instances, held in a `BTreeSet<(String, String)>`, a sorted set of tuples whose `contains` takes a reference to a whole tuple. It filters by app, not by instance: a restarted instance gets a new ID, and dropping the old one's minutes would reset the fifteen-minute hold at every restart. If the instance list can't be read, nothing is dropped, because a stale row is easier to spot than a missing one.
+
 The finding's details give each instance its own share, worst first, because the fix depends on the spread: every instance throttled means the limit is too low for the work, and one hot instance means uneven load that more replicas would spread. Its next step in `relish agent context` is `relish metrics web --name process_cpu_throttled_percent`, which shows when.
 
 ### Too eager: a finding has to hold

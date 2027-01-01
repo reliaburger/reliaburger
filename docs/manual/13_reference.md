@@ -89,7 +89,7 @@ Changing it:
 | `council recover`, `council re-enrol` | what was restored or removed, and the epochs |
 | `decommission-node` | the retirement record |
 | `cordon`, `uncordon` | the `node`, whether it's still `cordoned`, and `cordoned_by`, as `nodes` prints it |
-| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `owner` (`{"kind": "operator"}`, or `{"kind": "os_rollout", "rollout_id": ...}` for a node an OS rollout is draining), `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped`, the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved or were forced, `job_chunks_running` (the job chunks the node says it still runs, held ones and requeued ones it's still stopping, as a list with one entry per run: `batch_id`, `job` (the job's name, or null for a bare task array) and `chunks`; empty when it runs none), and `awaiting_report` when there's no fresh report or task-sync answer from the node yet; `drain` prints it when it stops following |
+| `drain`, `drain status` | the drain: `node`, `phase` (`draining`, `drained`, `timed_out`), `set_by`, `owner` (`{"kind": "operator"}`, or `{"kind": "os_rollout", "rollout_id": ...}` for a node an OS rollout is draining), `started_at_unix_secs`, `deadline_unix_secs`, `force`, and the replicas it's `moving`, the ones `waiting` because no other node can take them (each with the scheduler's `reason`, and the `required` labels when they're the reason), the `blocked` ones with their `blocker` (`managed_volume`, `host_path`), the ones it `stopped` (each with its `blocker`, which is `no_node` for a replica that was waiting, and `reason`, the scheduler's reason for a `no_node` stop and null otherwise), the daemon copies that `stays`, the `jobs` still holding work there, the replicas the node is still `stopping` after they moved or were forced, `job_chunks_running` (the job chunks the node says it still runs, held ones and requeued ones it's still stopping, as a list with one entry per run: `batch_id`, `job` (the job's name, or null for a bare task array) and `chunks`; empty when it runs none), and `awaiting_report` when there's no fresh report or task-sync answer from the node yet; `drain` prints it when it stops following |
 
 On your machine:
 
@@ -828,7 +828,7 @@ See [chaos](05_chaos.md).
   - `relish fault drop <TARGET> <PERCENTAGE>`: Fail a percentage of connections
   - `relish fault dns <TARGET> <FAULT_TYPE>`: Return NXDOMAIN for DNS resolution
   - `relish fault partition <TARGET>`: Block traffic between services
-  - `relish fault bandwidth <TARGET> <LIMIT>`: Throttle bandwidth to a service (not implemented yet: Bun refuses it, #366)
+  - `relish fault bandwidth <TARGET> <LIMIT>`: Throttle bandwidth to a service (not implemented yet: Bun refuses it)
   - `relish fault cpu <TARGET> <PERCENTAGE>`: Cap a service's CPU, so it gets less than it's entitled to
   - `relish fault memory <TARGET> <VALUE>`: Push memory usage toward a service's limit
   - `relish fault disk-io <TARGET> <LIMIT>`: Throttle disk I/O for a service

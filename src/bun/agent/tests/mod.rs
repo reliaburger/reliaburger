@@ -5019,10 +5019,14 @@ async fn probe_for_real(agent: &mut BunAgent<MockGrill>, id: &InstanceId) {
 #[tokio::test]
 async fn an_app_with_a_port_and_no_health_is_ready_only_while_its_port_accepts() {
     // Bound but not listening: a connect is refused, as it is before an app
-    // has opened its port.
+    // has opened its port. A leased port, not one from `bind(0)`: once the
+    // listener below is dropped, a test running in parallel could be handed
+    // an ephemeral port and answer the probes that must fail (#3394).
+    let port = crate::testkit::ports::reserve_port_block(1).unwrap();
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let port = socket.local_addr().unwrap().port();
+    socket
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .unwrap();
     let (mut agent, _commands, _shutdown) = test_agent();
     let view = agent.service_map_watch();
     expect_complete(&drain_deploy(&mut agent, no_health_config(port)).await);

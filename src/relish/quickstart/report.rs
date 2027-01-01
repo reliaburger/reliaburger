@@ -38,8 +38,9 @@ pub struct BuiltNode {
     pub address: Option<Ipv4Addr>,
     /// The SSH destination setup used, for a cluster built over SSH.
     pub ssh: Option<String>,
+    // #2557.
     /// The machine's SSH host key, for a cluster built over SSH: compare a
-    /// newly accepted one with the machine's console (#2557, gap 1).
+    /// newly accepted one with the machine's console.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_key: Option<HostKey>,
 }
@@ -101,8 +102,9 @@ pub struct SetupData {
     /// The directory to back up, with the master key, for a cluster built
     /// over SSH.
     pub back_up: Option<PathBuf>,
+    // #709.
     /// The only copy of the root CA's key and the identity that opens it,
-    /// on this machine, to move offline (#709).
+    /// on this machine, to move offline.
     pub root_backup: Option<RootBackupFiles>,
     /// How to take the cluster down.
     pub teardown: Teardown,

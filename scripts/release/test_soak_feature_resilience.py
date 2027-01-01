@@ -20,10 +20,13 @@ NOW = 1_790_000_000
 resilience = checker.feature_modules()["resilience"]
 
 
-def app(name, node, serving="keeps", replacement="not_needed", quorum=True, nodes=None, unknown=None):
-    """An AppAssessment (src/cluster/resilience.rs) with one node loss."""
-    value = {"app": {"name": name, "namespace": "default"}, "placed": 1, "nodes": nodes or [node],
-             "daemon": False, "volume": False, "goals": [],
+def app(name, node, serving="keeps", replacement="restored", quorum=True, nodes=None, unknown=None, daemon=False):
+    """An AppAssessment (src/cluster/resilience.rs) with one node loss. A
+    daemon set's replacement is always `not_needed`, as the leader says."""
+    if daemon:
+        replacement = "not_needed"
+    value = {"app": {"name": name, "namespace": "default"}, "placed": len(nodes or [node]), "nodes": nodes or [node],
+             "daemon": daemon, "volume": False, "goals": [],
              "losses": [{"loss": {"kind": "node", "node": node},
                          "serving": {"kind": serving, **({"replicas": 1} if serving == "keeps" else {})},
                          "replacement": {"kind": replacement}, "data": {"kind": "not_at_risk"},
@@ -72,6 +75,26 @@ class Losses(unittest.TestCase):
         short = loss([app("web", "rb-a-1", replacement="restored")], samples, {"default/web": 2}, lasted=60)
         self.state = {}
         self.assertEqual(self.judge(short), [])
+
+    def test_a_daemon_set_that_kept_its_copies_on_the_other_nodes_passes(self):
+        # #3388: a daemon set runs one copy per node, so losing a node of
+        # three leaves two, and `not_needed` says nothing replaces the third.
+        # The 0.4.2 gate's fast rerun failed twelve daemon sets for ending at
+        # 2 of 3 after 322 s.
+        nodes = ["rb-a-1", "rb-a-2", "rb-a-3"]
+        samples = [{"ready": {"default/soak-kitchen": 2}}] * 3
+        text = loss([app("soak-kitchen", "rb-a-1", nodes=nodes, daemon=True)], samples,
+                    {"default/soak-kitchen": 3}, lasted=322)
+        self.assertEqual(self.judge(text), [])
+        self.assertEqual(self.state["apps_judged"], 1)
+
+    def test_a_daemon_set_that_lost_a_copy_on_a_survivor_fails(self):
+        nodes = ["rb-a-1", "rb-a-2", "rb-a-3"]
+        samples = [{"ready": {"default/soak-kitchen": 1}}] * 3
+        text = loss([app("soak-kitchen", "rb-a-1", nodes=nodes, daemon=True)], samples,
+                    {"default/soak-kitchen": 3}, lasted=322)
+        self.assertIn("predicted not_needed without rb-a-1, ended at 1 of the 2 on the other nodes",
+                      self.judge(text)[0])
 
     def test_a_standby_app_predicted_to_wait_that_came_back_is_pessimistic_and_recorded(self):
         samples = [{"ready": {"default/soak-standby": 0}}] * 2 + [{"ready": {"default/soak-standby": 1}}]

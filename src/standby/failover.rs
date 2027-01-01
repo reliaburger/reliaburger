@@ -486,9 +486,124 @@ pub enum Withheld {
     /// rollout or an upgrade): planned downtime waits rather than lose up
     /// to the window.
     HomeCordoned(String),
-    /// The standby's node can't stop the app if its workload owner dies
-    /// (#3284), or hasn't said whether it can.
+    /// The standby's node says it can't stop the app if its workload owner
+    /// dies (#3284).
     TargetCannotFence(String),
+    /// The standby's node hasn't reported yet whether it can (#3363): a
+    /// leader hears each node's capabilities afresh after it takes over,
+    /// within a few report intervals. Nothing for an operator to do yet.
+    TargetNotReported(String),
+    /// The standby's node is alive in gossip but its reports to the leader
+    /// are overdue, by `overdue_secs`: past the grace a new leader or a
+    /// rejoining node gets, so something is wrong with its Bun or the path
+    /// to the leader (review of #3363).
+    TargetReportOverdue {
+        /// The node.
+        node: String,
+        /// How long past its report deadline, in seconds.
+        overdue_secs: u64,
+    },
+}
+
+impl Withheld {
+    /// Whether the leader waits only for a node's next report, which comes
+    /// by itself within seconds, so there's nothing to ask of an operator
+    /// (#3363).
+    pub fn waits_for_report(&self) -> bool {
+        matches!(self, Withheld::TargetNotReported(_))
+    }
+
+    /// Whether `relish volumes failover` would accept the failover despite
+    /// this reason. The fencing reasons hold the manual path back too: it
+    /// never starts the app on a node that may not be able to stop it.
+    pub fn by_hand_possible(&self) -> bool {
+        !matches!(
+            self,
+            Withheld::TargetCannotFence(_)
+                | Withheld::TargetNotReported(_)
+                | Withheld::TargetReportOverdue { .. }
+        )
+    }
+}
+
+/// What the leader knows of whether a standby's node can stop an app whose
+/// workload owner dies (the `writer_lease` capability), from the reports
+/// it has heard this term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetFencing {
+    /// It reported that it can.
+    Fences,
+    /// It reported that it can't.
+    CannotFence,
+    /// No report yet, within the grace a new leader or a joining node gets
+    /// ([`crate::reporting::aggregator::AggregatedState::capability_overdue_since`]).
+    NotReportedYet,
+    /// No report, past that grace by `overdue_secs`.
+    Overdue {
+        /// How long past the deadline, in seconds.
+        overdue_secs: u64,
+    },
+}
+
+impl TargetFencing {
+    /// What a node's capability report says, or [`Self::NotReportedYet`]
+    /// without one.
+    pub fn from_report(writer_lease: Option<bool>) -> Self {
+        match writer_lease {
+            Some(true) => Self::Fences,
+            Some(false) => Self::CannotFence,
+            None => Self::NotReportedYet,
+        }
+    }
+
+    /// Why the leader won't start an app on `node` with this answer, or
+    /// `None` when it fences.
+    pub fn reason(self, node: &NodeId) -> Option<Withheld> {
+        let node = node.0.clone();
+        match self {
+            Self::Fences => None,
+            Self::CannotFence => Some(Withheld::TargetCannotFence(node)),
+            Self::NotReportedYet => Some(Withheld::TargetNotReported(node)),
+            Self::Overdue { overdue_secs } => {
+                Some(Withheld::TargetReportOverdue { node, overdue_secs })
+            }
+        }
+    }
+
+    /// `node`'s entry in `known`, a map from [`fencing_map`]: a node not in
+    /// it hasn't reported yet.
+    pub fn of(known: &FencingMap, node: &NodeId) -> Self {
+        known.get(node).copied().unwrap_or(Self::NotReportedYet)
+    }
+}
+
+/// What [`fencing_map`] returns.
+pub type FencingMap = std::collections::HashMap<NodeId, TargetFencing>;
+
+/// Every node the leader's reports say something about, at `now`: what its
+/// capability report says, or, for a node with none whose capability
+/// report is past its deadline (it never sent one this term, or stopped),
+/// how long past.
+/// A node in neither isn't in the map: no report yet, within its grace.
+pub fn fencing_map(
+    reports: &crate::reporting::aggregator::AggregatedState,
+    now: tokio::time::Instant,
+) -> FencingMap {
+    let mut known: FencingMap = reports
+        .capability_overdue_since
+        .iter()
+        .map(|(node, since)| {
+            let overdue_secs = now.saturating_duration_since(*since).as_secs();
+            (node.clone(), TargetFencing::Overdue { overdue_secs })
+        })
+        .collect();
+    for (node, report) in &reports.capabilities {
+        known.insert(
+            node.clone(),
+            TargetFencing::from_report(Some(report.capabilities.writer_lease)),
+        );
+    }
+    known
 }
 
 impl std::fmt::Display for Withheld {
@@ -521,8 +636,20 @@ impl std::fmt::Display for Withheld {
             ),
             Withheld::TargetCannotFence(node) => write!(
                 f,
-                "{node} hasn't said it can stop the app if its workload owner dies, as the \
-                 writer lease needs"
+                "{node} can't stop the app if its workload owner dies (rootless runc and host \
+                 processes outside a cgroup can't), as the writer lease needs"
+            ),
+            Withheld::TargetNotReported(node) => write!(
+                f,
+                "{node} hasn't reported yet whether it can stop the app if its workload owner \
+                 dies, as the writer lease needs; a new leader hears it within seconds"
+            ),
+            Withheld::TargetReportOverdue { node, overdue_secs } => write!(
+                f,
+                "{node} hasn't sent the leader its capability report ({} past its deadline), so it isn't \
+                 known whether it can stop the app if its workload owner dies, as the writer \
+                 lease needs; check its Bun (`relish wtf`, and its log)",
+                secs(overdue_secs.saturating_mul(1000))
             ),
         }
     }
@@ -531,15 +658,15 @@ impl std::fmt::Display for Withheld {
 /// Why the leader would leave `change`, a candidate from [`candidates`],
 /// to an operator, or `None` when it may fail it over by itself.
 /// `home_heard_unix_ms` is when the home was last heard from, on the
-/// leader's clock; `target_fences` what the standby's node reports of its
-/// writer lease (`None`: no report yet).
+/// leader's clock; `target` what the leader knows of the standby's node's
+/// writer lease.
 pub fn withheld(
     state: &DesiredState,
     change: &FailoverChange,
     home_heard_unix_ms: u64,
-    target_fences: Option<bool>,
+    target: TargetFencing,
 ) -> Option<Withheld> {
-    withheld_all(state, change, home_heard_unix_ms, target_fences)
+    withheld_all(state, change, home_heard_unix_ms, target)
         .into_iter()
         .next()
 }
@@ -552,7 +679,7 @@ pub fn withheld_all(
     state: &DesiredState,
     change: &FailoverChange,
     home_heard_unix_ms: u64,
-    target_fences: Option<bool>,
+    target: TargetFencing,
 ) -> Vec<Withheld> {
     let mut reasons = Vec::new();
     let Some(standby) = state
@@ -606,9 +733,9 @@ pub fn withheld_all(
     {
         reasons.push(Withheld::HomeCordoned(change.from.0.clone()));
     }
-    if target_fences != Some(true) {
-        reasons.push(Withheld::TargetCannotFence(change.to.0.clone()));
-    }
+    // No report yet isn't a "no" (#3363): a leader that has just taken
+    // over hears each node's capabilities afresh, within seconds.
+    reasons.extend(target.reason(&change.to));
     reasons
 }
 

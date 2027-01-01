@@ -4453,7 +4453,8 @@ fn drain_blocked_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
 /// `drain-waiting`: a drain within its timeout that would move a replica
 /// no other node can take (#3218). The replica keeps running where it is
 /// and moves by itself once a node can take it; until then the drain
-/// can't finish, and `--force` leaves such a replica alone.
+/// can't finish. `--force` stops such a replica (#3227), in
+/// `drain_cmd::force_stops_waiting`'s words.
 fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
     let node = &cordon.node_id;
     let one = drain.waiting.len() == 1;
@@ -4467,9 +4468,9 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
         details: drain_details(cordon, drain),
         suggestion: format!(
             "the {} running on {node} and {} once another node can take {}, so \
-             this drain can't finish until one can: `relish drain status {node}` shows it; \
-             give another node what the reason names, or cancel the drain with `relish \
-             uncordon {node}`",
+             this drain can't finish until one can: `relish drain status {node}` shows it. \
+             Give another node what the reason names; or {}; or cancel the drain with \
+             `relish uncordon {node}`",
             if one {
                 "replica keeps"
             } else {
@@ -4481,6 +4482,7 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
                 "move by themselves"
             },
             if one { "it" } else { "them" },
+            crate::relish::drain_cmd::force_stops_waiting(drain),
         ),
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
@@ -4495,7 +4497,9 @@ fn drain_waiting_finding(cordon: &CordonObservation, drain: &DrainStatus) -> Wtf
 /// (even once the work has gone), and the ways on are the rollout's.
 fn drain_timed_out_finding(cordon: &CordonObservation, drain: &DrainStatus) -> WtfFinding {
     let node = &cordon.node_id;
-    let way_on = if drain.blocked.is_empty() {
+    let way_on = if drain.blocked.is_empty() && !drain.waiting.is_empty() {
+        crate::relish::drain_cmd::force_stops_waiting(drain)
+    } else if drain.blocked.is_empty() {
         format!("`relish drain {node}` again gives it a new timeout")
     } else {
         format!(
@@ -4547,17 +4551,45 @@ fn drain_forced_stops_finding(cordon: &CordonObservation, drain: &DrainStatus) -
         .collect();
     strands.sort();
     strands.dedup();
+    let stopped = drain.stopped.len();
+    // Those no other node could take keep no data on the node (#3227).
+    let short = drain
+        .stopped
+        .iter()
+        .filter(|stop| stop.runs_short())
+        .count();
+    let suggestion = if short == 0 {
+        format!(
+            "their data is still on {node}, and they start nowhere else: do the maintenance, \
+             then `relish uncordon {node}` starts them there again"
+        )
+    } else if short == stopped {
+        format!(
+            "no other node could take {}, so {} short until the drain ends: do the \
+             maintenance, then `relish uncordon {node}` starts {} again",
+            if short == 1 { "it" } else { "them" },
+            if strands.len() == 1 {
+                "its app runs"
+            } else {
+                "their apps run"
+            },
+            if short == 1 { "it" } else { "them" },
+        )
+    } else {
+        format!(
+            "some keep their data on {node} and start nowhere else, and no other node could \
+             take the rest, so their apps run short: do the maintenance, then `relish \
+             uncordon {node}` starts them again"
+        )
+    };
     WtfFinding {
         id: "drain-forced-stops".to_string(),
         title: format!(
-            "a forced drain of node {node} holds {} replica(s) stopped until it's uncordoned",
-            drain.stopped.len()
+            "a forced drain of node {node} holds {stopped} {} stopped until it's uncordoned",
+            if stopped == 1 { "replica" } else { "replicas" },
         ),
         details: drain_details(cordon, drain),
-        suggestion: format!(
-            "their data is still on {node}, and they start nowhere else: do the maintenance, \
-             then `relish uncordon {node}` starts them there again"
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
         cause: None,
@@ -4909,9 +4941,16 @@ pub(super) fn forced_stop_line(
 ) -> String {
     if forced_stop_under_way(drain, stop) {
         return format!(
-            "stopping: app {}/{} replica {}: forced, its data left in place, and {} is still \
-             stopping it",
-            stop.app.name, stop.app.namespace, stop.ordinal, drain.node
+            "stopping: app {}/{} replica {}: forced, {}, and {} is still stopping it",
+            stop.app.name,
+            stop.app.namespace,
+            stop.ordinal,
+            if stop.runs_short() {
+                "no other node could take it"
+            } else {
+                "its data left in place"
+            },
+            drain.node
         );
     }
     format!(
@@ -4920,7 +4959,7 @@ pub(super) fn forced_stop_line(
         stop.app.namespace,
         stop.ordinal,
         blocker_name(stop.blocker),
-        stop.blocker
+        stop.why()
     )
 }
 
@@ -10752,6 +10791,8 @@ pub(super) mod tests {
             app: AppId::new(app, "default"),
             ordinal: 0,
             blocker,
+            reason: None,
+            replicas_at_stop: 1,
         }
     }
 
@@ -11191,8 +11232,8 @@ pub(super) mod tests {
 
     /// #3218: a replica whose replacement no node can take holds its drain
     /// until something else changes, so it's a warning with the reason,
-    /// and it's never called moving. `--force` leaves such a replica
-    /// alone, so the finding doesn't offer it.
+    /// and it's never called moving. #3227: `--force` stops such a
+    /// replica, so the finding offers it and says the app then runs short.
     #[test]
     fn a_drain_with_a_replica_no_node_can_take_is_a_warning_with_the_reason() {
         let mut inputs = healthy_inputs();
@@ -11225,10 +11266,119 @@ pub(super) mod tests {
             finding.suggestion,
             "the replica keeps running on node-3 and moves by itself once another node can \
              take it, so this drain can't finish until one can: `relish drain status node-3` \
-             shows it; give another node what the reason names, or cancel the drain with \
-             `relish uncordon node-3`"
+             shows it. Give another node what the reason names; or `relish drain node-3 \
+             --force` stops the 1 waiting replica, and default/web runs 1 replica short \
+             until uncordon; or cancel the drain with `relish uncordon node-3`"
         );
-        assert!(!finding.suggestion.contains("--force"));
+    }
+
+    /// The one replica of `web` a forced drain stopped because no other
+    /// node could take it.
+    fn stopped_for_want_of_a_node() -> ForcedStop {
+        ForcedStop {
+            reason: Some(crate::meat::types::UnplacedReason::NoLabelMatch),
+            ..stopped("web", Blocker::NoNode)
+        }
+    }
+
+    /// #3227: a forced drain that already holds a waiting replica says to
+    /// run `--force` again, which is what stops it.
+    #[test]
+    fn a_forced_drain_with_a_waiting_replica_says_to_force_again() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.force = true;
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoRoom,
+            required: Vec::new(),
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-waiting", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "the replica keeps running on node-3 and moves by itself once another node can \
+             take it, so this drain can't finish until one can: `relish drain status node-3` \
+             shows it. Give another node what the reason names; or run `relish drain node-3 \
+             --force` again: it stops the 1 waiting replica, and default/web runs 1 replica \
+             short until uncordon; or cancel the drain with `relish uncordon node-3`"
+        );
+    }
+
+    /// #3227: a drain that timed out with only waiting replicas left
+    /// offers `--force` for them, in the same words.
+    #[test]
+    fn a_timed_out_drain_with_a_waiting_replica_offers_force() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::TimedOut);
+        status.waiting = vec![crate::cluster::drain::WaitingWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+            reason: crate::meat::types::UnplacedReason::NoRoom,
+            required: Vec::new(),
+        }];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-timed-out", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "the timeout stopped nothing, and what can move carries on: `relish drain status \
+             node-3` lists what's left; `relish drain node-3 --force` stops the 1 waiting \
+             replica, and default/web runs 1 replica short until uncordon, or `relish \
+             uncordon node-3` gives up the drain"
+        );
+    }
+
+    /// #3227: a replica a forced drain stopped because no other node could
+    /// take it left no data behind, and its app runs short on purpose. The
+    /// drain's finding says so, and the app's own finding names the drain
+    /// as its cause without talking about data.
+    #[test]
+    fn a_replica_force_stopped_for_want_of_a_node_is_why_its_app_runs_short() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Drained);
+        status.force = true;
+        status.stopped = vec![stopped_for_want_of_a_node()];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        inputs.applications.replicas = available(vec![short("web", 2, 1)]);
+
+        let report = diagnose(&inputs);
+
+        let drain = finding_on(&report, "drain-forced-stops", "node.node-3").expect("a warning");
+        assert_eq!(
+            drain.title,
+            "a forced drain of node node-3 holds 1 replica stopped until it's uncordoned"
+        );
+        assert_eq!(
+            drain.details[1..],
+            [
+                "stopped: app web/default replica 0 (no_node): forced; it had no other node \
+                 that could take it (no ready node has its required labels), and stays \
+                 stopped until uncordon"
+            ]
+        );
+        assert_eq!(
+            drain.suggestion,
+            "no other node could take it, so its app runs short until the drain ends: do \
+             the maintenance, then `relish uncordon node-3` starts it again"
+        );
+        let app = finding_on(&report, "under-replicated", "app.web/default").expect("short");
+        assert_eq!(
+            app.cause.as_ref().map(|cause| cause.id.as_str()),
+            Some("drain-forced-stops")
+        );
+        assert_eq!(
+            app.suggestion,
+            "the app isn't broken, a forced drain stopped a replica no other node could \
+             take: `relish uncordon node-3` starts it again once the maintenance is done \
+             (`relish drain status node-3` shows the drain)"
+        );
     }
 
     /// A drain never stops a workload that can't move, so one that has any
@@ -12159,7 +12309,7 @@ pub(super) mod tests {
         let drain = finding_on(&report, "drain-forced-stops", "node.node-3").expect("a warning");
         assert_eq!(
             drain.title,
-            "a forced drain of node node-3 holds 2 replica(s) stopped until it's uncordoned"
+            "a forced drain of node node-3 holds 2 replicas stopped until it's uncordoned"
         );
         assert_eq!(
             drain.details,
@@ -12340,6 +12490,8 @@ pub(super) mod tests {
             app: AppId::new("db", "default"),
             ordinal: 1,
             blocker: Blocker::ManagedVolume,
+            reason: None,
+            replicas_at_stop: 1,
         }];
         let mut cordons = inputs.cluster.cordons.value().unwrap().clone();
         cordons.push(CordonObservation {
