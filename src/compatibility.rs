@@ -799,13 +799,27 @@ pub struct Compatibility {
 /// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
 /// it; under this release's bumps.
 ///
+/// 0.4.3 (67/83): one bump of each number for the whole release, made by
+/// its first change that needs one. Each later 0.4.3 change adds its line
+/// below this one.
+/// A forced drain stops a replica no other node can take (#3227):
+/// `ForcedStop` gains a required `reason` and `Blocker` the `no_node`
+/// variant, in council state (`DrainRecord::forced_stops`) and in
+/// `DrainStatus::stopped`. It also gains a required `replicas_at_stop`,
+/// the app's count when the drain stopped the replica, which a scale-down
+/// is measured against (review of #3227). A 0.4.2 council can't read a
+/// forced stop with either, and a 0.4.3 one can't read one without, so
+/// this makes the
+/// release's state bump (82 -> 83). The protocol moves with it (66 -> 67)
+/// for the release's wire changes, listed below as they land.
+///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the
 /// two fields directly inside the braces: the release scripts read them with
 /// a regex.
 pub const CURRENT: Compatibility = Compatibility {
-    protocol: 66,
-    state: 82,
+    protocol: 67,
+    state: 83,
 };
 
 /// Name of the durable format stamp at the root of a node's data directory.

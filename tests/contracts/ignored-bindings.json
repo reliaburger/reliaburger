@@ -583,6 +583,12 @@
   },
   {
     "source": "tests/cluster_failover.rs",
+    "function": "a_forced_drain_stops_the_replica_no_other_node_can_take_and_moves_the_rest",
+    "binary": "reliaburger::cluster_failover",
+    "test": "a_forced_drain_stops_the_replica_no_other_node_can_take_and_moves_the_rest"
+  },
+  {
+    "source": "tests/cluster_failover.rs",
     "function": "an_os_rollouts_steps_outlive_the_leader_it_reboots",
     "binary": "reliaburger::cluster_failover",
     "test": "an_os_rollouts_steps_outlive_the_leader_it_reboots"

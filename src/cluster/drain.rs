@@ -11,7 +11,11 @@
 //!   places its replacement on another node first and keeps the old one
 //!   running until the app has enough serving replicas without it
 //!   ([`releasable`]), so a drain never takes an app below its availability
-//!   budget: its replica count less the deploy's `max_unavailable`.
+//!   budget: its replica count less the deploy's `max_unavailable`. One
+//!   that no other node can take **waits** where it is, with the
+//!   scheduler's reason ([`WaitingWorkload`], #3218). `--force`, run once
+//!   it waits, stops it too ([`Blocker::NoNode`], #3227), and its app runs
+//!   that many replicas short until the drain ends.
 //! - A replica whose data lives on the node (a managed volume or a host
 //!   path) **blocks** the drain, named with its [`Blocker`]. The drain never
 //!   stops it by itself, however long it waits. `--force` stops it, leaves
@@ -84,7 +88,8 @@ pub struct DrainRecord {
     pub started_at_unix_secs: u64,
     /// How long it may take before its status says it timed out.
     pub timeout_secs: u64,
-    /// Whether it stops the workloads that block it (`--force`).
+    /// Whether it stops the workloads that block it, and the replicas
+    /// that wait for a node when it's applied (`--force`).
     pub force: bool,
     /// What a forced drain stopped instead of moving, written in the same
     /// entry that forced it. Each stays stopped until the node is
@@ -146,6 +151,36 @@ pub struct ForcedStop {
     pub ordinal: u32,
     /// Why it couldn't move.
     pub blocker: Blocker,
+    /// The scheduler's reason, for a replica stopped because no node could
+    /// take its replacement ([`Blocker::NoNode`], #3227); `None` for one
+    /// whose data is on the node.
+    pub reason: Option<crate::meat::types::UnplacedReason>,
+    /// How many replicas the app wanted when the drain stopped this one.
+    /// A scale-down below it retires stopped replicas before running ones
+    /// (review of #3227): see [`held_stops`].
+    pub replicas_at_stop: u32,
+}
+
+impl ForcedStop {
+    /// Whether no other node could take the replica ([`Blocker::NoNode`]),
+    /// so its app runs one short while the drain holds it stopped. The
+    /// other stops leave data behind on the node.
+    pub fn runs_short(&self) -> bool {
+        self.blocker == Blocker::NoNode
+    }
+
+    /// Why the drain stopped it and didn't move it, after `it`: `keeps its
+    /// data in a managed volume on this node`, or `had no other node that
+    /// could take it (no node that can run it has room)`.
+    pub fn why(&self) -> String {
+        match (self.blocker, self.reason) {
+            (Blocker::NoNode, Some(reason)) => {
+                format!("had no other node that could take it ({reason})")
+            }
+            (Blocker::NoNode, None) => "had no other node that could take it".to_string(),
+            (blocker, _) => blocker.to_string(),
+        }
+    }
 }
 
 /// Why a workload can't move off a draining node.
@@ -157,6 +192,11 @@ pub enum Blocker {
     ManagedVolume,
     /// It bind-mounts a path from the node's own disk.
     HostPath,
+    /// It could move, but the scheduler finds no other node that can take
+    /// it (#3227). A drain waits for such a replica
+    /// ([`WaitingWorkload`]); this is the blocker of one a forced drain
+    /// stopped.
+    NoNode,
 }
 
 impl fmt::Display for Blocker {
@@ -164,6 +204,7 @@ impl fmt::Display for Blocker {
         f.write_str(match self {
             Blocker::ManagedVolume => "keeps its data in a managed volume on this node",
             Blocker::HostPath => "keeps its data in a host path on this node",
+            Blocker::NoNode => "has no other node that can take it",
         })
     }
 }
@@ -698,18 +739,28 @@ pub(crate) fn wanted_replicas(
     if desired.stopped_apps.contains(app) {
         return Some(0);
     }
+    let replicas = declared_replicas(desired, app, spec)? as usize;
+    Some(replicas - held_stop_count(desired, app, replicas))
+}
+
+/// How many replicas `app` asks for: the autoscaler's count when it set
+/// one, else the spec's. `None` for a daemon set.
+pub(crate) fn declared_replicas(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    spec: &AppSpec,
+) -> Option<u32> {
     let key = app.to_string();
     let scaled = desired
         .autoscale_overrides
         .iter()
         .find(|(name, _)| *name == key)
         .map(|(_, replicas)| *replicas);
-    let replicas = match (scaled, spec.replicas) {
-        (Some(replicas), _) => replicas,
-        (None, Replicas::Fixed(replicas)) => replicas,
-        (None, Replicas::DaemonSet) => return None,
-    };
-    Some((replicas as usize).saturating_sub(forced_stop_count(desired, app)))
+    match (scaled, spec.replicas) {
+        (Some(replicas), _) => Some(replicas),
+        (None, Replicas::Fixed(replicas)) => Some(replicas),
+        (None, Replicas::DaemonSet) => None,
+    }
 }
 
 /// Plan `app`'s drain steps from the council's desired state and the
@@ -859,7 +910,12 @@ pub(crate) fn waiting_for_a_node(
     let Some(short) = desired.unschedulable.get(app) else {
         return Vec::new();
     };
-    let missing = short.wanted.saturating_sub(short.placed) as usize;
+    // The record is as old as the scheduler's last pass. A forced drain
+    // since then has stopped replicas the app no longer wants, so they
+    // aren't missing, and no other replica waits in their place (#3227).
+    let wanted = wanted_replicas(desired, app, spec)
+        .map_or(short.wanted as usize, |now| now.min(short.wanted as usize));
+    let missing = wanted.saturating_sub(short.placed as usize);
     let mut leaving: Vec<u32> = desired
         .scheduling
         .get(app)
@@ -871,6 +927,7 @@ pub(crate) fn waiting_for_a_node(
                 .get(&placement.node_id.0)
                 .is_some_and(|record| classify(spec, DrainOptions::of(record)) == AppDrain::Moves)
         })
+        .filter(|placement| !is_forced_stop(desired, app, placement.ordinal))
         .map(|placement| placement.ordinal)
         .collect();
     leaving.sort_unstable();
@@ -1368,6 +1425,9 @@ pub fn status(
                 .iter()
                 .any(|stop| stop.app == *app && stop.ordinal == ordinal);
             match classify(spec, options) {
+                // A replica no node could take, which a forced drain
+                // stopped (#3227): stopping until the pass drops it.
+                AppDrain::Moves if forced => stopping.push(workload),
                 AppDrain::Moves => match stranded.iter().find(|wait| wait.ordinal == ordinal) {
                     Some(wait) => waiting.push(wait.clone()),
                     None => moving.push(workload),
@@ -1489,7 +1549,7 @@ pub fn status(
         moving_cold,
         released,
         blocked,
-        stopped: record.forced_stops.clone(),
+        stopped: stops_still_held(desired, record),
         stays,
         jobs,
         stopping,
@@ -1538,13 +1598,64 @@ fn rollout_hold(
 }
 
 /// The replicas a forced drain of `node` stops: every replica there whose
-/// app blocks a drain. Called by the state machine when it applies the
-/// drain, so every replica records the same list.
+/// app blocks a drain, and every replica there that waits because no other
+/// node can take it (#3227). Called by the state machine when it applies
+/// the drain, so every replica records the same list; it reads the
+/// council's state and nothing else.
+///
+/// The waiting ones are those [`status`] lists as waiting at that moment.
+/// The scheduler records an app's shortfall a pass after a drain starts,
+/// so the drain that first cordons a node finds none: a forced drain run
+/// once a replica is listed stops it.
 pub fn forced_stops(
     desired: &crate::council::types::DesiredState,
     node: &str,
     options: DrainOptions,
 ) -> Vec<ForcedStop> {
+    // `live_for` leaves out a move waiting for recovery: safe, as its
+    // activation placed the replica on its target, never on this node
+    // (review D3, tested).
+    let move_activated = |app: &AppId, ordinal: u32| {
+        desired
+            .moves
+            .live_for(&crate::moves::Replica {
+                app: app.clone(),
+                ordinal,
+            })
+            .is_some_and(|record| record.phase.activated())
+    };
+    // The count each app wants now, before this drain's stops change it.
+    let replicas_now = |app: &AppId| {
+        desired
+            .apps
+            .get(app)
+            .and_then(|spec| declared_replicas(desired, app, spec))
+            .unwrap_or(0)
+    };
+    let stranded = desired.scheduling.iter().flat_map(|(app, placements)| {
+        let waiting = match desired.apps.get(app) {
+            Some(spec) if placements.iter().any(|p| p.node_id.0 == node) => {
+                waiting_for_a_node(desired, app, spec)
+            }
+            _ => Vec::new(),
+        };
+        waiting
+            .into_iter()
+            .filter(|wait| {
+                placements
+                    .iter()
+                    .any(|p| p.node_id.0 == node && p.ordinal == wait.ordinal)
+            })
+            .filter(|wait| !move_activated(app, wait.ordinal))
+            .map(|wait| ForcedStop {
+                app: wait.app,
+                ordinal: wait.ordinal,
+                blocker: Blocker::NoNode,
+                reason: Some(wait.reason),
+                replicas_at_stop: replicas_now(app),
+            })
+            .collect::<Vec<_>>()
+    });
     let mut stops: Vec<ForcedStop> = desired
         .scheduling
         .iter()
@@ -1561,27 +1672,19 @@ pub fn forced_stops(
                 placements
                     .iter()
                     .filter(|placement| placement.node_id.0 == node)
-                    // `live_for` leaves out a move waiting for recovery:
-                    // safe, as its activation placed the replica on its
-                    // target, never on this node (review D3, tested).
-                    .filter(|placement| {
-                        !desired
-                            .moves
-                            .live_for(&crate::moves::Replica {
-                                app: app.clone(),
-                                ordinal: placement.ordinal,
-                            })
-                            .is_some_and(|record| record.phase.activated())
-                    })
+                    .filter(|placement| !move_activated(app, placement.ordinal))
                     .map(move |placement| ForcedStop {
                         app: app.clone(),
                         ordinal: placement.ordinal,
                         blocker,
+                        reason: None,
+                        replicas_at_stop: replicas_now(app),
                     })
                     .collect::<Vec<_>>(),
             )
         })
         .flatten()
+        .chain(stranded)
         .collect();
     stops.sort_by(|a, b| (&a.app, a.ordinal).cmp(&(&b.app, b.ordinal)));
     stops
@@ -1860,17 +1963,143 @@ pub fn cold_move_plan(
     plan
 }
 
-/// How many of `app`'s replicas forced drains hold stopped, across every
-/// draining node. The scheduler runs the app with that many fewer until
-/// the node is uncordoned, so it doesn't start them again elsewhere on an
-/// empty volume.
-pub fn forced_stop_count(desired: &crate::council::types::DesiredState, app: &AppId) -> usize {
+/// Whether a forced drain, of any node, holds `app`'s replica `ordinal`
+/// stopped.
+fn is_forced_stop(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    ordinal: u32,
+) -> bool {
     desired
         .drains
         .values()
         .flat_map(|record| &record.forced_stops)
+        .any(|stop| &stop.app == app && stop.ordinal == ordinal)
+}
+
+/// How many of `stopped` force-stopped replicas still count against an
+/// app that asks for `replicas` now and asked for `replicas_at_stop` when
+/// they were stopped.
+///
+/// A scale-down retires stopped replicas first: going from
+/// `replicas_at_stop` to `replicas` takes that many off the stops before
+/// it touches a running replica. A scale-up retires none, so the app runs
+/// short by every stop.
+fn still_held(stopped: usize, replicas_at_stop: usize, replicas: usize) -> usize {
+    let retired = replicas_at_stop.saturating_sub(replicas);
+    stopped.saturating_sub(retired).min(replicas)
+}
+
+/// How many of `app`'s replicas forced drains hold stopped, across every
+/// draining node, when the app asks for `replicas`. The scheduler runs the
+/// app with that many fewer until
+/// the node is uncordoned, so it doesn't start them again elsewhere: a
+/// volume app on an empty volume, or a replica no other node could take
+/// (#3227) on a node that can't take it.
+pub fn held_stop_count(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    replicas: usize,
+) -> usize {
+    held_stops(desired, app, replicas).len()
+}
+
+/// The replicas of `app` that forced drains still hold stopped, when the
+/// app asks for `replicas`.
+pub fn held_stops<'a>(
+    desired: &'a crate::council::types::DesiredState,
+    app: &AppId,
+    replicas: usize,
+) -> Vec<&'a ForcedStop> {
+    let mut stops: Vec<&ForcedStop> = desired
+        .drains
+        .values()
+        .flat_map(|record| &record.forced_stops)
         .filter(|stop| &stop.app == app)
-        .count()
+        .collect();
+    // The app's count when the last of them was stopped: an earlier stop
+    // a scale-down has already retired mustn't count twice.
+    let at_stop = stops
+        .iter()
+        .map(|stop| stop.replicas_at_stop as usize)
+        .max()
+        .unwrap_or(0);
+    // A scale-down retires the highest ordinals, as it does among running
+    // replicas.
+    stops.sort_by_key(|stop| stop.ordinal);
+    stops.truncate(still_held(stops.len(), at_stop, replicas));
+    stops
+}
+
+/// Settle every app's forced stops against the count it asks for now: drop
+/// the ones a scale-down has retired, and stamp the rest with that count.
+/// The council runs this after each entry it applies, so a stop retired
+/// once stays retired, and all of an app's stops share one
+/// `replicas_at_stop` when the next one is recorded (review of #3227).
+pub fn settle_forced_stops(desired: &mut crate::council::types::DesiredState) {
+    let apps: BTreeSet<AppId> = desired
+        .drains
+        .values()
+        .flat_map(|record| &record.forced_stops)
+        .map(|stop| stop.app.clone())
+        .collect();
+    for app in apps {
+        // The count comes from replicated state only (the spec and the
+        // autoscaler's override), never from live nodes or a clock, so
+        // every council member settles the same way. An app that's gone
+        // has its stops dropped where it's removed. A daemon set has no
+        // count, and a forced drain never stops its copies, so a node
+        // leaving retires nothing. `relish stop` isn't a scale-down: the
+        // count is unchanged, and the stops are kept.
+        let Some(replicas) = desired
+            .apps
+            .get(&app)
+            .and_then(|spec| declared_replicas(desired, &app, spec))
+        else {
+            continue;
+        };
+        let held: BTreeSet<u32> = held_stops(desired, &app, replicas as usize)
+            .iter()
+            .map(|stop| stop.ordinal)
+            .collect();
+        for record in desired.drains.values_mut() {
+            record
+                .forced_stops
+                .retain(|stop| stop.app != app || held.contains(&stop.ordinal));
+            for stop in record
+                .forced_stops
+                .iter_mut()
+                .filter(|stop| stop.app == app)
+            {
+                stop.replicas_at_stop = replicas;
+            }
+        }
+    }
+}
+
+/// The stops in `record` that still hold a replica: not the ones a
+/// scale-down has retired since. A stop whose app is gone, or became a
+/// daemon set, is kept as recorded.
+fn stops_still_held(
+    desired: &crate::council::types::DesiredState,
+    record: &DrainRecord,
+) -> Vec<ForcedStop> {
+    record
+        .forced_stops
+        .iter()
+        .filter(|stop| {
+            let replicas = desired
+                .apps
+                .get(&stop.app)
+                .and_then(|spec| declared_replicas(desired, &stop.app, spec));
+            replicas.is_none_or(|replicas| {
+                held_stops(desired, &stop.app, replicas as usize)
+                    .iter()
+                    .any(|held| held.ordinal == stop.ordinal)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -2755,6 +2984,440 @@ mod tests {
         assert_eq!(drain.moving.len(), 2);
     }
 
+    /// #3227: `web` wants three replicas and had two on `n1`, which is
+    /// draining. One replacement found a node (`web-3` on `n3`) and the
+    /// other didn't, so the app is recorded one short. `api` is part-way
+    /// through an ordinary move off `n1`.
+    fn one_stranded_on_n1() -> crate::council::types::DesiredState {
+        let mut desired = crate::council::types::DesiredState::default();
+        let web = AppId::new("web", "default");
+        desired
+            .apps
+            .insert(web.clone(), spec("image = \"web:1\"\nreplicas = 3\n"));
+        desired.scheduling.insert(
+            web.clone(),
+            vec![
+                placed("n1", 0),
+                placed("n1", 1),
+                placed("n2", 2),
+                placed("n3", 3),
+            ],
+        );
+        let api = AppId::new("api", "default");
+        desired.apps.insert(api.clone(), spec(r#"image = "api:1""#));
+        desired
+            .scheduling
+            .insert(api, vec![placed("n1", 0), placed("n2", 1)]);
+        draining(&mut desired, "n1", false);
+        desired.unschedulable.insert(
+            web,
+            crate::meat::types::Unschedulable {
+                placed: 2,
+                wanted: 3,
+                reason: crate::meat::types::UnplacedReason::NoRoom,
+            },
+        );
+        desired
+    }
+
+    /// The stop a forced drain records for `web-0`, which no node can take.
+    fn web_0_stopped() -> ForcedStop {
+        ForcedStop {
+            app: AppId::new("web", "default"),
+            ordinal: 0,
+            blocker: Blocker::NoNode,
+            reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+            replicas_at_stop: 3,
+        }
+    }
+
+    /// #3227: a forced drain stops exactly the replicas that wait for a
+    /// node no other node can be, with the scheduler's reason. A replica
+    /// whose replacement found a node isn't among them, nor is an app that
+    /// is simply moving: those still move.
+    #[test]
+    fn a_forced_drain_stops_exactly_the_replicas_no_node_can_take() {
+        let desired = one_stranded_on_n1();
+        let waiting = status(&desired, "n1", 120, Some(NodeActivity::default()))
+            .unwrap()
+            .waiting;
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(
+            forced_stops(&desired, "n1", DrainOptions::default()),
+            vec![web_0_stopped()]
+        );
+        assert_eq!(
+            web_0_stopped().why(),
+            "had no other node that could take it (no node that can run it has room)"
+        );
+        assert!(web_0_stopped().runs_short());
+    }
+
+    /// #3227: the app runs short by exactly the replicas the forced drain
+    /// stopped for want of a node, and no other app's count changes.
+    #[test]
+    fn an_app_runs_short_by_exactly_its_stranded_replicas() {
+        let mut desired = one_stranded_on_n1();
+        let web = AppId::new("web", "default");
+        let api = AppId::new("api", "default");
+        let count = |desired: &crate::council::types::DesiredState, app: &AppId| {
+            wanted_replicas(desired, app, &desired.apps[app])
+        };
+        assert_eq!(count(&desired, &web), Some(3));
+        let stops = forced_stops(&desired, "n1", DrainOptions::default());
+        desired.drains.get_mut("n1").unwrap().forced_stops = stops;
+        assert_eq!(count(&desired, &web), Some(2));
+        assert_eq!(count(&desired, &api), Some(1));
+    }
+
+    /// One of `app`'s replicas, on n1, stopped by a forced drain when the
+    /// app wanted `replicas_at_stop`.
+    fn stop_one(
+        desired: &mut crate::council::types::DesiredState,
+        app: &AppId,
+        ordinal: u32,
+        blocker: Blocker,
+        replicas_at_stop: u32,
+    ) {
+        desired
+            .drains
+            .get_mut("n1")
+            .unwrap()
+            .forced_stops
+            .push(ForcedStop {
+                app: app.clone(),
+                ordinal,
+                blocker,
+                reason: (blocker == Blocker::NoNode)
+                    .then_some(crate::meat::types::UnplacedReason::NoRoom),
+                replicas_at_stop,
+            });
+    }
+
+    /// Review of #3227: a scale-down while a forced drain holds a replica
+    /// stopped retires the stopped replica, never a running one. An app of
+    /// two with web-0 stopped and web-1 serving, scaled to one, still wants
+    /// its one: before, it wanted 1 - 1 = 0 and the pass stopped web-1.
+    #[test]
+    fn a_scale_down_retires_the_stopped_replica_before_a_running_one() {
+        let web = AppId::new("web", "default");
+        let wanted = |replicas: u32, stops: &[u32], at_stop: u32| {
+            let mut desired = crate::council::types::DesiredState::default();
+            desired.apps.insert(
+                web.clone(),
+                spec(&format!("image = \"web:1\"\nreplicas = {replicas}\n")),
+            );
+            draining(&mut desired, "n1", true);
+            for ordinal in stops {
+                stop_one(&mut desired, &web, *ordinal, Blocker::NoNode, at_stop);
+            }
+            wanted_replicas(&desired, &web, &desired.apps[&web])
+        };
+        // Stopped at two, still two: one short, as approved.
+        assert_eq!(wanted(2, &[0], 2), Some(1));
+        // Scaled down to one: the stopped replica is the one retired.
+        assert_eq!(wanted(1, &[0], 2), Some(1));
+        // Three with one stopped, down to two: both running ones stay.
+        assert_eq!(wanted(2, &[0], 3), Some(2));
+        // Scaled up to four: still one short.
+        assert_eq!(wanted(4, &[0], 2), Some(3));
+        // Two of four stopped, down to three: one retired, one still held.
+        assert_eq!(wanted(3, &[0, 1], 4), Some(2));
+    }
+
+    /// The same through the autoscaler's override, which is how most
+    /// scale-downs arrive, and for a volume app, whose stopped replica
+    /// leaves its data on the node.
+    #[test]
+    fn an_autoscaled_or_volume_app_keeps_its_running_replica_on_a_scale_down() {
+        let web = AppId::new("web", "default");
+        let mut desired = crate::council::types::DesiredState::default();
+        desired
+            .apps
+            .insert(web.clone(), spec("image = \"web:1\"\nreplicas = 2\n"));
+        draining(&mut desired, "n1", true);
+        stop_one(&mut desired, &web, 0, Blocker::NoNode, 2);
+        desired.autoscale_overrides.push((web.to_string(), 1));
+        assert_eq!(
+            wanted_replicas(&desired, &web, &desired.apps[&web]),
+            Some(1)
+        );
+
+        let db = AppId::new("db", "default");
+        let mut volume = with_volume("db:1", None);
+        volume.replicas = Replicas::Fixed(1);
+        desired.apps.insert(db.clone(), volume);
+        stop_one(&mut desired, &db, 0, Blocker::ManagedVolume, 2);
+        assert_eq!(wanted_replicas(&desired, &db, &desired.apps[&db]), Some(1));
+    }
+
+    /// A stop a scale-down retired isn't reported as stopped: the replica
+    /// no longer exists, and the app isn't short of it.
+    #[test]
+    fn a_retired_stop_is_not_listed_as_stopped() {
+        let web = AppId::new("web", "default");
+        let mut desired = crate::council::types::DesiredState::default();
+        desired
+            .apps
+            .insert(web.clone(), spec("image = \"web:1\"\nreplicas = 2\n"));
+        desired
+            .scheduling
+            .insert(web.clone(), vec![placed("n2", 1)]);
+        draining(&mut desired, "n1", true);
+        stop_one(&mut desired, &web, 0, Blocker::NoNode, 2);
+        let listed = |desired: &crate::council::types::DesiredState| {
+            status(desired, "n1", 110, Some(NodeActivity::default()))
+                .unwrap()
+                .stopped
+                .len()
+        };
+        assert_eq!(listed(&desired), 1);
+        desired.apps.get_mut(&web).unwrap().replicas = Replicas::Fixed(1);
+        assert_eq!(listed(&desired), 0);
+    }
+
+    /// Review of #3227, second round: a scale-down bigger than the number
+    /// of stops mustn't leave credit that cancels a later stop. Five
+    /// wanted, one stopped, scaled to two (the stop is retired, two run),
+    /// then another stopped: it wants one, not two.
+    #[test]
+    fn a_stop_after_a_large_scale_down_still_counts() {
+        let web = AppId::new("web", "default");
+        let mut desired = crate::council::types::DesiredState::default();
+        let set = |desired: &mut crate::council::types::DesiredState, replicas: u32| {
+            desired.apps.insert(
+                web.clone(),
+                spec(&format!("image = \"web:1\"\nreplicas = {replicas}\n")),
+            );
+            settle_forced_stops(desired);
+        };
+        let wanted = |desired: &crate::council::types::DesiredState| {
+            wanted_replicas(desired, &web, &desired.apps[&web])
+        };
+        set(&mut desired, 5);
+        draining(&mut desired, "n1", true);
+        stop_one(&mut desired, &web, 0, Blocker::NoNode, 5);
+        settle_forced_stops(&mut desired);
+        assert_eq!(wanted(&desired), Some(4));
+        set(&mut desired, 2);
+        assert_eq!(wanted(&desired), Some(2));
+        assert!(desired.drains["n1"].forced_stops.is_empty(), "retired");
+        stop_one(&mut desired, &web, 1, Blocker::NoNode, 2);
+        settle_forced_stops(&mut desired);
+        assert_eq!(wanted(&desired), Some(1));
+
+        // A stop retired once stays retired: down and up again runs all.
+        set(&mut desired, 1);
+        set(&mut desired, 4);
+        assert_eq!(wanted(&desired), Some(4));
+
+        // Stops on two drains settle together and share one count.
+        draining(&mut desired, "n2", true);
+        stop_one(&mut desired, &web, 2, Blocker::NoNode, 4);
+        settle_forced_stops(&mut desired);
+        desired
+            .drains
+            .get_mut("n2")
+            .unwrap()
+            .forced_stops
+            .push(ForcedStop {
+                app: web.clone(),
+                ordinal: 3,
+                blocker: Blocker::NoNode,
+                reason: Some(crate::meat::types::UnplacedReason::NoRoom),
+                replicas_at_stop: 4,
+            });
+        settle_forced_stops(&mut desired);
+        assert_eq!(wanted(&desired), Some(2));
+        set(&mut desired, 3);
+        assert_eq!(wanted(&desired), Some(2), "one retired, one held");
+        let left: Vec<(u32, u32)> = desired
+            .drains
+            .values()
+            .flat_map(|record| &record.forced_stops)
+            .map(|stop| (stop.ordinal, stop.replicas_at_stop))
+            .collect();
+        assert_eq!(left, [(2, 3)], "the highest ordinal went");
+    }
+
+    /// `relish stop` isn't a scale-down: the app's count is what it was, so
+    /// its forced stops are kept, and starting it again leaves the stopped
+    /// replica stopped until the uncordon. A volume replica started
+    /// elsewhere would come up on an empty volume. A spec can't ask for
+    /// zero replicas, so this is the only way to zero.
+    #[test]
+    fn stopping_an_app_and_starting_it_again_keeps_its_forced_stops() {
+        let web = AppId::new("web", "default");
+        let mut desired = crate::council::types::DesiredState::default();
+        desired
+            .apps
+            .insert(web.clone(), spec("image = \"web:1\"\nreplicas = 2\n"));
+        draining(&mut desired, "n1", true);
+        stop_one(&mut desired, &web, 0, Blocker::NoNode, 2);
+        desired.stopped_apps.insert(web.clone());
+        settle_forced_stops(&mut desired);
+        assert_eq!(
+            wanted_replicas(&desired, &web, &desired.apps[&web]),
+            Some(0)
+        );
+        assert_eq!(desired.drains["n1"].forced_stops.len(), 1);
+        desired.stopped_apps.remove(&web);
+        settle_forced_stops(&mut desired);
+        assert_eq!(
+            wanted_replicas(&desired, &web, &desired.apps[&web]),
+            Some(1)
+        );
+    }
+
+    /// One step of an app's life under forced drains.
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// The app is scaled to this count.
+        Scale(u32),
+        /// A forced drain stops one more replica, if one is running.
+        Stop,
+    }
+
+    proptest! {
+        /// Random stops and scale changes, checked after every step
+        /// against the rule in words: a stop holds one more replica, a
+        /// scale-down takes from the held stops first, and a scale-up
+        /// leaves them alone.
+        #[test]
+        fn stops_and_scale_changes_in_any_order_follow_the_rule(
+            start in 1u32..8,
+            steps in proptest::collection::vec(
+                prop_oneof![(1u32..9).prop_map(Step::Scale), Just(Step::Stop)],
+                0..24,
+            ),
+        ) {
+            let web = AppId::new("web", "default");
+            let mut desired = crate::council::types::DesiredState::default();
+            let set = |desired: &mut crate::council::types::DesiredState, replicas: u32| {
+                desired.apps.insert(
+                    web.clone(),
+                    spec(&format!("image = \"web:1\"\nreplicas = {replicas}\n")),
+                );
+            };
+            set(&mut desired, start);
+            draining(&mut desired, "n1", true);
+            let (mut count, mut held, mut next_ordinal) = (start, 0u32, 0u32);
+            for step in steps {
+                match step {
+                    Step::Scale(to) => {
+                        held = held.saturating_sub(count.saturating_sub(to));
+                        count = to;
+                        set(&mut desired, to);
+                    }
+                    Step::Stop if held < count => {
+                        held += 1;
+                        stop_one(&mut desired, &web, next_ordinal, Blocker::NoNode, count);
+                        next_ordinal += 1;
+                    }
+                    Step::Stop => {}
+                }
+                settle_forced_stops(&mut desired);
+                let wanted = wanted_replicas(&desired, &web, &desired.apps[&web]);
+                prop_assert_eq!(wanted, Some((count - held) as usize), "after {:?}", step);
+                let listed = status(&desired, "n1", 110, Some(NodeActivity::default()))
+                    .unwrap()
+                    .stopped
+                    .len();
+                prop_assert_eq!(listed, held as usize);
+            }
+        }
+    }
+
+    proptest! {
+        /// Whatever the counts: an app never runs more than it asks for,
+        /// a scale-up runs short by exactly what's stopped, and a
+        /// scale-down alone never takes an app that had a running replica
+        /// to none.
+        #[test]
+        fn a_scale_down_alone_never_leaves_an_app_with_no_replica(
+            at_stop in 1usize..12,
+            stopped in 0usize..12,
+            replicas in 0usize..16,
+        ) {
+            let stopped = stopped.min(at_stop);
+            let held = still_held(stopped, at_stop, replicas);
+            prop_assert!(held <= replicas.min(stopped));
+            let want = replicas - held;
+            if replicas >= at_stop {
+                prop_assert_eq!(want, replicas - stopped);
+            }
+            // Some replica was running at the stop, and the app still asks
+            // for one: it keeps one.
+            if stopped < at_stop && replicas >= 1 {
+                prop_assert!(want >= 1, "wants {want} of {replicas}");
+            }
+            // It never runs more than were running at the stop, unless it
+            // was scaled up.
+            if replicas <= at_stop {
+                prop_assert!(want <= at_stop - stopped);
+            }
+        }
+    }
+
+    /// #3227: a replica stopped for want of a node is stopping while it's
+    /// still placed, never waiting or moving, and the app's other replica
+    /// on the node still moves. The council's record of the app being
+    /// short is a pass old by then: it mustn't make the other replica
+    /// wait, or let a second `--force` stop it too.
+    #[test]
+    fn a_stranded_replica_a_forced_drain_stopped_is_stopping_then_stopped() {
+        let mut desired = one_stranded_on_n1();
+        let stops = forced_stops(&desired, "n1", DrainOptions::default());
+        let record = desired.drains.get_mut("n1").unwrap();
+        record.force = true;
+        record.forced_stops = stops;
+        let web_0 = DrainWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 0,
+        };
+
+        let first = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        assert_eq!(first.stopping, vec![web_0.clone()]);
+        assert!(first.waiting.is_empty(), "{:?}", first.waiting);
+        let moving: Vec<(&str, u32)> = first
+            .moving
+            .iter()
+            .map(|moving| (moving.app.name.as_str(), moving.ordinal))
+            .collect();
+        assert_eq!(moving, [("api", 0), ("web", 1)]);
+        assert_eq!(first.stopped, vec![web_0_stopped()]);
+        assert_eq!(first.phase, DrainPhase::Draining);
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["stopped"][0]["blocker"], "no_node");
+        assert_eq!(json["stopped"][0]["reason"], "no_room");
+
+        // Forced again before the scheduler's next pass: nothing new.
+        assert!(forced_stops(&desired, "n1", DrainOptions::default()).is_empty());
+
+        // The pass dropped it, and the moves finished.
+        desired.scheduling.insert(
+            AppId::new("web", "default"),
+            vec![placed("n2", 2), placed("n3", 3)],
+        );
+        desired
+            .scheduling
+            .insert(AppId::new("api", "default"), vec![placed("n2", 1)]);
+        desired.unschedulable.clear();
+        let done = status(&desired, "n1", 120, Some(NodeActivity::default())).unwrap();
+        assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
+        assert_eq!(done.stopped, vec![web_0_stopped()]);
+    }
+
+    /// #3227: `--force` stops what waits when it's applied. On a node that
+    /// isn't draining yet nothing waits, whatever the app's record says,
+    /// so the first forced drain stops no such replica.
+    #[test]
+    fn a_forced_drain_of_a_node_not_yet_draining_stops_no_waiting_replica() {
+        let mut desired = one_stranded_on_n1();
+        desired.drains.clear();
+        assert!(forced_stops(&desired, "n1", DrainOptions::default()).is_empty());
+    }
+
     /// #3218, the review of #3236: an app with a replica on each of two
     /// draining nodes, short by one. Both statuses read the same shortfall,
     /// so exactly one replica waits across the two, the lowest ordinal.
@@ -2877,6 +3540,8 @@ mod tests {
                 app: db.clone(),
                 ordinal: 0,
                 blocker: Blocker::ManagedVolume,
+                reason: None,
+                replicas_at_stop: 1,
             }]
         );
         desired.scheduling.insert(db.clone(), Vec::new());
@@ -2885,9 +3550,9 @@ mod tests {
         assert_eq!(done.phase, DrainPhase::Drained, "{done:?}");
         assert_eq!(done.stopped.len(), 1);
         assert_eq!(done.stays.len(), 1);
-        assert_eq!(forced_stop_count(&desired, &db), 1);
+        assert_eq!(held_stop_count(&desired, &db, 1), 1);
         assert_eq!(
-            forced_stop_count(&desired, &AppId::new("api", "default")),
+            held_stop_count(&desired, &AppId::new("api", "default"), 1),
             0
         );
     }
@@ -3272,6 +3937,8 @@ mod tests {
                 app: AppId::new("db", "default"),
                 ordinal: 0,
                 blocker: Blocker::HostPath,
+                reason: None,
+                replicas_at_stop: 1,
             }],
             move_volumes: false,
         };

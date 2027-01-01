@@ -639,7 +639,8 @@ leader has no record of at all is waited for too; decommissioning it is how
 you say it has stopped.
 
 `relish drain` stops when the node is drained (exit 0), when the timeout passes, or when only
-blocked work is left (both exit 1). Either way the node stays cordoned, and a
+blocked work is left (both exit 1). A forced drain also stops, with exit 1,
+when only replicas waiting for a node are left (see below). In every case the node stays cordoned, and a
 timeout stops nothing: the moves carry on and `relish drain status` lists
 what's left. `--no-wait` starts the drain and returns.
 
@@ -663,9 +664,9 @@ A replica that could move, but that no other node can take, is listed as
 label only this node has, when no other node has room, or when every other
 node is cordoned or down. The replica keeps running where it is, and moves by
 itself once a node can take it. Until then the drain can't finish, and
-`relish drain` keeps following it until the timeout. `--force` doesn't stop
-such a replica: give another node what the reason names (the label, or room),
-or `relish uncordon` the node.
+`relish drain` keeps following it until the timeout. You have three ways on:
+give another node what the reason names (the label, or room), stop the
+replica with `--force`, or `relish uncordon` the node.
 
 The scheduler finds that out a few seconds after the drain starts, so the
 timeline's `started` line counts such a replica with the ones that move: `2
@@ -675,8 +676,50 @@ follows names the ones that wait.
 ```text
 node-3: draining (started by alice, times out at unix 1765800000)
   waiting  default/web replica 1: no node can take a replacement: no ready node has its required labels (zone=a)
-a waiting replica keeps running on node-3 and moves once another node can take it: give one what the reason names, or cancel the drain with `relish uncordon node-3`
+a waiting replica keeps running on node-3 and moves once another node can take it. Give one what the reason names; or `relish drain node-3 --force` stops the 1 waiting replica, and default/web runs 1 replica short until uncordon; or cancel the drain with `relish uncordon node-3`
 ```
+
+`relish drain node-3 --force` stops a waiting replica where it is. It
+starts nowhere else, so its app runs below its replica count, on purpose,
+until you uncordon the node: an app that wants three runs two, and an app
+with one replica runs none. The app isn't reported as unschedulable
+meanwhile, since nothing is trying to place the replica. A replica that
+another node can take is never stopped this way: it still moves, its
+replacement first. If you scale the app down while a replica is stopped
+(or its autoscaler does), the stopped replica is the one that goes: an app
+of two with one stopped, scaled to one, keeps its running replica, and the
+uncordon starts nothing. Scale it up and it still runs one short.
+`relish stop` isn't a scale-down: start the app again during the drain and
+its stopped replica stays stopped until you uncordon. Delete
+the app and its stopped replicas are forgotten, so an app you apply again
+under the same name starts at its full count. The status lists the stopped
+replica with the scheduler's reason, and each app that runs short:
+
+```text
+node-3: drained (started by alice)
+  forced: what can't move is stopped, its data left in place, and so is what was waiting for a node
+  stopped  default/web replica 1: forced; it had no other node that could take it (no ready node has its required labels), and stays stopped until uncordon
+  short    default/web runs 1 replica short until uncordon: --force stopped what no other node could take
+  stays    system/ship replica 2: a daemon set runs on every node
+node-3 is drained and stays cordoned: do the maintenance, then `relish uncordon node-3`
+```
+
+`--force` stops the replicas that are listed as waiting when you run it.
+The scheduler finds that a replica has nowhere to go a few seconds after the
+drain starts, so `relish drain NODE --force` on a node that isn't draining
+yet stops the blocked workloads and no waiting replica. If one then comes to
+wait, `relish drain` stops following (exit 1) and the status tells you to
+run the same command again:
+
+```text
+a replica that came to wait after `--force` ran keeps running on node-3 and moves once another node can take it. Give one what the reason names; or run `relish drain node-3 --force` again: it stops the 1 waiting replica, and default/web runs 1 replica short until uncordon; or cancel the drain with `relish uncordon node-3`
+```
+
+Read the reason before you run it again. "No room" can pass by itself, when
+another app's deploy finishes and frees the space; a missing label won't.
+`relish uncordon` undoes a stop either way: the app goes back to its full
+count. An OS rollout's drain is never forced, so a waiting replica there
+stays on the node through the reboot.
 
 `relish wtf` shows all of it, so whoever looks at the cluster while you're
 at lunch sees why a node is quiet. A cordon, a drain that's moving work and a
@@ -790,6 +833,15 @@ was, and `relish nodes` still shows when the node was first cordoned.
 decisions, and the drain's lines for as long as the drain touched it. A forced
 stop is always `placement.drain_forced`, never a move, so a search for what
 moved won't claim a volume app did.
+
+A replica with nowhere to go reads back the same way. The scheduler's
+verdict is a `placement.drain_waiting` line, and the forced stop says what
+it cost and why:
+
+```text
+2027-01-15 09:01:40   event   placement   placement.drain_forced    node-3        web                       forced drain of node-3 stops default__web-1, which no other node can take (no ready node has its required labels): default/web runs 1 replica short until uncordon
+2027-01-15 09:00:30   event   placement   placement.drain_waiting   node-3        web                       default/web holds the drain of node-3: no node can take a replacement for default__web-1 (no ready node has its required labels (zone=a)), so it stays until a node can, or until --force or uncordon
+```
 
 The leader records these as it sees them, once a second. A drain that starts
 and ends within one second leaves only its requests, and so does one whose

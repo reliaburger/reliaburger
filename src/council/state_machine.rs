@@ -1227,6 +1227,28 @@ impl StateMachineInner {
         request: &RaftRequest,
         position: ApplyEntryPosition,
     ) -> Option<CouncilResponse> {
+        let response = self.apply_change_at(request, position);
+        // Whatever the entry did to an app's count (an apply, the
+        // autoscaler, a rollback), the stops forced drains hold for it are
+        // settled in the same entry (review of #3227).
+        if self
+            .state
+            .drains
+            .values()
+            .any(|record| !record.forced_stops.is_empty())
+        {
+            crate::cluster::drain::settle_forced_stops(&mut self.state);
+        }
+        response
+    }
+
+    /// What `request` itself does to the state; [`Self::apply_request_at`]
+    /// settles what follows from it.
+    fn apply_change_at(
+        &mut self,
+        request: &RaftRequest,
+        position: ApplyEntryPosition,
+    ) -> Option<CouncilResponse> {
         match request {
             RaftRequest::JobApplyCommit {
                 operation_id,
@@ -1412,7 +1434,10 @@ impl StateMachineInner {
                         // place, not yet activated, is cancelled in the
                         // same entry (#657): the replica's data stays here.
                         self.cancel_unactivated_move(&stop, node_id, *started_at_unix_secs);
-                        if !forced_stops.contains(&stop) {
+                        let recorded = forced_stops
+                            .iter()
+                            .any(|old| old.app == stop.app && old.ordinal == stop.ordinal);
+                        if !recorded {
                             forced_stops.push(stop);
                         }
                     }
@@ -4506,6 +4531,12 @@ impl StateMachineInner {
         // so a re-created app's standby never takes a cut reported for this
         // one.
         self.state.standbys.forget(app_id);
+        // So do the replicas forced drains hold stopped (review of #3227):
+        // an app applied again under this name is a new app, and would
+        // otherwise run that many short until an uncordon.
+        for record in self.state.drains.values_mut() {
+            record.forced_stops.retain(|stop| &stop.app != app_id);
+        }
         // Its moves go too, a failover's included (re-check of #3292): their
         // orders would otherwise outlive the app, and a node that a new app
         // of the same name lands on would make the old app's copy its
@@ -11971,6 +12002,112 @@ mod tests {
             inner.apply_request(&uncordon("n2", CordonReason::Drain))
         ));
         assert!(inner.state.drains.contains_key("n2"));
+    }
+
+    /// #3227: the scheduler records that an app is short a pass or two
+    /// after the drain starts, so a first forced drain finds no replica
+    /// waiting and stops none. Run again once the replica waits, it stops
+    /// it and keeps the stops already recorded; run a third time before
+    /// the scheduler's next pass, it adds nothing.
+    /// Review of #3227: the council settles forced stops after every entry
+    /// it applies, so a scale-down retires a stopped replica in the state
+    /// itself, whichever request changed the count.
+    #[test]
+    fn a_scale_down_retires_a_forced_stop_in_the_entry_that_applies_it() {
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        let fixed = crate::config::types::Replicas::Fixed;
+        inner.state.apps.get_mut(&db).unwrap().replicas = fixed(2);
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        let stops = &inner.state.drains["n1"].forced_stops;
+        assert_eq!((stops.len(), stops[0].replicas_at_stop), (1, 2));
+
+        // Whatever entry lowers the count, the next state has settled.
+        inner.state.apps.get_mut(&db).unwrap().replicas = fixed(1);
+        inner.apply_request(&RaftRequest::Noop);
+        assert!(inner.state.drains["n1"].forced_stops.is_empty());
+        assert_eq!(
+            crate::cluster::drain::wanted_replicas(&inner.state, &db, &inner.state.apps[&db]),
+            Some(1)
+        );
+    }
+
+    /// Review of #3227: deleting an app drops the stops forced drains hold
+    /// for it. Otherwise an app applied again under the same name would run
+    /// that many short, until an uncordon nobody connects with it.
+    #[test]
+    fn deleting_an_app_drops_its_forced_stops() {
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        assert_eq!(inner.state.drains["n1"].forced_stops.len(), 1);
+
+        inner.apply_request(&RaftRequest::AppDelete { app_id: db.clone() });
+        assert!(
+            inner.state.drains["n1"].forced_stops.is_empty(),
+            "{:?}",
+            inner.state.drains["n1"].forced_stops
+        );
+
+        // The same name again: a new app, which wants its one replica.
+        let spec: crate::config::AppSpec = toml::from_str(r#"image = "db:2""#).unwrap();
+        inner.state.apps.insert(db.clone(), spec);
+        assert_eq!(
+            crate::cluster::drain::wanted_replicas(&inner.state, &db, &inner.state.apps[&db]),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_forced_drain_run_again_stops_the_replica_found_waiting() {
+        use crate::cluster::drain::Blocker;
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        let web = crate::meat::types::AppId::new("web", "default");
+        inner
+            .state
+            .apps
+            .insert(web.clone(), toml::from_str(r#"image = "web:1""#).unwrap());
+        inner.state.scheduling.insert(
+            web.clone(),
+            vec![crate::meat::types::Placement {
+                node_id: crate::meat::types::NodeId::new("n1"),
+                resources: Default::default(),
+                ordinal: 0,
+            }],
+        );
+
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        let stops = inner.state.drains["n1"].forced_stops.clone();
+        assert_eq!(stops.len(), 1, "only the volume app: {stops:?}");
+        assert_eq!(
+            (&stops[0].app, stops[0].blocker),
+            (&db, Blocker::ManagedVolume)
+        );
+
+        // The scheduler's pass finds no node for web's replacement.
+        inner.state.unschedulable.insert(
+            web.clone(),
+            crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            },
+        );
+        for _ in 0..2 {
+            inner.apply_request(&drain_start("n1", "bob", 600, true));
+            let stops = inner.state.drains["n1"].forced_stops.clone();
+            assert_eq!(stops.len(), 2, "{stops:?}");
+            assert_eq!(
+                (&stops[0].app, stops[0].blocker),
+                (&db, Blocker::ManagedVolume)
+            );
+            assert_eq!((&stops[1].app, stops[1].blocker), (&web, Blocker::NoNode));
+            assert_eq!(
+                stops[1].reason,
+                Some(crate::meat::types::UnplacedReason::NoLabelMatch)
+            );
+        }
     }
 
     #[test]

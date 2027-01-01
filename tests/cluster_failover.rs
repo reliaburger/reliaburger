@@ -2646,6 +2646,206 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
     fixture.root.cancel();
 }
 
+/// #3227: `pinned` needs a label only the drained node has, so no other
+/// node can take its replica; `web` runs anywhere. The first forced drain
+/// finds nothing waiting (the scheduler's verdict comes a pass later) and
+/// stops nothing. Forced again once `pinned` waits, it stops exactly that
+/// replica: the app runs with none, on purpose, and isn't unschedulable.
+/// `web` still moves, replacement first, and never drops below three.
+/// Uncordoning starts `pinned` on the node again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_forced_drain_stops_the_replica_no_other_node_can_take_and_moves_the_rest() {
+    use reliaburger::cluster::cordon::CordonReason;
+    use reliaburger::cluster::drain::{Blocker, DrainPhase};
+    use reliaburger::meat::types::UnplacedReason;
+    assert!(cluster_tests_enabled());
+
+    const RACKS: [&str; 3] = ["a", "b", "c"];
+    let mut fixture = Fixture::new();
+    let mut nodes = Vec::new();
+    for (offset, rack) in RACKS.into_iter().enumerate() {
+        let seeds = match offset {
+            0 => vec![],
+            _ => vec![fixture.gossip(380)],
+        };
+        let placement = NodePlacement {
+            labels: BTreeMap::from([("rack".to_string(), rack.to_string())]),
+            ..NodePlacement::default()
+        };
+        nodes.push(
+            fixture
+                .start_node_with(380 + offset, seeds, true, None, placement)
+                .await,
+        );
+    }
+    let all = [0, 1, 2];
+    // Drain a node that doesn't lead, so the leader that plans stays put.
+    let (_, [drained, _]) = settled_roles(&nodes).await;
+    let drained_name = nodes[drained].name.clone();
+    wait_until(
+        "all nodes reporting to the leader",
+        Duration::from_secs(60),
+        async || {
+            leader_state(&nodes, &all)
+                .await
+                .is_some_and(|state| state.reports.len() == 3)
+        },
+    )
+    .await;
+
+    let pinned_id = AppId::new("pinned", "default");
+    let web_id = AppId::new("web", "default");
+    let pinned: reliaburger::config::app::AppSpec = toml::from_str(&format!(
+        "script = \"exec sleep 600\"\nreplicas = 1\n[placement]\nrequired = [\"rack={}\"]\n",
+        RACKS[drained]
+    ))
+    .unwrap();
+    let web: reliaburger::config::app::AppSpec =
+        toml::from_str("script = \"exec sleep 600\"\nreplicas = 3\n").unwrap();
+    for (app_id, spec) in [(&pinned_id, pinned), (&web_id, web)] {
+        write_through_leader(
+            &nodes,
+            &all,
+            RaftRequest::AppSpec {
+                app_id: app_id.clone(),
+                spec: Box::new(spec),
+            },
+        )
+        .await;
+    }
+    wait_until(
+        "pinned and a web replica running on the node to drain",
+        Duration::from_secs(90),
+        async || {
+            running_replicas(&nodes, &all, "pinned").await == [drained_name.clone()]
+                && running_replicas(&nodes, &all, "web").await.len() == 3
+        },
+    )
+    .await;
+    assert!(
+        running_replicas(&nodes, &all, "web")
+            .await
+            .contains(&drained_name),
+        "web spreads one replica to each node"
+    );
+
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let force = |started: u64| RaftRequest::DrainStart {
+        node_id: drained_name.clone(),
+        set_by: "alice".into(),
+        started_at_unix_secs: started,
+        timeout_secs: 600,
+        force: true,
+        move_volumes: false,
+    };
+    // The drain on the leader, with the committed placements of both apps.
+    let look = async |started: u64| {
+        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+        let desired = nodes[leader].council.desired_state().await;
+        let status = drain_status(&nodes[leader], &desired, &drained_name, started)
+            .expect("the node is draining");
+        let placed = |app: &AppId| desired.scheduling.get(app).cloned().unwrap_or_default();
+        let short = desired.unschedulable.contains_key(&pinned_id);
+        (status, placed(&pinned_id), placed(&web_id), short)
+    };
+
+    // The first forced drain: nothing waits yet, so nothing is stopped,
+    // and a pass later the replica is listed as waiting, still placed.
+    let first = now();
+    let response = write_through_leader(&nodes, &all, force(first)).await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, pinned_placed, web_placed, _) = look(first).await;
+        assert!(status.stopped.is_empty(), "{status:?}");
+        assert_eq!(pinned_placed.len(), 1, "{pinned_placed:?}");
+        assert!(web_placed.len() >= 3, "below the budget: {web_placed:?}");
+        if let [waiting] = status.waiting.as_slice() {
+            assert_eq!((&waiting.app, waiting.ordinal), (&pinned_id, 0));
+            assert_eq!(waiting.reason, UnplacedReason::NoLabelMatch);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pinned never came to wait: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Forced again: exactly pinned's replica stops, and web moves.
+    let second = now();
+    let response = write_through_leader(&nodes, &all, force(second)).await;
+    assert!(
+        !matches!(response, CouncilResponse::Refused { .. }),
+        "{response:?}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let (status, pinned_placed, web_placed, short) = look(second).await;
+        assert!(web_placed.len() >= 3, "below the budget: {web_placed:?}");
+        let [stop] = status.stopped.as_slice() else {
+            panic!("one forced stop, pinned's: {status:?}");
+        };
+        assert_eq!((&stop.app, stop.ordinal), (&pinned_id, 0));
+        assert_eq!(stop.blocker, Blocker::NoNode);
+        assert_eq!(stop.reason, Some(UnplacedReason::NoLabelMatch));
+        assert!(status.waiting.is_empty(), "{status:?}");
+        if status.phase == DrainPhase::Drained {
+            assert!(pinned_placed.is_empty(), "{pinned_placed:?}");
+            assert!(!short, "short on purpose isn't unschedulable");
+            assert_eq!(web_placed.len(), 3, "{web_placed:?}");
+            assert!(
+                web_placed.iter().all(|p| p.node_id.0 != drained_name),
+                "{web_placed:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the drain didn't finish: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    wait_until(
+        "pinned stopped and three web replicas off the drained node",
+        Duration::from_secs(90),
+        async || {
+            let web = running_replicas(&nodes, &all, "web").await;
+            running_replicas(&nodes, &all, "pinned").await.is_empty()
+                && web.len() == 3
+                && !web.contains(&drained_name)
+        },
+    )
+    .await;
+
+    // Uncordon: pinned gets its replica back, where its label is.
+    write_through_leader(
+        &nodes,
+        &all,
+        RaftRequest::Uncordon {
+            node_id: drained_name.clone(),
+            reason: CordonReason::Operator,
+        },
+    )
+    .await;
+    wait_until(
+        "pinned running on the uncordoned node again",
+        Duration::from_secs(90),
+        async || running_replicas(&nodes, &all, "pinned").await == [drained_name.clone()],
+    )
+    .await;
+    fixture.root.cancel();
+}
+
 /// What `relish agent timeline` reads from `node` for the last hour: the
 /// cluster's events and audit log, merged as the command merges them.
 /// `bearer` is `None` on a cluster with no API tokens.

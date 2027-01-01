@@ -141,16 +141,20 @@ fn waiting_is_over(status: &DrainStatus) -> bool {
         .iter()
         .filter(|cold| cold_move_needs_you(cold))
         .count();
+    // A replica no node can take moves once one can (#3218), so an
+    // unforced drain is followed while one waits. A forced drain was asked
+    // to empty the node now: once only waiting replicas are left, the next
+    // step is the operator's, to run `--force` again (#3227).
+    let forced_and_waiting = status.force && !status.waiting.is_empty();
     status.phase != DrainPhase::Draining
         || (status.moving.is_empty()
-            // A replica no node can take moves once one can (#3218).
-            && status.waiting.is_empty()
+            && (status.waiting.is_empty() || status.force)
             && status.moving_cold.len() == stuck
             && status.jobs.is_empty()
             && status.stopping.is_empty()
             && status.job_chunks_running.is_empty()
             && !status.awaiting_report
-            && (!status.blocked.is_empty() || stuck > 0))
+            && (!status.blocked.is_empty() || stuck > 0 || forced_and_waiting))
 }
 
 /// Whether a drain's cold move won't finish on its own: it needs
@@ -206,6 +210,13 @@ fn unfinished_reason(status: &DrainStatus) -> String {
             "its timeout passed with {what}; it stays cordoned (relish drain status {})",
             status.node
         ),
+        _ if status.blocked.is_empty() && !status.waiting.is_empty() => {
+            format!(
+                "{what}; {}, or cancel the drain with `relish uncordon {}`",
+                force_stops_waiting(status),
+                status.node
+            )
+        }
         _ => format!(
             "{what}; `relish drain {} --force` stops them and leaves their data, \
              `relish uncordon {}` gives up",
@@ -375,7 +386,7 @@ pub fn render_status(status: &DrainStatus) -> String {
     if status.force {
         let _ = writeln!(
             text,
-            "  forced: what can't move is stopped, its data left in place"
+            "  forced: what can't move is stopped, its data left in place, and so is what was waiting for a node"
         );
     }
     for workload in &status.moving {
@@ -407,13 +418,13 @@ pub fn render_status(status: &DrainStatus) -> String {
         status
             .stopped
             .iter()
-            .any(|stop| stop.app == *app && stop.ordinal == ordinal)
+            .find(|stop| stop.app == *app && stop.ordinal == ordinal)
     };
     for workload in &status.stopping {
-        let why = if forced(&workload.app, workload.ordinal) {
-            "forced, its data left in place"
-        } else {
-            "moved off"
+        let why = match forced(&workload.app, workload.ordinal) {
+            Some(stop) if stop.runs_short() => "forced, no other node could take it",
+            Some(_) => "forced, its data left in place",
+            None => "moved off",
         };
         let _ = writeln!(
             text,
@@ -445,7 +456,21 @@ pub fn render_status(status: &DrainStatus) -> String {
         let _ = writeln!(
             text,
             "  stopped  {}/{} replica {}: forced; it {}, and stays stopped until uncordon",
-            stop.app.namespace, stop.app.name, stop.ordinal, stop.blocker
+            stop.app.namespace,
+            stop.app.name,
+            stop.ordinal,
+            stop.why()
+        );
+    }
+    // What the stops for want of a node cost: each app's count (#3227).
+    for (app, short) in running_short(status) {
+        let _ = writeln!(
+            text,
+            "  short    {}/{} runs {} short until uncordon: --force stopped what no other \
+             node could take",
+            app.namespace,
+            app.name,
+            replicas(short)
         );
     }
     for job in &status.jobs {
@@ -554,12 +579,10 @@ fn next_step(status: &DrainStatus) -> String {
         DrainPhase::Drained => format!(
             "{node} is drained and stays cordoned: do the maintenance, then `relish uncordon {node}`"
         ),
-        // `--force` stops what's blocked, never a replica that waits for a
-        // node (#3218), so it isn't offered for one.
         DrainPhase::TimedOut if status.blocked.is_empty() && !status.waiting.is_empty() => {
             format!(
                 "the timeout passed with work left; {node} stays cordoned; {}",
-                waiting_way_on(node)
+                waiting_way_on(status)
             )
         }
         DrainPhase::TimedOut => format!(
@@ -567,23 +590,83 @@ fn next_step(status: &DrainStatus) -> String {
              stopped. `relish drain {node} --force` stops what can't move, or \
              `relish uncordon {node}` gives up"
         ),
+        // Before the blocked-only line: a forced drain left with waiting
+        // replicas has stopped being followed too (#3227).
+        DrainPhase::Draining if !status.waiting.is_empty() => waiting_way_on(status),
         DrainPhase::Draining if waiting_is_over(status) => format!(
             "only work that can't move is left: `relish drain {node} --force` stops it and \
              leaves its data, or `relish uncordon {node}` gives up"
         ),
-        DrainPhase::Draining if !status.waiting.is_empty() => waiting_way_on(node),
         DrainPhase::Draining => format!("follow it with `relish drain status {node}`"),
     }
 }
 
 /// What ends a drain that waits on a replica no other node can take
-/// (#3218): the replica moves by itself once a node can take it, and
-/// `--force` leaves it alone.
-fn waiting_way_on(node: &str) -> String {
+/// (#3218): the replica moves by itself once a node can take it, `--force`
+/// stops it (#3227), and `relish uncordon` gives the drain up.
+fn waiting_way_on(status: &DrainStatus) -> String {
+    let node = &status.node;
+    let which = if status.force {
+        "a replica that came to wait after `--force` ran"
+    } else {
+        "a waiting replica"
+    };
     format!(
-        "a waiting replica keeps running on {node} and moves once another node can take \
-         it: give one what the reason names, or cancel the drain with `relish uncordon {node}`"
+        "{which} keeps running on {node} and moves once another node can take it. Give \
+         one what the reason names; or {}; or cancel the drain with `relish uncordon {node}`",
+        force_stops_waiting(status)
     )
+}
+
+/// What `--force` does about the replicas that wait for a node, and what
+/// it costs (#3227): `` `relish drain node-2 --force` stops the 1 waiting
+/// replica, and default/web runs 1 replica short until uncordon``. One app
+/// is named; several are counted together.
+///
+/// `--force` stops what waits when it runs, and a replica comes to wait a
+/// scheduler's pass or two after its drain starts. So on a drain that's
+/// already forced, the words say to run it again. `relish wtf` uses them
+/// too.
+pub(crate) fn force_stops_waiting(status: &DrainStatus) -> String {
+    let node = &status.node;
+    let waiting = status.waiting.len();
+    let apps: std::collections::BTreeSet<&crate::meat::types::AppId> =
+        status.waiting.iter().map(|waiting| &waiting.app).collect();
+    let short = match apps.iter().next() {
+        Some(app) if apps.len() == 1 => format!(
+            "{}/{} runs {} short",
+            app.namespace,
+            app.name,
+            replicas(waiting)
+        ),
+        _ => format!("their apps run {} short in all", replicas(waiting)),
+    };
+    let command = if status.force {
+        format!("run `relish drain {node} --force` again: it stops")
+    } else {
+        format!("`relish drain {node} --force` stops")
+    };
+    format!(
+        "{command} the {waiting} waiting {}, and {short} until uncordon",
+        if waiting == 1 { "replica" } else { "replicas" }
+    )
+}
+
+/// The apps that run short because a forced drain stopped replicas no
+/// other node could take, each with how many (#3227).
+pub(crate) fn running_short(
+    status: &DrainStatus,
+) -> std::collections::BTreeMap<&crate::meat::types::AppId, usize> {
+    let mut short = std::collections::BTreeMap::new();
+    for stop in status.stopped.iter().filter(|stop| stop.runs_short()) {
+        *short.entry(&stop.app).or_insert(0) += 1;
+    }
+    short
+}
+
+/// `1 replica`, `2 replicas`.
+fn replicas(n: usize) -> String {
+    format!("{n} replica{}", if n == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -759,15 +842,27 @@ mod tests {
 
     /// #3218: a replica no other node can take is never called moving, and
     /// nothing promises a replacement. The status says why it waits, and
-    /// the next step offers what ends such a drain: not `--force`, which
-    /// leaves it alone.
+    /// the next step offers what ends such a drain. #3227: `--force` is
+    /// one of them, and the step says what it costs: the app runs short.
     #[test]
     fn a_replica_nothing_can_take_is_waiting_with_its_reason() {
         let status = stranded();
         let text = render_status(&status);
         insta::assert_snapshot!(text);
         assert!(!text.contains("starts elsewhere first"), "{text}");
-        assert!(!text.contains("--force"), "{text}");
+        assert_eq!(
+            next_step(&status),
+            "a waiting replica keeps running on node-2 and moves once another node can take \
+             it. Give one what the reason names; or `relish drain node-2 --force` stops the \
+             1 waiting replica, and default/web runs 1 replica short until uncordon; or \
+             cancel the drain with `relish uncordon node-2`"
+        );
+        assert_eq!(
+            unfinished_reason(&status),
+            "1 replica waiting for a node that can take its replacement; `relish drain \
+             node-2 --force` stops the 1 waiting replica, and default/web runs 1 replica \
+             short until uncordon, or cancel the drain with `relish uncordon node-2`"
+        );
         assert_eq!(
             work_left(&status),
             "1 replica waiting for a node that can take its replacement"
@@ -779,18 +874,144 @@ mod tests {
         );
     }
 
-    /// The review of #3236 (L4): past its timeout, a drain that only waits
-    /// on a replica still isn't offered `--force`, which leaves it alone.
+    /// #3227: the next step counts what `--force` would stop and how short
+    /// it leaves the apps: one app by name, several as a total.
     #[test]
-    fn a_timed_out_drain_that_only_waits_is_not_offered_force() {
+    fn the_next_step_counts_the_replicas_force_would_stop() {
+        let mut status = stranded();
+        let mut second = status.waiting[0].clone();
+        second.ordinal = 2;
+        status.waiting.push(second.clone());
+        assert!(
+            next_step(&status).contains(
+                "`relish drain node-2 --force` stops the 2 waiting replicas, and default/web \
+                 runs 2 replicas short until uncordon;"
+            ),
+            "{}",
+            next_step(&status)
+        );
+        second.app = AppId::new("api", "default");
+        status.waiting.push(second);
+        assert!(
+            next_step(&status).contains(
+                "`relish drain node-2 --force` stops the 3 waiting replicas, and their apps \
+                 run 3 replicas short in all until uncordon;"
+            ),
+            "{}",
+            next_step(&status)
+        );
+
+        // Timed out, the same ways on.
+        status.phase = DrainPhase::TimedOut;
+        let late = next_step(&status);
+        assert!(
+            late.starts_with(
+                "the timeout passed with work left; node-2 stays cordoned; a waiting replica"
+            ),
+            "{late}"
+        );
+        assert!(
+            late.contains("`relish drain node-2 --force` stops the 3 waiting"),
+            "{late}"
+        );
+    }
+
+    /// #3227: `--force` stops what waits when it runs, and the scheduler
+    /// finds a replica has nowhere to go a pass or two after the drain
+    /// starts. So a forced drain can come to hold a waiting replica. Then
+    /// `relish drain` stops following, since nothing else will change, and
+    /// says to run `--force` again.
+    #[test]
+    fn a_forced_drain_that_finds_a_replica_waiting_says_to_force_again() {
+        let mut status = stranded();
+        status.force = true;
+        assert!(waiting_is_over(&status), "nothing more happens by itself");
+        assert_eq!(
+            next_step(&status),
+            "a replica that came to wait after `--force` ran keeps running on node-2 and \
+             moves once another node can take it. Give one what the reason names; or run \
+             `relish drain node-2 --force` again: it stops the 1 waiting replica, and \
+             default/web runs 1 replica short until uncordon; or cancel the drain with \
+             `relish uncordon node-2`"
+        );
+        assert_eq!(
+            unfinished_reason(&status),
+            "1 replica waiting for a node that can take its replacement; run `relish drain \
+             node-2 --force` again: it stops the 1 waiting replica, and default/web runs 1 \
+             replica short until uncordon, or cancel the drain with `relish uncordon node-2`"
+        );
+        // While anything else is still on its way, it's followed.
+        status.stopping = vec![DrainWorkload {
+            app: AppId::new("api", "default"),
+            ordinal: 0,
+        }];
+        assert!(!waiting_is_over(&status));
+    }
+
+    /// The stop a forced drain records for a replica no node could take.
+    fn stopped_for_want_of_a_node(ordinal: u32) -> ForcedStop {
+        ForcedStop {
+            app: AppId::new("web", "default"),
+            ordinal,
+            blocker: Blocker::NoNode,
+            reason: Some(crate::meat::types::UnplacedReason::NoLabelMatch),
+            replicas_at_stop: 1,
+        }
+    }
+
+    /// #3227: a replica a forced drain stopped because no node could take
+    /// it leaves no data behind. The status says its app runs short, by
+    /// how many and until when, and why the replica was stopped.
+    #[test]
+    fn a_replica_force_stopped_for_want_of_a_node_says_its_app_runs_short() {
+        let mut status = stranded();
+        status.force = true;
+        status.waiting.clear();
+        status.stopped = vec![stopped_for_want_of_a_node(1)];
+        status.stopping = vec![DrainWorkload {
+            app: AppId::new("web", "default"),
+            ordinal: 1,
+        }];
+        let text = render_status(&status);
+        assert!(
+            text.contains(
+                "  stopping default/web replica 1: forced, no other node could take it, and \
+                 node-2 is still stopping it\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("forced, its data left in place"), "{text}");
+
+        status.stopping.clear();
+        status.phase = DrainPhase::Drained;
+        insta::assert_snapshot!(render_status(&status));
+
+        status.stopped.push(stopped_for_want_of_a_node(2));
+        assert!(
+            render_status(&status).contains(
+                "  short    default/web runs 2 replicas short until uncordon: --force stopped \
+                 what no other node could take\n"
+            ),
+            "{}",
+            render_status(&status)
+        );
+    }
+
+    /// The review of #3236 (L4), as #3227 changed it: past its timeout, a
+    /// drain that only waits on a replica says what `--force` would stop,
+    /// never that it stops what can't move and leaves data.
+    #[test]
+    fn a_timed_out_drain_that_only_waits_says_what_force_would_stop() {
         let mut status = stranded();
         status.phase = DrainPhase::TimedOut;
         assert_eq!(
             next_step(&status),
             format!(
                 "the timeout passed with work left; {node} stays cordoned; a waiting replica \
-                 keeps running on {node} and moves once another node can take it: give one \
-                 what the reason names, or cancel the drain with `relish uncordon {node}`",
+                 keeps running on {node} and moves once another node can take it. Give one \
+                 what the reason names; or `relish drain {node} --force` stops the 1 waiting \
+                 replica, and default/web runs 1 replica short until uncordon; or cancel the \
+                 drain with `relish uncordon {node}`",
                 node = status.node
             )
         );
@@ -799,7 +1020,7 @@ mod tests {
             left.contains("its timeout passed with 1 replica waiting"),
             "{left}"
         );
-        assert!(!left.contains("--force"), "{left}");
+        assert!(!left.contains("leaves their data"), "{left}");
     }
 
     #[test]
@@ -824,6 +1045,8 @@ mod tests {
             app: AppId::new("db", "default"),
             ordinal: 0,
             blocker: Blocker::HostPath,
+            reason: None,
+            replicas_at_stop: 1,
         }];
         let text = render_status(&status);
         insta::assert_snapshot!(text);
@@ -843,6 +1066,8 @@ mod tests {
             app: AppId::new("db", "default"),
             ordinal: 0,
             blocker: Blocker::ManagedVolume,
+            reason: None,
+            replicas_at_stop: 1,
         }];
         status.stopping = vec![DrainWorkload {
             app: AppId::new("db", "default"),

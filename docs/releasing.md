@@ -1374,6 +1374,16 @@ reason, the app's `required` labels. Such a replica used to be listed in
 the list has anything in it
 ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
+### Upgrading from 0.4.2
+
+0.4.3 can't roll onto a 0.4.2 cluster. It moves the protocol from 66 to 67
+and the state format from 82 to 83, once for the whole release, so a 0.4.3
+node refuses a 0.4.2 peer and a 0.4.2 data directory: start a fresh cluster,
+and carry your configuration over as
+[above](#carrying-your-configuration-to-a-fresh-cluster). Each 0.4.3 change
+that needs the bump is listed under the 0.4.3 note in
+`src/compatibility.rs`.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub
