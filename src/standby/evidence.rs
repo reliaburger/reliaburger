@@ -632,7 +632,7 @@ mod tests {
             )
             .unwrap();
         let c = NodeId::new("c");
-        standbys.note_placement(&db(), &c, 0);
+        standbys.note_placement(&db(), &c, 0, &Default::default());
         let moved = evidence(&standbys, &db(), &spec(), Some(&c), 61_000, 61_000).unwrap();
         assert_eq!(
             moved.new_volume,

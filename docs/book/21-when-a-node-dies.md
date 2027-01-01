@@ -1579,10 +1579,16 @@ The epoch can tell a fresh start from a move only at the moment the replica is
 placed. So that's when the council asks, and it stores what it hears:
 
 ```rust
-pub fn note_placement(&mut self, app: &AppId, home: &NodeId, epoch: u64) {
+pub fn note_placement(
+    &mut self,
+    app: &AppId,
+    home: &NodeId,
+    epoch: u64,
+    moves: &Moves,
+) {
     if let Some(record) = self.records.get_mut(app)
         && record.new_volume_on.is_none()
-        && record.starts_afresh(home, epoch)
+        && record.starts_afresh(home, epoch, moves)
     {
         record.new_volume_on = Some(home.clone());
     }
@@ -1592,6 +1598,15 @@ pub fn note_placement(&mut self, app: &AppId, home: &NodeId, epoch: u64) {
 The three conditions joined with `&&`, one of them a pattern, are a *let
 chain*: `record` is bound by the first and used by the others, and the body
 runs only if all three hold. In Go you'd nest two `if`s.
+
+`starts_afresh` needs the moves because "no later epoch" was too simple, as a
+reviewer found. Retire a node while a move is taking its app away, and the
+app's placement goes first. The leader then sees that the move has nowhere to
+start from and cancels it, and a cancelled move raises the epoch too. The app
+starts empty on another node at epoch 1, with the record still at epoch 0, and
+our first version took that for a move that had brought the data along. So now
+every epoch since the record's must belong to a cancelled move. A move or a
+failover that did carry the volume breaks that chain.
 
 The state machine calls it in the one function that writes a placement, so
 every replica of the council applies the same entry and stores the same

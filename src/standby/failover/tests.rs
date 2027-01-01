@@ -469,10 +469,14 @@ fn a_failover_is_in_flight_until_it_ends_and_is_kept_while_latest() {
 #[test]
 fn a_failover_is_not_a_new_volume_elsewhere() {
     let mut state = current();
-    state.standbys.note_placement(&db(), &node("b"), 1);
+    state
+        .standbys
+        .note_placement(&db(), &node("b"), 1, &state.moves);
     assert!(!state.standbys.get(&db()).unwrap().held_back());
     apply(&mut state, &change()).unwrap();
-    state.standbys.note_placement(&db(), &node("b"), 1);
+    state
+        .standbys
+        .note_placement(&db(), &node("b"), 1, &state.moves);
     assert!(!state.standbys.get(&db()).unwrap().held_back());
 }
 
@@ -485,9 +489,13 @@ fn a_failover_is_not_a_new_volume_elsewhere() {
 fn a_failover_onto_a_copy_from_before_a_fresh_start_is_refused() {
     for (home, epoch) in [("c", 0), ("a", 0)] {
         let mut state = current();
-        state.standbys.note_placement(&db(), &node("c"), 0);
+        state
+            .standbys
+            .note_placement(&db(), &node("c"), 0, &state.moves);
         state.scheduling.get_mut(&db()).unwrap()[0].node_id = node(home);
-        state.standbys.note_placement(&db(), &node(home), epoch);
+        state
+            .standbys
+            .note_placement(&db(), &node(home), epoch, &state.moves);
         let refused = manual(&state, &db(), None).unwrap_err();
         assert!(
             matches!(refused, FailoverRefusal::StartedAfresh { .. }),

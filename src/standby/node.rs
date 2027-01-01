@@ -432,7 +432,7 @@ mod tests {
         // gauges, since a is gone.
         let c = NodeId::new("c");
         state.scheduling.get_mut(&db()).unwrap()[0].node_id = c.clone();
-        state.standbys.note_placement(&db(), &c, 0);
+        state.standbys.note_placement(&db(), &c, 0, &state.moves);
         assert_eq!(standing(&state, &c).unsettled, vec![db()]);
         let pinned = standing(&state, &NodeId::new("c")).homes;
         assert_eq!(pinned.len(), 1);

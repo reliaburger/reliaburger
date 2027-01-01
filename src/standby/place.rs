@@ -270,16 +270,16 @@ pub fn next(app: AppView<'_>, cluster: &ClusterView, now_unix_ms: u64) -> Option
     // standby as it is: the copy is worth more than ever.
     let (home, ordinal, epoch) = app.home?;
     if app.record.is_some_and(StandbyRecord::held_back) {
-        // The replica was started afresh on another node, with a new
-        // volume (its home was written off), maybe on the standby itself,
-        // or its volume was made again in place on its home:
-        // a node holds the last whole copy of the old one, which nothing
-        // else does. Re-seeding from the new volume, assigning another
-        // standby or losing it would all end with that copy pruned, so the
-        // record stays as it is until the operator drops `[standby]`, through
-        // every move of the app (#3453), or, for a volume made again in
-        // place, fails it over by hand. `relish inspect` and `wtf` say so. Checked first: every other rule below assumes the
-        // replica's volume is the one the record copies.
+        // The replica was started afresh on another node, with a new volume
+        // (its home was written off), maybe on the standby itself, or its
+        // volume was made again in place on its home: a node holds the last
+        // whole copy of the old one, which nothing else does. Re-seeding from
+        // the new volume, assigning another standby or losing it would all end
+        // with that copy pruned, so the record stays as it is until the
+        // operator drops `[standby]`, through every move of the app (#3453),
+        // or, for a volume made again in place, fails it over by hand. `relish
+        // inspect` and `wtf` say so. Checked first: every other rule below
+        // assumes the replica's volume is the one the record copies.
         return None;
     }
     let fits = |node: &NodeId| {
@@ -488,7 +488,7 @@ mod tests {
         now: u64,
     ) -> Option<StandbyChange> {
         let home = node(home);
-        standbys.note_placement(&db(), &home, epoch);
+        standbys.note_placement(&db(), &home, epoch, &Default::default());
         let change = next(
             AppView {
                 app: &db(),

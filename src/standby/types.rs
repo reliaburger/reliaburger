@@ -53,6 +53,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::failover::bridged_by_cancels;
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
 
@@ -268,23 +269,34 @@ impl StandbyRecord {
         }
     }
 
-    /// Whether a replica just placed on `home` at `epoch` starts on a volume
-    /// that isn't the one this record copies (review of #3288): it's on another
-    /// node, and no move carried it there, since a move hands the replica a
-    /// new epoch. That happens only when an operator writes the home off
-    /// (decommissions it, or changes the app's labels so it no longer
-    /// matches) and the scheduler starts the replica afresh. The standby
-    /// then holds the last copy of the old volume, which nothing else does.
+    /// Whether the replica, just placed on `home` at `epoch`, starts on a
+    /// volume that isn't the one this record copies (review of #3288): it's
+    /// on another node, and no move carried it there. That happens only when
+    /// an operator writes the home off (decommissions it, or changes the
+    /// app's labels so it no longer matches) and the scheduler starts the
+    /// replica afresh. The standby then holds the last copy of the old
+    /// volume, which nothing else does.
+    ///
+    /// A failover or a move that carried the volume left a later epoch
+    /// behind. So did a cancelled move, which carried nothing: every epoch
+    /// since the record's must be one of those ([`bridged_by_cancels`]),
+    /// since a home can be retired, or the app stopped, with a move under
+    /// way that's cancelled only after (#3453).
     ///
     /// Whatever the record's phase: a standby still seeding, or none at
-    /// all, leaves [`Self::last_whole_cut`] as the only copy. A failover
-    /// or a move always arrives at a later epoch.
+    /// all, leaves [`Self::last_whole_cut`] as the only copy.
     ///
-    /// It's true only until the next move, a cancelled one included, so the
-    /// council asks it once, as it places the replica, and stores the
-    /// answer ([`Self::new_volume_on`]).
-    fn starts_afresh(&self, home: &NodeId, epoch: u64) -> bool {
-        &self.home != home && epoch <= self.epoch && self.last_whole_cut.is_some()
+    /// The next move that does carry the volume makes the answer no, so the
+    /// council asks once, as it places the replica, and stores it
+    /// ([`Self::new_volume_on`]).
+    fn starts_afresh(&self, home: &NodeId, epoch: u64, moves: &crate::moves::Moves) -> bool {
+        let replica = crate::moves::Replica {
+            app: self.app.clone(),
+            ordinal: self.ordinal,
+        };
+        &self.home != home
+            && self.last_whole_cut.is_some()
+            && bridged_by_cancels(moves, &replica, self.epoch, epoch)
     }
 
     /// Whether the record is held where it is, its copy kept for the old
@@ -668,12 +680,17 @@ impl Standbys {
             .filter(move |record| record.node.as_ref() == Some(node))
     }
 
-    /// The apps whose record holds back an old volume's last copy on `node`:
-    /// what's lost with it.
-    pub fn held_copies_on(&self, node: &str) -> Vec<AppId> {
+    /// The apps whose old volume's last copy is on `node`, and lost with it:
+    /// the record holds it back, or is about to, since `homeless` says the
+    /// app waits for a node with its home gone for good.
+    pub fn held_copies_on(
+        &self,
+        node: &str,
+        homeless: impl Fn(&StandbyRecord) -> bool,
+    ) -> Vec<AppId> {
         self.records
             .values()
-            .filter(|record| record.held_back())
+            .filter(|record| record.held_back() || homeless(record))
             .filter(|record| {
                 record
                     .last_whole_cut
@@ -880,10 +897,16 @@ impl Standbys {
     /// Note that the council placed `app`'s replica on `home` at `epoch`. The
     /// first time that starts it afresh, with the old volume's last copy
     /// left on its standby, the record holds that copy from then on.
-    pub fn note_placement(&mut self, app: &AppId, home: &NodeId, epoch: u64) {
+    pub fn note_placement(
+        &mut self,
+        app: &AppId,
+        home: &NodeId,
+        epoch: u64,
+        moves: &crate::moves::Moves,
+    ) {
         if let Some(record) = self.records.get_mut(app)
             && record.new_volume_on.is_none()
-            && record.starts_afresh(home, epoch)
+            && record.starts_afresh(home, epoch, moves)
         {
             record.new_volume_on = Some(home.clone());
         }

@@ -67,7 +67,7 @@ fn seeded() -> Standbys {
 /// placed on `home` at `epoch`.
 fn afresh(standbys: &Standbys, home: &str, epoch: u64) -> Option<NodeId> {
     let mut standbys = standbys.clone();
-    standbys.note_placement(&db(), &node(home), epoch);
+    standbys.note_placement(&db(), &node(home), epoch, &Default::default());
     standbys.get(&db()).unwrap().new_volume_on.clone()
 }
 
@@ -104,7 +104,7 @@ fn a_fresh_start_is_remembered_until_the_record_goes() {
     let mut standbys = seeded();
     standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
     for (home, epoch) in [("c", 0), ("d", 1), ("a", 2), ("a", 0)] {
-        standbys.note_placement(&db(), &node(home), epoch);
+        standbys.note_placement(&db(), &node(home), epoch, &Default::default());
         let record = standbys.get(&db()).unwrap();
         assert_eq!(record.new_volume_on, Some(node("c")), "on {home}@{epoch}");
         assert!(record.held_back());

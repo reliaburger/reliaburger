@@ -796,11 +796,11 @@ impl StateMachineInner {
             .scheduling
             .insert(decision.app_id.clone(), decision.placements.clone());
         // Here, before any move can hand the replica a later epoch: that's
-        // all that tells a fresh start from a move (#3453).
+        // what tells a fresh start from a move (#3453).
         if let Some((home, epoch)) = crate::standby::node::placed(&self.state, &decision.app_id) {
             self.state
                 .standbys
-                .note_placement(&decision.app_id, &home, epoch);
+                .note_placement(&decision.app_id, &home, epoch, &self.state.moves);
         }
     }
 
@@ -3717,7 +3717,11 @@ impl StateMachineInner {
                     released_registry_writers,
                     released_node_fault,
                     released_endpoint_consumer,
-                    held_copies_lost: self.state.standbys.held_copies_on(node_id),
+                    held_copies_lost: self.state.standbys.held_copies_on(node_id, |record| {
+                        let retired = &self.state.security_state.crl.retired_nodes;
+                        retired.contains_key(&record.home.0)
+                            && crate::standby::node::placed(&self.state, &record.app).is_none()
+                    }),
                 };
                 self.state
                     .security_state
@@ -17548,6 +17552,129 @@ mod tests {
                 next_standby(&inner.state, &db, false),
                 Some(crate::standby::StandbyChange::Assign { .. })
             ));
+        }
+    }
+
+    /// Review of #3453: a move that was under way when the home's placement
+    /// went is cancelled after it, which hands the replica a later epoch
+    /// while it's placed nowhere. The volume went nowhere, so the app's next
+    /// start elsewhere is still a fresh one, and the copy stays held.
+    #[test]
+    fn a_home_retired_during_a_move_leaves_the_old_copy_held() {
+        start_afresh_after_an_unplaced_cancel(false);
+    }
+
+    /// The same when the app was stopped during the move, and its home
+    /// retired after.
+    #[test]
+    fn a_stop_during_a_move_leaves_the_old_copy_held() {
+        start_afresh_after_an_unplaced_cancel(true);
+    }
+
+    fn start_afresh_after_an_unplaced_cancel(stopped: bool) {
+        use crate::moves::{MoveChange, MoveId, MovePhase::*};
+        let volumes = tempfile::tempdir().unwrap();
+        let receipt = received_cut(volumes.path());
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        assert!(
+            inner
+                .apply_request(&move_request(&db, 0, "a", "d"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        let cancel = RaftRequest::Move(Box::new(MoveChange::Cancel {
+            id: MoveId(1),
+            reason: "no longer placed on a".into(),
+            at_unix_ms: 3,
+        }));
+        let retire = RaftRequest::DecommissionNode {
+            node_id: "a".into(),
+            retired_by: "operator".into(),
+            reason: "gone".into(),
+            retired_at_unix_ms: 20,
+            membership_log_id: None,
+        };
+        if stopped {
+            inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            assert!(inner.apply_request(&cancel).is_none());
+        }
+        assert!(matches!(
+            inner.apply_request(&retire),
+            Some(CouncilResponse::NodeDecommissioned { .. })
+        ));
+        if stopped {
+            standby_db(&mut inner, "c", true);
+        } else {
+            assert!(inner.apply_request(&cancel).is_none());
+            place_db(&mut inner, &db, "c");
+        }
+        assert_eq!(
+            crate::standby::node::placed(&inner.state, &db),
+            Some((NodeId::new("c"), 1))
+        );
+        let when = format!("stopped: {stopped}");
+        assert_eq!(next_standby(&inner.state, &db, false), None, "{when}");
+        let record = inner.state.standbys.get(&db).unwrap();
+        assert_eq!(record.new_volume_on, Some(NodeId::new("c")), "{when}");
+        b_sweeps(&inner.state, volumes.path());
+        assert!(receipt.exists(), "b deleted the copy, {when}");
+    }
+
+    /// An activated move carries the volume, so it never holds the record,
+    /// not even after one that was cancelled.
+    #[test]
+    fn an_activated_move_is_no_fresh_start() {
+        use crate::moves::{MoveChange, MoveId, MovePhase::*};
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        let to_d = move_request(&db, 0, "a", "d");
+        assert!(inner.apply_request(&to_d).is_none());
+        inner.apply_request(&RaftRequest::Move(Box::new(MoveChange::Cancel {
+            id: MoveId(1),
+            reason: "operator".into(),
+            at_unix_ms: 3,
+        })));
+        assert!(inner.apply_request(&to_d).is_none());
+        for phase in [Prepared, SourceFenced, StateReady, ActivationAuthorised] {
+            assert!(inner.apply_request(&move_advance(2, 1, phase)).is_none());
+        }
+        assert_eq!(node_of(&inner, &db, 0), "d");
+        assert!(!inner.state.standbys.get(&db).unwrap().held_back());
+        assert!(next_standby(&inner.state, &db, false).is_some());
+    }
+
+    /// Review of #3453: the hold starts only when the app is placed again.
+    /// Until then, with its home retired, the standby's copy is the last
+    /// one all the same, so retiring that node too names the app.
+    #[test]
+    fn decommissioning_the_copys_node_names_an_app_still_waiting_for_a_node() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        for (node, lost) in [("a", vec![]), ("b", vec![db.clone()])] {
+            let response = inner.apply_request(&RaftRequest::DecommissionNode {
+                node_id: node.into(),
+                retired_by: "operator".into(),
+                reason: "gone".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            });
+            let Some(CouncilResponse::NodeDecommissioned { retirement }) = response else {
+                panic!("{response:?}");
+            };
+            assert_eq!(retirement.held_copies_lost, lost, "retiring {node}");
         }
     }
 

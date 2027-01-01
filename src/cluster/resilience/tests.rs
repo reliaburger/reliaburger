@@ -1297,7 +1297,10 @@ fn a_copy_from_before_a_fresh_start_covers_nothing() {
         let mut cluster = standby_nodes();
         let db = cluster.settled_db(STANDBY_DB, "n1", "n2");
         let n3 = NodeId::new("n3");
-        cluster.desired.standbys.note_placement(&db, &n3, 0);
+        cluster
+            .desired
+            .standbys
+            .note_placement(&db, &n3, 0, &cluster.desired.moves);
         cluster.desired.scheduling.get_mut(&db).unwrap()[0].node_id = NodeId::new(home);
         let outcome = on_node(app(&cluster.assess(), "db"), home).clone();
         assert_eq!(outcome.data, DataOutcome::OnlyCopy { node: home.into() });
