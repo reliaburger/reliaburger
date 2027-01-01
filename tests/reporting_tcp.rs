@@ -519,7 +519,7 @@ async fn report_storm(nodes: usize, interval_secs: u64, duration: Duration) -> S
             incarnation: 1,
             is_council: false,
             is_leader: false,
-            labels: Default::default(),
+            labels: std::collections::BTreeMap::new().into(),
             first_seen: std::time::Instant::now(),
             resources: None,
         })

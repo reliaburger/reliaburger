@@ -336,7 +336,11 @@ fn bench_council_candidates_per_tick(c: &mut Criterion) {
                 incarnation: 1,
                 is_council: false,
                 is_leader: false,
-                labels: [("zone".to_string(), format!("z{}", i % 3))].into(),
+                labels: std::collections::BTreeMap::from([(
+                    "zone".to_string(),
+                    format!("z{}", i % 3),
+                )])
+                .into(),
                 first_seen: old,
                 resources: None,
             })

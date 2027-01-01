@@ -166,7 +166,7 @@ pub fn member(index: usize, now: Instant) -> MembershipSnapshot {
         incarnation: 1,
         is_council: false,
         is_leader: false,
-        labels: BTreeMap::new(),
+        labels: BTreeMap::new().into(),
         // node-4 older than node-5 so replacement selection is deterministic.
         first_seen: now - Duration::from_secs(700 - index as u64 * 10),
         resources: None,
@@ -1243,7 +1243,7 @@ fn spawn_gossip_membership_table(
                     gossip_address: m.address,
                     state: m.state,
                     incarnation: m.incarnation,
-                    labels: m.labels.clone(),
+                    labels: m.labels.heard().cloned().unwrap_or_default(),
                 })
                 .collect();
             *table.write().await = roster

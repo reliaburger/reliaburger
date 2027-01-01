@@ -730,7 +730,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     incarnation: m.incarnation,
                     is_council,
                     is_leader,
-                    labels: m.labels.clone(),
+                    labels: m.labels.heard().cloned().unwrap_or_default(),
                 }
             })
             .collect();
