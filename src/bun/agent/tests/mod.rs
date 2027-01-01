@@ -11,6 +11,7 @@ use crate::grill::mock::{MockGrill, listening_port};
 mod cgroup_faults;
 mod cutover;
 mod exec_target;
+mod exit_while_starting;
 mod fault_coverage;
 mod finalise_inventory;
 mod inventory_retry;
@@ -1426,7 +1427,9 @@ async fn a_healthy_replica_that_crash_loops_is_still_rolled_over() {
     expect_complete(&drain_deploy(&mut agent, budgeted_web("web:v1", 1)).await);
     let id = InstanceId(live_web_ids(&agent)[0].clone());
     for _ in 0..2 {
-        agent.observe_app_exit(&id).await;
+        agent
+            .observe_app_exit(&id, crate::bun::restart::ProcessExit { code: Some(1) })
+            .await;
     }
     let instance = agent.supervisor.get_instance(&id).unwrap();
     assert_ne!(instance.state, ContainerState::Running);
@@ -6776,6 +6779,7 @@ async fn a_restore_is_refused_while_an_instance_awaits_its_restart() {
             identity_mount: None,
             launch_failure: None,
             restart_cause: None,
+            last_exit: None,
             became_ready: false,
             rollout_check: None,
         },

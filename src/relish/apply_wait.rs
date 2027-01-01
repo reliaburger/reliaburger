@@ -603,6 +603,29 @@ fn startup_progress(own: &[&ClusterInstanceStatus]) -> Option<String> {
         })
 }
 
+/// The instances in `rows` whose process exited and that wait out their
+/// backoff before they start again (#3444), one phrase for each way they
+/// ended: `2 exited with code 1 on node-1, waiting to restart`. Between its
+/// restarts an instance is `stopped`, as the old version's are on their way
+/// out, but only this one says how it exited.
+fn exited_phrases(rows: &[&ClusterInstanceStatus]) -> Vec<String> {
+    let mut by_exit: BTreeMap<String, (u32, BTreeSet<&str>)> = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.instance.state == "stopped") {
+        if let Some(exit) = row.instance.exit_words() {
+            let entry = by_exit.entry(exit).or_default();
+            entry.0 += 1;
+            entry.1.insert(row.node.as_str());
+        }
+    }
+    by_exit
+        .into_iter()
+        .map(|(exit, (count, on))| {
+            let on: Vec<&str> = on.into_iter().collect();
+            format!("{count} {exit} on {}, waiting to restart", on.join(", "))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn phase(
     target: &WaitTarget,
@@ -659,6 +682,9 @@ fn phase(
         parts.push(format!("{count} {words} on {}", on.join(", ")));
     }
     parts.extend(failing_checks::phrases(&failing));
+    let exited = exited_phrases(&passing);
+    let none_exited = exited.is_empty();
+    parts.extend(exited);
     if older > 0 {
         // Only the instances the wait set aside run an older image.
         let mut on: Vec<&str> = instances
@@ -685,7 +711,7 @@ fn phase(
     if restarts > 0 {
         parts.push(format!("restarted {restarts} time(s)"));
     }
-    if by_state.is_empty() && failing.is_empty() && running < desired {
+    if by_state.is_empty() && failing.is_empty() && none_exited && running < desired {
         parts.push(if evidence.placements.is_empty() {
             if evidence.scheduled_replicas == 0 {
                 "not placed yet".to_string()
@@ -1717,7 +1743,7 @@ mod tests {
     fn a_crash_loop_counts_its_restarts_and_names_the_failure() {
         let mut crashing = instance("node-1", "web", "web-0", "starting");
         crashing.instance.restart_count = 4;
-        crashing.instance.reason = Some("exited with status 1".to_string());
+        crashing.instance.reason = Some("exited with code 1".to_string());
         let seen = assessed(
             &[target("web")],
             &[evidence("web", 1, Some(false))],
@@ -1729,7 +1755,7 @@ mod tests {
         );
         assert_eq!(
             seen[0].reason.as_deref(),
-            Some("web-0 failed on node-1: exited with status 1")
+            Some("web-0 exited with code 1 on node-1 and is starting again")
         );
     }
 
@@ -2333,6 +2359,108 @@ mod tests {
              failing http port 8080 path /healthz: 404 (12s of 1m)"
         );
         assert_eq!(seen[0].failing_count, 1);
+    }
+
+    /// An instance whose port refused its probes, as an exited one's does.
+    fn refused_instance(node: &str, id: &str) -> ClusterInstanceStatus {
+        let mut row = failing_instance(node, id, 5);
+        let health = row.instance.health.as_mut().unwrap();
+        health.probe = "tcp port 8080".to_string();
+        health.last_failure = Some("refused".to_string());
+        row
+    }
+
+    /// #3444: the port of an app that has exited refuses its probes. "Refused"
+    /// is true and misleading, so the exit is the reason, in the phase and in
+    /// `failing`: on a first deploy, where the node says why it's starting
+    /// again, and on a replacement, which has only its exit code.
+    #[test]
+    fn an_exit_wins_over_the_refused_probe_it_causes() {
+        let mut restarted = refused_instance("node-1", "web-0");
+        restarted.instance.restart_count = 2;
+        restarted.instance.pid = Some(4121);
+        restarted.instance.reason = Some("exited with code 1".to_string());
+        let mut replacement = refused_instance("node-1", "web-g1-0");
+        replacement.instance.exit_code = Some(1);
+        for row in [restarted, replacement] {
+            let seen = assessed(
+                &[target("web")],
+                &[evidence("web", 1, Some(false))],
+                &instances(vec![row]),
+            );
+            assert!(
+                seen[0].phase.starts_with(
+                    "0/1 running; 1 starting on node-1, failing tcp port 8080: \
+                     exited with code 1 (5s of 1m)"
+                ),
+                "{}",
+                seen[0].phase
+            );
+            assert_eq!(seen[0].failing[0].reason, "exited with code 1");
+        }
+    }
+
+    /// A process that started again and answers is up: its `404` is what to
+    /// fix, not how the one before it ended.
+    #[test]
+    fn an_http_answer_after_a_restart_wins_over_the_earlier_exit() {
+        let mut row = failing_instance("node-1", "web-0", 5);
+        row.instance.pid = Some(4121);
+        row.instance.reason = Some("exited with code 1".to_string());
+        let seen = assessed(
+            &[target("web")],
+            &[evidence("web", 1, Some(false))],
+            &instances(vec![row]),
+        );
+        assert_eq!(seen[0].failing[0].reason, "404");
+    }
+
+    /// #3444: between its restarts a crashed instance has no health phase,
+    /// and it used to leave the phase saying only where it was placed.
+    #[test]
+    fn an_instance_waiting_to_restart_says_how_it_exited() {
+        let mut row = instance("node-1", "web", "web-0", "stopped");
+        row.instance.restart_count = 3;
+        row.instance.reason = Some("exited with code 1".to_string());
+        row.instance.exit_code = Some(1);
+        let seen = assessed(
+            &[target("web")],
+            &[evidence("web", 1, Some(false))],
+            &instances(vec![row]),
+        );
+        assert_eq!(
+            seen[0].phase,
+            "0/1 running; 1 exited with code 1 on node-1, waiting to restart; \
+             restarted 3 time(s)"
+        );
+    }
+
+    /// #3444: a rolled-back replacement goes moments after it exits, so the
+    /// last look at it may have seen only the refused probe. The rollout's
+    /// own reason says that it exited.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_rollback_the_answer_says_that_the_replacement_exited() {
+        let mut failed = evidence("web", 1, Some(false));
+        failed.desired.rollout_failed = Some(crate::meat::deploy_types::RolloutFailure {
+            fingerprint: "f".into(),
+            node: "node-2".into(),
+            reason: "web-g1-0 exited with code 7 before it was ready, rolling back; rolled back"
+                .into(),
+            at_unix_ms: 1,
+        });
+        let old = || instance("node-2", "web", "web-0", "ready");
+        let (report, _) = watched(vec![
+            Ok(look(
+                vec![evidence("web", 1, Some(false))],
+                vec![old(), refused_instance("node-2", "web-g1-0")],
+            )),
+            Ok(look(vec![failed], vec![old()])),
+        ])
+        .await;
+        assert!(report.gave_up);
+        let check = &report.apps[0].failing[0];
+        assert!(!check.current);
+        assert_eq!(check.reason, "exited with code 7");
     }
 
     /// One wrong path fails every replica alike: one phrase, the first few

@@ -80,6 +80,11 @@ pub struct WorkloadInstance {
     /// Why it's waiting to restart, set when it stops and cleared when the
     /// restart records its decision.
     pub restart_cause: Option<crate::bun::restart::RestartCause>,
+    /// How its process ended, when that's why it isn't ready: set when an
+    /// exit is seen and kept while the instance starts again, so its status
+    /// says why it's restarting (#3444). Cleared by a restart for any other
+    /// reason.
+    pub last_exit: Option<crate::bun::restart::ProcessExit>,
     /// The instance has been ready (`Running`) at least once. A restart
     /// keeps it. A deploy replaces replicas that never were in place,
     /// instead of rolling over them: they have nothing to keep serving
@@ -92,6 +97,22 @@ pub struct WorkloadInstance {
 }
 
 impl WorkloadInstance {
+    /// How its process ended, while that's why it isn't ready: it waits to
+    /// restart, or it's starting again. `None` for one that has been ready
+    /// since, and for one an operator stopped.
+    pub fn exit_to_report(&self) -> Option<crate::bun::restart::ProcessExit> {
+        let restarting = match self.state {
+            ContainerState::Stopped => self.retry_pending,
+            ContainerState::Pending
+            | ContainerState::Preparing
+            | ContainerState::Initialising
+            | ContainerState::Starting
+            | ContainerState::HealthWait => true,
+            _ => false,
+        };
+        self.last_exit.filter(|_| restarting)
+    }
+
     /// Whether the runtime may be creating this instance right now: pulling
     /// its image, building its network. It has no process yet, and asking
     /// the runtime about it waits until the create finishes, which for a
@@ -950,6 +971,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 identity_mount: None,
                 launch_failure: None,
                 restart_cause: None,
+                last_exit: None,
                 became_ready: false,
                 rollout_check: None,
             });
@@ -1319,6 +1341,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
         if instance.state == ContainerState::Unhealthy {
             instance.state = instance.state.transition_to(ContainerState::Stopping)?;
             instance.state = instance.state.transition_to(ContainerState::Stopped)?;
+            instance.last_exit = None;
         }
 
         instance.state = instance.state.transition_to(ContainerState::Pending)?;

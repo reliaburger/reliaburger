@@ -310,9 +310,14 @@ interval, whichever is shorter, so `interval = 2` on its own is fine; leave
 `timeout`, whichever is longer; leave `restart_after` out and it's 60
 seconds or one `interval`, whichever is longer.
 
-A new instance that crashes before its first passing probe is restarted at
-once, with the usual backoff, and records a `restart` event, so `relish wtf`
-sees a crash loop. So is one that crashes while it's not ready. One whose
+An instance that exits isn't a slow starter, whatever its exit code. One of
+an app's own instances that exits before its first passing probe is restarted
+at once, with the usual backoff, and records a `restart` event that says what
+it exited with, so `relish wtf` sees a crash loop. So is one that exits while
+it's not ready. While it starts again, `relish apps` says `default__web-0
+exited with code 1 on node-1 and is starting again`, and `relish apply --wait`
+gives the exit code too. A rollout's new instance isn't restarted: [the
+deploy fails at once](#a-new-version-that-exits) and rolls back. An instance whose
 process stays up but never passes (a wrong `path` or `port`, say) is given
 up when its `startup_timeout` runs out, however many probes that took. The
 node stops its process and marks it `failed` instead of restarting it, and
@@ -1062,6 +1067,10 @@ how long it gets. A new instance in a rolling deploy gets the deploy's
 `health_timeout`; an app's first instances get their `startup_timeout`. Here
 the old version still serves (`1/1 running`), so there's time to look.
 
+An app that exits refuses its probes too. When that's why, the line says
+`exited with code 1` in place of `refused`, and so does `failing` with `-o
+json`.
+
 The lines after a `|` are the app's own, its last five, shown once for each
 way an instance fails. They come a second or so after the line that names the
 check, because nothing waits for them. Reliaburger takes out control
@@ -1531,6 +1540,30 @@ running. Each instance keeps the version it was started with: an old one that
 crashes or fails its health check restarts on the old version, and the next
 deploy rolls it, even when the two versions differ only in their environment,
 resources or command.
+
+#### A new version that exits
+
+A slow starter is alive with its port still closed, and it gets the whole
+`health_timeout`. A new version whose process exits can't become ready, so the
+deploy doesn't wait: it fails within a second of the exit, clean or not, and
+`auto_rollback` decides what happens next. The reason says so wherever a
+failed rollout shows, in `relish apply --wait`, `relish apps` and `relish
+wtf`:
+
+```text
+RolloutFailed on node-1: default__web-g2-0 exited with code 1 before it was ready, rolling back; rolled back — old instances preserved
+```
+
+That covers every kind of check, the implicit TCP one included. One exit is
+enough, so a new version that exits while it waits for a dependency rolls
+back: have it retry inside the process, or [wait in an init
+container](#init-containers). Once a version has been ready, an exit restarts it like
+any other.
+
+> **Changed in 0.4.3.** In 0.4.0 to 0.4.2 a deploy waited out its
+> `health_timeout` (five minutes for an app with a `port` and no `[health]`)
+> for a new instance that had already exited, and then blamed its health
+> check.
 
 #### Giving up on a new version early
 

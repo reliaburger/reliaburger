@@ -1999,6 +1999,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "an_app_that_exits_while_starting_says_so_everywhere",
+    "binary": "reliaburger::placement",
+    "test": "an_app_that_exits_while_starting_says_so_everywhere"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "an_image_app_is_never_placed_on_a_process_only_node",
     "binary": "reliaburger::placement",
     "test": "an_image_app_is_never_placed_on_a_process_only_node"

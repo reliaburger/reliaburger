@@ -625,6 +625,35 @@ It covers a rollout's new instances only. A first deploy has nothing to roll bac
 
 `a_replacement_failing_its_check_says_so_in_its_status` drives both strategies with a responder that answers 404 and reads the status while the deploy is still going. `max_failed_probes_rolls_a_deploy_back_early_and_only_when_set` times the rollback with the limit and without it, and `a_slow_starter_inside_max_failed_probes_deploys` answers 503 three times, then 200, under a limit of four.
 
+### An exited process isn't a slow starter
+
+The gate had a bigger blind spot, and it took the agent gym to find it (#3444). Its crash-loop scenario deploys a `web` that prints `fatal: DATABASE_URL is not set` and exits after five seconds. Thirty-four seconds after that exit the instance read `starting`, with no pid, exit code 1 and no restarts, and `relish wtf` had nothing to say. What was everybody waiting for?
+
+The gate was waiting for a port. It asked the runtime whether the process runs once, before its first probe, and never again. After that a refused connection was a refused connection, whether the app was still loading or long dead. With a declared `[health]` that had been true since 0.1.0, but the wait was a minute, and it ended with "failed its health check", which sounds plausible. Then 0.4.0 gave every app with a `port` an implicit TCP check and five minutes to pass it (chapter 1), and a crash on startup turned into a five-minute outage.
+
+Couldn't the node's own supervision restart it? It watches every instance from `HealthWait` on, which is why a *first* deploy never had this bug. But a replacement stays `Starting` until the rollout is finalised, on purpose, so that a rollback can tear it down without a restart racing it. So the gate is the only thing looking, and it has to look at both:
+
+```rust
+tokio::select! {
+    biased;
+    exit = watch_for_exit(grill, id) => exited(exit),
+    outcome = probe_until_healthy(grill, id, spec, container_ip, gate, notes) => {
+        let Err(why) = outcome else {
+            return Ok(());
+        };
+        process_exit(grill, id).await.map_or(Err(why), exited)
+    }
+}
+```
+
+We met `select!` and `biased` in chapter 1: the first future to finish wins, and the other is dropped, which cancels it. With `biased` an exit wins over a probe that something else on the port happened to answer. The last line, which the real code bounds with a two-second `timeout` so that a hung runtime can't outlast the deploy's own limit, covers a race: an `exec` probe of a process that has just gone fails before the watch looks again, and we'd rather report the cause than the symptom. `map_or` takes the value for `None` first, then the function for `Some`.
+
+We had a choice here. Kubernetes restarts the new container with backoff and lets the rollout sit there until `progressDeadlineSeconds`, ten minutes by default. That forgives an app which exits once because its database wasn't up. It also means a bad deploy takes ten minutes to admit it. Ours already promised to stop a failed replacement at once and go back to what worked, and since nothing restarted a replacement before, no deploy that used to succeed fails now. It only fails sooner.
+
+A first deploy keeps its restarts, because there's nothing to go back to. What it lacked was the reason. The state sweep knew that the process had gone, and threw the exit code away. Now `Observed::Exited` carries a `ProcessExit`, the instance keeps it while it starts again, and the status and the `restart` event say `exited with code 1`. It would have been easier to leave the code in the status's `exit_code` field. We nearly did. But a cold move reads that field as proof that the process is gone before another node may write to its volume, and a stale one would have said so about a process that was running again. Before you make a field mean a little more, look at who reads it.
+
+`exit_while_starting.rs` in the agent's tests runs every kind of check against real processes, exiting early and late, with 0 and with 7, one replica and two. Before the fix all 28 rollouts took the full `health_timeout`; now they take under three seconds. `a_slow_starter_that_is_alive_still_deploys` opens its port two seconds late and must still pass.
+
 ### Stop must wait for the process to actually exit
 
 The second problem is subtler and it bit the ordinary `relish stop` too. The agent sent SIGTERM, then immediately marked the instance `Stopped` and moved on. But SIGTERM is a *request*. A process can take a moment to flush and exit, or ignore the signal entirely. Recording `Stopped` before the process is gone lets two sources of truth drift apart: the supervisor says "stopped", the container says "still running, still serving". That divergence is exactly the kind of lie that makes an orchestrator untrustworthy.

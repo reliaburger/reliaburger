@@ -23,6 +23,7 @@ use super::apply_wait::AppReadiness;
 use super::client::BunClient;
 use crate::bun::agent::ClusterInstanceStatus;
 use crate::bun::health::{HealthPhase, InstanceHealth, compact_duration};
+use crate::bun::restart::EXITED_BEFORE_READY;
 
 /// How many of an app's failing instances are listed one by one. The rest
 /// are counted: the same wrong path fails every replica the same way.
@@ -52,7 +53,8 @@ pub struct FailingCheck {
     /// The check: `http port 8080 path /healthz`.
     pub check: String,
     /// Why the last probe failed, in the node's words: `404`, `refused`,
-    /// `timed out`, `exited 2`.
+    /// `timed out`, `exited 2`. `exited with code 1` when the app's own
+    /// process has exited.
     pub reason: String,
     /// Seconds since the first of the failed probes in a row.
     pub failing_seconds: Option<u64>,
@@ -81,16 +83,23 @@ pub type InstanceKey = (String, String);
 /// sent them.
 pub type LogTails = HashMap<InstanceKey, Vec<String>>;
 
-/// The health of an instance failing its check, or `None` when it passes
-/// or hasn't been probed yet.
-fn failing(row: &ClusterInstanceStatus) -> Option<(&InstanceHealth, &str)> {
+/// The health of an instance failing its check and why it fails, or `None`
+/// when it passes or hasn't been probed yet.
+///
+/// An exited process explains its refused probes, so its exit is the reason
+/// (#3444). An HTTP status outranks it: something answered, so the process
+/// that started since is up, and the status is what to fix.
+fn failing(row: &ClusterInstanceStatus) -> Option<(&InstanceHealth, String)> {
     let health = row.instance.health.as_ref()?;
-    match health.phase {
-        HealthPhase::Starting | HealthPhase::NotReady => {
-            Some((health, health.last_failure.as_deref()?))
-        }
-        HealthPhase::Ready => None,
+    if health.phase == HealthPhase::Ready {
+        return None;
     }
+    let probe = health.last_failure.clone();
+    let answered = probe
+        .as_deref()
+        .is_some_and(|why| why.parse::<u16>().is_ok());
+    let exit = row.instance.exit_words().filter(|_| !answered);
+    Some((health, exit.or(probe)?))
 }
 
 /// Whether `row` is failing its check.
@@ -110,7 +119,7 @@ pub fn failing_checks(rows: &[&ClusterInstanceStatus], tails: &LogTails) -> Vec<
                 node: row.node.clone(),
                 phase: health.phase,
                 check: check_words(health),
-                reason: reason.to_string(),
+                reason,
                 failing_seconds: health.failing_seconds,
                 failed_probes: health.failed_probes,
                 max_failed_probes: health.max_failed_probes,
@@ -122,6 +131,15 @@ pub fn failing_checks(rows: &[&ClusterInstanceStatus], tails: &LogTails) -> Vec<
         })
         .take(LISTED_CHECKS)
         .collect()
+}
+
+/// How `instance` exited, when a failed rollout's `reason` says it did
+/// (#3444). Its node discards a replacement moments after it exits, so the
+/// last look at it may have seen only a refused probe.
+fn exit_in(reason: &str, instance: &str) -> Option<String> {
+    let (_, rest) = reason.split_once(&format!("{instance} exited"))?;
+    let (code, _) = rest.split_once(EXITED_BEFORE_READY)?;
+    Some(format!("exited{code}"))
 }
 
 /// The check, without a secret its path or command may carry.
@@ -157,7 +175,7 @@ pub fn phrases(rows: &[&ClusterInstanceStatus]) -> Vec<String> {
         /// The most failed probes in a row, against the most allowed.
         probes: Option<(u32, u32)>,
     }
-    let mut groups: BTreeMap<(bool, String, &str), Group<'_>> = BTreeMap::new();
+    let mut groups: BTreeMap<(bool, String, String), Group<'_>> = BTreeMap::new();
     for row in rows {
         let Some((health, reason)) = failing(row) else {
             continue;
@@ -257,6 +275,11 @@ impl Remembered {
                     let key = (check.node.clone(), check.instance.clone());
                     FailingCheck {
                         current: false,
+                        reason: app
+                            .reason
+                            .as_deref()
+                            .and_then(|why| exit_in(why, &check.instance))
+                            .unwrap_or(check.reason),
                         logs: check
                             .logs
                             .or_else(|| tails.get(&key).and_then(|lines| wrap(lines))),
