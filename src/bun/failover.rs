@@ -36,6 +36,12 @@ use crate::standby::failover::{Candidate, FailoverChange};
 /// are minutes long; a couple of seconds is all the precision they need.
 pub const ROUND_EVERY: Duration = Duration::from_secs(2);
 
+/// How long the leader may go without a passing leadership proof before it
+/// counts every home's death afresh. A late round or two stays well under
+/// it. A longer gap means the quorum was lost, so the nodes coming back may
+/// include the home, seconds behind the standby (#3440).
+pub const PROOF_GAP: Duration = Duration::from_secs(30);
+
 /// How long the leader waits for a failover's write before it treats the
 /// outcome as unknown.
 pub const WRITE_WITHIN: Duration = Duration::from_secs(5);
@@ -53,6 +59,8 @@ fn now_unix_ms() -> u64 {
 pub struct HomeWatch {
     /// The Raft term the counts belong to.
     term: Option<u64>,
+    /// When this node last proved that it leads.
+    proved: Option<Instant>,
     since: HashMap<NodeId, Instant>,
     /// What this leader last said about each app it leaves to an operator,
     /// so it says it once, not every round.
@@ -69,15 +77,23 @@ fn not_dead(members: &[MembershipSnapshot]) -> BTreeSet<NodeId> {
 }
 
 impl HomeWatch {
-    /// Start a round in `term`, whether or not this node proved that it
-    /// leads. A new term forgets every count: this node may not have led in
-    /// between. The same term keeps them, so followers that answer one proof
-    /// late don't add a whole `failover_after` (#3440). A home in `not_dead`
+    /// Start a round in `term` at `now`; `leads` says whether this node
+    /// proved that it leads. A new term forgets every count: this node may
+    /// not have led in between. The same term keeps them, so followers that
+    /// answer a proof late don't add a whole `failover_after` (#3440),
+    /// unless the last proof is over [`PROOF_GAP`] old. A home in `not_dead`
     /// stops counting even in a round that goes on to decide nothing.
-    pub fn begin_round(&mut self, term: u64, not_dead: &BTreeSet<NodeId>) {
+    pub fn begin_round(
+        &mut self,
+        term: u64,
+        leads: bool,
+        now: Instant,
+        not_dead: &BTreeSet<NodeId>,
+    ) {
         if self.term != Some(term) {
             self.clear();
             self.term = Some(term);
+            self.proved = None;
         }
         self.since.retain(|node, _| {
             let dead = !not_dead.contains(node);
@@ -86,6 +102,19 @@ impl HomeWatch {
             }
             dead
         });
+        if leads {
+            let gap = self
+                .proved
+                .map(|proved| now.saturating_duration_since(proved));
+            if gap.is_some_and(|gap| gap > PROOF_GAP) && !self.since.is_empty() {
+                crate::diag!(
+                    "failover: this leader had no quorum for a while, so it counts again how long \
+                     each home has been dead"
+                );
+                self.since.clear();
+            }
+            self.proved = Some(now);
+        }
     }
 
     /// How long each of `homes` has been dead (not `Alive` or `Suspect` in
@@ -291,7 +320,12 @@ pub async fn run_failover_leader(
         // background loop: a round followers answer late skips a tick (#1393).
         let leads = council.is_leader().await;
         let members: Vec<MembershipSnapshot> = membership_rx.borrow().clone();
-        watch.begin_round(council.current_term(), &not_dead(&members));
+        watch.begin_round(
+            council.current_term(),
+            leads,
+            Instant::now(),
+            &not_dead(&members),
+        );
         if !leads {
             continue;
         }
@@ -515,10 +549,10 @@ mod tests {
         assert_eq!(fresh.get(&NodeId::new("a")), Some(&Duration::ZERO));
     }
 
-    /// A watch that has counted `a` dead for 90 s, in term 7.
+    /// A watch that has counted `a` dead since `start`, in term 7.
     fn counting(start: Instant) -> HomeWatch {
         let mut watch = HomeWatch::default();
-        watch.begin_round(7, &nodes(&[]));
+        watch.begin_round(7, true, start, &nodes(&[]));
         watch.dead_for(&nodes(&["a"]), &nodes(&[]), start);
         watch.note("default/db", "db waits");
         watch
@@ -531,14 +565,43 @@ mod tests {
     /// #3440: one late answer from the followers made the leader wait its
     /// two minutes again, and repeat what it had logged.
     #[test]
-    fn a_failed_leadership_check_in_the_same_term_keeps_the_count() {
+    fn failed_leadership_checks_in_the_same_term_keep_the_count() {
         let start = Instant::now();
         let mut watch = counting(start);
-        watch.begin_round(7, &nodes(&[]));
-        watch.begin_round(7, &nodes(&[]));
-        let later = start + Duration::from_secs(90);
-        assert_eq!(counted(&mut watch, later), Duration::from_secs(90));
+        for failed in [2, 4, 6, 20] {
+            let at = start + Duration::from_secs(failed);
+            watch.begin_round(7, false, at, &nodes(&[]));
+        }
+        let proved = start + PROOF_GAP;
+        watch.begin_round(7, true, proved, &nodes(&[]));
+        assert_eq!(counted(&mut watch, proved), PROOF_GAP);
         assert_eq!(watch.noted("default/db"), Some("db waits"));
+    }
+
+    /// The home and the standby lose power together, so nobody stands for
+    /// election and the term stays. The standby boots first and completes
+    /// the quorum. The home, seconds behind with all its data, still gets
+    /// the whole wait to come back in.
+    #[test]
+    fn a_long_gap_without_a_proof_starts_the_count_again() {
+        let start = Instant::now();
+        // With failed rounds in the gap, and with a loop too slow to run any.
+        for failed_rounds in [true, false] {
+            let mut watch = counting(start);
+            if failed_rounds {
+                for at in (2..180).step_by(2) {
+                    let at = start + Duration::from_secs(at);
+                    watch.begin_round(7, false, at, &nodes(&[]));
+                }
+            }
+            let back = start + Duration::from_secs(180);
+            watch.begin_round(7, true, back, &nodes(&[]));
+            assert_eq!(counted(&mut watch, back), Duration::ZERO);
+            let booted = back + Duration::from_secs(10);
+            watch.begin_round(7, true, booted, &nodes(&["a"]));
+            let dead = watch.dead_for(&nodes(&["a"]), &nodes(&["a"]), booted);
+            assert!(dead.is_empty());
+        }
     }
 
     /// A node that lost the lead and won it back wasn't the leader all
@@ -546,14 +609,14 @@ mod tests {
     #[test]
     fn a_new_term_starts_the_count_again() {
         let start = Instant::now();
-        let later = start + Duration::from_secs(90);
+        let soon = start + Duration::from_secs(10);
         for lost in [true, false] {
             let mut watch = counting(start);
             if lost {
-                watch.begin_round(8, &nodes(&[]));
+                watch.begin_round(8, false, soon, &nodes(&[]));
             }
-            watch.begin_round(9, &nodes(&[]));
-            assert_eq!(counted(&mut watch, later), Duration::ZERO);
+            watch.begin_round(9, true, soon, &nodes(&[]));
+            assert_eq!(counted(&mut watch, soon), Duration::ZERO);
             assert_eq!(watch.noted("default/db"), None);
         }
     }
@@ -563,10 +626,10 @@ mod tests {
     #[test]
     fn a_home_back_during_a_failed_check_is_counted_afresh() {
         let start = Instant::now();
+        let soon = start + Duration::from_secs(10);
         let mut watch = counting(start);
-        watch.begin_round(7, &nodes(&["a"]));
-        watch.begin_round(7, &nodes(&[]));
-        let later = start + Duration::from_secs(90);
-        assert_eq!(counted(&mut watch, later), Duration::ZERO);
+        watch.begin_round(7, false, start + Duration::from_secs(5), &nodes(&["a"]));
+        watch.begin_round(7, true, soon, &nodes(&[]));
+        assert_eq!(counted(&mut watch, soon), Duration::ZERO);
     }
 }
