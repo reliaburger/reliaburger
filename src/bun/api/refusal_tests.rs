@@ -3353,3 +3353,188 @@ async fn a_token_for_another_namespace_cannot_clear_or_see_a_fault() {
     println!("promise 9 faults: node fault calls not asserted (exceptions) {excepted}");
     cluster.stop().await;
 }
+
+/// The writes whose break-lease header takes over a namespace-wide lease
+/// for a caller `POST /v1/leases/break` refuses. Known as #3469: the test
+/// fails once a write listed here leaves the lease alone, or one not
+/// listed starts breaking it. Release and rollback aren't listed because
+/// they stop before the lease in this harness: the app has no owner to
+/// release and no earlier deploy to roll back to.
+const HEADER_BREAKS_A_NAMESPACE_LEASE: (ExceptionReason, &[&str]) = (
+    ExceptionReason::KnownGap("#3469"),
+    &["scale", "env", "apply", "stop", "delete"],
+);
+
+/// A Deployer scoped to one app sends each write that reads the
+/// break-lease header, while somebody else holds a lease on the whole
+/// namespace. Then an app-scoped token renews and releases a test lease
+/// it took (#3465).
+#[tokio::test]
+async fn the_break_lease_header_and_a_lease_an_app_scoped_token_owns() {
+    const TEAM: &str = "team-x";
+    let cluster = Cluster::start("p9-break-lease").await;
+    let spec: crate::config::app::AppSpec = toml::from_str(&format!(
+        "image = \"solo:1\"\nreplicas = 1\nnamespace = \"{TEAM}\""
+    ))
+    .unwrap();
+    cluster
+        .council
+        .write(crate::council::RaftRequest::AppSpec {
+            app_id: crate::meat::AppId::new("solo", TEAM),
+            spec: Box::new(spec),
+        })
+        .await
+        .unwrap();
+    let caller = cluster
+        .mint_with("p9-solo", |token| {
+            token.scope = TokenScope {
+                apps: Some(vec!["solo".to_string()]),
+                namespaces: Some(vec![TEAM.to_string()]),
+            };
+        })
+        .await;
+    let namespace_lease = serde_json::json!({
+        "target": {"kind": "namespace", "namespace": TEAM}, "purpose": "promise 9",
+    });
+    let held = |snapshot: &Snapshot| {
+        snapshot.council["agent_leases"]
+            .to_string()
+            .contains(&format!("namespace:{TEAM}"))
+    };
+    let manifest = format!("[app.solo]\nimage = \"solo:2\"\nnamespace = \"{TEAM}\"\n");
+    // Delete goes last: it takes the app away.
+    let writes: [(&str, String, String, bool); 7] = [
+        (
+            "scale",
+            format!("/v1/scale/solo/{TEAM}"),
+            r#"{"replicas":2}"#.to_string(),
+            true,
+        ),
+        (
+            "env",
+            format!("/v1/env/solo/{TEAM}"),
+            r#"{"set":{"KEY":"VALUE"},"unset":[]}"#.to_string(),
+            true,
+        ),
+        ("apply", "/v1/apply".to_string(), manifest, false),
+        (
+            "release",
+            format!("/v1/release/solo/{TEAM}"),
+            String::new(),
+            false,
+        ),
+        (
+            "rollback",
+            format!("/v1/rollback/solo/{TEAM}"),
+            String::new(),
+            false,
+        ),
+        (
+            "stop",
+            format!("/v1/stop/solo/{TEAM}"),
+            String::new(),
+            false,
+        ),
+        (
+            "delete",
+            format!("/v1/delete/solo/{TEAM}"),
+            String::new(),
+            false,
+        ),
+    ];
+    let mut broke = Vec::new();
+    let mut seen = Vec::new();
+    for (name, path, body, json) in writes {
+        let (status, answer) = cluster
+            .post("/v1/leases", &cluster.admin, namespace_lease.clone())
+            .await;
+        assert!(
+            status.is_success(),
+            "{name}: the admin takes the lease: {answer}"
+        );
+        assert!(held(&cluster.snapshot().await), "{name}: the lease is held");
+        // The route made for breaking a lease refuses this caller.
+        let (status, answer) = cluster
+            .post(
+                "/v1/leases/break",
+                &caller,
+                serde_json::json!({"target": {"kind": "namespace", "namespace": TEAM}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {answer}");
+        assert!(
+            held(&cluster.snapshot().await),
+            "{name}: the break route left it"
+        );
+        let mut request = cluster
+            .client
+            .post(format!("http://{}{path}", cluster.address))
+            .header("authorization", format!("Bearer {caller}"))
+            .header(crate::bun::lease_fence::BREAK_LEASE_HEADER, "acknowledged")
+            .body(body);
+        if json {
+            request = request.header("content-type", "application/json");
+        }
+        let status = request.send().await.unwrap().status();
+        let after = cluster.snapshot().await;
+        seen.push(format!(
+            "{name}: {status}, lease still held: {}",
+            held(&after)
+        ));
+        if !held(&after) {
+            broke.push(name);
+        }
+    }
+    println!("promise 9 break-lease header:\n{}", seen.join("\n"));
+    let (reason, listed) = HEADER_BREAKS_A_NAMESPACE_LEASE;
+    assert_eq!(
+        broke, listed,
+        "the writes whose header broke the namespace lease aren't the ones listed ({reason:?})"
+    );
+
+    // A test lease an app-scoped token took, which #3465 allows today.
+    let app_only = cluster
+        .mint_with("p9-app-only-owner", |token| {
+            token.scope = TokenScope {
+                apps: Some(vec!["api".to_string()]),
+                namespaces: None,
+            };
+        })
+        .await;
+    let (status, lease) = cluster
+        .post(
+            "/v1/test/leases",
+            &app_only,
+            serde_json::json!({"ttl_seconds": 60}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "an app-scoped token no longer takes a test lease: #3465 is out of date here: {lease}"
+    );
+    let id = lease["lease_id"].as_str().unwrap_or_default().to_string();
+    let (renewed, answer) = cluster
+        .post(
+            &format!("/v1/test/leases/{id}/renew"),
+            &app_only,
+            serde_json::json!({"ttl_seconds": 60}),
+        )
+        .await;
+    let (released, said) = cluster
+        .send(
+            &Call {
+                method: reqwest::Method::DELETE,
+                path: format!("/v1/test/leases/{id}"),
+                body: String::new(),
+                content_type: None,
+                websocket: false,
+            },
+            &Credential::bearer(&app_only),
+        )
+        .await;
+    println!("promise 9 owned lease: renew {renewed} {answer}; release {released} {said}");
+    assert!(renewed.is_success(), "the owner renews: {answer}");
+    assert!(released.is_success(), "the owner releases: {said}");
+    cluster.stop().await;
+}

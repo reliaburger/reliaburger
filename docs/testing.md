@@ -1390,6 +1390,17 @@ no fault has, then list the faults. The fault must still be listed after each.
 It also sends node faults as the callers who may not inject one, on a cluster
 whose test policy allows them and on one whose policy doesn't.
 
+### Leases
+
+`the_break_lease_header_and_a_lease_an_app_scoped_token_owns` holds a lease on
+a whole namespace as an Admin, and has a Deployer scoped to one app there send
+each write that reads the break-lease header, after `POST /v1/leases/break`
+has refused it. The writes whose header takes the lease over are a known gap
+([#3469](https://github.com/reliaburger/reliaburger/issues/3469)), listed in
+`HEADER_BREAKS_A_NAMESPACE_LEASE`; the test fails when that list and what
+happened disagree. It then has an app-scoped token renew and release a test
+lease it took ([#3465](https://github.com/reliaburger/reliaburger/issues/3465)).
+
 ### The proposals
 
 `a_proposal_changes_nothing_until_a_person_or_a_policy_approves_it` takes the
