@@ -514,9 +514,14 @@ fn is_issue(text: &str) -> bool {
 /// covers the part. The row's filtering is shown for what is seeded only.
 const PARTLY_SEEDED: &[(Method, &str, &str)] = &[];
 
-/// Rows whose refusal of a scoped caller isn't searched for [`MARKER`].
-/// To be classified. An entry whose refusals all come back without the
-/// marker fails the test.
+/// The issue that covers every row of [`REFUSALS_NOT_SEARCHED`]: a scope
+/// refusal's text names another tenant's object.
+const REFUSALS_NOT_SEARCHED_ISSUE: &str = "#3463";
+
+/// Rows whose refusal of a scoped caller isn't searched for [`MARKER`],
+/// because the refusal names the object it hides
+/// ([`REFUSALS_NOT_SEARCHED_ISSUE`]). An entry whose refusals all come back
+/// without the marker fails the test.
 const REFUSALS_NOT_SEARCHED: &[(Method, &str)] = &[
     (Method::Get, "/v1/batch/{id}"),
     (Method::Get, "/v1/batch/{id}/results"),
@@ -3502,6 +3507,10 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
             _ => {}
         }
     }
+    assert!(
+        is_issue(REFUSALS_NOT_SEARCHED_ISSUE),
+        "REFUSALS_NOT_SEARCHED_ISSUE names no issue"
+    );
     for (index, (method, path)) in REFUSALS_NOT_SEARCHED.iter().enumerate() {
         assert!(
             in_matrix(*method, path),
@@ -3583,7 +3592,7 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
         STREAMS.len()
     );
     println!(
-        "promise 9:   rows whose refusal of a scoped token isn't searched (REFUSALS_NOT_SEARCHED) {}",
+        "promise 9:   rows whose refusal of a scoped token isn't searched (REFUSALS_NOT_SEARCHED, {REFUSALS_NOT_SEARCHED_ISSUE}) {}",
         REFUSALS_NOT_SEARCHED.len()
     );
     let entries = |wanted: fn(&Scoped) -> bool| {

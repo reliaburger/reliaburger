@@ -1323,8 +1323,10 @@ looks at namespaces alone. A row with no entry fails, which is how a
 new read is made to choose.
 
 A refusal is searched too: a 403 that names the thing it hides has shown it.
-`REFUSALS_NOT_SEARCHED` lists the rows whose refusal isn't searched yet. They
-wait to be classified, and an entry whose refusals come back clean fails.
+`REFUSALS_NOT_SEARCHED` lists the rows whose refusal isn't searched yet: their
+403 names another tenant's object
+([#3463](https://github.com/reliaburger/reliaburger/issues/3463)). An entry
+whose refusals come back clean fails.
 
 ### Through a node outside the council
 
