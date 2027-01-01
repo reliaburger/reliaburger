@@ -2792,9 +2792,9 @@ with the app on no node at all.
 The stop has to end when the replica is handed on, and the obvious way was to
 ask the list of moves again, after every entry the council applies. We tried
 that against the tests, and it was wrong twice. The list has a move from the
-moment it's asked for. The stop went with the request, so the app was free to
-start on an empty volume while its archive was still being fetched, and a
-restore that was cancelled left it that way. And an old move looks like a new
+moment it's asked for. The stop went with the request, so nothing held the app
+stopped while its archive was still being fetched, and a restore that was
+cancelled left it that way. And an old move looks like a new
 one: an app that moved off a node last month, came back when its new home was
 decommissioned, and is now stopped by a drain has "left this node" as its
 latest move, so the drain couldn't hold it at all.
