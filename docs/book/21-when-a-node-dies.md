@@ -572,7 +572,7 @@ merely answer late are a "no" too, so one slow round made the leader wait its
 two minutes again (#3440). The question to ask is whether this node may have
 stopped leading in between, and Raft already answers it: nobody loses the lead
 and wins it back in the same term. So `HomeWatch::begin_round` clears the
-counts when the term changes, and only then. A round whose proof fails still
+counts when the term changes. A round whose proof fails still
 decides nothing, but it does look at gossip, so a home that came back
 meanwhile starts from zero if it dies again.
 
