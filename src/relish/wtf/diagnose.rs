@@ -5,8 +5,9 @@ use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
     CouncilObservation, CpuThrottleObservation, DeployObservation, Evidence, FaultObservation,
     HealthObservation, LastSnapshotFailureObservation, LatencyObservation, LogObservation,
-    MoveTombstoneObservation, OrphanRefusalObservation, ReplicaObservation, RestartObservation,
-    WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
+    MislabelledHomeObservation, MoveTombstoneObservation, OrphanRefusalObservation,
+    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
+    WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -87,6 +88,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
     check_last_snapshots(inputs, &mut report);
     check_services(inputs, &mut report);
     check_replicas(inputs, &mut report);
+    check_mislabelled_homes(inputs, &mut report);
     check_standbys(inputs, &mut report);
     check_volume_protection(inputs, &mut report);
     check_health(inputs, &mut report);
@@ -265,6 +267,12 @@ fn record_application_unknowns(
     record_unknown(
         "last_snapshot_failures",
         &evidence.last_snapshot_failures,
+        &resource,
+        report,
+    );
+    record_unknown(
+        "mislabelled_homes",
+        &evidence.mislabelled_homes,
         &resource,
         report,
     );
@@ -1513,6 +1521,11 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             }
             continue;
         }
+        // #3457: and so is one whose volume is on a node without the labels
+        // it requires. `check_mislabelled_homes` reports it.
+        if app.placed.is_empty() && !mislabelled_homes(inputs, app).is_empty() {
+            continue;
+        }
         // #2826: replicas on a node gossip calls suspect or dead may still
         // run; nobody can see them. When they make up the shortfall, that's
         // the finding, ahead of the scheduler's: a pinned app it can't move
@@ -2109,6 +2122,162 @@ fn volume_home_unheard_finding(
                  would write the app's volume off"
             )
         },
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// The nodes that hold `app`'s volumes and lack a label it requires.
+fn mislabelled_homes<'a>(
+    inputs: &'a WtfInputs,
+    app: &ReplicaObservation,
+) -> Vec<&'a MislabelledHomeObservation> {
+    inputs
+        .applications
+        .mislabelled_homes
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|home| home.app == app.app && home.namespace == app.namespace)
+        .collect()
+}
+
+/// #3457: a volume app whose node lacks a label the app requires. The
+/// scheduler leaves it there, because anywhere else its volume would be
+/// empty, so somebody has to say which is right: where the data is, or what
+/// the app requires. Running, that's a warning. With no placement the app
+/// waits and is down, so it's critical.
+fn check_mislabelled_homes(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(apps) = inputs.applications.replicas.value() else {
+        return;
+    };
+    for app in apps
+        .iter()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+    {
+        let homes = mislabelled_homes(inputs, app);
+        if homes.is_empty() {
+            continue;
+        }
+        if app.placed.is_empty() {
+            report.critical.push(home_mislabelled_finding(app, &homes));
+        } else {
+            report
+                .warnings
+                .push(placement_mismatch_finding(app, &homes));
+        }
+    }
+}
+
+/// `node-2, which holds its volume but doesn't have disk=ssd`, for each of
+/// `homes`.
+fn describe_mislabelled(homes: &[&MislabelledHomeObservation]) -> String {
+    homes
+        .iter()
+        .map(|home| {
+            format!(
+                "{}, which holds its volume but doesn't have {}",
+                home.node,
+                home.missing.join(" or ")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", and ")
+}
+
+/// The details both findings share: why the app isn't started elsewhere, and
+/// which nodes would match.
+fn mislabelled_details(homes: &[&MislabelledHomeObservation]) -> Vec<String> {
+    let matching = homes
+        .first()
+        .map(|home| home.matching.join(", "))
+        .unwrap_or_default();
+    vec![
+        "labels never move an app off its volume: on another node it would start with an empty \
+         one"
+        .to_string(),
+        if matching.is_empty() {
+            "no live node has every label the app requires".to_string()
+        } else {
+            format!("nodes with every label the app requires: {matching}")
+        },
+    ]
+}
+
+/// The nodes in `homes`: `node-2 and node-3`.
+fn mislabelled_nodes(homes: &[&MislabelledHomeObservation]) -> String {
+    homes
+        .iter()
+        .map(|home| home.node.as_str())
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// The app runs on a node that no longer matches it.
+fn placement_mismatch_finding(
+    app: &ReplicaObservation,
+    homes: &[&MislabelledHomeObservation],
+) -> WtfFinding {
+    let nodes = mislabelled_nodes(homes);
+    let target = homes
+        .first()
+        .and_then(|home| home.matching.first())
+        .map_or("NODE", String::as_str);
+    let replica = if app.desired_replicas > 1 {
+        " --replica N"
+    } else {
+        ""
+    };
+    WtfFinding {
+        id: "placement-label-mismatch".to_string(),
+        title: format!(
+            "app {}/{} stays on {}",
+            app.app,
+            app.namespace,
+            describe_mislabelled(homes)
+        ),
+        details: mislabelled_details(homes),
+        suggestion: format!(
+            "to have it on a node that matches, move it with its data: `relish move {}/{} --to \
+             {target}{replica}`; to leave it where it is, change the app's `placement.required` \
+             to match {nodes} and apply it, or put the label back in `[node] labels` on {nodes} \
+             and restart Bun there",
+            app.namespace, app.app
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
+/// The app has no placement and waits. `relish move` needs a placed replica,
+/// so the app has to start at home first.
+fn home_mislabelled_finding(
+    app: &ReplicaObservation,
+    homes: &[&MislabelledHomeObservation],
+) -> WtfFinding {
+    let nodes = mislabelled_nodes(homes);
+    WtfFinding {
+        id: "volume-home-mislabelled".to_string(),
+        title: format!(
+            "app {}/{} waits for {} (0 of {} replicas running)",
+            app.app,
+            app.namespace,
+            describe_mislabelled(homes),
+            app.desired_replicas
+        ),
+        details: mislabelled_details(homes),
+        suggestion: format!(
+            "change the app's `placement.required` to match {nodes} and apply it, or put the \
+             label back in `[node] labels` on {nodes} and restart Bun there: the app starts \
+             there with its data; to have it on another node, move it once it runs (`relish \
+             move {}/{} --to NODE`), and only then require that node's labels; don't \
+             decommission {nodes}, which would write the app's volume off",
+            app.namespace, app.app
+        ),
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
@@ -5766,6 +5935,7 @@ pub(super) mod tests {
                 recent_logs: available(Vec::new()),
                 orphan_refusals: available(Vec::new()),
                 last_snapshot_failures: available(Vec::new()),
+                mislabelled_homes: available(Vec::new()),
             },
         }
     }
@@ -5817,6 +5987,7 @@ pub(super) mod tests {
                 recent_logs: gone(),
                 orphan_refusals: gone(),
                 last_snapshot_failures: gone(),
+                mislabelled_homes: gone(),
             },
         }
     }
@@ -11107,6 +11278,94 @@ pub(super) mod tests {
                 .iter()
                 .chain(&report.warnings)
                 .any(|f| is_it(&f))
+        );
+    }
+
+    /// Diagnose `db` in `prod`, which requires `disk=ssd` and has its volume
+    /// on `node-2`, which lacks it, with `placed` replicas there, all running.
+    fn diagnose_mislabelled(placed: u32, matching: &[&str]) -> WtfReport {
+        let mut inputs = healthy_inputs();
+        let mut app = inputs.applications.replicas.value().unwrap()[0].clone();
+        app.app = "db".to_string();
+        app.namespace = "prod".to_string();
+        app.placed = (placed > 0)
+            .then(|| ("node-2".to_string(), placed))
+            .into_iter()
+            .collect();
+        app.running = app.placed.clone();
+        inputs.applications.replicas = available(vec![app]);
+        inputs.applications.mislabelled_homes = available(vec![MislabelledHomeObservation {
+            node: "node-2".to_string(),
+            app: "db".to_string(),
+            namespace: "prod".to_string(),
+            missing: vec!["disk=ssd".to_string()],
+            matching: matching.iter().map(|node| node.to_string()).collect(),
+        }]);
+        diagnose(&inputs)
+    }
+
+    /// #3457: a running volume app on a node without a label it requires
+    /// stays there, and a warning says so: the app, the node, the label, and
+    /// both ways out.
+    #[test]
+    fn a_running_volume_app_on_a_node_without_its_label_is_a_warning() {
+        let report = diagnose_mislabelled(1, &["node-1", "node-3"]);
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "placement-label-mismatch")
+            .expect("a warning");
+        assert_eq!(
+            finding.title,
+            "app db/prod stays on node-2, which holds its volume but doesn't have disk=ssd"
+        );
+        assert!(
+            finding.details[1].ends_with("requires: node-1, node-3"),
+            "{:?}",
+            finding.details
+        );
+        for way in [
+            "`relish move prod/db --to node-1`",
+            "`placement.required`",
+            "`[node] labels`",
+        ] {
+            assert!(finding.suggestion.contains(way), "{}", finding.suggestion);
+        }
+        assert!(report.critical.is_empty(), "{:?}", report.critical);
+    }
+
+    /// The same app with no placement is down until somebody acts (#3457), so
+    /// it's critical, and it's the one finding about its replicas. A move
+    /// can't be the first step: there's no placed replica to move.
+    #[test]
+    fn a_volume_app_waiting_for_a_node_without_its_label_is_critical() {
+        let report = diagnose_mislabelled(0, &[]);
+        let finding = report
+            .critical
+            .iter()
+            .find(|finding| finding.id == "volume-home-mislabelled")
+            .expect("critical");
+        assert_eq!(
+            finding.title,
+            "app db/prod waits for node-2, which holds its volume but doesn't have disk=ssd \
+             (0 of 1 replicas running)"
+        );
+        assert!(
+            finding.details[1].contains("no live node"),
+            "{:?}",
+            finding.details
+        );
+        let suggestion = &finding.suggestion;
+        let change = suggestion.find("`placement.required`").expect("a change");
+        let step = suggestion.find("`relish move prod/db").expect("a move");
+        assert!(change < step, "{suggestion}");
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|finding| finding.id == "under-replicated"),
+            "{:?}",
+            report.warnings
         );
     }
 

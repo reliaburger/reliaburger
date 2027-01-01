@@ -214,6 +214,24 @@ pub struct LastSnapshotFailureObservation {
     pub timestamp: u64,
 }
 
+/// A node that holds an app's managed volume and lacks a label the app
+/// requires (#3457). The scheduler keeps the app there, or has it wait there,
+/// because its data is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MislabelledHomeObservation {
+    /// The node that holds the volume.
+    pub node: String,
+    /// Application name.
+    pub app: String,
+    /// Application namespace.
+    pub namespace: String,
+    /// The labels the app requires and the node doesn't have, as `key=value`.
+    pub missing: Vec<String>,
+    /// The live nodes that have every label the app requires: where `relish
+    /// move` could take it.
+    pub matching: Vec<String>,
+}
+
 /// One current or recent deploy operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployObservation {
@@ -856,6 +874,8 @@ pub struct ApplicationEvidence {
     pub orphan_refusals: Evidence<Vec<OrphanRefusalObservation>>,
     /// Stopped apps whose last snapshot failed (#3367).
     pub last_snapshot_failures: Evidence<Vec<LastSnapshotFailureObservation>>,
+    /// Nodes that hold an app's volume and lack a label it requires (#3457).
+    pub mislabelled_homes: Evidence<Vec<MislabelledHomeObservation>>,
 }
 
 /// Complete timestamped input to the pure diagnosis engine.

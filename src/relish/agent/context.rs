@@ -1045,7 +1045,9 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
         | "sidecar-refused"
         | "quota-blocked"
         | "volume-home-away"
-        | "volume-home-unheard" => (
+        | "volume-home-unheard"
+        | "volume-home-mislabelled"
+        | "placement-label-mismatch" => (
             format!("relish agent spec {app}{namespace_flag}"),
             "its settings, required labels and resources, secrets left out",
         ),
@@ -1229,7 +1231,8 @@ fn rank(id: &str) -> Rank {
     match id {
         // A fault on an app is why it misbehaves (#2842).
         "crashloop" | "unschedulable" | "launch-failed" | "sidecar-refused" | "quota-blocked"
-        | "volume-home-away" | "volume-home-unheard" | "rollout-failed" | "deploy-stuck" | "fault-on-app" => Rank::AppCause,
+        | "volume-home-away" | "volume-home-unheard"
+        | "volume-home-mislabelled" | "rollout-failed" | "deploy-stuck" | "fault-on-app" => Rank::AppCause,
         // Throttling is what load looks like from outside, as an alert is
         // (#2880): a warning that an app can be healthy under, so it never
         // hides another finding's step, and a crash loop's step answers it.
@@ -1652,6 +1655,7 @@ mod tests {
                 ]),
                 orphan_refusals: available(Vec::new()),
                 last_snapshot_failures: available(Vec::new()),
+                mislabelled_homes: available(Vec::new()),
             },
         }
     }
@@ -3098,6 +3102,7 @@ mod tests {
             }]),
             orphan_refusals: available(Vec::new()),
             last_snapshot_failures: available(Vec::new()),
+            mislabelled_homes: available(Vec::new()),
         };
         inputs
     }

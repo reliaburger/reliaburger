@@ -25,10 +25,11 @@ use super::{
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
     IsolationObservation, JobWaitObservation, LastSnapshotFailureObservation, LatencyObservation,
-    LaunchFailureObservation, LogObservation, MoveFenceObservation, MoveTombstoneObservation,
-    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
-    OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation,
-    RestartObservation, ServiceObservation, SidecarObservation, TokenObservation, WtfInputs,
+    LaunchFailureObservation, LogObservation, MislabelledHomeObservation, MoveFenceObservation,
+    MoveTombstoneObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation,
+    NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation,
+    ReplicaObservation, RestartObservation, ServiceObservation, SidecarObservation,
+    TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -258,6 +259,14 @@ pub async fn collect_with_latency(
     let deploys = collect_deploys(&collected, collected_at);
     let isolation = collect_isolation(&desired_result, capabilities_result.as_ref(), collected_at);
     let orphan_volumes = collect_orphan_volumes(&desired_result, &collected, collected_at);
+    let mislabelled_homes = read_mislabelled_homes(
+        client,
+        &desired_result,
+        membership.as_deref(),
+        app,
+        collected_at,
+    )
+    .await;
     let replicas = collect_replicas(&desired_result, &collected, app, collected_at);
     let services = collect_services(desired_result, services_result, app, collected_at);
     let faults = collect_faults(&collected, collected_at);
@@ -388,6 +397,7 @@ pub async fn collect_with_latency(
             recent_logs,
             orphan_refusals,
             last_snapshot_failures,
+            mislabelled_homes,
         },
     };
     Ok((inputs, local.latency))
@@ -1552,6 +1562,123 @@ fn collect_resilience(
     }
 }
 
+/// How many apps' specs are read at once.
+const SPEC_READS_AT_ONCE: usize = 8;
+
+/// The nodes that hold a volume of an app and lack a label it requires
+/// (#3457), worked out here from what the cluster already answers: the
+/// leader names each app's homes, `members` carry their labels, and the
+/// app's spec has what it requires. A home that's suspect or dead is left
+/// out, since its node is the problem then, and so is one whose labels
+/// haven't been heard, which `volume_home_unheard` covers.
+async fn read_mislabelled_homes(
+    client: &BunClient,
+    desired: &Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String>,
+    members: Option<&[NodeStatus]>,
+    app_scope: Option<&str>,
+    observed_at: u64,
+) -> Evidence<Vec<MislabelledHomeObservation>> {
+    use futures_util::StreamExt;
+    let desired = match desired {
+        Ok(desired) => desired,
+        Err(reason) => {
+            return Evidence::Unavailable {
+                reason: reason.clone(),
+            };
+        }
+    };
+    let Some(members) = members else {
+        return Evidence::Unavailable {
+            reason: "the nodes' labels couldn't be read".to_string(),
+        };
+    };
+    let labels: BTreeMap<&str, &BTreeMap<String, String>> = members
+        .iter()
+        .filter(|member| !super::causes::is_dead(&member.state) && !member.labels_unheard)
+        .map(|member| (member.node_id.as_str(), &member.labels))
+        .collect();
+    let volume_apps: Vec<_> = desired
+        .iter()
+        .filter(|app| app_scope.is_none_or(|scope| app.app == scope))
+        .filter(|app| !app.stopped && app.desired_replicas > 0)
+        .filter(|app| {
+            app.volume_homes
+                .iter()
+                .any(|home| labels.contains_key(home.as_str()))
+        })
+        .cloned()
+        .collect();
+    let specs: Vec<_> = futures_util::stream::iter(volume_apps)
+        .map(|app| async move {
+            let spec = read_spec(client, &app.app, &app.namespace).await;
+            (app, spec)
+        })
+        .buffered(SPEC_READS_AT_ONCE)
+        .collect()
+        .await;
+    let mut builder = EvidenceBuilder::default();
+    for (app, spec) in specs {
+        let spec = match spec {
+            Ok(Some(spec)) => spec,
+            Ok(None) => continue,
+            Err(reason) => {
+                builder.unavailable(reason);
+                continue;
+            }
+        };
+        let required = spec
+            .placement
+            .map(|placement| crate::meat::scheduler::parse_label_list(&placement.required))
+            .unwrap_or_default();
+        let missing_on = |labels: &BTreeMap<String, String>| -> Vec<String> {
+            required
+                .iter()
+                .filter(|(key, value)| labels.get(*key) != Some(value))
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect()
+        };
+        for home in &app.volume_homes {
+            let Some(missing) = labels.get(home.as_str()).map(|labels| missing_on(labels)) else {
+                continue;
+            };
+            if missing.is_empty() {
+                continue;
+            }
+            builder.values.push(MislabelledHomeObservation {
+                node: home.clone(),
+                app: app.app.clone(),
+                namespace: app.namespace.clone(),
+                missing,
+                matching: labels
+                    .iter()
+                    .filter(|(_, labels)| missing_on(labels).is_empty())
+                    .map(|(node, _)| node.to_string())
+                    .collect(),
+            });
+        }
+    }
+    builder.finish(observed_at)
+}
+
+/// The spec the cluster runs for an app, or `None` when it has been deleted
+/// since the leader listed it.
+async fn read_spec(
+    client: &BunClient,
+    app: &str,
+    namespace: &str,
+) -> Result<Option<crate::config::AppSpec>, String> {
+    let name = format!("spec of {app}/{namespace}");
+    match tokio::time::timeout(REQUEST_TIMEOUT, client.app_spec(app, namespace)).await {
+        Ok(Ok(view)) => Ok(Some(view.spec)),
+        Ok(Err(RelishError::ApiError { status: 404, .. })) => Ok(None),
+        Ok(Err(error)) => Err(format!("{name}: {error}")),
+        Err(_) => Err(format!(
+            "{name}: timed out after {}s",
+            REQUEST_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 /// The runs in the leader's run list (`GET /v1/batch/summaries`) that wait
 /// because every node that could run them is withheld (#2763).
 fn collect_job_waits(
@@ -2538,6 +2665,116 @@ mod tests {
             collect_job_waits(Err("timed out".into()), 9),
             Evidence::Unavailable { .. }
         ));
+    }
+
+    /// #3457: which homes lack a label is worked out from the leader's app
+    /// list, the members' labels and the app's spec. A dead home, one whose
+    /// labels are unheard, a stopped app and an app without a volume are
+    /// somebody else's finding, or nobody's; and a spec that can't be read is
+    /// unknown, never "nothing wrong".
+    #[tokio::test]
+    async fn mislabelled_homes_come_from_the_labels_and_the_apps_spec() {
+        use crate::meat::types::AppId;
+        use axum::{Json, Router, extract::Path, http::StatusCode, response::IntoResponse};
+
+        let member = |node_id: &str, disk: &str, state: &str, labels_unheard: bool| NodeStatus {
+            unreachable_since_unix_ms: None,
+            labels_unheard,
+            node_id: node_id.into(),
+            address: "127.0.0.1:1".into(),
+            api_address: None,
+            state: state.into(),
+            incarnation: 0,
+            is_council: true,
+            is_leader: false,
+            labels: BTreeMap::from([("disk".to_string(), disk.to_string())]),
+        };
+        let members = [
+            member("node-1", "ssd", "alive", false),
+            member("node-2", "hdd", "alive", false),
+            member("node-3", "hdd", "dead", false),
+            member("node-4", "hdd", "alive", true),
+        ];
+        // The evidence as the leader makes it, from apps that all require an
+        // SSD, each with its volume where its name says.
+        let mut desired = crate::council::types::DesiredState::default();
+        for (name, homes) in [
+            ("matches", vec!["node-1"]),
+            ("split", vec!["node-1", "node-2"]),
+            ("waits", vec!["node-2"]),
+            ("dead", vec!["node-3"]),
+            ("unheard", vec!["node-4"]),
+            ("stopped", vec!["node-2"]),
+            ("gone", vec!["node-2"]),
+            ("broken", vec!["node-2"]),
+            ("stateless", vec!["node-2"]),
+        ] {
+            let id = AppId::new(name, "default");
+            let volume = if name == "stateless" {
+                ""
+            } else {
+                "[[volumes]]\npath = '/data'\n"
+            };
+            let spec = toml::from_str(&format!(
+                "image = 'db:1'\n{volume}[placement]\nrequired = ['disk=ssd']\n"
+            ))
+            .unwrap();
+            desired.apps.insert(id.clone(), spec);
+            desired.last_placed_nodes.insert(
+                id.clone(),
+                homes.into_iter().map(crate::meat::NodeId::new).collect(),
+            );
+            if name == "stopped" {
+                desired.stopped_apps.insert(id);
+            }
+        }
+        let evidence = crate::bun::api::council_app_evidence(&desired, None, &Default::default());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/v1/apps/{app}/{namespace}/spec",
+            axum::routing::get(move |Path((app, namespace)): Path<(String, String)>| {
+                let view = crate::bun::spec_read::app_spec_view(
+                    &desired,
+                    &AppId::new(&app, &namespace),
+                    Default::default(),
+                );
+                async move {
+                    match app.as_str() {
+                        "gone" => StatusCode::NOT_FOUND.into_response(),
+                        "broken" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        _ => Json(view.unwrap()).into_response(),
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = BunClient::new(&format!("http://{address}"));
+
+        let read =
+            read_mislabelled_homes(&client, &Ok(evidence.clone()), Some(&members), None, 9).await;
+
+        let Evidence::Degraded { value, reason, .. } = &read else {
+            panic!("{read:?}");
+        };
+        assert!(reason.starts_with("spec of broken/default:"), "{reason}");
+        let found: Vec<(&str, &str)> = value
+            .iter()
+            .map(|home| (home.app.as_str(), home.node.as_str()))
+            .collect();
+        assert_eq!(found, [("split", "node-2"), ("waits", "node-2")]);
+        assert_eq!(value[0].missing, ["disk=ssd"]);
+        assert_eq!(value[0].matching, ["node-1"]);
+
+        // `--app` reads that app's spec only.
+        let scoped = Some("waits");
+        let read =
+            read_mislabelled_homes(&client, &Ok(evidence.clone()), Some(&members), scoped, 9).await;
+        assert!(matches!(&read, Evidence::Available { value, .. } if value.len() == 1));
+        let unread = read_mislabelled_homes(&client, &Ok(evidence), None, None, 9).await;
+        assert!(unread.value().is_none(), "{unread:?}");
+        server.abort();
     }
 
     /// The run list is read from the entry node, which forwards it to the

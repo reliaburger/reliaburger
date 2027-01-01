@@ -746,6 +746,18 @@ pub const FINDINGS: &[FindingKind] = &[
         }],
     },
     FindingKind {
+        id: "volume-home-mislabelled",
+        severities: CRITICAL,
+        meaning: "a managed-volume app has no placement and waits, because the node holding its volume doesn't have a label the app requires: someone changed the node's `[node] labels` or the app's `placement.required`, and labels never move an app off its data",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "placement-label-mismatch",
+        severities: WARNING,
+        meaning: "a managed-volume app runs on a node that doesn't have a label the app requires: the scheduler leaves it with its data until someone moves it with `relish move` or changes the requirement",
+        thresholds: &[],
+    },
+    FindingKind {
         id: "replicas-unknown",
         severities: WARNING,
         meaning: "an app's replicas are placed on a node gossip calls suspect or dead: they may still run, but nobody can see them",

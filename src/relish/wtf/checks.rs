@@ -440,18 +440,23 @@ pub const CHECKS: &[CheckKind] = &[
             "volume-held-after-recovery",
             "volume-home-away",
             "volume-home-unheard",
+            "volume-home-mislabelled",
+            "placement-label-mismatch",
             "replicas-unknown",
             "unschedulable",
             "under-replicated",
         ],
-        sources: &["replicas"],
+        sources: &["replicas", "mislabelled_homes"],
         tests: "Compares each app's desired replicas with the instances every node reports \
                 running. Fewer running is a finding that names why: the runtime refused \
                 the launch or the volume's home node is away (critical), that node hasn't said \
-                which labels it has (a warning, critical after a minute), or the namespace \
+                which labels it has (a warning, critical after a minute) or lacks one the app \
+                requires (critical), or the namespace \
                 quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
-                are unknown, not missing: a warning naming the node. A running app whose sidecar the node refused to start again is a warning too, \
+                are unknown, not missing: a warning naming the node. A volume app that runs on \
+                a node without a label it requires is a warning: it stays with its data until \
+                someone moves it or changes the requirement. A running app whose sidecar the node refused to start again is a warning too, \
                 and so is one whose sidecar keeps crashing (in backoff or restarting after \
                 three or more restarts).",
         docs: "01_deploy-an-app.md#when-some-replicas-dont-fit",
