@@ -703,9 +703,16 @@ fence keeps its entries, rather than emptying itself twice. A recovery always
 draws a new recovery id, so a new council never names one the fence has
 left. An old one can come back, though: two survivors recovered at one epoch
 (#694), with the node polling the loser first. So a lagging answer is given
-`STALE_REBIND_AFTER` (30) polls, about a minute, to clear. After that many in
-a row the node follows the council it's told about, with `MoveFence::rebind`,
-which drops the fence's entries as any change of council does. That's only
+`STALE_REBIND_AFTER` (60 s) to clear. After hearing one such council, and
+nothing else, for that long, the node follows it, with `MoveFence::rebind`,
+which drops the fence's entries as any change of council does. The 60 s is
+time spent hearing answers
+([#3448](https://github.com/reliaburger/reliaburger/issues/3448)): each one
+adds the gap since the one before, at most two poll intervals (4 s). A node
+that stalls for a minute and then polls in a burst has heard one moment of
+the leader, and that adds up to seconds. The gaps are measured on the boot
+clock, as the writer lease is, so a suspended machine is a stall like any
+other. Another council's answer starts the count again. Following is only
 for a generation no order settles: another root, or an equal epoch with
 another recovery id. A generation `fence::provably_older` than the bound one
 (the same root and a lower recovery epoch, or the same root, epoch and

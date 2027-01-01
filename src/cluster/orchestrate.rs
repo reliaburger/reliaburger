@@ -32,7 +32,7 @@ use crate::reporting::aggregator::AggregatedState;
 
 /// How often the leader re-evaluates scheduling and nodes poll their
 /// assignments.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const RECONCILE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one scheduler or autoscaler write may wait to commit before
 /// the loop moves on. The loop replans from committed state next tick, so a
@@ -4615,6 +4615,8 @@ fn spawn_placement_reconciler_with_io_timeout(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+        // One poll after a pass that blocked says all the missed ones would.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let checkpoint_path = state_dir
             .as_deref()
             .map(crate::cluster::applied::checkpoint_path);
@@ -6095,6 +6097,71 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("relish decommission-node"), "{warning}");
+    }
+
+    /// #3448: a pass that blocked for a while is followed by one poll at
+    /// once and then the usual interval, not by every poll it missed.
+    #[tokio::test]
+    async fn a_blocked_pass_is_not_followed_by_a_burst_of_polls() {
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        let root = tempfile::tempdir().unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        let (_, metrics_rx) = watch::channel(openraft::RaftMetrics::new_initial(1));
+        let (_, directory_rx) = watch::channel(crate::mustard::directory::NodeDirectory {
+            leader: Some(crate::mustard::message::LeaderHint {
+                node_id: NodeId::new("leader"),
+                term: 1,
+                recovery_epoch: 0,
+                api_address: leader.address,
+                reporting_address: leader.address,
+            }),
+            ..Default::default()
+        });
+        // With the production deadlines: the pass blocks without giving up.
+        let reconciler = spawn_placement_reconciler(
+            "worker".into(),
+            metrics_rx,
+            directory_rx,
+            0,
+            None,
+            commands,
+            CancellationToken::new(),
+            crate::cluster::ClusterHttp::plaintext(),
+            Some(root.path().to_path_buf()),
+            crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
+        );
+        let mut polled_at = Vec::new();
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            while let Some(command) = received.recv().await {
+                match command {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(Vec::new());
+                    }
+                    AgentCommand::SyncClusterConsumer { response, .. } => {
+                        if polled_at.is_empty() {
+                            tokio::time::sleep(RECONCILE_INTERVAL.mul_f32(2.25)).await;
+                        }
+                        polled_at.push(tokio::time::Instant::now());
+                        let _ = response.send(Ok(crate::bun::agent::ConsumerUpdate {
+                            published: true,
+                            receipts: vec![],
+                            requires_allocations: false,
+                        }));
+                        if polled_at.len() == 3 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the reconciler stopped polling");
+        reconciler.abort();
+        leader.server.abort();
+        let gap = polled_at[2] - polled_at[1];
+        assert!(gap > RECONCILE_INTERVAL / 2, "polled again after {gap:?}");
     }
 
     fn reconciler_for_deadline_test(

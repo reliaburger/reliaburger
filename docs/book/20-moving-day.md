@@ -4148,27 +4148,67 @@ So the model now states it as its second assumption, beside the one about
 gossip, and the design doc says so too.
 
 The review of these fixes found the one-way binding was too one-way. A
-council the fence had left could never be followed again, and #694's
-double recovery can bring one back: two survivors recovered at the same
-epoch, and the node happened to hear the loser first. The node would then
-skip every answer from the council the cluster actually runs, forever, and
-act on nothing. Now thirty stale answers in a row, about a minute, count as
-the truth: the node follows that council and drops its fence, and until
-then `relish wtf` says why the node is idle (`move-fence-blocked`). But
-only when no order settles it. A second look found the hole in "a minute
-means it's real": a leader of the same council whose state machine has
-fallen behind serves an older generation of it, and following that would
-let it put a replica back where the fence had retired it. So the fence now
-reads the generation's parts, and an earlier state of the same council
-stays stale for good. The
-same review caught the record-clock cap fighting the volume import step 2
-adds: a big import sits in one phase for longer than thirty minutes on
-purpose. Step 2 now writes an import's progress into the record every few
-minutes while the bytes grow, which moves the record's clock on, so only
-an import that has really stopped is cancelled. (The hashing before the
-copy needed the same, as the second loose end above tells.) The fit check also
-reserves the replicas already moving to a target, so two moves can't both
-claim the same last gigabyte.
+council the fence had left could never be followed again, and #694's double
+recovery can bring one back: two survivors recovered at the same epoch, and
+the node happened to hear the loser first. The node would then skip every
+answer from the council the cluster actually runs, forever, and act on
+nothing. Now a minute of stale answers counts as the truth: the node follows
+that council and drops its fence, and until then `relish wtf` says why the
+node is idle (`move-fence-blocked`). But only when no order settles it. A
+second look found the hole in "a minute means it's real": a leader of the
+same council whose state machine has fallen behind serves an older
+generation of it, and following that would let it put a replica back where
+the fence had retired it. So the fence now reads the generation's parts, and
+an earlier state of the same council stays stale for good. The same review
+caught the record-clock cap fighting the volume import step 2 adds: a big
+import sits in one phase for longer than thirty minutes on purpose. Step 2
+now writes an import's progress into the record every few minutes while the
+bytes grow, which moves the record's clock on, so only an import that has
+really stopped is cancelled. (The hashing before the copy needed the same,
+as the second loose end above tells.) The fit check also reserves the
+replicas already moving to a target, so two moves can't both claim the same
+last gigabyte.
+
+That minute was wrong too, and it took until 0.4.3 to notice
+([#3448](https://github.com/reliaburger/reliaburger/issues/3448)). We'd
+written it as thirty answers, because a node polls every two seconds. Except
+when it doesn't. A `tokio::time::interval` whose task was busy makes up for
+the ticks it missed by firing them back to back, which tokio calls
+`MissedTickBehavior::Burst` and uses by default. Block the reconciler for a
+minute, and thirty polls arrive in about a second, all answered by the same
+lagging leader. The node drops its fence, and two copies of a replica may
+write.
+
+Our first idea was to keep the time of the first stale answer and wait 60
+seconds from it. Try it on one answer, a stall of a minute, then the burst.
+The 60 seconds have passed, and the node spent them hearing nothing. What we
+want is the time it was *listening*, so each answer adds the gap since the
+last one, and no gap may add more than two polls:
+
+```rust
+let heard = match &self.stale {
+    Some(run) if run.council == council => {
+        let gap = Duration::from_nanos(now_ns.saturating_sub(run.last_ns));
+        run.heard + gap.min(STALE_GAP_CAP)
+    }
+    _ => Duration::ZERO,
+};
+```
+
+The `if` after the pattern is a *match guard*: the arm is taken only when the
+pattern fits and the condition holds. So the `_` arm covers both "no run yet"
+and "a run of some other council", and both start from nothing. The old
+counter added up answers about different councils, which was no evidence for
+any of them.
+
+The tests pass the time in, so a minute of polls takes no time to run:
+`a_burst_of_stale_answers_does_not_drop_the_fence`,
+`a_stall_between_stale_answers_does_not_count_as_hearing_them` and
+`two_councils_named_in_turn_are_never_followed` all failed on the counter. We
+also set the reconciler's timer to `MissedTickBehavior::Delay`, which polls
+once after a stall and then waits out its interval. That alone would have
+hidden the bug until something else made a node poll early. If a limit is
+meant to be a time, measure time.
 
 ### Progress you can see
 

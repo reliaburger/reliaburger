@@ -43,6 +43,7 @@ Not released yet: this is what the train carries.
 
 ### Fixed
 
+- A node that stalled for about a minute could drop its move fence within a second of catching up, instead of after a minute of answers naming a council it had left, and might then have started a replica it gave up in a move. It now counts the time it spends hearing one such council, whatever the pace of its polls ([#3448](https://github.com/reliaburger/reliaburger/issues/3448)).
 - A new leader no longer advises a failover by hand while it waits for the standby node's first capability report: it says it's waiting, and fails over by itself ([#3363](https://github.com/reliaburger/reliaburger/issues/3363)).
 - `standby_stale` on a former home ends within one evaluation after a failover, instead of firing on for minutes ([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
 - `relish exec -t` starts the command at your terminal's size, instead of on a 0×0 terminal ([#3334](https://github.com/reliaburger/reliaburger/issues/3334)).
