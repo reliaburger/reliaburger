@@ -3712,10 +3712,11 @@
       "issue": 3451,
       "promise": "A replacement that exits after its health check, before its rollout has finished, is rolled back on runc.",
       "supported_paths": [
-        "Rolling deploy of two replicas on rootful runc."
+        "Rolling deploy of two replicas on rootful runc.",
+        "Blue-green deploy of one replica on rootful runc, green exiting just after the switch."
       ],
       "refused_paths": [
-        "Blue-green and rootless runc, covered on the mock runtime only."
+        "Rootless runc."
       ],
       "boundaries": [
         "Needs root, runc and a static BusyBox."
@@ -3725,6 +3726,17 @@
           "id": "runc_a_replacement_that_exits_after_its_gate_rolls_back",
           "binary": "reliaburger::runc_rollout",
           "test": "runc_a_replacement_that_exits_after_its_gate_rolls_back",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/runc_rollout.rs"
+          ]
+        },
+        {
+          "id": "runc_blue_green_rolls_back_when_green_exits_just_after_the_switch",
+          "binary": "reliaburger::runc_rollout",
+          "test": "runc_blue_green_rolls_back_when_green_exits_just_after_the_switch",
           "requires": [
             "linux-root-storage"
           ],

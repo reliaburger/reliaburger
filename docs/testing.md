@@ -292,6 +292,11 @@ A test that runs a host command names a path every Unix host has. macOS has
 ([#934](https://github.com/reliaburger/reliaburger/issues/934)). For a command
 that fails, use `/bin/sh -c "exit 1"`.
 
+A rollout whose new version exits after its health check passed
+([#3451](https://github.com/reliaburger/reliaburger/issues/3451)) isn't tested
+on rootless runc, only on rootful runc
+([`tests/runc_rollout.rs`](../tests/runc_rollout.rs)) and the mock runtime.
+
 The eBPF tests load the object embedded in the library under test, as Bun
 does, and never search the target directory. Worktrees can share one
 `CARGO_TARGET_DIR` without testing each other's programs.

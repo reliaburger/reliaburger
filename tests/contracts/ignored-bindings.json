@@ -2454,6 +2454,12 @@
     "test": "runc_a_replacement_that_exits_after_its_gate_rolls_back"
   },
   {
+    "source": "tests/runc_rollout.rs",
+    "function": "runc_blue_green_rolls_back_when_green_exits_just_after_the_switch",
+    "binary": "reliaburger::runc_rollout",
+    "test": "runc_blue_green_rolls_back_when_green_exits_just_after_the_switch"
+  },
+  {
     "source": "tests/cluster_task_arrays.rs",
     "function": "a_task_array_survives_losing_a_node_mid_run",
     "binary": "reliaburger::cluster_task_arrays",
