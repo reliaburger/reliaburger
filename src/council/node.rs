@@ -99,6 +99,10 @@ pub struct NamespaceKeyCreated {
     pub with_namespace: bool,
 }
 
+/// The least time between two requests for an early security refresh
+/// ([`CouncilNode::request_security_refresh`]).
+pub const SECURITY_REFRESH_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How many adopted keys wait to be recorded before new ones are dropped.
 const NAMESPACE_KEY_NOTICES: usize = 1024;
 
@@ -156,6 +160,12 @@ pub struct CouncilNode {
     /// Wakes the security refresh before its tick, for a node that was
     /// asked to open a value with a key it hasn't seen yet (#3409).
     security_refresh_wanted: tokio::sync::Notify,
+    /// When a refresh was last asked for, in milliseconds since
+    /// `refresh_clock`; `u64::MAX` until the first. An atomic, so every
+    /// waiter on the node shares one limit without a lock.
+    security_refresh_asked_ms: std::sync::atomic::AtomicU64,
+    /// What `security_refresh_asked_ms` counts from.
+    refresh_clock: std::time::Instant,
     /// First keys this node proposed that the state machine adopted, for
     /// whoever records them as audit events (#3409). Bounded: with nobody
     /// reading, the newest are dropped.
@@ -288,6 +298,8 @@ impl CouncilNode {
             leader_security_view: tokio::sync::RwLock::new(None),
             leader_view_adopted: watch::Sender::new(std::time::Instant::now()),
             security_refresh_wanted: tokio::sync::Notify::new(),
+            security_refresh_asked_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
+            refresh_clock: std::time::Instant::now(),
             namespace_keys_created: {
                 let (sender, receiver) = tokio::sync::mpsc::channel(NAMESPACE_KEY_NOTICES);
                 (sender, tokio::sync::Mutex::new(receiver))
@@ -636,9 +648,39 @@ impl CouncilNode {
     }
 
     /// Ask for the security refresh to run now instead of at its next tick.
-    /// It's a request, not a wait: the caller carries on.
-    pub fn request_security_refresh(&self) {
-        self.security_refresh_wanted.notify_one();
+    /// It's a request, not a wait: the caller carries on. Returns whether
+    /// this call asked.
+    ///
+    /// At most one request every [`SECURITY_REFRESH_REQUEST_INTERVAL`] gets
+    /// through, for the whole node. A launch waiting for a key looks again
+    /// four times a second, and an app with an instance on every node does
+    /// that from every node at once: each refresh is a request to the
+    /// leader, and the key isn't there any sooner for being asked for
+    /// more often.
+    pub fn request_security_refresh(&self) -> bool {
+        self.request_security_refresh_at(std::time::Instant::now())
+    }
+
+    fn request_security_refresh_at(&self, now: std::time::Instant) -> bool {
+        use std::sync::atomic::Ordering;
+        let now_ms = u64::try_from(
+            now.saturating_duration_since(self.refresh_clock)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX - 1);
+        let interval_ms =
+            u64::try_from(SECURITY_REFRESH_REQUEST_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        // One atomic step, so two waiters asking at once get one request.
+        let asked = self
+            .security_refresh_asked_ms
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                (last == u64::MAX || now_ms.saturating_sub(last) >= interval_ms).then_some(now_ms)
+            })
+            .is_ok();
+        if asked {
+            self.security_refresh_wanted.notify_one();
+        }
+        asked
     }
 
     /// What wakes the security refresh early (see
@@ -1833,6 +1875,34 @@ mod tests {
     // -----------------------------------------------------------------------
     // Bootstrap tests
     // -----------------------------------------------------------------------
+
+    /// #3409: a launch waiting for a namespace's key looks again every
+    /// 250 ms, and each look asks for a refresh. The node lets one request
+    /// through a second, whoever asks.
+    #[tokio::test]
+    async fn many_requests_within_a_second_ask_for_one_security_refresh() {
+        let (nodes, _router) = create_cluster(1).await;
+        let node = &nodes[0];
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+
+        let asked: Vec<bool> = [0, 250, 500, 750, 999]
+            .into_iter()
+            .map(|ms| node.request_security_refresh_at(at(ms)))
+            .collect();
+        assert_eq!(asked, [true, false, false, false, false]);
+        // The one request is there for the refresh loop to find.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            node.security_refresh_wanted().notified(),
+        )
+        .await
+        .expect("the first request woke the refresh");
+
+        assert!(node.request_security_refresh_at(at(1000)), "a second later");
+        assert!(!node.request_security_refresh_at(at(1250)));
+        assert!(node.request_security_refresh_at(at(2000)));
+    }
 
     #[tokio::test]
     async fn single_node_becomes_leader() {

@@ -719,6 +719,71 @@ async fn a_rolling_replacement_waits_for_the_namespaces_key_instead_of_failing_t
     );
 }
 
+/// An app that stops its old instance before it starts the new one
+/// (`max_surge = 0`) has nothing running between the two. The wait for a
+/// late key has to fall before the stop, while the old instance still
+/// serves, and a key that never comes has to leave the old instance alone.
+#[tokio::test]
+async fn a_stop_first_rollout_waits_for_the_key_before_it_stops_the_old_instance() {
+    let (_council, mut agent, _volumes, sealed_spec, _id, _keypair) =
+        agent_before_shops_key().await;
+    // `agent_before_shops_key` leaves a Pending instance behind; start from
+    // a running, unsealed version instead.
+    let grill = agent.supervisor.grill().clone();
+    let rollout =
+        "[app.shopfront.deploy]\nmax_surge = 0\nmax_unavailable = 1\ndrain_timeout = \"0s\"\n";
+    let first = Config::parse(&format!(
+        "[app.shopfront]\nimage = \"web:v1\"\nnamespace = \"shop\"\n{rollout}"
+    ))
+    .unwrap();
+    let (events, mut stream) = mpsc::channel(256);
+    agent.deploy(first, &events).await;
+    drop(events);
+    let mut started = Vec::new();
+    while let Some(event) = stream.recv().await {
+        started.push(event);
+    }
+    assert!(
+        started
+            .iter()
+            .any(|event| matches!(event, ApplyEvent::Complete { .. })),
+        "the first version runs: {started:?}"
+    );
+    let sealed = sealed_spec.env["DB_PASSWORD"].as_str().to_string();
+    let second = Config::parse(&format!(
+        "[app.shopfront]\nimage = \"web:v2\"\nnamespace = \"shop\"\n{rollout}\
+         [app.shopfront.env]\nDB_PASSWORD = \"{sealed}\"\n"
+    ))
+    .unwrap();
+    let calls_before = grill.calls().len();
+
+    let (events, mut stream) = mpsc::channel(256);
+    agent.deploy(second, &events).await;
+    drop(events);
+    let mut rolled = Vec::new();
+    while let Some(event) = stream.recv().await {
+        rolled.push(event);
+    }
+
+    assert!(
+        rolled.iter().any(|event| matches!(
+            event,
+            ApplyEvent::Error { message, .. } if message.contains("hasn't reached this node after")
+        )),
+        "the rollout failed for its key: {rolled:?}"
+    );
+    let stopped: Vec<(String, InstanceId)> = grill
+        .calls()
+        .split_off(calls_before)
+        .into_iter()
+        .filter(|(call, _)| call == "stop" || call == "kill")
+        .collect();
+    assert!(
+        stopped.is_empty(),
+        "the old instance was stopped before the key was here: {stopped:?}"
+    );
+}
+
 /// The key is on the node, but it was wrapped with another master key, so
 /// this node can't open it. Waiting won't help, and saying the key hasn't
 /// arrived would send the operator looking in the wrong place.
