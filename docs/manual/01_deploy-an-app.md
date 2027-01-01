@@ -1169,8 +1169,9 @@ If you haven't changed the code, apply without `--build`.
 
 - **A build that fails stops there.** Nothing is applied, the cluster runs
   what it ran before, and the end of the build's output says why: its last 40
-  lines, stdout and stderr together, 4 KiB at most. The cluster keeps them with
-  the build, so don't print secrets in a `RUN` step.
+  lines, stdout and stderr together, 4 KiB at most. The cluster stores them with
+  the build, and whoever may read builds in that namespace can read them, so
+  don't print secrets in a `RUN` step.
 - **A token whose role can't apply is refused first**, before anything is
   uploaded or built, with the refusal `relish apply` gives. That covers the
   role only. A token scoped to other namespaces is refused when its build

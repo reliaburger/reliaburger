@@ -1295,11 +1295,25 @@ pub async fn run_build(request: BuildSubmitRequest, build_id: u64, ctx: BuildRun
             finish_build_state(&ctx.api, build_id, BuildState::Completed { image }).await;
         }
         Err(reason) => {
-            crate::diag!("bun: build {build_id} ({}) failed: {reason}", request.name);
+            crate::diag!("{}", failure_log_line(build_id, &request.name, &reason));
             finish_build_state(&ctx.api, build_id, BuildState::Failed { reason }).await;
         }
     }
     ctx.api.active_builds.lock().await.remove(&build_id);
+}
+
+/// What the node's log says about a failed build: the reason's first line,
+/// which says what failed. What the build printed comes after it and stays in
+/// the build's status, because the log isn't separated by namespace.
+fn failure_log_line(build_id: u64, name: &str, reason: &str) -> String {
+    let line = format!("bun: build {build_id} ({name}) failed: ");
+    match reason.split_once('\n') {
+        Some((what, _)) => {
+            let what = what.trim_end_matches(':');
+            format!("{line}{what}; the build's status has the output")
+        }
+        None => line + reason,
+    }
 }
 
 async fn run_build_inner(
@@ -1494,7 +1508,12 @@ async fn run_buildah_stages(
         match run_bounded(program, args, ctx_dir, timeout).await {
             Ok(out) if out.status.success() => {}
             Ok(out) => {
-                return Err(format!("buildah {label} failed:\n{}", out.tail));
+                // The output starts on the second line: `failure_log_line`
+                // keeps only the first.
+                return Err(format!(
+                    "buildah {label} failed ({}):\n{}",
+                    out.status, out.tail
+                ));
             }
             Err(BoundedError::Timeout) => {
                 return Err(format!(
@@ -2535,8 +2554,26 @@ mod tests {
         .await;
         assert_eq!(
             reason,
-            "buildah build failed:\nSTEP 2/2: RUN tsc\nwarning: old config\npage.ts: type error\n\
+            "buildah build failed (exit status: 1):\nSTEP 2/2: RUN tsc\nwarning: old config\npage.ts: type error\n\
              Error: building at STEP \"RUN tsc\""
+        );
+    }
+
+    /// Nobody can delete a line from the node's log, and it isn't separated
+    /// by namespace, so what a build printed stays out of it (#3377).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_build_leaves_its_output_out_of_the_nodes_log() {
+        let reason = failure_of("echo token=hunter2; echo oops >&2; exit 3").await;
+        assert!(reason.contains("token=hunter2\noops"), "{reason}");
+        assert_eq!(
+            failure_log_line(7, "web", &reason),
+            "bun: build 7 (web) failed: buildah build failed (exit status: 3); \
+             the build's status has the output"
+        );
+        assert_eq!(
+            failure_log_line(7, "web", "context read failed: reset"),
+            "bun: build 7 (web) failed: context read failed: reset"
         );
     }
 
