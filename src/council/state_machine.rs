@@ -686,6 +686,7 @@ impl StateMachineInner {
             }
         }
         if let crate::moves::Applied::Activated { replica, target } = applied {
+            crate::cluster::drain::end_forced_stop(&mut self.state, &replica);
             let mut placements = self
                 .state
                 .scheduling
@@ -754,6 +755,7 @@ impl StateMachineInner {
             }
         };
         if let crate::standby::failover::FailoverApplied::Activated { replica, target } = applied {
+            crate::cluster::drain::end_forced_stop(&mut self.state, &replica);
             let mut placements = self
                 .state
                 .scheduling
@@ -18095,6 +18097,260 @@ mod tests {
         assert!(move_steps(&inner, &db).is_empty());
         assert_eq!(inner.state.drains["n1"].forced_stops.len(), 1);
         assert!(inner.state.drains["n1"].move_volumes);
+    }
+
+    /// `db` on n1, which a forced drain stops in place, and the scheduler's
+    /// pass after it, which drops the placement.
+    fn db_stopped_by_a_forced_drain(inner: &mut StateMachineInner) -> AppId {
+        let db = volume_app_on(inner, "n1");
+        inner.state.scheduling.clear();
+        place(inner, &db, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        assert_eq!(stopped_ordinals(inner, "n1"), [0]);
+        let dropped = SchedulingDecision {
+            app_id: db.clone(),
+            placements: Vec::new(),
+        };
+        inner.apply_request(&RaftRequest::SchedulingDecision(dropped));
+        db
+    }
+
+    /// Place replica 0 of `app` on `node`, as a scheduler's pass does.
+    fn place(inner: &mut StateMachineInner, app: &AppId, node: &str) {
+        let decision = SchedulingDecision {
+            app_id: app.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new(node),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        };
+        assert_eq!(
+            inner.apply_request(&RaftRequest::SchedulingDecision(decision)),
+            None
+        );
+    }
+
+    /// The ordinals `node`'s drain holds stopped.
+    fn stopped_ordinals(inner: &StateMachineInner, node: &str) -> Vec<u32> {
+        let record = &inner.state.drains[node];
+        record
+            .forced_stops
+            .iter()
+            .map(|stop| stop.ordinal)
+            .collect()
+    }
+
+    /// Where `app` runs once the scheduler has passed over the state.
+    fn nodes_after_a_pass(inner: &mut StateMachineInner, app: &AppId) -> Vec<String> {
+        let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
+        let nodes = ["n1", "n2"].map(NodeId::new);
+        for node in &nodes {
+            cache.set_node(crate::meat::cluster_state::SchedulerNodeState {
+                node_id: node.clone(),
+                allocatable: Resources::new(4000, 8 << 30, 0),
+                allocated: Resources::default(),
+                labels: Default::default(),
+                ready: true,
+                cordoned: false,
+                capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
+                app_replicas: Default::default(),
+                uptime_secs: 86_400,
+                cached_images: Default::default(),
+            });
+        }
+        crate::meat::filter::apply_cordons(&mut cache, &inner.state.cordons);
+        let members = crate::cluster::orchestrate::PassMembers {
+            alive: nodes.into_iter().collect(),
+            ..Default::default()
+        };
+        let plan = crate::cluster::orchestrate::plan_pass(
+            &mut cache,
+            &inner.state,
+            &members,
+            &mut crate::meat::quota::QuotaLedger::default(),
+            false,
+        );
+        for decision in plan.decisions {
+            assert_eq!(
+                inner.apply_request(&RaftRequest::SchedulingDecision(decision)),
+                None
+            );
+        }
+        inner.state.scheduling[app]
+            .iter()
+            .map(|placement| placement.node_id.0.clone())
+            .collect()
+    }
+
+    /// Follow-up to #3367: a forced drain stopped the app on n1, and the
+    /// operator restores it onto n2 while that drain is still on. The stop
+    /// holds until the restore activates, so the app starts nowhere before;
+    /// then it's over, or the next pass would stop the restored replica.
+    #[test]
+    fn a_restore_of_a_force_stopped_app_runs_while_the_drain_is_on() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        assert_eq!(
+            inner.apply_request(&restore_request(&db, "n1", "n2", &["/data"])),
+            None
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+            assert_eq!(stopped_ordinals(&inner, "n1"), [0], "{phase}");
+            assert!(nodes_after_a_pass(&mut inner, &db).is_empty(), "{phase}");
+        }
+        let activate = move_advance(1, 0, ActivationAuthorised);
+        assert_eq!(inner.apply_request(&activate), None);
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+        assert!(stopped_ordinals(&inner, "n1").is_empty());
+        let owed =
+            crate::cluster::drain::force_stopped_on(&inner.state, &db, &inner.state.apps[&db]);
+        assert!(owed.is_empty(), "n1's copy is an old one now: {owed:?}");
+        for phase in [Active, SourceIndependent, Completed] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+        }
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+    }
+
+    /// While the drained node is alive, a restore needs the app stopped with
+    /// `relish stop` too. Activation leaves it stopped, and applying it
+    /// starts it on its new home, drain or no drain.
+    #[test]
+    fn a_force_stopped_app_restored_while_stopped_starts_while_the_drain_is_on() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        let stop = RaftRequest::AppStop { app_id: db.clone() };
+        assert_eq!(inner.apply_request(&stop), None);
+        inner.apply_request(&restore_request(&db, "n1", "n2", &["/data"]));
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+            Completed,
+        ] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+            assert!(nodes_after_a_pass(&mut inner, &db).is_empty(), "{phase}");
+        }
+        let apply = RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(inner.state.apps[&db].clone()),
+        };
+        assert_eq!(inner.apply_request(&apply), None);
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+    }
+
+    /// The other way a restore ends: cancelled before it activates, it has
+    /// taken the replica nowhere, so the drain still holds it stopped.
+    #[test]
+    fn a_cancelled_restore_leaves_a_force_stopped_app_stopped() {
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        inner.apply_request(&restore_request(&db, "n1", "n2", &["/data"]));
+        let cancel = crate::moves::MoveChange::Cancel {
+            id: crate::moves::MoveId(1),
+            reason: "test".into(),
+            at_unix_ms: 3,
+        };
+        assert_eq!(
+            inner.apply_request(&RaftRequest::Move(Box::new(cancel))),
+            None
+        );
+        assert_eq!(stopped_ordinals(&inner, "n1"), [0]);
+        assert!(nodes_after_a_pass(&mut inner, &db).is_empty());
+    }
+
+    /// Follow-up to #3367: a cold move requested between the forced drain
+    /// and the pass that drops the placement. After that pass there's no
+    /// placement left to move.
+    #[test]
+    fn a_cold_move_of_a_force_stopped_replica_runs_while_the_drain_is_on() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        let reason = refusal(inner.apply_request(&move_request(&db, 0, "n1", "n2")));
+        assert!(reason.contains("nowhere"), "{reason}");
+
+        place(&mut inner, &db, "n1");
+        assert_eq!(inner.apply_request(&move_request(&db, 0, "n1", "n2")), None);
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+            assert_eq!(stopped_ordinals(&inner, "n1"), [0], "{phase}");
+        }
+        let activate = move_advance(1, 0, ActivationAuthorised);
+        assert_eq!(inner.apply_request(&activate), None);
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+        assert!(stopped_ordinals(&inner, "n1").is_empty());
+    }
+
+    /// Follow-up to #3367: the same for a failover, when the drained home
+    /// dies before the pass that drops its placement.
+    #[test]
+    fn a_failover_of_a_force_stopped_app_runs_while_the_drain_is_on() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "n1", true);
+        inner.apply_request(&standby_assign(&db, "n1", "n2"));
+        inner.apply_request(&standby_cut(&db, 1, "n2", 1));
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        assert_eq!(stopped_ordinals(&inner, "n1"), [0]);
+        let failover = crate::standby::failover::FailoverChange {
+            app: db.clone(),
+            ordinal: 0,
+            from: NodeId::new("n1"),
+            epoch: 0,
+            to: NodeId::new("n2"),
+            generation: 1,
+            cut: "g1-1".into(),
+            automatic: false,
+            requested_by: "alice".into(),
+            home_dead_for_ms: None,
+            home_heard_unix_ms: Some(15),
+            at_unix_ms: 30,
+        };
+        assert_eq!(
+            inner.apply_request(&RaftRequest::Failover(Box::new(failover))),
+            None
+        );
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+        assert!(stopped_ordinals(&inner, "n1").is_empty());
+    }
+
+    /// A move that's over says nothing about a later stop. `db` moved from
+    /// n1 to n2, came back to n1 with no move (n2 was decommissioned, say),
+    /// and then n1 was drained by force: its latest move still reads "left
+    /// n1", and the drain must hold it stopped all the same.
+    #[test]
+    fn a_forced_stop_after_an_old_move_off_the_node_holds() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        inner.apply_request(&move_request(&db, 0, "n1", "n2"));
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+            Completed,
+        ] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+        }
+        place(&mut inner, &db, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        inner.apply_request(&RaftRequest::Noop);
+        assert_eq!(stopped_ordinals(&inner, "n1"), [0]);
+        assert!(nodes_after_a_pass(&mut inner, &db).is_empty());
+        assert_eq!(
+            crate::cluster::drain::force_stopped_on(&inner.state, &db, &inner.state.apps[&db]),
+            ["n1"],
+            "its data is here, so it's owed a last snapshot"
+        );
     }
 
     #[test]

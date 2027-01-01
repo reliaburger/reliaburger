@@ -93,7 +93,8 @@ pub struct DrainRecord {
     pub force: bool,
     /// What a forced drain stopped instead of moving, written in the same
     /// entry that forced it. Each stays stopped until the node is
-    /// uncordoned.
+    /// uncordoned, or a restore, a move or a failover hands it to another
+    /// node ([`end_forced_stop`]).
     pub forced_stops: Vec<ForcedStop>,
     /// Whether it moves volume apps cold (`--move-volumes`, #657): each
     /// replica with a managed volume stops, its volume travels, and it
@@ -2090,6 +2091,26 @@ pub fn settle_forced_stops(desired: &mut crate::council::types::DesiredState) {
     }
 }
 
+/// End the stop a forced drain holds on `replica`, which has just been handed
+/// to another node by a move, a restore or a failover. Left on record, it
+/// would have the scheduler run one fewer and stop the replica there, until
+/// someone uncordoned the old node.
+///
+/// The council calls this in the entry that hands the replica over, not from
+/// [`settle_forced_stops`]. A move that's only asked for may still be
+/// cancelled, and the replica has to stay stopped until it's decided; and the
+/// list of moves can't say whether one came before the stop or after it.
+pub fn end_forced_stop(
+    desired: &mut crate::council::types::DesiredState,
+    replica: &crate::moves::Replica,
+) {
+    for record in desired.drains.values_mut() {
+        record
+            .forced_stops
+            .retain(|stop| stop.app != replica.app || stop.ordinal != replica.ordinal);
+    }
+}
+
 /// The stops in `record` that still hold a replica: not the ones a
 /// scale-down has retired since. A stop whose app is gone, or became a
 /// daemon set, is kept as recorded.
@@ -2119,11 +2140,10 @@ fn stops_still_held(
 /// the data in its managed volumes (#3367), sorted. Neither the app's
 /// placements nor its homes say so while it has a replica elsewhere.
 ///
-/// A node whose copy a later move or restore took over isn't one, although
-/// the drain's record still names it: its copy is an old one. A replica that
-/// left and came back without a move (its other home was decommissioned)
-/// looks the same unless the node is still a home of the app, so then the
-/// answer errs towards no.
+/// A node whose replica a move, a restore or a failover took over isn't one:
+/// its copy is an old one, and its stop ended with the handover
+/// ([`end_forced_stop`]). One still under way may yet take it: the row's
+/// `moving_copies` says so.
 pub fn force_stopped_on(
     desired: &crate::council::types::DesiredState,
     app: &AppId,
@@ -2132,25 +2152,16 @@ pub fn force_stopped_on(
     if !crate::cluster::orchestrate::has_managed_volume(spec) {
         return Vec::new();
     }
-    let homes = crate::cluster::orchestrate::volume_homes(desired, app, spec);
     let retired = &desired.security_state.crl.retired_nodes;
     let mut nodes: Vec<String> = desired
         .drains
         .iter()
         .filter(|(node, _)| !retired.contains_key(*node))
-        .filter(|(node, record)| {
+        .filter(|(_, record)| {
             record
                 .forced_stops
                 .iter()
-                .filter(|stop| &stop.app == app && stop.blocker.leaves_data())
-                .any(|stop| {
-                    let replica = crate::moves::Replica {
-                        app: app.clone(),
-                        ordinal: stop.ordinal,
-                    };
-                    homes.iter().any(|home| &home.0 == *node)
-                        || !crate::moves::handed_on_from(&desired.moves, &replica, node)
-                })
+                .any(|stop| &stop.app == app && stop.blocker.leaves_data())
         })
         .map(|(node, _)| node.clone())
         .collect();

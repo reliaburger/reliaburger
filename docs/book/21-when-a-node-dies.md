@@ -2775,10 +2775,46 @@ There's no `_ =>` arm, on purpose. Rust refuses a `match` that doesn't cover
 every variant, so whoever adds a third blocker can't build until they've said
 which kind it is. A wildcard would have answered for them.
 
-The drain's record has a blind spot of its own. It says what the drain did,
-and keeps saying it until the node is uncordoned, even if an operator has
+The drain's record had a blind spot of its own. It said what the drain did,
+and kept saying it until the node was uncordoned, even if an operator had
 restored the app onto another node meanwhile. The copy here is then an old
-one, so the leader leaves out a node that a later move took the replica from.
+one. At first we had the leader look through its list of moves, and leave out
+a node that the latest one took the replica from.
+
+Writing that down raised a worse question: what else reads that record? The
+scheduler does. It takes the stops away from the count the app asks for, so
+that nothing starts the app again on an empty volume. One replica wanted, one
+stopped, none to run. So restore the app onto another node while the drain is
+on, and the scheduler's next pass stops it there too. We wrote the test before
+believing it, for a restore, a cold move and a failover, and all three ended
+with the app on no node at all.
+
+The stop has to end when the replica is handed on, and the obvious way was to
+ask the list of moves again, after every entry the council applies. We tried
+that against the tests, and it was wrong twice. The list has a move from the
+moment it's asked for. The stop went with the request, so the app was free to
+start on an empty volume while its archive was still being fetched, and a
+restore that was cancelled left it that way. And an old move looks like a new
+one: an app that moved off a node last month, came back when its new home was
+decommissioned, and is now stopped by a drain has "left this node" as its
+latest move, so the drain couldn't hold it at all.
+
+So we end it in the one entry where the replica changes hands, next to the
+line that writes its new placement:
+
+```rust
+if let crate::moves::Applied::Activated { replica, target } = applied {
+    crate::cluster::drain::end_forced_stop(&mut self.state, &replica);
+    // ... place the replica on the target ...
+}
+```
+
+`if let` with a pattern on the left both tests and takes apart: the block runs
+only for the `Activated` variant, and `replica` and `target` are its fields.
+There's no moment at which the app is placed on the new node and still counted
+as stopped, as every council member applies an entry whole or not at all. And
+the leader no longer has to look at any moves to say which nodes hold a
+stopped replica. The record is now right by itself.
 
 One more order of events needed care. `relish drain --move-volumes` stops a
 replica to carry its data away, and the operator may lose patience and add
@@ -2821,6 +2857,13 @@ let error = match tokio::time::timeout(patience, &mut running).await {
 time is up. Passing `&mut running` lends it instead: a mutable reference to a
 `JoinHandle` is a future too, so `timeout` drops only the reference, and we
 still hold the handle to look at next time.
+
+The wait has one more trap in it. We wait up to a minute for a snapshot, and
+the apps of one pass wait their turn, so a forced drain that stops ten apps on
+a hanging disk held the node's reconciler for ten minutes. All ten are on the
+same disk, so the second minute tells us nothing the first didn't. The minute
+now belongs to the pass: each app's wait comes out of what's left, and once
+it's gone the remaining snapshots are started and looked at next time.
 
 After the fifth failure the node gives up and records an event, which
 `relish wtf` turns into a warning that names the node and what to run. The

@@ -928,6 +928,9 @@ Applying the app again, or uncordoning the node, puts it back on the schedule.
 
 If the snapshot fails (the disk is full, say), the node tries four more times,
 a minute apart, and stops trying if the app starts again or its home changes.
+One that takes longer than a minute counts as failed, but is left to finish; a
+node with several apps to snapshot waits a minute for all of them together, so
+a disk that hangs doesn't keep its other apps waiting.
 After the fifth failure it records a `stop` event, and `relish wtf` warns with
 `last-snapshot-failed` until the app is deployed there again or you've run
 `relish snapshot create`. Keep the volume until then: it holds the only copy
