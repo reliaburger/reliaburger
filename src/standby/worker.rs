@@ -209,12 +209,15 @@ impl CopySchedule {
     }
 
     /// Forget every app that `node` is no longer the standby of, or is at
-    /// another generation: its old asks say nothing of the next copy.
-    fn keep(&mut self, node: &str, orders: &[StandbyOrder]) {
+    /// another generation: its old asks say nothing of the next copy. An app
+    /// whose copy is still arriving (`copying`) keeps them until it has, so
+    /// an order missing from one poll can't lose that copy's first ask.
+    fn keep(&mut self, node: &str, orders: &[StandbyOrder], copying: &dyn Fn(&AppId) -> bool) {
         self.apps.retain(|app, asks| {
-            orders.iter().any(|order| {
-                &order.app == app && order.node.0 == node && order.generation == asks.generation
-            })
+            copying(app)
+                || orders.iter().any(|order| {
+                    &order.app == app && order.node.0 == node && order.generation == asks.generation
+                })
         });
     }
 
@@ -347,7 +350,9 @@ impl StandbyWorker {
             return;
         };
         self.reap().await;
-        self.schedule.keep(links.node_name, orders);
+        self.schedule.keep(links.node_name, orders, &|app| {
+            self.copies.contains_key(app)
+        });
         self.report(links, orders, leader_url, io_timeout).await;
         self.start_due(links, orders, &volumes_dir);
         if self.pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
@@ -1182,9 +1187,9 @@ mod tests {
         for orders in [vec![], vec![next], vec![order("a", "b", None)]] {
             let mut schedule = CopySchedule::default();
             schedule.ask(&app, 1, asked(start, 0));
-            schedule.keep("b", std::slice::from_ref(&current));
+            schedule.keep("b", std::slice::from_ref(&current), &|_| false);
             assert!(schedule.apps.contains_key(&app));
-            schedule.keep("b", &orders);
+            schedule.keep("b", &orders, &|_| false);
             schedule.ask(&app, 2, asked(start, 500));
             schedule.answered(&app, "g2-1");
             assert_eq!(schedule.received(&app, "g2-1"), Some(1_500_000));
@@ -1409,6 +1414,75 @@ mod tests {
             "the sweep ran and started the copy's grace: {:?}",
             worker.orphaned_since
         );
+        agent.abort();
+    }
+
+    /// Review of #3385: an order missing from one poll doesn't make the node
+    /// forget when it asked for the copy it's still receiving, so a home with
+    /// a fast clock can't get its own stamp reported that way.
+    #[tokio::test]
+    async fn a_copy_in_flight_keeps_its_ask_while_its_order_is_away() {
+        let volumes = tempfile::tempdir().unwrap();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(4);
+        let answer = volumes.path().to_path_buf();
+        let agent = tokio::spawn(async move {
+            while let Some(command) = cmd_rx.recv().await {
+                if let crate::bun::agent::AgentCommand::VolumesDir { response } = command {
+                    let _ = response.send(answer.clone());
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let (_directory_tx, directory) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+        let links = VolumeLinks {
+            cmd_tx: &cmd_tx,
+            cluster_http: &http,
+            service_token: &None,
+            directory: &directory,
+            node_name: "b",
+            policy: Default::default(),
+        };
+        let app = AppId::new("db", "default");
+        let asked = Asked::now();
+        let mut worker = StandbyWorker {
+            had_orders: true,
+            ..Default::default()
+        };
+        worker.schedule.ask(&app, 1, asked);
+        let (finish, finished) = tokio::sync::oneshot::channel::<HeldReceipt>();
+        worker.copies.insert(
+            app.clone(),
+            tokio::spawn(async move { Ok(finished.await.unwrap()) }),
+        );
+        for orders in [vec![], vec![order("b", "a", None)]] {
+            worker
+                .pass(
+                    &links,
+                    &orders,
+                    &StandbyStanding::default(),
+                    "http://127.0.0.1:9",
+                    Duration::from_secs(1),
+                )
+                .await;
+        }
+        finish
+            .send(HeldReceipt {
+                schema: RECEIPT_SCHEMA,
+                name: "g1-1".into(),
+                generation: 1,
+                sequence: 1,
+                taken_at_unix_ms: asked.unix_ms + 600_000,
+                epoch: 0,
+                home: "a".into(),
+                volumes: Vec::new(),
+            })
+            .unwrap();
+        while !worker.copies[&app].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        worker.reap().await;
+        assert_eq!(worker.unreported[&app].1.taken_at_unix_ms, asked.unix_ms);
         agent.abort();
     }
 
