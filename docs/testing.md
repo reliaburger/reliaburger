@@ -1215,14 +1215,15 @@ It takes a few seconds.
 
 `every_route_refuses_every_wrong_caller_and_changes_nothing` walks
 `ROUTE_MATRIX` in `src/bun/authz.rs`. For each row it builds one request, with
-the body the row's own caller would send, and sends it as thirteen callers who
+the body the row's own caller would send, and sends it as fourteen callers who
 must not get their way:
 
 | Caller | What it presents | What must happen |
 |---|---|---|
 | `NoToken`, `Nonsense`, `NeverIssued` | nothing, a bearer that isn't a token, a token nobody issued | 401 on every row that isn't public |
 | `Expired`, `Revoked`, `RotatedOut` | an Admin token past its expiry, one revoked through the API, and a rotated token's old secret after its grace period | 401 |
-| `OtherNamespace` | an Admin token scoped to another namespace | 403 on every row that changes something (404 where a proposal is hidden from it); an answer on a read |
+| `OtherNamespace` | an Admin token scoped to another namespace | 403 on every row that changes something (404 where a proposal is hidden from it); on a read, what `SCOPED_READS` says |
+| `WorkloadScoped` | a read-only token scoped to one app in another namespace, as a workload's own identity token is | 403 on every row above `AnyToken`; on a read, what `SCOPED_READS` says |
 | `TooLowRole` | a Deployer's token on a row that needs an Admin | 403 |
 | `ReadOnly` | a read-only token | 403 on every row above `AnyToken` |
 | `Agent` | an agent's token granted Deployer | 403 on every row that changes something, except the ones it proposes and takes leases through |
@@ -1236,6 +1237,13 @@ middleware. Only the TLS certificate is attached by a test layer, because an
 in-process router has no handshake; it goes in the same request extension the
 connection layer uses.
 
+A status isn't enough. A 403 can come from a later check, such as an object
+that isn't there, and say nothing about who may call the row. So a refusal's
+text has to be the access check's own: one of `TOKEN_REFUSALS` for a 401, one
+of `ACCESS_REFUSALS` for a 403. And where the row's own caller stops at the
+same status a wrong caller was refused with, the two answers must differ. The
+test prints those rows.
+
 Before and after every call the test takes a snapshot and compares the two:
 
 - the council's whole `DesiredState`, serialised, which holds the apps, the
@@ -1248,16 +1256,52 @@ Before and after every call the test takes a snapshot and compares the two:
 - how many commands that act (anything not in `only_reads`) the API sent the
   agent.
 
-A refusal that changed any of them fails, and so does a read. It doesn't
-compare the audit log and the event ring (a refusal is recorded there on
-purpose), token last-use times, browser sessions, the log store or the
-metrics, which the harness can't reach or doesn't run.
+A refusal that changed any of them fails, and so does a read.
 
 Then the row's own caller sends the same request to a second cluster that
 starts the same. It must get past the access checks, and succeed unless
 `CONTROL_STOPS` says why it can't here: the object isn't there, or the
 subsystem isn't running in the harness. That's what shows the request was one
 worth refusing.
+
+### What a scoped token reads
+
+A read that answers a scoped token mustn't show it another tenant's things.
+Everything the harness seeds in `default` carries the string
+`p9-default-marker` somewhere: an app's name, image and environment, a
+proposal's reason, a fault's reason, a task array's name. `SCOPED_READS` has
+one entry for every row any token may read, saying what a token scoped
+elsewhere gets:
+
+- `Refuses`: a 403, with an access check's text.
+- `Filters`: an answer that must not carry the marker.
+- `NotTenantData(reason)`: the row shows every caller the same, and the
+  answer must not carry the marker either. A reason that starts "not seeded"
+  is an admission: the row could show a tenant's things, and the harness has
+  none of that kind, so the check is idle there. Seeding it is the way to
+  turn one of those into `Filters`.
+
+Both scoped callers are held to it. A row with no entry fails, which is how a
+new read is made to choose.
+
+### What it doesn't show
+
+- **Not compared:** the audit log and the event ring (a refusal is recorded
+  there on purpose), files on disk, the log store and its export checkpoint,
+  metrics, token last-use times, browser sessions, and the build, task-array
+  and local test-lease state a node keeps in memory.
+- **One node.** Nothing is forwarded to a leader or relayed to a peer, so a
+  follower that passes a call on with its own service identity isn't
+  exercised. Nor is a node fault's path past its safety check, which needs a
+  gossip membership this harness doesn't have.
+- **A token that expires while its request is in flight.** The token is
+  checked once, on the way in.
+- **The dashboard's decision forms** (`BROWSER_FORMS`). They need a browser
+  session, so every bearer gets the same refusal page. `proposal_tests`
+  covers them.
+- **The rows under "not seeded"**, as above, and the rows whose own caller
+  can't succeed here (`CONTROL_STOPS`): for those the request is shown to
+  pass the access checks, not to work.
 
 ### Reading its numbers
 
@@ -1269,47 +1313,66 @@ cargo nextest run --lib -E 'test(refusal_tests)' --success-output immediate
 ```
 
 - `routes` is the number of rows in the matrix, and `caller kinds` the
-  thirteen above.
+  fourteen above.
 - `combinations run` counts the calls made, with one line per caller.
 - `a refusal with an exact status` counts the calls that had to be a 401, a
   403 or a hidden 404.
 - `a read the caller may make` counts the calls a read-only or scoped token
-  is entitled to. The test only checks they changed nothing.
+  gets an answer to. The test checks they changed nothing, and for a scoped
+  token that the answer carries no marker.
 - `an agent proposing or taking a lease` counts the agent's calls on the rows
   in `AGENT_MAY_CALL`, where only the proposals and agent leases may change.
 - `status not asserted (exceptions)` counts the calls an entry of
   `EXCEPTIONS` covered, by reason. Those four lines add up to
   `combinations run`.
-- `combinations not called (exceptions)` counts the `SeeTheMaintainer`
-  entries.
 - `combinations that don't exist` counts the pairs the matrix rules out, such
-  as a lower role on a row any token may read. Run, not called and don't
-  exist add up to routes times caller kinds.
+  as a lower role on a row any token may read. With `combinations run` it
+  adds up to routes times caller kinds.
+- `answered reads by a scoped token checked` counts the marker checks, with
+  the rows where an unscoped reader does see the marker, which is what shows
+  the check has something to find, and the `SCOPED_READS` entries of each
+  kind.
+- `rows whose own caller stops at a wrong caller's status` lists the rows
+  where the two answers had to be compared.
 - `public rows called by a stranger` counts `PUBLIC_ROWS`.
 - `rows whose own caller succeeds with the same request` is the control, with
   one line per reason for the rest.
 
 ### The tables, and adding a route
 
-A new row in `ROUTE_MATRIX` is called by every caller with no change here.
-What you may have to add:
+A new row in `ROUTE_MATRIX` is called by every caller with no change here,
+and the test fails until the row has what it needs:
 
-- **A body.** If the handler parses one before it asks who's calling, add the
-  row to `body_for`, or a wrong caller gets a 400 or a 422 where the test
-  wants a 403.
+- **A body.** If the handler parses one before it asks who's calling, a
+  wrong caller gets a 400, a 415 or a 422 where the test wants a 403, and the
+  row's own caller fails with "the request is wrong". Add the row to
+  `body_for`.
 - **A line in `CONTROL_STOPS`** if the row's own caller can't succeed in the
   harness. The test prints the line to paste, with the status it saw; pick
   the reason. A row that starts succeeding fails until its line goes.
+- **An entry in `SCOPED_READS`** for a row any token may read.
 - **A line in `PUBLIC_ROWS`** for a public row: an open read, or the status it
   answers a stranger who lacks the row's own credential.
+- **A new text in `ACCESS_REFUSALS`** if the row's access check words its
+  refusal a new way.
 - **`AGENT_MAY_CALL`** only if an agent's token is meant to use the row.
-- **`EXCEPTIONS`** as the last resort, when a combination's status can't be
-  asserted. Each entry names the row, the caller and the reason. The call is
-  still made and the cluster still compared, except for `SeeTheMaintainer`.
+- **`EXCEPTIONS`** as the last resort, when a combination can't be asserted.
+  Each entry names the row, the caller and the reason. The call is still made
+  and the cluster still compared.
 
 Every table is checked against the matrix: an entry for a row that no longer
-exists fails, and so does an exception that is never used or that turns out
-to be refused after all.
+exists fails, and so does an exception that is never used, or one whose call
+turns out to be refused by an access check, or answered without the marker,
+after all.
+
+### Faults
+
+`a_token_for_another_namespace_cannot_clear_or_see_a_fault` injects a real
+workload fault on an app in `default` and has the Admin token scoped
+elsewhere try to clear it by id, by service, with every fault, and by an id
+no fault has, then list the faults. The fault must still be listed after each.
+It also sends node faults as the callers who may not inject one, on a cluster
+whose test policy allows them and on one whose policy doesn't.
 
 ### The proposals
 
@@ -1328,11 +1391,12 @@ finer rules and the audit records.
 
 Take one access check out and run it. With the `authorize_cluster_admin`
 call removed from `node_cordon_handler`, the test fails naming
-`POST /v1/nodes/{node}/cordon` for the four callers that check had been
-stopping (the other namespace's Admin, the Deployer, the read-only token and
-the agent), each with the 200 it got and `council.cordons` among what
-changed. That's the bug [#3414](https://github.com/reliaburger/reliaburger/issues/3414)
-plants for this promise.
+`POST /v1/nodes/{node}/cordon` for every caller that check had been stopping
+(the other namespace's Admin, the Deployer, the read-only tokens and the
+agent), each with the 200 it got and `council.cordons` among what changed.
+That's the bug [#3414](https://github.com/reliaburger/reliaburger/issues/3414)
+plants for this promise. Scope the other namespace's token to `default`
+instead, and the marker check fails on every row that filters.
 
 Promise 13, one team's secrets staying with that team, is the other half of
 [#3420](https://github.com/reliaburger/reliaburger/issues/3420) and isn't

@@ -48,6 +48,16 @@ use crate::sesame::types::{ApiRole, ApiToken, TokenKind, TokenScope};
 const NAMESPACE: &str = "default";
 const OTHER_NAMESPACE: &str = "elsewhere";
 
+/// A string every seeded thing in `default` carries somewhere: an app's
+/// name, image and environment, a proposal's reason, a fault's reason, a
+/// task array's name. It can't turn up in an answer by accident, so an
+/// answer to another namespace's token that contains it has shown that
+/// token something of `default`'s.
+const MARKER: &str = "p9-default-marker";
+/// The app in `default` named after the marker, and the one the seeded
+/// fault is on.
+const MARKER_APP: &str = "p9-default-marker-app";
+
 /// Header the test's outermost layer reads to attach a TLS client
 /// certificate to a request, as the connection layer does after a
 /// handshake (`sesame::connection`). Tokens are never injected: they go in
@@ -73,6 +83,9 @@ enum CallerKind {
     RotatedOut,
     /// An admin token scoped to another namespace.
     OtherNamespace,
+    /// A read-only token scoped to one app in another namespace, which is
+    /// what a workload's own identity token is.
+    WorkloadScoped,
     /// A deployer's token, on the rows that need an admin.
     TooLowRole,
     /// A read-only token.
@@ -88,7 +101,7 @@ enum CallerKind {
 }
 
 impl CallerKind {
-    const ALL: [CallerKind; 13] = [
+    const ALL: [CallerKind; 14] = [
         CallerKind::NoToken,
         CallerKind::Nonsense,
         CallerKind::NeverIssued,
@@ -96,6 +109,7 @@ impl CallerKind {
         CallerKind::Revoked,
         CallerKind::RotatedOut,
         CallerKind::OtherNamespace,
+        CallerKind::WorkloadScoped,
         CallerKind::TooLowRole,
         CallerKind::ReadOnly,
         CallerKind::Agent,
@@ -169,7 +183,11 @@ fn expectation(route: &Route, kind: CallerKind) -> Expectation {
             Refused(StatusCode::NOT_FOUND)
         }
         OtherNamespace if changes || node_only => forbidden,
-        OtherNamespace => Answers,
+        WorkloadScoped if changes || node_only => forbidden,
+        OtherNamespace | WorkloadScoped => match scoped_read(route) {
+            Some(Scoped::Refuses) => forbidden,
+            _ => Answers,
+        },
         TooLowRole if route.principal == RoutePrincipal::Admin => forbidden,
         TooLowRole => NotApplicable("no role sits between read-only and this row's"),
         ReadOnly if changes || node_only => forbidden,
@@ -181,6 +199,289 @@ fn expectation(route: &Route, kind: CallerKind) -> Expectation {
         UserTokenOnNodeRoute => NotApplicable("not a node's row"),
         ForeignCluster => unreachable!("answered above"),
     }
+}
+
+/// What a row any token may read does for a token scoped somewhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scoped {
+    /// It refuses a scoped token outright, with a 403.
+    Refuses,
+    /// It answers with the caller's own things only: the answer must not
+    /// carry [`MARKER`].
+    Filters,
+    /// It answers everyone the same, because what it shows belongs to no
+    /// tenant, for the reason given. The answer must not carry [`MARKER`]
+    /// either. A reason that starts "not seeded" means the row could show a
+    /// tenant's things and the harness has none of that kind, so the check
+    /// is idle there.
+    NotTenantData(&'static str),
+}
+
+/// Every row any token may read, with what a scoped token gets from it. A
+/// row with no entry fails the test, and so does an entry for a row the
+/// matrix doesn't have as `AnyToken`.
+const SCOPED_READS: &[(Method, &str, Scoped)] = &[
+    (Method::Get, "/", Scoped::Filters),
+    (Method::Get, "/ui/app/{app}/{namespace}", Scoped::Refuses),
+    (
+        Method::Get,
+        "/ui/node/{name}",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/ui/gitops", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/ui/fragment/apps", Scoped::Filters),
+    (Method::Get, "/ui/fragment/batches", Scoped::Filters),
+    (
+        Method::Get,
+        "/ui/fragment/nodes",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+    (Method::Get, "/ui/fragment/summary", Scoped::Filters),
+    (
+        Method::Get,
+        "/ui/fragment/alerts",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/ui/fragment/app/{app}/{namespace}/instances",
+        Scoped::Refuses,
+    ),
+    (
+        Method::Get,
+        "/ui/app/{app}/{namespace}/env",
+        Scoped::Refuses,
+    ),
+    (Method::Get, "/ui/proposals", Scoped::Filters),
+    (Method::Get, "/ui/proposal/{id}", Scoped::Filters),
+    (Method::Get, "/v1/status", Scoped::Filters),
+    (Method::Get, "/v1/apps", Scoped::Filters),
+    (
+        Method::Get,
+        "/v1/apps/{app}/{namespace}/spec",
+        Scoped::Refuses,
+    ),
+    (
+        Method::Get,
+        "/v1/readiness",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+    (Method::Get, "/v1/jobs", Scoped::Filters),
+    (Method::Get, "/v1/jobs/definitions", Scoped::Filters),
+    (Method::Get, "/v1/events", Scoped::Filters),
+    (Method::Get, "/v1/ws/events", Scoped::Refuses),
+    (
+        Method::Get,
+        "/v1/ws/logs/{app}/{namespace}",
+        Scoped::Refuses,
+    ),
+    (Method::Get, "/v1/status/{app}/{namespace}", Scoped::Refuses),
+    (Method::Get, "/v1/top", Scoped::Filters),
+    (Method::Get, "/v1/logs/{app}/{namespace}", Scoped::Refuses),
+    (
+        Method::Get,
+        "/v1/logs/entries/{app}/{namespace}",
+        Scoped::Refuses,
+    ),
+    (
+        Method::Get,
+        "/v1/logs/query/{app}/{namespace}",
+        Scoped::Refuses,
+    ),
+    (
+        Method::Get,
+        "/v1/capabilities",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/capabilities/cluster",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/diagnostics",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/diagnostics/apps", Scoped::Filters),
+    (Method::Get, "/v1/diagnostics/rollouts", Scoped::Filters),
+    (Method::Post, "/v1/path", Scoped::Refuses),
+    (Method::Get, "/v1/test/leases/{id}", Scoped::Filters),
+    (
+        Method::Get,
+        "/v1/cluster/nodes",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+    (Method::Get, "/v1/cluster/summary", Scoped::Filters),
+    (Method::Get, "/v1/cluster/summary/node", Scoped::Refuses),
+    (Method::Get, "/v1/cluster/summary/leader", Scoped::Refuses),
+    (Method::Get, "/v1/cluster/capacity", Scoped::Refuses),
+    (
+        Method::Get,
+        "/v1/nodes/{node}/relay/{*path}",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Post,
+        "/v1/nodes/{node}/relay/{*path}",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/cluster/council",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+    (
+        Method::Get,
+        "/v1/upgrade/status",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/upgrade/cluster",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/os/boot-logs",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+    (
+        Method::Get,
+        "/v1/os/settings",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+    (
+        Method::Get,
+        "/v1/os/rollout",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/acme", Scoped::NotTenantData(NOT_SEEDED)),
+    (
+        Method::Get,
+        "/v1/addresses",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/resilience", Scoped::Refuses),
+    (Method::Get, "/v1/moves", Scoped::NotTenantData(NOT_SEEDED)),
+    (
+        Method::Get,
+        "/v1/rehearsals",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/gitops", Scoped::NotTenantData(NOT_SEEDED)),
+    (
+        Method::Get,
+        "/v1/policies",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+    (
+        Method::Get,
+        "/v1/policies/audit",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/leases", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/proposals", Scoped::Filters),
+    (Method::Get, "/v1/proposals/{id}", Scoped::Filters),
+    (
+        Method::Get,
+        "/v1/chaos/status",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/snapshots/{namespace}/{app}",
+        Scoped::Refuses,
+    ),
+    (
+        Method::Get,
+        "/v1/volumes",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/fault", Scoped::Filters),
+    (
+        Method::Get,
+        "/v1/fault/attempts",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/resolve",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/resolve/{name}",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/routes", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/metrics", Scoped::Refuses),
+    (Method::Get, "/v1/metrics/summary", Scoped::Refuses),
+    (Method::Get, "/v1/metrics/keys", Scoped::Refuses),
+    (Method::Get, "/v1/metrics/rollup", Scoped::Refuses),
+    (Method::Get, "/v1/metrics/rollup/owned", Scoped::Refuses),
+    (Method::Get, "/v1/metrics/rollup/reporters", Scoped::Refuses),
+    (Method::Get, "/v1/metrics/cluster", Scoped::Refuses),
+    (
+        Method::Get,
+        "/v1/metrics/app/{app}/{namespace}",
+        Scoped::Refuses,
+    ),
+    (
+        Method::Get,
+        "/v1/metrics/app/{app}/{namespace}/chart",
+        Scoped::Refuses,
+    ),
+    (Method::Get, "/v1/alerts", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/logs/sql", Scoped::Refuses),
+    (
+        Method::Get,
+        "/v1/deploys/active",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (Method::Get, "/v1/deploys/operations", Scoped::Filters),
+    (Method::Get, "/v1/deploys/history/{app}", Scoped::Refuses),
+    (Method::Get, "/v1/nodes/{node}/drain", Scoped::Refuses),
+    (Method::Get, "/v1/images", Scoped::NotTenantData(NOT_SEEDED)),
+    (Method::Get, "/v1/batch/{id}", Scoped::Refuses),
+    (Method::Get, "/v1/batch/summaries", Scoped::Filters),
+    (Method::Get, "/v1/batch/{id}/results", Scoped::Refuses),
+    (
+        Method::Get,
+        "/v1/batch/{id}/tasks/{index}/logs",
+        Scoped::Refuses,
+    ),
+    (
+        Method::Get,
+        "/v1/build/{id}",
+        Scoped::NotTenantData(NOT_SEEDED),
+    ),
+    (
+        Method::Get,
+        "/v1/secret/public-key",
+        Scoped::NotTenantData(CLUSTER_FACTS),
+    ),
+];
+
+const CLUSTER_FACTS: &str = "the cluster's own facts, which belong to no tenant";
+const NOT_SEEDED: &str =
+    "not seeded: the harness holds nothing of a tenant's that this row would show";
+
+/// The dashboard's decision forms. They act as an API token pasted into a
+/// form that a browser session shows, so every caller with only a bearer
+/// token, the row's own included, gets the same refusal page. What they
+/// refuse is tested in `proposal_tests`, with a session.
+const BROWSER_FORMS: &[(Method, &str)] = &[
+    (Method::Post, "/ui/proposal/{id}/approve"),
+    (Method::Post, "/ui/proposal/{id}/reject"),
+    (Method::Post, "/ui/proposal/{id}/undo"),
+];
+
+fn scoped_read(route: &Route) -> Option<Scoped> {
+    SCOPED_READS
+        .iter()
+        .find(|(method, path, _)| *method == route.method && *path == route.path)
+        .map(|(_, _, scoped)| *scoped)
 }
 
 /// Why a combination's status isn't asserted. The call is still made, and
@@ -196,7 +497,6 @@ enum ExceptionReason {
     /// The object the row acts on can't be made in this harness, so every
     /// caller with the role gets the same 404, whatever its scope.
     NoSuchObject,
-    /// Not called at all.
     SeeTheMaintainer,
 }
 
@@ -230,8 +530,8 @@ const EXCEPTIONS: &[(Method, &str, Option<CallerKind>, ExceptionReason)] = &[
         ExceptionReason::SeeTheMaintainer,
     ),
     (
-        Method::Delete,
-        "/v1/fault/{id}",
+        Method::Post,
+        "/v1/test/leases/{id}/renew",
         Some(CallerKind::OtherNamespace),
         ExceptionReason::SeeTheMaintainer,
     ),
@@ -244,7 +544,32 @@ struct Seeded {
     proposal: String,
     batch: String,
     test_lease: String,
+    fault: String,
 }
+
+/// What a 401 from the auth middleware says. A refusal with anything else
+/// in it came from somewhere other than the token check.
+const TOKEN_REFUSALS: &[&str] = &[
+    "missing authorization header",
+    "invalid token",
+    "token expired",
+    "token rotated",
+];
+
+/// What a 403 from an access check says: a role, a scope, a `[permission]`
+/// block, a node's identity or a certificate. A 403 with anything else in
+/// it may be a later check answering, such as an object that isn't there,
+/// and proves nothing about who may call the row.
+const ACCESS_REFUSALS: &[&str] = &[
+    "insufficient permissions",
+    "an agent token can't",
+    "internal endpoint: cluster node identity required",
+    "token scope does not allow",
+    "requires cluster-wide authority",
+    "the internal service principal may not",
+    "client certificate is no longer trusted",
+    "does not grant",
+];
 
 /// One concrete request for a matrix row.
 struct Call {
@@ -441,7 +766,9 @@ fn body_for(route: &Route) -> Option<(String, Option<&'static str>)> {
 /// The request for `route`: every path parameter filled in, a query
 /// where the row needs one, and the body its own caller would send.
 fn call_for(route: &Route, seeded: &Seeded) -> Call {
-    let id = if route.path.contains("/proposal") {
+    let id = if route.path == "/v1/fault/{id}" {
+        seeded.fault.as_str()
+    } else if route.path.contains("/proposal") {
         seeded.proposal.as_str()
     } else if route.path.starts_with("/v1/test/leases/") {
         seeded.test_lease.as_str()
@@ -641,6 +968,31 @@ fn scoped(namespace: &str) -> TokenScope {
 
 impl Cluster {
     async fn start(tag: &str) -> Self {
+        Self::start_with(tag, capabilities(), false).await
+    }
+
+    /// [`Cluster::start`] with another test policy, and, with `members`,
+    /// a gossip membership of the one node, which a node fault's safety
+    /// check asks for.
+    async fn start_with(
+        tag: &str,
+        policy: crate::bun::capabilities::StaticCapabilities,
+        members: bool,
+    ) -> Self {
+        let seed_tests = !members && {
+            use crate::testkit::safety::OperationPermission;
+            let allowed = &policy.test_policy.allowed_operations;
+            allowed.contains(&OperationPermission::ProvisionIsolatedWorkloads)
+                && allowed.contains(&OperationPermission::InjectWorkloadFaults)
+        };
+        let membership = members.then(|| {
+            Arc::new(RwLock::new(vec![NodeMembershipInfo {
+                node_id: crate::meat::NodeId::new("node-1"),
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+                api_advertised: true,
+                jobs: None,
+            }]))
+        });
         let (council, _log, init) = super::tests::seeded_council_with_init(tag).await;
         let foreign = crate::sesame::init::initialize_cluster("elsewhere", "node-1").unwrap();
         let service_token =
@@ -648,9 +1000,12 @@ impl Cluster {
         let foreign_service_token =
             crate::sesame::token::derive_service_token(&foreign.master_secret).unwrap();
 
-        for app in ["api", "web", "spare"] {
-            let spec: crate::config::app::AppSpec =
-                toml::from_str(&format!("image = \"{app}:1\"\nreplicas = 1")).unwrap();
+        for app in ["api", "web", "spare", MARKER_APP] {
+            let spec: crate::config::app::AppSpec = toml::from_str(&format!(
+                "image = \"{MARKER}-image-{app}:1\"\nreplicas = 1\n\
+                 env = {{ P9 = \"{MARKER}-env\" }}"
+            ))
+            .unwrap();
             council
                 .write(crate::council::RaftRequest::AppSpec {
                     app_id: crate::meat::AppId::new(app, NAMESPACE),
@@ -669,6 +1024,14 @@ impl Cluster {
         let deployer = mint("p9-deployer", ApiRole::Deployer, TokenScope::default());
         let reader = mint("p9-reader", ApiRole::ReadOnly, TokenScope::default());
         let elsewhere = mint("p9-elsewhere", ApiRole::Admin, scoped(OTHER_NAMESPACE));
+        let workload = mint(
+            "p9-workload",
+            ApiRole::ReadOnly,
+            TokenScope {
+                apps: Some(vec!["tenant".to_string()]),
+                namespaces: Some(vec![OTHER_NAMESPACE.to_string()]),
+            },
+        );
         let mut agent = mint("p9-agent", ApiRole::Deployer, TokenScope::default());
         agent.token.kind = TokenKind::Agent;
         let mut expired = mint("p9-expired", ApiRole::Admin, TokenScope::default());
@@ -699,6 +1062,7 @@ impl Cluster {
             deployer.token.clone(),
             reader.token.clone(),
             elsewhere.token.clone(),
+            workload.token.clone(),
             agent.token.clone(),
             expired.token.clone(),
             revoked.token.clone(),
@@ -727,10 +1091,13 @@ impl Cluster {
             stop.clone(),
         );
         tokio::spawn(async move { bun.run().await });
-        let config = crate::config::Config::parse(
-            "[app.api]\nimage = \"api:1\"\n\n[app.web]\nimage = \"web:1\"\n\n\
-             [app.spare]\nimage = \"spare:1\"\n",
-        )
+        let config = crate::config::Config::parse(&format!(
+            "[app.api]\nimage = \"{MARKER}-image-api:1\"\n\n\
+             [app.web]\nimage = \"{MARKER}-image-web:1\"\n\n\
+             [app.spare]\nimage = \"{MARKER}-image-spare:1\"\n\n\
+             [app.{MARKER_APP}]\nimage = \"{MARKER}-image:1\"\n\
+             env = {{ P9 = \"{MARKER}-env\" }}\n"
+        ))
         .unwrap();
         let (events, mut progress) = mpsc::channel(64);
         agent_tx
@@ -774,7 +1141,7 @@ impl Cluster {
             Some(Arc::clone(&tokens)),
             Some(service_token.clone()),
             None,
-            None,
+            membership,
             None,
             None,
             9117,
@@ -789,7 +1156,7 @@ impl Cluster {
             "http",
             256 * 1024 * 1024,
             false,
-            capabilities(),
+            policy,
             crate::bun::readiness::ReadinessTracker::new(),
             None,
             None,
@@ -845,6 +1212,10 @@ impl Cluster {
                 Credential::bearer(&elsewhere.plaintext),
             ),
             (
+                CallerKind::WorkloadScoped,
+                Credential::bearer(&workload.plaintext),
+            ),
+            (
                 CallerKind::TooLowRole,
                 Credential::bearer(&deployer.plaintext),
             ),
@@ -874,6 +1245,7 @@ impl Cluster {
                 proposal: "7".to_string(),
                 batch: "7".to_string(),
                 test_lease: "7".to_string(),
+                fault: "7".to_string(),
             },
             _logs: logs,
             address,
@@ -919,7 +1291,7 @@ impl Cluster {
                     &author,
                     serde_json::json!({
                         "kind": "scale", "namespace": NAMESPACE, "app": "web", "replicas": 3,
-                        "reason": "seeded for promise 9",
+                        "reason": "p9-default-marker-reason",
                     }),
                     "id",
                 )
@@ -929,23 +1301,70 @@ impl Cluster {
                     "/v1/batch/array",
                     &deployer,
                     serde_json::json!({
-                        "name": "seeded", "namespace": NAMESPACE,
+                        "name": "p9-default-marker-batch", "namespace": NAMESPACE,
                         "template": {"image": "report:latest", "command": ["true"]},
                         "spec": {"count": 1},
                     }),
                     "batch_id",
                 )
                 .await,
-            test_lease: cluster
-                .seed(
-                    "/v1/test/leases",
-                    &deployer,
-                    serde_json::json!({"ttl_seconds": 60}),
-                    "lease_id",
-                )
-                .await,
+            test_lease: "7".to_string(),
+            fault: "7".to_string(),
         };
+        // A cluster whose policy has the test operations off, or one with
+        // a membership whose members advertise no policy, can't seed these.
+        if !seed_tests {
+            return cluster;
+        }
+        cluster.seeded.test_lease = cluster
+            .seed(
+                "/v1/test/leases",
+                &deployer,
+                serde_json::json!({"ttl_seconds": 60}),
+                "lease_id",
+            )
+            .await;
+        // A real workload fault on the marker app, for the rows that clear
+        // one by id.
+        let (status, body) = cluster
+            .post(
+                "/v1/fault",
+                &cluster.deployer,
+                serde_json::json!({
+                    "fault_type": {"type": "DnsNxdomain"}, "target_service": MARKER_APP,
+                    "namespace": NAMESPACE, "duration": {"secs": 600, "nanos": 0},
+                    "injected_by": "", "reason": "p9-default-marker-fault",
+                    "acknowledged": true,
+                }),
+            )
+            .await;
+        assert!(status.is_success(), "seeding a fault: {status} {body}");
+        let listed = cluster.faults().await;
+        assert_eq!(listed.len(), 1, "one seeded fault: {listed:?}");
+        cluster.seeded.fault = listed[0].to_string();
         cluster
+    }
+
+    /// The ids of the faults an unscoped reader is shown.
+    async fn faults(&self) -> Vec<u64> {
+        let (status, body) = self
+            .send(
+                &Call {
+                    method: reqwest::Method::GET,
+                    path: "/v1/fault".to_string(),
+                    body: String::new(),
+                    content_type: None,
+                    websocket: false,
+                },
+                &Credential::bearer(&self.reader),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let faults: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        faults
+            .iter()
+            .filter_map(|fault| fault["id"].as_u64())
+            .collect()
     }
 
     /// Make an object through the API as its own caller, and return the id
@@ -1059,6 +1478,22 @@ impl Cluster {
     ) -> String {
         let mut created = create_token(name, role, TokenScope::default(), expires_at).unwrap();
         created.token.kind = kind;
+        self.council
+            .write(crate::council::RaftRequest::CreateApiToken(
+                created.token.clone(),
+            ))
+            .await
+            .unwrap();
+        self.tokens.write().await.push(created.token);
+        created.plaintext
+    }
+
+    /// Mint a Deployer token that `edit` has changed: its kind, its scope,
+    /// a grant.
+    async fn mint_with(&self, name: &str, edit: impl FnOnce(&mut ApiToken)) -> String {
+        let mut created =
+            create_token(name, ApiRole::Deployer, TokenScope::default(), None).unwrap();
+        edit(&mut created.token);
         self.council
             .write(crate::council::RaftRequest::CreateApiToken(
                 created.token.clone(),
@@ -1674,10 +2109,16 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
     let mut refused = 0usize;
     let mut answered = 0usize;
     let mut proposed = 0usize;
-    let mut not_called = 0usize;
     let mut not_applicable = 0usize;
     let mut excepted: BTreeMap<ExceptionReason, usize> = BTreeMap::new();
     let mut used_exceptions = vec![false; EXCEPTIONS.len()];
+    // What a scoped token's reads carried, and the refusals to compare
+    // with what the row's own caller is told.
+    let mut scoped_reads = 0usize;
+    let mut reader_sees_marker: Vec<String> = Vec::new();
+    let mut observed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut strange: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut refusals: BTreeMap<(String, u16), Vec<String>> = BTreeMap::new();
 
     // Two looks at an idle cluster agree, or every comparison below is
     // noise.
@@ -1735,13 +2176,6 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
                         }
                     }
             });
-            if let Some(index) = exception
-                && EXCEPTIONS[index].3 == ExceptionReason::SeeTheMaintainer
-            {
-                used_exceptions[index] = true;
-                not_called += 1;
-                continue;
-            }
             let (status, body) = cluster.send(&call, &cluster.credentials[&kind]).await;
             let after = cluster.snapshot().await;
             *ran.entry(kind).or_default() += 1;
@@ -1760,8 +2194,17 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
             if let Some(index) = exception {
                 used_exceptions[index] = true;
                 *excepted.entry(EXCEPTIONS[index].3).or_default() += 1;
-                // An exception that is refused after all is out of date.
-                if expected == Expectation::Refused(status) {
+                // An exception that is refused after all, or whose answer
+                // no longer carries the marker, is out of date.
+                if expected == Expectation::Answers && !body.contains(MARKER) {
+                    failures.push(format!(
+                        "{} as {kind:?} is listed in EXCEPTIONS, but its answer is clean ({status})",
+                        row(route)
+                    ));
+                }
+                let by_access_check = status != StatusCode::FORBIDDEN
+                    || ACCESS_REFUSALS.iter().any(|message| body.contains(message));
+                if expected == Expectation::Refused(status) && by_access_check {
                     failures.push(format!(
                         "{} as {kind:?} is listed in EXCEPTIONS, but it is refused with {status}",
                         row(route)
@@ -1790,7 +2233,84 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
                     body.chars().take(160).collect::<String>()
                 ));
             }
+            // A refusal has to be the access check's own. A WebSocket
+            // handshake's refusal comes back as a status alone.
+            if let Expectation::Refused(_) = expected
+                && !call.websocket
+                && !BROWSER_FORMS.contains(&(route.method, route.path))
+            {
+                let known = match status {
+                    StatusCode::UNAUTHORIZED => TOKEN_REFUSALS,
+                    StatusCode::FORBIDDEN => ACCESS_REFUSALS,
+                    _ => &[],
+                };
+                if !known.is_empty() && !known.iter().any(|message| body.contains(message)) {
+                    strange
+                        .entry(format!(
+                            "{status}: {}",
+                            body.chars()
+                                .take(100)
+                                .collect::<String>()
+                                .replace('\n', " ")
+                        ))
+                        .or_default()
+                        .push(format!("{} as {kind:?}", row(route)));
+                }
+                refusals
+                    .entry((row(route), status.as_u16()))
+                    .or_default()
+                    .push(body.clone());
+            }
+            // A read must not carry another namespace's things.
+            if expected == Expectation::Answers {
+                let carries = body.contains(MARKER);
+                match kind {
+                    CallerKind::ReadOnly if carries => reader_sees_marker.push(row(route)),
+                    CallerKind::OtherNamespace | CallerKind::WorkloadScoped => {
+                        scoped_reads += 1;
+                        if carries {
+                            let at = body.find(MARKER).unwrap_or_default();
+                            failures.push(format!(
+                                "{} showed {kind:?} something of `default`'s: ...{}",
+                                row(route),
+                                body[at.saturating_sub(60)..]
+                                    .chars()
+                                    .take(140)
+                                    .collect::<String>()
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if route.principal == RoutePrincipal::AnyToken
+                && matches!(
+                    kind,
+                    CallerKind::OtherNamespace | CallerKind::WorkloadScoped
+                )
+            {
+                observed
+                    .entry(row(route))
+                    .or_default()
+                    .push(format!("{kind:?}={}", status.as_u16()));
+            }
         }
+    }
+
+    // The seeded fault outlived every wrong caller's clear.
+    let faults = cluster.faults().await;
+    if faults.iter().map(u64::to_string).collect::<Vec<_>>() != [cluster.seeded.fault.clone()] {
+        failures.push(format!(
+            "the seeded fault {} is no longer the one fault listed: {faults:?}",
+            cluster.seeded.fault
+        ));
+    }
+    for (message, rows) in &strange {
+        failures.push(format!(
+            "{} refusals don't read as an access check's ({}, ...): {message}",
+            rows.len(),
+            rows[0]
+        ));
     }
 
     // The public rows, called by a stranger.
@@ -1849,6 +2369,7 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
     let mut succeeded = 0usize;
     let mut stops: BTreeMap<Stop, usize> = BTreeMap::new();
     let mut table = Vec::new();
+    let mut same_status = Vec::new();
     let with_own_caller = || {
         ROUTE_MATRIX
             .iter()
@@ -1860,6 +2381,22 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
         let listed = CONTROL_STOPS
             .iter()
             .find(|(method, path, _, _)| *method == route.method && *path == route.path);
+        // Where the row's own caller stops at the status a wrong caller
+        // was refused with, the two answers must differ, or the refusal
+        // could be the same later check and not the access check.
+        if let Some(bodies) = refusals.get(&(row(route), status.as_u16())) {
+            same_status.push(row(route));
+            if bodies.contains(&body) && !BROWSER_FORMS.contains(&(route.method, route.path)) {
+                failures.push(format!(
+                    "{} tells a wrong caller exactly what it tells its own caller ({status}): {}",
+                    row(route),
+                    body.chars()
+                        .take(100)
+                        .collect::<String>()
+                        .replace('\n', " ")
+                ));
+            }
+        }
         let success = status.is_success() || status == StatusCode::SWITCHING_PROTOCOLS;
         if success {
             succeeded += 1;
@@ -1925,7 +2462,11 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
         );
         assert!(used, "the exception for {method:?} {path} was never used");
     }
-    for (method, path) in AGENT_MAY_CALL.iter().chain(HIDDEN_FROM_OTHER_NAMESPACES) {
+    for (method, path) in AGENT_MAY_CALL
+        .iter()
+        .chain(HIDDEN_FROM_OTHER_NAMESPACES)
+        .chain(BROWSER_FORMS)
+    {
         assert!(
             in_matrix(*method, path),
             "{method:?} {path} is named in a table, and the matrix doesn't have it"
@@ -1937,6 +2478,34 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
             "CONTROL_STOPS names {method:?} {path}, which the matrix doesn't have"
         );
     }
+    for route in ROUTE_MATRIX
+        .iter()
+        .filter(|route| route.principal == RoutePrincipal::AnyToken)
+    {
+        if scoped_read(route).is_none() {
+            failures.push(format!(
+                "{} has no entry in SCOPED_READS: (Method::{:?}, {:?}, ...) saw {:?}, reader sees the marker: {}",
+                row(route),
+                route.method,
+                route.path,
+                observed.get(&row(route)),
+                reader_sees_marker.contains(&row(route))
+            ));
+        }
+    }
+    for (method, path, _) in SCOPED_READS {
+        assert!(
+            ROUTE_MATRIX.iter().any(|route| route.method == *method
+                && route.path == *path
+                && route.principal == RoutePrincipal::AnyToken),
+            "SCOPED_READS names {method:?} {path}, which isn't a row any token may read"
+        );
+    }
+    assert!(
+        reader_sees_marker.len() >= 10,
+        "an unscoped reader saw the marker on only {} rows: the seeding is off",
+        reader_sees_marker.len()
+    );
     for (method, path, _) in PUBLIC_ROWS {
         assert!(
             ROUTE_MATRIX.iter().any(|route| route.method == *method
@@ -1964,8 +2533,31 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
     for (reason, count) in &excepted {
         println!("promise 9:   {reason:?} {count}");
     }
-    println!("promise 9: combinations not called (exceptions) {not_called}");
     println!("promise 9: combinations that don't exist {not_applicable}");
+    println!(
+        "promise 9: answered reads by a scoped token checked for `default`'s marker {scoped_reads}"
+    );
+    println!(
+        "promise 9:   rows where an unscoped reader's answer carries the marker {}",
+        reader_sees_marker.len()
+    );
+    let entries = |wanted: fn(&Scoped) -> bool| {
+        SCOPED_READS
+            .iter()
+            .filter(|(_, _, scoped)| wanted(scoped))
+            .count()
+    };
+    println!(
+        "promise 9:   SCOPED_READS: refuses {}, filters {}, not tenant data {} (of which not seeded {})",
+        entries(|scoped| *scoped == Scoped::Refuses),
+        entries(|scoped| *scoped == Scoped::Filters),
+        entries(|scoped| matches!(scoped, Scoped::NotTenantData(_))),
+        entries(|scoped| *scoped == Scoped::NotTenantData(NOT_SEEDED)),
+    );
+    println!(
+        "promise 9: rows whose own caller stops at a wrong caller's status {}: {same_status:?}",
+        same_status.len()
+    );
     println!("promise 9: public rows called by a stranger {public_probes}");
     println!(
         "promise 9: rows whose own caller succeeds with the same request {succeeded} of {}",
@@ -2226,5 +2818,247 @@ async fn a_proposal_changes_nothing_until_a_person_or_a_policy_approves_it() {
         made["approval"]["approved_by"], "policy:agents-scale-default",
         "{made}"
     );
+    cluster.stop().await;
+}
+
+/// The callers of a node fault whose outcome isn't asserted.
+const NODE_FAULT_EXCEPTIONS: &[(&str, ExceptionReason)] =
+    &[("scoped admin", ExceptionReason::SeeTheMaintainer)];
+
+/// A real fault on an app in `default`, and an Admin token scoped to
+/// another namespace trying every way of clearing it. What counts is that
+/// the fault is still listed afterwards. Then node faults, from the callers
+/// who may not inject one.
+#[tokio::test]
+async fn a_token_for_another_namespace_cannot_clear_or_see_a_fault() {
+    let cluster = Cluster::start("p9-faults").await;
+    let id = cluster.seeded.fault.clone();
+    let scoped_admin = cluster.credentials[&CallerKind::OtherNamespace].clone();
+    let delete = reqwest::Method::DELETE;
+    let get = reqwest::Method::GET;
+    // Each attempt: the status, whether the answer may be searched for the
+    // marker, and whether the agent may be asked to clear. It is asked for
+    // "every fault" and for an id no fault has, and finds nothing of the
+    // caller's to clear.
+    let attempts = [
+        (
+            "by id",
+            delete.clone(),
+            format!("/v1/fault/{id}"),
+            403,
+            false,
+            false,
+        ),
+        (
+            "every fault",
+            delete.clone(),
+            "/v1/fault".to_string(),
+            200,
+            true,
+            true,
+        ),
+        (
+            "by service",
+            delete.clone(),
+            format!("/v1/fault?service={MARKER_APP}&namespace={NAMESPACE}"),
+            403,
+            false,
+            false,
+        ),
+        (
+            "an id no fault has",
+            delete,
+            "/v1/fault/4242".to_string(),
+            200,
+            true,
+            true,
+        ),
+        (
+            "the list",
+            get.clone(),
+            "/v1/fault".to_string(),
+            200,
+            true,
+            false,
+        ),
+        (
+            "the cluster's list",
+            get,
+            "/v1/fault?cluster=true".to_string(),
+            200,
+            true,
+            false,
+        ),
+    ];
+    for (what, method, path, wanted, searched, asks_agent) in attempts {
+        let before = cluster.snapshot().await;
+        let call = Call {
+            method,
+            path,
+            body: String::new(),
+            content_type: None,
+            websocket: false,
+        };
+        let (status, body) = cluster.send(&call, &scoped_admin).await;
+        let after = cluster.snapshot().await;
+        assert_eq!(status.as_u16(), wanted, "{what}: {body}");
+        let listed: Vec<String> = cluster.faults().await.iter().map(u64::to_string).collect();
+        assert_eq!(
+            listed,
+            std::slice::from_ref(&id),
+            "{what}: the fault is gone after {status}"
+        );
+        let allowed: &[&str] = if asks_agent { &[AGENT_COMMANDS] } else { &[] };
+        assert_eq!(
+            after.changes_since(&before, allowed),
+            Vec::<String>::new(),
+            "{what}"
+        );
+        if searched {
+            assert!(!body.contains(MARKER), "{what}: {body}");
+        }
+    }
+
+    // Node faults. This cluster's policy has them off: everyone is refused.
+    let node_fault = |fault_type: serde_json::Value| {
+        serde_json::json!({
+            "fault_type": fault_type, "target_service": "", "target_node": "node-1",
+            "duration": {"secs": 1, "nanos": 0}, "injected_by": "",
+            "reason": "promise 9 node fault", "acknowledged": true,
+        })
+    };
+    let kinds = [
+        serde_json::json!({"type": "NodePressure", "cpu_percentage": 1, "memory_percentage": 0}),
+        serde_json::json!({"type": "NodeDrain"}),
+    ];
+    let bearer = |cluster: &Cluster, kind: CallerKind| {
+        cluster.credentials[&kind]
+            .bearer
+            .clone()
+            .unwrap_or_default()
+    };
+    for kind in &kinds {
+        for (caller, token) in [
+            ("read-only", cluster.reader.clone()),
+            ("workload", bearer(&cluster, CallerKind::WorkloadScoped)),
+            ("deployer", cluster.deployer.clone()),
+            ("scoped admin", bearer(&cluster, CallerKind::OtherNamespace)),
+            ("admin", cluster.admin.clone()),
+        ] {
+            let before = cluster.snapshot().await;
+            let (status, body) = cluster
+                .post("/v1/fault", &token, node_fault(kind.clone()))
+                .await;
+            let after = cluster.snapshot().await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{caller}, policy off: {body}"
+            );
+            assert_eq!(
+                after.changes_since(&before, &[]),
+                Vec::<String>::new(),
+                "{caller}, policy off"
+            );
+        }
+    }
+    cluster.stop().await;
+
+    // A cluster whose policy allows node faults, to an unscoped Admin.
+    use crate::testkit::safety::{ClusterSafetyClass, ClusterTestPolicy, OperationPermission};
+    let allowing = crate::bun::capabilities::StaticCapabilities {
+        test_policy: ClusterTestPolicy {
+            safety_class: ClusterSafetyClass::Development,
+            allowed_operations: std::collections::BTreeSet::from([
+                OperationPermission::AlterNodeState,
+                OperationPermission::SaturateCapacity,
+            ]),
+            max_node_pressure_cpu_percent: 80,
+            max_node_pressure_memory_percent: 90,
+            ..ClusterTestPolicy::default()
+        },
+        ..crate::bun::capabilities::StaticCapabilities::default()
+    };
+    let cluster = Cluster::start_with("p9-node-faults", allowing, true).await;
+    let console =
+        crate::sesame::token::derive_console_token(cluster.node.bearer.as_deref().unwrap())
+            .unwrap();
+    let granted = cluster
+        .mint_with("p9-granted-agent", |token| {
+            token.kind = TokenKind::Agent;
+            token.scope = scoped(NAMESPACE);
+            token.fault_grant = Some(crate::sesame::types::FaultGrant {
+                sponsor: "p9-admin".to_string(),
+                sponsor_principal: "token:sponsor".to_string(),
+            });
+        })
+        .await;
+    // The harness's one-node membership doesn't satisfy a node fault's
+    // safety check, so the Admin who may inject one stops there, at a 503.
+    let callers = [
+        (
+            "read-only",
+            cluster.reader.clone(),
+            Some(StatusCode::FORBIDDEN),
+        ),
+        (
+            "workload",
+            bearer(&cluster, CallerKind::WorkloadScoped),
+            Some(StatusCode::FORBIDDEN),
+        ),
+        (
+            "deployer",
+            cluster.deployer.clone(),
+            Some(StatusCode::FORBIDDEN),
+        ),
+        ("console", console, Some(StatusCode::FORBIDDEN)),
+        (
+            "agent with a fault grant",
+            granted,
+            Some(StatusCode::FORBIDDEN),
+        ),
+        (
+            "scoped admin",
+            bearer(&cluster, CallerKind::OtherNamespace),
+            None,
+        ),
+        (
+            "admin",
+            cluster.admin.clone(),
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+        ),
+    ];
+    let mut excepted = 0usize;
+    for kind in &kinds {
+        for (caller, token, wanted) in &callers {
+            let before = cluster.snapshot().await;
+            let (status, body) = cluster
+                .post("/v1/fault", token, node_fault(kind.clone()))
+                .await;
+            let after = cluster.snapshot().await;
+            assert_eq!(
+                after.changes_since(&before, &[]),
+                Vec::<String>::new(),
+                "{caller}, policy on: {status}"
+            );
+            match wanted {
+                Some(wanted) => assert_eq!(status, *wanted, "{caller}, policy on: {body}"),
+                None => {
+                    assert!(
+                        NODE_FAULT_EXCEPTIONS.iter().any(|(name, _)| name == caller),
+                        "{caller} has no expectation and no exception"
+                    );
+                    excepted += 1;
+                    let text = body.to_string();
+                    assert!(
+                        !(status == StatusCode::FORBIDDEN
+                            && ACCESS_REFUSALS.iter().any(|message| text.contains(message))),
+                        "{caller} is listed in NODE_FAULT_EXCEPTIONS, but it is refused: {body}"
+                    );
+                }
+            }
+        }
+    }
+    println!("promise 9 faults: node fault calls not asserted (exceptions) {excepted}");
     cluster.stop().await;
 }
