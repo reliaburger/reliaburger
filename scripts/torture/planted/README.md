@@ -50,6 +50,11 @@ table has the new results.
 | `old-3341-second-failover-never-starts` | 4, 7 | `moves::view_tests::a_target_hears_only_the_latest_move_of_a_replica_placed_on_it_again` | caught |
 | | | `cluster::move_guard::tests::a_failover_copy_takes_its_size_only_from_a_pass_that_carries_the_spec` | caught |
 
+Issues for the gaps: [#3438](https://github.com/reliaburger/reliaburger/issues/3438) (notes 1, 3
+and 6), [#3437](https://github.com/reliaburger/reliaburger/issues/3437) (note 2),
+[#3436](https://github.com/reliaburger/reliaburger/issues/3436) (note 4) and
+[#3435](https://github.com/reliaburger/reliaburger/issues/3435) (note 5).
+
 Why each miss was missed:
 
 1. The bug answers early for an app or config change. The first test writes only

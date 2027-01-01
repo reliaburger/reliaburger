@@ -10,10 +10,10 @@ Reason: left: 2\s+right: 1
 Soak: none yet: #3420 opens one namespace's values from another
 
 diff --git a/src/bun/api/secrets.rs b/src/bun/api/secrets.rs
-index 8ab5370a5..f8684c42e 100644
+index d65f9b622..bb1d4ba24 100644
 --- a/src/bun/api/secrets.rs
 +++ b/src/bun/api/secrets.rs
-@@ -65,10 +65,7 @@ pub(super) async fn secret_public_key_handler(
+@@ -74,10 +74,7 @@ pub(super) async fn secret_public_key_handler(
      let Some(council) = &state.council else {
          return (StatusCode::SERVICE_UNAVAILABLE, "no council available").into_response();
      };
@@ -23,7 +23,7 @@ index 8ab5370a5..f8684c42e 100644
 -    };
 +    let scope = crate::sesame::types::AgeKeyScope::ClusterWide;
      let security = council.security_state().await;
-     let Some(keypair) = security
+     if let Some(keypair) = security
          .age_keypairs
 diff --git a/src/sesame/types.rs b/src/sesame/types.rs
 index 5c07980e9..e206b87ce 100644
