@@ -1073,6 +1073,102 @@ async fn a_node_that_did_not_answer_is_named_when_no_other_can_build() {
     assert!(error.contains("docker push <node>:5050/"), "{error}");
 }
 
+/// Send a build to `endpoint` on a lone node whose Buildah is `script`,
+/// waited on for `deadline`. Returns the status, the answer and the node,
+/// which the caller keeps while a build runs.
+#[cfg(unix)]
+async fn submit_to_a_node_whose_builder_is(
+    endpoint: &str,
+    script: &str,
+    deadline: Duration,
+) -> (u16, serde_json::Value, Harness) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("buildah");
+    std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut settings = isolated_build_settings(&directory.path().join("storage"));
+    settings.probe = reliaburger::bun::build_runner::BuildahProbe { program, deadline };
+
+    let (registry_port, _catalog, registry_shutdown, _dir) = start_registry().await;
+    let digest = upload_trivial_context(registry_port).await;
+    let harness = Harness::start(HarnessOptions {
+        node_name: Some("node-1".to_string()),
+        architecture: "aarch64".to_string(),
+        registry_port,
+        build_settings: Some(settings),
+        ..Default::default()
+    })
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}{endpoint}", harness.base_url))
+        .bearer_auth(TEST_SERVICE_TOKEN)
+        .json(&serde_json::json!({
+            "name": "hello",
+            "context_digest": digest,
+            "spec": { "context": ".", "destination": "pickle://hello:v1" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let answer: serde_json::Value = response.json().await.unwrap();
+    if let Some(build_id) = answer["build_id"].as_u64() {
+        // Let the build end before its registry and its storage go.
+        let url = format!("{}/v1/build/{build_id}", harness.base_url);
+        for _ in 0..600 {
+            let state: serde_json::Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+            if state["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    registry_shutdown.cancel();
+    (status, answer, harness)
+}
+
+/// A busy node with a cold disk takes seconds to start its first Buildah.
+/// The node that was asked for a build waits for it: two merge-queue runs
+/// gave it 3 s, and were told that no node had Buildah.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_builder_that_answers_after_four_seconds_still_gets_the_build() {
+    let (status, answer, _node) = submit_to_a_node_whose_builder_is(
+        "/v1/build",
+        "sleep 4",
+        reliaburger::bun::build_runner::BUILD_REQUEST_PROBE_TIMEOUT,
+    )
+    .await;
+    assert_eq!(status, 202, "{answer}");
+}
+
+/// Not answering in time isn't the same as not being there, and the error
+/// mustn't send anyone off to install what they already have.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_builder_that_never_answers_is_not_called_missing() {
+    let never = "exec sleep 30";
+    let (status, answer, _node) =
+        submit_to_a_node_whose_builder_is("/v1/build", never, Duration::from_secs(1)).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(
+        answer["error"],
+        "no builder available: Buildah on this node didn't answer within 1 s, and no other \
+         node that answered has it. Try again"
+    );
+
+    // The node a build was handed to says the same of itself.
+    let (status, answer, _node) =
+        submit_to_a_node_whose_builder_is("/v1/build/run", never, Duration::from_secs(1)).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(
+        answer["error"],
+        "buildah on this node didn't answer within 1 s"
+    );
+}
+
 /// JOB4: with a council, build records live in the Raft state machine.
 /// A new API process (a restarted node) still serves them, and the id
 /// counter keeps climbing — ids are never reused.

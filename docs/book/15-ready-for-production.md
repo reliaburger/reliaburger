@@ -1394,6 +1394,17 @@ counts, the top of the range is the limit. Blue-green keeps both replicas on nod
 because a cluster rolls one node at a time and two nodes would serve two versions for a
 whole rollout. The budget just has room for its green now.
 
+That test counts what apps ask for, not what they use, and the two drifted apart as we
+added features. 0.4.2's soaks went down to between 151 and 226 MiB of available memory on
+one node, where we aim for 384. The snapshots said why: free memory followed the number
+of containers, at about 20 MiB each, and the worst node had 40. No node ran out. We cut
+the process executors again for 0.4.3, from eight to five, and kept the nodes at 2 GiB,
+because that's the size a user gets. We also found that the record had been too kind. It
+gave each node's lowest memory outside fault windows, but a fault is exactly when apps
+pile up on the nodes that are left, so now it gives both numbers. And the tests for that
+line had never run: two classes in one Python file had the same name, and the second
+silently replaced the first.
+
 The same run had a Bash bug of the kind this chapter warned about. Bash's dynamic scoping
 lets a hook append to the harness's `settings` array. It also lets a hook hide one. The
 capacity hook declared `local ... up='' down=''` for its scale-down time, and the harness

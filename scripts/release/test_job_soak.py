@@ -610,6 +610,12 @@ class TargetLoad(unittest.TestCase):
         # 8 x 40 MiB, which left the apps about 100 MiB to recover in.
         self.assertLessEqual(jobs.TARGET_CAPS["shared-runc"]*(32+24), 8*40)
 
+    def test_five_process_executors_keep_a_node_from_running_low(self):
+        # In 0.4.2's soaks a node with about 40 containers had 151 to 226 MiB
+        # available, at about 20 MiB a container; the executors are the
+        # largest group of them.
+        self.assertLessEqual(jobs.TARGET_CAPS["process"], 5)
+
     def test_target_load_turns_fast_short_runs_into_million_task_arrays(self):
         c=self.campaign()
         for mode in ("shared-runc","process"):
