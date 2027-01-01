@@ -2086,6 +2086,8 @@ We also expected the opposite to hold: build the same content again and nothing 
 
 Surprising is fine as long as it isn't silent. `relish` reads each app's digest before and after the apply, and when one moved it says so: `web: web:dev has a new digest, so the app rolls out`. It claims nothing for an app that's new, or whose digest stayed. `an_unchanged_page_built_again_still_ends_ready` runs the whole thing under runc: build, apply, wait, then again with nothing changed, and the app is ready both times.
 
+Which digest, though? We first asked the node for what it runs, and every test passed. Then we ran the real `relish` against three nodes, and it rolled out a new page without a word. A node finds its new placement at its next poll, a second or two after the apply, so right after it the node still ran the old image, and both looks gave the same digest. Our runc test never saw it, because there the node and the council are one process. `relish` now asks for the app's spec, which any node reads from the leader, and the test's stub node is as slow as a real one.
+
 ### Cleaning up after Buildah
 
 A cold build of the burger left about 900 MB in `/var/lib/containers`, on a quickstart disk of 10 GiB. Buildah keeps everything it touched: the Go base image, a working container per stage, an image per platform, the manifest list. Nothing removed any of it.
