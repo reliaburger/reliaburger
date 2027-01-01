@@ -597,6 +597,10 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
 /// from a second node wakes the leader. That pass must leave a volume app on
 /// its home, though the second node has the label the app requires.
 ///
+/// An app without a volume runs beside it. Since #3457 a volume app stays
+/// whatever its node's labels are, so only the other one shows a leader that
+/// reads "not known yet" as "none": it would restart there for nothing.
+///
 /// In each round the same pass has to place another app, so the test can't
 /// pass because no pass ran. The fastest round shows that the wake ran it,
 /// and not the tick.
@@ -644,8 +648,8 @@ async fn an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_
         ..Default::default()
     };
     report_ready(&mut reports, &home, 4000);
-    // Room for the volume app, and for none of the others. Each round
-    // leaves 100m spare, which mustn't add up to room for the next one.
+    // Room for the two apps on `home`, and for none of the others. Each
+    // round leaves 100m spare, which mustn't add up to room for the next one.
     report_ready(&mut reports, &spare, 400);
     let (members, membership_rx) = watch::channel(only_home);
     let (reports, reports_rx) = watch::channel(reports);
@@ -654,16 +658,21 @@ async fn an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_
 
     let router = crate::rollout_failed::api_router(&council);
     let db = AppId::new("db", "default");
+    let stateless = AppId::new("stateless", "default");
     let rounds = tokio::time::timeout(Duration::from_secs(60), async {
         crate::rollout_failed::apply(
             &router,
             "[app.db]\nimage = 'example:v1'\ncpu = '100m'\n\n\
              [[app.db.volumes]]\npath = '/data'\n\n\
-             [app.db.placement]\nrequired = ['disk=ssd']\n",
+             [app.db.placement]\nrequired = ['disk=ssd']\n\n\
+             [app.stateless]\nimage = 'example:v1'\ncpu = '100m'\n\n\
+             [app.stateless.placement]\nrequired = ['disk=ssd']\n",
         )
         .await;
-        while placed_on(&council, &db).await != ["home"] {
-            metrics.changed().await.unwrap();
+        for app in [&db, &stateless] {
+            while placed_on(&council, app).await != ["home"] {
+                metrics.changed().await.unwrap();
+            }
         }
 
         let mut rounds = Vec::new();
@@ -702,6 +711,11 @@ async fn an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_
                 placed_on(&council, &db).await,
                 ["home"],
                 "round {round}: the volume app left its data"
+            );
+            assert_eq!(
+                placed_on(&council, &stateless).await,
+                ["home"],
+                "round {round}: labels not known yet were read as none"
             );
         }
         rounds
