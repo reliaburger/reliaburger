@@ -710,12 +710,14 @@ resizing isn't supported yet.
 
 An app that started on a new, empty volume has lost nothing yet: its old volume
 is still on the node it came from, and only `relish volumes delete` removes it.
-Until you have the data back, don't delete that volume and don't decommission
-that node. To start the app on it again, steer the app to that node with a
-label no other node has:
+Until the app runs on its old volume again, don't remove any of its volumes
+with `relish volumes delete`, and don't decommission either node. To start the
+app on the old volume, steer it to that node with a label no other node has:
 
-1. Stop the app: `relish stop db`. What it wrote to the new volume stays on the
-   new node; copy it out first if you need it.
+1. Stop the app: `relish stop db`. What it wrote on the new volume stays on the
+   node it just ran on, in `/var/lib/reliaburger/volumes/default/db/data` (the
+   node's volumes directory, then namespace, app and path). Nothing merges it
+   with the old data, so if it matters, copy it out first.
 2. Find the old volume: `relish volumes --orphaned` lists it, with its node.
 3. On that node, add a label of its own to `[node] labels` in
    `/etc/reliaburger/node.toml`, such as `holds = "db"`, and restart Bun:
@@ -724,11 +726,20 @@ label no other node has:
    that node, on the volume that's already there.
 5. Check the data. Then take `"holds=db"` out of the app's config again and
    apply it: the app stays where it is. Only after that take the label off the
-   node and restart its Bun. An app with a `[standby]` has none until this
-   step, since no other node has the label.
+   node and restart its Bun.
 
-Once you're sure, `relish volumes delete db /data --node NEW-NODE` removes the
-other volume.
+Now the volume with the writes from the meantime is the orphaned one. Once
+you don't need them, `relish volumes delete db /data --node NEW-NODE` removes
+it.
+
+**An app with a `[standby]`** has one more copy of the old data. The leader
+refuses copies of the new volume, so the standby keeps the last copy of the old
+one, and `relish wtf` reports `standby-new-volume`. Leave `[standby]` in the
+app's config through all five steps: dropping it deletes that copy 10 minutes
+later. Between steps 4 and 5 `relish apps` says `no standby`, because no other
+node has the label, and the app can't fail over. Once the label is out of the
+app, the other node becomes the standby again and copies the right volume. The
+app can't fail over by itself until the first copy is complete.
 
 ### Removing a volume
 
