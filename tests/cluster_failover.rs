@@ -2583,7 +2583,9 @@ async fn draining_one_node_of_three_moves_its_replica_and_uncordoning_takes_work
             tokio::time::Instant::now() < deadline,
             "the drain didn't finish: {status:?}"
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Often: the leader acts on news at once (#3374), so the surge can
+        // be over a fifth of a second after it began.
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         surged,
