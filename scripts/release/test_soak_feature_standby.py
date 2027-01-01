@@ -60,9 +60,9 @@ class Samples(unittest.TestCase):
         self.assertEqual(self.state["samples"], 10)
 
     def test_a_copy_past_its_window_and_the_lag_without_the_alert_fails(self):
-        self.assertEqual(self.judge(sample(NOW, age=110 + standby.ALERT_LAG + 1, window=True, alert="inactive")),
+        self.assertEqual(self.judge(sample(NOW, age=120 + standby.ALERT_LAG + 1, window=True, alert="inactive")),
                          ["standby-alert"])
-        self.assertEqual(self.judge(sample(NOW + 10, age=110 + standby.ALERT_LAG - 1, alert="pending")), [])
+        self.assertEqual(self.judge(sample(NOW + 10, age=120 + standby.ALERT_LAG - 1, alert="pending")), [])
 
     def test_an_alert_that_cant_be_read_is_no_finding(self):
         self.assertEqual(self.judge(sample(NOW, age=900, window=True, alert="unknown")), [])
@@ -82,7 +82,7 @@ class Late(unittest.TestCase):
     def test_a_copy_is_late_when_the_product_says_so(self):
         # src/standby/spec.rs's test asserts the same table for late_copy_ms.
         spec = (RELEASE.parent.parent / "src/standby/spec.rs").read_text()
-        for max_loss, late in ((180, 110), (300, 170), (600, 420), (3600, 2670)):
+        for max_loss, late in ((180, 120), (300, 170), (600, 420), (3600, 2670)):
             self.assertEqual(standby.late_after(max_loss), late)
             self.assertIn(f"late_copy_ms({max_loss * 1000:_}), {late * 1000:_})", spec)
 

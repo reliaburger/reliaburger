@@ -58,7 +58,8 @@ def late_after(max_loss):
     """The age at which a copy is late, in seconds: src/standby/spec.rs's
     late_copy_ms (test_soak_feature_standby.py pins both to one table)."""
     interval, too_old = max_loss / 2, max_loss - 60
-    return max(too_old - max(70, (too_old - interval) / 2), interval + 20)
+    warned = too_old - max(70, (too_old - interval) / 2)
+    return warned if warned >= interval + 20 else too_old
 
 
 def bump(state, key, by=1):
