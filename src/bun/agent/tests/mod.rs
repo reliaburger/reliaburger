@@ -7159,7 +7159,7 @@ async fn seatless_council() -> Arc<CouncilNode> {
 }
 
 /// An image missing from an empty catalogue is unknown, not external: the
-/// pull asks the leader, finds it, and would run it unsigned.
+/// pull asks the leader, finds it, and would run it unsigned (#3499).
 #[tokio::test]
 async fn a_node_without_a_seat_refuses_an_image_it_cannot_look_up() {
     // The control: a node that holds the catalogue refuses the same image.
@@ -7181,7 +7181,7 @@ async fn a_node_without_a_seat_refuses_an_image_it_cannot_look_up() {
 }
 
 /// A member whose copy is behind has the same gap: an image pushed since
-/// isn't in its catalogue yet, and the pull asks the leader.
+/// isn't in its catalogue yet, and the pull asks the leader (#3499).
 #[tokio::test]
 async fn a_member_that_is_behind_refuses_an_image_pushed_since() {
     use crate::council::log_store::MemLogStore;

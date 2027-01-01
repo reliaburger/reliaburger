@@ -1259,7 +1259,7 @@ async fn a_member_whose_view_is_behind_admits_a_leader_its_voters_name() {
 /// Node 2 lost its seat to node 4 while it was down, and node 4 leads now.
 /// Node 2's own membership still says `{1, 2}`, so it takes node 4 for a
 /// stranger. Voter 1 kept its seat and names node 4, so node 2 must accept
-/// node 4 as the leader to fetch the security view from.
+/// node 4 as the leader to fetch the security view from (#3498).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_lost_its_seat_asks_a_leader_its_old_voters_name() {
     let shutdown = CancellationToken::new();

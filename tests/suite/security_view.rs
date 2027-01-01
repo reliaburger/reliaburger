@@ -400,7 +400,7 @@ async fn evict_while_away(
 /// It must follow the leader's view from then on, or a token revoked after it
 /// left works there until it gets a seat again. It was away when the leader
 /// removed it, so its own membership still lists it: asking itself whether
-/// it's a member gives the wrong answer.
+/// it's a member gives the wrong answer (#3498).
 #[tokio::test]
 async fn a_node_that_lost_its_seat_follows_later_revocations() {
     use reliaburger::sesame::token::{create_token, find_valid_token};
@@ -457,7 +457,8 @@ async fn a_node_that_lost_its_seat_follows_later_revocations() {
 
 /// The same node's `[appliance]` settings: it must ask the leader, or say it
 /// can't, and never answer with the setting it had when it left. No leader
-/// address is known to this router, so the right answer here is a refusal.
+/// address is known to this router, so the right answer here is a refusal
+/// (#3498).
 #[tokio::test]
 async fn a_node_that_lost_its_seat_does_not_serve_old_appliance_settings() {
     use reliaburger::appliance::settings::ApplianceSettings;
