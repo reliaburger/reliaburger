@@ -2970,8 +2970,8 @@ fn count_kept_replicas(
 /// What returning an app to the nodes that hold its volumes came to.
 enum HomeOutcome {
     /// Replicas reserved on their volumes' nodes; empty when the app has no
-    /// managed volume or none of its nodes can run it any more, so the
-    /// scheduler places it freely.
+    /// managed volume or all its nodes were decommissioned, so the scheduler
+    /// places it freely.
     Placed(Vec<crate::meat::types::Placement>),
     /// A node holding the app's volumes is still in the cluster but can't
     /// take it right now. Placing it elsewhere would start it on an empty
@@ -2990,6 +2990,10 @@ enum HomeWait {
     /// and the app requires one. Gossip relays that a node is alive before
     /// the node's own first datagram brings its labels (#3454).
     LabelsUnheard,
+    /// The node has said what its labels are, and lacks one the app
+    /// requires: someone changed its `[node] labels` or the app's
+    /// `placement.required`. Neither says where the data should be (#3457).
+    LabelsDiffer,
     /// The node is alive but this leader has no fresh report from it: a new
     /// leader, or a report worker that stalled long enough to go stale.
     Unreported,
@@ -3010,6 +3014,7 @@ impl std::fmt::Display for HomeWait {
             HomeWait::LabelsUnheard => {
                 "it is back, but hasn't said yet whether it has the labels the app requires"
             }
+            HomeWait::LabelsDiffer => "it doesn't have the labels the app requires",
             HomeWait::Unreported => "it hasn't reported fresh state",
             HomeWait::NotReady => "it isn't ready",
             HomeWait::Cordoned => "it is cordoned",
@@ -3033,13 +3038,17 @@ impl VolumeHome<'_> {
     /// Reserve up to `want` replicas of `app_id` on the nodes it last ran on,
     /// if it has a managed volume.
     ///
-    /// Only the operator releases a home: by decommissioning the node, which
-    /// writes off its volumes, or by changing the app's required labels so
-    /// the node no longer matches. Anything else makes the app wait, because
-    /// its data is still there: the node being out of the cluster (a bun
-    /// restart announces Left, a reboot goes Suspect then Dead, #423), its
-    /// labels not heard yet (#3454), a stale or missing report, not ready,
-    /// cordoned, or full.
+    /// Only decommissioning the node releases a home: that writes off its
+    /// volumes. (A move, a restore and a failover change the home itself.)
+    /// Anything else makes the app wait, because its data is still there: the
+    /// node being out of the cluster (a bun restart announces Left, a reboot
+    /// goes Suspect then Dead, #423), its labels not heard yet (#3454) or no
+    /// longer the ones the app requires (#3457), a stale or missing report,
+    /// not ready, cordoned, or full.
+    ///
+    /// One home that has to wait holds the whole app back. Placing only the
+    /// others would record them as all the homes there are, and the replica
+    /// left out would start on an empty volume in the next pass.
     fn reserve(
         self,
         app_id: &crate::meat::types::AppId,
@@ -3078,7 +3087,7 @@ impl VolumeHome<'_> {
             };
             match node.labels.compare(&required) {
                 LabelMatch::Matches => {}
-                LabelMatch::Differs => continue,
+                LabelMatch::Differs => return wait(HomeWait::LabelsDiffer),
                 LabelMatch::Unknown => return wait(HomeWait::LabelsUnheard),
             }
             if self.unheard.contains(node_id) {
@@ -3181,11 +3190,12 @@ impl Liveness<'_> {
 
     /// Whether a committed placement stays on its node this pass.
     ///
-    /// A changed hard selector is the one spec change that moves a replica,
-    /// volume or not: the operator asked for other nodes. Labels this leader
-    /// hasn't heard yet say nothing about that (#3454). Otherwise a
-    /// managed-volume app stays on its home whatever its node is doing
-    /// (#423), even when its new request no longer fits there, and a
+    /// A managed-volume app stays on its home whatever its node is doing
+    /// (#423), even when its new request no longer fits there or the node no
+    /// longer has the labels it requires (#3457): its data is there. For any
+    /// other app a changed hard selector is the one spec change that moves a
+    /// replica, because the operator asked for other nodes. Labels this
+    /// leader hasn't heard yet say nothing about that (#3454). A
     /// host-path app stays on a node an OS rollout is updating (#2120). Any other
     /// replica stays while its node holds it and still has room for the
     /// request it makes now (#434), unless the node reported it couldn't
@@ -3200,6 +3210,14 @@ impl Liveness<'_> {
         spec: &AppSpec,
         cache: &ClusterStateCache,
     ) -> bool {
+        if self.forced.contains(&(app_id.clone(), placement.ordinal)) {
+            return false;
+        }
+        // Before the labels: they say where a replica may be placed, never
+        // that its data should be given up.
+        if keeps_volume_home(placement, spec, self.retired) {
+            return true;
+        }
         let required = spec
             .placement
             .as_ref()
@@ -3210,12 +3228,6 @@ impl Liveness<'_> {
             .is_some_and(|node| node.labels.compare(&required) == LabelMatch::Differs)
         {
             return false;
-        }
-        if self.forced.contains(&(app_id.clone(), placement.ordinal)) {
-            return false;
-        }
-        if keeps_volume_home(placement, spec, self.retired) {
-            return true;
         }
         if has_host_path_volume(spec) && self.os_rollout_cordoned.contains(&placement.node_id) {
             return true;
@@ -3277,7 +3289,8 @@ fn committed_footprints(
 /// Whether a managed-volume app's placement stays put whatever its node is
 /// doing: its replacement would start on an empty volume while the data sits
 /// on that node. Restarting, rebooting, Dead and not-ready nodes all keep it
-/// (#423); only decommissioning the node releases it.
+/// (#423), and so does one without the labels the app requires (#3457); only
+/// decommissioning the node releases it.
 fn keeps_volume_home(
     placement: &crate::meat::types::Placement,
     spec: &AppSpec,
@@ -13561,26 +13574,208 @@ image = "web:v1"
         assert_eq!(nodes_of(&decisions[0]), ["busy"]);
     }
 
-    /// The operator moving an app with `placement.required` is on purpose.
-    #[test]
-    fn a_volume_app_whose_node_no_longer_matches_its_labels_is_placed_elsewhere() {
-        let mut spec = app_with_volume(100);
-        spec.placement = Some(toml::from_str(r#"required = ["disk=ssd"]"#).unwrap());
-        let (desired, mut cache) = stopped_and_applied_again(spec);
-        let mut busy = sched_node(
-            "busy",
+    /// `node`, with room for more of everything in these tests, carrying
+    /// `disk=<disk>`.
+    fn disk_node(name: &str, disk: &str) -> SchedulerNodeState {
+        sched_node(
+            name,
             4000,
-            BTreeMap::from([("disk".to_string(), "ssd".to_string())]),
+            BTreeMap::from([("disk".to_string(), disk.to_string())]),
+        )
+    }
+
+    /// `db`, a volume app of `replicas` that requires `disk=ssd`, last placed
+    /// on `homes`, over nodes `a` and `b` with an SSD and `c` and `d` with a
+    /// spinning disk.
+    fn ssd_app_on(
+        homes: &[&str],
+        replicas: u32,
+    ) -> (DesiredState, ClusterStateCache, HashSet<NodeId>) {
+        let db = AppId::new("db", "default");
+        let mut spec = requiring_ssd(app_with_volume(100));
+        spec.replicas = Replicas::Fixed(replicas);
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), spec);
+        desired.last_placed_nodes.insert(
+            db.clone(),
+            homes.iter().map(|name| NodeId::new(*name)).collect(),
         );
-        busy.allocated = Resources::new(3000, 0, 0);
-        cache.set_node(busy);
-        let alive = HashSet::from([NodeId::new("busy"), NodeId::new("home")]);
+        desired.scheduling.insert(db, placed_on(homes));
+        let mut cache = ClusterStateCache::new();
+        for (name, disk) in [("a", "ssd"), ("b", "ssd"), ("c", "hdd"), ("d", "hdd")] {
+            cache.set_node(disk_node(name, disk));
+        }
+        let alive = ["a", "b", "c", "d"].map(NodeId::new).into();
+        (desired, cache, alive)
+    }
 
-        let decisions =
-            plan_scheduling_pass(&mut cache, &desired, &alive, &mut QuotaLedger::default());
+    /// #3457: someone edits `placement.required` so the node holding the
+    /// app's volume no longer matches. An app with no placement waits for
+    /// that node, though another one matches: started there, it would have
+    /// an empty volume.
+    #[test]
+    fn a_volume_app_whose_node_no_longer_matches_its_labels_waits_for_it() {
+        let (mut desired, mut cache, alive) = ssd_app_on(&["c"], 1);
+        desired
+            .scheduling
+            .insert(AppId::new("db", "default"), Vec::new());
 
-        assert_eq!(decisions.len(), 1, "{decisions:?}");
-        assert_eq!(nodes_of(&decisions[0]), ["busy"]);
+        let plan = provenance_of(&mut cache, &desired, alive);
+
+        assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+        // Nor does it read as a cluster that can't run it: `relish wtf` says
+        // which node it waits for.
+        assert!(plan.unschedulable.is_empty(), "{:?}", plan.unschedulable);
+    }
+
+    /// The same edit on a running app (#3457): it keeps its placement.
+    #[test]
+    fn a_running_volume_app_stays_when_its_required_labels_change() {
+        let (desired, mut cache, alive) = ssd_app_on(&["c"], 1);
+
+        let plan = provenance_of(&mut cache, &desired, alive);
+
+        assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+    }
+
+    /// Homes on different nodes, of which one still matches (#3457). Running,
+    /// every replica stays. With no placement the whole app waits, as it does
+    /// for a home that's away: placing only the replica whose home matches
+    /// would record that node as the app's only home and forget the other.
+    #[test]
+    fn a_volume_app_keeps_every_home_when_only_some_match_its_labels() {
+        for homes in [["a", "c"], ["c", "a"]] {
+            let (mut desired, cache, alive) = ssd_app_on(&homes, 2);
+            let plan = provenance_of(&mut cache.clone(), &desired, alive.clone());
+            assert!(plan.decisions.is_empty(), "{homes:?}: {:?}", plan.decisions);
+
+            desired
+                .scheduling
+                .insert(AppId::new("db", "default"), Vec::new());
+            let plan = provenance_of(&mut cache.clone(), &desired, alive);
+            assert!(plan.decisions.is_empty(), "{homes:?}: {:?}", plan.decisions);
+        }
+    }
+
+    /// A scale-up beside a home that no longer matches (#3457): the replica
+    /// there stays, and the new ordinals go only to nodes that match. With
+    /// no matching node they stay unplaced, for want of the label.
+    #[test]
+    fn new_replicas_of_a_volume_app_go_only_to_matching_nodes() {
+        let (desired, cache, alive) = ssd_app_on(&["c"], 3);
+        let plan = provenance_of(&mut cache.clone(), &desired, alive);
+        assert_eq!(plan.decisions.len(), 1, "{:?}", plan.decisions);
+        let mut placed = ordinals_of(&plan.decisions[0]);
+        assert_eq!(placed.remove(0), (0, "c"));
+        let mut added: Vec<&str> = placed.iter().map(|(_, node)| *node).collect();
+        added.sort_unstable();
+        assert_eq!(added, ["a", "b"]);
+
+        let (desired, _, _) = ssd_app_on(&["c"], 2);
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(disk_node("c", "hdd"));
+        cache.set_node(disk_node("d", "hdd"));
+        let alive = ["c", "d"].map(NodeId::new).into();
+        let plan = provenance_of(&mut cache, &desired, alive);
+        assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+        let short = plan.unschedulable[&AppId::new("db", "default")];
+        assert_eq!((short.placed, short.wanted), (1, 2));
+        assert_eq!(
+            short.reason,
+            crate::meat::types::UnplacedReason::NoLabelMatch
+        );
+    }
+
+    /// The autoscaler's count follows the same rule (#3457): scaled up, the
+    /// replica at home stays; back at one, it's still the one kept.
+    #[test]
+    fn autoscaling_a_volume_app_keeps_a_home_that_no_longer_matches() {
+        let db = AppId::new("db", "default");
+        let (mut desired, cache, alive) = ssd_app_on(&["c"], 1);
+        desired.autoscale_overrides = vec![(db.to_string(), 2)];
+        let plan = provenance_of(&mut cache.clone(), &desired, alive.clone());
+        assert_eq!(plan.decisions.len(), 1, "{:?}", plan.decisions);
+        assert_eq!(ordinals_of(&plan.decisions[0])[0], (0, "c"));
+
+        desired
+            .scheduling
+            .insert(db.clone(), plan.decisions[0].placements.clone());
+        desired.autoscale_overrides = vec![(db.to_string(), 1)];
+        let plan = provenance_of(&mut cache.clone(), &desired, alive);
+        assert_eq!(ordinals_of(&plan.decisions[0]), [(0, "c")]);
+    }
+
+    /// The forecast behind `relish apply --dry-run` runs the same pass
+    /// (#3457): with `placement.required` edited, it says nothing new is
+    /// placed, whether the app runs at its home or waits for it.
+    #[test]
+    fn a_forecast_leaves_a_volume_app_at_a_home_that_no_longer_matches() {
+        let db = AppId::new("db", "default");
+        let (mut desired, cache, alive) = ssd_app_on(&["c"], 1);
+        let edited = desired.apps[&db].clone();
+        let mut before = edited.clone();
+        before.placement = None;
+        desired.apps.insert(db.clone(), before);
+        let members = PassMembers {
+            alive,
+            ..PassMembers::default()
+        };
+        let change = super::super::capacity::ForecastApp {
+            app_id: db,
+            spec: Some(edited),
+            stopped: false,
+        };
+
+        for placed in [placed_on(&["c"]), Vec::new()] {
+            desired.scheduling.insert(change.app_id.clone(), placed);
+            let forecast = forecast_pass(
+                cache.clone(),
+                &desired,
+                &members,
+                false,
+                std::slice::from_ref(&change),
+            );
+            assert_eq!(forecast[0].1, Default::default());
+        }
+    }
+
+    /// A drain neither moves nor releases a volume app at a home that no
+    /// longer matches (#3457), and a decommission still does release it.
+    #[test]
+    fn only_a_decommission_releases_a_home_that_no_longer_matches() {
+        let (mut desired, cache, alive) = ssd_app_on(&["c"], 1);
+        drain_node(&mut desired, "c", false);
+        let plan = provenance_of(&mut cache.clone(), &desired, alive.clone());
+        assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+
+        desired.drains.clear();
+        desired.cordons = Default::default();
+        decommission(&mut desired, "c");
+        let plan = provenance_of(&mut cache.clone(), &desired, alive);
+        assert_eq!(plan.decisions.len(), 1, "{:?}", plan.decisions);
+        assert_eq!(nodes_of(&plan.decisions[0]), ["a"]);
+    }
+
+    /// `relish move` is the way to a matching node (#3457): a target with the
+    /// label is admitted from a home without it, one without is refused, and
+    /// once the move has placed the replica on the target it stays there.
+    #[test]
+    fn a_move_takes_a_volume_app_from_a_home_that_no_longer_matches() {
+        let db = AppId::new("db", "default");
+        let (mut desired, cache, alive) = ssd_app_on(&["c"], 1);
+
+        assert!(move_fit(cache.clone(), &desired, false, &db, &NodeId::new("a")).is_ok());
+        let refused = move_fit(cache.clone(), &desired, false, &db, &NodeId::new("d"));
+        let error = refused.unwrap_err().to_string();
+        assert!(
+            error.contains("lacks the required label disk=ssd"),
+            "{error}"
+        );
+
+        desired.scheduling.insert(db.clone(), placed_on(&["a"]));
+        desired.last_placed_nodes.insert(db, vec![NodeId::new("a")]);
+        let plan = provenance_of(&mut cache.clone(), &desired, alive);
+        assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
     }
 
     /// What the leader `busy` sees when `home` is a member it has only heard
@@ -13751,21 +13946,48 @@ image = "web:v1"
         assert_eq!(nodes_of(&decisions[0]), ["home"]);
     }
 
-    /// A node that says it has no labels is heard, not unknown: an app that
-    /// requires one doesn't wait for it for ever.
+    /// A node that says it has no labels is heard, not unknown: an ordinary
+    /// app that requires one leaves it.
     #[tokio::test]
     async fn a_node_that_says_it_has_no_labels_is_known_to_have_none() {
-        let (_, reports, mut leader) = home_is_back_before_its_labels().await;
-        let (desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+        let (members, reports) = home_is_back_without_its_label().await;
+        let web = AppId::new("web", "default");
+        let mut desired = DesiredState::default();
+        desired
+            .apps
+            .insert(web.clone(), requiring_ssd(app_spec(100, 1)));
+        desired.scheduling.insert(web, placed_on(&["home"]));
+        let decisions = pass_over(&members, &reports, &desired);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(nodes_of(&decisions[0]), ["busy"]);
+    }
 
+    /// What the leader `busy` sees once `home` has restarted with `disk=ssd`
+    /// taken out of its `[node] labels`, and has said so.
+    async fn home_is_back_without_its_label() -> (Vec<MembershipSnapshot>, AggregatedState) {
+        let (_, reports, mut leader) = home_is_back_before_its_labels().await;
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
         leader
             .handle_message(address, from_home(BTreeMap::new()))
             .await;
-        let members = leader.membership.snapshot();
+        (leader.membership.snapshot(), reports)
+    }
+
+    /// #3457: a node restarts without the label its volume app requires, and
+    /// says so. The app keeps its placement there, and with none it waits;
+    /// it used to start on `busy`, on a new, empty volume.
+    #[tokio::test]
+    async fn a_volume_app_keeps_a_home_that_restarted_without_its_label() {
+        let (members, reports) = home_is_back_without_its_label().await;
+        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
         let decisions = pass_over(&members, &reports, &desired);
-        assert_eq!(decisions.len(), 1, "{decisions:?}");
-        assert_eq!(nodes_of(&decisions[0]), ["busy"]);
+        assert!(decisions.is_empty(), "with no placement: {decisions:?}");
+
+        desired
+            .scheduling
+            .insert(AppId::new("db", "default"), placed_on(&["home"]));
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "running: {decisions:?}");
     }
 
     /// What a pass decides for one app placed on `nodes`, while `home` is
@@ -18142,8 +18364,9 @@ mod revalidation_in_place {
         }
     }
 
+    /// #3457: its data is on `home`, whatever the app now requires.
     #[test]
-    fn a_changed_hard_selector_moves_a_running_volume_app() {
+    fn a_changed_hard_selector_leaves_a_running_volume_app_on_its_home() {
         let app = AppId::new("db", "default");
         let mut desired = DesiredState::default();
         desired.apps.insert(
@@ -18156,7 +18379,7 @@ mod revalidation_in_place {
         let decisions =
             plan_scheduling_pass(&mut cache, &desired, &alive(), &mut QuotaLedger::default());
 
-        assert_eq!(placements_of(&decisions, &app), [("busy".to_string(), 600)]);
+        assert!(decisions.is_empty(), "{decisions:?}");
     }
 
     #[test]

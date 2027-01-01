@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 /// Gossip spreads the news that a node is alive separately from its labels:
 /// any member can relay "`n3` is alive", but only `n3`'s own datagrams carry
 /// `n3`'s labels. Between the two, the labels are unknown, and that must
-/// never read as "has none" (#3454): the scheduler takes a volume app's home
-/// that lacks a required label for one the operator moved the app off, and
-/// starts the app elsewhere on an empty volume.
+/// never read as "has none" (#3454): the scheduler moves an app off a node
+/// that lacks a label it requires. A volume app stays where its data is even
+/// then (#3457), but an ordinary replica would restart elsewhere for nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeLabels {
     /// Not heard yet.

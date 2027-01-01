@@ -18091,6 +18091,128 @@ mod tests {
         assert!(orders.outgoing.is_empty(), "{orders:?}");
     }
 
+    /// One scheduling pass over `state`, with `alive` nodes carrying the
+    /// labels given as `disk=<value>`.
+    fn pass_with_disks(
+        state: &DesiredState,
+        alive: &[(&str, &str)],
+    ) -> Vec<crate::meat::types::SchedulingDecision> {
+        let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
+        for (name, disk) in alive {
+            cache.set_node(crate::meat::cluster_state::SchedulerNodeState {
+                node_id: NodeId::new(*name),
+                allocatable: Resources::new(4000, 8 << 30, 0),
+                allocated: Resources::default(),
+                labels: std::collections::BTreeMap::from([("disk".to_string(), disk.to_string())])
+                    .into(),
+                ready: true,
+                cordoned: false,
+                // Every node could run a standby-protected app.
+                capabilities: crate::meat::cluster_state::NodeCapabilities {
+                    volume_snapshots: true,
+                    writer_lease: true,
+                    ..crate::meat::cluster_state::NodeCapabilities::container_runtime()
+                },
+                app_replicas: Default::default(),
+                uptime_secs: 86400,
+                cached_images: Default::default(),
+            });
+        }
+        let members = crate::cluster::orchestrate::PassMembers {
+            alive: alive.iter().map(|(name, _)| NodeId::new(*name)).collect(),
+            ..Default::default()
+        };
+        let mut quotas = crate::meat::quota::QuotaLedger::default();
+        crate::cluster::orchestrate::plan_pass(&mut cache, state, &members, &mut quotas, false)
+            .decisions
+    }
+
+    /// The nodes `app` is placed on once a pass over `state` is committed. A
+    /// pass may commit the same node again, to record new resources.
+    fn nodes_after_pass(state: &DesiredState, app: &AppId, alive: &[(&str, &str)]) -> Vec<String> {
+        let decided = pass_with_disks(state, alive)
+            .into_iter()
+            .find(|decision| &decision.app_id == app)
+            .map(|decision| decision.placements);
+        decided
+            .unwrap_or_else(|| state.scheduling[app].clone())
+            .into_iter()
+            .map(|placement| placement.node_id.0)
+            .collect()
+    }
+
+    /// #3457: labels never decide where a volume is, and a failover still
+    /// does. The dead home's app goes to its standby, and stays there though
+    /// that node has lost the label the app requires and another has it.
+    #[test]
+    fn a_failover_moves_a_volume_app_and_labels_dont_move_it_on() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        let mut spec = inner.state.apps[&db].clone();
+        spec.placement = Some(toml::from_str("required = ['disk=ssd']").unwrap());
+        inner.state.apps.insert(db.clone(), spec);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        inner.apply_request(&standby_cut(&db, 1, "b", 1));
+        let survivors = [("b", "hdd"), ("c", "ssd")];
+        // `a` is dead: nothing but a failover moves the app off it.
+        assert_eq!(nodes_after_pass(&inner.state, &db, &survivors), ["a"]);
+
+        let failover = crate::standby::failover::FailoverChange {
+            app: db.clone(),
+            ordinal: 0,
+            from: NodeId::new("a"),
+            epoch: 0,
+            to: NodeId::new("b"),
+            generation: 1,
+            cut: "g1-1".into(),
+            automatic: false,
+            requested_by: "alice".into(),
+            home_dead_for_ms: None,
+            home_heard_unix_ms: Some(15),
+            at_unix_ms: 30,
+        };
+        let refused = inner.apply_request(&RaftRequest::Failover(Box::new(failover)));
+        assert!(refused.is_none(), "{refused:?}");
+        assert_eq!(inner.state.scheduling[&db][0].node_id, NodeId::new("b"));
+        // The failover's move ends, so it no longer holds the replica.
+        inner.state.moves.records.clear();
+
+        assert_eq!(nodes_after_pass(&inner.state, &db, &survivors), ["b"]);
+    }
+
+    /// The manual's way back to a volume left on another node (#3457): the
+    /// app's home is where it last ran, so a label naming the other node
+    /// makes a stopped app wait. Deleted and applied again it has no home,
+    /// and goes where its labels say, onto the volume that's there.
+    #[test]
+    fn a_deleted_volume_app_applied_again_goes_where_its_labels_say() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        let mut spec = inner.state.apps[&db].clone();
+        spec.standby = None;
+        spec.placement = Some(toml::from_str("required = ['disk=ssd']").unwrap());
+        let apply = RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(spec),
+        };
+        let nodes = [("a", "hdd"), ("c", "ssd")];
+        inner.apply_request(&RaftRequest::SchedulingDecision(
+            crate::meat::types::SchedulingDecision {
+                app_id: db.clone(),
+                placements: Vec::new(),
+            },
+        ));
+        inner.apply_request(&apply);
+        let waiting = pass_with_disks(&inner.state, &nodes);
+        assert!(waiting.is_empty(), "{waiting:?}");
+
+        inner.apply_request(&RaftRequest::AppDelete { app_id: db });
+        inner.apply_request(&apply);
+        let decisions = pass_with_disks(&inner.state, &nodes);
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        assert_eq!(decisions[0].placements[0].node_id, NodeId::new("c"));
+    }
+
     /// #2114: the council admits a standby only for an app whose spec has
     /// one, placed where the change says, and every replica that applies
     /// the same log stores the same record.

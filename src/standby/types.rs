@@ -271,9 +271,8 @@ impl StandbyRecord {
     /// Whether the replica, just placed on `home` at `epoch`, starts on a
     /// volume that isn't the one this record copies (review of #3288): it's
     /// on another node, and no move carried it there. That happens only when
-    /// an operator writes the home off (decommissions it, or changes the
-    /// app's labels so it no longer matches) and the scheduler starts the
-    /// replica afresh. The standby then holds the last copy of the old
+    /// an operator writes the home off (decommissions it) and the scheduler
+    /// starts the replica afresh. The standby then holds the last copy of the old
     /// volume, which nothing else does.
     ///
     /// What carries the volume here is the last move that wasn't cancelled,
