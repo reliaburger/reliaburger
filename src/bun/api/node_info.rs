@@ -1,7 +1,7 @@
 //! Node information routes: health, readiness, version, capabilities,
 //! diagnostics, desired apps and the path probe.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 
@@ -519,7 +519,7 @@ pub(super) async fn desired_apps_handler(
 pub(super) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
-    fencing: &crate::standby::failover::FencingMap,
+    known: &LeaderKnowledge,
 ) -> Vec<crate::bun::diagnostics::DesiredAppEvidence> {
     let live_nodes = live.map_or(1, |live| live.len().max(1));
     let now_unix_secs = std::time::SystemTime::now()
@@ -541,6 +541,11 @@ pub(super) fn council_app_evidence(
                 .iter()
                 .find(|(app, _)| *app == app_id.to_string())
                 .map(|(_, replicas)| *replicas);
+            let home_heard_unix_ms = known
+                .home_heard_unix_ms
+                .get(app_id)
+                .copied()
+                .unwrap_or(now_unix_secs.saturating_mul(1000));
             crate::bun::diagnostics::DesiredAppEvidence {
                 moving_copies: crate::moves::moving_copies(&desired.moves, app_id),
                 app: app_id.name.clone(),
@@ -607,14 +612,15 @@ pub(super) fn council_app_evidence(
                             (&placement.node_id, epoch)
                         }),
                     now_unix_secs.saturating_mul(1000),
+                    home_heard_unix_ms,
                 )
                 .map(|mut standby| {
                     (standby.withheld, standby.failover_stuck) =
                         crate::standby::evidence::failover_evidence(
                             desired,
                             app_id,
-                            now_unix_secs.saturating_mul(1000),
-                            fencing,
+                            home_heard_unix_ms,
+                            &known.fencing,
                         );
                     standby
                 }),
@@ -692,8 +698,8 @@ pub(super) async fn gather_desired_apps(
             }
             None => None,
         };
-        let fencing = fencing_now(state);
-        council_app_evidence(&desired, live.as_ref(), &fencing)
+        let known = leader_knowledge(state, council, &desired).await;
+        council_app_evidence(&desired, live.as_ref(), &known)
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (response, receiver) = oneshot::channel();
@@ -710,6 +716,44 @@ pub(super) async fn gather_desired_apps(
         .map_err(|_| "desired-app query timed out".to_string())??
     };
     Ok(apps)
+}
+
+/// What the leader knows that the council's state doesn't say, for its
+/// evidence about standby copies.
+#[derive(Debug, Default)]
+pub(super) struct LeaderKnowledge {
+    /// What the nodes' reports say of their fencing.
+    fencing: crate::standby::failover::FencingMap,
+    /// When each app with a standby was last heard from, on this node's
+    /// clock: its home's last lease renewal, or this leader's takeover. An
+    /// app that isn't here is judged as heard from now.
+    home_heard_unix_ms: HashMap<crate::meat::types::AppId, u64>,
+}
+
+/// [`LeaderKnowledge`] now. Only a node that has just confirmed it leads may
+/// ask: what it heard means nothing once another node grants the leases.
+pub(super) async fn leader_knowledge(
+    state: &ApiState,
+    council: &crate::council::CouncilNode,
+    desired: &crate::council::types::DesiredState,
+) -> LeaderKnowledge {
+    let fencing = fencing_now(state);
+    let now = std::time::Instant::now();
+    let now_ms = crate::mustard::stats::now_unix_ms();
+    let mut contacts = council.writer_contacts().lock().await;
+    contacts.observe_term(council.current_term(), now);
+    let home_heard_unix_ms = crate::standby::failover::candidates(desired, false)
+        .into_iter()
+        .map(|change| {
+            let silence = contacts.silence(&change.replica(), now).as_millis();
+            let heard = now_ms.saturating_sub(u64::try_from(silence).unwrap_or(u64::MAX));
+            (change.app, heard)
+        })
+        .collect();
+    LeaderKnowledge {
+        fencing,
+        home_heard_unix_ms,
+    }
 }
 
 /// What this node's reports say of each node's fencing, now: empty

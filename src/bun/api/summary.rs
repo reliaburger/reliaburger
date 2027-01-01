@@ -540,8 +540,8 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
     };
     let mut live_names: HashSet<String> = live.iter().map(|node| node.0.clone()).collect();
     live_names.insert(local_node_name(state));
-    let fencing = super::node_info::fencing_now(state);
-    let apps = super::node_info::council_app_evidence(&desired, Some(&live_names), &fencing);
+    let known = super::node_info::leader_knowledge(state, council, &desired).await;
+    let apps = super::node_info::council_app_evidence(&desired, Some(&live_names), &known);
     let capacity = state.aggregated_rx.as_ref().map(|reports| {
         let reports = reports.borrow();
         capacity_from_reports(&live_names, &reports, &desired.cordons)

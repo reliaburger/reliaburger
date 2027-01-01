@@ -64,14 +64,16 @@ pub struct FailoverStuck {
 
 /// What `state` says about `app`'s failover that an operator should
 /// know: why the leader would leave it to them, and a failover that needs
-/// recovery. Reads the copy's age at `now_unix_ms`, since nothing here
-/// knows when the home was last heard from, and the standby's fencing from
+/// recovery. Reads the copy's age at `home_heard_unix_ms`, when the leader
+/// last heard from the app's home, as its failover does (review of #3385):
+/// while it waits out a dead home the copy goes on ageing, but nothing more
+/// is there to lose. Reads the standby's fencing from
 /// `fencing` ([`super::failover::fencing_map`]). A standby not heard from
 /// yet, within its grace, is a wait, not a reason (review of #3363).
 pub fn failover_evidence(
     state: &crate::council::types::DesiredState,
     app: &AppId,
-    now_unix_ms: u64,
+    home_heard_unix_ms: u64,
     fencing: &super::failover::FencingMap,
 ) -> (Option<String>, Option<FailoverStuck>) {
     let withheld = super::failover::candidates(state, false)
@@ -79,7 +81,7 @@ pub fn failover_evidence(
         .find(|change| &change.app == app)
         .and_then(|change| {
             let target = super::failover::TargetFencing::of(fencing, &change.to);
-            super::failover::withheld_all(state, &change, now_unix_ms, target)
+            super::failover::withheld_all(state, &change, home_heard_unix_ms, target)
                 .into_iter()
                 .find(|why| !why.waits_for_report())
         })
@@ -238,12 +240,17 @@ pub fn short_duration(secs: u64) -> String {
 /// record is on the leader's clock too: when it assigned the standby, and
 /// when the home took each cut, clamped to the leader's clock when it
 /// recorded it. So the ages here never compare two nodes' clocks.
+///
+/// Whether the copy is late is judged at `home_heard_unix_ms`, when the
+/// leader last heard from the app's home: a dead home writes nothing more to
+/// lose while the leader waits to fail the app over (review of #3385).
 pub fn evidence(
     standbys: &Standbys,
     app: &AppId,
     spec: &AppSpec,
     placed: Option<(&crate::meat::NodeId, u64)>,
     now_unix_ms: u64,
+    home_heard_unix_ms: u64,
 ) -> Option<StandbyEvidence> {
     let max_loss = spec.standby?.max_loss;
     let max_loss_secs = max_loss.duration().as_secs();
@@ -261,7 +268,7 @@ pub fn evidence(
             failover_stuck: None,
         });
     };
-    let state = record.state(now_unix_ms, max_loss.as_millis());
+    let state = record.state(home_heard_unix_ms, max_loss.as_millis());
     let new_volume = match &record.new_volume_in_place {
         Some(held) => Some(NewVolume {
             old_home: held.node.0.clone(),
@@ -283,7 +290,7 @@ pub fn evidence(
         // wherever the record's current generation stands.
         return Some(StandbyEvidence {
             node: Some(holder.0.clone()),
-            state: if now_unix_ms.saturating_sub(cut.taken_at_unix_ms)
+            state: if home_heard_unix_ms.saturating_sub(cut.taken_at_unix_ms)
                 <= super::spec::late_copy_ms(max_loss.as_millis())
             {
                 StandbyState::Current
@@ -366,17 +373,17 @@ mod tests {
     fn an_app_without_a_standby_has_no_evidence() {
         let mut plain = spec();
         plain.standby = None;
-        assert_eq!(evidence(&assigned(), &db(), &plain, None, 0), None);
+        assert_eq!(evidence(&assigned(), &db(), &plain, None, 0, 0), None);
     }
 
     #[test]
     fn evidence_follows_the_record_from_unplaced_to_stale() {
-        let unplaced = evidence(&Standbys::default(), &db(), &spec(), None, 0).unwrap();
+        let unplaced = evidence(&Standbys::default(), &db(), &spec(), None, 0, 0).unwrap();
         assert_eq!(unplaced.state, StandbyState::Seeding);
         assert_eq!(unplaced.describe(), "standby not placed yet (max_loss 5m)");
 
         let mut standbys = assigned();
-        let seeding = evidence(&standbys, &db(), &spec(), None, 0).unwrap();
+        let seeding = evidence(&standbys, &db(), &spec(), None, 0, 0).unwrap();
         assert_eq!(
             seeding.describe(),
             "standby on b, seeding its first copy (max_loss 5m)"
@@ -402,7 +409,7 @@ mod tests {
                 &on_a(),
             )
             .unwrap();
-        let current = evidence(&standbys, &db(), &spec(), None, 131_000).unwrap();
+        let current = evidence(&standbys, &db(), &spec(), None, 131_000, 131_000).unwrap();
         assert_eq!(current.state, StandbyState::Current);
         assert_eq!(current.copy_age_secs, Some(130));
         assert_eq!(
@@ -411,13 +418,13 @@ mod tests {
         );
         // #3385: past 2m 50s the next copy is overdue, and past 4m the
         // leader won't fail over onto this one by itself.
-        let late = evidence(&standbys, &db(), &spec(), None, 201_000).unwrap();
+        let late = evidence(&standbys, &db(), &spec(), None, 201_000, 201_000).unwrap();
         assert_eq!(late.state, StandbyState::Stale);
         assert_eq!(
             late.describe(),
             "standby on b, copy 3m 20s old, late: soon too old to fail over by itself (max_loss 5m)"
         );
-        let stale = evidence(&standbys, &db(), &spec(), None, 401_000).unwrap();
+        let stale = evidence(&standbys, &db(), &spec(), None, 401_000, 401_000).unwrap();
         assert_eq!(stale.state, StandbyState::Stale);
         assert_eq!(
             stale.describe(),
@@ -430,7 +437,7 @@ mod tests {
     #[test]
     fn a_seeding_standby_says_for_how_long_and_when_it_is_slow() {
         let standbys = assigned();
-        let early = evidence(&standbys, &db(), &spec(), None, 1 + 190_000).unwrap();
+        let early = evidence(&standbys, &db(), &spec(), None, 1 + 190_000, 1 + 190_000).unwrap();
         assert_eq!(early.seeding_for_secs, Some(190));
         assert_eq!(
             early.describe(),
@@ -439,14 +446,21 @@ mod tests {
         assert!(!early.seeding_slow());
         let deadline = 1 + 300_000 + crate::standby::types::SEED_ALLOWANCE_SECS * 1000;
         assert!(
-            !evidence(&standbys, &db(), &spec(), None, deadline)
+            !evidence(&standbys, &db(), &spec(), None, deadline, deadline)
                 .unwrap()
                 .seeding_slow()
         );
         assert!(
-            evidence(&standbys, &db(), &spec(), None, deadline + 1_000)
-                .unwrap()
-                .seeding_slow()
+            evidence(
+                &standbys,
+                &db(),
+                &spec(),
+                None,
+                deadline + 1_000,
+                deadline + 1_000
+            )
+            .unwrap()
+            .seeding_slow()
         );
     }
 
@@ -476,7 +490,7 @@ mod tests {
             )
             .unwrap();
         let c = NodeId::new("c");
-        let moved = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000).unwrap();
+        let moved = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000, 61_000).unwrap();
         assert_eq!(
             moved.new_volume,
             Some(NewVolume {
@@ -492,7 +506,7 @@ mod tests {
         );
         let a = NodeId::new("a");
         assert_eq!(
-            evidence(&standbys, &db(), &spec(), Some((&a, 0)), 61_000)
+            evidence(&standbys, &db(), &spec(), Some((&a, 0)), 61_000, 61_000)
                 .unwrap()
                 .new_volume,
             None
@@ -516,7 +530,7 @@ mod tests {
                 &on_a(),
             )
             .unwrap();
-        let reseeding = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000).unwrap();
+        let reseeding = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000, 61_000).unwrap();
         assert_eq!(reseeding.node.as_deref(), Some("b"));
         assert_eq!(reseeding.copy_age_secs, Some(60));
     }
@@ -525,7 +539,7 @@ mod tests {
     fn a_standby_that_wouldnt_fit_says_so() {
         let mut standbys = assigned();
         standbys.records.get_mut(&db()).unwrap().fits = false;
-        let evidence = evidence(&standbys, &db(), &spec(), None, 0).unwrap();
+        let evidence = evidence(&standbys, &db(), &spec(), None, 0, 0).unwrap();
         assert!(!evidence.fits);
         assert!(
             evidence
@@ -552,7 +566,7 @@ mod tests {
                 &on_a(),
             )
             .unwrap();
-        let lost = evidence(&standbys, &db(), &spec(), None, 2).unwrap();
+        let lost = evidence(&standbys, &db(), &spec(), None, 2, 2).unwrap();
         assert_eq!(
             lost.describe(),
             "no standby: no other node is ready (max_loss 5m)"

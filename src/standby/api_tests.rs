@@ -1322,3 +1322,49 @@ async fn the_leader_refuses_a_standby_by_what_the_nodes_report() {
     let (status, body) = apply_db(some).await;
     assert!(!body.contains("[standby]"), "{status}: {body}");
 }
+
+/// Review of #3385: while the leader waits out a dead home, its copy goes on
+/// ageing, but nothing is being written to lose. `relish wtf` and `inspect`
+/// must judge the copy by its age when the home was last heard from, as the
+/// leader's failover does, or they'd send an operator to fail the app over
+/// by hand just before the leader does it.
+#[tokio::test]
+async fn a_dead_homes_copy_is_judged_by_its_age_at_the_homes_last_word() {
+    let council = council_with_standby("ev-home", "ev-standby").await;
+    let dir = tempfile::tempdir().unwrap();
+    let leader = node_api_full(
+        &council,
+        "ev-leader",
+        dir.path().to_path_buf(),
+        &["ev-standby"],
+        |router| router,
+    )
+    .await;
+    // Five minutes' window: a copy is too old at four.
+    let taken = crate::mustard::stats::now_unix_ms() - 250_000;
+    record_cut(&council, "ev-standby", 1, taken).await;
+    for (silent_secs, withheld) in [(100, false), (1, true)] {
+        // The leader took over that long ago and has heard nothing since.
+        *council.writer_contacts().lock().await = Default::default();
+        council.writer_contacts().lock().await.observe_term(
+            council.current_term(),
+            std::time::Instant::now() - std::time::Duration::from_secs(silent_secs),
+        );
+        let apps: serde_json::Value = reqwest::get(format!("http://{leader}/v1/diagnostics/apps"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let standby = &apps[0]["standby"];
+        let state = if withheld { "stale" } else { "current" };
+        assert_eq!(standby["state"], state, "silent {silent_secs}s: {apps}");
+        assert_eq!(
+            standby["withheld"]
+                .as_str()
+                .is_some_and(|why| why.contains("max_loss of 5m")),
+            withheld,
+            "silent {silent_secs}s: {standby}"
+        );
+    }
+}
