@@ -15101,6 +15101,187 @@ async fn a_write_through_a_node_whose_directory_names_the_old_leader_is_refused_
     }
 }
 
+/// A node outside the council whose directory names a fake leader that
+/// records every request and answers 202. Returns the worker's router and
+/// council, and what the leader has seen.
+async fn worker_of_a_recording_leader(
+    token: crate::sesame::types::ApiToken,
+) -> (
+    Router,
+    Arc<crate::council::CouncilNode>,
+    Arc<tokio::sync::Mutex<Vec<SeenAtLeader>>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leader = listener.local_addr().unwrap();
+    let seen = serve_recording_leader(listener);
+    // A test may drop the sender: the receiver keeps the last value.
+    let (_gossip, directory) = tokio::sync::watch::channel(directory_naming("node-1", leader, 1));
+    let (worker, council) = worker_with_directory(token, directory).await;
+    (worker, council, seen)
+}
+
+/// #3487: a node with no council seat holds an empty copy of the council's
+/// state, and used to answer these reads from it: no apps, no policies, no
+/// leases, each with a 200. Every [`seatless::SeatlessRead::Forwards`] row
+/// now goes to the leader with the caller's own token, never the node's, so
+/// the leader decides what the caller may see.
+#[tokio::test]
+async fn a_node_with_no_council_seat_forwards_council_reads_with_the_callers_token() {
+    let (reader, reader_key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (worker, council, seen) = worker_of_a_recording_leader(reader).await;
+
+    let forwards: Vec<String> = seatless::SEATLESS_READS
+        .iter()
+        .filter(|(_, read)| *read == seatless::SeatlessRead::Forwards)
+        .map(|(path, _)| path.replace("{id}", "7"))
+        .collect();
+    assert!(
+        forwards.iter().all(|path| !path.contains('{')),
+        "a forwarded route has a parameter this test doesn't fill in: {forwards:?}"
+    );
+    for path in &forwards {
+        let asked = format!("{path}?namespace=default");
+        let (status, reply) =
+            send_bounded(worker.clone(), "GET", &asked, &reader_key, "", &[]).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "GET {asked}: {reply}");
+        assert!(reply.contains("recorded by the leader"), "{path}: {reply}");
+    }
+    let seen_now = seen.lock().await.clone();
+    assert_eq!(
+        seen_now
+            .iter()
+            .map(|(path, ..)| path.clone())
+            .collect::<Vec<_>>(),
+        forwards
+            .iter()
+            .map(|path| format!("{path}?namespace=default"))
+            .collect::<Vec<_>>(),
+        "each read reaches the leader once, with its query"
+    );
+    assert!(
+        seen_now.iter().all(|(_, bearer, marked, _)| *marked
+            && bearer.as_deref() == Some(format!("Bearer {reader_key}").as_str())),
+        "each forward carries the caller's token and the forwarded mark: {seen_now:?}"
+    );
+
+    // The node relay passes a request on for a person and asks for this
+    // node's own answer: it gets that, and the leader isn't asked.
+    let (status, reply) = send_bounded(
+        worker.clone(),
+        "GET",
+        "/v1/policies",
+        &reader_key,
+        "",
+        &[(FORWARDED_FOR_USER_HEADER, "1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // A read another node already forwarded here isn't forwarded again.
+    let (status, reply) = send_bounded(
+        worker.clone(),
+        "GET",
+        "/v1/policies",
+        &reader_key,
+        "",
+        &[
+            (FORWARDED_FOR_USER_HEADER, "1"),
+            (LEADER_FORWARDED_HEADER, "1"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(seen.lock().await.len(), forwards.len(), "nothing more");
+    council.shutdown().await.unwrap();
+}
+
+/// #3487: a node with no council seat that knows no leader says so. It used
+/// to answer 200 with nothing, which a caller can't tell from a cluster
+/// that has nothing.
+#[tokio::test]
+async fn a_node_with_no_council_seat_and_no_leader_refuses_council_reads() {
+    let (reader, reader_key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let (_gossip, directory) =
+        tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory::default());
+    let (worker, council) = worker_with_directory(reader, directory).await;
+    for path in [
+        "/v1/apps",
+        "/v1/policies",
+        "/v1/leases",
+        "/v1/cluster/nodes",
+    ] {
+        let (status, reply) = send_bounded(worker.clone(), "GET", path, &reader_key, "", &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GET {path}: {reply}"
+        );
+        assert!(reply.contains("no cluster leader known yet"), "{reply}");
+    }
+    council.shutdown().await.unwrap();
+}
+
+/// A node with a seat answers council reads from its own copy, as before:
+/// the leader's router, asked directly, sends nothing anywhere.
+#[tokio::test]
+async fn a_node_with_a_council_seat_answers_council_reads_itself() {
+    let (reader, reader_key) = a_user_token(crate::sesame::types::ApiRole::ReadOnly);
+    let nodes = council_of(3).await;
+    for node in &nodes[..2] {
+        let app = router_over(node.clone(), reader.clone());
+        for path in ["/v1/policies", "/v1/leases", "/v1/proposals"] {
+            let (status, reply) =
+                send_bounded(app.clone(), "GET", path, &reader_key, "", &[]).await;
+            assert_eq!(status, StatusCode::OK, "GET {path}: {reply}");
+        }
+    }
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+/// #3487: these writes check the request against the council's state before
+/// they forward it: is there such a run, such a deploy, such a lease. A node
+/// with no council seat holds none of it, and answered 404 for what the
+/// leader holds. It now forwards first, as the caller, and the leader
+/// checks.
+#[tokio::test]
+async fn a_node_with_no_council_seat_forwards_writes_it_cant_check_itself() {
+    let (deployer, deployer_key) = a_user_token(crate::sesame::types::ApiRole::Deployer);
+    let (worker, council, seen) = worker_of_a_recording_leader(deployer).await;
+
+    let calls: [(&str, &str, &[(&str, &str)]); 3] = [
+        (
+            "/v1/jobs/runs/7/replay",
+            r#"{"acknowledged":true,"node":"n9","grant_digest":"none"}"#,
+            &[],
+        ),
+        ("/v1/deploys/operations/deploy-7/cancel", "", &[]),
+        (
+            "/v1/apply",
+            "[app.web]\nimage = \"x:1\"\n",
+            &[("x-reliaburger-test-lease", "lease-7")],
+        ),
+    ];
+    for (path, body, headers) in calls {
+        let (status, reply) =
+            send_bounded(worker.clone(), "POST", path, &deployer_key, body, headers).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "POST {path}: {reply}");
+    }
+    let seen = seen.lock().await.clone();
+    assert_eq!(
+        seen.iter()
+            .map(|(path, ..)| path.as_str())
+            .collect::<Vec<_>>(),
+        calls.map(|(path, ..)| path)
+    );
+    assert!(
+        seen.iter().all(|(_, bearer, marked, _)| *marked
+            && bearer.as_deref() == Some(format!("Bearer {deployer_key}").as_str())),
+        "each forward carries the caller's token and the forwarded mark: {seen:?}"
+    );
+    council.shutdown().await.unwrap();
+}
+
 /// A failover of `default/db` from node-1 to node-2, completed.
 fn a_completed_failover() -> crate::moves::MoveRecord {
     crate::moves::MoveRecord {

@@ -426,6 +426,18 @@ pub async fn replay_handler(
             "replay requires acknowledged=true and accepts repeated side effects",
         );
     }
+    // A node with no council seat holds no runs to find this one among
+    // (#3487): the leader looks, and checks the caller against the run.
+    if let Some(council) = super::api::seatless::council_without_a_seat(&state) {
+        return super::batch::forward_to_leader(
+            &state,
+            council,
+            &format!("/v1/jobs/runs/{id}/replay"),
+            body,
+            &headers,
+        )
+        .await;
+    }
     let arrays = read_task_arrays(&state).await;
     let Some(record) = arrays.get(id) else {
         return error(StatusCode::NOT_FOUND, "unknown run");

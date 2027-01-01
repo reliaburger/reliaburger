@@ -2870,6 +2870,35 @@ How the directory reaches the resolver took two tries. The first added a 32nd ar
 
 Gossip is a hint, and a hint goes stale. After an election a worker's directory names the old leader until the new leader's gossip arrives. `a_write_through_a_node_whose_directory_names_the_old_leader_is_refused_until_it_names_the_new_one` stages exactly that with the in-memory Raft router: three voters, and a worker outside them whose directory it controls. It cuts node 1 off, waits for a new leader, and applies through the worker. The request reaches node 1 carrying `x-reliaburger-forwarded`, node 1 can't confirm it leads, and the second guard answers 503 without forwarding again. The worker relays that 503 with node 1's own words, "already forwarded to this node, which can't confirm it leads". The test then checks that no node holds the refused write, heals the partition, and gets the same refusal from node 1 as a follower. Only when the directory names the new leader does the write land. So a stale directory costs a retry and never a lost or falsely reported write: the worker never answers for the leader, it only passes on what the node it asked said.
 
+Forwarding the writes left the quiet half of #3487: the reads. A worker's copy of the council's state is empty and stays empty, so every handler that answered from `council.desired_state()` answered "nothing" with a 200. `GET /v1/apps` said `[]`, so `relish apply --dry-run` of a file that was already applied said "1 to create". `relish policy audit` found no policies to audit on a cluster with three. You can't tell that answer from a cluster that really has nothing, which makes it worse than the 503 was.
+
+Twenty handlers had the fault, and the first instinct is twenty fixes: find each `desired_state()` and put a forward in front of it. That is how #436 fixed one of them, and how the other nineteen got left behind. So the fix is one function and one table, in `src/bun/api/seatless.rs`:
+
+```rust
+pub(crate) enum SeatlessRead {
+    Forwards,
+    AsksItself(&'static str),
+    NodeLocal(&'static str),
+    Gap(&'static str),
+}
+
+pub(crate) const SEATLESS_READS: &[(&str, SeatlessRead)] = &[
+    ("/v1/health", NodeLocal("this node's own liveness")),
+    ("/v1/apps", Forwards),
+    // ...
+];
+```
+
+An enum variant in Rust can carry data, and here three of the four carry a `&'static str`: a string slice that lives for the whole program, which is what a string literal is. That makes the reason part of the value. You can't write `NodeLocal` without saying why the answer is this node's own, because the variant doesn't exist without its text.
+
+`forward_council_reads` is an axum middleware: a function that takes the request and a `Next`, and either calls `next.run(request)` to let the handler answer or answers itself. It's mounted with `route_layer` inside the authentication layer, so by the time it runs the caller has been checked once by this node. For a `GET` whose route is `Forwards`, on a node that `has_council_seat` says is outside Raft's membership, it sends the request to the leader with `forward_get_to_leader`, which copies the caller's `Authorization` and `Cookie` headers and nothing of the node's. That's the rule that keeps this safe: the leader sees the caller's own credential, so it authorises and filters exactly as if it had been asked directly. A worker that fetched as itself would get the whole answer, and would have to filter it for the caller as well as the leader does. `GET /v1/moves` got that wrong once (#3461). A voter or a learner has a seat and a real copy, and answers from it as before.
+
+Two requests don't get forwarded. One that already carries `x-reliaburger-forwarded` gets the 503 from the second guard, so a directory that points at a worker can't start a loop. And one that a node passed on for a person without that mark came through the node relay (`/v1/nodes/{node}/relay/...`), whose caller asked for that node's own answer: `relish council` and the per-node GitOps drift check rely on it.
+
+`every_read_says_what_it_does_without_a_council_seat` holds the line. It walks every `GET` row of `ROUTE_MATRIX`, the table from chapter 10 that a new route already has to join, and fails for one with no row in `SEATLESS_READS`. So the next person to add a read has to choose, with the handler open in front of them. The table is honest about what's left, too: the `Gap` rows are reads that still lean on the empty copy, such as the dashboard's GitOps and proposals pages, which can't be forwarded because a browser session belongs to the node that issued it.
+
+Three writes had a smaller version of the same fault. A job replay, a deploy cancel and an apply under a test lease each looked the object up in the council's state before forwarding, so a worker answered 404 for a run the leader holds. `council_without_a_seat` gives them the same test the layer uses, and on a worker they forward first. The last piece was in relish. The dry run read the policies with `.unwrap_or_default()`, which turns any error into "no policies": a failed read printed a clean plan for a file a policy would refuse. It's a `?` now, so the dry run fails with the API's own error. `unwrap_or_default` is the right tool when the default means the same thing as the failure. Here it meant the opposite.
+
 The tests build the gap with the in-memory Raft router. Three nodes elect node 1, then the router partitions node 1 from both followers and the test waits until `is_leader` fails while `current_leader` still answers `Some(1)`. Node 1's API port is a bare TCP listener that counts every connection it accepts. `a_leader_without_quorum_answers_503_instead_of_forwarding_to_itself` sends apply, stop, batch submit, batch status, upgrade start and abort, the desired-apps read and a build signature to node 1, expects 503 from each, and expects the counter to read zero. Before the fix, the first call came back 502: node 1 had connected to itself, and the counting listener hung up. `a_follower_never_forwards_a_request_another_node_already_forwarded` sends the same calls with the header to a healthy follower, whose leader is a fake that records what reaches it, and expects 503 from each and nothing recorded. `a_follower_marks_every_request_it_forwards_to_the_leader` checks the other side: the fake leader sees the header on everything it receives.
 
 ### Deadlines we didn't choose

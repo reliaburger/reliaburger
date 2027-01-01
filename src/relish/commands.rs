@@ -138,12 +138,10 @@ pub(crate) async fn live_plan(
     let (current, committed_policies) = match client.health().await {
         Ok(()) => (
             Some(client.current_resources().await?),
-            // A standalone node has no council and so no policies.
-            client
-                .policies()
-                .await
-                .map(|listing| listing.policies)
-                .unwrap_or_default(),
+            // A standalone node has no council and answers with no policies.
+            // A read that fails is an error: a plan made without the
+            // policies would show no denial for a file they refuse (#3487).
+            client.policies().await?.policies,
         ),
         Err(_) => (None, Default::default()),
     };
@@ -10744,5 +10742,73 @@ mod json_shapes {
                 volume: None,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod dry_run_tests {
+    use super::*;
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+
+    /// A Bun that is live and lists no apps, and answers `GET /v1/policies`
+    /// with `policies`.
+    async fn bun_answering_policies(policies: (StatusCode, serde_json::Value)) -> BunClient {
+        let app = axum::Router::new()
+            .route(
+                "/v1/health",
+                get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+            )
+            .route("/v1/apps", get(|| async { Json(serde_json::json!([])) }))
+            .route(
+                "/v1/policies",
+                get(move || {
+                    let (status, body) = policies.clone();
+                    async move { (status, Json(body)) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        BunClient::new(&format!("http://{address}"))
+    }
+
+    /// #3487: the dry run read the policies with `.unwrap_or_default()`, so
+    /// a failed read became "no policies" and the plan printed with no
+    /// denials: a clean plan for a file a policy refuses. Now the failed
+    /// read fails the dry run, with the API's own words.
+    #[tokio::test]
+    async fn a_dry_run_that_cant_read_the_policies_fails_instead_of_planning_without_them() {
+        let config = Config::parse("[app.web]\nimage = \"x:1\"\n").unwrap();
+        let client = bun_answering_policies((
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "no cluster leader known yet; retry shortly"}),
+        ))
+        .await;
+        let error = live_plan(&config, &client)
+            .await
+            .expect_err("a plan made without the policies");
+        assert!(
+            error.to_string().contains("no cluster leader known yet"),
+            "{error}"
+        );
+
+        // An older relish reading a policy it can't decode is the same case.
+        let client = bun_answering_policies((
+            StatusCode::OK,
+            serde_json::json!({"policies": {"p": {"from_the_future": true}}, "generation": 1}),
+        ))
+        .await;
+        assert!(live_plan(&config, &client).await.is_err());
+
+        // With the policies read, the plan is made as before.
+        let client = bun_answering_policies((
+            StatusCode::OK,
+            serde_json::to_value(crate::policy::PolicyListing::default()).unwrap(),
+        ))
+        .await;
+        let plan = live_plan(&config, &client).await.unwrap();
+        assert!(plan.policy.denials.is_empty(), "{:?}", plan.policy.denials);
     }
 }

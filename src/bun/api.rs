@@ -76,6 +76,7 @@ mod registry;
 mod rehearsals;
 use rehearsals::{rehearsal_finish_handler, rehearsal_start_handler, rehearsals_handler};
 mod resilience;
+pub(crate) mod seatless;
 mod secrets;
 mod snapshots;
 mod standby;
@@ -1330,6 +1331,12 @@ pub fn router_from_state(
             "/v1/identity/signing-key/rotate",
             post(signing_key_rotate_handler),
         )
+        // Innermost: a read a node with no council seat sends to the leader
+        // (#3487) is authenticated and audited here first, like any other.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            seatless::forward_council_reads,
+        ))
         // Inside the auth layer, so it sees who the caller is (#685).
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),

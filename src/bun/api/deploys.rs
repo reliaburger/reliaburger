@@ -25,6 +25,29 @@ pub(super) async fn deploy_cancel_handler(
         .chain(&snapshot.history)
         .find(|operation| operation.id.as_str() == id)
     else {
+        // A node with no council seat knows its own agent's operations and
+        // none of the council's (#3487): the leader looks for this one.
+        if let Some(council) = super::seatless::council_without_a_seat(&state) {
+            return match crate::cluster::http::peer_path(&[
+                "v1",
+                "deploys",
+                "operations",
+                id.as_str(),
+                "cancel",
+            ]) {
+                Ok(path) => {
+                    crate::bun::batch::forward_to_leader(
+                        &state,
+                        council,
+                        &path,
+                        String::new(),
+                        &headers,
+                    )
+                    .await
+                }
+                Err(error) => peer_path_refusal(&error),
+            };
+        }
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "deploy operation not found on this node"})),

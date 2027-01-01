@@ -11766,6 +11766,39 @@
           "sources": [
             "tests/seatless_node.rs"
           ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-a_dry_run_through_a_node_with_no_council_seat_finds_an_applied_app_unchanged",
+          "binary": "reliaburger::seatless_node",
+          "test": "a_dry_run_through_a_node_with_no_council_seat_finds_an_applied_app_unchanged",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-council_state_reads_through_a_node_with_no_council_seat_match_the_leaders",
+          "binary": "reliaburger::seatless_node",
+          "test": "council_state_reads_through_a_node_with_no_council_seat_match_the_leaders",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
+        },
+        {
+          "id": "issue-3487-reliaburger-seatless_node-the_node_list_through_a_node_with_no_council_seat_marks_the_council_and_the_leader",
+          "binary": "reliaburger::seatless_node",
+          "test": "the_node_list_through_a_node_with_no_council_seat_marks_the_council_and_the_leader",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/seatless_node.rs"
+          ]
         }
       ]
     }

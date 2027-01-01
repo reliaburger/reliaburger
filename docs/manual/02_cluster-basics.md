@@ -179,6 +179,23 @@ leaders. A cluster created with a council size shows it on a `Size:` line
 `relish status` sums it up on its `council` line: the leader and its term,
 the voters, and whether quorum holds.
 
+You can point relish at any node. A cluster of more than seven nodes, or one
+created with a smaller council size, has nodes with no council seat, and such
+a node holds no copy of the council's state. It passes what it can't answer
+on to the leader with your own credential, so the leader checks what you may
+do and see: `apply`, `scale`, `stop`, `delete`, `rollback`, `batch`, the
+token commands, and the reads of apps, jobs, policies, leases, proposals,
+GitOps, deploys, rehearsals and rollouts. If it can't reach the leader it
+answers 503 and says so; it never answers "nothing" for something it doesn't
+hold. `relish apply --dry-run` through it shows the same plan as through the
+leader, and a dry run that can't read the cluster's policies fails, because a
+plan made without them could look clean for a file a policy refuses.
+
+Three things still need a council node, which `relish council` names: the
+dashboard's GitOps, proposals and batch pages, `relish build` into a
+namespace other than `default`, and a fault injected with an agent token
+([#3487](https://github.com/reliaburger/reliaburger/issues/3487)).
+
 The council heals itself: lose a voter and the reconciler swaps a caught-up
 node in for it, in one membership change, so the voter count stays odd. A voter whose disk is at least 95% full for ten minutes
 (measured on the filesystem holding `<data>/raft`) asks to be replaced the same

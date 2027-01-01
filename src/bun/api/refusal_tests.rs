@@ -2388,41 +2388,6 @@ impl SecondNode {
         let (agent, counted, agent_commands) = counted_agent(&stop, &logs.path().join("volumes"));
         let membership = Arc::new(RwLock::new(Vec::new()));
         let log_store = crate::ketchup::log_store::LogStore::new(logs.path().to_path_buf());
-        let app = router_with_upgrade(
-            counted,
-            None,
-            Some(Arc::new(RwLock::new(log_store))),
-            Some(Arc::new(RwLock::new(
-                crate::bun::agent::DeployHistory::default(),
-            ))),
-            None,
-            None,
-            Some(Arc::clone(&council)),
-            Some(Arc::clone(&cluster.tokens)),
-            cluster.node.bearer.clone(),
-            None,
-            Some(Arc::clone(&membership)),
-            None,
-            None,
-            9117,
-            Some(Arc::new(RwLock::new(crate::bun::events::EventStore::new()))),
-            None,
-            None,
-            "default".to_string(),
-            Some(name.to_string()),
-            crate::bun::build_runner::BuildSettings::with_timeout(900),
-            crate::cluster::ClusterHttp::plaintext(),
-            5050,
-            "http",
-            256 * 1024 * 1024,
-            false,
-            capabilities(),
-            crate::bun::readiness::ReadinessTracker::new(),
-            None,
-            None,
-            None,
-            None,
-        );
         // The leader again, on the port the worker knows it by, so every
         // request one node sends the other is counted, by whose credential
         // it carries.
@@ -2474,7 +2439,43 @@ impl SecondNode {
                 }),
                 ..Default::default()
             });
-        let app = app.layer(axum::Extension(LeaderDirectory(watching)));
+        let mut state = api_state(
+            counted,
+            None,
+            Some(Arc::new(RwLock::new(log_store))),
+            Some(Arc::new(RwLock::new(
+                crate::bun::agent::DeployHistory::default(),
+            ))),
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            Some(Arc::clone(&cluster.tokens)),
+            cluster.node.bearer.clone(),
+            None,
+            Some(Arc::clone(&membership)),
+            None,
+            None,
+            9117,
+            Some(Arc::new(RwLock::new(crate::bun::events::EventStore::new()))),
+            None,
+            None,
+            "default".to_string(),
+            Some(name.to_string()),
+            crate::bun::build_runner::BuildSettings::with_timeout(900),
+            crate::cluster::ClusterHttp::plaintext(),
+            5050,
+            "http",
+            256 * 1024 * 1024,
+            false,
+            capabilities(),
+            crate::bun::readiness::ReadinessTracker::new(),
+            None,
+            None,
+            None,
+        );
+        // As `bun` sets it: forwarding reads the directory from the state.
+        state.directory = Some(watching);
+        let app = router_from_state(state, None);
         let (home, foreign) = &cluster.certificates;
         let address = serve(with_peer_certificates(app, home, foreign), &stop).await;
         *membership.write().await = [("node-1", leader), (name, address)]

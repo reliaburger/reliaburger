@@ -3178,5 +3178,23 @@
     "function": "token_writes_through_a_node_with_no_council_seat_reach_the_leader",
     "binary": "reliaburger::seatless_node",
     "test": "token_writes_through_a_node_with_no_council_seat_reach_the_leader"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "a_dry_run_through_a_node_with_no_council_seat_finds_an_applied_app_unchanged",
+    "binary": "reliaburger::seatless_node",
+    "test": "a_dry_run_through_a_node_with_no_council_seat_finds_an_applied_app_unchanged"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "council_state_reads_through_a_node_with_no_council_seat_match_the_leaders",
+    "binary": "reliaburger::seatless_node",
+    "test": "council_state_reads_through_a_node_with_no_council_seat_match_the_leaders"
+  },
+  {
+    "source": "tests/seatless_node.rs",
+    "function": "the_node_list_through_a_node_with_no_council_seat_marks_the_council_and_the_leader",
+    "binary": "reliaburger::seatless_node",
+    "test": "the_node_list_through_a_node_with_no_council_seat_marks_the_council_and_the_leader"
   }
 ]

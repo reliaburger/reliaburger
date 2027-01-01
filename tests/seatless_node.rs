@@ -72,7 +72,9 @@ impl Node {
         self.client
             .http()
             .unwrap()
-            .get(format!("{}/v1/apps", self.endpoint))
+            // A read the node answers itself. One it forwards would come
+            // back with the leader's 401 while its own list is still empty.
+            .get(format!("{}/v1/volumes", self.endpoint))
             .header("authorization", "Bearer rbrg_never_issued")
             .timeout(Duration::from_secs(20))
             .send()
@@ -488,7 +490,7 @@ async fn apply_through_a_node_with_no_council_seat_commits_the_app() {
 }
 
 #[tokio::test]
-#[ignore = "three real Bun processes; empty-state council reads/dry-run, #3487 step 2 (reads not yet forwarded)"]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
 async fn a_dry_run_through_a_node_with_no_council_seat_finds_an_applied_app_unchanged() {
     let cluster = Cluster::start().await;
     let app = cluster.app_manifest();
@@ -611,6 +613,15 @@ const COUNCIL_READS: &[CouncilRead] = &[
         each(&answer["join_tokens"], "node_id")
     }),
     ("/v1/resilience", |answer| answer["council"].clone()),
+    // The deploy of the app applied above is in the leader's history.
+    ("/v1/deploys/operations", |answer| each(&answer["history"], "id")),
+    // Empty on both nodes here: nothing rehearses, rolls or is reserved.
+    // They show the route answers through the worker at all.
+    ("/v1/deploys/active", whole),
+    ("/v1/rehearsals", whole),
+    ("/v1/os/rollout", whole),
+    ("/v1/upgrade/cluster", whole),
+    ("/v1/chaos/status", whole),
     // Already forwarded or taken from the leader's security view: these
     // pass, and show the comparison itself holds.
     ("/v1/diagnostics/apps", whole),
@@ -618,7 +629,7 @@ const COUNCIL_READS: &[CouncilRead] = &[
 ];
 
 #[tokio::test]
-#[ignore = "three real Bun processes; empty-state council reads/dry-run, #3487 step 2 (reads not yet forwarded)"]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
 async fn council_state_reads_through_a_node_with_no_council_seat_match_the_leaders() {
     let cluster = Cluster::start().await;
     // Give the leader something of each kind to show.
@@ -697,7 +708,7 @@ async fn council_state_reads_through_a_node_with_no_council_seat_match_the_leade
 }
 
 #[tokio::test]
-#[ignore = "three real Bun processes; empty-state council reads/dry-run, #3487 step 2 (reads not yet forwarded)"]
+#[ignore = "three real Bun processes; run with make test-cluster (#3487)"]
 async fn the_node_list_through_a_node_with_no_council_seat_marks_the_council_and_the_leader() {
     let cluster = Cluster::start().await;
     let marks = |listed: Value| -> Vec<(String, bool, bool)> {

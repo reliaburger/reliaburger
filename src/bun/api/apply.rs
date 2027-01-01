@@ -432,6 +432,36 @@ pub(super) async fn apply_handler(
             return (StatusCode::FORBIDDEN, error.to_string()).into_response();
         }
     }
+    // A node with no council seat holds no test leases to find this one
+    // among (#3487): the whole request goes to the leader, as the caller.
+    if lease_id.is_some()
+        && let Some(council) = super::seatless::council_without_a_seat(&state)
+    {
+        let response = if config.job.is_empty() {
+            cluster_apply(
+                state.clone(),
+                Arc::clone(council),
+                config,
+                body,
+                lease_id,
+                headers,
+                None,
+                None,
+                auth.map(|extension| extension.0),
+                None,
+            )
+            .await
+        } else {
+            let images = crate::pickle::binding::distinct_images(&config);
+            crate::bun::batch::forward_job_apply_to_leader(&state, council, body, &headers, images)
+                .await
+        };
+        return crate::sesame::auth::end_with_credential(
+            response,
+            watch,
+            credential_ended_apply_event(),
+        );
+    }
     let mut lease_owner_id = None;
     let mut image_lease = None;
     if let Some(lease_id) = &lease_id {
