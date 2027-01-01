@@ -2619,8 +2619,8 @@ enum SecretAction {
         #[arg(long)]
         finalize: bool,
         /// The namespace whose key to rotate. Defaults to "default".
-        #[arg(long, default_value = "default")]
-        namespace: String,
+        #[arg(long)]
+        namespace: Option<String>,
     },
 }
 
@@ -4199,7 +4199,7 @@ async fn main() -> ExitCode {
             SecretAction::Rotate {
                 finalize,
                 namespace,
-            } => commands::secret_rotate(*finalize, namespace, cli.output).await,
+            } => commands::secret_rotate(*finalize, namespace.as_deref(), cli.output).await,
             SecretAction::Keygen { out } => reliaburger::relish::cluster_export::keygen(out)
                 .map_err(Into::into)
                 .and_then(|report| reliaburger::relish::output::print_output(&report, cli.output)),
@@ -6262,16 +6262,20 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Secret {
-                action: SecretAction::Rotate { finalize: true, ref namespace }
+                action: SecretAction::Rotate { finalize: true, namespace: Some(ref namespace) }
             }) if namespace == "team-a"
         ));
-        // With no namespace it's `default`'s key, never the cluster's.
+        // With no namespace the command rotates `default`'s key, never the
+        // cluster's, and says so (`commands::SecretRotation`).
         let cli = Cli::try_parse_from(["relish", "secret", "rotate"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Secret {
-                action: SecretAction::Rotate { finalize: false, ref namespace }
-            }) if namespace == "default"
+                action: SecretAction::Rotate {
+                    finalize: false,
+                    namespace: None
+                }
+            })
         ));
     }
 

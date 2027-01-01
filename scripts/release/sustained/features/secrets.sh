@@ -15,7 +15,7 @@
 #   soak-secret-ns  one instance, in the soak-secret namespace
 #                   (secrets.toml); SOAK_SECRET is sealed to its key
 #
-# Every namespace has its own key (#3409). Up to 0.4.2 `default` shared the
+# Every namespace has its own key (#3409). Up to 0.4.3 `default` shared the
 # cluster's key, which is why these hooks, the checker's items and the
 # record's rows call `default`'s key the `cluster` scope. The names stay so
 # that records compare across releases; `relish secret pubkey` and `rotate`

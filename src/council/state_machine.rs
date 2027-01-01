@@ -2171,15 +2171,22 @@ impl StateMachineInner {
                 let response = self.apply_request_at(change, position);
                 // A namespace and its key commit together or not at all:
                 // a change that changed nothing leaves no key behind.
-                if matches!(
-                    response,
+                let changed_nothing = match &response {
                     Some(
                         CouncilResponse::Refused { .. }
-                            | CouncilResponse::PolicyGenerationMoved { .. }
-                            | CouncilResponse::LeaseGenerationMoved { .. }
-                            | CouncilResponse::RevisionMoved
-                    )
-                ) {
+                        | CouncilResponse::PolicyGenerationMoved { .. }
+                        | CouncilResponse::LeaseGenerationMoved { .. }
+                        | CouncilResponse::RevisionMoved,
+                    ) => true,
+                    // A proposal that failed or was refused wrote no app.
+                    Some(CouncilResponse::Proposal(outcome)) => matches!(
+                        outcome.as_ref(),
+                        crate::proposal::ProposalOutcome::Failed { .. }
+                            | crate::proposal::ProposalOutcome::Refused { .. }
+                    ),
+                    _ => false,
+                };
+                if changed_nothing {
                     self.state
                         .security_state
                         .age_keypairs
@@ -9370,6 +9377,64 @@ mod tests {
         );
         assert!(inner.state.security_state.age_keypairs.is_empty());
         assert!(inner.state.namespaces.is_empty());
+    }
+
+    /// A proposal that isn't applied wrote no app, so it made no namespace.
+    #[test]
+    fn a_proposal_that_is_refused_leaves_no_namespace_key_behind() {
+        use crate::sesame::types::AgeKeyScope;
+        let mut inner = StateMachineInner::default();
+
+        let response = inner.apply_request(&RaftRequest::WithNamespaceKeys {
+            keys: vec![test_age_keypair(
+                AgeKeyScope::Namespace("shop".into()),
+                0,
+                false,
+            )],
+            change: Box::new(approve_entry(7, 0, 1_000)),
+        });
+
+        assert!(
+            matches!(
+                proposal_outcome(response),
+                crate::proposal::ProposalOutcome::Refused { .. }
+            ),
+            "there is no proposal 7"
+        );
+        assert!(inner.state.security_state.age_keypairs.is_empty());
+    }
+
+    /// The approval names only an id: the proposer finds the proposal in
+    /// its applied state, and names nothing for one it hasn't seen.
+    #[test]
+    fn applying_or_undoing_a_proposal_names_its_apps_namespaces() {
+        let mut inner = StateMachineInner::default();
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: web_app(),
+            spec: shop_web(2),
+        });
+        let create = scale_proposal(&inner.state, 4, 1_000);
+        let created = proposal_outcome(inner.apply_request(&create));
+        let crate::proposal::ProposalOutcome::Created { proposal } = created else {
+            panic!("{created:?}");
+        };
+        let shop = std::collections::BTreeSet::from(["shop".to_string()]);
+
+        let apply = approve_entry(proposal.id.0, 0, 2_000);
+        assert!(apply.namespaces_named().is_empty());
+        assert_eq!(apply.namespaces_named_in(&inner.state), shop);
+        let undo = RaftRequest::ProposalUndo {
+            id: proposal.id,
+            by: proposer("alice", crate::sesame::types::TokenKind::Human),
+            policy_generation: 0,
+            observed_at_unix_ms: 3_000,
+        };
+        assert_eq!(undo.namespaces_named_in(&inner.state), shop);
+        assert!(
+            approve_entry(99, 0, 2_000)
+                .namespaces_named_in(&inner.state)
+                .is_empty()
+        );
     }
 
     /// Two entries can carry a key for one namespace, when the leader read

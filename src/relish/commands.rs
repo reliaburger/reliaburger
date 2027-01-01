@@ -3834,14 +3834,55 @@ impl std::fmt::Display for GitopsChange<'_> {
 
 /// Rotate or finalise a secret encryption key; the node answers in a
 /// sentence, which `-o json` prints as `{"message": ...}`.
+///
+/// With no `namespace` it's the `default` namespace's key, and the answer
+/// says so: every namespace has its own, and one rotation covers one.
 pub async fn secret_rotate(
     finalize: bool,
-    namespace: &str,
+    namespace: Option<&str>,
     output: OutputFormat,
 ) -> Result<(), RelishError> {
     let client = BunClient::default_local();
-    let message = client.secret_rotate(finalize, Some(namespace)).await?;
-    print_output(&super::output::Message { message }, output)
+    let rotated = namespace.unwrap_or(crate::sesame::types::DEFAULT_NAMESPACE);
+    let message = client.secret_rotate(finalize, Some(rotated)).await?;
+    print_output(&SecretRotation::new(namespace, message), output)
+}
+
+/// What `relish secret rotate` did, start or finalise: the namespace whose
+/// key it was, the node's sentence (which names it too), and a reminder
+/// when nobody named a namespace.
+#[derive(Debug, serde::Serialize)]
+pub struct SecretRotation<'a> {
+    pub namespace: &'a str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// The reminder under a rotation that named no namespace.
+const OTHER_NAMESPACES_ROTATE_SEPARATELY: &str = "Only the default namespace's key: other \
+     namespaces have keys of their own, and each rotates separately (--namespace).";
+
+impl<'a> SecretRotation<'a> {
+    fn new(asked: Option<&'a str>, message: String) -> Self {
+        Self {
+            namespace: asked.unwrap_or(crate::sesame::types::DEFAULT_NAMESPACE),
+            message,
+            note: asked
+                .is_none()
+                .then_some(OTHER_NAMESPACES_ROTATE_SEPARATELY),
+        }
+    }
+}
+
+impl std::fmt::Display for SecretRotation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "{}", self.message)?;
+        if let Some(note) = self.note {
+            writeln!(f, "{note}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Sign a Pickle-hosted image with the operator's key and attach the
@@ -9811,6 +9852,31 @@ mod json_shapes {
                 token: "rbj_secret",
             })
         );
+    }
+
+    /// `relish secret rotate` names the namespace, and run without
+    /// `--namespace` it says the other namespaces' keys are separate.
+    #[test]
+    fn a_rotation_says_which_namespace_and_that_others_rotate_separately() {
+        let message = "namespace default secret key rotated to generation 1".to_string();
+        let unnamed = SecretRotation::new(None, message.clone());
+        assert_eq!(unnamed.namespace, "default");
+        assert_eq!(
+            unnamed.to_string(),
+            "namespace default secret key rotated to generation 1\n\
+             Only the default namespace's key: other namespaces have keys of their own, and \
+             each rotates separately (--namespace).\n"
+        );
+        let named = SecretRotation::new(Some("team-a"), "namespace team-a ...".to_string());
+        assert_eq!(named.namespace, "team-a");
+        assert_eq!(named.to_string(), "namespace team-a ...\n");
+        let default_named = SecretRotation::new(Some("default"), message);
+        assert!(
+            default_named.note.is_none(),
+            "asked for by name: no reminder"
+        );
+        insta::assert_snapshot!("secret_rotate", json(&unnamed));
+        insta::assert_snapshot!("secret_rotate_named", json(&named));
     }
 
     #[test]

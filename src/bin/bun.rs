@@ -618,13 +618,19 @@ const COUNCIL_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// wake-up, a token created on the leader was refused here as "invalid
 /// token" for up to one interval. A closed channel leaves only the tick:
 /// `select!` skips a branch whose pattern doesn't match, so it can't spin.
+///
+/// `wanted` wakes it too: a launch that found no key for its namespace asks
+/// for the leader's view now, so its retry doesn't wait out the interval
+/// (#3409).
 async fn next_security_refresh(
     ticker: &mut tokio::time::Interval,
     token_updates: &mut tokio::sync::watch::Receiver<Vec<reliaburger::sesame::types::ApiToken>>,
+    wanted: &tokio::sync::Notify,
 ) {
     tokio::select! {
         _ = ticker.tick() => {}
         Ok(()) = token_updates.changed() => {}
+        _ = wanted.notified() => {}
     }
 }
 
@@ -2748,7 +2754,11 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     loop {
                         tokio::select! {
                             _ = attempt_shutdown.cancelled() => break,
-                            _ = next_security_refresh(&mut ticker, &mut token_updates) => {
+                            _ = next_security_refresh(
+                                &mut ticker,
+                                &mut token_updates,
+                                refresh_council.security_refresh_wanted(),
+                            ) => {
                                 refresh_leader_security_view(
                                     &refresh_council,
                                     refresh_view_client.as_deref(),
@@ -6313,18 +6323,38 @@ mod tests {
         ticker.tick().await;
         let started = tokio::time::Instant::now();
 
+        let wanted = tokio::sync::Notify::new();
         sender.send_replace(vec![created.token]);
-        next_security_refresh(&mut ticker, &mut updates).await;
+        next_security_refresh(&mut ticker, &mut updates, &wanted).await;
         assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 
         // Nothing changed since: the tick.
-        next_security_refresh(&mut ticker, &mut updates).await;
+        next_security_refresh(&mut ticker, &mut updates, &wanted).await;
         assert_eq!(started.elapsed(), SECURITY_REFRESH_INTERVAL);
 
         // A closed channel neither spins nor stops the tick.
         drop(sender);
-        next_security_refresh(&mut ticker, &mut updates).await;
+        next_security_refresh(&mut ticker, &mut updates, &wanted).await;
         assert_eq!(started.elapsed(), SECURITY_REFRESH_INTERVAL * 2);
+    }
+
+    /// #3409: a launch that found no key for its namespace asks for the
+    /// refresh, and the request is kept until the loop gets to it.
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_waiting_for_a_key_wakes_the_security_refresh_before_its_tick() {
+        let (_sender, mut updates) = tokio::sync::watch::channel(Vec::new());
+        let mut ticker = tokio::time::interval(SECURITY_REFRESH_INTERVAL);
+        ticker.tick().await;
+        let started = tokio::time::Instant::now();
+        let wanted = tokio::sync::Notify::new();
+
+        // Asked before the loop is listening: `notify_one` keeps it.
+        wanted.notify_one();
+        next_security_refresh(&mut ticker, &mut updates, &wanted).await;
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        next_security_refresh(&mut ticker, &mut updates, &wanted).await;
+        assert_eq!(started.elapsed(), SECURITY_REFRESH_INTERVAL);
     }
 
     /// #1506: a refresh reads the replica first and writes the store second.

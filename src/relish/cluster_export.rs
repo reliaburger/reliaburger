@@ -386,7 +386,7 @@ fn read_file(path: &Path) -> Result<String, ExportError> {
 }
 
 /// Read `cluster.toml`, leaving out the `secret_key` line an export from
-/// 0.4.2 or earlier wrote in every `[namespace.X]`.
+/// 0.4.3 or earlier wrote in every `[namespace.X]`.
 ///
 /// The export is what carries a cluster across a format change, so this
 /// `relish` has to read the ones older releases wrote. The setting chose
@@ -1078,7 +1078,7 @@ mod tests {
         );
     }
 
-    /// An export from 0.4.2 or earlier has `secret_key = true` or `false`
+    /// An export from 0.4.3 or earlier has `secret_key = true` or `false`
     /// in every namespace. It's how a cluster crosses to this release, so
     /// it still reads; the line is dropped, since every namespace has its
     /// own key now (#3409).

@@ -880,6 +880,26 @@ impl RaftRequest {
         }
         named
     }
+
+    /// [`Self::namespaces_named`], and for a write that names a proposal
+    /// by its id, the namespaces of the apps that proposal touches.
+    ///
+    /// Applying or undoing a proposal writes its apps, and one of them can
+    /// be the first thing in its namespace. The request carries only the
+    /// id, so the proposal is read from `state`, the proposer's applied
+    /// state. If the proposal isn't there yet (this node trails the entry
+    /// that created it), nothing is named, and a namespace the write then
+    /// makes gets its key from the leader's catch-up loop
+    /// ([`crate::bun::namespace_keys`]) instead of this entry.
+    pub fn namespaces_named_in(&self, state: &DesiredState) -> std::collections::BTreeSet<String> {
+        let mut named = self.namespaces_named();
+        if let RaftRequest::ProposalApply { id, .. } | RaftRequest::ProposalUndo { id, .. } = self
+            && let Some(proposal) = state.proposals.get(*id)
+        {
+            named.extend(proposal.apps().map(|app| app.namespace.clone()));
+        }
+        named
+    }
 }
 
 /// What a start does with the paused run it replaces, named by id so a

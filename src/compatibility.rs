@@ -794,17 +794,19 @@ pub struct Compatibility {
 /// It denies unknown fields, so a 0.4.1 node can't read a spec that sets
 /// it; under this release's bumps.
 ///
-/// After 0.4.2 (67/83): a key per namespace by default (#3409), the first
-/// wire and state change since 0.4.2, so it makes both bumps. A namespace's
-/// values decrypt with its own keys only, never the cluster-wide one
-/// (`SecurityState::decryption_keypairs`), which changes what a stored
-/// `ENC[AGE:...]` value means. `NamespaceSpec` loses `secret_key`, and it
-/// denies unknown fields, in every applied config the council stores
-/// (state). `RaftRequest::RotateSecretKey` loses `resealed`, and
-/// `RaftRequest::WithNamespaceKeys` is new: a write carrying the first key
-/// of each namespace it names, which an older voter can't decode
-/// (protocol and state). `relish init` writes the `default` namespace's
-/// key into the security bootstrap beside the cluster's.
+/// The release after 0.4.3: a key per namespace by default (#3409). It
+/// changes both formats, so it needs a bump of each in whichever release
+/// takes it. RENUMBER: 0.4.3 took 67/83 on its own train, so the numbers
+/// below are placeholders until this lands on top of it, and the fuzz seeds
+/// are regenerated then. A namespace's values decrypt with its own keys
+/// only, never the cluster-wide one (`SecurityState::decryption_keypairs`),
+/// which changes what a stored `ENC[AGE:...]` value means. `NamespaceSpec`
+/// loses `secret_key`, and it denies unknown fields, in every applied
+/// config the council stores (state). `RaftRequest::RotateSecretKey` loses
+/// `resealed`, and `RaftRequest::WithNamespaceKeys` is new: a write
+/// carrying the first key of each namespace it names, which an older voter
+/// can't decode (protocol and state). `relish init` writes the `default`
+/// namespace's key into the security bootstrap beside the cluster's.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

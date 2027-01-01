@@ -481,6 +481,50 @@ fn clustered_agent(
     (agent, tx, shutdown)
 }
 
+/// A node can be asked to start a sealed app before it has seen the
+/// namespace's key: a node with no Raft seat reads the leader's view, which
+/// trails a new namespace by a few seconds. The launch is refused and
+/// retried, and the refusal has to say that, not that the cluster has no
+/// security state.
+#[tokio::test]
+async fn a_sealed_launch_before_the_namespaces_key_arrives_says_it_will_be_retried() {
+    let council = council().await;
+    let (mut agent, _tx, _shutdown) = clustered_agent(Arc::clone(&council));
+    let spec: AppSpec = toml::from_str(
+        "image = \"web:v1\"\nnamespace = \"shop\"\n[env]\nDB_PASSWORD = \"ENC[AGE:c2VhbGVk]\"\n",
+    )
+    .unwrap();
+    let ids = agent
+        .supervisor
+        .deploy_app("web", "shop", &spec, Instant::now())
+        .await
+        .unwrap();
+
+    let Err(error) = agent
+        .prepare_fresh_instance(&ids[0], "web", "shop", &spec)
+        .await
+    else {
+        panic!("a sealed value launched with no key to open it");
+    };
+
+    let BunError::DeployFailed { reason, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        reason.contains("namespace shop's secret key hasn't reached this node yet"),
+        "{reason}"
+    );
+    assert!(reason.contains("retried"), "{reason}");
+    assert!(!reason.contains("unavailable here"), "{reason}");
+    // It asked for the leader's view now, rather than at the next tick.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        council.security_refresh_wanted().notified(),
+    )
+    .await
+    .expect("the refused launch asked for a security refresh");
+}
+
 /// `Box` stands in for the test agent wrapper: `start` wants something that
 /// derefs to the agent and can move into a task.
 fn boxed(agent: BunAgent<MockGrill>) -> Box<BunAgent<MockGrill>> {

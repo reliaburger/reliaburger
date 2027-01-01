@@ -76,7 +76,8 @@ Changing it:
 | `sign` | the `image`, the `digest` it signed and the cluster's `message` |
 | `gitops set`, `gitops disable` | whether GitOps is `enabled`, and the `config` file |
 | `policy delete` | the policy `deleted` |
-| `secret rotate`, `token revoke` | the node's `message` |
+| `secret rotate` | the `namespace` whose key it was, the node's `message`, and a `note` when no `--namespace` was given |
+| `token revoke` | the node's `message` |
 | `cluster export` | the `directory`, its export `format`, the `files` written, the counts `exported`, `sealed_to` and `sealed_secrets`, and `left_out`: each `kind`, its `reason` and `items` |
 | `cluster import` | the `directory`, the counts `imported`, how many `secrets` it sealed to this cluster's keys, and the export's `left_out` |
 | `token create`, `token rotate`, `join-token create` | the new `token`, with its name, role, scope and expiry |

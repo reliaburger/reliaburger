@@ -405,6 +405,26 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         crate::sesame::secret::namespace_identities(&security_state, namespace, &ikm)
     }
 
+    /// What to say when this node holds the cluster's security state and
+    /// still has no key for `namespace`, or `None` when it has no security
+    /// state to look in at all.
+    ///
+    /// A namespace has its key from the entry that first names it, so the
+    /// key exists: it hasn't reached this node. A node with no Raft seat
+    /// reads the leader's view, refreshed every few seconds, and a voter's
+    /// replica can trail by a moment. Waiting here would stall the agent
+    /// loop, so this asks for the refresh to run now and lets the caller
+    /// refuse: the retry finds the key.
+    fn missing_namespace_key(&self, namespace: &str) -> Option<String> {
+        let cluster = self.cluster.as_ref()?;
+        cluster.wrapping_ikm?;
+        let council = cluster.council.as_ref()?;
+        council.request_security_refresh();
+        Some(format!(
+            "namespace {namespace}'s secret key hasn't reached this node yet"
+        ))
+    }
+
     /// Build an OCI spec, decrypting `ENC[AGE:...]` env values with `identity`.
     ///
     /// This is synchronous on purpose: the `SecretDecryptor` closure is `!Send`
@@ -545,8 +565,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         if identities.is_empty() && spec.env.values().any(|v| v.is_encrypted()) {
             return Err(BunError::DeployFailed {
                 app_name: app_name.to_string(),
-                reason: "encrypted secrets require cluster security state (unavailable here)"
-                    .to_string(),
+                reason: match self.missing_namespace_key(namespace) {
+                    Some(missing) => format!("{missing}; the launch will be retried"),
+                    None => "encrypted secrets require cluster security state (unavailable here)"
+                        .to_string(),
+                },
             });
         }
         // Claim test storage and provision every bind source before launch.
@@ -783,8 +806,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Err(BunError::DeployFailed {
                 app_name: app_name.to_string(),
                 reason: format!(
-                    "cannot start {}: encrypted secrets require cluster security state",
-                    instance_id.0
+                    "cannot start {}: {}",
+                    instance_id.0,
+                    self.missing_namespace_key(namespace).unwrap_or_else(|| {
+                        "encrypted secrets require cluster security state".to_string()
+                    })
                 ),
             });
         }

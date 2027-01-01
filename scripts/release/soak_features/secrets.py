@@ -5,7 +5,7 @@ says what each file means.
 Three Beta rows ride on it:
 
 - Secrets encrypted to their namespace's key (the row's old name says "the
-  cluster key"; `default` shared it up to 0.4.2): every heavy check reads the digest
+  cluster key"; `default` shared it up to 0.4.3): every heavy check reads the digest
   of each instance's decrypted `SOAK_SECRET` and compares it with the digest
   the harness expects; at the end the plaintext appears nowhere in the
   evidence, in Bun's journal or in the nodes' log exports.

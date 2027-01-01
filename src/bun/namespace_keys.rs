@@ -72,7 +72,8 @@ pub fn namespaces_awaiting_a_key(state: &DesiredState) -> Vec<String> {
 }
 
 /// Give every namespace in use with no key its key, if this node leads and
-/// holds the wrapping key. Returns the namespaces that got one.
+/// holds the wrapping key, then record every key this node has created
+/// since the last call. Returns the namespaces the catch-up gave a key.
 ///
 /// A follower does nothing, and neither does a node with no wrapping key:
 /// it couldn't wrap a private key, and its cluster has no secrets to open.
@@ -81,6 +82,15 @@ pub async fn provision_namespace_keys_once(
     events: Option<&Arc<RwLock<EventStore>>>,
     node: &str,
 ) -> Result<Vec<String>, NamespaceKeyError> {
+    let created = catch_up(council).await;
+    for key in council.take_namespace_keys_created().await {
+        record(events, node, &key).await;
+    }
+    created
+}
+
+/// The catch-up itself: one key for each namespace that waits.
+async fn catch_up(council: &CouncilNode) -> Result<Vec<String>, NamespaceKeyError> {
     let Some(ikm) = council.wrapping_ikm().copied() else {
         return Ok(Vec::new());
     };
@@ -111,17 +121,29 @@ pub async fn provision_namespace_keys_once(
             .namespace_age_keypair(&namespace)
             .is_some_and(|active| active.public_key == keypair.public_key);
         if adopted {
-            record(events, node, &namespace).await;
             created.push(namespace);
         }
     }
     Ok(created)
 }
 
-/// Audit one namespace's late key as the cluster's own action.
-async fn record(events: Option<&Arc<RwLock<EventStore>>>, node: &str, namespace: &str) {
+/// Audit one namespace's first key as the cluster's own action. The node
+/// that proposed the key records it, so it's recorded once, whichever way
+/// the key came: with the write that first named the namespace, or from
+/// the catch-up afterwards (`created` in the details says which).
+async fn record(
+    events: Option<&Arc<RwLock<EventStore>>>,
+    node: &str,
+    key: &crate::council::NamespaceKeyCreated,
+) {
     let Some(events) = events else {
         return;
+    };
+    let namespace = key.namespace.as_str();
+    let created = if key.with_namespace {
+        "with the namespace"
+    } else {
+        "after the namespace"
     };
     let timestamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -142,15 +164,14 @@ async fn record(events: Option<&Arc<RwLock<EventStore>>>, node: &str, namespace:
             ("scope".to_string(), "namespace".to_string()),
             ("namespace".to_string(), namespace.to_string()),
             ("generation".to_string(), "0".to_string()),
+            ("created".to_string(), created.to_string()),
         ]),
-        message: format!(
-            "namespace {namespace} had no secret key until now; seal its values with the new one"
-        ),
+        message: format!("namespace {namespace} has its own secret key"),
     });
 }
 
-/// Look for waiting namespaces every [`NAMESPACE_KEY_INTERVAL`] until
-/// `shutdown`.
+/// Record each key this node creates as it's adopted, and look for waiting
+/// namespaces every [`NAMESPACE_KEY_INTERVAL`], until `shutdown`.
 pub async fn run_namespace_key_loop(
     council: Arc<CouncilNode>,
     events: Option<Arc<RwLock<EventStore>>>,
@@ -162,10 +183,14 @@ pub async fn run_namespace_key_loop(
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = ticker.tick() => {}
-        }
-        if let Err(error) = provision_namespace_keys_once(&council, events.as_ref(), &node).await {
-            crate::diag!("bun: namespace secret key: {error}");
+            Some(key) = council.next_namespace_key_created() => {
+                record(events.as_ref(), &node, &key).await;
+            }
+            _ = ticker.tick() => {
+                if let Err(error) = catch_up(&council).await {
+                    crate::diag!("bun: namespace secret key: {error}");
+                }
+            }
         }
     }
 }
@@ -309,6 +334,323 @@ mod tests {
                 "the cluster's key opens nothing in {namespace}"
             );
         }
+    }
+
+    fn principal(name: &str, kind: crate::sesame::types::TokenKind) -> crate::proposal::Principal {
+        crate::proposal::Principal {
+            name: name.to_string(),
+            principal_id: format!("token:{name}"),
+            kind,
+            role: crate::sesame::types::ApiRole::Deployer,
+        }
+    }
+
+    /// An agent's proposal that creates the first app of a namespace: the
+    /// approval names only the proposal's id, and the key still has to
+    /// arrive in the entry that applies it, not from the timer.
+    #[tokio::test]
+    async fn a_proposal_that_first_names_a_namespace_brings_its_key_when_applied() {
+        use crate::proposal::{Approval, ProposalOutcome, ProposalRequest, RequestKind};
+        use crate::sesame::types::TokenKind;
+
+        let council = leader_council().await;
+        cluster_key(&council).await;
+        let request = ProposalRequest {
+            kind: RequestKind::Apply,
+            namespace: Some("shop".to_string()),
+            app: None,
+            replicas: None,
+            config: Some("[app.web]\nimage = \"web:1.4\"\nnamespace = \"shop\"\n".to_string()),
+            of: None,
+            fault: None,
+            node: None,
+            set: Default::default(),
+            unset: Vec::new(),
+            reason: "the shop needs a front end".to_string(),
+            ttl_seconds: None,
+            idempotency_key: None,
+        };
+        let proposal = crate::proposal::build::build(
+            &council.desired_state().await,
+            &request,
+            &principal("holmes", TokenKind::Agent),
+            1_000,
+            crate::proposal::build::as_declared,
+        )
+        .unwrap();
+        let created = council
+            .write(RaftRequest::ProposalCreate {
+                proposal: Box::new(proposal),
+                observed_at_unix_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        let CouncilResponse::Proposal(outcome) = created else {
+            panic!("{created:?}");
+        };
+        let ProposalOutcome::Created { proposal } = *outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            !council.security_state().await.has_namespace_key("shop"),
+            "a proposal nobody approved makes no namespace"
+        );
+
+        let applied = council
+            .write(RaftRequest::ProposalApply {
+                id: proposal.id,
+                approval: Approval::Human(principal("alice", TokenKind::Human)),
+                policy_generation: 0,
+                refusal: None,
+                observed_at_unix_ms: 2_000,
+            })
+            .await
+            .unwrap();
+
+        let CouncilResponse::Proposal(outcome) = applied else {
+            panic!("{applied:?}");
+        };
+        assert!(
+            matches!(*outcome, ProposalOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        let state = council.desired_state().await;
+        assert!(state.apps.contains_key(&AppId::new("web", "shop")));
+        assert!(
+            state.security_state.has_namespace_key("shop"),
+            "shop has its key in the entry that applied the proposal"
+        );
+    }
+
+    /// A key that arrives with its namespace is audited like one the loop
+    /// makes later: once, by the node that proposed it.
+    #[tokio::test]
+    async fn a_key_created_with_its_namespace_is_audited_once() {
+        let council = leader_council().await;
+        cluster_key(&council).await;
+        let events = Arc::new(RwLock::new(EventStore::new()));
+        council
+            .write(RaftRequest::NamespaceSpec {
+                name: "shop".into(),
+                spec: Box::new(plain_namespace()),
+            })
+            .await
+            .unwrap();
+        // Applying it again names the namespace again, and makes no key.
+        council
+            .write(RaftRequest::NamespaceSpec {
+                name: "shop".into(),
+                spec: Box::new(plain_namespace()),
+            })
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            provision_namespace_keys_once(&council, Some(&events), "node-1")
+                .await
+                .unwrap();
+        }
+
+        let audit = events.read().await.recent(10, None, None);
+        let about_shop: Vec<_> = audit
+            .iter()
+            .filter(|event| event.namespace.as_deref() == Some("shop"))
+            .collect();
+        assert_eq!(about_shop.len(), 1, "{audit:?}");
+        assert_eq!(
+            about_shop[0].action.as_deref(),
+            Some("secret.namespace_key_created")
+        );
+        assert_eq!(
+            about_shop[0].principal.as_deref(),
+            Some(NAMESPACE_KEY_PRINCIPAL)
+        );
+        assert_eq!(
+            about_shop[0].details.get("created").map(String::as_str),
+            Some("with the namespace")
+        );
+        let late: Vec<_> = audit
+            .iter()
+            .filter(|event| event.namespace.as_deref() == Some("default"))
+            .collect();
+        assert_eq!(late.len(), 1, "{audit:?}");
+        assert_eq!(
+            late[0].details.get("created").map(String::as_str),
+            Some("after the namespace")
+        );
+    }
+
+    /// Promise 10 rests on this: a council backup carries every
+    /// namespace's key, so a value sealed before the backup opens in the
+    /// council restored from it.
+    #[tokio::test]
+    async fn a_council_restored_from_a_backup_opens_what_was_sealed_before_it() {
+        use crate::council::backup::{BackupConfig, BackupStore, backup_tick};
+        use crate::council::recovery::{
+            RecoverySource, load_recovery_state, recover_from_desired_state,
+        };
+
+        let council = leader_council().await;
+        let cluster = cluster_key(&council).await;
+        council
+            .write(RaftRequest::NamespaceSpec {
+                name: "shop".into(),
+                spec: Box::new(plain_namespace()),
+            })
+            .await
+            .unwrap();
+        let shop_key = council
+            .security_state()
+            .await
+            .namespace_age_keypair("shop")
+            .unwrap()
+            .public_key
+            .clone();
+        let sealed = encrypt_secret("db-password", &shop_key).unwrap();
+        let web = AppId::new("web", "shop");
+        council
+            .write(RaftRequest::AppSpec {
+                app_id: web.clone(),
+                spec: Box::new(
+                    toml::from_str(&format!(
+                        "image = \"web:v1\"\nnamespace = \"shop\"\n[env]\nDB_PASSWORD = \"{sealed}\"\n"
+                    ))
+                    .unwrap(),
+                ),
+            })
+            .await
+            .unwrap();
+
+        let destination = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", destination.path().display());
+        let store = BackupStore::from_url(&url).unwrap();
+        backup_tick(
+            &council,
+            &IKM,
+            &store,
+            &BackupConfig::default(),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
+        council.shutdown().await.unwrap();
+
+        let restored_state =
+            load_recovery_state(&RecoverySource::BackupUrl { url, backup: None }, Some(&IKM))
+                .await
+                .unwrap();
+        let router = crate::council::network::InMemoryRaftRouter::new();
+        let restored = recover_from_desired_state(
+            2,
+            crate::council::types::CouncilNodeInfo {
+                addr: "127.0.0.1:9445".parse().unwrap(),
+                name: "node-2".into(),
+            },
+            crate::council::types::CouncilConfig::default(),
+            crate::council::network::InMemoryRaftNetworkFactory::new(2, router.clone()),
+            crate::council::log_store::MemLogStore::new(),
+            restored_state,
+        )
+        .await
+        .unwrap();
+        router.register(2, &restored).await;
+        crate::council::wait_until_leading(&restored).await;
+
+        let state = restored.desired_state().await;
+        let security = &state.security_state;
+        assert_eq!(
+            security.namespace_age_keypair("shop").unwrap().public_key,
+            shop_key
+        );
+        let stored = state.apps[&web].env["DB_PASSWORD"].as_str();
+        assert_eq!(stored, sealed);
+        assert_eq!(
+            namespace_identities(security, "shop", &IKM)
+                .iter()
+                .find_map(|id| decrypt_secret(stored, id).ok())
+                .as_deref(),
+            Some("db-password")
+        );
+        // And still nothing else opens it.
+        let cluster_id = crate::sesame::secret::unwrap_age_identity(
+            security.cluster_age_keypair().unwrap(),
+            &IKM,
+        )
+        .unwrap();
+        assert_eq!(
+            security.cluster_age_keypair().unwrap().public_key,
+            cluster.public_key
+        );
+        assert!(decrypt_secret(stored, &cluster_id).is_err());
+        assert!(
+            namespace_identities(security, "default", &IKM)
+                .iter()
+                .all(|id| decrypt_secret(stored, id).is_err())
+        );
+    }
+
+    /// Deleting a namespace keeps its key, so declaring the same name
+    /// again opens what was sealed for it before.
+    #[tokio::test]
+    async fn a_namespace_deleted_and_applied_again_keeps_its_key() {
+        let council = leader_council().await;
+        cluster_key(&council).await;
+        let declare = || RaftRequest::NamespaceSpec {
+            name: "shop".into(),
+            spec: Box::new(plain_namespace()),
+        };
+        council.write(declare()).await.unwrap();
+        let before = council
+            .security_state()
+            .await
+            .namespace_age_keypair("shop")
+            .cloned()
+            .unwrap();
+        let sealed = encrypt_secret("db-password", &before.public_key).unwrap();
+
+        council
+            .write(RaftRequest::NamespaceDelete {
+                name: "shop".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !council
+                .desired_state()
+                .await
+                .namespaces
+                .contains_key("shop")
+        );
+        assert_eq!(
+            council.security_state().await.namespace_age_keypair("shop"),
+            Some(&before),
+            "the key outlives the namespace's declaration"
+        );
+        council.write(declare()).await.unwrap();
+
+        let security = council.security_state().await;
+        assert_eq!(security.namespace_age_keypair("shop"), Some(&before));
+        assert_eq!(
+            namespace_identities(&security, "shop", &IKM)
+                .iter()
+                .find_map(|id| decrypt_secret(&sealed, id).ok())
+                .as_deref(),
+            Some("db-password")
+        );
+        // Only the same name: another namespace made later has another key.
+        council
+            .write(RaftRequest::NamespaceSpec {
+                name: "shop-2".into(),
+                spec: Box::new(plain_namespace()),
+            })
+            .await
+            .unwrap();
+        let security = council.security_state().await;
+        assert!(
+            namespace_identities(&security, "shop-2", &IKM)
+                .iter()
+                .all(|id| decrypt_secret(&sealed, id).is_err())
+        );
     }
 
     /// `default` exists without anyone writing it, so a cluster whose

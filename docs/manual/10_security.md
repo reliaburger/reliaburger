@@ -1379,6 +1379,12 @@ namespace has its own key, and there's nothing to turn on:
   relish secret pubkey --namespace team-a`.
 - Nothing falls back to another key, ever.
 
+A node learns a new namespace's key a moment after the namespace is made, a
+few seconds at most on a node outside the council. If it's asked to start a
+sealed app before then, the start fails with `namespace team-a's secret key
+hasn't reached this node yet; the launch will be retried`, the node asks for
+the key straight away, and the retry starts the app.
+
 To put a secret in a namespace that doesn't exist yet, create the namespace
 first. An empty section is enough, and it sets no quota:
 
@@ -1394,23 +1400,37 @@ If you keep your config in a GitOps repository, encrypt each value for the
 namespace its app runs in. A value encrypted for the wrong key syncs, and
 then its app fails to start with the message above.
 
+Deleting a namespace keeps its key. Apply a namespace of the same name again
+and the values sealed for it before still decrypt; they decrypt under that
+name only, never in a namespace called something else.
+
 The cluster still has a key of its own from `relish init`. No app or job
 value decrypts with it, and `relish` no longer prints it.
 
 ### Rotating a namespace's key
 
-`relish secret rotate` makes a new keypair for a namespace and prints its
-public key, while the old one keeps decrypting. Re-encrypt the namespace's
-values with the new key, re-apply, then run `relish secret rotate --finalize`.
-It refuses, and names the offenders, while any stored secret still needs the
-old key. Like `pubkey`, both take `--namespace` and mean `default` without it:
+`relish secret rotate` makes a new keypair for a namespace, while the old one
+keeps decrypting, and `relish secret pubkey` prints the new public key from
+then on. Re-encrypt the namespace's values with the new key, re-apply, then
+run `relish secret rotate --finalize`. It refuses, and names the offenders,
+while any stored secret still needs the old key. Like `pubkey`, both take
+`--namespace` and mean `default` without it:
 
 ```sh
 relish secret rotate --namespace team-a
 relish secret rotate --finalize --namespace team-a
 ```
 
-Rotating one namespace's key doesn't touch any other's. `secret pubkey`
+Each says which namespace it rotated:
+
+```text
+namespace team-a secret key rotated to generation 1
+```
+
+Rotating one namespace's key doesn't touch any other's. Run without
+`--namespace`, both steps add a line to remind you: `Only the default
+namespace's key: other namespaces have keys of their own, and each rotates
+separately (--namespace).` `secret pubkey`
 follows the rotation; the offline form reads the file from `init`, which
 still holds the `default` namespace's original key. Either step works through
 any node: a node that isn't the council leader passes it on to the leader,
@@ -1443,9 +1463,9 @@ What this doesn't do:
 
 Every rotation or finalise records `secret.rotated` or
 `secret.rotation_finalised` with the namespace in its details. A namespace's
-first key comes with the namespace and isn't an event of its own. If the
-leader ever finds a namespace without a key, it gives it one within a few
-seconds and records `secret.namespace_key_created`. See them with
+first key records `secret.namespace_key_created`, once; its `created` detail
+says whether the key came with the namespace, as it should, or the leader
+found the namespace without one and made it afterwards. See them with
 `relish events`.
 
 ### Secrets from a provider

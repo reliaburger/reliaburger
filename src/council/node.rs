@@ -88,6 +88,20 @@ fn fenced_view(mut metrics: RaftMetrics, fence: &FenceSnapshot) -> RaftMetrics {
 // CouncilNode
 // ---------------------------------------------------------------------------
 
+/// A namespace's first secret key, as the node that proposed it saw the
+/// state machine adopt it (#3409).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceKeyCreated {
+    /// The namespace.
+    pub namespace: String,
+    /// Whether the key rode on the write that first named the namespace.
+    /// `false` for one the catch-up loop made afterwards.
+    pub with_namespace: bool,
+}
+
+/// How many adopted keys wait to be recorded before new ones are dropped.
+const NAMESPACE_KEY_NOTICES: usize = 1024;
+
 /// High-level wrapper around an openraft Raft instance.
 ///
 /// Provides a clean API for writing desired state, querying
@@ -139,6 +153,16 @@ pub struct CouncilNode {
     /// When this node last adopted the leader's view, or when it started if
     /// it never has. Only a node with no Raft seat adopts one.
     leader_view_adopted: watch::Sender<std::time::Instant>,
+    /// Wakes the security refresh before its tick, for a node that was
+    /// asked to open a value with a key it hasn't seen yet (#3409).
+    security_refresh_wanted: tokio::sync::Notify,
+    /// First keys this node proposed that the state machine adopted, for
+    /// whoever records them as audit events (#3409). Bounded: with nobody
+    /// reading, the newest are dropped.
+    namespace_keys_created: (
+        tokio::sync::mpsc::Sender<NamespaceKeyCreated>,
+        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<NamespaceKeyCreated>>,
+    ),
     /// Test hook: writes and linearizable reads never return, as they don't
     /// on a leader that has lost its quorum and not yet stepped down.
     #[cfg(test)]
@@ -263,6 +287,11 @@ impl CouncilNode {
             leadership_proof: super::proof::SharedProof::new(),
             leader_security_view: tokio::sync::RwLock::new(None),
             leader_view_adopted: watch::Sender::new(std::time::Instant::now()),
+            security_refresh_wanted: tokio::sync::Notify::new(),
+            namespace_keys_created: {
+                let (sender, receiver) = tokio::sync::mpsc::channel(NAMESPACE_KEY_NOTICES);
+                (sender, tokio::sync::Mutex::new(receiver))
+            },
             state_machine,
             node_fault_membership: tokio::sync::Mutex::new(()),
             consumer_contacts: tokio::sync::Mutex::new(crate::onion::lease::ConsumerContacts::new(
@@ -464,7 +493,21 @@ impl CouncilNode {
         }
         #[cfg(test)]
         self.quorum_waits.send_modify(|waits| *waits += 1);
+        // A key the caller attached itself is one made after its namespace.
+        let with_namespace = !matches!(request, RaftRequest::WithNamespaceKeys { .. });
         let request = self.with_namespace_keys(request).await?;
+        let carried: Vec<(String, String)> = match &request {
+            RaftRequest::WithNamespaceKeys { keys, .. } => keys
+                .iter()
+                .filter_map(|keypair| match &keypair.scope {
+                    crate::sesame::types::AgeKeyScope::Namespace(namespace) => {
+                        Some((namespace.clone(), keypair.public_key.clone()))
+                    }
+                    crate::sesame::types::AgeKeyScope::ClusterWide => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         // An entry no AppendEntries frame can carry would never replicate,
         // and every later commit would wait behind it (#2370).
         let bytes = super::types::json_len(&request);
@@ -484,7 +527,12 @@ impl CouncilNode {
         };
         let result = self.raft.client_write(request).await;
         match result {
-            Ok(resp) => Ok(resp.data),
+            Ok(resp) => {
+                if !carried.is_empty() {
+                    self.report_namespace_keys(carried, with_namespace).await;
+                }
+                Ok(resp.data)
+            }
             Err(e) => match e {
                 openraft::error::RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) => {
                     Err(CouncilError::ForwardToLeader {
@@ -515,12 +563,16 @@ impl CouncilNode {
         if matches!(request, RaftRequest::WithNamespaceKeys { .. }) {
             return Ok(request);
         }
-        let mut named = request.namespaces_named();
-        if named.is_empty() {
-            return Ok(request);
-        }
-        let security = self.local_security_state().await;
-        named.retain(|namespace| !security.has_namespace_key(namespace));
+        // One look at the applied state: which namespaces the write names
+        // (a proposal's, by its id), and which of them have no key.
+        let named = self
+            .state_machine
+            .read_desired(|state| {
+                let mut named = request.namespaces_named_in(state);
+                named.retain(|namespace| !state.security_state.has_namespace_key(namespace));
+                named
+            })
+            .await;
         if named.is_empty() {
             return Ok(request);
         }
@@ -539,6 +591,60 @@ impl CouncilNode {
             keys,
             change: Box::new(request),
         })
+    }
+
+    /// Note each of `carried` (namespace, public key) that the state machine
+    /// adopted, for the audit log.
+    ///
+    /// Only the node that proposed a key gets here, and only a key that won
+    /// is noted, so each namespace's first key is recorded once however
+    /// many council members apply it. A write whose caller stopped waiting
+    /// (`WriteTimedOut`) never gets here, and a key it committed goes
+    /// unrecorded.
+    async fn report_namespace_keys(&self, carried: Vec<(String, String)>, with_namespace: bool) {
+        let security = self.local_security_state().await;
+        for (namespace, public_key) in carried {
+            let scope = crate::sesame::types::AgeKeyScope::Namespace(namespace.clone());
+            let adopted = security
+                .age_keypairs
+                .iter()
+                .any(|keypair| keypair.scope == scope && keypair.public_key == public_key);
+            if adopted {
+                // Full only when nobody records them: drop, don't wait.
+                let _ = self.namespace_keys_created.0.try_send(NamespaceKeyCreated {
+                    namespace,
+                    with_namespace,
+                });
+            }
+        }
+    }
+
+    /// The next first key this node proposed and the state machine adopted.
+    /// Waits until there is one.
+    pub async fn next_namespace_key_created(&self) -> Option<NamespaceKeyCreated> {
+        self.namespace_keys_created.1.lock().await.recv().await
+    }
+
+    /// Every such key noted so far and not yet taken, without waiting.
+    pub async fn take_namespace_keys_created(&self) -> Vec<NamespaceKeyCreated> {
+        let mut receiver = self.namespace_keys_created.1.lock().await;
+        let mut taken = Vec::new();
+        while let Ok(created) = receiver.try_recv() {
+            taken.push(created);
+        }
+        taken
+    }
+
+    /// Ask for the security refresh to run now instead of at its next tick.
+    /// It's a request, not a wait: the caller carries on.
+    pub fn request_security_refresh(&self) {
+        self.security_refresh_wanted.notify_one();
+    }
+
+    /// What wakes the security refresh early (see
+    /// [`Self::request_security_refresh`]).
+    pub fn security_refresh_wanted(&self) -> &tokio::sync::Notify {
+        &self.security_refresh_wanted
     }
 
     /// Return the current leader's node ID, if known.
