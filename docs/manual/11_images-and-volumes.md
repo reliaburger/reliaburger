@@ -1608,8 +1608,9 @@ holding the copy is down too), and the app's new node writes
 `reliaburger_standby_new_volume`, which raises the `standby_new_volume`
 alert after five minutes (a move's placement can reach a node a moment
 before the epoch it hands the replica). The standby stops copying from the
-written-off node. The new volume has no standby until you drop `[standby]` from the
-app, which releases the old copy, and apply it again.
+written-off node. The new volume has no standby meanwhile. To give it one,
+copy the old volume's files out first (below), then drop `[standby]` from the
+app, which deletes the old copy, and apply it again.
 
 So when an app's node dies for good, mind the order:
 
@@ -1623,7 +1624,8 @@ refuses the copy from then on, because the app no longer runs where the copy
 was taken. You can only take the files out by hand, as below. Until you have,
 don't move the app, and don't run `relish drain --move-volumes` on its node:
 after a move, even one you cancel, the leader copies the new volume instead,
-and the old copy is deleted.
+and the old copy is deleted. Restoring a snapshot onto another node (`relish
+snapshot restore --from`) counts as a move.
 
 The same goes for a volume made again in place, on the app's own node: a
 replaced disk, a wiped volumes directory, or a node reinstalled under the
@@ -1634,8 +1636,9 @@ to record a copy of a volume with another identity at the same ownership
 epoch, so the last copy of the old volume stays the recorded one, and notes
 it: `relish inspect` and `relish wtf` (`standby-new-volume`) say `new volume
 in place at <node>`, `reliaburger_standby_new_volume` carries
-`in_place_at="<node>"`, and the standby stops copying. Drop `[standby]` and
-apply it again to start copying the new volume. A move carries the volume
+`in_place_at="<node>"`, and the standby stops copying. To start copying the new
+volume, copy the old one's files out first, then drop `[standby]`, which
+deletes the old copy, and apply it again. A move carries the volume
 and hands the replica a new epoch, so it isn't refused. The leader also
 refuses a copy that leaves out a volume the last complete one has, unless
 the app no longer declares it.

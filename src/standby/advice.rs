@@ -100,3 +100,13 @@ pub fn keep_the_copy(holder: &str) -> String {
          deletes the copy"
     )
 }
+
+/// How to get the app's new volume copied while its standby on `holder`
+/// keeps the old one's last copy. Dropping `[standby]` deletes that copy, so
+/// no text may name it without the step before it.
+pub fn start_over(holder: &str) -> String {
+    format!(
+        "first copy the old volume's files out, with root on {holder}, and only then drop \
+         `[standby]` from the app, which deletes the copy, and apply it again"
+    )
+}

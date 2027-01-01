@@ -2795,9 +2795,9 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     format!(
                         "{} lost its volume (a replaced disk, a wiped volumes directory, a \
                          reinstall); the copy on {holder} is kept, and nothing copies the new \
-                         volume, until you drop `[standby]` from the app (which deletes the \
-                         copy) and apply it again",
-                        moved.now_on
+                         volume; {}",
+                        moved.now_on,
+                        advice::start_over(holder)
                     ),
                 ),
                 None => (
@@ -2808,10 +2808,10 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     ),
                     format!(
                         "the app was started afresh after {} was written off, and nothing copies \
-                         its new volume; if you want the old data, {}; then drop `[standby]` \
-                         from the app (which deletes the copy too) and apply it again",
+                         its new volume; {}; {}",
                         moved.old_home,
-                        advice::keep_the_copy(holder)
+                        advice::keep_the_copy(holder),
+                        advice::start_over(holder)
                     ),
                 ),
             };
@@ -8601,6 +8601,13 @@ pub(super) mod tests {
     /// The findings that advise retiring a dead node.
     const ON_A_DEAD_HOME: [&str; 3] = ["volume-home-away", "node-dead", "rollout-waiting"];
 
+    /// Dropping `[standby]` silences the warning and deletes the last copy.
+    fn assert_files_out_before_standby_dropped(suggestion: &str) {
+        let copy_out = suggestion.find("first copy the old volume's files out");
+        let drop = suggestion.find("drop `[standby]`").expect(suggestion);
+        assert!(copy_out.expect(suggestion) < drop, "{suggestion}");
+    }
+
     fn assert_says_what_retiring_costs(suggestion: &str) {
         for part in [
             "starts empty",
@@ -8998,6 +9005,7 @@ pub(super) mod tests {
             "{}",
             finding.suggestion
         );
+        assert_files_out_before_standby_dropped(&finding.suggestion);
 
         // Review of #3288: the node holding the copy is down as well.
         let mut inputs = db_with(|db| {
@@ -9051,6 +9059,7 @@ pub(super) mod tests {
             "{}",
             finding.title
         );
+        assert_files_out_before_standby_dropped(&finding.suggestion);
         assert!(
             finding.details[0].starts_with("new volume in place at node-1: /data was made again"),
             "{:?}",

@@ -451,8 +451,9 @@ pub enum StandbyRefusal {
     /// replaced disk, a wiped volumes directory, a reinstalled node).
     #[error(
         "{app}'s cut {name} is of a new volume at {volume} on its node, and its standby keeps \
-         the last copy of the old one; drop [standby] from the app and apply it again to \
-         copy the new volume"
+         the last copy of the old one; to copy the new volume, first copy the old one's files \
+         out on the standby's node, then drop [standby] from the app, which deletes that \
+         copy, and apply it again"
     )]
     OtherVolume {
         /// The app.
@@ -477,7 +478,9 @@ pub enum StandbyRefusal {
     /// place.
     #[error(
         "{app}'s volume {volume} was made again on {node}, and its standby keeps the last copy \
-         of the old one; drop [standby] from the app and apply it again to copy the new volume"
+         of the old one; to copy the new volume, first copy the old one's files out on the \
+         standby's node, then drop [standby] from the app, which deletes that copy, and apply \
+         it again"
     )]
     HeldBack {
         /// The app.

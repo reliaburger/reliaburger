@@ -1199,6 +1199,53 @@ mod tests {
         );
     }
 
+    /// A failover the leader leaves to a person is "by hand only"; one
+    /// `relish volumes failover` would refuse as well says that instead.
+    #[test]
+    fn a_failover_refused_by_hand_too_is_not_called_by_hand_only() {
+        let with = |no_failover: Option<&str>| {
+            render(&Inspection {
+                name: "hello".to_string(),
+                unreachable: BTreeMap::new(),
+                desired: Ok(vec![DesiredAppEvidence {
+                    standby: Some(crate::standby::evidence::StandbyEvidence {
+                        node: Some("node-2".to_string()),
+                        state: crate::standby::StandbyState::Current,
+                        max_loss_secs: 300,
+                        copy_age_secs: Some(130),
+                        reason: None,
+                        fits: true,
+                        seeding_for_secs: None,
+                        new_volume: None,
+                        withheld: Some("node-1 is cordoned".to_string()),
+                        failover_stuck: None,
+                        home_silent_secs: Some(90),
+                        whole_copy: None,
+                        no_failover: no_failover.map(str::to_string),
+                    }),
+                    ..desired(1, &[("node-1", 1)])
+                }]),
+                nodes: Vec::new(),
+                resilience: None,
+            })
+        };
+        let by_hand = with(None);
+        assert!(
+            by_hand.contains("Failover:  by hand only now: node-1 is cordoned"),
+            "{by_hand}"
+        );
+        assert!(
+            by_hand.contains("copy 2m 10s old when its node was last heard from"),
+            "{by_hand}"
+        );
+        let refused = with(Some("node-2 can't stop the app"));
+        assert!(
+            refused.contains("Failover:  not now, by itself or by hand: node-2 can't stop the app"),
+            "{refused}"
+        );
+        assert!(!refused.contains("by hand only"), "{refused}");
+    }
+
     /// #2114: an app with a standby says where its copy is and how old,
     /// against the window it states.
     #[test]
