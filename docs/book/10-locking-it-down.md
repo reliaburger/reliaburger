@@ -1212,7 +1212,52 @@ A status can lie, too. Plenty of checks answer 403 after the access check has pa
 
 Reads needed something else again, because "answers" is not the same as "answers safely". A scoped token is allowed to call `GET /v1/status`. What it mustn't get back is another tenant's apps. So everything the harness seeds in `default` carries the string `p9-default-marker` somewhere (an app's name, its image, an environment value, a proposal's reason, a fault's reason, an image's repository, a firing alert's series), and a table, `SCOPED_READS`, has one entry for every row any token may read: it refuses a scoped token, or it filters, or it shows nothing that belongs to a tenant, or the test can't tell. Each entry is enforced. A refusal must be a 403, and any answer at all to a token scoped elsewhere must not contain the marker. "Filters" has to be earned row by row: the unscoped reader's answer to the same request must succeed and contain the marker, or there was nothing to filter and the row drops to "can't tell". An answer that doesn't end within a second fails too, unless the row is listed as a stream, because a body we didn't finish reading is not a body without the marker. The table is honest about its blind spots. A fourth kind of entry, `NotSeeded`, says the harness holds nothing that row would show, so the check has nothing to find there yet. That's kept apart from "shows no tenant's data", which is a claim somebody read the handler to make.
 
-Seeding a row is how it leaves that fourth kind, and two of them took some care. `GET /v1/resolve` lists services, and a service needs a port. Give an app in the harness a port and Bun starts probing it, and on a mock runtime nothing listens, so the instance records drift while the test is comparing them. The way round is what a real node already does for services on *other* nodes: the leader sends it a catalogue, and the agent lays that over its own map. The harness sends one `SyncClusterCatalog` saying `api` serves from another node behind an ingress host, and both the resolve rows and `GET /v1/routes` have something to filter with no local port at all. The second wrinkle is that a service that isn't found is answered with the name that was asked for. Ask for a service called after the marker and every refusal would contain it. So the marker sits in the node the backend runs on, which only a caller who may see the service is told. Two rows stay unseeded for an honest reason: volumes are made by runc, and fault attempts are a job's tasks while they run, and the portable suite has neither.
+Seeding a row is how it leaves that fourth kind, and two of them took some care. `GET /v1/resolve` lists services, and a service needs a port. Give an app in the harness a port and Bun starts probing it, and on a mock runtime nothing listens, so the instance records drift while the test is comparing them. The way round is what a real node already does for services on *other* nodes: the leader sends it a catalogue, and the agent lays that over its own map. The harness sends one `SyncClusterCatalog` saying `api` serves from another node behind an ingress host, and both the resolve rows and `GET /v1/routes` have something to filter with no local port at all. The second wrinkle is that a service that isn't found is answered with the name that was asked for. Ask for a service called after the marker and every refusal would contain it. So the marker sits in the node the backend runs on, which only a caller who may see the service is told. Volumes looked like a third: only runc makes them. But `GET /v1/volumes` never asks the runtime. It reads a directory and the small record beside each volume, so the harness makes one directory with one record and the row has something to filter. One row stays unseeded for an honest reason. Fault attempts are a job's tasks while they run, and this node has no task executor. A small test of its own asks a node that has one, with an attempt listed on it by hand, and checks the same two things: the unscoped reader sees it and the scoped callers don't.
+
+A refusal can leak as well. "Your token's scope does not allow `billing-export` in namespace `finance`" is a 403, and it has just told you what the thing you asked for by number is called. So the test searches the refusals a scoped token gets for the marker too. The rows it doesn't search yet are in a table of their own, `REFUSALS_NOT_SEARCHED`, waiting to be classified.
+
+All of that asks one node, and that node is the leader, which holds everything. Most nodes in a real cluster don't. A node past the council's size has a council member that was never initialised, so its copy of the state is empty, and whatever it knows about `default` it has to ask the leader for. It asks with the cluster's service token, and the leader answers a node whole, because a node may read everything. So who filters for the person who asked? The node they asked. `GET /v1/moves` forgot: the leader filtered its own answer, a worker passed the leader's on untouched, and a scoped token could read every app's moves through any node but the leader ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)). The matrix test above was green the whole time. It only ever asked the leader.
+
+`a_node_outside_the_council_filters_scoped_reads_as_the_leader_does` adds that second node: an uninitialised council member, a gossip directory that names the leader, a membership table with both nodes, the same tokens, and an agent that runs nothing. Every row of `SCOPED_READS` goes to it, as the unscoped reader and as the four scoped callers, and no answer to a scoped caller may contain the marker, whatever its status. Both nodes are compared before and after each call.
+
+"No marker" is cheap to pass when there's nothing to show, and a worker often has nothing. Ask it for `GET /v1/status` and it lists its own instances, which is none. So the test needs to know, row by row, whether the worker actually fetched something it then had to trim. It finds out by counting. The worker doesn't get the leader's real port. It gets a second listener on the same router, behind one more layer:
+
+```rust
+let (counting, service_token) = (asked.clone(), cluster.node.bearer.clone());
+cluster.router.clone().layer(axum::middleware::from_fn(
+    move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let bearer = request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        let counter = if bearer.is_some() && bearer == service_token.as_deref() {
+            &counting.as_the_node
+        } else {
+            &counting.as_the_caller
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+        next.run(request)
+    },
+))
+```
+
+`from_fn` turns a closure into a middleware layer. The closure is `move`, so it owns its copies of the counters and the token, and it has to: axum calls it again for every request, long after the function that built it has returned. The counters are `Arc<AtomicU64>`, which is why cloning `asked` gives the closure the *same* two numbers the test reads afterwards, and why adding to one needs no lock. `as_deref()` turns the `Option<String>` we hold into the `Option<&str>` we pulled out of the header, so the two compare without allocating.
+
+Two counts and the reader's answer sort every filtering row into one of four kinds:
+
+```rust
+enum Through {
+    FiltersTheLeadersAnswer,
+    LeaderFilters,
+    ThisNodeOnly,
+    Unanswered(u16),
+}
+```
+
+`FiltersTheLeadersAnswer` is the case the bug lived in: the worker asked as itself, for the reader and for every scoped caller, and the reader's answer came back with the marker in it while the scoped ones didn't. That shows a filter on the worker. `LeaderFilters` means the worker passed the caller's own credential on, which `GET /v1/acme` does, so the leader did the trimming. `ThisNodeOnly` means the worker asked nobody and had nothing to show, and `Unanswered` that it couldn't answer at all. Those last two prove nothing, and the table says so for each row. A table, `THROUGH_THE_WORKER`, names the kind for every filtering row, and the test fails when what happened disagrees with it. Today twelve requests show the worker filtering and one the leader; twenty-seven show nothing, and [docs/testing.md](../testing.md#through-a-node-outside-the-council) lists them by name. No write goes through the worker, and nothing goes through a follower with a seat on the council.
+
+Three of those twelve aren't rows of their own. `GET /v1/status`, `GET /v1/top` and `GET /v1/fault` answer for one node unless you add `?cluster=true`, and then the node asks every other node, again with its own token. The plain request is `ThisNodeOnly` through a worker and the `?cluster=true` one is a relay, so the worker test sends both.
 
 An agent's token gets a third kind of expectation. On the rows it proposes and takes leases through, it must not be turned away for being an agent, and afterwards everything but the proposals and the agent leases must be as it was. That is chapter 19's rule, that an agent proposes and never acts, as a comparison: the agent's proposal to scale `api` is sitting in the council, and `api` still has one replica.
 
@@ -1220,7 +1265,7 @@ The second test, `a_proposal_changes_nothing_until_a_person_or_a_policy_approves
 
 A table of known gaps needs the same discipline as a skip list. Seven writes read a header that asks to break somebody else's lease, and a Deployer scoped to one app can use it to take over a lease on the whole namespace, which the route made for breaking leases refuses it ([#3469](https://github.com/reliaburger/reliaburger/issues/3469)). The test lists the seven and fails if the list and what happened disagree, in either direction, so the day the fix lands the test says so. Getting all seven onto the list took seeding. A release stops early when the app has no owner and a rollback when there's no earlier version, and a write that stops before the lease says nothing about the lease. So the caller's token owns the app and the node's deploy history holds an older version.
 
-Does the test itself work? We took one check out to see. With `authorize_cluster_admin` removed from the cordon handler it fails on that row, once for each caller the check had been stopping, with the status and the changed sections. Scope the other namespace's token to `default` instead, and the marker check fails on every row that filters. The printed counts (routes, callers, combinations, exceptions by reason) go into the 1.0 torture report, and [docs/testing.md](../testing.md#every-route-every-wrong-caller) says how to read them and what to add for a new route.
+Does the test itself work? We took one check out to see. With `authorize_cluster_admin` removed from the cordon handler it fails on that row, once for each caller the check had been stopping, with the status and the changed sections. Scope the other namespace's token to `default` instead, and the marker check fails on every row that filters. For the worker test we put the moves bug back: return the leader's answer from the forwarded branch of `moves_handler` without `scope_moves`, and `GET /v1/moves` fails four times, once for each scoped caller, quoting the seeded move. The printed counts (routes, callers, combinations, exceptions by reason) go into the 1.0 torture report, and [docs/testing.md](../testing.md#every-route-every-wrong-caller) says how to read them and what to add for a new route.
 
 ### A block means what it says
 

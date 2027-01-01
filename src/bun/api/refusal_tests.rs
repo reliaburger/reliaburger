@@ -63,6 +63,12 @@ const MARKER_APP: &str = "p9-default-marker-app";
 /// not in what it is called.
 const MARKER_NODE: &str = "p9-default-marker-node";
 const MARKER_HOST: &str = "p9-default-marker.example";
+/// The host the marker app asks an ACME certificate for.
+const MARKER_ACME_HOST: &str = "p9-default-marker-acme.example";
+/// An app in `default` with a volume, which a move is in flight for.
+const MARKER_VOLUME_APP: &str = "p9-default-marker-db";
+/// An app in `default` that GitOps owns.
+const MARKER_GITOPS_APP: &str = "p9-default-marker-gitops";
 /// The neighbour's own app, in `default`. Nothing about it carries the
 /// marker, and no request in the matrix is about it.
 const OWN_APP: &str = "own";
@@ -134,6 +140,15 @@ impl CallerKind {
         CallerKind::ForeignCluster,
     ];
 }
+
+/// The callers whose token is scoped to somewhere other than what the
+/// requests are about: two from another namespace, and two neighbours.
+const SCOPED_CALLERS: [CallerKind; 4] = [
+    CallerKind::OtherNamespace,
+    CallerKind::WorkloadScoped,
+    CallerKind::NeighbourApp,
+    CallerKind::NeighbourAppOnly,
+];
 
 /// What must happen when a caller of one kind calls one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,11 +270,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (Method::Get, "/", Scoped::Filters),
     (Method::Get, "/ui/app/{app}/{namespace}", Scoped::Refuses),
     (Method::Get, "/ui/node/{name}", Scoped::Filters),
-    (
-        Method::Get,
-        "/ui/gitops",
-        Scoped::NotSeeded("GitOps isn't configured in the harness"),
-    ),
+    (Method::Get, "/ui/gitops", Scoped::Filters),
     (Method::Get, "/ui/fragment/apps", Scoped::Filters),
     (Method::Get, "/ui/fragment/batches", Scoped::Filters),
     (
@@ -321,7 +332,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/capabilities/cluster",
         Scoped::NotSeeded("#3462"),
     ),
-    (Method::Get, "/v1/diagnostics", Scoped::NotSeeded("#3461")),
+    (Method::Get, "/v1/diagnostics", Scoped::Filters),
     (Method::Get, "/v1/diagnostics/apps", Scoped::Filters),
     (Method::Get, "/v1/diagnostics/rollouts", Scoped::Filters),
     (Method::Post, "/v1/path", Scoped::Refuses),
@@ -377,16 +388,16 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         Scoped::NotTenantData(CLUSTER_FACTS),
     ),
     (Method::Get, "/v1/os/rollout", Scoped::NotSeeded("#3462")),
-    (Method::Get, "/v1/acme", Scoped::NotSeeded("#3461")),
+    (Method::Get, "/v1/acme", Scoped::Filters),
     (
         Method::Get,
         "/v1/addresses",
         Scoped::NotTenantData(ADDRESSES),
     ),
     (Method::Get, "/v1/resilience", Scoped::Refuses),
-    (Method::Get, "/v1/moves", Scoped::NotSeeded("#3461")),
+    (Method::Get, "/v1/moves", Scoped::Filters),
     (Method::Get, "/v1/rehearsals", Scoped::Filters),
-    (Method::Get, "/v1/gitops", Scoped::NotSeeded("#3461")),
+    (Method::Get, "/v1/gitops", Scoped::Filters),
     (
         Method::Get,
         "/v1/policies",
@@ -402,16 +413,15 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/snapshots/{namespace}/{app}",
         Scoped::Refuses,
     ),
-    (
-        Method::Get,
-        "/v1/volumes",
-        Scoped::NotSeeded("the mock runtime makes no volumes; only runc does"),
-    ),
+    (Method::Get, "/v1/volumes", Scoped::Filters),
     (Method::Get, "/v1/fault", Scoped::Filters),
     (
         Method::Get,
         "/v1/fault/attempts",
-        Scoped::NotSeeded("an attempt is a job's task running, and the harness runs no task"),
+        Scoped::NotSeeded(
+            "an attempt is a job's task running, and this harness runs no task; \
+             a_scoped_token_is_not_shown_another_tenants_running_attempts lists one",
+        ),
     ),
     (Method::Get, "/v1/resolve", Scoped::Filters),
     (Method::Get, "/v1/resolve/{name}", Scoped::Filters),
@@ -502,7 +512,21 @@ fn is_issue(text: &str) -> bool {
 
 /// `Filters` rows with a part the harness doesn't seed, and the issue that
 /// covers the part. The row's filtering is shown for what is seeded only.
-const PARTLY_SEEDED: &[(Method, &str, &str)] = &[(Method::Get, "/v1/cluster/summary", "#3461")];
+const PARTLY_SEEDED: &[(Method, &str, &str)] = &[];
+
+/// Rows whose refusal of a scoped caller isn't searched for [`MARKER`].
+/// To be classified. An entry whose refusals all come back without the
+/// marker fails the test.
+const REFUSALS_NOT_SEARCHED: &[(Method, &str)] = &[
+    (Method::Get, "/v1/batch/{id}"),
+    (Method::Get, "/v1/batch/{id}/results"),
+    (Method::Get, "/v1/batch/{id}/tasks/{index}/logs"),
+    (Method::Get, "/v1/build/{id}"),
+    (Method::Post, "/v1/batch/{id}/cancel"),
+    (Method::Post, "/v1/jobs/runs/{id}/replay"),
+    (Method::Post, "/v1/deploys/operations/{id}/cancel"),
+    (Method::Delete, "/v1/fault/{id}"),
+];
 
 /// The rows whose answer to a caller who may read them is a stream that
 /// doesn't end, so its body can't be read whole and searched. An entry for
@@ -575,12 +599,6 @@ const EXCEPTIONS: &[(Method, &str, Option<CallerKind>, ExceptionReason)] = &[
         "/v1/discovery/retire",
         None,
         ExceptionReason::NodeMessageNotBuilt,
-    ),
-    (
-        Method::Post,
-        "/v1/logs/export",
-        Some(CallerKind::OtherNamespace),
-        ExceptionReason::KnownGap("#3461"),
     ),
     (
         Method::Post,
@@ -1007,7 +1025,97 @@ struct Cluster {
     seeded: Seeded,
     /// This node's record of what it deployed, which a rollback reads.
     history: Arc<RwLock<crate::bun::agent::DeployHistory>>,
+    /// This cluster's node certificate and another cluster's, as the
+    /// connection layer would hand them on.
+    certificates: (Vec<u8>, Vec<u8>),
+    /// The router `address` serves, for a second listener.
+    router: Router,
     _logs: tempfile::TempDir,
+    _metrics: tempfile::TempDir,
+    _volumes: tempfile::TempDir,
+}
+
+/// The connection layer's part: the certificate the client showed in the
+/// TLS handshake, as a request extension. The client names it in
+/// [`PEER_HEADER`].
+fn with_peer_certificates(app: Router, home: &[u8], foreign: &[u8]) -> Router {
+    let (home, foreign) = (home.to_vec(), foreign.to_vec());
+    app.layer(axum::middleware::from_fn(
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let certificate = match request
+                .headers()
+                .get(PEER_HEADER)
+                .and_then(|value| value.to_str().ok())
+            {
+                Some(HOME_PEER) => Some(home.clone()),
+                Some(FOREIGN_PEER) => Some(foreign.clone()),
+                _ => None,
+            };
+            if let Some(certificate) = certificate {
+                request
+                    .extensions_mut()
+                    .insert(TlsPeerCertificate(certificate.into()));
+            }
+            next.run(request)
+        },
+    ))
+}
+
+/// Serve `app` on a port of its own until `stop` is cancelled.
+async fn serve(app: Router, stop: &CancellationToken) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = stop.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move { serving.cancelled().await })
+            .await
+            .unwrap();
+    });
+    address
+}
+
+/// A real agent on the mock runtime behind a counter: every command sent
+/// to the second sender is counted on the way, unless it only reads. The
+/// first sender goes straight to the agent.
+fn counted_agent(
+    stop: &CancellationToken,
+    volumes: &std::path::Path,
+) -> (
+    mpsc::Sender<AgentCommand>,
+    mpsc::Sender<AgentCommand>,
+    Arc<AtomicU64>,
+) {
+    let (agent_tx, agent_rx) = mpsc::channel(64);
+    let mut bun = BunAgent::new(
+        MockGrill::new(),
+        PortAllocator::new(30000, 31000),
+        agent_rx,
+        stop.clone(),
+    );
+    bun.set_volumes_dir(volumes.to_path_buf());
+    tokio::spawn(async move { bun.run().await });
+    let agent_commands = Arc::new(AtomicU64::new(0));
+    let (counted_tx, mut counted_rx) = mpsc::channel::<AgentCommand>(64);
+    let (forward, counter, stopping) = (agent_tx.clone(), agent_commands.clone(), stop.clone());
+    tokio::spawn(async move {
+        loop {
+            let command = tokio::select! {
+                () = stopping.cancelled() => return,
+                command = counted_rx.recv() => match command {
+                    Some(command) => command,
+                    None => return,
+                },
+            };
+            if !only_reads(&command) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            if forward.send(command).await.is_err() {
+                return;
+            }
+        }
+    });
+    (agent_tx, counted_tx, agent_commands)
 }
 
 /// Whether an agent command only reads. Anything not listed counts as
@@ -1111,9 +1219,16 @@ impl Cluster {
         for app in ["api", "web", "spare", MARKER_APP] {
             // Nine replicas of the marker app, for the policy below.
             let replicas = if app == MARKER_APP { 9 } else { 1 };
+            // The marker app asks for an ACME certificate, which makes its
+            // host one `GET /v1/acme` lists.
+            let ingress = if app == MARKER_APP {
+                format!("port = 8080\n[ingress]\nhost = \"{MARKER_ACME_HOST}\"\ntls = \"acme\"\n")
+            } else {
+                String::new()
+            };
             let spec: crate::config::app::AppSpec = toml::from_str(&format!(
                 "image = \"{MARKER}-image-{app}:1\"\nreplicas = {replicas}\n\
-                 env = {{ P9 = \"{MARKER}-env\" }}"
+                 env = {{ P9 = \"{MARKER}-env\" }}\n{ingress}"
             ))
             .unwrap();
             council
@@ -1208,17 +1323,15 @@ impl Cluster {
         let tokens = crate::sesame::auth::new_token_store();
         *tokens.write().await = stored;
 
-        // A real agent on the mock runtime, behind a counter: every
-        // command the API sends it is counted on the way.
+        // A volume of the marker app's, as the node's runtime would have
+        // provisioned it: a directory and its record, which is all
+        // `GET /v1/volumes` reads.
+        let volumes = tempfile::tempdir().unwrap();
+        crate::grill::volume::VolumeManager::new(volumes.path())
+            .create_managed_volume(NAMESPACE, MARKER_APP, std::path::Path::new("/data"), None)
+            .expect("a plain volume");
         let stop = CancellationToken::new();
-        let (agent_tx, agent_rx) = mpsc::channel(64);
-        let mut bun = BunAgent::new(
-            MockGrill::new(),
-            PortAllocator::new(30000, 31000),
-            agent_rx,
-            stop.clone(),
-        );
-        tokio::spawn(async move { bun.run().await });
+        let (agent_tx, counted_tx, agent_commands) = counted_agent(&stop, volumes.path());
         let config = crate::config::Config::parse(&format!(
             "[app.api]\nimage = \"{MARKER}-image-api:1\"\n\n\
              [app.web]\nimage = \"{MARKER}-image-web:1\"\n\n\
@@ -1268,27 +1381,6 @@ impl Cluster {
             .await
             .unwrap()
             .expect("the agent takes the catalogue");
-        let agent_commands = Arc::new(AtomicU64::new(0));
-        let (counted_tx, mut counted_rx) = mpsc::channel::<AgentCommand>(64);
-        let (forward, counter, stopping) = (agent_tx.clone(), agent_commands.clone(), stop.clone());
-        tokio::spawn(async move {
-            loop {
-                let command = tokio::select! {
-                    () = stopping.cancelled() => return,
-                    command = counted_rx.recv() => match command {
-                        Some(command) => command,
-                        None => return,
-                    },
-                };
-                if !only_reads(&command) {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-                if forward.send(command).await.is_err() {
-                    return;
-                }
-            }
-        });
-
         // An alert firing on the marker app's own series. A rule fires on
         // the second reading past its threshold.
         let mut alerts =
@@ -1312,12 +1404,38 @@ impl Cluster {
         alerts.evaluate(&reading);
         assert_eq!(alerts.firing_alerts().len(), 1, "the seeded alert fires");
 
+        // The marker app's instance was throttled over the last minute,
+        // which `GET /v1/diagnostics` reads from the node's metrics store.
+        let metrics = tempfile::tempdir().unwrap();
+        let mut mayo = crate::mayo::store::MayoStore::new(metrics.path().to_path_buf());
+        let now = crate::mayo::types::Sample::now(0.0).timestamp;
+        for (name, at, value) in [
+            ("process_cpu_periods_total", now - 70, 1000.0),
+            ("process_cpu_periods_total", now - 10, 1600.0),
+            ("process_cpu_throttled_periods_total", now - 70, 100.0),
+            ("process_cpu_throttled_periods_total", now - 10, 700.0),
+        ] {
+            let labels = BTreeMap::from([
+                ("app".to_string(), format!("{NAMESPACE}/{MARKER_APP}")),
+                (
+                    "instance".to_string(),
+                    format!("{NAMESPACE}__{MARKER_APP}-0"),
+                ),
+                ("namespace".to_string(), NAMESPACE.to_string()),
+            ]);
+            mayo.insert(
+                &crate::mayo::types::MetricKey::with_labels(name, labels),
+                crate::mayo::types::Sample::at(at, value),
+            );
+        }
+        mayo.flush().await.unwrap();
+
         let logs = tempfile::tempdir().unwrap();
         let log_store = crate::ketchup::log_store::LogStore::new(logs.path().to_path_buf());
         let history = Arc::new(RwLock::new(crate::bun::agent::DeployHistory::default()));
         let app = router_with_upgrade(
             counted_tx,
-            None,
+            Some(Arc::new(RwLock::new(mayo))),
             Some(Arc::new(RwLock::new(log_store))),
             Some(Arc::clone(&history)),
             None,
@@ -1348,38 +1466,10 @@ impl Cluster {
             None,
             None,
         );
-        // The connection layer's part: the certificate the client showed
-        // in the TLS handshake, as a request extension.
         let home_certificate = init.node_certificate.certificate_der.clone();
         let foreign_certificate = foreign.node_certificate.certificate_der.clone();
-        let app = app.layer(axum::middleware::from_fn(
-            move |mut request: axum::extract::Request, next: axum::middleware::Next| {
-                let certificate = match request
-                    .headers()
-                    .get(PEER_HEADER)
-                    .and_then(|value| value.to_str().ok())
-                {
-                    Some(HOME_PEER) => Some(home_certificate.clone()),
-                    Some(FOREIGN_PEER) => Some(foreign_certificate.clone()),
-                    _ => None,
-                };
-                if let Some(certificate) = certificate {
-                    request
-                        .extensions_mut()
-                        .insert(TlsPeerCertificate(certificate.into()));
-                }
-                next.run(request)
-            },
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let serving = stop.clone();
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move { serving.cancelled().await })
-                .await
-                .unwrap();
-        });
+        let app = with_peer_certificates(app, &home_certificate, &foreign_certificate);
+        let address = serve(app.clone(), &stop).await;
 
         let never_issued = mint("p9-never-issued", ApiRole::Admin, TokenScope::default());
         let credentials = BTreeMap::from([
@@ -1437,6 +1527,10 @@ impl Cluster {
             seeded: Seeded::nothing(),
             history,
             _logs: logs,
+            _metrics: metrics,
+            _volumes: volumes,
+            certificates: (home_certificate, foreign_certificate),
+            router: app,
             address,
             council,
             tokens,
@@ -1501,6 +1595,7 @@ impl Cluster {
         };
         cluster.seed_deployment().await;
         cluster.seed_image_and_address().await;
+        cluster.seed_move_and_gitops().await;
         // A policy the marker app breaks, so the policy audit has a tenant's
         // app to list, and a build that pushes to the marker app.
         for (name, spec) in crate::config::Config::parse(
@@ -1679,6 +1774,105 @@ impl Cluster {
         .await;
     }
 
+    /// A move in flight for an app in `default`, and a GitOps sync that
+    /// owns another and failed on a third's file.
+    async fn seed_move_and_gitops(&self) {
+        use crate::council::RaftRequest;
+        use crate::lettuce::types::{
+            CommitInfo, GitOpsConfig, SignatureStatus, StoredGitOpsConfig, SyncPhase, SyncState,
+        };
+        let app_id = crate::meat::AppId::new(MARKER_VOLUME_APP, NAMESPACE);
+        let spec: crate::config::app::AppSpec =
+            toml::from_str("image = \"db:1\"\n[[volumes]]\npath = \"/data\"\n").unwrap();
+        self.write(
+            "an app with a volume",
+            RaftRequest::AppSpec {
+                app_id: app_id.clone(),
+                spec: Box::new(spec),
+            },
+        )
+        .await;
+        let expected_log_id = self.council.desired_state().await.last_applied_log;
+        self.write(
+            "its placement",
+            RaftRequest::SchedulingDecisions {
+                expected_log_id,
+                decisions: vec![crate::meat::SchedulingDecision {
+                    app_id: app_id.clone(),
+                    placements: vec![crate::meat::Placement {
+                        node_id: crate::meat::NodeId::new("node-1"),
+                        resources: crate::meat::Resources::new(100, 0, 0),
+                        ordinal: 0,
+                    }],
+                }],
+            },
+        )
+        .await;
+        self.write(
+            "a move",
+            RaftRequest::Move(Box::new(crate::moves::MoveChange::Request {
+                replica: crate::moves::Replica {
+                    app: app_id,
+                    ordinal: 0,
+                },
+                source: crate::meat::NodeId::new("node-1"),
+                target: crate::meat::NodeId::new("node-2"),
+                mode: crate::moves::MoveMode::Cold,
+                requested_by: "p9-admin".into(),
+                cause: crate::moves::MoveCause::Operator,
+                transport: crate::moves::VolumeTransport::NodeCertificates,
+                at_unix_ms: 1,
+                council_id: "c1".into(),
+                restore: None,
+            })),
+        )
+        .await;
+
+        let config: GitOpsConfig =
+            toml::from_str("repo = \"https://git.example.com/platform/cluster.git\"\n").unwrap();
+        self.write(
+            "a GitOps configuration",
+            RaftRequest::GitOpsConfigSet {
+                config: Some(Box::new(StoredGitOpsConfig::seal(&config, None).unwrap())),
+                seed: false,
+            },
+        )
+        .await;
+        let term = self.council.metrics().borrow().current_term;
+        let owned: crate::config::app::AppSpec = toml::from_str("image = \"x:1\"\n").unwrap();
+        self.write(
+            "an app GitOps owns",
+            RaftRequest::GitOpsWrite {
+                term,
+                change: Box::new(RaftRequest::AppSpec {
+                    app_id: crate::meat::AppId::new(MARKER_GITOPS_APP, NAMESPACE),
+                    spec: Box::new(owned),
+                }),
+            },
+        )
+        .await;
+        self.write(
+            "a GitOps sync",
+            RaftRequest::GitOpsSyncUpdate(Box::new(SyncState {
+                last_applied_commit: Some(CommitInfo {
+                    sha: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(),
+                    message: format!("{MARKER}: add the marker app"),
+                    author: "p9".into(),
+                    timestamp: 5,
+                    signature: SignatureStatus::NotChecked,
+                }),
+                phase: SyncPhase::Error,
+                last_sync_at: Some(10),
+                last_attempt_at: Some(20),
+                consecutive_failures: 1,
+                last_error: Some(format!("default/{MARKER}.toml: unknown field")),
+                coordinator_node_id: Some("node-1".into()),
+                ..SyncState::default()
+            })),
+        )
+        .await;
+    }
+
     /// A rehearsal of the marker app's restore, still running, on a test
     /// lease of its own. The record is written as the node that runs a
     /// rehearsal writes it; no archive is read and no copy starts.
@@ -1821,9 +2015,19 @@ impl Cluster {
     /// that didn't end within a second, or broke off, isn't whole, and
     /// what was read of it is lost.
     async fn send_whole(&self, call: &Call, credential: &Credential) -> (StatusCode, String, bool) {
+        self.send_whole_to(self.address, call, credential).await
+    }
+
+    /// [`Cluster::send_whole`], to the node that listens on `address`.
+    async fn send_whole_to(
+        &self,
+        address: std::net::SocketAddr,
+        call: &Call,
+        credential: &Credential,
+    ) -> (StatusCode, String, bool) {
         if call.websocket {
             return (
-                self.websocket_status(call, credential).await,
+                websocket_status(address, call, credential).await,
                 String::new(),
                 true,
             );
@@ -1832,7 +2036,7 @@ impl Cluster {
             .client
             .request(
                 call.method.clone(),
-                format!("http://{}{}", self.address, call.path),
+                format!("http://{address}{}", call.path),
             )
             .body(call.body.clone());
         if let Some(content_type) = call.content_type {
@@ -1857,33 +2061,6 @@ impl Cluster {
             .and_then(Result::ok);
         let whole = body.is_some();
         (status, body.unwrap_or_default(), whole)
-    }
-
-    /// `WebSocketUpgrade` rejects a request that isn't a real handshake
-    /// before the handler runs, so a WebSocket row needs an actual client.
-    async fn websocket_status(&self, call: &Call, credential: &Credential) -> StatusCode {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("ws://{}{}", self.address, call.path)
-            .into_client_request()
-            .unwrap();
-        if let Some(bearer) = &credential.bearer {
-            request
-                .headers_mut()
-                .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
-        }
-        if let Some(peer) = credential.peer {
-            request
-                .headers_mut()
-                .insert(PEER_HEADER, peer.parse().unwrap());
-        }
-        match tokio_tungstenite::connect_async(request).await {
-            Ok((mut socket, response)) => {
-                let _ = socket.close(None).await;
-                response.status()
-            }
-            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status(),
-            Err(other) => panic!("websocket handshake failed: {other:?}"),
-        }
     }
 
     /// Mint a token the way `relish token create` leaves one: in the
@@ -1975,28 +2152,253 @@ impl Cluster {
     }
 
     async fn snapshot(&self) -> Snapshot {
-        let council = serde_json::to_value(self.council.desired_state().await)
-            .expect("the council's state serialises");
-        let tokens = self.tokens.read().await.clone();
-        let (response, reply) = oneshot::channel();
-        self.agent
-            .send(AgentCommand::Status { response })
+        snapshot_of(
+            &self.council,
+            &self.tokens,
+            &self.agent,
+            &self.agent_commands,
+        )
+        .await
+    }
+
+    async fn stop(self) {
+        self.stop.cancel();
+        self.council.shutdown().await.unwrap();
+    }
+}
+
+/// `WebSocketUpgrade` rejects a request that isn't a real handshake
+/// before the handler runs, so a WebSocket row needs an actual client.
+async fn websocket_status(
+    address: std::net::SocketAddr,
+    call: &Call,
+    credential: &Credential,
+) -> StatusCode {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{address}{}", call.path)
+        .into_client_request()
+        .unwrap();
+    if let Some(bearer) = &credential.bearer {
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    }
+    if let Some(peer) = credential.peer {
+        request
+            .headers_mut()
+            .insert(PEER_HEADER, peer.parse().unwrap());
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((mut socket, response)) => {
+            let _ = socket.close(None).await;
+            response.status()
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status(),
+        Err(other) => panic!("websocket handshake failed: {other:?}"),
+    }
+}
+
+/// One node's [`Snapshot`]: its council member's state, the token list its
+/// auth layer checks, its agent's instances and the count of acting commands
+/// its API sent that agent.
+async fn snapshot_of(
+    council: &crate::council::CouncilNode,
+    tokens: &crate::sesame::auth::TokenStore,
+    agent: &mpsc::Sender<AgentCommand>,
+    agent_commands: &AtomicU64,
+) -> Snapshot {
+    let council = serde_json::to_value(council.desired_state().await)
+        .expect("the council's state serialises");
+    let tokens = tokens.read().await.clone();
+    let (response, reply) = oneshot::channel();
+    agent
+        .send(AgentCommand::Status { response })
+        .await
+        .expect("the agent is running");
+    let mut instances = serde_json::to_value(reply.await.expect("the agent answers")).unwrap();
+    // Ages move with the clock, not with a request.
+    for instance in instances.as_array_mut().into_iter().flatten() {
+        if let Some(fields) = instance.as_object_mut() {
+            fields.remove("age_seconds");
+            fields.remove("status_age_ms");
+        }
+    }
+    Snapshot {
+        council,
+        tokens,
+        instances,
+        agent_commands: agent_commands.load(Ordering::SeqCst),
+    }
+}
+
+/// How many requests the worker has sent the leader, by the credential
+/// they carried.
+#[derive(Debug, Clone, Default)]
+struct Asked {
+    /// With the cluster's service token: the leader answers these whole.
+    as_the_node: Arc<AtomicU64>,
+    /// With anything else, which is the caller's own credential passed on:
+    /// the leader judges the caller itself.
+    as_the_caller: Arc<AtomicU64>,
+}
+
+impl Asked {
+    fn now(&self) -> (u64, u64) {
+        (
+            self.as_the_node.load(Ordering::SeqCst),
+            self.as_the_caller.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// The name of the node outside the council.
+const WORKER_NODE: &str = "node-9";
+
+/// A second node of a [`Cluster`], outside its council, as every node past
+/// the council's size is. Its council member is never initialised, so its
+/// copy of the state is empty for ever, and it learns who leads from the
+/// gossip directory alone. It has the cluster's tokens and service token,
+/// an agent of its own that runs nothing, and a membership table that lists
+/// both nodes. What it knows of `default` it has to ask the leader for,
+/// and it asks with the service token.
+struct Worker {
+    address: std::net::SocketAddr,
+    council: Arc<crate::council::CouncilNode>,
+    agent: mpsc::Sender<AgentCommand>,
+    agent_commands: Arc<AtomicU64>,
+    stop: CancellationToken,
+    /// The requests this node sent the leader.
+    asked: Asked,
+    _directory: tokio::sync::watch::Sender<crate::mustard::directory::NodeDirectory>,
+    _logs: tempfile::TempDir,
+}
+
+impl Worker {
+    async fn start(cluster: &Cluster) -> Self {
+        use crate::council::log_store::MemLogStore;
+        use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+        let council = Arc::new(
+            crate::council::CouncilNode::new(
+                9,
+                crate::council::types::CouncilConfig::default(),
+                InMemoryRaftNetworkFactory::new(9, InMemoryRaftRouter::new()),
+                MemLogStore::new(),
+                crate::council::state_machine::CouncilStateMachine::new(),
+                None,
+            )
             .await
-            .expect("the agent is running");
-        let mut instances = serde_json::to_value(reply.await.expect("the agent answers")).unwrap();
-        // Ages move with the clock, not with a request.
-        for instance in instances.as_array_mut().into_iter().flatten() {
-            if let Some(fields) = instance.as_object_mut() {
-                fields.remove("age_seconds");
-                fields.remove("status_age_ms");
-            }
-        }
-        Snapshot {
+            .unwrap(),
+        );
+        let stop = CancellationToken::new();
+        let logs = tempfile::tempdir().unwrap();
+        let (agent, counted, agent_commands) = counted_agent(&stop, &logs.path().join("volumes"));
+        let membership = Arc::new(RwLock::new(Vec::new()));
+        let log_store = crate::ketchup::log_store::LogStore::new(logs.path().to_path_buf());
+        let app = router_with_upgrade(
+            counted,
+            None,
+            Some(Arc::new(RwLock::new(log_store))),
+            Some(Arc::new(RwLock::new(
+                crate::bun::agent::DeployHistory::default(),
+            ))),
+            None,
+            None,
+            Some(Arc::clone(&council)),
+            Some(Arc::clone(&cluster.tokens)),
+            cluster.node.bearer.clone(),
+            None,
+            Some(Arc::clone(&membership)),
+            None,
+            None,
+            9117,
+            Some(Arc::new(RwLock::new(crate::bun::events::EventStore::new()))),
+            None,
+            None,
+            "default".to_string(),
+            Some(WORKER_NODE.to_string()),
+            crate::bun::build_runner::BuildSettings::with_timeout(900),
+            crate::cluster::ClusterHttp::plaintext(),
+            5050,
+            "http",
+            256 * 1024 * 1024,
+            false,
+            capabilities(),
+            crate::bun::readiness::ReadinessTracker::new(),
+            None,
+            None,
+            None,
+            None,
+        );
+        // The leader again, on the port the worker knows it by, so every
+        // request one node sends the other is counted, by whose credential
+        // it carries.
+        let asked = Asked::default();
+        let (counting, service_token) = (asked.clone(), cluster.node.bearer.clone());
+        let leader = serve(
+            cluster.router.clone().layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let bearer = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.strip_prefix("Bearer "));
+                    let counter = if bearer.is_some() && bearer == service_token.as_deref() {
+                        &counting.as_the_node
+                    } else {
+                        &counting.as_the_caller
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    next.run(request)
+                },
+            )),
+            &stop,
+        )
+        .await;
+        // What gossip tells a node outside the council: who leads, and
+        // where its API is.
+        let (directory, watching) =
+            tokio::sync::watch::channel(crate::mustard::directory::NodeDirectory {
+                leader: Some(crate::mustard::message::LeaderHint {
+                    node_id: crate::meat::NodeId::new("node-1"),
+                    term: 1,
+                    recovery_epoch: 0,
+                    api_address: leader,
+                    reporting_address: leader,
+                }),
+                ..Default::default()
+            });
+        let app = app.layer(axum::Extension(LeaderDirectory(watching)));
+        let (home, foreign) = &cluster.certificates;
+        let address = serve(with_peer_certificates(app, home, foreign), &stop).await;
+        *membership.write().await = [("node-1", leader), (WORKER_NODE, address)]
+            .into_iter()
+            .map(|(name, address)| NodeMembershipInfo {
+                node_id: crate::meat::NodeId::new(name),
+                address,
+                api_advertised: true,
+                jobs: None,
+            })
+            .collect();
+        Self {
+            address,
             council,
-            tokens,
-            instances,
-            agent_commands: self.agent_commands.load(Ordering::SeqCst),
+            agent,
+            agent_commands,
+            stop,
+            asked,
+            _directory: directory,
+            _logs: logs,
         }
+    }
+
+    async fn snapshot(&self, cluster: &Cluster) -> Snapshot {
+        snapshot_of(
+            &self.council,
+            &cluster.tokens,
+            &self.agent,
+            &self.agent_commands,
+        )
+        .await
     }
 
     async fn stop(self) {
@@ -2521,6 +2923,7 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
     let mut scoped_reads = 0usize;
     let mut reader_sees_marker: Vec<String> = Vec::new();
     let mut streamed = vec![false; STREAMS.len()];
+    let mut not_searched = vec![false; REFUSALS_NOT_SEARCHED.len()];
     let mut observed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut strange: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut refusals: BTreeMap<(String, u16), Vec<String>> = BTreeMap::new();
@@ -2671,6 +3074,23 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
                     .or_default()
                     .push(body.clone());
             }
+            // A refusal must not name another tenant's things either.
+            if let Expectation::Refused(_) = expected
+                && SCOPED_CALLERS.contains(&kind)
+                && body.contains(MARKER)
+            {
+                match REFUSALS_NOT_SEARCHED
+                    .iter()
+                    .position(|(method, path)| *method == route.method && *path == route.path)
+                {
+                    Some(index) => not_searched[index] = true,
+                    None => failures.push(format!(
+                        "{} refused {kind:?} ({status}) with something of `default`'s: {}",
+                        row(route),
+                        body.chars().take(160).collect::<String>()
+                    )),
+                }
+            }
             // A read must not carry another namespace's things.
             if expected == Expectation::Answers {
                 let stream = STREAMS
@@ -2723,6 +3143,30 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
                     .or_default()
                     .push(format!("{kind:?}={}", status.as_u16()));
             }
+        }
+    }
+
+    // The cluster summary's GitOps section is seeded: the unscoped reader
+    // is shown the sync's words, and a scoped token no section at all.
+    let summary = Call {
+        path: "/v1/cluster/summary".to_string(),
+        ..read
+    };
+    for (kind, shown) in [
+        (CallerKind::ReadOnly, true),
+        (CallerKind::OtherNamespace, false),
+    ] {
+        let (status, body) = cluster.send(&summary, &cluster.credentials[&kind]).await;
+        let gitops = serde_json::from_str::<serde_json::Value>(&body)
+            .map(|summary| summary["gitops"].clone())
+            .unwrap_or_default();
+        if status != StatusCode::OK
+            || gitops.to_string().contains(MARKER) != shown
+            || gitops["value"].is_null() == shown
+        {
+            failures.push(format!(
+                "the summary's GitOps section, read as {kind:?} ({status}): {gitops}"
+            ));
         }
     }
 
@@ -2946,6 +3390,16 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
             _ => {}
         }
     }
+    for (index, (method, path)) in REFUSALS_NOT_SEARCHED.iter().enumerate() {
+        assert!(
+            in_matrix(*method, path),
+            "REFUSALS_NOT_SEARCHED names {method:?} {path}, which the matrix doesn't have"
+        );
+        assert!(
+            not_searched[index],
+            "{method:?} {path} is in REFUSALS_NOT_SEARCHED and its refusals carry no marker"
+        );
+    }
     for (index, (method, path)) in STREAMS.iter().enumerate() {
         assert!(
             in_matrix(*method, path),
@@ -2963,11 +3417,7 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
         );
     }
     // A known gap always names its issue.
-    for reason in EXCEPTIONS
-        .iter()
-        .map(|(_, _, _, reason)| reason)
-        .chain(NODE_FAULT_EXCEPTIONS.iter().map(|(_, reason)| reason))
-    {
+    for (_, _, _, reason) in EXCEPTIONS {
         if let ExceptionReason::KnownGap(issue) = reason {
             assert!(is_issue(issue), "KnownGap({issue:?}) names no issue");
         }
@@ -3019,6 +3469,10 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
         "promise 9:   Filters rows with an unseeded part (PARTLY_SEEDED) {}; streams {}",
         PARTLY_SEEDED.len(),
         STREAMS.len()
+    );
+    println!(
+        "promise 9:   rows whose refusal of a scoped token isn't searched (REFUSALS_NOT_SEARCHED) {}",
+        REFUSALS_NOT_SEARCHED.len()
     );
     let entries = |wanted: fn(&Scoped) -> bool| {
         SCOPED_READS
@@ -3300,10 +3754,6 @@ async fn a_proposal_changes_nothing_until_a_person_or_a_policy_approves_it() {
     cluster.stop().await;
 }
 
-/// The callers of a node fault whose outcome isn't asserted.
-const NODE_FAULT_EXCEPTIONS: &[(&str, ExceptionReason)] =
-    &[("scoped admin", ExceptionReason::KnownGap("#3461"))];
-
 /// A real fault on an app in `default`, and an Admin token scoped to
 /// another namespace trying every way of clearing it. What counts is that
 /// the fault is still listed afterwards. Then node faults, from the callers
@@ -3475,39 +3925,26 @@ async fn a_token_for_another_namespace_cannot_clear_or_see_a_fault() {
     // The harness's one-node membership doesn't satisfy a node fault's
     // safety check, so the Admin who may inject one stops there, at a 503.
     let callers = [
-        (
-            "read-only",
-            cluster.reader.clone(),
-            Some(StatusCode::FORBIDDEN),
-        ),
+        ("read-only", cluster.reader.clone(), StatusCode::FORBIDDEN),
         (
             "workload",
             bearer(&cluster, CallerKind::WorkloadScoped),
-            Some(StatusCode::FORBIDDEN),
+            StatusCode::FORBIDDEN,
         ),
-        (
-            "deployer",
-            cluster.deployer.clone(),
-            Some(StatusCode::FORBIDDEN),
-        ),
-        ("console", console, Some(StatusCode::FORBIDDEN)),
-        (
-            "agent with a fault grant",
-            granted,
-            Some(StatusCode::FORBIDDEN),
-        ),
+        ("deployer", cluster.deployer.clone(), StatusCode::FORBIDDEN),
+        ("console", console, StatusCode::FORBIDDEN),
+        ("agent with a fault grant", granted, StatusCode::FORBIDDEN),
         (
             "scoped admin",
             bearer(&cluster, CallerKind::OtherNamespace),
-            None,
+            StatusCode::FORBIDDEN,
         ),
         (
             "admin",
             cluster.admin.clone(),
-            Some(StatusCode::SERVICE_UNAVAILABLE),
+            StatusCode::SERVICE_UNAVAILABLE,
         ),
     ];
-    let mut excepted = 0usize;
     for kind in &kinds {
         for (caller, token, wanted) in &callers {
             let before = cluster.snapshot().await;
@@ -3520,25 +3957,18 @@ async fn a_token_for_another_namespace_cannot_clear_or_see_a_fault() {
                 Vec::<String>::new(),
                 "{caller}, policy on: {status}"
             );
-            match wanted {
-                Some(wanted) => assert_eq!(status, *wanted, "{caller}, policy on: {body}"),
-                None => {
-                    assert!(
-                        NODE_FAULT_EXCEPTIONS.iter().any(|(name, _)| name == caller),
-                        "{caller} has no expectation and no exception"
-                    );
-                    excepted += 1;
-                    let text = body.to_string();
-                    assert!(
-                        !(status == StatusCode::FORBIDDEN
-                            && ACCESS_REFUSALS.iter().any(|message| text.contains(message))),
-                        "{caller} is listed in NODE_FAULT_EXCEPTIONS, but it is refused: {body}"
-                    );
-                }
+            assert_eq!(status, *wanted, "{caller}, policy on: {body}");
+            // The scoped Admin is refused for its scope, and not by a
+            // later check, which would answer any Admin the same.
+            if *caller == "scoped admin" {
+                let text = body.to_string();
+                assert!(
+                    ACCESS_REFUSALS.iter().any(|message| text.contains(message)),
+                    "{caller}, policy on: {body}"
+                );
             }
         }
     }
-    println!("promise 9 faults: node fault calls not asserted (exceptions) {excepted}");
     cluster.stop().await;
 }
 
@@ -3763,5 +4193,579 @@ async fn the_break_lease_header_and_a_lease_an_app_scoped_token_owns() {
     println!("promise 9 owned lease: renew {renewed} {answer}; release {released} {said}");
     assert!(renewed.is_success(), "the owner renews: {answer}");
     assert!(released.is_success(), "the owner releases: {said}");
+    cluster.stop().await;
+}
+
+/// What a [`Scoped::Filters`] read shows when it is asked of a node outside
+/// the council. The test works each one out from what happened and fails
+/// when the table says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Through {
+    /// The worker asks the leader with the cluster's service token, which
+    /// the leader answers whole, and trims the answer for its own caller.
+    /// The unscoped reader's answer through the worker carries [`MARKER`]
+    /// and a scoped caller's doesn't, and for both the leader was asked as
+    /// the node.
+    FiltersTheLeadersAnswer,
+    /// The worker passes the caller's own credential on, so the leader
+    /// filters as it does when asked directly. The unscoped reader's answer
+    /// carries the marker and a scoped caller's doesn't.
+    LeaderFilters,
+    /// The worker answers from what it holds itself, and asks no other
+    /// node. It holds nothing of `default`'s, so the unscoped reader's
+    /// answer carries no marker: there was nothing to filter, and nothing
+    /// is known about this read through a worker.
+    ThisNodeOnly,
+    /// The worker can't answer anyone, with this status, and asks no other
+    /// node. Nothing is known here either.
+    Unanswered(u16),
+}
+
+/// Every [`Scoped::Filters`] row, with what it shows through the worker,
+/// and the same rows again with the query that makes a node ask every other
+/// node, where the row has one. The third field is that query.
+const THROUGH_THE_WORKER: &[(Method, &str, &str, Through)] = &[
+    (Method::Get, "/", "", Through::FiltersTheLeadersAnswer),
+    (
+        Method::Get,
+        "/ui/node/{name}",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (Method::Get, "/ui/gitops", "", Through::ThisNodeOnly),
+    (
+        Method::Get,
+        "/ui/fragment/apps",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (
+        Method::Get,
+        "/ui/fragment/batches",
+        "",
+        Through::ThisNodeOnly,
+    ),
+    (
+        Method::Get,
+        "/ui/fragment/summary",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (
+        Method::Get,
+        "/ui/fragment/alerts",
+        "",
+        Through::ThisNodeOnly,
+    ),
+    (Method::Get, "/ui/proposals", "", Through::ThisNodeOnly),
+    (Method::Get, "/ui/proposal/{id}", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/status", "", Through::ThisNodeOnly),
+    (
+        Method::Get,
+        "/v1/status",
+        "cluster=true",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (Method::Get, "/v1/apps", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/jobs", "", Through::ThisNodeOnly),
+    (
+        Method::Get,
+        "/v1/jobs/definitions",
+        "",
+        Through::ThisNodeOnly,
+    ),
+    (
+        Method::Get,
+        "/v1/events",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (Method::Get, "/v1/top", "", Through::ThisNodeOnly),
+    (
+        Method::Get,
+        "/v1/top",
+        "cluster=true",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (Method::Get, "/v1/diagnostics", "", Through::ThisNodeOnly),
+    (
+        Method::Get,
+        "/v1/diagnostics/apps",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (
+        Method::Get,
+        "/v1/diagnostics/rollouts",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (
+        Method::Get,
+        "/v1/cluster/summary",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (Method::Get, "/v1/acme", "", Through::LeaderFilters),
+    (
+        Method::Get,
+        "/v1/moves",
+        "",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (Method::Get, "/v1/rehearsals", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/gitops", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/policies/audit", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/leases", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/proposals", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/proposals/{id}", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/volumes", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/fault", "", Through::ThisNodeOnly),
+    (
+        Method::Get,
+        "/v1/fault",
+        "cluster=true",
+        Through::FiltersTheLeadersAnswer,
+    ),
+    (Method::Get, "/v1/resolve", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/resolve/{name}", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/routes", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/alerts", "", Through::ThisNodeOnly),
+    (Method::Get, "/v1/deploys/active", "", Through::ThisNodeOnly),
+    (
+        Method::Get,
+        "/v1/deploys/operations",
+        "",
+        Through::ThisNodeOnly,
+    ),
+    (Method::Get, "/v1/images", "", Through::Unanswered(503)),
+    (
+        Method::Get,
+        "/v1/batch/summaries",
+        "",
+        Through::Unanswered(503),
+    ),
+];
+
+/// The [`Scoped::Refuses`] rows the worker answers before it looks at the
+/// caller's scope, with the status every caller gets: it can't find the
+/// object, or the leader, so it never reaches the check. No answer carries
+/// the marker.
+const WORKER_STOPS_BEFORE_THE_SCOPE: &[(Method, &str, u16)] = &[
+    (Method::Get, "/v1/batch/{id}", 503),
+    (Method::Get, "/v1/batch/{id}/results", 503),
+    (Method::Get, "/v1/batch/{id}/tasks/{index}/logs", 503),
+    (Method::Get, "/v1/build/{id}", 404),
+];
+
+/// One request sent to the worker, and what came of it.
+struct Relayed {
+    status: StatusCode,
+    body: String,
+    whole: bool,
+    /// How many requests the worker sent the leader for it, with the
+    /// service token and with anything else.
+    asked: (u64, u64),
+    /// What changed on either node.
+    changed: Vec<String>,
+}
+
+/// Send `call` to the worker as `credential`, counting what the worker asks
+/// the leader and comparing both nodes around it.
+async fn through_the_worker(
+    cluster: &Cluster,
+    worker: &Worker,
+    call: &Call,
+    credential: &Credential,
+) -> Relayed {
+    let before = (cluster.snapshot().await, worker.snapshot(cluster).await);
+    let asked_before = worker.asked.now();
+    let (status, body, whole) = cluster
+        .send_whole_to(worker.address, call, credential)
+        .await;
+    let asked_after = worker.asked.now();
+    let after = (cluster.snapshot().await, worker.snapshot(cluster).await);
+    let mut changed = Vec::new();
+    for (node, now, then) in [
+        ("the leader", &after.0, &before.0),
+        ("the worker", &after.1, &before.1),
+    ] {
+        for change in now.changes_since(then, &[]) {
+            changed.push(format!("{node}: {change}"));
+        }
+    }
+    Relayed {
+        status,
+        body,
+        whole,
+        asked: (
+            asked_after.0 - asked_before.0,
+            asked_after.1 - asked_before.1,
+        ),
+        changed,
+    }
+}
+
+/// Every read any token may make, asked of a node outside the council, by
+/// the unscoped reader and by the four scoped callers.
+///
+/// The leader is a [`Cluster`], seeded as for the other tests. The worker
+/// holds nothing of `default`'s: what it knows it asks the leader for, and
+/// where it asks with its own service token the leader answers whole, so
+/// the worker has to filter for its caller. `GET /v1/moves` didn't, once
+/// (#3461). Whatever the worker does, no answer to a scoped caller may
+/// carry the marker, a row that refuses still refuses, and neither node
+/// changes.
+///
+/// Filtering is only shown where there was something to filter: on the
+/// [`THROUGH_THE_WORKER`] entries that aren't `ThisNodeOnly` or
+/// `Unanswered`. The test prints how many of each there are.
+#[tokio::test]
+async fn a_node_outside_the_council_filters_scoped_reads_as_the_leader_does() {
+    let cluster = Cluster::start("p9-worker").await;
+    let worker = Worker::start(&cluster).await;
+    let reader = Credential::bearer(&cluster.reader);
+    let mut failures = Vec::new();
+    let mut requests = 0usize;
+    let mut scoped_answers = 0usize;
+    let mut relayed_as_the_node = 0usize;
+    let mut kinds: BTreeMap<Through, usize> = BTreeMap::new();
+    let mut table = Vec::new();
+    let mut refused = 0usize;
+    let mut stopped_first = vec![false; WORKER_STOPS_BEFORE_THE_SCOPE.len()];
+    let mut differs: Vec<String> = Vec::new();
+    let mut control_behind_a_refusal = 0usize;
+
+    // Every row once as `call_for` builds it, and the `Filters` rows with
+    // a cluster-wide query once more.
+    let mut wanted: Vec<(&Route, &str, Scoped)> = Vec::new();
+    for (method, path, scoped) in SCOPED_READS {
+        let route = ROUTE_MATRIX
+            .iter()
+            .find(|route| route.method == *method && route.path == *path)
+            .expect("SCOPED_READS names rows of the matrix");
+        wanted.push((route, "", *scoped));
+        for (_, _, query, _) in THROUGH_THE_WORKER
+            .iter()
+            .filter(|(m, p, query, _)| m == method && p == path && !query.is_empty())
+        {
+            wanted.push((route, query, *scoped));
+        }
+    }
+    for (method, path, query, _) in THROUGH_THE_WORKER {
+        assert!(
+            scoped_read_of(*method, path) == Some(Scoped::Filters),
+            "THROUGH_THE_WORKER names {method:?} {path}, which isn't a Filters row"
+        );
+        assert!(
+            THROUGH_THE_WORKER
+                .iter()
+                .filter(|(m, p, q, _)| m == method && p == path && q == query)
+                .count()
+                == 1,
+            "THROUGH_THE_WORKER names {method:?} {path}?{query} twice"
+        );
+    }
+
+    for (route, query, scoped) in wanted {
+        let mut call = call_for(route, &cluster.seeded);
+        if !query.is_empty() {
+            let joint = if call.path.contains('?') { '&' } else { '?' };
+            call.path = format!("{}{joint}{query}", call.path);
+        }
+        let name = format!("{} {}", row(route), query).trim_end().to_string();
+        requests += 1;
+
+        // The control: what the unscoped reader is shown through the
+        // worker, and whether the worker asked the leader for it.
+        let control = through_the_worker(&cluster, &worker, &call, &reader).await;
+        let control_carries =
+            control.whole && control.status.is_success() && control.body.contains(MARKER);
+        if !control.changed.is_empty() {
+            failures.push(format!(
+                "{name} as the reader through the worker changed {:?}",
+                control.changed
+            ));
+        }
+        let mut scoped_asked_as_the_node = true;
+        for kind in SCOPED_CALLERS {
+            let credential = &cluster.credentials[&kind];
+            let answer = through_the_worker(&cluster, &worker, &call, credential).await;
+            let (at_the_leader, leaders_body, _) = cluster.send_whole(&call, credential).await;
+            scoped_answers += 1;
+            scoped_asked_as_the_node &= answer.asked.0 > 0;
+            if answer.asked.0 > 0 {
+                relayed_as_the_node += 1;
+            }
+            if !answer.changed.is_empty() {
+                failures.push(format!(
+                    "{name} as {kind:?} through the worker: {}, and it changed {:?}",
+                    answer.status, answer.changed
+                ));
+            }
+            if !answer.whole && !call.websocket {
+                failures.push(format!(
+                    "{name} as {kind:?} through the worker: the answer ({}) didn't end",
+                    answer.status
+                ));
+            }
+            // The check this test is for, whatever the status.
+            if let Some(at) = answer.body.find(MARKER) {
+                failures.push(format!(
+                    "{name} showed {kind:?} something of `default`'s through the worker ({}): ...{}",
+                    answer.status,
+                    answer.body[at.saturating_sub(60)..]
+                        .chars()
+                        .take(140)
+                        .collect::<String>()
+                ));
+            }
+            // The leader is held to the same for the cluster-wide queries,
+            // which the matrix test doesn't send.
+            if !query.is_empty() && leaders_body.contains(MARKER) {
+                failures.push(format!(
+                    "{name} showed {kind:?} something of `default`'s at the leader ({at_the_leader})"
+                ));
+            }
+            if answer.status != at_the_leader {
+                differs.push(format!(
+                    "{name} as {kind:?}: {} at the leader, {} through the worker",
+                    at_the_leader.as_u16(),
+                    answer.status.as_u16()
+                ));
+            }
+            if scoped == Scoped::Refuses {
+                let stops = WORKER_STOPS_BEFORE_THE_SCOPE
+                    .iter()
+                    .position(|(method, path, _)| *method == route.method && *path == route.path);
+                let by_access_check = answer.status == StatusCode::FORBIDDEN
+                    && (call.websocket
+                        || ACCESS_REFUSALS
+                            .iter()
+                            .any(|message| answer.body.contains(message)));
+                match stops {
+                    Some(index) if !by_access_check => {
+                        stopped_first[index] = true;
+                        let (_, _, status) = WORKER_STOPS_BEFORE_THE_SCOPE[index];
+                        if answer.status.as_u16() != status || answer.status.is_success() {
+                            failures.push(format!(
+                                "{name} as {kind:?} through the worker: got {}, and WORKER_STOPS_BEFORE_THE_SCOPE says {status}",
+                                answer.status
+                            ));
+                        }
+                    }
+                    Some(_) => {}
+                    None if by_access_check => refused += 1,
+                    None => failures.push(format!(
+                        "{name} as {kind:?} through the worker: got {}, expected a 403 from an access check: {}",
+                        answer.status,
+                        answer.body.chars().take(160).collect::<String>()
+                    )),
+                }
+            }
+        }
+
+        match scoped {
+            Scoped::Filters => {
+                let observed = if control_carries && control.asked.0 > 0 && scoped_asked_as_the_node
+                {
+                    Some(Through::FiltersTheLeadersAnswer)
+                } else if control_carries && control.asked == (0, 1) {
+                    Some(Through::LeaderFilters)
+                } else if control.asked != (0, 0) || control_carries {
+                    None
+                } else if control.status.is_server_error() {
+                    Some(Through::Unanswered(control.status.as_u16()))
+                } else {
+                    Some(Through::ThisNodeOnly)
+                };
+                let listed = THROUGH_THE_WORKER
+                    .iter()
+                    .find(|(method, path, q, _)| {
+                        *method == route.method && *path == route.path && *q == query
+                    })
+                    .map(|(_, _, _, through)| *through);
+                table.push(format!(
+                    "    (Method::{:?}, {:?}, {query:?}, Through::{observed:?}),",
+                    route.method, route.path
+                ));
+                match observed {
+                    Some(observed) => *kinds.entry(observed).or_default() += 1,
+                    None => failures.push(format!(
+                        "{name} through the worker fits no kind: the reader got {} (marker: {control_carries}), and the worker asked the leader {:?} times (as the node, as the caller)",
+                        control.status, control.asked
+                    )),
+                }
+                if observed.is_some() && listed != observed {
+                    failures.push(format!(
+                        "{name} through the worker is {observed:?}, and THROUGH_THE_WORKER says {listed:?}"
+                    ));
+                }
+            }
+            Scoped::Refuses if control_carries => control_behind_a_refusal += 1,
+            Scoped::Refuses => {}
+            // What belongs to no tenant, and what the leader has nothing
+            // seeded for, shows the reader no marker through the worker
+            // either.
+            Scoped::NotTenantData(_) | Scoped::NotSeeded(_) => {
+                if control.body.contains(MARKER) {
+                    failures.push(format!(
+                        "{name} is {scoped:?}, but the reader's answer through the worker carries the marker"
+                    ));
+                }
+            }
+        }
+    }
+    worker.stop().await;
+    cluster.stop().await;
+
+    for (index, used) in stopped_first.iter().enumerate() {
+        let (method, path, _) = WORKER_STOPS_BEFORE_THE_SCOPE[index];
+        assert!(
+            scoped_read_of(method, path) == Some(Scoped::Refuses) && *used,
+            "WORKER_STOPS_BEFORE_THE_SCOPE names {method:?} {path}, which isn't a Refuses row, or which the worker refuses by scope after all"
+        );
+    }
+
+    println!("promise 9 worker: requests sent through the worker {requests}");
+    println!(
+        "promise 9 worker: answers to a scoped token searched for `default`'s marker {scoped_answers}"
+    );
+    println!(
+        "promise 9 worker:   of those, the worker asked the leader with its own token for {relayed_as_the_node}"
+    );
+    for (kind, count) in &kinds {
+        println!("promise 9 worker: Filters requests that are {kind:?} {count}");
+    }
+    println!(
+        "promise 9 worker: Refuses rows: refusals by an access check {refused}; rows the worker answers before the scope check {}; rows where the reader is shown the marker {control_behind_a_refusal}",
+        WORKER_STOPS_BEFORE_THE_SCOPE.len()
+    );
+    println!(
+        "promise 9 worker: scoped calls whose status differs from the leader's {}:\n  {}",
+        differs.len(),
+        differs.join("\n  ")
+    );
+    if !failures.is_empty() {
+        println!(
+            "THROUGH_THE_WORKER as this run saw it:\n{}",
+            table.join("\n")
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// `GET /v1/fault/attempts` lists the job attempts running on the node that
+/// is asked, which [`Cluster`] has none of: its node has no task executor.
+/// This node has one, and an attempt of a job in `default` listed on it as
+/// a running task lists itself. The unscoped reader is shown the attempt,
+/// and a token scoped elsewhere isn't.
+#[tokio::test]
+async fn a_scoped_token_is_not_shown_another_tenants_running_attempts() {
+    use crate::bun::live_attempts::{AttemptHandle, LiveAttempt, LiveAttempts};
+    use crate::bun::task_array_node::{NodeRunner, TaskArrayNode, TaskArrayNodeConfig};
+    let cluster = Cluster::start("p9-attempts").await;
+    let attempts = LiveAttempts::new();
+    let _listed = attempts.register(LiveAttempt {
+        namespace: NAMESPACE.to_string(),
+        job: format!("{MARKER}-job"),
+        batch_id: 7,
+        task_count: 1,
+        index: 0,
+        attempt: 1,
+        handle: AttemptHandle::Instance(crate::grill::InstanceId(
+            "default__p9-attempt-0".to_string(),
+        )),
+        cgroup: None,
+        shared_executor: None,
+    });
+    let scratch = tempfile::tempdir().unwrap();
+    let runner = crate::bun::task_runtime::OwnedRunner::new(crate::grill::AnyGrill::Process(
+        crate::grill::ProcessGrill::new(),
+    ))
+    .with_live_attempts(attempts);
+    let node = TaskArrayNode::new(
+        TaskArrayNodeConfig {
+            root: scratch.path().join("tasks"),
+            policy: Default::default(),
+            default_concurrency: 1,
+            backoff: (Duration::ZERO, Duration::ZERO),
+            group_commit: Default::default(),
+            audit_dir: None,
+        },
+        NodeRunner::Owned(Box::new(runner)),
+    );
+    let service = crate::bun::task_array_leader::TaskArrayService::with_timings(
+        Some(Arc::new(node)),
+        Duration::from_secs(1),
+        Duration::from_secs(10),
+    );
+    let stop = CancellationToken::new();
+    let (_agent, counted, _) = counted_agent(&stop, &scratch.path().join("volumes"));
+    let app = router_with_upgrade(
+        counted,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(&cluster.tokens)),
+        cluster.node.bearer.clone(),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        Some("node-2".to_string()),
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        capabilities(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+        Some(Arc::new(service)),
+    );
+    let address = serve(app, &stop).await;
+    let call = Call {
+        method: reqwest::Method::GET,
+        path: "/v1/fault/attempts".to_string(),
+        body: String::new(),
+        content_type: None,
+        websocket: false,
+    };
+    let (status, body, whole) = cluster
+        .send_whole_to(address, &call, &Credential::bearer(&cluster.reader))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        whole && body.contains(MARKER),
+        "the unscoped reader is shown the attempt: {body}"
+    );
+    for kind in SCOPED_CALLERS {
+        let (status, body, whole) = cluster
+            .send_whole_to(address, &call, &cluster.credentials[&kind])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kind:?}: {body}");
+        assert!(
+            whole && !body.contains(MARKER),
+            "{kind:?} was shown: {body}"
+        );
+    }
+    stop.cancel();
     cluster.stop().await;
 }

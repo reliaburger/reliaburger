@@ -1290,7 +1290,11 @@ Everything the harness seeds in `default` carries the string
 proposal's reason, a fault's reason, a task array's name, the job of a
 deployment in flight, an image's repository, a firing alert's series, a
 rehearsal's app, and the node and ingress host of a service the leader's
-catalogue says runs elsewhere. `SCOPED_READS` has
+catalogue says runs elsewhere. So do a move in flight for an app with a
+volume, a GitOps sync's last commit and error and an app GitOps owns, the
+host the marker app wants an ACME certificate for, its instance's CPU
+throttling in the node's metrics store, and a volume of its own on the
+node's disk. `SCOPED_READS` has
 one entry for every row any token may read, saying what a token scoped
 elsewhere gets:
 
@@ -1318,27 +1322,110 @@ the two neighbours, whose scope names an app and so catches a check that
 looks at namespaces alone. A row with no entry fails, which is how a
 new read is made to choose.
 
+A refusal is searched too: a 403 that names the thing it hides has shown it.
+`REFUSALS_NOT_SEARCHED` lists the rows whose refusal isn't searched yet. They
+wait to be classified, and an entry whose refusals come back clean fails.
+
+### Through a node outside the council
+
+The leader holds everything, so asking it shows only half of what a cluster
+does with a read. A node past the council's size has an empty copy of the
+council's state. What it knows of `default` it asks the leader for, and where
+it asks with the cluster's service token the leader answers whole, because a
+node may read everything. The node that was asked then has to filter for its
+own caller. `GET /v1/moves` didn't (#3461): a scoped token read every app's
+moves through any node but the leader.
+
+`a_node_outside_the_council_filters_scoped_reads_as_the_leader_does` puts such
+a node beside the seeded cluster: a council member that is never initialised,
+a gossip directory that names the leader, a membership table with both nodes,
+the cluster's tokens and service token, and an agent that runs nothing. It
+sends every row of `SCOPED_READS` to that node, as the unscoped reader and as
+the four scoped callers. Three rows go twice, the second time with
+`?cluster=true`, which makes a node ask every other node: `GET /v1/status`,
+`GET /v1/top` and `GET /v1/fault`.
+
+For every answer to a scoped caller, whatever its status:
+
+- it must not carry the marker, and it must end;
+- neither node may change, by the same snapshot as above, taken on both;
+- a `Refuses` row must still refuse with a 403 and an access check's text.
+  `WORKER_STOPS_BEFORE_THE_SCOPE` lists the four rows where the worker
+  answers everyone before it reaches that check: the three `GET
+  /v1/batch/{id}...` reads, which it can't forward (503), and `GET
+  /v1/build/{id}`, which it looks up in its own empty state (404).
+
+The leader is reached through a second port that counts the requests the
+worker sends it, apart by whether they carry the service token or the
+caller's own credential. That count and the unscoped reader's answer say what
+a `Filters` row showed through the worker, and `THROUGH_THE_WORKER` must
+agree, entry by entry:
+
+| Kind | What happened | What it shows |
+|---|---|---|
+| `FiltersTheLeadersAnswer` | the worker asked the leader with its own token, for the reader and for every scoped caller; the reader's answer carries the marker | the worker filtered what the leader sent whole |
+| `LeaderFilters` | the worker passed the caller's credential on; the reader's answer carries the marker | the leader filtered, as when asked directly |
+| `ThisNodeOnly` | the worker asked nobody, and the reader's answer carries no marker | nothing: there was nothing of `default`'s to filter |
+| `Unanswered(503)` | the worker couldn't answer anyone | nothing |
+
+Filtering through a worker is shown on the first two kinds only:
+
+- `FiltersTheLeadersAnswer`: `GET /`, `/ui/node/{name}`, `/ui/fragment/apps`,
+  `/ui/fragment/summary`, `/v1/events`, `/v1/diagnostics/apps`,
+  `/v1/diagnostics/rollouts`, `/v1/cluster/summary`, `/v1/moves`, and the
+  three `?cluster=true` requests.
+- `LeaderFilters`: `GET /v1/acme`.
+
+The other `Filters` rows aren't tested through a worker, because a worker has
+nothing to show for them:
+
+- `ThisNodeOnly`: `GET /ui/gitops`, `/ui/fragment/batches`,
+  `/ui/fragment/alerts`, `/ui/proposals`, `/ui/proposal/{id}`, `/v1/status`,
+  `/v1/apps`, `/v1/jobs`, `/v1/jobs/definitions`, `/v1/top`,
+  `/v1/diagnostics`, `/v1/rehearsals`, `/v1/gitops`, `/v1/policies/audit`,
+  `/v1/leases`, `/v1/proposals`, `/v1/proposals/{id}`, `/v1/volumes`,
+  `/v1/fault`, `/v1/resolve`, `/v1/resolve/{name}`, `/v1/routes`,
+  `/v1/alerts`, `/v1/deploys/active` and `/v1/deploys/operations`. The
+  worker reads its own agent, its own stores or its own copy of the
+  council's state, and answers an empty list or a 404.
+- `Unanswered(503)`: `GET /v1/images` and `GET /v1/batch/summaries`.
+
+The `Refuses` rows are refused before the worker asks anyone, and the
+`NotTenantData` and `NotSeeded` rows carry no marker at the leader either.
+
+The test prints each count, and the scoped calls whose status through the
+worker differs from the leader's. To see it fail, take `scope_moves` off the
+forwarded branch of `moves_handler`: `GET /v1/moves` then shows all four
+scoped callers the seeded move.
+
 ### What it doesn't show
 
 - **Not compared:** the audit log and the event ring (a refusal is recorded
   there on purpose), files on disk, the log store and its export checkpoint,
   metrics, token last-use times, browser sessions, and the build, task-array
   and local test-lease state a node keeps in memory.
-- **One node.** Nothing is forwarded to a leader or relayed to a peer, so a
-  follower that passes a call on with its own service identity isn't
-  exercised. Nor is a node fault's path past its safety check, which needs a
-  gossip membership this harness doesn't have.
+- **Writes through another node.** Reads go through a node outside the
+  council, as above. No write does, and nothing goes through a follower
+  that has a seat, so a node that passes a write on with its own service
+  identity isn't exercised. The worker's hop to the leader is plain HTTP
+  with a bearer token: no node certificate is presented on it. Nor is a node
+  fault's path past its safety check tested, which needs a gossip membership
+  this harness doesn't have.
 - **A token that expires while its request is in flight.** The token is
   checked once, on the way in.
 - **The dashboard's decision forms** (`BROWSER_FORMS`). They need a browser
   session, so every bearer gets the same refusal page. `proposal_tests`
   covers them.
-- **The `NotSeeded` rows**, as above. Two need what the portable suite
-  doesn't have: `GET /v1/volumes` lists volumes only runc makes, and
-  `GET /v1/fault/attempts` lists a job's tasks while they run. They belong
-  in the Linux suite. `GET /ui/gitops` needs GitOps configured, and
+- **The `NotSeeded` rows**, as above. `GET /v1/fault/attempts` lists a
+  job's tasks while they run, and the harness's node has no task executor.
+  `a_scoped_token_is_not_shown_another_tenants_running_attempts` asks a node
+  that has one, with an attempt listed on it by hand: the unscoped reader is
+  shown it and the four scoped callers aren't. No task really runs there.
   `GET /v1/test/leases/{id}` answers only the lease's owner. The rest carry
   an issue's number.
+- **The `ThisNodeOnly` and `Unanswered` reads through a worker**, listed
+  above.
+- **The rows in `REFUSALS_NOT_SEARCHED`.**
 - **The rows whose own caller can't succeed here** (`CONTROL_STOPS`): for
   those the request is shown to pass the access checks, not to work.
 
@@ -1372,11 +1459,28 @@ cargo nextest run --lib -E 'test(refusal_tests)' --success-output immediate
   `SCOPED_READS` entries of each kind, with "not tenant data" and "not seeded
   (check idle)" counted apart. Filtering is shown on the `Filters` rows and
   nowhere else.
+- `rows whose refusal of a scoped token isn't searched` counts
+  `REFUSALS_NOT_SEARCHED`.
 - `rows whose own caller stops at a wrong caller's status` lists the rows
   where the two answers had to be compared.
 - `public rows called by a stranger` counts `PUBLIC_ROWS`.
 - `rows whose own caller succeeds with the same request` is the control, with
   one line per reason for the rest.
+
+The worker test's lines start `promise 9 worker:`.
+
+- `requests sent through the worker` is the rows of `SCOPED_READS` plus the
+  `?cluster=true` requests.
+- `answers to a scoped token searched` is four for each request, with how
+  many of them the worker asked the leader for with its own token. Those
+  are the answers the worker had to filter itself.
+- `Filters requests that are ...` counts each kind of `THROUGH_THE_WORKER`.
+  Filtering is shown on `FiltersTheLeadersAnswer` and `LeaderFilters` and
+  nowhere else.
+- `Refuses rows` counts the refusals that were an access check's 403, the
+  rows in `WORKER_STOPS_BEFORE_THE_SCOPE`, and the rows where the reader's
+  own answer through the worker carries the marker.
+- `scoped calls whose status differs from the leader's` lists them.
 
 ### The tables, and adding a route
 
@@ -1390,7 +1494,9 @@ and the test fails until the row has what it needs:
 - **A line in `CONTROL_STOPS`** if the row's own caller can't succeed in the
   harness. The test prints the line to paste, with the status it saw; pick
   the reason. A row that starts succeeding fails until its line goes.
-- **An entry in `SCOPED_READS`** for a row any token may read.
+- **An entry in `SCOPED_READS`** for a row any token may read, and for a
+  `Filters` row one in `THROUGH_THE_WORKER`. The worker test prints the
+  table as it saw it when the two disagree.
 - **A line in `PUBLIC_ROWS`** for a public row: an open read, or the status it
   answers a stranger who lacks the row's own credential.
 - **A new text in `ACCESS_REFUSALS`** if the row's access check words its
