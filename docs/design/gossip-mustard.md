@@ -454,8 +454,9 @@ struct NodeMembership {
     /// gossip does not carry resources today, so this is always `None` for
     /// remote peers.
     resources: Option<ResourceSummary>,
-    /// Node labels (zone, region, etc.), set at join time.
-    labels: BTreeMap<String, String>,
+    /// Node labels (zone, region, etc.), from the node's own directory
+    /// extension; `Unheard` until its first datagram (#3454).
+    labels: NodeLabels,
     /// Whether this node is a council member.
     is_council: bool,
     /// Whether this node is the current leader.
