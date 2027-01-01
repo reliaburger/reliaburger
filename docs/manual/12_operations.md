@@ -1516,8 +1516,8 @@ in flight and wakes up after the failover. After each, it reads the app's
 own ledger in every copy on the two nodes that can run it and checks that no
 two writers' runs overlapped, that nothing reached a copy set aside after
 the failover was decided, that the loss was within `max_loss`, that the app
-ended up on exactly one node, and that the old home became the standby
-again.
+ended up on exactly one node, that its ledger there continues the one it had
+before the fault, and that the old home became the standby again.
 
 ```sh
 scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \
@@ -1526,7 +1526,8 @@ scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
   --only zombie-partitioned,zombie-hung-bun
 ```
 
-All fourteen take about 55 minutes, and the record says what each one
+All fourteen take about 75 minutes, since the one that ends a race runs three
+times (`--only NAME:COUNT` repeats any of them), and the record says what each one
 proves, what it saw and how long each new leader took to take over. These
 are real faults, a `kill -9`, a power cut, an nftables partition, a
 `SIGSTOP`, which is why it's a script with a shell on each VM and not part

@@ -2543,7 +2543,7 @@ the real `curl … | sh` install against it on every host we advertise.
      node, one failover per loss, and the old home the standby again. A
      fault that missed its phase fails the scenario. The record says how
      long each new leader took to take over: the shortest window allows 10
-     s. About 55 minutes. A failure keeps the "Standby copies of a volume"
+     s. About 75 minutes, with `leader-lost-waiting` run three times. A failure keeps the "Standby copies of a volume"
      row where it is.
 
    **Proving a fix** (`qualify-agent-patch.sh`) is the one of these that

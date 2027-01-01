@@ -13496,6 +13496,22 @@ image = "web:v1"
         assert!(decisions.is_empty(), "{decisions:?}");
     }
 
+    /// A council recovered from a backup leads with an empty member table, so
+    /// every node's labels are unheard (#3454). The app stays on the home the
+    /// recovery holds for it.
+    #[tokio::test]
+    async fn a_recovered_councils_volume_app_stays_while_labels_are_unheard() {
+        let (members, reports, _) = home_is_back_before_its_labels().await;
+        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
+        let db = AppId::new("db", "default");
+        desired.scheduling.insert(db.clone(), placed_on(&["home"]));
+        desired.enter_recovery_epoch(0);
+
+        let decisions = pass_over(&members, &reports, &desired);
+        assert!(decisions.is_empty(), "{decisions:?}");
+        assert!(desired.volume_holds.contains(&(db, NodeId::new("home"))));
+    }
+
     /// The same gap for an app with no placement left (#3454): it waits,
     /// then goes back to its data.
     #[tokio::test]
