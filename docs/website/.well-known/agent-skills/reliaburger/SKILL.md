@@ -1,6 +1,6 @@
 ---
 name: reliaburger
-description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is a container orchestrator in one binary. Its CLI, `relish`, has a family of commands built for LLM agents, `relish agent`: each prints one line of JSON, never prompts and stays within a byte budget, and `relish agent source` reads the exact source the binary was built from. Start with `relish agent context` (the MCP tool `context`); for an app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once you can name the app, the node and the cause."
+description: "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is a container orchestrator, run with the `relish` CLI. Start with `relish agent context` (the MCP tool `context`); for an app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once you can name the app, the node and the cause."
 license: Apache-2.0
 ---
 
@@ -53,29 +53,6 @@ If you're an agent operating or debugging a Reliaburger cluster:
 
 ## Commands
 
-| Command | What it does |
-|---|---|
-| `relish agent guide` | How to use relish as an agent: the guide's core, with an index of the sections to fetch |
-| `relish agent version` | This binary's version, commit, target and cluster formats |
-| `relish agent schema` | The JSON Schema of the envelope and of each command's data |
-| `relish agent source version`, `tree`, `grep`, `show`, `extract` | The source this binary was built from: search it, read it, extract it |
-| `relish agent logs` | An app's newest log lines, as untrusted text: usually why it fails |
-| `relish agent spec` | An app's settings, labels and resources, declared and running, secrets redacted |
-| `relish agent manual search`, `show` | The manual compiled into this binary: search it, show a section |
-| `relish agent context` | Start here: the cluster's status and findings, each with its nodes, first error line and the command that answers it |
-| `relish agent diagnose` | Every finding with its evidence, read-only next steps, and pointers into the manual and the source |
-| `relish agent explain` | What a finding means and where it's decided, or why the cluster made a decision: --restart, --placement, --refusal |
-| `relish agent timeline` | What changed in a window: events, audit and deploys, newest first |
-| `relish agent fault list`, `inject`, `clear` | Smoker faults: list them; inject and clear them with a --faults agent token |
-| `relish agent upgrade-check` | Whether the cluster can take the latest release: `ready`, `up_to_date`, `needs_fresh_cluster`, `blocked` or `unknown` |
-| `relish agent verify` | Whether the cluster runs the published release, byte for byte: `verified`, `mismatch` or `unknown` |
-| `relish agent report` | Draft a redacted bug report for a human to post. Never posts |
-| `relish agent patch init`, `build`, `test`, `try`, `diff`, `apply`, `destroy` | Build, test and try a fix on a throwaway cluster |
-| `relish agent setup` | Wire Reliaburger into the AI agents on this machine. Shows the diff; writes only with --yes |
-| `relish agent lease take`, `renew`, `release` | Take, renew or release a lease on an app or a namespace |
-| `relish agent propose` | Propose a change for a person to approve, with its blast radius and undo command |
-| `relish agent proposals` | Proposals you can see, newest first; one when given its number |
-| `relish agent withdraw` | Withdraw a pending proposal you made |
-| `relish agent undo` | Propose undoing an applied proposal, for a person to approve |
+`relish agent` has `guide`, `version`, `schema`, `source version|tree|grep|show|extract`, `logs`, `spec`, `manual search|show`, `context`, `diagnose`, `explain`, `timeline`, `fault list|inject|clear`, `upgrade-check`, `verify`, `report`, `patch init|build|test|try|diff|apply|destroy`, `setup`, `lease take|renew|release`, `propose`, `proposals`, `withdraw`, `undo`.
 
-`relish agent guide --section COMMAND` explains one, and `relish agent schema COMMAND` gives the shape of its answer.
+`relish agent --help` says what each does, `relish agent guide --section COMMAND` explains one, and `relish agent schema COMMAND` gives the shape of its answer.

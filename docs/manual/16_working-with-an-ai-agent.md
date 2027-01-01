@@ -1063,10 +1063,11 @@ session:
 From a shell, `claude plugin marketplace add reliaburger/reliaburger` and then
 `claude plugin install reliaburger@reliaburger` do the same. The plugin holds
 one skill, `reliaburger`, which tells Claude to start with `relish agent
-guide` whenever you ask about a Reliaburger cluster, and one MCP server,
+context` whenever you ask about a Reliaburger cluster, and one MCP server,
 `relish mcp` (see "Through MCP"). Claude Code reads only the skill's name and
-description until it needs the skill, so it costs almost nothing in a session
-that never touches a cluster. Both use the `relish` on your `PATH`, and the
+description until it needs the skill, and only the tools' names and the
+server's instructions until it needs a tool, so a session that never touches
+a cluster pays about 800 tokens a turn for both. Both use the `relish` on your `PATH`, and the
 server only reads. If `relish agent setup` already added `reliaburger` to
 Claude Code, you don't need the plugin's server as well.
 
@@ -1364,7 +1365,8 @@ large one. Three habits keep it working:
   2,000 tokens, unless the model asks for more, and the conversation is
   sent again on every turn. At an 8K window, start it with `--max-bytes
   4096`.
-- **Offer fewer tools.** The 15 tools cost about 2,500 tokens a turn.
+- **Offer fewer tools.** A client that sends every tool's definition pays
+  about 10 KB a turn for the 16 tools, some 3,000 tokens.
   `--toolsets` keeps the ones a diagnosis needs:
 
 ```sh
