@@ -32,9 +32,8 @@ pub const CPU_THROTTLED_PERCENT: &str = "process_cpu_throttled_percent";
 
 /// Counters and histograms that belong to the runtime, the client library or
 /// the node rather than the app's own work, so they never stand in for
-/// "requests" or "latency". The ingress's are here because an app query asks
-/// only the nodes that run the app, and another node's ingress may have
-/// served it.
+/// "requests" or "latency". The ingress times a request from outside the app,
+/// so its histogram isn't the app's own either.
 pub const RUNTIME_METRIC_PREFIXES: [&str; 4] = ["go_", "process_", "promhttp_", "ingress_"];
 
 /// The latency histogram the Prometheus client libraries' HTTP middleware
@@ -607,8 +606,8 @@ pub fn quantile_chart(q: f64, bucket_rows: &[MetricsQueryRow]) -> ChartData {
 mod tests {
     use super::*;
 
-    /// The ingress's histogram sorts before the app's own, and an app query
-    /// sees only part of it, so it's never picked.
+    /// The ingress's histogram sorts before the app's own, and mustn't
+    /// replace it.
     #[test]
     fn the_ingress_histogram_never_stands_in_for_the_apps_own_latency() {
         let ingress = "ingress_app_request_duration_seconds";

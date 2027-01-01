@@ -530,28 +530,94 @@ pub(super) async fn metrics_cluster_handler(
     }
 }
 
-/// One app's metric rows, wherever its instances run.
+/// The rows a per-app metrics query asks for.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AppMetricQuery<'a> {
+    pub(super) app: &'a str,
+    pub(super) namespace: &'a str,
+    /// One metric, or all of them.
+    pub(super) name: Option<&'a str>,
+    pub(super) start: u64,
+    pub(super) end: u64,
+    /// Keep only the newest N samples of each series.
+    pub(super) per_series: Option<u32>,
+}
+
+/// Which nodes may hold an app's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// The nodes that run its instances: everything measured on the app
+    /// itself.
+    AppNodes,
+    /// Every node. The ingress that served a request needn't run the app,
+    /// and a node doesn't tell the others whether it serves ingress.
+    EveryNode,
+}
+
+impl Reach {
+    /// Where rows named `name` are; every metric when it's `None`.
+    pub(super) fn of(name: Option<&str>) -> Self {
+        let ingress = name
+            .is_none_or(|name| name.starts_with(crate::wrapper::app_metrics::APP_METRIC_PREFIX));
+        if ingress {
+            Self::EveryNode
+        } else {
+            Self::AppNodes
+        }
+    }
+}
+
+/// The members to ask for an app's rows, and the nodes that should hold some
+/// but aren't among the live members.
+fn nodes_to_ask(
+    reach: Reach,
+    placed: &[crate::meat::NodeId],
+    members: &[NodeMembershipInfo],
+) -> (Vec<NodeMembershipInfo>, Vec<String>) {
+    let asked = members
+        .iter()
+        .filter(|member| reach == Reach::EveryNode || placed.contains(&member.node_id))
+        .cloned()
+        .collect();
+    let missing: std::collections::BTreeSet<String> = placed
+        .iter()
+        .filter(|node| !members.iter().any(|member| member.node_id == **node))
+        .map(|node| node.0.clone())
+        .collect();
+    (asked, missing.into_iter().collect())
+}
+
+/// One app's metric rows, from every node in `reach`.
 ///
-/// When the placement map is visible (council + membership), fans out to the
-/// nodes running the app, hitting each one's app-filtered `/v1/metrics` leaf
-/// and merge-sorting the per-instance rows. Falls back to the local metrics
-/// store otherwise (single-node, or no placement info) — which is the same as
-/// fanning out to just this node. `Err` carries a store failure message.
+/// With a council and a membership table, fans out to those nodes' local
+/// stores and merge-sorts their rows. Falls back to this node's store
+/// otherwise (a single node, or no placement to go by). `Err` carries a store
+/// failure message.
+///
+/// A node that should hold rows and can't be asked, or doesn't answer, is
+/// named in the warnings. Its share is missing from the rows, and a smaller
+/// total mustn't look like the whole one.
 pub(super) async fn app_metric_rows(
     state: &ApiState,
-    app: &str,
-    namespace: &str,
-    name: Option<&str>,
-    start: u64,
-    end: u64,
-    per_series: Option<u32>,
+    known: Option<&KnownMembers>,
+    query: AppMetricQuery<'_>,
+    reach: Reach,
 ) -> Result<MetricsQueryResult, String> {
-    // Cross-node fan-out: each node keeps only its own instances' samples, so
-    // reading just this node's store misses instances scheduled elsewhere.
+    let AppMetricQuery {
+        app,
+        namespace,
+        name,
+        start,
+        end,
+        per_series,
+    } = query;
+    let mut missing = Vec::new();
+    // Each node keeps only the samples it took itself, so this node's store
+    // alone would miss the rest.
     if let (Some(council), Some(membership)) = (&state.council, &state.membership) {
         use crate::meat::types::AppId;
         let app_id = AppId::new(app, namespace);
-        let node_ids: Vec<crate::meat::NodeId> = council
+        let placed: Vec<crate::meat::NodeId> = council
             .read_desired(|desired| {
                 desired
                     .scheduling
@@ -560,42 +626,63 @@ pub(super) async fn app_metric_rows(
                     .unwrap_or_default()
             })
             .await;
-
-        if !node_ids.is_empty() {
-            let members = membership.read().await;
-            let urls: Vec<String> = node_ids
-                .iter()
-                .filter_map(|id| members.iter().find(|m| m.node_id == *id))
-                .map(|m| state.cluster_http.url(&m.address.to_string(), ""))
-                .collect();
-            drop(members);
-
-            if !urls.is_empty() {
-                let query = MetricsQuery {
-                    metric_name: name.map(str::to_string),
-                    start,
-                    end,
-                    // The leaf filters on the `app` label, stored as `namespace/app`.
-                    app: Some(format!("{namespace}/{app}")),
-                    per_series,
-                };
-                let timeout = std::time::Duration::from_secs(10);
-                return Ok(crate::mayo::query_fanout::fan_out_app_query(
-                    &query,
-                    &urls,
-                    &state.cluster_http.client(),
-                    timeout,
-                    state.service_token.as_deref(),
-                )
-                .await);
+        let (asked, not_live) = nodes_to_ask(reach, &placed, &membership.read().await);
+        missing = not_live;
+        if reach == Reach::EveryNode {
+            // Gossip drops a dead node from the live members, but requests
+            // it served before it died are still part of the window.
+            for node in super::ui::unreachable_members(state, known)
+                .await
+                .into_keys()
+            {
+                let listed = asked.iter().any(|member| member.node_id.0 == node);
+                if !listed && !missing.contains(&node) {
+                    missing.push(node);
+                }
             }
+        }
+
+        if !asked.is_empty() {
+            let names: std::collections::HashMap<String, String> = asked
+                .into_iter()
+                .map(|member| {
+                    let url = state.cluster_http.url(&member.address.to_string(), "");
+                    (url, member.node_id.0)
+                })
+                .collect();
+            let urls: Vec<String> = names.keys().cloned().collect();
+            let query = MetricsQuery {
+                metric_name: name.map(str::to_string),
+                start,
+                end,
+                // The leaf filters on the `app` label, stored as `namespace/app`.
+                app: Some(format!("{namespace}/{app}")),
+                per_series,
+            };
+            let timeout = std::time::Duration::from_secs(10);
+            let mut result = crate::mayo::query_fanout::fan_out_app_query(
+                &query,
+                &urls,
+                &state.cluster_http.client(),
+                timeout,
+                state.service_token.as_deref(),
+            )
+            .await;
+            for warning in &mut result.warnings {
+                let node = warning.node_id_mut();
+                if let Some(name) = names.get(node.as_str()) {
+                    node.clone_from(name);
+                }
+            }
+            result.warnings.extend(not_answering(missing));
+            return Ok(result);
         }
     }
 
     let Some(mayo) = &state.mayo else {
         return Ok(MetricsQueryResult {
             data: vec![],
-            warnings: vec![],
+            warnings: not_answering(missing).collect(),
         });
     };
 
@@ -618,13 +705,13 @@ pub(super) async fn app_metric_rows(
         .map_err(|error| error.to_string())?;
     // A full answer may have lost older rows; say so, as the fan-out does
     // for each node (#2477).
-    let warnings = if rows.len() >= crate::mayo::store::APP_QUERY_ROW_LIMIT {
-        crate::mayo::query_fanout::truncation_warning(&super::local_node_name(state), rows.len())
-            .into_iter()
-            .collect()
-    } else {
-        vec![]
-    };
+    let mut warnings: Vec<QueryWarning> = not_answering(missing).collect();
+    if rows.len() >= crate::mayo::store::APP_QUERY_ROW_LIMIT {
+        warnings.extend(crate::mayo::query_fanout::truncation_warning(
+            &super::local_node_name(state),
+            rows.len(),
+        ));
+    }
     Ok(MetricsQueryResult {
         data: rows
             .into_iter()
@@ -637,6 +724,13 @@ pub(super) async fn app_metric_rows(
             .collect(),
         warnings,
     })
+}
+
+/// A warning for each node in `missing`, in order.
+fn not_answering(missing: Vec<String>) -> impl Iterator<Item = QueryWarning> {
+    missing
+        .into_iter()
+        .map(|node_id| QueryWarning::NodeUnresponsive { node_id })
 }
 
 /// The query window a per-app request names: `start` defaults to fifteen
@@ -678,9 +772,10 @@ pub(super) fn metrics_error_response(error: String) -> Response {
 }
 
 /// `GET /v1/metrics/app/{app}/{namespace}?name=X&start=S&end=E&per_series=N`
-/// — one app's raw metric rows, across every node running it.
+/// — one app's raw metric rows, across every node that measured it.
 pub(super) async fn metrics_app_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    known: Option<axum::Extension<KnownMembers>>,
     State(state): State<ApiState>,
     Path((app, namespace)): Path<(String, String)>,
     Query(params): Query<MetricsQueryParams>,
@@ -700,17 +795,16 @@ pub(super) async fn metrics_app_handler(
         return resp;
     }
     let (start, end) = app_query_window(params.start, params.end);
-    match app_metric_rows(
-        &state,
-        &app,
-        &namespace,
-        params.name.as_deref(),
+    let name = params.name.as_deref();
+    let query = AppMetricQuery {
+        app: &app,
+        namespace: &namespace,
+        name,
         start,
         end,
-        params.per_series,
-    )
-    .await
-    {
+        per_series: params.per_series,
+    };
+    match app_metric_rows(&state, known.as_deref(), query, Reach::of(name)).await {
         Ok(result) => Json(result).into_response(),
         Err(error) => metrics_error_response(error),
     }
@@ -753,6 +847,7 @@ pub(super) struct AppChartResponse {
 /// is a 400.
 pub(super) async fn metrics_app_chart_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    known: Option<axum::Extension<KnownMembers>>,
     State(state): State<ApiState>,
     Path((app, namespace)): Path<(String, String)>,
     Query(params): Query<AppChartParams>,
@@ -793,7 +888,18 @@ pub(super) async fn metrics_app_chart_handler(
         let state = &state;
         let app = &app;
         let namespace = &namespace;
-        async move { app_metric_rows(state, app, namespace, Some(&name), start, end, None).await }
+        let known = known.as_deref();
+        async move {
+            let query = AppMetricQuery {
+                app,
+                namespace,
+                name: Some(&name),
+                start,
+                end,
+                per_series: None,
+            };
+            app_metric_rows(state, known, query, Reach::of(Some(&name))).await
+        }
     };
     let response = match params.kind {
         ChartKind::Gauge | ChartKind::Rate => {

@@ -42,6 +42,10 @@ pub const LATENCY_BUCKETS_MS: [u64; 18] = [
 /// last request.
 pub const IDLE_APP_AFTER: Duration = Duration::from_secs(15 * 60);
 
+/// What every per-app ingress metric's name starts with. A query for one asks
+/// every node, since the node that served a request needn't run the app.
+pub const APP_METRIC_PREFIX: &str = "ingress_app_";
+
 /// Requests the app answered, or the ingress answered for it.
 pub const REQUESTS_METRIC: &str = "ingress_app_requests_total";
 /// The 5xx answers among [`REQUESTS_METRIC`].
@@ -428,6 +432,16 @@ mod tests {
             value(&samples, "web", LATENCY_BUCKET_METRIC, Some("+Inf")),
             Some(3.0)
         );
+    }
+
+    #[test]
+    fn every_metric_has_the_prefix_that_makes_a_query_ask_every_node() {
+        let metrics = AppIngressMetrics::new();
+        answer(&metrics, "web", StatusCode::OK);
+        for sample in metrics.samples("n1", &routed(&[]), Instant::now()) {
+            let name = sample.key.name.as_str();
+            assert!(name.starts_with(APP_METRIC_PREFIX), "{name}");
+        }
     }
 
     #[test]
