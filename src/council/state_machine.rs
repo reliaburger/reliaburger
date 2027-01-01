@@ -17619,9 +17619,11 @@ mod tests {
         let db = standby_db(&mut inner, "a", true);
         inner.apply_request(&standby_assign(&db, "a", "b"));
         assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        // To the node the app later starts on, empty: the cancelled move
+        // carried nothing there either.
         assert!(
             inner
-                .apply_request(&move_request(&db, 0, "a", "d"))
+                .apply_request(&move_request(&db, 0, "a", "c"))
                 .is_none()
         );
         for phase in [Prepared, SourceFenced] {
@@ -17746,48 +17748,51 @@ mod tests {
         assert!(!record.held_back());
     }
 
-    /// A move that carried the volume before the standby copied it from its
-    /// new home says nothing about a later fresh start: once that home is
-    /// written off too, the copy is held.
+    /// A move from before the standby copied the app's present volume says
+    /// nothing about a later fresh start, back on the node it went to either:
+    /// the copy is held.
     #[test]
     fn an_earlier_move_doesnt_hide_a_later_fresh_start() {
         use crate::moves::MovePhase::*;
-        let mut inner = StateMachineInner::default();
-        let db = standby_db(&mut inner, "a", true);
-        assert!(
-            inner
-                .apply_request(&move_request(&db, 0, "a", "d"))
-                .is_none()
-        );
-        for phase in [
-            Prepared,
-            SourceFenced,
-            StateReady,
-            ActivationAuthorised,
-            Active,
-            SourceIndependent,
-            Completed,
-        ] {
-            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        for (copied_on, starts_on) in [("d", "c"), ("c", "d")] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            assert!(
+                inner
+                    .apply_request(&move_request(&db, 0, "a", "d"))
+                    .is_none()
+            );
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+            }
+            place_db(&mut inner, &db, copied_on);
+            let assign = next_standby_among(&inner.state, &db, false, &["b", copied_on]).unwrap();
+            assert!(
+                inner
+                    .apply_request(&RaftRequest::Standby(Box::new(assign)))
+                    .is_none()
+            );
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!((&record.home, record.epoch), (&NodeId::new(copied_on), 1));
+            let mut cut = standby_cut(&db, record.generation, "b", 1);
+            if let RaftRequest::Standby(change) = &mut cut
+                && let crate::standby::StandbyChange::Cut { cut, .. } = change.as_mut()
+            {
+                cut.epoch = 1;
+            }
+            assert!(inner.apply_request(&cut).is_none());
+            place_db(&mut inner, &db, starts_on);
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!(record.new_volume_on, Some(NodeId::new(starts_on)));
         }
-        let assign = next_standby_among(&inner.state, &db, false, &["b", "d"]).unwrap();
-        assert!(
-            inner
-                .apply_request(&RaftRequest::Standby(Box::new(assign)))
-                .is_none()
-        );
-        let record = inner.state.standbys.get(&db).unwrap();
-        assert_eq!((&record.home, record.epoch), (&NodeId::new("d"), 1));
-        let mut cut = standby_cut(&db, record.generation, "b", 1);
-        if let RaftRequest::Standby(change) = &mut cut
-            && let crate::standby::StandbyChange::Cut { cut, .. } = change.as_mut()
-        {
-            cut.epoch = 1;
-        }
-        assert!(inner.apply_request(&cut).is_none());
-        place_db(&mut inner, &db, "c");
-        let record = inner.state.standbys.get(&db).unwrap();
-        assert_eq!(record.new_volume_on, Some(NodeId::new("c")));
     }
 
     /// #3473, a known choice: an app restored onto another node while it's
