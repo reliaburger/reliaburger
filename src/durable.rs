@@ -441,11 +441,17 @@ mod tests {
             })
         };
         let mut failures = Vec::new();
-        for _ in 0..2000 {
+        // On a busy machine 2,000 reads can finish before the writer's thread
+        // first runs, so keep reading until it has replaced the record too.
+        let mut reads = 0;
+        let mut replaced = false;
+        while reads < 2000 || !replaced {
             match read_json::<u64>(&path, 64, Access::Exclusive) {
-                Ok(_) => {}
+                Ok(value) => replaced |= value > 0,
                 Err(error) => failures.push(error.to_string()),
             }
+            reads += 1;
+            assert!(reads < 50_000_000, "the writer never ran");
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let written = writer.join().unwrap();
