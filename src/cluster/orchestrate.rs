@@ -416,6 +416,7 @@ pub fn spawn_leader_scheduler(
                 wake.elected();
             } else if !is_leader && was_leader {
                 reconstruction.on_leader_lost();
+                wake.deposed();
             }
             was_leader = is_leader;
             if !is_leader {

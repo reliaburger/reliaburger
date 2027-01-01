@@ -49,8 +49,9 @@ pub(super) struct LeaderWake {
     due: Option<Instant>,
     /// No early pass before this.
     earliest: Instant,
-    /// No early pass for a spec before this.
-    specs_from: Instant,
+    /// No early pass for a spec before this, and none at all while this node
+    /// isn't known to lead.
+    specs_from: Option<Instant>,
     pass_began: Option<Instant>,
 }
 
@@ -68,14 +69,21 @@ impl LeaderWake {
             news_seen,
             due: None,
             earliest: Instant::now(),
-            specs_from: Instant::now(),
+            specs_from: None,
             pass_began: None,
         }
     }
 
-    /// This node has just become the leader. Reports still wake it at once.
+    /// The loop has just noticed that this node leads. Until it has, a spec
+    /// waits for the tick too: the pass it woke would be the one that
+    /// notices, and would go on to place it. Reports still wake it at once.
     pub(super) fn elected(&mut self) {
-        self.specs_from = Instant::now() + SPECS_WAIT_AFTER_ELECTION;
+        self.specs_from = Some(Instant::now() + SPECS_WAIT_AFTER_ELECTION);
+    }
+
+    /// This node no longer leads.
+    pub(super) fn deposed(&mut self) {
+        self.specs_from = None;
     }
 
     /// A pass begins, for whatever reason.
@@ -114,7 +122,7 @@ impl LeaderWake {
                     }
                     () = changed(&mut self.specs) => {
                         // The tick's pass takes it.
-                        if Instant::now() < self.specs_from {
+                        if self.specs_from.is_none_or(|from| Instant::now() < from) {
                             continue;
                         }
                     }
@@ -149,10 +157,13 @@ mod tests {
         fn new() -> Self {
             let (reports, reports_rx) = watch::channel(AggregatedState::default());
             let (specs, specs_rx) = watch::channel(0);
+            let mut wake = LeaderWake::new(reports_rx, specs_rx);
+            // Most tests are about a leader of long standing.
+            wake.specs_from = Some(Instant::now());
             Self {
                 reports,
                 specs,
-                wake: LeaderWake::new(reports_rx, specs_rx),
+                wake,
             }
         }
 
@@ -199,6 +210,21 @@ mod tests {
         assert_eq!(rig.due_in().await, Some(COALESCE));
         rig.pass(Duration::ZERO).await;
         assert_eq!(rig.due_in().await, None);
+    }
+
+    /// The loop notices an election up to a tick late.
+    #[tokio::test(start_paused = true)]
+    async fn a_spec_wakes_nobody_unless_this_node_is_known_to_lead() {
+        let mut rig = Rig::new();
+        rig.wake.specs_from = None;
+        rig.spec();
+        assert_eq!(rig.due_in().await, None, "not elected yet");
+
+        rig.wake.elected();
+        tokio::time::advance(SPECS_WAIT_AFTER_ELECTION).await;
+        rig.wake.deposed();
+        rig.spec();
+        assert_eq!(rig.due_in().await, None, "no longer the leader");
     }
 
     /// The first leader of a cluster that's forming may know only itself.
