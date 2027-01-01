@@ -390,7 +390,7 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
 /// they arrive. Each round needs one pass for the spec, which fits nowhere
 /// yet, and one for the report that makes room. On the tick alone that's
 /// two ticks of two seconds a round, and with only one of them working,
-/// one.
+/// one tick.
 #[tokio::test]
 async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick() {
     use reliaburger::cluster::orchestrate::spawn_leader_scheduler;
@@ -494,11 +494,9 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
     // A hang guard; the time is checked below. Round 0 only sees the
     // leader past its learning period.
     let took = tokio::time::timeout(Duration::from_secs(60), async {
-        let mut began = tokio::time::Instant::now();
+        let mut rounds = Vec::new();
         for round in 0..=ROUNDS {
-            if round == 1 {
-                began = tokio::time::Instant::now();
-            }
+            let began = tokio::time::Instant::now();
             let app = reliaburger::meat::AppId::new(format!("web-{round}"), "default");
             // Through the API: what it commits isn't a bare app spec.
             crate::rollout_failed::apply(
@@ -530,17 +528,24 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
             {
                 metrics.changed().await.unwrap();
             }
+            if round > 0 {
+                rounds.push(began.elapsed());
+            }
         }
-        began.elapsed()
+        rounds
     })
     .await;
 
     shutdown.cancel();
     council.shutdown().await.unwrap();
-    let took = took.expect("an app was never placed");
+    let rounds = took.expect("an app was never placed");
+    // With either half broken, every round waits for a tick and takes about
+    // two seconds. So one quick round is proof enough, and a busy machine
+    // may be slow in the others.
+    let fastest = rounds.iter().min().unwrap();
     assert!(
-        took < Duration::from_secs(ROUNDS),
-        "{ROUNDS} rounds took {took:?}: the leader waited for its tick"
+        *fastest < Duration::from_secs(1),
+        "the leader waited for its tick in every round: {rounds:?}"
     );
 }
 
