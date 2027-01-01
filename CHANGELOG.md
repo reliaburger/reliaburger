@@ -23,7 +23,7 @@ Not released yet: this is what the train carries.
 
 ### Added
 
-- Nothing yet.
+- `[deploy] max_failed_probes`: a deploy gives up on a new instance after that many failed probes in a row, instead of waiting out `health_timeout`. Not set by default ([#3375](https://github.com/reliaburger/reliaburger/issues/3375)).
 
 ### Changed
 
@@ -38,6 +38,8 @@ Not released yet: this is what the train carries.
 - A standby starts its next copy half of `max_loss` after it asked for the last one, not after the last one arrived, so a slow send no longer makes every copy older ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
 - The `reliaburger` skill and the MCP server's instructions and tool descriptions are shorter, so an agent spends fewer tokens on every turn: about 90 fewer of 900 in Claude Code's default setup, 230 fewer of 4,100 in a client that sends every tool's definition, and 880 fewer of 5,900 there once it has loaded the skill. No tool was removed or renamed. The skill names the `relish agent` commands, and `relish agent --help` says what each does ([#3380](https://github.com/reliaburger/reliaburger/issues/3380)).
 - A node tells the leader at once when an app starts serving, runs into trouble or finishes a deploy, instead of at its next five-second report. The timer stays as the fallback, and early reports are limited per node and for the whole cluster ([#3374](https://github.com/reliaburger/reliaburger/issues/3374)).
+- `relish apply --wait` names a failing health check while it waits, on a first deploy and during a rollout: the check, the answer (`404`, `refused`), the node, how long the deploy still gives it, and the app's last log lines. In CI those lines end up in the job's log, and the filter that takes secrets out goes by pattern and can miss one. With `-o json` they're under each app's `failing`. Exit codes are the same ([#3375](https://github.com/reliaburger/reliaburger/issues/3375)).
+- An HTTP health check that's answered with an error says the status, such as `404`, in `relish apps`, `relish apply --wait` and a failed rollout's reason, instead of "answered with an error" or `Unhealthy` ([#3375](https://github.com/reliaburger/reliaburger/issues/3375)).
 
 ### Fixed
 

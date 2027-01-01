@@ -31,6 +31,44 @@ pub(super) struct HealthWrite {
     healthy: bool,
 }
 
+/// The health wait a deploy gets when its `health_timeout` is too large to
+/// add to the clock: the most config accepts.
+const HEALTH_WAIT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// How long a deploy waits for one replacement to become ready, and what
+/// makes it give up sooner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HealthGate {
+    /// The longest it waits.
+    pub(super) wait: std::time::Duration,
+    /// Failed probes in a row that end the wait early (`[deploy]
+    /// max_failed_probes`).
+    pub(super) max_failed_probes: Option<u32>,
+}
+
+impl HealthGate {
+    /// The gate for rolling `spec` out.
+    pub(super) fn rollout(spec: &AppSpec) -> Self {
+        Self {
+            wait: super::deploy_worker::effective_health_wait(spec),
+            max_failed_probes: spec
+                .deploy
+                .as_ref()
+                .and_then(|deploy| deploy.max_failed_probes),
+        }
+    }
+
+    /// The gate for bringing `spec` back after a failed rollout. It never
+    /// gives up early: that would leave the app short of the version that
+    /// worked.
+    pub(super) fn restore(spec: &AppSpec) -> Self {
+        Self {
+            max_failed_probes: None,
+            ..Self::rollout(spec)
+        }
+    }
+}
+
 /// Wait for a replacement instance to become healthy, on the deploy worker
 /// (M5): first for the runtime to report `Running`, then — when the app
 /// declares a health check — for the HTTP probe itself to pass
@@ -48,17 +86,20 @@ pub(super) struct HealthWrite {
 /// capped to 500 ms — a deploy gate wants responsiveness, not the
 /// steady-state cadence — all bounded by the deploy's `health_timeout`
 /// deadline. Returns the failure message for the deploy's error event.
-/// The health wait a deploy gets when its `health_timeout` is too large to
-/// add to the clock: the most config accepts.
-const HEALTH_WAIT_FALLBACK: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-
+///
+/// An app that sets `[deploy] max_failed_probes` fails sooner, after that
+/// many failed probes in a row. Each failed probe is noted to the agent loop
+/// through `notes`, so the instance's status says what's failing while the
+/// deploy still waits (#3375).
 pub(super) async fn wait_instance_healthy<G: Grill>(
     grill: &G,
     id: &InstanceId,
     spec: &AppSpec,
     container_ip: Option<std::net::Ipv4Addr>,
-    wait: std::time::Duration,
+    gate: HealthGate,
+    notes: Option<&DeployOps>,
 ) -> Result<(), String> {
+    let wait = gate.wait;
     // `Instant + Duration` panics when the sum doesn't fit the clock
     // (#2378). Config caps `health_timeout` at a day, so a wait too large
     // to add gets that day.
@@ -93,7 +134,18 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     tokio::time::sleep(config.initial_delay.min(remaining)).await;
     let mut consecutive = 0u32;
-    let mut last_status;
+    let mut check = crate::bun::health::RolloutCheck {
+        probe: config.kind.to_string(),
+        since: now,
+        limit: wait,
+        max_failed_probes: gate.max_failed_probes,
+        failed_probes: 0,
+        failing_since: None,
+        last_failure: None,
+    };
+    if let Some(ops) = notes {
+        ops.note_rollout_check(id, &check);
+    }
     // At least one probe runs even if `initial_delay` consumed the deadline,
     // so a tight `health_timeout` degrades to a single-shot check rather than
     // failing without ever asking the app.
@@ -119,8 +171,8 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
         // the gate like the app not answering.
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         target.slot_patience = remaining;
-        last_status = match crate::bun::probe::probe_instance(&config, &target).await {
-            Ok(report) => report.status,
+        let failure = match crate::bun::probe::probe_instance(&config, &target).await {
+            Ok(report) => report.failure(),
             Err(crate::bun::probe::ProbeError::Exec(reason)) => {
                 return Err(format!(
                     "{} failed its health check ({reason}), rolling back",
@@ -129,17 +181,37 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
             }
             Err(error) => return Err(format!("{}: {error}", id.0)),
         };
-        if last_status == crate::bun::health::HealthStatus::Healthy {
+        let probed_at = std::time::Instant::now();
+        check.record(failure, probed_at);
+        if let Some(ops) = notes {
+            ops.note_rollout_check(id, &check);
+        }
+        let Some(why) = &check.last_failure else {
             consecutive += 1;
             if consecutive >= config.threshold_healthy {
                 return Ok(());
             }
-        } else {
-            consecutive = 0;
-        }
-        if std::time::Instant::now() >= deadline {
+            if probed_at >= deadline {
+                return Err(format!(
+                    "{} passed its health check only {consecutive} of the {} times in a row it \
+                     needs ({} at {host}), rolling back",
+                    id.0, config.threshold_healthy, config.kind
+                ));
+            }
+            tokio::time::sleep(cadence.min(deadline.saturating_duration_since(probed_at))).await;
+            continue;
+        };
+        consecutive = 0;
+        if check.gives_up() {
             return Err(format!(
-                "{} failed its health check ({last_status:?}, {} at {host}), rolling back",
+                "{} failed its health check {} times in a row, its max_failed_probes ({why}, {} \
+                 at {host}), rolling back",
+                id.0, check.failed_probes, config.kind
+            ));
+        }
+        if probed_at >= deadline {
+            return Err(format!(
+                "{} failed its health check ({why}, {} at {host}), rolling back",
                 id.0, config.kind
             ));
         }
@@ -232,15 +304,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     _ = shutdown.cancelled() => return,
                     report = crate::bun::probe::probe_instance(&config, &target) => report,
                 };
-                let (status, output) = match report {
-                    Ok(report) => (Ok(report.status), report.output),
-                    Err(error) => (Err(error), None),
-                };
                 let result = DeployOp::HealthProbeResult {
                     instance_id,
                     created_at,
-                    status,
-                    output,
+                    report,
                 };
                 tokio::select! {
                     _ = shutdown.cancelled() => {},
@@ -298,7 +365,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         created_at: Instant,
         status: Result<crate::bun::health::HealthStatus, crate::bun::probe::ProbeError>,
     ) {
-        self.complete_probe(instance_id, created_at, status, None)
+        self.complete_probe(instance_id, created_at, status.map(Into::into))
             .await;
     }
 
@@ -308,8 +375,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         &mut self,
         instance_id: InstanceId,
         created_at: Instant,
-        status: Result<crate::bun::health::HealthStatus, crate::bun::probe::ProbeError>,
-        output: Option<String>,
+        report: Result<crate::bun::probe::ProbeReport, crate::bun::probe::ProbeError>,
     ) {
         self.health_inflight.remove(&instance_id);
         let now = Instant::now();
@@ -338,16 +404,19 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // prints, so it clears the last output rather than leave a stale one
         // as evidence (review of #2958).
         if let Some(instance) = self.supervisor.get_instance_mut(&instance_id) {
-            instance.health_counters.last_probe_output = status.is_ok().then_some(output).flatten();
+            let ran = report.as_ref().ok();
+            instance.health_counters.last_probe_output =
+                ran.and_then(|report| report.output.clone());
+            instance.health_counters.last_http_status = ran.and_then(|report| report.http_status);
         }
         // A probe that couldn't run isn't the app's failure, but it still
         // moves the startup and restart clocks, so a spec no probe can run
         // doesn't leave the instance starting for ever.
         let before = instance_state(&self.supervisor, &instance_id);
-        let transition = match status {
-            Ok(status) => self
+        let transition = match report {
+            Ok(report) => self
                 .supervisor
-                .process_health_result(&instance_id, status, now),
+                .process_health_result(&instance_id, report.status, now),
             Err(error) => {
                 crate::diag!("bun: {}: {error}", instance_id.0);
                 self.supervisor
@@ -809,7 +878,38 @@ mod tests {
         let grill = MockGrill::new();
         let id = InstanceId("default__web-0".into());
         let spec: AppSpec = toml::from_str("image = \"web:1\"").unwrap();
-        let answer = wait_instance_healthy(&grill, &id, &spec, None, std::time::Duration::MAX);
+        let gate = HealthGate {
+            wait: std::time::Duration::MAX,
+            max_failed_probes: None,
+        };
+        let answer = wait_instance_healthy(&grill, &id, &spec, None, gate, None);
         assert_eq!(answer.await, Ok(()));
+    }
+
+    /// #3375: the gate's notes to the agent loop are only for the status. A
+    /// loop that has stopped taking them doesn't hold the gate past its wait.
+    #[tokio::test]
+    async fn a_stalled_agent_loop_doesnt_hold_the_health_gate() {
+        let grill = MockGrill::new();
+        let id = InstanceId("default__web-0".into());
+        let port = crate::refused_address::refused_address().port();
+        let spec: AppSpec = toml::from_str(&format!(
+            "image = \"web:1\"\nport = {port}\n[health]\npath = \"/\""
+        ))
+        .unwrap();
+        // Room for one note, and nobody reading.
+        let (tx, _unread) = tokio::sync::mpsc::channel(1);
+        let ops = DeployOps { tx };
+        let gate = HealthGate {
+            wait: std::time::Duration::from_secs(1),
+            max_failed_probes: None,
+        };
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            wait_instance_healthy(&grill, &id, &spec, None, gate, Some(&ops)),
+        )
+        .await
+        .expect("the gate waited for the agent loop");
+        assert!(answer.unwrap_err().contains("refused"));
     }
 }

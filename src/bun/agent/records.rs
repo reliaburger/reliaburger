@@ -957,6 +957,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 launch_failure: None,
                 restart_cause: None,
                 became_ready,
+                rollout_check: None,
             };
             self.supervisor
                 .instances

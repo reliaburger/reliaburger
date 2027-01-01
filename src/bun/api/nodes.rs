@@ -228,6 +228,7 @@ pub(super) fn relay_peer_path(method: &axum::http::Method, path: &str) -> Option
             READS.contains(&sent)
                 || is_deploy_history_path(sent)
                 || is_port_forward_target_path(sent)
+                || is_log_entries_path(sent)
         }
         // `relish exec` reaches an instance on another node this way too;
         // the target repeats the exec authorisation with the caller's token.
@@ -253,6 +254,17 @@ fn is_port_forward_target_path(path: &str) -> bool {
             .next()
             .is_some_and(|namespace| !namespace.is_empty())
         && segments.next().is_none()
+}
+
+/// `v1/logs/entries/{app}/{namespace}` and nothing longer: one node's own
+/// lines, which `relish apply --wait` shows for an instance failing its
+/// check. The cluster-wide query would wait for every other node (#3375).
+fn is_log_entries_path(path: &str) -> bool {
+    path.strip_prefix("v1/logs/entries/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(app, namespace)| {
+            !app.is_empty() && !namespace.is_empty() && !namespace.contains('/')
+        })
 }
 
 /// `v1/exec/{app}/{namespace}` and nothing longer.

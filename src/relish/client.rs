@@ -2140,6 +2140,47 @@ impl BunClient {
             })
     }
 
+    /// The last `tail` lines one instance wrote, oldest first, from the node
+    /// this client asks: [`via_node`](Self::via_node) names the one it's on.
+    pub async fn instance_log_tail(
+        &self,
+        app: &str,
+        namespace: &str,
+        instance: &str,
+        tail: usize,
+    ) -> Result<Vec<String>, RelishError> {
+        let query = LogOptions {
+            tail: Some(tail),
+            instance: Some(instance.to_string()),
+            ..LogOptions::default()
+        };
+        let response = self
+            .http()?
+            .get(format!(
+                "{}{}",
+                self.base_url,
+                app_path("/v1/logs/entries", app, namespace)?
+            ))
+            .query(&query.query_params())
+            .send()
+            .await
+            .map_err(classify_error)?;
+        let status = response.status().as_u16();
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(RelishError::ApiError { status, body });
+        }
+        let entries: Vec<crate::ketchup::types::LogEntry> =
+            response
+                .json()
+                .await
+                .map_err(|error| RelishError::ApiError {
+                    status: 0,
+                    body: format!("failed to parse response: {error}"),
+                })?;
+        Ok(entries.into_iter().map(|entry| entry.line).collect())
+    }
+
     /// Fetch an app's deploy history from every node, each entry tagged
     /// with its node, plus a warning per node that didn't answer.
     pub async fn deploy_history(

@@ -3138,8 +3138,7 @@ async fn a_health_change_waits_for_no_discovery_write_in_flight() {
         .handle_deploy_op(crate::bun::agent::deploy_ops::DeployOp::HealthProbeResult {
             instance_id: id.clone(),
             created_at,
-            status: Ok(crate::bun::health::HealthStatus::Unhealthy),
-            output: None,
+            report: Ok(crate::bun::health::HealthStatus::Unhealthy.into()),
         })
         .await;
     let took = probe.elapsed();
@@ -3346,8 +3345,7 @@ async fn probe_turn(
         .handle_deploy_op(crate::bun::agent::deploy_ops::DeployOp::HealthProbeResult {
             instance_id: id.clone(),
             created_at,
-            status: Ok(status),
-            output: None,
+            report: Ok(status.into()),
         })
         .await;
     agent.turn_deadline = None;

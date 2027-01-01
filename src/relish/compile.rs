@@ -800,7 +800,7 @@ auto_rollback = false
         write_file(
             dir.path(),
             "_defaults.toml",
-            "image='parent:1'\nmemory='256Mi'\n[env]\nPARENT='yes'\nVALUE='parent'\n[deploy]\nmax_unavailable=0\nauto_rollback=true\n",
+            "image='parent:1'\nmemory='256Mi'\n[env]\nPARENT='yes'\nVALUE='parent'\n[deploy]\nmax_unavailable=0\nauto_rollback=true\nmax_failed_probes=5\n",
         );
         write_file(
             &dir.path().join("prod"),
@@ -832,6 +832,7 @@ auto_rollback = false
         assert_eq!(deploy.max_surge, Some(0));
         assert_eq!(deploy.max_unavailable, Some(0));
         assert_eq!(deploy.auto_rollback, Some(false));
+        assert_eq!(deploy.max_failed_probes, Some(5));
     }
 
     #[test]

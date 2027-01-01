@@ -544,6 +544,9 @@ pub struct DeployConfig {
     /// Whether to actively revert on health check failure (true) or just halt (false).
     /// Default: true.
     pub auto_rollback: bool,
+    /// Failed probes in a row that end the wait before `health_timeout`.
+    /// Default: none.
+    pub max_failed_probes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,6 +563,7 @@ impl Default for DeployConfig {
             drain_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
             auto_rollback: true,
+            max_failed_probes: None,
         }
     }
 }
@@ -1381,6 +1385,7 @@ health_timeout = "60s"
 | `drain_timeout` | duration string | `"30s"` | How long to wait for in-flight connections to complete before force-stopping |
 | `health_timeout` | duration string | the app's `startup_timeout` (`"60s"` with no check) | How long to wait for a new instance to become ready |
 | `auto_rollback` | boolean | `true` | `true`: actively revert all upgraded instances on failure. `false`: halt and leave the mixed old/new state for the operator to decide. |
+| `max_failed_probes` | integer, at least 1 | not set | Give up on a new instance after this many failed probes in a row, before `health_timeout` runs out (#3375). Not set, a slow starter's first failures never end a deploy. |
 | `autoscale.metric` | `"cpu"` or `"memory"` | (none) | Metric to scale on. Autoscaling is disabled if this section is absent. Any other value fails validation; `"memory"` also requires a `memory` request. |
 | `autoscale.target` | string (`"70%"` or `"0.7"`) | (required if autoscale set) | Target utilisation of the per-replica request (of one core for CPU with no request) |
 | `autoscale.min` | integer | (required if autoscale set) | Minimum replica count |
@@ -1392,7 +1397,7 @@ health_timeout = "60s"
 
 ### 7.1 Health Check Failure During Rollout
 
-**Trigger:** A new instance doesn't pass its health check within `health_timeout`.
+**Trigger:** A new instance doesn't pass its health check within `health_timeout`, or fails `max_failed_probes` probes in a row when the app sets it.
 
 **Behaviour:** The failed instance is stopped immediately (it never entered the routing pool, so no drain is needed). The deploy transitions based on `auto_rollback`:
 

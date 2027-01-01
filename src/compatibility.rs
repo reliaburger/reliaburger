@@ -821,6 +821,11 @@ pub struct Compatibility {
 /// for that cut.
 /// `DesiredAppEvidence` gains an optional `force_stopped_on` (#3367), which
 /// a 0.4.2 reader of `GET /v1/diagnostics/apps` refuses.
+/// `DeploySpec` gains an optional `max_failed_probes` (#3375), in the specs
+/// the council stores and sends to nodes. It denies unknown fields, so a
+/// 0.4.2 node can't read a spec that sets it. `InstanceHealth` in
+/// `/v1/status` gains the optional `failing_seconds`, `failed_probes` and
+/// `max_failed_probes`.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

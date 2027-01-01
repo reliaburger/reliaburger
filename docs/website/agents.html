@@ -899,6 +899,9 @@ once its apps run and pass their health checks. <code>ok</code> is <code>true</c
 apply went through; <code>data.ready</code> says whether every app got there before
 <code>--timeout</code> (5 minutes by default), and <code>data.apps</code> gives each one's
 replicas, what it's doing and, when the cluster knows, why it isn't ready.
+An instance failing its health check is under <code>failing</code>, with the check, the
+<code>reason</code> (<code>404</code>, <code>refused</code>) and its last log lines in an <code>untrusted</code> object.
+It may still pass, so only <code>gave_up: true</code> means the deploy failed.
 The process exits 1 when an app wasn't ready, and 3, 4 or 5, with <code>ok: false</code> and an <code>error.code</code>, when the apply itself failed. An apply changes
 the cluster, so ask your human first.</p>
 <p><code>relish local status -o json</code> is plain JSON, but a missing cluster is an

@@ -632,6 +632,11 @@ pub struct DeploySpec {
     pub health_timeout: Option<String>,
     /// Revert on health check failure.
     pub auto_rollback: Option<bool>,
+    /// Give up on a new instance after this many failed probes in a row,
+    /// instead of waiting out `health_timeout`. Off unless it's set: a slow
+    /// starter's first probes fail too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_failed_probes: Option<u32>,
 }
 
 /// Ingress firewall rules.

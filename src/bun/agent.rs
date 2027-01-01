@@ -136,7 +136,7 @@ use deploy_worker::DeployWorker;
 use discovery_ownership::{DiscoveryOwnership, JournalReference};
 pub use exec_deadline::{MAX_EXEC_TIMEOUT, client_exec_wait, exec_timeout};
 use faults::{InstalledNetworkFaults, NodeFaultFence};
-use health_checks::wait_instance_healthy;
+use health_checks::{HealthGate, wait_instance_healthy};
 pub use identity::workload_spiffe_uri;
 use restarts::RestartRotation;
 use runtime_inventory::{LOOP_RUNTIME_INVENTORY_TIMEOUT, RUNTIME_INVENTORY_TIMEOUT};

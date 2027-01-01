@@ -18,10 +18,13 @@ pub(super) enum DeployOp {
     HealthProbeResult {
         instance_id: InstanceId,
         created_at: Instant,
-        status: Result<crate::bun::health::HealthStatus, crate::bun::probe::ProbeError>,
-        /// What an exec probe's command said, as evidence; `None` for the
-        /// network kinds.
-        output: Option<String>,
+        report: Result<crate::bun::probe::ProbeReport, crate::bun::probe::ProbeError>,
+    },
+    /// How a rollout's wait for its replacement is going, for the instance's
+    /// status (#3375). Nothing waits on it.
+    NoteRolloutCheck {
+        instance_id: InstanceId,
+        check: Box<crate::bun::health::RolloutCheck>,
     },
     /// Enforce the image trust policy on one image reference (an app's or an
     /// init container's); returns the digest-pinned image, if any.
@@ -347,6 +350,7 @@ impl DeployOp {
     pub(super) fn name(&self) -> &'static str {
         match self {
             DeployOp::HealthProbeResult { .. } => "health_probe_result",
+            DeployOp::NoteRolloutCheck { .. } => "note_rollout_check",
             DeployOp::EnforceImageSignature { .. } => "enforce_image_signature",
             DeployOp::StoreDeployedSpec { .. } => "store_deployed_spec",
             DeployOp::CommitDeployedSpec { .. } => "commit_deployed_spec",
@@ -1080,6 +1084,21 @@ impl DeployOps {
         .await
     }
 
+    /// Tell the loop how the wait for a replacement is going (#3375), if it
+    /// has room to hear it. It's only for the status, and the next probe
+    /// sends another, so a full channel drops it rather than hold the gate.
+    pub(super) fn note_rollout_check(
+        &self,
+        instance_id: &InstanceId,
+        check: &crate::bun::health::RolloutCheck,
+    ) {
+        // A closed loop is a node shutting down: no status to keep right.
+        let _ = self.tx.try_send(DeployOp::NoteRolloutCheck {
+            instance_id: instance_id.clone(),
+            check: Box::new(check.clone()),
+        });
+    }
+
     /// Fail an instance the runtime refused to launch, with the reason.
     pub(super) async fn record_launch_failure(&self, instance_id: &InstanceId, reason: String) {
         self.call(
@@ -1531,11 +1550,15 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             DeployOp::HealthProbeResult {
                 instance_id,
                 created_at,
-                status,
-                output,
+                report,
             } => {
-                self.complete_probe(instance_id, created_at, status, output)
-                    .await;
+                self.complete_probe(instance_id, created_at, report).await;
+            }
+            DeployOp::NoteRolloutCheck { instance_id, check } => {
+                // One gone since the probe has no status to note it in.
+                if let Some(instance) = self.supervisor.get_instance_mut(&instance_id) {
+                    instance.rollout_check = Some(*check);
+                }
             }
             DeployOp::EnforceImageSignature { image, reply } => {
                 let verdict = self.enforce_image_signature(image.as_deref()).await;
@@ -2041,6 +2064,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     {
                         owner.state = ContainerState::Running;
                         owner.became_ready = true;
+                        owner.rollout_check = None;
                         owner.container_ip = container_ip;
                         owner.retry_pending = false;
                         owner.oci_spec = Some(instance.oci_spec);

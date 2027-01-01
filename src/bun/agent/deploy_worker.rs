@@ -272,9 +272,10 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         id: &InstanceId,
         spec: &AppSpec,
         container_ip: Option<std::net::Ipv4Addr>,
-        wait: std::time::Duration,
+        gate: HealthGate,
     ) -> Result<(), String> {
-        let health = wait_instance_healthy(&self.grill, id, spec, container_ip, wait);
+        let health =
+            wait_instance_healthy(&self.grill, id, spec, container_ip, gate, Some(&self.ops));
         if let Some(operation) = &self.operation {
             tokio::select! {
                 biased;
@@ -1440,14 +1441,14 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     message: format!("starting new instance {}", new_id.0),
                 })
                 .await;
-            let wait = effective_health_wait(spec);
+            let gate = HealthGate::rollout(spec);
             if let Err(message) = self
                 .start_replacement(
                     app_name,
                     namespace,
                     spec,
                     &new_id,
-                    wait,
+                    gate,
                     &mut started,
                     events,
                 )
@@ -1679,7 +1680,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         namespace: &str,
         spec: &AppSpec,
         new_id: &InstanceId,
-        wait: std::time::Duration,
+        gate: HealthGate,
         started: &mut Replacements,
         events: &mpsc::Sender<ApplyEvent>,
     ) -> Result<(), String> {
@@ -1765,7 +1766,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         // and only published as a backend below — once it answers the
         // health check the operator configured, not merely because its
         // process came up.
-        self.wait_for_deploy_health(new_id, spec, container_ip, wait)
+        self.wait_for_deploy_health(new_id, spec, container_ip, gate)
             .await?;
         let _ = events
             .send(ApplyEvent::Progress {
@@ -2067,7 +2068,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             .next_deploy_gen(rollout.app_name)
             .await
             .map_err(|error| error.to_string())?;
-        let wait = effective_health_wait(previous);
+        let gate = HealthGate::restore(previous);
         let mut restored = Replacements::default();
         let mut to_retire: std::collections::VecDeque<InstanceId> =
             rollout.started.healthy.iter().cloned().collect();
@@ -2132,7 +2133,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                             rollout.namespace,
                             previous,
                             &id,
-                            wait,
+                            gate,
                             &mut restored,
                             events,
                         )
@@ -2556,9 +2557,9 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             // once its configured HTTP probe passes, not merely on Running —
             // otherwise a green fleet that starts but can't serve replaces a
             // blue fleet that can.
-            let wait = effective_health_wait(spec);
+            let gate = HealthGate::rollout(spec);
             match self
-                .wait_for_deploy_health(&new_id, spec, container_ip, wait)
+                .wait_for_deploy_health(&new_id, spec, container_ip, gate)
                 .await
             {
                 Ok(()) => {

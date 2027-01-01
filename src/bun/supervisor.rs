@@ -86,6 +86,9 @@ pub struct WorkloadInstance {
     /// (#2951). An adopted instance with a health check earns it again
     /// with a probe after the restart; one without counts as ready.
     pub became_ready: bool,
+    /// How its rollout's wait for it is going, while it's a replacement the
+    /// deploy worker still probes (#3375). `None` for every other instance.
+    pub rollout_check: Option<crate::bun::health::RolloutCheck>,
 }
 
 impl WorkloadInstance {
@@ -948,6 +951,7 @@ impl<G: Grill> WorkloadSupervisor<G> {
                 launch_failure: None,
                 restart_cause: None,
                 became_ready: false,
+                rollout_check: None,
             });
         }
 
@@ -1129,12 +1133,13 @@ impl<G: Grill> WorkloadSupervisor<G> {
         instance.health_counters.last_failure = crate::bun::health::failure_words(
             status,
             instance.health_counters.last_probe_output.as_deref(),
+            instance.health_counters.last_http_status,
         );
         // Update counters
         if status.is_healthy() {
             instance.health_counters.record_healthy();
         } else {
-            instance.health_counters.record_unhealthy();
+            instance.health_counters.record_unhealthy(now);
         }
 
         // Check for state transition

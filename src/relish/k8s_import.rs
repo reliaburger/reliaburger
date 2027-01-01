@@ -1725,6 +1725,7 @@ fn deployment_to_app(
                 drain_timeout: None,
                 health_timeout: None,
                 auto_rollback: None,
+                max_failed_probes: None,
             });
         }
     }
