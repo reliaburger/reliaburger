@@ -370,7 +370,9 @@ pub async fn start(
     // Build the shared CRL handle (seeded from the bootstrap security state
     // if present) and, when this node has an identity, the mTLS acceptor and
     // connector for the internal transports. bun's security refresh ticker
-    // updates `crl_handle` as `RevokeCertificate` entries replicate.
+    // updates `crl_handle` from the council's CRL, which changes when a
+    // `DecommissionNode` entry retires a node and when a recovery restores a
+    // state that lists the serials it revoked.
     let crl_handle = crate::sesame::mtls::CrlHandle::new(
         params
             .bootstrap_security_state

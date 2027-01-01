@@ -216,8 +216,6 @@ pub enum RaftRequest {
     FinalizeSecretRotation {
         scope: crate::sesame::types::AgeKeyScope,
     },
-    /// Revoke a certificate by adding it to the CRL.
-    RevokeCertificate(crate::sesame::types::CrlEntry),
     /// No-op entry (used for leader commit on election).
     Noop,
     // NOTE: the log and the Raft RPC are JSON, which tags each variant by its
@@ -2275,6 +2273,13 @@ mod tests {
                 node_id: "node-1".into(),
                 reason: crate::lettuce::types::CoordinatorElectionReason::Initial,
                 timestamp: 1,
+            }}),
+            serde_json::json!({"RevokeCertificate": crate::sesame::types::CrlEntry {
+                serial: crate::sesame::types::SerialNumber(10),
+                issuer: crate::sesame::types::CaRole::Node,
+                revoked_at: std::time::SystemTime::UNIX_EPOCH,
+                reason: "lost".into(),
+                expires_at: None,
             }}),
         ];
         for entry in removed {

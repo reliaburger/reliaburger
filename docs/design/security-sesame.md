@@ -1372,8 +1372,15 @@ On each council node (intended design; step 1 differs today, see the status note
 >   certificates are refused within one refresh, and the node can only come
 >   back through fresh enrolment.
 >
-> Nothing adds a serial to the CRL yet: `RevokeCertificate` has an apply arm
-> but no caller. The steps below are the planned `relish ca revoke` flow.
+> No log entry adds a serial to a running council's CRL. `RaftRequest` had
+> a `RevokeCertificate` kind with an apply arm and no caller;
+> [#3403](https://github.com/reliaburger/reliaburger/issues/3403) removed
+> it, and with it the only code that dropped the entries of expired
+> certificates. Serials reach the CRL one way today: `relish council
+> recover` with a recovery identity lists the identity it spent, and the
+> leaf that identity replaced, in the state it restores
+> (`src/sesame/recovery_identity.rs`). The steps below are the planned
+> `relish ca revoke` flow, which will need a log entry of its own.
 
 1. An operator runs `relish ca revoke --node node-07` *(planned, #362)*.
 2. The leader adds the node's certificate serial number to the CRL in Raft.
@@ -1457,8 +1464,8 @@ unwraps the new key too (§5.12 is the plan for rotating the master key).
 > from. Finalising a secret rotation retires every old age key, generation 0
 > included. `ca rotate` rotates an
 > intermediate (F04 R4, below). There is no `ca rotate --root` yet (R5).
-> (Certificate *revocation* via the CRL — §5.7, `RaftRequest::RevokeCertificate`
-> — is separate and does ship.)
+> (Expelling a node is separate and does ship, as `relish decommission-node`:
+> §5.7. Revoking one certificate by serial is planned, #362.)
 
 **Intermediate CA rotation (`relish ca rotate --role node|workload|ingress --root-backup <file>`, F04 R4):**
 

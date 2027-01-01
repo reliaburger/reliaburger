@@ -21,7 +21,7 @@ use reliaburger::{
     sesame::{
         ca,
         renewal::TlsPeerCertificate,
-        types::{CaRole, CrlEntry, SecurityState, SerialNumber},
+        types::{CaRole, Crl, CrlEntry, SecurityState, SerialNumber},
     },
 };
 use std::{
@@ -32,6 +32,12 @@ use std::{
 use tower::ServiceExt;
 
 const IKM: [u8; 32] = [42; 32];
+
+/// A leaf serial every council these tests start has on its CRL. No log
+/// entry adds a serial to a running council's CRL (#3403): serials get there
+/// in the state a council recovery restores, so the tests put theirs in the
+/// state the council starts from.
+const REVOKED_SERIAL: u64 = 90;
 
 async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNode> {
     let network = InMemoryRaftRouter::new();
@@ -64,6 +70,16 @@ async fn council(hierarchy: &ca::CaHierarchy, initialise: bool) -> Arc<CouncilNo
         node.write(RaftRequest::SecurityStateInit(Box::new(SecurityState {
             certificate_authorities: vec![hierarchy.root.ca.clone(), hierarchy.node.ca.clone()],
             next_serial: 100,
+            crl: Crl {
+                entries: vec![CrlEntry {
+                    serial: SerialNumber(REVOKED_SERIAL),
+                    issuer: CaRole::Node,
+                    revoked_at: SystemTime::now(),
+                    reason: "revoked before the council started".into(),
+                    expires_at: None,
+                }],
+                ..Default::default()
+            },
             ..Default::default()
         })))
         .await
@@ -244,19 +260,9 @@ async fn registry_proposals_require_service_and_current_node_authority() {
     assert!(
         matches!(serde_json::from_slice::<reliaburger::council::CouncilResponse>(&body).unwrap(), reliaburger::council::CouncilResponse::GcApproved { approved } if approved.len() == 1)
     );
-    council
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(10),
-            issuer: CaRole::Node,
-            revoked_at: SystemTime::now(),
-            reason: "revoked during an existing connection".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
     assert_eq!(
         propose(
-            router(council.clone(), Some(certificate)),
+            router(council.clone(), Some(peer(&hierarchy, REVOKED_SERIAL))),
             &proposal,
             Some("internal-token")
         )
@@ -423,18 +429,11 @@ async fn registry_queries_require_current_node_authority_and_only_return_its_rea
     assert!(
         matches!(read_query(app.clone(), &request).await, RegistryQueryResponse::Retirements(items) if items.is_empty())
     );
-    council
-        .write(RaftRequest::RevokeCertificate(CrlEntry {
-            serial: SerialNumber(10),
-            issuer: CaRole::Node,
-            revoked_at: SystemTime::now(),
-            reason: "revoked on existing connection".into(),
-            expires_at: None,
-        }))
-        .await
-        .unwrap();
+    let revoked = router(council.clone(), Some(peer(&hierarchy, REVOKED_SERIAL)));
     assert_eq!(
-        query(app, &request, Some("internal-token")).await.status(),
+        query(revoked, &request, Some("internal-token"))
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
     council.shutdown().await.unwrap();

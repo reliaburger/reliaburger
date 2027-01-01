@@ -1176,7 +1176,7 @@ impl CouncilNode {
     /// Read the security state only if this node can prove the read is current.
     ///
     /// `ensure_linearizable` confirms with a quorum that this node is still
-    /// the leader and has applied everything committed, so a `RevokeCertificate`
+    /// the leader and has applied everything committed, so a node retirement
     /// or token change that committed elsewhere can't be missed. It fails on a
     /// follower (and on a leader that has been deposed and doesn't know it yet),
     /// which is the point: a node that cannot prove freshness returns an error
