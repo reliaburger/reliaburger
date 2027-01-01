@@ -1287,10 +1287,7 @@ async fn a_node_that_lost_its_seat_asks_a_leader_its_old_voters_name() {
         ]))
         .await
         .unwrap();
-    check
-        .refresh_expected_council(former.raft())
-        .await
-        .unwrap();
+    check.refresh_expected_council(former.raft()).await.unwrap();
 
     let directory = tempfile::tempdir().unwrap();
     reliaburger::sesame::identity_store::save(directory.path(), &identity).unwrap();
