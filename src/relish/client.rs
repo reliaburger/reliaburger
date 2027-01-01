@@ -4839,9 +4839,10 @@ fn unparsed_response(error: impl std::fmt::Display) -> RelishError {
     }
 }
 
-/// Why a command that changes the cluster stopped before its first change:
-/// the node's test policy has fields this `relish` doesn't know, so it
-/// can't tell what the node forbids
+/// Why a command that changes the cluster went no further: the node's test
+/// policy has fields this `relish` doesn't know, so it can't tell what the
+/// node forbids. At the first read nothing has changed yet; at a mid-run
+/// refresh, earlier cases have already run
 /// ([`BunClient::capabilities_for_change`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadTestPolicy {
@@ -4855,10 +4856,15 @@ pub struct UnreadTestPolicy {
 
 impl std::fmt::Display for UnreadTestPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let settings = if self.fields.len() == 1 {
+            "a setting"
+        } else {
+            "settings"
+        };
         write!(
             f,
-            "this relish ({relish}) can't read all of the test policy on node {node} ({version}): \
-             it doesn't know {fields}, so it stopped before changing anything; \
+            "the test policy on node {node} ({version}) has {settings} this relish ({relish}) \
+             doesn't know: {fields}. It may forbid this run, so relish went no further; \
              upgrade relish to {version} and run this again",
             relish = env!("CARGO_PKG_VERSION"),
             node = self.node_id,
@@ -6341,9 +6347,32 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "this relish ({}) can't read all of the test policy on node node-1 (9.9.9): \
-                 it doesn't know test_policy.forbidden_hours, so it stopped before changing \
-                 anything; upgrade relish to 9.9.9 and run this again",
+                "the test policy on node node-1 (9.9.9) has a setting this relish ({}) doesn't \
+                 know: test_policy.forbidden_hours. It may forbid this run, so relish went no \
+                 further; upgrade relish to 9.9.9 and run this again",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    /// The refusal counts what it names: "a setting" for one field,
+    /// "settings" for several, joined with commas.
+    #[test]
+    fn the_refusal_says_settings_when_several_policy_fields_are_unread() {
+        let unread = UnreadTestPolicy {
+            node_id: "node-1".to_string(),
+            node_version: "9.9.9".to_string(),
+            fields: vec![
+                "test_policy.forbidden_hours".to_string(),
+                "test_policy.quiet_days".to_string(),
+            ],
+        };
+        assert_eq!(
+            unread.to_string(),
+            format!(
+                "the test policy on node node-1 (9.9.9) has settings this relish ({}) doesn't \
+                 know: test_policy.forbidden_hours, test_policy.quiet_days. It may forbid this \
+                 run, so relish went no further; upgrade relish to 9.9.9 and run this again",
                 env!("CARGO_PKG_VERSION")
             )
         );

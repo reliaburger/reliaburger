@@ -1069,15 +1069,19 @@ destructive recovery catalogue instead; see `chaos`.
 which it reads before the first case. Partway through an upgrade your
 `relish` is often older than the node it talks to, and the node's policy may
 have a field that `relish` doesn't know. It can't tell what that field
-forbids. So it stops before it asks for a lease, and names the field (the
-one here is made up):
+forbids. So it goes no further, and names the field (the one here is made
+up):
 
 ```text
-error: this relish (1.0.0) can't read all of the test policy on node node-1 (1.1.0): it doesn't know test_policy.forbidden_hours, so it stopped before changing anything; upgrade relish to 1.1.0 and run this again
+error: the test policy on node node-1 (1.1.0) has a setting this relish (1.0.0) doesn't know: test_policy.forbidden_hours. It may forbid this run, so relish went no further; upgrade relish to 1.1.0 and run this again
 ```
 
-Nothing changed on the cluster. Under `-o json` the error code is `conflict`.
-`relish test --chaos`, `relish bench` and `relish gym run` stop the same way,
+At the start of a run that's before the first lease, so nothing has changed
+on the cluster. A chaos case reads the policy again when its turn comes, so
+a node upgraded mid-run gives the same message after earlier cases have run:
+the cases that follow go no further. With several unknown fields the message
+says "has settings" and lists them. Under `-o json` the error code is
+`conflict`. `relish test --chaos`, `relish bench` and `relish gym run` stop the same way,
 because they also change or break things on the policy's say-so. Only a
 policy field does this. A capability, an operation or an endpoint the older
 `relish` can't name stops nothing: it reads the capability as unknown and the
