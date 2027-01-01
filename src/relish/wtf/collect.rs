@@ -921,6 +921,7 @@ fn collect_replicas(
         .map(|desired| {
             let mut running = BTreeMap::new();
             let mut launch_failures = Vec::new();
+            let mut exited = Vec::new();
             let mut refused_sidecars = Vec::new();
             let mut crashing_sidecars = Vec::new();
             let mut down_sidecars = Vec::new();
@@ -1008,21 +1009,25 @@ fn collect_replicas(
                         None => {}
                     }
                 }
-                launch_failures.extend(
-                    instances
-                        .iter()
-                        .filter(|instance| {
-                            instance.app_name == desired.app
-                                && instance.namespace == desired.namespace
-                        })
-                        .filter_map(|instance| {
-                            Some(LaunchFailureObservation {
-                                node: node.node_id.clone(),
-                                instance: instance.id.clone(),
-                                reason: instance.reason.clone()?,
-                            })
-                        }),
-                );
+                // A `failed` instance's reason is a launch the runtime
+                // refused; any other's is how its process ended (#3444).
+                for instance in instances.iter().filter(|instance| {
+                    instance.app_name == desired.app && instance.namespace == desired.namespace
+                }) {
+                    let Some(reason) = instance.reason.clone() else {
+                        continue;
+                    };
+                    let observed = LaunchFailureObservation {
+                        node: node.node_id.clone(),
+                        instance: instance.id.clone(),
+                        reason,
+                    };
+                    if instance.state == "failed" {
+                        launch_failures.push(observed);
+                    } else {
+                        exited.push(observed);
+                    }
+                }
                 let count = instances
                     .iter()
                     .filter(|instance| {
@@ -1052,6 +1057,7 @@ fn collect_replicas(
                 rollout_failed: desired.rollout_failed.clone(),
                 rollout_waiting_on: desired.rollout_waiting_on.clone(),
                 launch_failures,
+                exited,
                 refused_sidecars,
                 crashing_sidecars,
                 down_sidecars,
@@ -2734,6 +2740,51 @@ mod tests {
             .unwrap_or_else(|| panic!("no crashloop finding: {report:?}"));
         assert_eq!(finding.title, "app web/default restarted repeatedly");
         assert!(finding.details[0].contains("5 restarts that name no instance"));
+    }
+
+    /// #3444: an app whose process keeps exiting isn't ready and hasn't
+    /// failed to launch. `wtf` says how it ended, and doesn't advise
+    /// installing a binary that's there.
+    #[test]
+    fn a_short_app_says_how_its_instance_exited() {
+        use super::super::diagnose::tests::{NOW, healthy_inputs};
+        let mut node = node_with_events(Vec::new());
+        node.instances = Ok(serde_json::from_value(serde_json::json!([{
+            "id": "default__web-0", "app_name": "web", "namespace": "default",
+            "state": "starting", "restart_count": 1, "host_port": 30000,
+            "pid": 4121, "reason": "exited with code 1"
+        }]))
+        .unwrap());
+        let name = node.node_id.clone();
+        let desired = Ok(serde_json::from_value(serde_json::json!([{
+            "app": "web", "namespace": "default", "desired_replicas": 1,
+            "scheduled_replicas": 1, "placements": { name.clone(): 1 }
+        }]))
+        .unwrap());
+        let mut inputs = healthy_inputs();
+        inputs.applications.replicas = collect_replicas(&desired, &[node], None, NOW);
+
+        let report = crate::relish::wtf::diagnose(&inputs);
+
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "under-replicated")
+            .unwrap_or_else(|| panic!("no under-replicated finding: {report:?}"));
+        assert!(
+            finding
+                .details
+                .contains(&format!("default__web-0 on {name} exited with code 1")),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            !report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "launch-failed"),
+            "{report:?}"
+        );
     }
 
     /// A node's collection whose only answered source is its event ring.

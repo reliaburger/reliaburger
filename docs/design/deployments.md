@@ -61,7 +61,7 @@ This subsystem is cross-cutting. It doesn't live in a single component; it coord
 When an App's image changes (via `git push` through Lettuce or `relish deploy` via CLI), Reliaburger performs a rolling deployment. The system replaces instances one at a time (or in batches governed by `max_surge`), ensuring that at every step in the process, at least the configured number of healthy replicas are serving traffic. The sequence for each instance is:
 
 1. Start a new instance with the new image version on the target node (using a new dynamically allocated host port).
-2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` when the app writes one; else 60 s, or the time its check needs to pass once if that's longer. An app with a `port` and no `[health]` waits its implicit TCP check's whole 300 s window for the port to accept, since it never opted into a check and a slow starter mustn't roll back on every deploy; an app with neither waits 60 s for its process (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout.
+2. Wait for the health check to pass within `health_timeout`, or, when that's unset, within the app's `[health] startup_timeout` when the app writes one; else 60 s, or the time its check needs to pass once if that's longer. An app with a `port` and no `[health]` waits its implicit TCP check's whole 300 s window for the port to accept, since it never opted into a check and a slow starter mustn't roll back on every deploy; an app with neither waits 60 s for its process (#634). `DeployConfig::health_wait` decides; rolling, blue-green and the rollback all use it, and so does the reconciler's terminal timeout. A new instance whose process exits ends the wait at once (#3444): nothing supervises it until finalisation, so it can't become ready.
 3. Add the new instance to Wrapper's routing pool and Onion's service map.
 4. Remove the old instance from Wrapper's routing pool and Onion's service map.
 5. Wait for in-flight requests to drain (up to `drain_timeout`).
@@ -1397,7 +1397,7 @@ health_timeout = "60s"
 
 ### 7.1 Health Check Failure During Rollout
 
-**Trigger:** A new instance doesn't pass its health check within `health_timeout`, or fails `max_failed_probes` probes in a row when the app sets it.
+**Trigger:** A new instance doesn't pass its health check within `health_timeout`, fails `max_failed_probes` probes in a row when the app sets it, or exits before it's ready, with any exit code (#3444).
 
 **Behaviour:** The failed instance is stopped immediately (it never entered the routing pool, so no drain is needed). The deploy transitions based on `auto_rollback`:
 

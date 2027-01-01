@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 
 use super::*;
 use super::{ContainerState, Grill, InstanceId, WorkloadInstance};
+use crate::bun::restart::ProcessExit;
 
 /// At most this many runtime state reads run at once in one sweep.
 pub(super) const STATE_READ_CONCURRENCY: usize = 8;
@@ -79,8 +80,8 @@ pub(super) struct StateRead {
 pub(super) enum Observed {
     /// The process is still there.
     Alive,
-    /// The process has exited.
-    Exited,
+    /// The process has exited, this way.
+    Exited(ProcessExit),
     /// The runtime didn't answer, or not before the deadline.
     Unknown,
 }
@@ -214,7 +215,9 @@ enum Pending {
 
 async fn observe<G: Grill>(grill: &G, id: &InstanceId) -> Observed {
     match grill.state(id).await {
-        Ok(ContainerState::Stopped) => Observed::Exited,
+        Ok(ContainerState::Stopped) => Observed::Exited(ProcessExit {
+            code: grill.exit_code(id).await.ok().flatten(),
+        }),
         Ok(_) => Observed::Alive,
         Err(_) => Observed::Unknown,
     }
@@ -291,7 +294,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         };
         self.unfinished_state_reads = sweep.unfinished;
         for (read, observed) in sweep.observations {
-            let state_sweep::Observed::Exited = observed else {
+            let state_sweep::Observed::Exited(exit) = observed else {
                 continue;
             };
             // A sidecar that exited restarts on its own, while its instance
@@ -320,7 +323,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             if !current {
                 continue;
             }
-            self.observe_app_exit(&read.id).await;
+            self.observe_app_exit(&read.id, exit).await;
         }
     }
 }

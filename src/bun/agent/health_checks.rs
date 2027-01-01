@@ -3,6 +3,7 @@
 
 use super::discovery_ownership::{Landing, WriteOwner};
 use super::*;
+use crate::bun::restart::{EXITED_BEFORE_READY, ProcessExit};
 
 /// What [`BunAgent::publish_instance_health`] did with an instance's health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,11 +88,71 @@ impl HealthGate {
 /// steady-state cadence — all bounded by the deploy's `health_timeout`
 /// deadline. Returns the failure message for the deploy's error event.
 ///
+/// A replacement whose process exits fails at once, whatever its exit code
+/// (#3444). Nothing restarts it until its rollout is over, so it can't
+/// become ready however long the gate waits.
+///
 /// An app that sets `[deploy] max_failed_probes` fails sooner, after that
 /// many failed probes in a row. Each failed probe is noted to the agent loop
 /// through `notes`, so the instance's status says what's failing while the
 /// deploy still waits (#3375).
 pub(super) async fn wait_instance_healthy<G: Grill>(
+    grill: &G,
+    id: &InstanceId,
+    spec: &AppSpec,
+    container_ip: Option<std::net::Ipv4Addr>,
+    gate: HealthGate,
+    notes: Option<&DeployOps>,
+) -> Result<(), String> {
+    let exited = |exit: ProcessExit| {
+        Err(format!(
+            "{} {exit}{EXITED_BEFORE_READY}, rolling back",
+            id.0
+        ))
+    };
+    tokio::select! {
+        // The exit first: a probe may be answered by something else that
+        // listens on the port.
+        biased;
+        exit = watch_for_exit(grill, id) => exited(exit),
+        outcome = probe_until_healthy(grill, id, spec, container_ip, gate, notes) => {
+            // An exec probe of a process that has just gone fails before the
+            // watch looks again. The exit is the reason, not the probe.
+            let Err(why) = outcome else {
+                return Ok(());
+            };
+            process_exit(grill, id).await.map_or(Err(why), exited)
+        }
+    }
+}
+
+/// How often the gate asks whether its replacement's process is still there.
+const EXIT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Wait until `id`'s process has exited. A runtime that doesn't answer isn't
+/// an exit: it's asked again.
+async fn watch_for_exit<G: Grill>(grill: &G, id: &InstanceId) -> ProcessExit {
+    loop {
+        if let Some(exit) = process_exit(grill, id).await {
+            return exit;
+        }
+        tokio::time::sleep(EXIT_WATCH_INTERVAL).await;
+    }
+}
+
+/// How `id`'s process ended, or `None` while it runs or when the runtime
+/// doesn't answer.
+pub(super) async fn process_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option<ProcessExit> {
+    if !matches!(grill.has_exited(id).await, Ok(true)) {
+        return None;
+    }
+    Some(ProcessExit {
+        code: grill.exit_code(id).await.ok().flatten(),
+    })
+}
+
+/// [`wait_instance_healthy`]'s probes, which know nothing of an exit.
+async fn probe_until_healthy<G: Grill>(
     grill: &G,
     id: &InstanceId,
     spec: &AppSpec,
@@ -789,12 +850,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// restart path. `retry_restart` records the `restart` event when it
     /// restarts the instance at once; an exit inside the backoff keeps
     /// `retry_pending`, and the later retry records it instead (#1652).
-    pub(super) async fn observe_app_exit(&mut self, id: &InstanceId) {
+    pub(super) async fn observe_app_exit(&mut self, id: &InstanceId, exit: ProcessExit) {
         // Its sidecars restart with it, not on their own (#1120).
         self.sidecars.cancel_relaunches(id);
         if let Some(instance) = self.supervisor.get_instance_mut(id) {
             instance.retry_pending = true;
             instance.restart_cause = Some(crate::bun::restart::RestartCause::ProcessExited);
+            instance.last_exit = Some(exit);
             if let Ok(s) = instance.state.transition_to(ContainerState::Stopping) {
                 instance.state = s;
             }

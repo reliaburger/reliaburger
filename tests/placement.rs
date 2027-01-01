@@ -9420,6 +9420,129 @@ async fn apply_wait_names_a_wrong_health_path_while_it_waits() {
     }
 }
 
+/// #3444: a process that exits before it's ready isn't a slow starter. A new
+/// version that exits rolls back in seconds, not after the implicit TCP
+/// check's five minutes, and an app's first version restarts with the usual
+/// backoff. `relish apply --wait`, `relish apps` and `relish wtf` each say
+/// that it exited and with which code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn an_app_that_exits_while_starting_says_so_everywhere() {
+    use reliaburger::relish::{apps_cmd, wtf};
+
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let n1 = start_node("x1", cluster_ports.base, vec![], &shutdown).await;
+    let nodes = [&n1];
+    assert!(
+        wait_until(Duration::from_secs(30), || *n1.thinks_leader.borrow()).await,
+        "no leader elected"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+    let poll = Duration::from_millis(250);
+    // Ports nothing listens on, held so nothing else takes them.
+    let held: Vec<tokio::net::TcpSocket> = (0..2)
+        .map(|_| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket
+        })
+        .collect();
+    let port = |index: usize| held[index].local_addr().unwrap().port();
+    let report = async || {
+        let inputs = wtf::collect(&n1.client, None).await.unwrap();
+        wtf::diagnose(&inputs)
+    };
+
+    // A version that runs, then one that exits three seconds in. It declares
+    // a port and no `[health]`, so its deploy would wait five minutes for it.
+    let (_first, source) = manifest("[app.web]\nscript = \"exec sleep 600\"\n");
+    let data = apply_and_wait_once_routed(&source, Duration::from_secs(60), poll, &n1.client).await;
+    assert!(data.ready, "{data:#?}");
+    let (_second, source) = manifest(&format!(
+        "[app.web]\nscript = \"sleep 3; exit 7\"\nport = {}\n",
+        port(0)
+    ));
+    let started = tokio::time::Instant::now();
+    let data = apply_and_wait_once_routed(&source, Duration::from_secs(90), poll, &n1.client).await;
+    let took = started.elapsed();
+    eprintln!("rolled back in {took:?}");
+    assert!(data.gave_up && took < Duration::from_secs(45), "{data:#?}");
+    let app = &data.apps[0];
+    let reason = app.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("exited with code 7") && reason.contains("rolled back"),
+        "{reason}"
+    );
+    for check in &app.failing {
+        assert_eq!(check.reason, "exited with code 7", "{data:#?}");
+    }
+    let found = report().await;
+    let failed = found
+        .warnings
+        .iter()
+        .find(|finding| finding.id == "rollout-failed")
+        .unwrap_or_else(|| panic!("no rollout-failed finding: {found:#?}"));
+    assert!(
+        failed.details[0].contains("exited with code 7"),
+        "{failed:#?}"
+    );
+    assert_eq!(
+        running_instances(&nodes, "web").await.len(),
+        1,
+        "the version that served is back"
+    );
+
+    // An app's first version that exits has nothing to go back to.
+    let (_third, source) = manifest(&format!(
+        "[app.first]\nscript = \"sleep 1; exit 7\"\nport = {}\n",
+        port(1)
+    ));
+    let data = apply_and_wait_once_routed(&source, Duration::from_secs(20), poll, &n1.client).await;
+    assert!(!data.ready && !data.gave_up, "{data:#?}");
+    let app = &data.apps[0];
+    assert!(app.phase.contains("exited with code 7"), "{data:#?}");
+    assert!(
+        app.reason
+            .as_deref()
+            .is_some_and(|why| why.contains("exited with code 7")),
+        "{data:#?}"
+    );
+    for check in &app.failing {
+        assert_eq!(check.reason, "exited with code 7", "{data:#?}");
+    }
+    let desired = n1.client.desired_apps().await.unwrap();
+    let instances = apps_cmd::collect_instances(&n1.client).await.unwrap();
+    let rows = apps_cmd::rollup(&desired, &instances);
+    let first = rows.iter().find(|row| row.app == "first").unwrap();
+    assert!(first.restarts >= 3, "{first:?}");
+    assert!(
+        first
+            .reason
+            .as_deref()
+            .is_some_and(|why| why.contains("exited with code 7")),
+        "{first:?}"
+    );
+    let found = report().await;
+    let crashing = found
+        .critical
+        .iter()
+        .find(|finding| finding.id == "crashloop")
+        .unwrap_or_else(|| panic!("no crashloop finding: {found:#?}"));
+    assert!(
+        crashing
+            .correlated_events
+            .iter()
+            .any(|event| event.message.contains("after it exited with code 7")),
+        "{crashing:#?}"
+    );
+
+    shutdown.cancel();
+    if let Some(council) = &n1.handle.council {
+        council.shutdown().await.ok();
+    }
+}
+
 /// #2570: when `relish apply --wait` says a service is ready, every node
 /// already routes its clients to every replica. Seen on a 0.3.3 quickstart:
 /// a Redis `queue` and a worker connecting to `queue:6379` failed with

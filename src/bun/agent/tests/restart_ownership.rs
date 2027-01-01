@@ -216,7 +216,10 @@ async fn a_state_read_from_before_a_restart_leaves_the_replacement_alone() {
     crash(&grill);
     let sweep =
         state_sweep::sweep_states(grill.clone(), reads, state_sweep::UnfinishedReads::new()).await;
-    assert_eq!(sweep.observations[0].1, state_sweep::Observed::Exited);
+    assert!(matches!(
+        sweep.observations[0].1,
+        state_sweep::Observed::Exited(_)
+    ));
 
     // Meanwhile the instance went through a restart and is Running again.
     let instance = agent.supervisor.get_instance_mut(&id).unwrap();
