@@ -722,8 +722,8 @@ pub struct Compatibility {
 /// `failover`), left out when unset, in `GET /v1/volumes`. The release's
 /// bumps cover both.
 ///
-/// How long a node's report has left (#3373): `NodeCapacity` gains
-/// `report_stale_in_ms`, defaulted and left out when absent, in `GET
+/// How old a node's report is (#3373): `NodeCapacity` gains
+/// `report_age_ms`, defaulted and left out when absent, in `GET
 /// /v1/cluster/capacity`. An older reader ignores it and a newer one reads
 /// an older leader's answer without it, so it needs no bump.
 ///
