@@ -1243,7 +1243,7 @@ fn spawn_gossip_membership_table(
                     gossip_address: m.address,
                     state: m.state,
                     incarnation: m.incarnation,
-                    labels: m.labels.heard().cloned().unwrap_or_default(),
+                    labels: m.labels.clone(),
                 })
                 .collect();
             *table.write().await = roster

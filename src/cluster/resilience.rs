@@ -962,6 +962,32 @@ fn spread_verdict(
             .and_then(|state| state.labels.heard()?.get(label))
             .cloned()
     };
+    let unheard: Vec<&str> = nodes
+        .iter()
+        .filter(|node| {
+            cache
+                .get_node(&NodeId::new(node.as_str()))
+                .is_some_and(|state| state.labels.heard().is_none())
+        })
+        .map(String::as_str)
+        .collect();
+    if !unheard.is_empty() {
+        let (has, is) = if unheard.len() == 1 {
+            ("hasn't", "it's")
+        } else {
+            ("haven't", "they're")
+        };
+        return (
+            Verdict::Unknown {
+                reason: format!(
+                    "{} {has} said yet what labels {} has, so which {label} {is} in is unknown",
+                    unheard.join(", "),
+                    if unheard.len() == 1 { "it" } else { "each" },
+                ),
+            },
+            Vec::new(),
+        );
+    }
     let unlabelled: Vec<&str> = nodes
         .iter()
         .filter(|node| value_of(node).is_none())

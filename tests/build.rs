@@ -207,7 +207,7 @@ fn roster(live: &[NodeMembershipInfo], down: &[NodeMembershipInfo]) -> Vec<api::
         gossip_address: info.address,
         state,
         incarnation: 1,
-        labels: Default::default(),
+        labels: reliaburger::meat::NodeLabels::Heard(Default::default()),
     };
     live.iter()
         .map(|info| member(info, NodeState::Alive))

@@ -1099,6 +1099,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unheard_zone_is_not_a_zone_of_its_own() {
+        // The newer node hasn't said its zone (#3454), so only age counts.
+        let now = Instant::now();
+        let mut members: Vec<MembershipSnapshot> = Vec::new();
+        let mut add = |name: &str, port, age, zone| {
+            let (age, resources) = (Duration::from_secs(age), Some(healthy_resources()));
+            add_node(&mut members, name, port, now, age, zone, resources)
+        };
+        let council = add("council-1", 1, 3600, Some("zone-a"));
+        add("unheard", 2, 700, None);
+        let old = add("old", 3, 1200, Some("zone-a"));
+        members[1].labels = crate::meat::NodeLabels::Unheard;
+
+        let chosen = select_council_candidates(&members, &[council], 3, &default_config(), now);
+        assert_eq!(chosen[0], old);
+    }
+
+    #[test]
     fn no_zone_label_treated_as_not_novel() {
         let now = Instant::now();
         let mut members: Vec<MembershipSnapshot> = Vec::new();

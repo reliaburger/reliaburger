@@ -65,6 +65,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
+        volume_home_unheard: None,
         unschedulable: None,
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),
@@ -8006,7 +8007,7 @@ fn roster_member(name: &str, state: crate::mustard::state::NodeState) -> RosterM
         gossip_address: std::net::SocketAddr::from(([127, 0, 0, 1], 19114)),
         state,
         incarnation: 1,
-        labels: std::collections::BTreeMap::new(),
+        labels: crate::meat::NodeLabels::Heard(Default::default()),
     }
 }
 
@@ -9911,6 +9912,36 @@ fn council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app() {
     );
 }
 
+/// #3454: a volume app that waits for its home's labels carries the home and
+/// how long they've been missing.
+#[test]
+fn council_app_evidence_names_the_volume_home_whose_labels_are_unheard() {
+    let mut desired = crate::council::types::DesiredState::default();
+    let db = crate::meat::types::AppId::new("db", "prod");
+    let spec: crate::config::app::AppSpec = toml::from_str(
+        "image = \"x:1\"\nplacement = { required = [\"disk=ssd\"] }\n[[volumes]]\npath = \"/data\"\n",
+    )
+    .unwrap();
+    desired.apps.insert(db.clone(), spec);
+    desired
+        .last_placed_nodes
+        .insert(db, vec![crate::meat::NodeId::new("node-2")]);
+    let live: std::collections::HashSet<String> = ["node-1", "node-2"].map(String::from).into();
+    let mut known = super::node_info::LeaderKnowledge::default();
+    known
+        .labels_unheard_secs
+        .insert(crate::meat::NodeId::new("node-2"), 75);
+    let evidence = council_app_evidence(&desired, Some(&live), &known);
+    assert_eq!(
+        evidence[0].volume_home_unheard,
+        Some(crate::bun::diagnostics::UnheardVolumeHome {
+            node: "node-2".to_string(),
+            for_secs: 75
+        })
+    );
+    assert_eq!(evidence[0].volume_home_away, None);
+}
+
 /// #423: a volume app whose home node is out of the cluster carries that
 /// node, so status, inspect, the dashboard and wtf can say what it waits
 /// for. A decommissioned home, a live one, or a stopped app carries none.
@@ -10147,6 +10178,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         volume_held_on: Vec::new(),
         blocked: None,
         volume_home_away: None,
+        volume_home_unheard: None,
         unschedulable: Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 1,
@@ -10205,6 +10237,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -10229,6 +10262,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -10672,6 +10706,7 @@ async fn nodes_endpoint_advertises_only_resolved_peer_api_addresses() {
                     .into_iter()
                     .map(|id| super::super::agent::NodeStatus {
                         unreachable_since_unix_ms: None,
+                        labels_unheard: false,
                         node_id: id.to_string(),
                         address: "127.0.0.1:7946".to_string(),
                         api_address: None,
@@ -10761,7 +10796,7 @@ async fn nodes_endpoint_lists_remembered_dead_members_as_dead() {
         gossip_address: std::net::SocketAddr::from(([127, 0, 0, 1], port - 3)),
         state,
         incarnation: 4,
-        labels: std::collections::BTreeMap::from([("zone".to_string(), "a".to_string())]),
+        labels: std::collections::BTreeMap::from([("zone".to_string(), "a".to_string())]).into(),
     };
     use crate::mustard::state::NodeState::{Alive, Dead, Left, Suspect};
     known
@@ -15912,6 +15947,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                         volume_held_on: Vec::new(),
                         blocked: None,
                         volume_home_away: None,
+                        volume_home_unheard: None,
                         unschedulable: None,
                         volume_homes: vec!["local".into()],
                         managed_volumes: vec!["/data".into()],
@@ -15979,6 +16015,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         volume_held_on: Vec::new(),
                         blocked: None,
                         volume_home_away: None,
+                        volume_home_unheard: None,
                         unschedulable: None,
                         volume_homes: vec!["local".into()],
                         managed_volumes: vec!["/data".into()],
@@ -16489,7 +16526,7 @@ async fn a_suspect_nodes_drain_waits_for_its_report_and_a_dead_nodes_is_drained(
                 gossip_address: "127.0.0.1:2".parse().unwrap(),
                 state,
                 incarnation: 1,
-                labels: Default::default(),
+                labels: crate::meat::NodeLabels::Heard(Default::default()),
             })
             .collect::<Vec<_>>()
     };

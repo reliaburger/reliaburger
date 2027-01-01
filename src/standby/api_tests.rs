@@ -801,7 +801,7 @@ async fn roster(
             gossip_address: "127.0.0.1:2".parse().unwrap(),
             state: *state,
             incarnation: 1,
-            labels: Default::default(),
+            labels: crate::meat::NodeLabels::Heard(Default::default()),
         })
         .collect();
     known

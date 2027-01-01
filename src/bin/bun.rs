@@ -1591,9 +1591,10 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     // upgrade retention/boot budgets, reserved-resource parsing, the
     // dns-without-ebpf black hole, and zero-valued metric/log intervals. These
     // checks existed but were never run, so a bad value failed opaquely later.
-    config
-        .validate()
-        .map_err(|e| anyhow::anyhow!("invalid config: {e}"))?;
+    config.validate().map_err(|e| match &cli.config {
+        Some(path) => anyhow::anyhow!("invalid config in {}: {e}", path.display()),
+        None => anyhow::anyhow!("invalid config: {e}"),
+    })?;
     // Log and metric caps must fit the disk they bound (#678).
     let data_filesystem =
         reliaburger::bun::disk_pressure::FilesystemUsage::of(&config.storage.data)
@@ -2465,7 +2466,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                             gossip_address: m.address,
                             state: m.state,
                             incarnation: m.incarnation,
-                            labels: m.labels.heard().cloned().unwrap_or_default(),
+                            labels: m.labels.clone(),
                         })
                         .collect()
                 };

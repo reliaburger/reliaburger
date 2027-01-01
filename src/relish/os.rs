@@ -900,6 +900,7 @@ mod tests {
     fn member(node_id: &str) -> crate::bun::agent::NodeStatus {
         crate::bun::agent::NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: node_id.to_string(),
             address: "127.0.0.1:1".to_string(),
             api_address: None,

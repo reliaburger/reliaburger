@@ -1161,6 +1161,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: (placed < wanted).then_some(crate::meat::types::Unschedulable {
                 placed,
                 wanted,

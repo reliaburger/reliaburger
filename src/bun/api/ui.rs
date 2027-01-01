@@ -193,7 +193,7 @@ pub(super) async fn gather_dashboard_apps(
 ) -> Result<Vec<DashboardApp>, String> {
     let (statuses, mut desired, unreachable) = tokio::try_join!(
         cluster_statuses(state),
-        gather_desired_apps(state, DesiredAppsSource::Caller(directory)),
+        gather_desired_apps(state, DesiredAppsSource::Caller(directory), known),
         async { Ok::<_, String>(unreachable_members(state, known).await) },
     )?;
     let visible = |app: &str, namespace: &str| {
@@ -406,7 +406,11 @@ pub(super) async fn app_detail_handler(
     }
     let (rows, desired, unreachable) = match tokio::try_join!(
         cluster_statuses(&state),
-        gather_desired_apps(&state, DesiredAppsSource::Caller(directory.as_deref())),
+        gather_desired_apps(
+            &state,
+            DesiredAppsSource::Caller(directory.as_deref()),
+            known.as_deref(),
+        ),
         async { Ok::<_, String>(unreachable_members(&state, known.as_deref()).await) },
     ) {
         Ok(result) => result,
@@ -436,6 +440,10 @@ pub(super) async fn app_detail_handler(
                         evidence.volume_home_away.as_ref().map(|home| {
                     format!("waiting for {home}, which holds its volume and is out of the cluster")
                 })
+                    })
+                    .or_else(|| {
+                        let home = evidence.volume_home_unheard.as_ref()?;
+                        Some(format!("waiting for {}", home.describe()))
                     })
             });
 

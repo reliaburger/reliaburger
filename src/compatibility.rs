@@ -821,6 +821,8 @@ pub struct Compatibility {
 /// for that cut.
 /// `DesiredAppEvidence` gains an optional `force_stopped_on` (#3367), which
 /// a 0.4.2 reader of `GET /v1/diagnostics/apps` refuses.
+/// `DesiredAppEvidence` gains an optional `volume_home_unheard`, refused the
+/// same way, and `NodeStatus` an optional `labels_unheard` (#3454).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

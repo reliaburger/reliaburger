@@ -922,18 +922,68 @@ pub fn is_valid_node_name(name: &str) -> bool {
 }
 
 impl NodeSection {
-    /// Refuse a `name` that isn't one DNS label. An unset name is fine:
-    /// Bun uses `node-<gossip_port>`.
+    /// Refuse a `name` that isn't one DNS label, and labels that gossip
+    /// can't carry. An unset name is fine: Bun uses `node-<gossip_port>`.
     pub fn validate(&self) -> Result<(), super::error::ConfigError> {
-        match &self.name {
-            Some(name) if !is_valid_node_name(name) => {
-                Err(super::error::ConfigError::InvalidValue {
-                    field: "node.name".to_string(),
-                    value: name.clone(),
-                })
-            }
-            _ => Ok(()),
+        if let Some(name) = &self.name
+            && !is_valid_node_name(name)
+        {
+            return Err(super::error::ConfigError::InvalidValue {
+                field: "node.name".to_string(),
+                value: name.clone(),
+            });
         }
+        match self.label_problem() {
+            Some(reason) => Err(super::error::ConfigError::Validation {
+                field: "node.labels".to_string(),
+                context: "node config".to_string(),
+                reason,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the other nodes would never hear all of this node's labels.
+    /// Gossip leaves out what doesn't fit its datagrams, and an app that
+    /// requires a label nobody heard never runs here, or waits for its
+    /// volume's home for ever (#3454).
+    fn label_problem(&self) -> Option<String> {
+        use crate::mustard::message::{
+            MAX_DIRECTORY_LABEL_BYTES, MAX_DIRECTORY_LABEL_LEN, MAX_DIRECTORY_LABELS,
+            largest_probe_overrun,
+        };
+        let count = self.labels.len();
+        if count > MAX_DIRECTORY_LABELS {
+            return Some(format!(
+                "the node has {count} labels, and may have at most {MAX_DIRECTORY_LABELS}"
+            ));
+        }
+        for (key, value) in &self.labels {
+            for (part, length) in [("name", key.len()), ("value", value.len())] {
+                if length > MAX_DIRECTORY_LABEL_LEN {
+                    return Some(format!(
+                        "the {part} of label {key:?} is {length} bytes long, and may be at most \
+                         {MAX_DIRECTORY_LABEL_LEN}"
+                    ));
+                }
+            }
+        }
+        let total: usize = self
+            .labels
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum();
+        if total > MAX_DIRECTORY_LABEL_BYTES {
+            return Some(format!(
+                "the names and values of the node's {count} labels are {total} bytes together, \
+                 and may be at most {MAX_DIRECTORY_LABEL_BYTES}"
+            ));
+        }
+        // An unset name is at most this long: `node-<gossip_port>`.
+        let name = self.name.as_deref().unwrap_or("node-65535");
+        largest_probe_overrun(&crate::meat::NodeId::new(name), &self.labels).map(|overrun| {
+            format!("with the node's name, its labels are {overrun} bytes more than gossip carries")
+        })
     }
 }
 

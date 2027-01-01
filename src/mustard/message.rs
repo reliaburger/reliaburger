@@ -62,10 +62,14 @@ pub const MAX_DIRECTORY_LABELS: usize = 16;
 /// would silently mismatch a placement constraint).
 pub const MAX_DIRECTORY_LABEL_LEN: usize = 64;
 
+/// Bun refuses to start with labels over any of these three limits
+/// ([`NodeSection::validate`](crate::config::node::NodeSection::validate),
+/// #3454), so nothing of a node's own is ever dropped.
+///
 /// Total bytes of label key+value data we advertise. This is the real
 /// guard: even 16 keys of 64 bytes each would overflow the MTU alongside
 /// the message body, so we stop accumulating once this budget is hit.
-const MAX_DIRECTORY_LABEL_BYTES: usize = 512;
+pub const MAX_DIRECTORY_LABEL_BYTES: usize = 512;
 
 /// Top-level gossip message sent as a single UDP datagram.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,6 +464,77 @@ pub fn bounded_labels(labels: &BTreeMap<String, String>) -> BTreeMap<String, Str
         out.insert(k.clone(), v.clone());
     }
     out
+}
+
+/// The biggest extension a node with this name and these labels can stamp:
+/// IPv6 endpoints, a leader with the longest name, a recovery claim and every
+/// number at its largest.
+fn largest_extension(node_id: &NodeId, labels: &BTreeMap<String, String>) -> DirectoryExtension {
+    let address = SocketAddr::from(([0xffff; 8], u16::MAX));
+    DirectoryExtension {
+        node_id: node_id.clone(),
+        api_address: address,
+        reporting_address: address,
+        leader: Some(LeaderHint {
+            node_id: longest_peer_name(),
+            term: u64::MAX,
+            recovery_epoch: u64::MAX,
+            api_address: address,
+            reporting_address: address,
+        }),
+        leader_age_ms: u32::MAX,
+        labels: labels.clone(),
+        disk_pressured: true,
+        recovery_epoch: Some(u64::MAX),
+        recovery_id: Some(crate::council::types::RecoveryId(u128::MAX)),
+        jobs: Some(crate::meat::job_capability::JobCapabilities {
+            host: true,
+            host_limits: true,
+            containers: true,
+            singleton_images: true,
+            singleton_image_limits: true,
+            encrypted_env: true,
+            network_policy: true,
+            mount_isolation: true,
+            binaries: true,
+        }),
+        hmac: [0xff; 32],
+    }
+}
+
+/// A peer's name of the longest length a node may have.
+fn longest_peer_name() -> NodeId {
+    NodeId::new("n".repeat(crate::config::node::MAX_NODE_NAME_BYTES))
+}
+
+/// How many bytes too long the largest probe of a node with this name and
+/// these labels would be, or `None` when every probe carries its directory.
+///
+/// A probe the directory doesn't fit goes out without it, so the node's peers
+/// would never learn its labels or its API address (#3454).
+pub fn largest_probe_overrun(node_id: &NodeId, labels: &BTreeMap<String, String>) -> Option<usize> {
+    let updates = Vec::new;
+    [
+        GossipPayload::Ping { updates: updates() },
+        GossipPayload::PingReq {
+            target: longest_peer_name(),
+            requester: longest_peer_name(),
+            updates: updates(),
+        },
+        GossipPayload::Ack {
+            updates: updates(),
+            relayed_for: Some(longest_peer_name()),
+        },
+    ]
+    .into_iter()
+    .map(|payload| {
+        let mut message = GossipMessage::new(node_id.clone(), u64::MAX, payload);
+        message.sequence = u64::MAX;
+        message.extension = Some(largest_extension(node_id, labels));
+        message.encoded_len().saturating_sub(MAX_DATAGRAM_BYTES)
+    })
+    .max()
+    .filter(|overrun| *overrun > 0)
 }
 
 impl DirectoryExtension {
@@ -857,25 +932,7 @@ mod tests {
             labels.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>(),
             MAX_DIRECTORY_LABEL_BYTES
         );
-        DirectoryExtension {
-            node_id: longest_name(1),
-            api_address: ipv6(9117),
-            reporting_address: ipv6(9445),
-            leader: Some(LeaderHint {
-                node_id: longest_name(2),
-                term: u64::MAX,
-                recovery_epoch: u64::MAX,
-                api_address: ipv6(9117),
-                reporting_address: ipv6(9445),
-            }),
-            leader_age_ms: u32::MAX,
-            labels,
-            disk_pressured: true,
-            recovery_epoch: Some(u64::MAX),
-            recovery_id: Some(crate::council::types::RecoveryId(u128::MAX)),
-            jobs: Some(every_job_capability()),
-            hmac: [0xff; 32],
-        }
+        largest_extension(&longest_name(1), &labels)
     }
 
     /// The job summary with every flag set (#788).
@@ -992,6 +1049,28 @@ mod tests {
             requester: longest_name(4),
             updates: vec![],
         });
+    }
+
+    /// #3454: a node whose extension doesn't fit a probe is never heard, so
+    /// Bun asks before it starts. The longest name with the most labels
+    /// fits; a name no node may have doesn't.
+    #[test]
+    fn the_largest_extension_is_checked_against_every_probe() {
+        let labels = worst_case_extension().labels;
+        assert!(largest_probe_overrun(&longest_name(1), &labels).is_none());
+        // What the tightest probe leaves spare, by adding to the name.
+        let spare = (1..MAX_DATAGRAM_BYTES)
+            .find(|extra| {
+                let name = NodeId::new("n".repeat(63 + extra));
+                largest_probe_overrun(&name, &labels).is_some()
+            })
+            .expect("some name is too long");
+        assert!(spare > 1, "nothing to spare");
+        let over = largest_probe_overrun(&NodeId::new("n".repeat(63 + spare)), &labels);
+        assert!(
+            over.is_some_and(|bytes| (1..=4).contains(&bytes)),
+            "{over:?}"
+        );
     }
 
     #[test]
