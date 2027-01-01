@@ -1091,27 +1091,11 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             ),
         };
         let _ = events.send(ApplyEvent::Progress { message }).await;
-        // The replicas that leave stop before the ones that arrive start,
-        // so a late namespace key is waited for first, as in a rollout
-        // (#3409). Nothing has changed yet if it never comes.
-        if count > 0
-            && let Err(error) = self.ops.await_secret_key(app_name, namespace, spec).await
-        {
-            let _ = events
-                .send(ApplyEvent::Error {
-                    status: None,
-                    message: super::deploy_ops::fresh_start_without_its_key(
-                        error,
-                        super::deploy_ops::KEY_PENDING_PATIENCE,
-                    )
-                    .to_string(),
-                })
-                .await;
-            // Nothing left and nothing arrived: the node runs what it ran.
-            self.record_share_left(app_name, namespace, previous, &[])
-                .await;
-            return std::ops::ControlFlow::Break(());
-        }
+        // No wait for a late namespace key here, unlike a rollout (#3409,
+        // review): the replicas that leave do so because the leader gave
+        // them to another node or scaled the app down, and they retire
+        // whatever happens to the arrivals. An arriving replica waits for
+        // its key where it starts.
         let drain_timeout = crate::meat::deploy_types::DeployConfig::for_app(spec).drain_timeout;
         for old_id in &retire {
             let _ = events
