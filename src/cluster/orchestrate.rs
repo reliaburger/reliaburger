@@ -33,7 +33,7 @@ use crate::reporting::aggregator::AggregatedState;
 
 /// How often the leader re-evaluates scheduling and nodes poll their
 /// assignments.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const RECONCILE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one scheduler or autoscaler write may wait to commit before
 /// the loop moves on. The loop replans from committed state next tick, so a
@@ -180,7 +180,8 @@ pub(crate) fn withdrawal_backlog_warning(
     Some(format!(
         "endpoint withdrawal ledger is {:.0}% full; catalogue updates stop at 100%. \
          Receipts owed by: {owing}. If a node is permanently gone, run \
-         `relish decommission-node <node> --workloads-stopped --reason <why>`",
+         `relish decommission-node <node> --workloads-stopped --reason <why>` (an app with a \
+         [standby] starts empty then: see what `relish wtf` says first)",
         occupancy * 100.0
     ))
 }
@@ -303,6 +304,10 @@ pub struct LeaderSchedulerSettings {
     /// How long an alive node whose reports went stale keeps its placements
     /// before they move (`[reporting_tree] stale_node_grace_secs`, D28).
     pub stale_node_grace: Duration,
+    /// How often nodes report on their timers (`[reporting_tree]
+    /// report_interval_secs`): the spacing two reports need before they
+    /// count as evidence about a carried rollout step (#3374).
+    pub report_interval: Duration,
     /// The members and job chunks the loop judges a drain by (#659). `bun`
     /// passes a handle it fills once its API exists; a default one is never
     /// filled.
@@ -345,6 +350,7 @@ pub fn spawn_leader_scheduler(
         dns_required,
         reconstruction: reconstruction_config,
         stale_node_grace,
+        report_interval,
         drain_view,
         volume_transport,
     } = settings;
@@ -368,7 +374,8 @@ pub fn spawn_leader_scheduler(
         // Which reports each node with a carried rollout step has sent
         // since this leader first saw the step (#3081). Leader-local: a new
         // leader starts it empty.
-        let mut carried_reports = super::rollout::CarriedReports::<tokio::time::Instant>::default();
+        let mut carried_reports =
+            super::rollout::CarriedReports::for_report_interval(report_interval);
         // Why each replica a drain would move cold waits, as last logged.
         let mut cold_move_waits: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
@@ -378,12 +385,24 @@ pub fn spawn_leader_scheduler(
         // The resilience assessment in flight, if any (#631).
         let assessing = super::resilience::InFlight::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+        // Runs a pass sooner when there's news (#3374). The tick is the
+        // safety net, and keeps its own time.
+        let mut wake =
+            super::leader_wake::LeaderWake::new(aggregated_rx.clone(), council.app_spec_updates());
         'tick: loop {
+            // Here rather than at the bottom: a pass has many ways to end.
+            wake.end_pass();
             let capacity_request = tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => None,
                 Some(request) = capacity_requests.recv() => Some(request),
+                () = wake.woken() => None,
             };
+            wake.begin_pass();
+            // A question's pass answers it and places nothing.
+            if capacity_request.is_none() {
+                wake.take_news();
+            }
 
             let is_leader = council.is_leader().await;
             // Leadership edges drive the reconstruction state machine.
@@ -394,12 +413,15 @@ pub fn spawn_leader_scheduler(
                     .filter(|m| m.state == NodeState::Alive)
                     .count();
                 reconstruction.on_leader_elected(alive_count);
+                wake.elected();
             } else if !is_leader && was_leader {
                 reconstruction.on_leader_lost();
+                wake.deposed();
             }
             was_leader = is_leader;
             if !is_leader {
-                carried_reports = super::rollout::CarriedReports::default();
+                carried_reports =
+                    super::rollout::CarriedReports::for_report_interval(report_interval);
                 rollout_observer = super::rollout::RolloutObserver::default();
                 seen_cordons = None;
                 seen_drains.forget();
@@ -720,7 +742,7 @@ pub fn spawn_leader_scheduler(
                 };
                 // A forecast (#1682) plans from the view the real pass starts
                 // from, and costs this tick one pass: the real one runs on the
-                // next tick, a second later.
+                // next tick.
                 let admit = match capacity_request.take() {
                     Some(super::capacity::SchedulerRequest::Forecast(request)) => {
                         let forecast = forecast_pass(
@@ -4651,6 +4673,8 @@ fn spawn_placement_reconciler_with_io_timeout(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+        // One poll after a pass that blocked says all the missed ones would.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let checkpoint_path = state_dir
             .as_deref()
             .map(crate::cluster::applied::checkpoint_path);
@@ -4733,6 +4757,7 @@ fn spawn_placement_reconciler_with_io_timeout(
             io_timeout,
             retire_timeout,
             stop_confirmation_timeout,
+            final_snapshot_budget: FINAL_SNAPSHOT_BUDGET,
             events: events.as_ref(),
         };
         let mut last_snapshots = crate::bun::last_snapshot::LastSnapshots::default();
@@ -5509,11 +5534,12 @@ fn assigned_keys(assignments: &NodeAssignments) -> HashSet<(String, String)> {
         .collect()
 }
 
-/// How long the reconciler waits for a stopped app's last snapshot (#3367).
-/// A Btrfs snapshot takes milliseconds once the volume's dirty pages are
-/// written out; a disk that needs longer than this mustn't hold up every
-/// other app's retirement.
-const FINAL_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one pass of the reconciler waits for the last snapshots of the
+/// apps that stopped (#3367), all of them together. A Btrfs snapshot takes
+/// milliseconds once the volume's dirty pages are written out; a disk that
+/// needs longer than this mustn't hold up the node's other apps, and a forced
+/// drain can stop many on the same disk at once.
+const FINAL_SNAPSHOT_BUDGET: Duration = Duration::from_secs(60);
 
 /// Where a stopped app's last snapshot stands after one look at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5539,6 +5565,8 @@ struct Retirer<'a> {
     /// The runtime's stop confirmation timeout, which a sidecar's stop
     /// adds to the deadline.
     stop_confirmation_timeout: Duration,
+    /// How long one pass waits for last snapshots, all apps together.
+    final_snapshot_budget: Duration,
     /// Where it records a last snapshot it gave up on (#3367).
     events: Option<&'a Arc<tokio::sync::RwLock<crate::bun::events::EventStore>>>,
 }
@@ -5637,6 +5665,7 @@ impl Retirer<'_> {
             },
         ))
         .buffer_unordered(MAX_CONCURRENT_RETIREMENTS);
+        let mut budget = self.final_snapshot_budget;
         loop {
             let next = tokio::select! {
                 _ = self.shutdown.cancelled() => return None,
@@ -5654,7 +5683,7 @@ impl Retirer<'_> {
                     // the lease, so they leave nothing to keep.
                     if confirmations.is_empty()
                         && self
-                            .final_snapshot(leader_url, &id(&key), last_snapshots)
+                            .final_snapshot(leader_url, &id(&key), last_snapshots, &mut budget)
                             .await?
                             == LastSnapshotStep::Unsettled
                     {
@@ -5705,13 +5734,16 @@ impl Retirer<'_> {
     /// before is on no other disk. The leader's own record says why it left
     /// ([`last_snapshot`](crate::bun::snapshot_scope::last_snapshot)), and is
     /// asked before every try. Nothing to do on a node with no snapshot
-    /// schedule, or for an app with no volume here. Returns `None` if
-    /// shutdown interrupted it.
+    /// schedule, or for an app with no volume here. The wait comes out of
+    /// `budget`, the pass's; with none left, a snapshot is still started, and
+    /// looked at again on a later pass. Returns `None` if shutdown
+    /// interrupted it.
     async fn final_snapshot(
         &self,
         leader_url: &str,
         app: &crate::meat::types::AppId,
         last_snapshots: &mut crate::bun::last_snapshot::LastSnapshots,
+        budget: &mut Duration,
     ) -> Option<LastSnapshotStep> {
         use crate::bun::last_snapshot::Attempt;
         use crate::bun::snapshot_scope::LastSnapshot;
@@ -5748,10 +5780,12 @@ impl Retirer<'_> {
             }
             LastSnapshot::Due => {}
         }
+        let began = tokio::time::Instant::now();
         let attempt = tokio::select! {
             _ = self.shutdown.cancelled() => return None,
-            attempt = last_snapshots.attempt(&snapshots, app, FINAL_SNAPSHOT_TIMEOUT) => attempt,
+            attempt = last_snapshots.attempt(&snapshots, app, *budget) => attempt,
         };
+        *budget = budget.saturating_sub(began.elapsed());
         match attempt {
             Attempt::Done => Some(LastSnapshotStep::Settled),
             Attempt::Again(error) => {
@@ -6121,6 +6155,76 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("relish decommission-node"), "{warning}");
+        // Retiring the node starts a standby-protected app of its empty.
+        assert!(
+            warning.contains("[standby] starts empty then: see what `relish wtf` says first"),
+            "{warning}"
+        );
+    }
+
+    /// #3448: a pass that blocked for a while is followed by one poll at
+    /// once and then the usual interval, not by every poll it missed.
+    #[tokio::test]
+    async fn a_blocked_pass_is_not_followed_by_a_burst_of_polls() {
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        let root = tempfile::tempdir().unwrap();
+        let (commands, mut received) = mpsc::channel(8);
+        let (_, metrics_rx) = watch::channel(openraft::RaftMetrics::new_initial(1));
+        let (_, directory_rx) = watch::channel(crate::mustard::directory::NodeDirectory {
+            leader: Some(crate::mustard::message::LeaderHint {
+                node_id: NodeId::new("leader"),
+                term: 1,
+                recovery_epoch: 0,
+                api_address: leader.address,
+                reporting_address: leader.address,
+            }),
+            ..Default::default()
+        });
+        // With the production deadlines: the pass blocks without giving up.
+        let reconciler = spawn_placement_reconciler(
+            "worker".into(),
+            metrics_rx,
+            directory_rx,
+            0,
+            None,
+            commands,
+            CancellationToken::new(),
+            crate::cluster::ClusterHttp::plaintext(),
+            Some(root.path().to_path_buf()),
+            crate::config::node::RuntimeSection::default().stop_confirmation_timeout(),
+            None,
+        );
+        let mut polled_at = Vec::new();
+        tokio::time::timeout(RECONCILE_HANG_GUARD, async {
+            while let Some(command) = received.recv().await {
+                match command {
+                    AgentCommand::Status { response } => {
+                        let _ = response.send(Vec::new());
+                    }
+                    AgentCommand::SyncClusterConsumer { response, .. } => {
+                        if polled_at.is_empty() {
+                            tokio::time::sleep(RECONCILE_INTERVAL.mul_f32(2.25)).await;
+                        }
+                        polled_at.push(tokio::time::Instant::now());
+                        let _ = response.send(Ok(crate::bun::agent::ConsumerUpdate {
+                            published: true,
+                            receipts: vec![],
+                            requires_allocations: false,
+                        }));
+                        if polled_at.len() == 3 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the reconciler stopped polling");
+        reconciler.abort();
+        leader.server.abort();
+        let gap = polled_at[2] - polled_at[1];
+        assert!(gap > RECONCILE_INTERVAL / 2, "polled again after {gap:?}");
     }
 
     fn reconciler_for_deadline_test(
@@ -7178,6 +7282,113 @@ mod tests {
             desired.scheduling[&AppId::new("db", "default")],
             placed_on(&["worker"])
         );
+    }
+
+    /// Follow-up to #3367 and #3227: a scale-down takes the replica the
+    /// forced drain holds stopped before a running one, and then that
+    /// replica is gone for good. Like any replica a scale-down retires, it
+    /// leaves no last snapshot.
+    #[tokio::test]
+    async fn a_force_stopped_replica_a_scale_down_retires_leaves_no_last_snapshot() {
+        let mut desired = worker_drained_by_force(&["worker", "n2"]);
+        let db = AppId::new("db", "default");
+        assert_eq!(leaders_rows(&desired)[0].force_stopped_on, ["worker"]);
+        desired.apps.get_mut(&db).unwrap().replicas = Replicas::Fixed(1);
+        // The council does this in the entry that changes the count.
+        crate::cluster::drain::settle_forced_stops(&mut desired);
+        commit_pass(&mut desired);
+        let placed = &desired.scheduling[&db];
+        assert_eq!((placed.len(), placed[0].node_id.0.as_str()), (1, "n2"));
+        let departure = departure(leaders_rows(&desired)).await;
+        assert_eq!(departure.last_snapshots, 0);
+        assert!(!departure.owned);
+    }
+
+    /// Follow-up to #3367: on a disk that hangs, every snapshot outlasts the
+    /// reconciler's patience. The wait is for the pass, not for each app, so
+    /// five stopped apps hold the node up no longer than one, and each has
+    /// its snapshot started. The next pass waits for none of them.
+    #[tokio::test]
+    async fn a_hanging_disk_holds_a_pass_up_once_not_once_for_each_app() {
+        const BUDGET: Duration = Duration::from_secs(2);
+        const APPS: usize = 5;
+        let names: Vec<String> = (0..APPS).map(|n| format!("db{n}")).collect();
+        let leader = ScriptedLeader::serve(NodeAssignments::default()).await;
+        let row = crate::bun::snapshot_worker::tests::stopped_app;
+        let rows = names.iter().map(|name| row(name, "hung-disk")).collect();
+        *leader.desired_apps.lock().unwrap() = Some(rows);
+        let volumes = crate::process_scratch::ScratchDir::new();
+        for name in &names {
+            crate::grill::volume::VolumeManager::new(volumes.path())
+                .create_managed_volume("default", name, std::path::Path::new("/data"), None)
+                .unwrap();
+        }
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = started.clone();
+        // Dropped at the end, which lets every snapshot finish.
+        let (disk, hung) = std::sync::mpsc::channel::<()>();
+        let hung = std::sync::Mutex::new(hung);
+        let _reports = crate::bun::last_snapshot::FinalSnapshots::register_with(
+            "hung-disk",
+            volumes.path().to_path_buf(),
+            Arc::new(move |_, _, _, _| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = hung.lock().unwrap().recv();
+                Ok(())
+            }),
+            Duration::ZERO,
+        );
+        let (commands, mut received) = mpsc::channel::<AgentCommand>(8);
+        let agent = tokio::spawn(async move {
+            while let Some(command) = received.recv().await {
+                if let AgentCommand::Retire { response, .. } = command {
+                    let _ = response.send(Ok(()));
+                }
+            }
+        });
+        let http = crate::cluster::ClusterHttp::plaintext();
+        let shutdown = CancellationToken::new();
+        let retirer = Retirer {
+            node_name: "hung-disk",
+            cmd_tx: &commands,
+            cluster_http: &http,
+            service_token: &None,
+            checkpoint_path: None,
+            shutdown: &shutdown,
+            io_timeout: Duration::from_secs(10),
+            retire_timeout: Duration::from_secs(10),
+            stop_confirmation_timeout: Duration::from_secs(1),
+            final_snapshot_budget: BUDGET,
+            events: None,
+        };
+        let mut applied: AppliedMap = names
+            .iter()
+            .map(|name| ((name.clone(), "default".into()), AssignmentState::Pending))
+            .collect();
+        let mut waiting = crate::bun::last_snapshot::LastSnapshots::default();
+        let url = format!("http://{}", leader.address);
+        let mut passes = Vec::new();
+        for _ in 0..2 {
+            let began = std::time::Instant::now();
+            retirer
+                .retire_departed(
+                    &mut applied,
+                    &mut waiting,
+                    &url,
+                    &NodeAssignments::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            passes.push(began.elapsed());
+        }
+        drop(disk);
+        agent.abort();
+        assert!(passes[0] >= BUDGET, "{passes:?}");
+        assert!(passes[0] < 2 * BUDGET, "one wait for them all: {passes:?}");
+        assert!(passes[1] < BUDGET, "they've had their wait: {passes:?}");
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), APPS);
+        assert_eq!(applied.len(), APPS, "none is settled, so none is forgotten");
     }
 
     /// What changes for `db` once its last snapshot has failed for the first
@@ -10184,6 +10395,7 @@ image = "web:v1"
         let members = vec![member("a", 1), dead, member("unreported", 3)];
 
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10234,6 +10446,7 @@ image = "web:v1"
         gpu.resource_usage.gpu_total = 4;
         gpu.resource_usage.gpu_used = 1;
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10282,6 +10495,7 @@ image = "web:v1"
             egress_affected_workloads: Vec::new(),
         };
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10338,6 +10552,7 @@ image = "web:v1"
             }],
         };
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10368,6 +10583,7 @@ image = "web:v1"
     fn cache_skips_zero_capacity_reports() {
         let members = vec![member("zero", 1)];
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10553,6 +10769,7 @@ image = "web:v1"
         // the catalogue must carry both backends with each node's real IP.
         let members = vec![member("node-a", 5001), member("node-b", 5002)];
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10671,6 +10888,7 @@ image = "web:v1"
 
         let members = vec![member("node-a", 5001)];
         let reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10909,6 +11127,7 @@ image = "web:v1"
         // both skipped — nothing to resolve.
         let members = vec![member("node-a", 5001)];
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -11365,6 +11584,7 @@ image = "web:v1"
     #[test]
     fn the_autoscaler_leaves_starting_instances_out_of_the_average() {
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -12536,6 +12756,7 @@ image = "web:v1"
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
     }
@@ -14211,6 +14432,7 @@ image = "web:v1"
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         let app = AppId::new("web", "default");
@@ -15365,6 +15587,7 @@ image = "web:v1"
     /// `app` listed for it as `(node, ordinal, healthy)`.
     fn reports_running(app: &AppId, running: &[(&str, u32, bool)]) -> AggregatedState {
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -16940,6 +17163,7 @@ image = "web:v1"
         train.port = None;
         gpu.running_apps.push(train);
         let reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(
@@ -16980,6 +17204,7 @@ image = "web:v1"
         let mut gpu = report(4000, 0);
         gpu.resource_usage.gpu_total = 2;
         let reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(

@@ -492,6 +492,18 @@
     "test": "a_buildah_build_for_one_architecture_lands_as_one_signed_image"
   },
   {
+    "source": "tests/build.rs",
+    "function": "apply_build_rolls_a_changed_image_out_under_the_same_tag",
+    "binary": "reliaburger::build",
+    "test": "apply_build_rolls_a_changed_image_out_under_the_same_tag"
+  },
+  {
+    "source": "tests/build.rs",
+    "function": "an_unchanged_page_built_again_still_ends_ready",
+    "binary": "reliaburger::build",
+    "test": "an_unchanged_page_built_again_still_ends_ready"
+  },
+  {
     "source": "tests/cluster_failover.rs",
     "function": "service_on_one_node_resolves_and_survives_leader_change_from_another",
     "binary": "reliaburger::cluster_failover",
@@ -1981,6 +1993,12 @@
   },
   {
     "source": "tests/placement.rs",
+    "function": "apply_wait_names_a_wrong_health_path_while_it_waits",
+    "binary": "reliaburger::placement",
+    "test": "apply_wait_names_a_wrong_health_path_while_it_waits"
+  },
+  {
+    "source": "tests/placement.rs",
     "function": "apply_wait_returns_only_once_every_node_routes_to_the_service",
     "binary": "reliaburger::placement",
     "test": "apply_wait_returns_only_once_every_node_routes_to_the_service"
@@ -1990,6 +2008,12 @@
     "function": "deleted_apps_reapplied_at_once_converge_every_cycle",
     "binary": "reliaburger::placement",
     "test": "deleted_apps_reapplied_at_once_converge_every_cycle"
+  },
+  {
+    "source": "tests/placement.rs",
+    "function": "an_app_that_exits_while_starting_says_so_everywhere",
+    "binary": "reliaburger::placement",
+    "test": "an_app_that_exits_while_starting_says_so_everywhere"
   },
   {
     "source": "tests/placement.rs",
@@ -2452,6 +2476,18 @@
     "function": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it",
     "binary": "reliaburger::owned_runc",
     "test": "forgetting_a_bundle_detaches_a_leftover_staging_point_before_removing_it"
+  },
+  {
+    "source": "tests/runc_rollout.rs",
+    "function": "runc_a_replacement_that_exits_after_its_gate_rolls_back",
+    "binary": "reliaburger::runc_rollout",
+    "test": "runc_a_replacement_that_exits_after_its_gate_rolls_back"
+  },
+  {
+    "source": "tests/runc_rollout.rs",
+    "function": "runc_blue_green_rolls_back_when_green_exits_just_after_the_switch",
+    "binary": "reliaburger::runc_rollout",
+    "test": "runc_blue_green_rolls_back_when_green_exits_just_after_the_switch"
   },
   {
     "source": "tests/cluster_task_arrays.rs",

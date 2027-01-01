@@ -2396,6 +2396,9 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
                     stale_node_grace: std::time::Duration::from_secs(
                         config.reporting_tree.stale_node_grace_secs,
                     ),
+                    report_interval: std::time::Duration::from_secs(
+                        config.reporting_tree.report_interval_secs,
+                    ),
                     drain_view: drain_view.clone(),
                     volume_transport: reliaburger::moves::serving::VolumeTransferPolicy::transport(
                         Some(&reliaburger::moves::serving::VolumeTransferPolicy {

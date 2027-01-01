@@ -1393,7 +1393,7 @@ mod tests {
         let text = render_status(&status);
         let second = text.lines().nth(1).unwrap();
         assert!(
-            second.contains("don't wipe node-2 until db#0 runs healthy elsewhere")
+            second.contains("don't wipe node-2 until you've checked db#0 has its data elsewhere")
                 && second.contains("set aside as /data.move-tombstone-m4-e1 on node-2")
                 && second.contains("if it's still there"),
             "{text}"

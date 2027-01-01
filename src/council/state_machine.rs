@@ -686,6 +686,7 @@ impl StateMachineInner {
             }
         }
         if let crate::moves::Applied::Activated { replica, target } = applied {
+            crate::cluster::drain::end_forced_stop(&mut self.state, &replica);
             let mut placements = self
                 .state
                 .scheduling
@@ -754,6 +755,7 @@ impl StateMachineInner {
             }
         };
         if let crate::standby::failover::FailoverApplied::Activated { replica, target } = applied {
+            crate::cluster::drain::end_forced_stop(&mut self.state, &replica);
             let mut placements = self
                 .state
                 .scheduling
@@ -793,6 +795,13 @@ impl StateMachineInner {
         self.state
             .scheduling
             .insert(decision.app_id.clone(), decision.placements.clone());
+        // Here, before any move can hand the replica a later epoch: that's
+        // what tells a fresh start from a move (#3453).
+        if let Some((home, epoch)) = crate::standby::node::placed(&self.state, &decision.app_id) {
+            self.state
+                .standbys
+                .note_placement(&decision.app_id, &home, epoch, &self.state.moves);
+        }
     }
 
     /// Apply a request. Returns a request-specific response for entries
@@ -3708,6 +3717,11 @@ impl StateMachineInner {
                     released_registry_writers,
                     released_node_fault,
                     released_endpoint_consumer,
+                    held_copies_lost: self.state.standbys.held_copies_on(node_id, |record| {
+                        let retired = &self.state.security_state.crl.retired_nodes;
+                        retired.contains_key(&record.home.0)
+                            && crate::standby::node::placed(&self.state, &record.app).is_none()
+                    }),
                 };
                 self.state
                     .security_state
@@ -4826,6 +4840,8 @@ pub struct CouncilStateMachine {
     gitops_triggers: Arc<tokio::sync::watch::Sender<(u64, u64)>>,
     api_tokens: Arc<tokio::sync::watch::Sender<Vec<crate::sesame::types::ApiToken>>>,
     acme: Arc<tokio::sync::watch::Sender<Arc<crate::wrapper::acme::AcmeState>>>,
+    /// How many requests that write app specs this replica has applied.
+    app_specs: Arc<tokio::sync::watch::Sender<u64>>,
     /// The durable snapshot store, open while any handle holds it; `None`
     /// for an in-memory state machine.
     snapshot_store: Option<SnapshotStoreHandle>,
@@ -4850,6 +4866,7 @@ impl CouncilStateMachine {
                 tokio::sync::watch::channel(inner.state.security_state.api_tokens.clone()).0,
             ),
             acme: Arc::new(tokio::sync::watch::channel(inner.state.acme.to_arc()).0),
+            app_specs: Arc::new(tokio::sync::watch::channel(0).0),
             inner: Arc::new(RwLock::new(inner)),
             snapshot_store: None,
             #[cfg(test)]
@@ -4895,6 +4912,13 @@ impl CouncilStateMachine {
         &self,
     ) -> tokio::sync::watch::Receiver<Arc<crate::wrapper::acme::AcmeState>> {
         self.acme.subscribe()
+    }
+
+    /// Watch for applied app specs: the number changes with each one. It's
+    /// a count, not a copy of the specs, because holding a copy would make
+    /// every later write copy them all.
+    pub fn app_spec_updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.app_specs.subscribe()
     }
 
     /// Hand receivers the applied ACME state when it's a different
@@ -5170,6 +5194,45 @@ impl CouncilStateMachine {
 // RaftStateMachine
 // ---------------------------------------------------------------------------
 
+/// Whether `request` is one an operator, GitOps or a controller writes app
+/// specs with, inside whatever fences it came in: the API and GitOps never
+/// write a bare `AppSpec`. One missing here costs only time: the leader
+/// takes its specs on its next tick. `JobApplyCommit` is left out on
+/// purpose, because most of them carry only jobs, which the loop doesn't
+/// place. Nothing the leader's own loop writes may be here, or the loop
+/// would wake itself.
+///
+/// Unlike [`fenced_spec_write`], which says what a revision fence may carry,
+/// this looks through every wrapper.
+fn writes_app_specs(request: &RaftRequest) -> bool {
+    match request {
+        RaftRequest::AppSpec { .. }
+        | RaftRequest::TestLeaseAppSpec { .. }
+        | RaftRequest::ProposalApply { .. }
+        | RaftRequest::ProposalUndo { .. } => true,
+        RaftRequest::PolicyFenced { change, .. }
+        | RaftRequest::LeaseFenced { change, .. }
+        | RaftRequest::RevisionFenced { change, .. }
+        | RaftRequest::GitOpsWrite { change, .. } => writes_app_specs(change),
+        _ => false,
+    }
+}
+
+/// Whether `response`, to a request that writes app specs, says it did. A
+/// list of the ways to succeed, because there are many ways not to: refused,
+/// or a policy, a lease or the spec itself moved on since it was checked.
+fn spec_write_landed(response: Option<&CouncilResponse>) -> bool {
+    use crate::proposal::ProposalOutcome;
+    match response {
+        None | Some(CouncilResponse::Ok | CouncilResponse::Applied { .. }) => true,
+        Some(CouncilResponse::Proposal(outcome)) => matches!(
+            outcome.as_ref(),
+            ProposalOutcome::Applied { .. } | ProposalOutcome::Undone { .. }
+        ),
+        _ => false,
+    }
+}
+
 impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
     type SnapshotBuilder = MemSnapshotBuilder;
 
@@ -5191,6 +5254,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
     {
         let mut guard = self.inner.write().await;
         let mut responses = Vec::new();
+        let mut app_specs = 0;
 
         for entry in entries {
             let log_id = entry.log_id;
@@ -5208,6 +5272,9 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
                 }
                 EntryPayload::Normal(request) => {
                     let response = guard.apply_request_at(&request, position);
+                    if writes_app_specs(&request) && spec_write_landed(response.as_ref()) {
+                        app_specs += 1;
+                    }
                     responses.push(response.unwrap_or(CouncilResponse::Applied {
                         log_index: log_id.index,
                     }));
@@ -5223,6 +5290,9 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
         self.publish_gitops_triggers(&guard.state);
         self.publish_api_tokens(&guard.state);
         self.publish_acme(&guard.state);
+        if app_specs > 0 {
+            self.app_specs.send_modify(|applied| *applied += app_specs);
+        }
         Ok(responses)
     }
 
@@ -11030,6 +11100,7 @@ mod tests {
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         assert!(is_refused(inner.apply_request(&cordon(
@@ -17292,6 +17363,679 @@ mod tests {
         }))
     }
 
+    /// `app`'s only replica placed on `node`.
+    fn place_db(inner: &mut StateMachineInner, app: &AppId, node: &str) {
+        inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: app.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new(node),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        }));
+    }
+
+    /// What a leader with `b`, `c` and `d` ready would do next for `app`'s
+    /// standby.
+    fn next_standby(
+        state: &DesiredState,
+        app: &AppId,
+        restored: bool,
+    ) -> Option<crate::standby::StandbyChange> {
+        next_standby_among(state, app, restored, &["b", "c", "d"])
+    }
+
+    /// [`next_standby`], with only the `ready` nodes.
+    fn next_standby_among(
+        state: &DesiredState,
+        app: &AppId,
+        restored: bool,
+        ready: &[&str],
+    ) -> Option<crate::standby::StandbyChange> {
+        use crate::standby::place;
+        let mut view = place::ClusterView::default();
+        for name in ready.iter().copied() {
+            view.candidates.insert(
+                NodeId::new(name),
+                place::Candidate {
+                    node: NodeId::new(name),
+                    labels: crate::meat::NodeLabels::Heard(Default::default()),
+                    ready: true,
+                    snapshots: Some(true),
+                    cordoned: false,
+                    fits: true,
+                },
+            );
+        }
+        let (home, epoch) = crate::standby::node::placed(state, app).unwrap();
+        place::next(
+            place::AppView {
+                app,
+                spec: state.apps.get(app),
+                home: Some((&home, 0, epoch)),
+                record: state.standbys.get(app),
+                restored,
+            },
+            &view,
+            1,
+        )
+    }
+
+    /// The received cut `g1-1` of `default/db`, on disk as a standby keeps
+    /// it.
+    fn received_cut(volumes: &std::path::Path) -> std::path::PathBuf {
+        let app_dir = volumes.join(".standby/default/db");
+        std::fs::create_dir_all(app_dir.join("data/g1-1")).unwrap();
+        let receipt = crate::standby::copy::HeldReceipt {
+            schema: 1,
+            name: "g1-1".into(),
+            generation: 1,
+            sequence: 1,
+            taken_at_unix_ms: 10,
+            epoch: 0,
+            home: "a".into(),
+            volumes: vec![],
+        };
+        let path = app_dir.join("g1-1.receipt.json");
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        path
+    }
+
+    /// What `b`'s Bun does with the cuts it received, from its start until
+    /// well past the grace: the pruning of every pass, and the sweep of
+    /// apps it has no order for.
+    fn b_sweeps(state: &DesiredState, volumes: &std::path::Path) {
+        use crate::standby::{copy::HeldCuts, node, worker};
+        let b = NodeId::new("b");
+        let (orders, standing) = (node::node_view(state, &b), node::standing(state, &b));
+        worker::prune_now("b", &orders, volumes, &Default::default());
+        let cuts = HeldCuts::new(volumes);
+        let mut since = Default::default();
+        let start = std::time::Instant::now();
+        for minutes in [0, 9, 11] {
+            let found: Vec<worker::SideApp> = cuts
+                .apps()
+                .unwrap()
+                .into_iter()
+                .map(|app| (worker::Side::Held, app))
+                .collect();
+            let keeps = |side, app: &_| worker::keeps(side, "b", app, &orders, &standing);
+            let now = start + std::time::Duration::from_secs(minutes * 60);
+            for (_, (namespace, app)) in worker::orphans_due(&found, keeps, &mut since, now) {
+                cuts.forget(&namespace, &app).unwrap();
+            }
+        }
+    }
+
+    /// #3453: an app started afresh after its home was written off keeps
+    /// the old volume's last copy through a cancelled move, a finished one,
+    /// a council restored from a snapshot and a restarted Bun, wherever it
+    /// started, the copy's own node included. Dropping `[standby]` ends it.
+    #[test]
+    fn a_fresh_start_keeps_the_old_copy_through_moves_and_restarts() {
+        use crate::moves::{MoveChange, MoveId, MovePhase::*};
+        for new_home in ["b", "c"] {
+            let volumes = tempfile::tempdir().unwrap();
+            let receipt = received_cut(volumes.path());
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            assert!(matches!(
+                inner.apply_request(&RaftRequest::DecommissionNode {
+                    node_id: "a".into(),
+                    retired_by: "operator".into(),
+                    reason: "gone".into(),
+                    retired_at_unix_ms: 20,
+                    membership_log_id: None,
+                }),
+                Some(CouncilResponse::NodeDecommissioned { .. })
+            ));
+            place_db(&mut inner, &db, new_home);
+            let holds = |state: &DesiredState, when: &str| {
+                let when = format!("{when}, started on {new_home}");
+                assert_eq!(next_standby(state, &db, false), None, "{when}");
+                assert_eq!(next_standby(state, &db, true), None, "{when}");
+                let record = state.standbys.get(&db).unwrap();
+                assert_eq!(record.new_volume_on, Some(NodeId::new(new_home)), "{when}");
+                assert_eq!(record.generation, 1, "{when}");
+                b_sweeps(state, volumes.path());
+                assert!(receipt.exists(), "b deleted the copy {when}");
+                assert!(matches!(
+                    crate::standby::failover::manual(state, &db, None),
+                    Err(crate::standby::failover::FailoverRefusal::StartedAfresh { .. })
+                ));
+            };
+            holds(&inner.state, "at first");
+
+            assert!(
+                inner
+                    .apply_request(&move_request(&db, 0, new_home, "d"))
+                    .is_none()
+            );
+            inner.apply_request(&RaftRequest::Move(Box::new(MoveChange::Cancel {
+                id: MoveId(1),
+                reason: "operator".into(),
+                at_unix_ms: 3,
+            })));
+            holds(&inner.state, "after a cancelled move");
+
+            assert!(
+                inner
+                    .apply_request(&move_request(&db, 0, new_home, "d"))
+                    .is_none()
+            );
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                assert!(inner.apply_request(&move_advance(2, 1, phase)).is_none());
+            }
+            assert_eq!(node_of(&inner, &db, 0), "d");
+            holds(&inner.state, "after a finished move");
+
+            let snapshot = serde_json::to_vec(&inner.state).unwrap();
+            let mut restored: DesiredState = serde_json::from_slice(&snapshot).unwrap();
+            restored.enter_recovery_epoch(7);
+            holds(&restored, "after a council recovery");
+
+            // A stop and a start place it again at the same epoch.
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            b_sweeps(&inner.state, volumes.path());
+            place_db(&mut inner, &db, "d");
+            holds(&inner.state, "after a stop");
+
+            standby_db(&mut inner, "d", false);
+            assert!(inner.state.standbys.get(&db).is_none());
+            b_sweeps(&inner.state, volumes.path());
+            assert!(!receipt.exists(), "released with [standby]");
+            standby_db(&mut inner, "d", true);
+            assert!(matches!(
+                next_standby(&inner.state, &db, false),
+                Some(crate::standby::StandbyChange::Assign { .. })
+            ));
+        }
+    }
+
+    /// Review of #3453: a move that was under way when the home's placement
+    /// went is cancelled after it, which hands the replica a later epoch
+    /// while it's placed nowhere. The volume went nowhere, so the app's next
+    /// start elsewhere is still a fresh one, and the copy stays held.
+    #[test]
+    fn a_home_retired_during_a_move_leaves_the_old_copy_held() {
+        start_afresh_after_an_unplaced_cancel(false, false);
+    }
+
+    /// #3473: the same once the council has forgotten the cancelled move,
+    /// under as many later ones as it keeps. It can't tell what became of
+    /// the volume then, so it keeps the copy.
+    #[test]
+    fn a_forgotten_cancelled_move_leaves_the_old_copy_held() {
+        start_afresh_after_an_unplaced_cancel(false, true);
+        start_afresh_after_an_unplaced_cancel(true, true);
+    }
+
+    /// As many moves of another app, begun and ended, as the council keeps:
+    /// it has forgotten every move that ended before them.
+    fn forget_earlier_moves(inner: &mut StateMachineInner) {
+        let web = placed_web(inner, web_spec("web:v1"), &["x"]);
+        for _ in 0..crate::moves::types::FINISHED_MOVES_KEPT {
+            assert!(
+                inner
+                    .apply_request(&move_request(&web, 0, "x", "d"))
+                    .is_none()
+            );
+            let id = *inner.state.moves.records.keys().last().unwrap();
+            inner.apply_request(&RaftRequest::Move(Box::new(
+                crate::moves::MoveChange::Cancel {
+                    id,
+                    reason: "operator".into(),
+                    at_unix_ms: 3,
+                },
+            )));
+        }
+    }
+
+    /// The same when the app was stopped during the move, and its home
+    /// retired after.
+    #[test]
+    fn a_stop_during_a_move_leaves_the_old_copy_held() {
+        start_afresh_after_an_unplaced_cancel(true, false);
+    }
+
+    fn start_afresh_after_an_unplaced_cancel(stopped: bool, forgotten: bool) {
+        use crate::moves::{MoveChange, MoveId, MovePhase::*};
+        let volumes = tempfile::tempdir().unwrap();
+        let receipt = received_cut(volumes.path());
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        // To the node the app later starts on, empty: the cancelled move
+        // carried nothing there either.
+        assert!(
+            inner
+                .apply_request(&move_request(&db, 0, "a", "c"))
+                .is_none()
+        );
+        for phase in [Prepared, SourceFenced] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        let cancel = RaftRequest::Move(Box::new(MoveChange::Cancel {
+            id: MoveId(1),
+            reason: "no longer placed on a".into(),
+            at_unix_ms: 3,
+        }));
+        let retire = RaftRequest::DecommissionNode {
+            node_id: "a".into(),
+            retired_by: "operator".into(),
+            reason: "gone".into(),
+            retired_at_unix_ms: 20,
+            membership_log_id: None,
+        };
+        if stopped {
+            inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            assert!(inner.apply_request(&cancel).is_none());
+        }
+        assert!(matches!(
+            inner.apply_request(&retire),
+            Some(CouncilResponse::NodeDecommissioned { .. })
+        ));
+        if !stopped {
+            assert!(inner.apply_request(&cancel).is_none());
+        }
+        if forgotten {
+            forget_earlier_moves(&mut inner);
+            assert!(!inner.state.moves.records.contains_key(&MoveId(1)));
+        }
+        if stopped {
+            standby_db(&mut inner, "c", true);
+        } else {
+            place_db(&mut inner, &db, "c");
+        }
+        assert_eq!(
+            crate::standby::node::placed(&inner.state, &db),
+            Some((NodeId::new("c"), 1))
+        );
+        let when = format!("stopped: {stopped}, forgotten: {forgotten}");
+        assert_eq!(next_standby(&inner.state, &db, false), None, "{when}");
+        let record = inner.state.standbys.get(&db).unwrap();
+        assert_eq!(record.new_volume_on, Some(NodeId::new("c")), "{when}");
+        b_sweeps(&inner.state, volumes.path());
+        assert!(receipt.exists(), "b deleted the copy, {when}");
+    }
+
+    /// An activated move carries the volume, so it never holds the record,
+    /// not even after one that was cancelled.
+    #[test]
+    fn an_activated_move_is_no_fresh_start() {
+        use crate::moves::{MoveChange, MoveId, MovePhase::*};
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        let to_d = move_request(&db, 0, "a", "d");
+        assert!(inner.apply_request(&to_d).is_none());
+        inner.apply_request(&RaftRequest::Move(Box::new(MoveChange::Cancel {
+            id: MoveId(1),
+            reason: "operator".into(),
+            at_unix_ms: 3,
+        })));
+        assert!(inner.apply_request(&to_d).is_none());
+        for phase in [Prepared, SourceFenced, StateReady, ActivationAuthorised] {
+            assert!(inner.apply_request(&move_advance(2, 1, phase)).is_none());
+        }
+        assert_eq!(node_of(&inner, &db, 0), "d");
+        assert!(!inner.state.standbys.get(&db).unwrap().held_back());
+        assert!(next_standby(&inner.state, &db, false).is_some());
+    }
+
+    /// #3473: a move's record isn't needed for long. The leader's next
+    /// standby pass writes the app's new home into the standby record, even
+    /// when no node can take the standby, so a later write of the same
+    /// placement is no fresh start once the move is forgotten.
+    #[test]
+    fn a_moved_app_isnt_held_once_its_move_is_forgotten() {
+        use crate::moves::{MoveId, MovePhase::*};
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        assert!(
+            inner
+                .apply_request(&move_request(&db, 0, "a", "b"))
+                .is_none()
+        );
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+            Completed,
+        ] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        // Only b is ready, and the app runs there.
+        let lost = next_standby_among(&inner.state, &db, false, &["b"]).unwrap();
+        assert!(
+            matches!(lost, crate::standby::StandbyChange::Lose { .. }),
+            "{lost:?}"
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Standby(Box::new(lost)))
+                .is_none()
+        );
+        forget_earlier_moves(&mut inner);
+        assert!(!inner.state.moves.records.contains_key(&MoveId(1)));
+        place_db(&mut inner, &db, "b");
+        let record = inner.state.standbys.get(&db).unwrap();
+        assert_eq!((&record.home, record.epoch), (&NodeId::new("b"), 1));
+        assert!(!record.held_back());
+    }
+
+    /// A move from before the standby copied the app's present volume says
+    /// nothing about a later fresh start, back on the node it went to either:
+    /// the copy is held.
+    #[test]
+    fn an_earlier_move_doesnt_hide_a_later_fresh_start() {
+        use crate::moves::MovePhase::*;
+        for (copied_on, starts_on) in [("d", "c"), ("c", "d")] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            assert!(
+                inner
+                    .apply_request(&move_request(&db, 0, "a", "d"))
+                    .is_none()
+            );
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+            }
+            place_db(&mut inner, &db, copied_on);
+            let assign = next_standby_among(&inner.state, &db, false, &["b", copied_on]).unwrap();
+            assert!(
+                inner
+                    .apply_request(&RaftRequest::Standby(Box::new(assign)))
+                    .is_none()
+            );
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!((&record.home, record.epoch), (&NodeId::new(copied_on), 1));
+            let mut cut = standby_cut(&db, record.generation, "b", 1);
+            if let RaftRequest::Standby(change) = &mut cut
+                && let crate::standby::StandbyChange::Cut { cut, .. } = change.as_mut()
+            {
+                cut.epoch = 1;
+            }
+            assert!(inner.apply_request(&cut).is_none());
+            place_db(&mut inner, &db, starts_on);
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!(record.new_volume_on, Some(NodeId::new(starts_on)));
+        }
+    }
+
+    /// #3473, a known choice: an app restored onto another node while it's
+    /// stopped keeps its old standby record, since no pass reads the home of
+    /// an app that isn't placed. If the council has forgotten the restore by
+    /// the time the app starts, it can't tell that start from a fresh one,
+    /// and holds the old copy: the app has no standby until its operator
+    /// drops `[standby]`. The other way round it might delete the last copy.
+    #[test]
+    fn a_stopped_apps_forgotten_restore_is_held_to_be_safe() {
+        use crate::moves::{MoveId, MovePhase::*};
+        for forgotten in [false, true] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            assert!(
+                inner
+                    .apply_request(&restore_request(&db, "a", "c", &["/data"]))
+                    .is_none()
+            );
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                let said = inner.apply_request(&move_advance(1, 0, phase));
+                assert!(said.is_none(), "{phase}: {said:?}");
+            }
+            if forgotten {
+                forget_earlier_moves(&mut inner);
+                assert!(!inner.state.moves.records.contains_key(&MoveId(1)));
+            }
+            standby_db(&mut inner, "c", true);
+            assert_eq!(node_of(&inner, &db, 0), "c");
+            assert_eq!(
+                inner.state.standbys.get(&db).unwrap().held_back(),
+                forgotten
+            );
+        }
+    }
+
+    /// Review of #3473: a move says the volume was carried only to the node
+    /// it was carried to. A stopped app is restored onto c, c is written off,
+    /// and the app starts on d with an empty volume: b's copy is held. So it
+    /// is when an earlier restore went to d, since the last one left it.
+    #[test]
+    fn a_start_off_the_node_a_restore_went_to_keeps_the_old_copy() {
+        use crate::moves::MovePhase::*;
+        for targets in [&["c"][..], &["d", "c"][..]] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            let mut from = "a";
+            for (index, to) in targets.iter().copied().enumerate() {
+                let said = inner.apply_request(&restore_request(&db, from, to, &["/data"]));
+                assert!(said.is_none(), "{from} to {to}: {said:?}");
+                let epoch = index as u64;
+                for phase in [
+                    Prepared,
+                    SourceFenced,
+                    StateReady,
+                    ActivationAuthorised,
+                    Active,
+                    SourceIndependent,
+                    Completed,
+                ] {
+                    let said = inner.apply_request(&move_advance(epoch + 1, epoch, phase));
+                    assert!(said.is_none(), "{from} to {to}, {phase}: {said:?}");
+                }
+                from = to;
+            }
+            assert!(matches!(
+                inner.apply_request(&RaftRequest::DecommissionNode {
+                    node_id: "c".into(),
+                    retired_by: "operator".into(),
+                    reason: "gone".into(),
+                    retired_at_unix_ms: 20,
+                    membership_log_id: None,
+                }),
+                Some(CouncilResponse::NodeDecommissioned { .. })
+            ));
+            standby_db(&mut inner, "d", true);
+            assert_eq!(
+                crate::standby::node::placed(&inner.state, &db),
+                Some((NodeId::new("d"), targets.len() as u64))
+            );
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!(
+                record.new_volume_on,
+                Some(NodeId::new("d")),
+                "restored onto {targets:?}"
+            );
+            assert_eq!(next_standby(&inner.state, &db, false), None);
+        }
+    }
+
+    /// The other side: an app moved twice before the leader rewrites its
+    /// standby record runs where the last move carried its volume.
+    #[test]
+    fn an_app_moved_twice_before_a_standby_pass_isnt_held() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        for (epoch, from, to) in [(0, "a", "c"), (1, "c", "d")] {
+            let said = inner.apply_request(&move_request(&db, 0, from, to));
+            assert!(said.is_none(), "{said:?}");
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                let said = inner.apply_request(&move_advance(epoch + 1, epoch, phase));
+                assert!(said.is_none(), "{from} to {to}, {phase}: {said:?}");
+            }
+            place_db(&mut inner, &db, to);
+            let record = inner.state.standbys.get(&db).unwrap();
+            assert_eq!((&record.home, record.epoch), (&NodeId::new("a"), 0));
+            assert!(!record.held_back(), "on {to}");
+        }
+    }
+
+    /// Review of #3453: the hold starts only when the app is placed again.
+    /// Until then, with its home retired, the standby's copy is the last
+    /// one all the same, so retiring that node too names the app.
+    #[test]
+    fn decommissioning_the_copys_node_names_an_app_still_waiting_for_a_node() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        for (node, lost) in [("a", vec![]), ("b", vec![db.clone()])] {
+            let response = inner.apply_request(&RaftRequest::DecommissionNode {
+                node_id: node.into(),
+                retired_by: "operator".into(),
+                reason: "gone".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            });
+            let Some(CouncilResponse::NodeDecommissioned { retirement }) = response else {
+                panic!("{response:?}");
+            };
+            assert_eq!(retirement.held_copies_lost, lost, "retiring {node}");
+        }
+    }
+
+    /// #3453: retiring the node that holds an old volume's last copy takes
+    /// the copy with it, and the answer, asked again too, names the app. A
+    /// standby's ordinary copy isn't the last of anything, so it's not
+    /// named.
+    #[test]
+    fn decommissioning_the_copys_node_names_the_app_that_lost_it() {
+        for held in [false, true] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            if held {
+                place_db(&mut inner, &db, "c");
+            }
+            let retire = |node: &str| RaftRequest::DecommissionNode {
+                node_id: node.into(),
+                retired_by: "operator".into(),
+                reason: "gone".into(),
+                retired_at_unix_ms: 20,
+                membership_log_id: None,
+            };
+            let lost = |response| match response {
+                Some(CouncilResponse::NodeDecommissioned { retirement }) => {
+                    retirement.held_copies_lost
+                }
+                other => panic!("{other:?}"),
+            };
+            assert!(lost(inner.apply_request(&retire("d"))).is_empty());
+            let expected = if held { vec![db.clone()] } else { vec![] };
+            for _ in 0..2 {
+                assert_eq!(lost(inner.apply_request(&retire("b"))), expected);
+            }
+            // The hold is the operator's to end, lost copy or not.
+            assert_eq!(inner.state.standbys.get(&db).unwrap().held_back(), held);
+        }
+    }
+
+    /// #3453: placed back on the node the copy was taken from, by the
+    /// scheduler or by a move, the app may still run on another volume than
+    /// the copied one (a wiped disk), so the copy stays held.
+    #[test]
+    fn an_app_back_on_its_old_home_keeps_the_old_copy() {
+        use crate::moves::MovePhase::*;
+        for by_move in [false, true] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            // Its labels stopped matching a, and then matched again.
+            place_db(&mut inner, &db, "c");
+            if by_move {
+                assert!(
+                    inner
+                        .apply_request(&move_request(&db, 0, "c", "a"))
+                        .is_none()
+                );
+                for phase in [Prepared, SourceFenced, StateReady, ActivationAuthorised] {
+                    assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+                }
+            } else {
+                place_db(&mut inner, &db, "a");
+            }
+            assert_eq!(node_of(&inner, &db, 0), "a");
+            assert_eq!(next_standby(&inner.state, &db, false), None);
+            assert!(
+                refusal(inner.apply_request(&standby_cut(&db, 1, "b", 2)))
+                    .contains("was started afresh on c")
+            );
+            let refused = crate::standby::failover::manual(&inner.state, &db, None).unwrap_err();
+            assert!(
+                refused.to_string().contains("was started afresh on c"),
+                "{refused}"
+            );
+        }
+    }
+
     /// Re-check of #3292, item 3: a failover's order outlives it, and its
     /// new home makes the cut live on every pass it hears of it. Deleting
     /// the app forgets its moves, failover included, so a new app of the
@@ -18097,6 +18841,260 @@ mod tests {
         assert!(inner.state.drains["n1"].move_volumes);
     }
 
+    /// `db` on n1, which a forced drain stops in place, and the scheduler's
+    /// pass after it, which drops the placement.
+    fn db_stopped_by_a_forced_drain(inner: &mut StateMachineInner) -> AppId {
+        let db = volume_app_on(inner, "n1");
+        inner.state.scheduling.clear();
+        place(inner, &db, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        assert_eq!(stopped_ordinals(inner, "n1"), [0]);
+        let dropped = SchedulingDecision {
+            app_id: db.clone(),
+            placements: Vec::new(),
+        };
+        inner.apply_request(&RaftRequest::SchedulingDecision(dropped));
+        db
+    }
+
+    /// Place replica 0 of `app` on `node`, as a scheduler's pass does.
+    fn place(inner: &mut StateMachineInner, app: &AppId, node: &str) {
+        let decision = SchedulingDecision {
+            app_id: app.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new(node),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        };
+        assert_eq!(
+            inner.apply_request(&RaftRequest::SchedulingDecision(decision)),
+            None
+        );
+    }
+
+    /// The ordinals `node`'s drain holds stopped.
+    fn stopped_ordinals(inner: &StateMachineInner, node: &str) -> Vec<u32> {
+        let record = &inner.state.drains[node];
+        record
+            .forced_stops
+            .iter()
+            .map(|stop| stop.ordinal)
+            .collect()
+    }
+
+    /// Where `app` runs once the scheduler has passed over the state.
+    fn nodes_after_a_pass(inner: &mut StateMachineInner, app: &AppId) -> Vec<String> {
+        let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
+        let nodes = ["n1", "n2"].map(NodeId::new);
+        for node in &nodes {
+            cache.set_node(crate::meat::cluster_state::SchedulerNodeState {
+                node_id: node.clone(),
+                allocatable: Resources::new(4000, 8 << 30, 0),
+                allocated: Resources::default(),
+                labels: std::collections::BTreeMap::new().into(),
+                ready: true,
+                cordoned: false,
+                capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
+                app_replicas: Default::default(),
+                uptime_secs: 86_400,
+                cached_images: Default::default(),
+            });
+        }
+        crate::meat::filter::apply_cordons(&mut cache, &inner.state.cordons);
+        let members = crate::cluster::orchestrate::PassMembers {
+            alive: nodes.into_iter().collect(),
+            ..Default::default()
+        };
+        let plan = crate::cluster::orchestrate::plan_pass(
+            &mut cache,
+            &inner.state,
+            &members,
+            &mut crate::meat::quota::QuotaLedger::default(),
+            false,
+        );
+        for decision in plan.decisions {
+            assert_eq!(
+                inner.apply_request(&RaftRequest::SchedulingDecision(decision)),
+                None
+            );
+        }
+        inner.state.scheduling[app]
+            .iter()
+            .map(|placement| placement.node_id.0.clone())
+            .collect()
+    }
+
+    /// Follow-up to #3367: a forced drain stopped the app on n1, and the
+    /// operator restores it onto n2 while that drain is still on. The stop
+    /// holds until the restore activates, so the app starts nowhere before;
+    /// then it's over, or the next pass would stop the restored replica.
+    #[test]
+    fn a_restore_of_a_force_stopped_app_runs_while_the_drain_is_on() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        assert_eq!(
+            inner.apply_request(&restore_request(&db, "n1", "n2", &["/data"])),
+            None
+        );
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+            assert_eq!(stopped_ordinals(&inner, "n1"), [0], "{phase}");
+            assert!(nodes_after_a_pass(&mut inner, &db).is_empty(), "{phase}");
+        }
+        let activate = move_advance(1, 0, ActivationAuthorised);
+        assert_eq!(inner.apply_request(&activate), None);
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+        assert!(stopped_ordinals(&inner, "n1").is_empty());
+        let owed =
+            crate::cluster::drain::force_stopped_on(&inner.state, &db, &inner.state.apps[&db]);
+        assert!(owed.is_empty(), "n1's copy is an old one now: {owed:?}");
+        for phase in [Active, SourceIndependent, Completed] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+        }
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+    }
+
+    /// While the drained node is alive, a restore needs the app stopped with
+    /// `relish stop` too. Activation leaves it stopped, and applying it
+    /// starts it on its new home, drain or no drain.
+    #[test]
+    fn a_force_stopped_app_restored_while_stopped_starts_while_the_drain_is_on() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        let stop = RaftRequest::AppStop { app_id: db.clone() };
+        assert_eq!(inner.apply_request(&stop), None);
+        inner.apply_request(&restore_request(&db, "n1", "n2", &["/data"]));
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+            Completed,
+        ] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+            assert!(nodes_after_a_pass(&mut inner, &db).is_empty(), "{phase}");
+        }
+        let apply = RaftRequest::AppSpec {
+            app_id: db.clone(),
+            spec: Box::new(inner.state.apps[&db].clone()),
+        };
+        assert_eq!(inner.apply_request(&apply), None);
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+    }
+
+    /// The other way a restore ends: cancelled before it activates, it has
+    /// taken the replica nowhere, so the drain still holds it stopped.
+    #[test]
+    fn a_cancelled_restore_leaves_a_force_stopped_app_stopped() {
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        inner.apply_request(&restore_request(&db, "n1", "n2", &["/data"]));
+        let cancel = crate::moves::MoveChange::Cancel {
+            id: crate::moves::MoveId(1),
+            reason: "test".into(),
+            at_unix_ms: 3,
+        };
+        assert_eq!(
+            inner.apply_request(&RaftRequest::Move(Box::new(cancel))),
+            None
+        );
+        assert_eq!(stopped_ordinals(&inner, "n1"), [0]);
+        assert!(nodes_after_a_pass(&mut inner, &db).is_empty());
+    }
+
+    /// Follow-up to #3367: a cold move requested between the forced drain
+    /// and the pass that drops the placement. After that pass there's no
+    /// placement left to move.
+    #[test]
+    fn a_cold_move_of_a_force_stopped_replica_runs_while_the_drain_is_on() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = db_stopped_by_a_forced_drain(&mut inner);
+        let reason = refusal(inner.apply_request(&move_request(&db, 0, "n1", "n2")));
+        assert!(reason.contains("nowhere"), "{reason}");
+
+        place(&mut inner, &db, "n1");
+        assert_eq!(inner.apply_request(&move_request(&db, 0, "n1", "n2")), None);
+        for phase in [Prepared, SourceFenced, StateReady] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+            assert_eq!(stopped_ordinals(&inner, "n1"), [0], "{phase}");
+        }
+        let activate = move_advance(1, 0, ActivationAuthorised);
+        assert_eq!(inner.apply_request(&activate), None);
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+        assert!(stopped_ordinals(&inner, "n1").is_empty());
+    }
+
+    /// Follow-up to #3367: the same for a failover, when the drained home
+    /// dies before the pass that drops its placement.
+    #[test]
+    fn a_failover_of_a_force_stopped_app_runs_while_the_drain_is_on() {
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "n1", true);
+        inner.apply_request(&standby_assign(&db, "n1", "n2"));
+        inner.apply_request(&standby_cut(&db, 1, "n2", 1));
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        assert_eq!(stopped_ordinals(&inner, "n1"), [0]);
+        let failover = crate::standby::failover::FailoverChange {
+            app: db.clone(),
+            ordinal: 0,
+            from: NodeId::new("n1"),
+            epoch: 0,
+            to: NodeId::new("n2"),
+            generation: 1,
+            cut: "g1-1".into(),
+            automatic: false,
+            requested_by: "alice".into(),
+            home_dead_for_ms: None,
+            home_heard_unix_ms: Some(15),
+            at_unix_ms: 30,
+        };
+        assert_eq!(
+            inner.apply_request(&RaftRequest::Failover(Box::new(failover))),
+            None
+        );
+        assert_eq!(nodes_after_a_pass(&mut inner, &db), ["n2"]);
+        assert!(stopped_ordinals(&inner, "n1").is_empty());
+    }
+
+    /// A move that's over says nothing about a later stop. `db` moved from
+    /// n1 to n2, came back to n1 with no move (n2 was decommissioned, say),
+    /// and then n1 was drained by force: its latest move still reads "left
+    /// n1", and the drain must hold it stopped all the same.
+    #[test]
+    fn a_forced_stop_after_an_old_move_off_the_node_holds() {
+        use crate::moves::MovePhase::*;
+        let mut inner = StateMachineInner::default();
+        let db = volume_app_on(&mut inner, "n1");
+        inner.apply_request(&move_request(&db, 0, "n1", "n2"));
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+            Completed,
+        ] {
+            assert_eq!(inner.apply_request(&move_advance(1, 0, phase)), None);
+        }
+        place(&mut inner, &db, "n1");
+        inner.apply_request(&drain_start("n1", "bob", 600, true));
+        inner.apply_request(&RaftRequest::Noop);
+        assert_eq!(stopped_ordinals(&inner, "n1"), [0]);
+        assert!(nodes_after_a_pass(&mut inner, &db).is_empty());
+        assert_eq!(
+            crate::cluster::drain::force_stopped_on(&inner.state, &db, &inner.state.apps[&db]),
+            ["n1"],
+            "its data is here, so it's owed a last snapshot"
+        );
+    }
+
     #[test]
     fn a_move_request_is_admitted_against_desired_state() {
         let mut inner = StateMachineInner::default();
@@ -18267,5 +19265,181 @@ mod tests {
         let json = serde_json::to_vec(&inner.state).unwrap();
         let back: DesiredState = serde_json::from_slice(&json).unwrap();
         assert_eq!(back.moves, inner.state.moves);
+    }
+
+    /// Applies requests one by one, and says which announced an app spec
+    /// to the leader's loop (#3374).
+    struct Announcements {
+        machine: CouncilStateMachine,
+        updates: tokio::sync::watch::Receiver<u64>,
+        index: u64,
+    }
+
+    impl Announcements {
+        fn new() -> Self {
+            let machine = CouncilStateMachine::new();
+            let updates = machine.app_spec_updates();
+            Self {
+                machine,
+                updates,
+                index: 0,
+            }
+        }
+
+        async fn apply(&mut self, request: RaftRequest) -> (bool, CouncilResponse) {
+            let before = *self.updates.borrow();
+            self.index += 1;
+            let mut responses = self
+                .machine
+                .apply([openraft::Entry {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), self.index),
+                    payload: EntryPayload::Normal(request),
+                }])
+                .await
+                .unwrap();
+            (*self.updates.borrow() != before, responses.remove(0))
+        }
+    }
+
+    fn web() -> AppId {
+        AppId::new("web", "default")
+    }
+
+    fn spec_write(image: &str) -> RaftRequest {
+        RaftRequest::AppSpec {
+            app_id: web(),
+            spec: web_spec(image),
+        }
+    }
+
+    fn policy_fenced(generation: u64, change: RaftRequest) -> RaftRequest {
+        RaftRequest::PolicyFenced {
+            generation,
+            change: Box::new(change),
+            declared: None,
+        }
+    }
+
+    fn lease_fenced(lease_generation: u64, change: RaftRequest) -> RaftRequest {
+        RaftRequest::LeaseFenced {
+            lease_generation,
+            change: Box::new(change),
+        }
+    }
+
+    /// What `relish apply`, `relish scale`, `relish set env` and GitOps
+    /// write: a spec inside one fence or several.
+    #[tokio::test]
+    async fn a_spec_announces_itself_through_every_fence_around_it() {
+        let git = |term| RaftRequest::GitOpsWrite {
+            term,
+            change: Box::new(spec_write("web:v1")),
+        };
+        for (what, request) in [
+            ("bare", spec_write("web:v1")),
+            ("policy", policy_fenced(0, spec_write("web:v1"))),
+            ("lease", lease_fenced(0, spec_write("web:v1"))),
+            (
+                "lease, policy",
+                lease_fenced(0, policy_fenced(0, spec_write("web:v1"))),
+            ),
+            ("gitops", git(1)),
+            ("policy, gitops", policy_fenced(0, git(1))),
+        ] {
+            let (announced, response) = Announcements::new().apply(request).await;
+            assert!(
+                matches!(response, CouncilResponse::Applied { .. }),
+                "{what}: {response:?}"
+            );
+            assert!(announced, "{what}");
+        }
+
+        // A revision fence needs a stored spec to be built from.
+        for nested in [false, true] {
+            let mut council = Announcements::new();
+            council.apply(spec_write("web:v1")).await;
+            let revision = council
+                .machine
+                .read_desired(|desired| {
+                    crate::proposal::revision::current_revision(desired, &web())
+                })
+                .await;
+            let change = if nested {
+                lease_fenced(0, policy_fenced(0, spec_write("web:v2")))
+            } else {
+                spec_write("web:v2")
+            };
+            let fenced = RaftRequest::RevisionFenced {
+                app_id: web(),
+                revision,
+                change: Box::new(change),
+            };
+            let (announced, response) = council.apply(fenced.clone()).await;
+            assert!(
+                matches!(response, CouncilResponse::Applied { .. }),
+                "{response:?}"
+            );
+            assert!(announced, "nested: {nested}");
+
+            // The same entry again: the revision has moved on.
+            let (announced, response) = council.apply(fenced).await;
+            assert!(
+                matches!(response, CouncilResponse::RevisionMoved),
+                "{response:?}"
+            );
+            assert!(!announced, "nested: {nested}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spec_write_that_changed_nothing_announces_nothing() {
+        let stale_term = RaftRequest::GitOpsWrite {
+            term: 7,
+            change: Box::new(spec_write("web:v1")),
+        };
+        for request in [
+            policy_fenced(3, spec_write("web:v1")),
+            lease_fenced(3, spec_write("web:v1")),
+            lease_fenced(0, policy_fenced(3, spec_write("web:v1"))),
+            stale_term.clone(),
+            policy_fenced(0, stale_term),
+        ] {
+            let (announced, response) = Announcements::new().apply(request).await;
+            assert!(
+                matches!(
+                    response,
+                    CouncilResponse::PolicyGenerationMoved { .. }
+                        | CouncilResponse::LeaseGenerationMoved { .. }
+                        | CouncilResponse::Refused { .. }
+                ),
+                "{response:?}"
+            );
+            assert!(!announced, "{response:?}");
+        }
+    }
+
+    /// The loop's own writes would wake it for ever, and a fence can carry
+    /// more than a spec.
+    #[tokio::test]
+    async fn a_write_without_a_spec_announces_nothing() {
+        let mut council = Announcements::new();
+        council.apply(spec_write("web:v1")).await;
+        for request in [
+            RaftRequest::Noop,
+            RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: Vec::new(),
+            },
+            // Most of these carry only jobs, so they wait for the tick.
+            RaftRequest::JobApplyCommit {
+                operation_id: "none".to_string(),
+                now_epoch_secs: 1,
+            },
+            lease_fenced(0, RaftRequest::AppStop { app_id: web() }),
+            lease_fenced(0, RaftRequest::AppDelete { app_id: web() }),
+        ] {
+            let (announced, response) = council.apply(request).await;
+            assert!(!announced, "{response:?}");
+        }
     }
 }

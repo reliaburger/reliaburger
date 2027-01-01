@@ -821,8 +821,20 @@ pub struct Compatibility {
 /// for that cut.
 /// `DesiredAppEvidence` gains an optional `force_stopped_on` (#3367), which
 /// a 0.4.2 reader of `GET /v1/diagnostics/apps` refuses.
+/// `DeploySpec` gains an optional `max_failed_probes` (#3375), in the specs
+/// the council stores and sends to nodes. It denies unknown fields, so a
+/// 0.4.2 node can't read a spec that sets it. `InstanceHealth` in
+/// `/v1/status` gains the optional `failing_seconds`, `failed_probes` and
+/// `max_failed_probes`.
 /// `DesiredAppEvidence` gains an optional `volume_home_unheard`, refused the
 /// same way, and `NodeStatus` an optional `labels_unheard` (#3454).
+/// `StandbyEvidence`, in `GET /v1/diagnostics/apps`, gains the optional
+/// `home_silent_secs`, `whole_copy` and `no_failover`, and its
+/// `copy_age_secs` stops when the app's node was last heard from (#3452).
+/// `StandbyRecord` gains `new_volume_on` (state), and `NodeRetirement`, in
+/// council state and in the answer to `POST /v1/nodes/decommission`,
+/// `held_copies_lost`. Both are required, so a 0.4.2 snapshot or retirement
+/// isn't read (#3453).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

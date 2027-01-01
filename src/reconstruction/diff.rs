@@ -173,6 +173,7 @@ mod tests {
             );
         }
         AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),

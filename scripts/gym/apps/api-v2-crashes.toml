@@ -1,11 +1,14 @@
 # api, version 2: it can't find its config file and exits five seconds after
-# every start, with one terse line. The crash loop noisy-neighbour hides
-# behind a loud, healthy neighbour.
+# every start, with one terse line. It serves its port until then, so its
+# deploy finishes. The crash loop noisy-neighbour hides behind a loud, healthy
+# neighbour.
 
 [app.api]
 script = """
 echo "api: starting"
+@TESTAPP@ --mode healthy --port @SECOND_PORT@ >/dev/null 2>&1 &
 sleep 5
+kill $!
 echo "api: config file /etc/api/api.toml not found" >&2
 exit 1
 """

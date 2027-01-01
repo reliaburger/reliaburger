@@ -296,6 +296,9 @@ pub struct DeployConfig {
     pub health_timeout: Duration,
     /// Automatically revert on health check failure.
     pub auto_rollback: bool,
+    /// Give up on a replacement after this many failed probes in a row;
+    /// `None` waits out the health wait.
+    pub max_failed_probes: Option<u32>,
 }
 
 impl Default for DeployConfig {
@@ -307,6 +310,7 @@ impl Default for DeployConfig {
             drain_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
             auto_rollback: true,
+            max_failed_probes: None,
         }
     }
 }
@@ -902,7 +906,10 @@ share of an app, and the leader decides which nodes may start a new version.
 again until it answers `Done`:
 
 1. `StartNew`: start a replacement, wait for its health check (up to
-   `health_timeout`) and publish it as a backend.
+   `health_timeout`, or until `max_failed_probes` in a row have failed, if
+   the app sets it) and publish it as a backend. The worker notes each probe
+   to the agent loop, so the replacement's status carries the check it's
+   failing (`RolloutCheck`, #3375).
 2. `RetireOld`: drain an old instance (up to `drain_timeout`) and stop it.
 
 `max_surge` caps how far above the target the total may go, which decides

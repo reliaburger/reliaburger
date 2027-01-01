@@ -773,11 +773,11 @@ promises more, each with its issue.
   knows, not at the next poll; `apply --wait` names a failing health check
   while it fails; `relish build` builds for the architectures the cluster has;
   and `relish apply --build --wait` gives one verdict. The loop is measured
-  first, and that sets the target. Alongside: the open bugs and flakes, the
+  before and after, and the release reports what it measured. Alongside: the open bugs and flakes, the
   failover address on the Wyses ([#2109](https://github.com/reliaburger/reliaburger/issues/2109)) and ACME renewal against Let's
-  Encrypt staging ([#2979](https://github.com/reliaburger/reliaburger/issues/2979)). Exit test: on a three-node quickstart, a
-  one-line change to a small app gets its verdict in under 1 s at the median
-  and 2 s at p95, unless the measurement changes the target.
+  Encrypt staging ([#2979](https://github.com/reliaburger/reliaburger/issues/2979)). The first
+  target, a verdict in under 1 s at the median and 2 s at p95, moved to a later
+  release (maintainer, 1 January 2027).
 - [ ] **0.4.4: "Changes that prove themselves"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/42),
   [plan](plans/2026-12-29-plan-after-0.4.2.md#044-changes-that-prove-themselves)).

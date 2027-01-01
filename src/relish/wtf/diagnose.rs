@@ -5,8 +5,8 @@ use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
     CouncilObservation, CpuThrottleObservation, DeployObservation, Evidence, FaultObservation,
     HealthObservation, LastSnapshotFailureObservation, LatencyObservation, LogObservation,
-    OrphanRefusalObservation, ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk,
-    WtfReport, WtfSummary, WtfUnknown,
+    MoveTombstoneObservation, OrphanRefusalObservation, ReplicaObservation, RestartObservation,
+    WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -25,6 +25,8 @@ use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
 use crate::mayo::load::{self, LoadMinute};
 use crate::os::rollout::RolloutHold;
 use crate::smoker::types::FaultType;
+use crate::standby::advice::{self, WayOut};
+use crate::standby::evidence::StandbyEvidence;
 
 /// Diagnose a cluster from an immutable evidence snapshot.
 ///
@@ -55,6 +57,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_export_holds(inputs, &mut report);
         check_image_collection(inputs, &mut report);
         check_orphan_volumes(inputs, &mut report);
+        check_move_tombstones(inputs, &mut report);
         check_move_fence(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
@@ -209,6 +212,12 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
         "cluster",
         report,
     );
+    record_unknown(
+        "move_tombstones",
+        &evidence.move_tombstones,
+        "cluster",
+        report,
+    );
     record_unknown("move_fence", &evidence.move_fence, "cluster", report);
     record_unknown(
         "archiving_nodes",
@@ -296,10 +305,7 @@ fn check_nodes(inputs: &WtfInputs, report: &mut WtfReport) {
                 id: "node-dead".to_string(),
                 title: format!("node {} is {}", node.node_id, node.membership_state),
                 details: vec!["Mustard membership does not consider this node alive".to_string()],
-                suggestion: format!(
-                    "node {} is {}; if it is gone for good, retire it with `relish decommission-node {} --workloads-stopped --reason <why>`; if not, check the host",
-                    node.node_id, node.membership_state, node.node_id
-                ),
+                suggestion: dead_node_suggestion(inputs, node),
                 correlated_events: Vec::new(),
                 affected_resource: format!("node.{}", node.node_id),
                 cause: None,
@@ -313,6 +319,80 @@ fn check_nodes(inputs: &WtfInputs, report: &mut WtfReport) {
             description: format!("all {} nodes alive and answering", nodes.len()),
         });
     }
+}
+
+/// How many apps' failovers a dead node's suggestion spells out.
+const WAYS_OUT_LISTED: usize = 3;
+
+/// What to do about a dead node: first fail over the apps whose standbys
+/// hold a copy of the volume it has, and only then write it off.
+fn dead_node_suggestion(inputs: &WtfInputs, node: &super::model::NodeObservation) -> String {
+    let id = node.node_id.as_str();
+    let retire = advice::retire_command(id);
+    let protected: Vec<(WayOut, Option<&str>)> = inputs
+        .applications
+        .replicas
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+        .filter(|app| {
+            app.desired_replicas > 0
+                && (app.placed.contains_key(id) || app.volume_home_away.as_deref() == Some(id))
+        })
+        .filter_map(|app| {
+            let standby = app.standby.as_ref()?;
+            let holder = standby.whole_copy.as_ref().map(|copy| copy.node.as_str());
+            Some((way_out(standby, app, id), holder))
+        })
+        .collect();
+    let gone = format!("node {id} is {}", node.membership_state);
+    if protected.is_empty() {
+        return format!(
+            "{gone}; if it is gone for good, retire it with {retire}; if not, check the host"
+        );
+    }
+    let mut first: Vec<String> = protected
+        .iter()
+        .take(WAYS_OUT_LISTED)
+        .map(|(way, _)| way.words().to_string())
+        .collect();
+    let more = protected.len().saturating_sub(WAYS_OUT_LISTED);
+    if more > 0 {
+        let apps = if more == 1 { "app" } else { "apps" };
+        first.push(format!(
+            "{more} more {apps} with a standby, each with its own finding"
+        ));
+    }
+    let holders: Vec<&str> = protected.iter().filter_map(|(_, holder)| *holder).collect();
+    let cost = advice::after_retiring(&holders)
+        .map(|cost| format!(" (if you do that first, {cost})"))
+        .unwrap_or_default();
+    // Nothing to wait for when no app can be failed over.
+    let after = if protected
+        .iter()
+        .any(|(way, _)| !matches!(way, WayOut::None(_)))
+    {
+        "after that, "
+    } else {
+        ""
+    };
+    format!(
+        "{gone}; {}; {after}if {id} is gone for good, retire it with {retire}{cost}; if not, \
+         check the host",
+        first.join("; ")
+    )
+}
+
+/// [`advice::way_out`] for `app`, whose node `home` is gone.
+fn way_out(standby: &StandbyEvidence, app: &ReplicaObservation, home: &str) -> WayOut {
+    advice::way_out(standby, &app.app, &app.namespace, home)
+}
+
+/// [`advice::after_retiring`] for one app's standby.
+fn cost_of_retiring(standby: &StandbyEvidence) -> Option<String> {
+    let copy = standby.whole_copy.as_ref()?;
+    advice::after_retiring(&[&copy.node])
 }
 
 /// How many hex digits of a binary's SHA-256 a report line shows.
@@ -1194,6 +1274,26 @@ fn replicas_unknown_finding(
         details.push(format!("the scheduler can't move it elsewhere: {reason}"));
     }
     let nodes: Vec<&str> = unseen.iter().map(|u| u.node.as_str()).collect();
+    let look = format!(
+        "look at {} and the network to it, not at the app: the replica may still be running \
+         there; `relish nodes --unhealthy` shows the node",
+        nodes.join(" and ")
+    );
+    let retire = advice::retire_command("<node>");
+    let suggestion = match (&app.standby, nodes.as_slice()) {
+        // An app with a standby runs one replica, so there's one node.
+        (Some(standby), [home]) => {
+            let cost = cost_of_retiring(standby)
+                .map(|cost| format!("; {cost}"))
+                .unwrap_or_default();
+            format!(
+                "{look}; if it stays away, {}; only then, if it's gone for good, {retire} \
+                 retires it{cost}",
+                way_out(standby, app, home).words()
+            )
+        }
+        _ => format!("{look}, and if it's gone for good, {retire} retires it"),
+    };
     WtfFinding {
         id: "replicas-unknown".to_string(),
         title: format!(
@@ -1201,12 +1301,7 @@ fn replicas_unknown_finding(
             crate::bun::summary::describe_unseen(&app.app, &app.namespace, unseen)
         ),
         details,
-        suggestion: format!(
-            "look at {} and the network to it, not at the app: the replica may still be \
-             running there; `relish nodes --unhealthy` shows the node, and if it's gone for \
-             good, `relish decommission-node <node> --workloads-stopped --reason <why>` retires it",
-            nodes.join(" and ")
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         // `causes::relate_to_dead_nodes` names the node as the cause.
@@ -1477,6 +1572,11 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
             }
             details.push(line);
         }
+        details.extend(
+            app.exited
+                .iter()
+                .map(|exit| format!("{} on {} {}", exit.instance, exit.node, exit.reason)),
+        );
         let placed: u32 = app.placed.values().sum();
         if placed < app.desired_replicas {
             let unplaced = app.desired_replicas - placed;
@@ -1843,6 +1943,24 @@ fn rollout_waiting_finding(
             strands: Vec::new(),
         };
     }
+    let back = format!("bring {node} back (start bun, or the machine) and the rollout carries on");
+    let retire = advice::retire_command(node);
+    let suggestion = match &app.standby {
+        Some(standby) => {
+            let cost = cost_of_retiring(standby)
+                .map(|cost| format!("; {cost}"))
+                .unwrap_or_default();
+            format!(
+                "{back}; if it stays away, {}; only then, if {node} is gone for good, {retire} \
+                 retires it and the step ends{cost}",
+                way_out(standby, app, node).words()
+            )
+        }
+        None => format!(
+            "{back}; if {node} is gone for good, {retire} retires it, its replicas move and the \
+             step ends"
+        ),
+    };
     WtfFinding {
         id: "rollout-waiting".to_string(),
         title: format!(
@@ -1856,11 +1974,7 @@ fn rollout_waiting_finding(
             crate::relish::commands::rfc3339(wait.granted_at_unix_ms / 1000)
                 .unwrap_or_else(|| "earlier".to_string())
         )],
-        suggestion: format!(
-            "bring {node} back (start bun, or the machine) and the rollout carries on; if \
-             {node} is gone for good, `relish decommission-node {node} --workloads-stopped \
-             --reason <why>` retires it, its replicas move and the step ends"
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
@@ -1912,8 +2026,39 @@ fn volume_held_finding(app: &ReplicaObservation) -> WtfFinding {
 
 /// #423: a managed-volume app whose home node is out of the cluster waits
 /// for it. That's an outage until someone brings the node back or writes
-/// its data off, so it's critical, and it says which of the two to do.
+/// its data off, so it's critical, and it says which of the two to do. An
+/// app whose standby holds a usable copy has a better way out than either.
 fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) -> WtfFinding {
+    let retire = advice::retire_command(home);
+    let back = format!(
+        "bring {home} back (start bun, or the machine) and the app starts there with its data"
+    );
+    let empty = format!(
+        "if {home} is gone for good, {retire} writes its volume off and lets the app start on \
+         another node with an empty volume"
+    );
+    let way = app
+        .standby
+        .as_ref()
+        .map(|standby| (way_out(standby, app, home), cost_of_retiring(standby)));
+    let suggestion = match way {
+        None => format!("{back}; {empty}"),
+        Some((WayOut::None(why), None)) => format!("{why}; {back}; {empty}"),
+        Some((WayOut::None(why), Some(cost))) => {
+            format!(
+                "{why}; {back}; if {home} is gone for good, {retire} writes its volume off: {cost}"
+            )
+        }
+        // The leader is about to act: nothing to choose between.
+        Some((WayOut::ByItself(wait), _)) => {
+            format!("{wait}; don't write {home} off before it has, or the app starts empty")
+        }
+        Some((WayOut::ByHand(failover), cost)) => format!(
+            "{failover}; or {back}; only if you want neither, {retire} writes {home}'s volume \
+             off{}",
+            cost.map(|cost| format!(": {cost}")).unwrap_or_default()
+        ),
+    };
     WtfFinding {
         id: "volume-home-away".to_string(),
         title: format!(
@@ -1924,12 +2069,7 @@ fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) 
             "{home} is out of the cluster; the scheduler won't start the app on another \
              node, where its volume would be empty"
         )],
-        suggestion: format!(
-            "bring {home} back (start bun, or the machine) and the app starts there with its \
-             data; if {home} is gone for good, `relish decommission-node {home} \
-             --workloads-stopped --reason <why>` writes its volume off and lets the app start \
-             on another node with an empty volume"
-        ),
+        suggestion,
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
@@ -2500,6 +2640,141 @@ fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
     }
 }
 
+/// A tombstone whose move didn't complete stays on its node until someone
+/// removes it, and it may be the replica's last good copy (#3189).
+///
+/// A draining node's drain already names a released move's tombstone
+/// (`drain-move-released`) and a move that needs recovery
+/// (`drain-move-unfinished`), in the words `relish drain status` uses, so
+/// the drain's finding stands for those and this one stays quiet.
+fn check_move_tombstones(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(tombstones) = inputs.cluster.move_tombstones.value() else {
+        return;
+    };
+    let drains: Vec<(&str, &DrainStatus)> = inputs
+        .cluster
+        .cordons
+        .value()
+        .into_iter()
+        .flatten()
+        .filter_map(|cordon| Some((cordon.node_id.as_str(), cordon.drain.as_ref()?)))
+        .collect();
+    for tombstone in tombstones {
+        let id = tombstone.move_id;
+        let drain_names_it = drains.iter().any(|(node, drain)| {
+            *node == tombstone.node_id
+                && (drain.released.iter().any(|released| released.move_id == id)
+                    || cold_moves_unfinished(drain).any(|cold| cold.move_id == Some(id)))
+        });
+        if drain_names_it {
+            continue;
+        }
+        report.warnings.push(move_tombstone_kept_finding(tombstone));
+    }
+}
+
+/// `move-tombstone-kept`: the words for one tombstone whose move was
+/// released or needs recovery. The removal comes last, and only for once
+/// someone has checked the replica has its data. Its health isn't the
+/// test: a replica runs healthy on an empty volume (after `relish volumes
+/// delete` on its node, or when its target was retired), and the tombstone
+/// would then be the only copy. Nothing here can read a volume's data, so
+/// the person must look.
+fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFinding {
+    use crate::moves::MoveMode;
+    let MoveTombstoneObservation {
+        node_id: node,
+        namespace,
+        app,
+        ordinal,
+        path,
+        move_id: id,
+        target,
+        ..
+    } = tombstone;
+    let size = crate::units::format_bytes(tombstone.disk_bytes);
+    let needs_recovery = tombstone.phase == crate::moves::MovePhase::RecoveryRequired;
+    let (ended, way_on) = if needs_recovery {
+        (
+            "needs recovery",
+            format!(
+                "`relish move status {id}` shows why it stopped; {target} keeps the replica \
+                 and keeps trying it, and `relish move resolve {id}` releases it to ordinary \
+                 scheduling. A replica can run healthy on an empty volume, so don't go by \
+                 its health"
+            ),
+        )
+    } else {
+        (
+            "was released",
+            format!(
+                "`relish move status {id}` shows why it was released. A replica can run \
+                 healthy on an empty volume, so don't go by `relish status`"
+            ),
+        )
+    };
+    let did = match tombstone.mode {
+        MoveMode::Cold => format!("moved {namespace}/{app} replica {ordinal} to {target}"),
+        MoveMode::Failover => {
+            format!("failed {namespace}/{app} replica {ordinal} over to {target}")
+        }
+        MoveMode::Restore => {
+            format!("restored {namespace}/{app} replica {ordinal} onto {target} from an archive")
+        }
+    };
+    let mut details = vec![format!(
+        "move {id} set it aside on {node} when it {did}, and {}, so {node} keeps it until you \
+         remove it",
+        if needs_recovery {
+            "needs recovery"
+        } else {
+            "was released before it completed"
+        }
+    )];
+    if let Some(reason) = &tombstone.reason {
+        details.push(format!("why: {reason}"));
+    }
+    // A cold move carried the data itself. A failover started the replica
+    // from its standby's last cut and a restore from an archive, so the
+    // old copy may hold writes the new one never had.
+    let newer_writes = match tombstone.mode {
+        MoveMode::Cold => None,
+        MoveMode::Failover => Some("the failover lost"),
+        MoveMode::Restore => Some("newer than the archive"),
+    };
+    let lost_writes = match newer_writes {
+        Some(writes) => {
+            details.push(format!(
+                "it may hold writes {writes}: copy out what you need before you remove it"
+            ));
+            format!(" and you've copied out any writes {writes}")
+        }
+        None => String::new(),
+    };
+    details.push(format!(
+        "it holds {} bytes on {node}, which nothing frees until it's removed",
+        tombstone.disk_bytes
+    ));
+    WtfFinding {
+        id: "move-tombstone-kept".to_string(),
+        title: format!(
+            "volume {path} of {namespace}/{app} on node {node} may be the last good copy of \
+             replica {ordinal}: move {id} {ended} ({size})"
+        ),
+        details,
+        suggestion: format!(
+            "{way_on}: keep {node}'s disk as it is until you've checked the replica has its \
+             data{lost_writes}. After that, if nothing needs the old copy, remove it with \
+             `relish volumes delete {app} {path} -n {namespace} --node {node}`, which can't \
+             be undone"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
+    }
+}
+
 /// A node whose move fence keeps its placement reconciler from acting
 /// (#3099 review F1). An unreadable fence stops the node acting on any
 /// placement until the file reads, so that's critical. Answers naming a
@@ -2669,12 +2944,21 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     "app {}/{} isn't running, and the leader won't fail it over by itself",
                     app.app, app.namespace
                 ),
-                vec![why.clone()],
-                format!(
-                    "once you know its node is powered off (not paused or cut off), `relish \
-                     volumes failover {} -n {} --yes` starts it on its standby's copy",
-                    app.app, app.namespace
-                ),
+                std::iter::once(why)
+                    .chain(standby.no_failover.iter().filter(|refused| *refused != why))
+                    .cloned()
+                    .collect(),
+                match &standby.no_failover {
+                    Some(_) => "a failover by hand is refused too until that's put right; if \
+                                the app's node comes back, the app starts there with its data"
+                        .to_string(),
+                    None => format!(
+                        "once you know its node is powered off (not paused or cut off), \
+                         `relish volumes failover {} -n {} --yes` starts it on its standby's \
+                         copy",
+                        app.app, app.namespace
+                    ),
+                },
             ));
         }
         if let Some(moved) = &standby.new_volume {
@@ -2703,9 +2987,23 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     format!(
                         "{} lost its volume (a replaced disk, a wiped volumes directory, a \
                          reinstall); the copy on {holder} is kept, and nothing copies the new \
-                         volume, until you drop `[standby]` from the app (which deletes the \
-                         copy) and apply it again",
-                        moved.now_on
+                         volume; {}",
+                        moved.now_on,
+                        advice::start_over(holder)
+                    ),
+                ),
+                None if moved.back_home() => (
+                    format!(
+                        "app {}/{} runs on {} again, where its standby's copy was taken, and \
+                         nothing has copied its volume since",
+                        app.app, app.namespace, moved.now_on
+                    ),
+                    format!(
+                        "the app was started afresh on another node before it came back, so its \
+                         standby keeps the copy on {holder} until you decide. {}. To give it \
+                         one, {}",
+                        advice::NO_STANDBY_MEANWHILE,
+                        advice::start_over(holder)
                     ),
                 ),
                 None => (
@@ -2715,10 +3013,11 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                         app.app, app.namespace, moved.now_on, moved.old_home
                     ),
                     format!(
-                        "the app was started afresh after {} was written off; the copy on \
-                         {holder} is kept until you drop `[standby]` from the app (which \
-                         deletes it) and apply it again to protect the new volume",
-                        moved.old_home
+                        "the app was started afresh after {} was written off. {}. To give it \
+                         one, {}",
+                        moved.old_home,
+                        advice::NO_STANDBY_MEANWHILE,
+                        advice::start_over(holder)
                     ),
                 ),
             };
@@ -2729,22 +3028,27 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
         }
         match standby.state {
             crate::standby::StandbyState::Stale => {
-                let age = standby
+                let old = standby
                     .copy_age_secs
                     .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                // A node that's already gone wrote nothing since its last
+                // word: the age and the sum stop there, as the leader's do.
+                let (age, when, silence) = match standby.home_silent_secs {
+                    None => (format!("is {old} old"), "if its node died now", ""),
+                    Some(_) => (
+                        format!("was {old} old when its node was last heard from"),
+                        "on a failover",
+                        " before the app's node did",
+                    ),
+                };
                 let shown = |ms: u64| crate::standby::evidence::short_duration(ms / 1000);
                 let usable = shown(crate::standby::spec::oldest_usable_copy_ms(
                     standby.max_loss_secs.saturating_mul(1000),
                 ));
-                let lost = standby.copy_age_secs.map_or_else(
-                    || "?".to_string(),
-                    |secs| {
-                        shown(crate::standby::failover::loss_bound_ms(
-                            0,
-                            secs.saturating_mul(1000),
-                        ))
-                    },
-                );
+                let lost = standby
+                    .whole_copy
+                    .as_ref()
+                    .map_or_else(|| "?".to_string(), |copy| shown(copy.may_lose_secs * 1000));
                 let verdict = if standby.too_old() {
                     format!("too old to fail over by itself (over {usable})")
                 } else {
@@ -2753,20 +3057,18 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                 report.warnings.push(warn(
                     "standby-stale",
                     format!(
-                        "app {}/{}'s standby copy is {age} old, {verdict}, with a max_loss of \
-                         {window}",
+                        "app {}/{}'s standby copy {age}, {verdict}, with a max_loss of {window}",
                         app.app, app.namespace
                     ),
                     vec![format!(
-                        "if its node died now, the app would lose up to {lost} of writes (the \
-                         copy's age, and the minute a cut-off node may write on under its \
-                         lease); {}",
+                        "{when}, the app would lose up to {lost} of writes (the copy's age, and \
+                         the minute a cut-off node may write on under its lease); {}",
                         standby.describe()
                     )],
                     format!(
                         "check that {} is up and reachable from the app's node; `relish \
                          timeline {}` and its node's log (`relish logs` on it, lines starting \
-                         `standby:`) say why the copies stopped",
+                         `standby:`) say why the copies stopped{silence}",
                         standby.node.as_deref().unwrap_or("the standby node"),
                         app.app
                     ),
@@ -4817,7 +5119,9 @@ fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) 
         .collect();
     // The status names where each copy was set aside from the move's
     // record; nothing has looked for it on the node, so neither sentence
-    // says it's there.
+    // says it's there. Nor has anything read the replica's data, and a
+    // replica runs healthy on an empty volume, so the test is the data,
+    // which the person must check (#3189 review).
     let (shows, was, replica, copy) = match drain.released.len() {
         1 => (
             "shows",
@@ -4842,9 +5146,10 @@ fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) 
         details: drain_details(cordon, drain),
         suggestion: format!(
             "a released move doesn't hold the drain, and its replica is scheduled like any \
-             other again: {} {shows} why {was} released, `relish status` whether {replica} \
-             runs healthy, and `relish volumes` whether {copy} still on {node}. Until \
-             {replica} runs healthy elsewhere, keep {node}'s disk as it is",
+             other again: {} {shows} why {was} released, and `relish volumes` whether {copy} \
+             still on {node}. A replica can run healthy on an empty volume, so don't go by \
+             `relish status`: keep {node}'s disk as it is until you've checked {replica} has \
+             its data elsewhere",
             moves.join(", ")
         ),
         correlated_events: Vec::new(),
@@ -5316,9 +5621,9 @@ pub(super) mod tests {
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
         ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
         ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
-        MoveFenceObservation, NodeGitOpsDifference, NodeIsolation, NodeObservation,
-        OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation,
-        RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+        MoveFenceObservation, MoveTombstoneObservation, NodeGitOpsDifference, NodeIsolation,
+        NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation,
+        ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -5362,6 +5667,7 @@ pub(super) mod tests {
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
+                move_tombstones: available(Vec::new()),
                 move_fence: available(Vec::new()),
                 archiving_nodes: available(vec!["node-1".to_string()]),
                 certificates: available(vec![CertificateObservation {
@@ -5445,6 +5751,7 @@ pub(super) mod tests {
                     crashing_sidecars: Vec::new(),
                     health: Vec::new(),
                     never_ready: Vec::new(),
+                    exited: Vec::new(),
                     launch_failures: Vec::new(),
                     cpu_autoscale: None,
                     standby: None,
@@ -5480,6 +5787,7 @@ pub(super) mod tests {
                 export_holds: gone(),
                 image_collection: gone(),
                 orphan_volumes: gone(),
+                move_tombstones: gone(),
                 move_fence: gone(),
                 archiving_nodes: gone(),
                 certificates: gone(),
@@ -5754,6 +6062,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: Some(crate::bun::diagnostics::CpuAutoscaleEvidence { replicas, max }),
             standby: None,
@@ -8423,6 +8732,7 @@ pub(super) mod tests {
             refused_sidecars: Vec::new(),
             down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             health,
             never_ready,
@@ -8459,7 +8769,250 @@ pub(super) mod tests {
             new_volume: None,
             withheld: None,
             failover_stuck: None,
+            home_silent_secs: None,
+            whole_copy: age.map(|secs| crate::standby::evidence::WholeCopy {
+                node: "node-2".to_string(),
+                may_lose_secs: secs + 60,
+            }),
+            no_failover: None,
         }
+    }
+
+    /// `db` on node-3, which is dead, and two nodes that are up, node-2 its
+    /// standby. Everything of the app's that could advise retiring node-3
+    /// does: it waits for its volume and holds a rollout up.
+    fn a_dead_home(standby: Option<crate::standby::evidence::StandbyEvidence>) -> WtfInputs {
+        let mut inputs = db_with(|db| {
+            db.placed = BTreeMap::from([("node-3".to_string(), 1)]);
+            db.running = BTreeMap::new();
+            db.unanswered = vec!["node-3".to_string()];
+            db.volume_home_away = Some("node-3".to_string());
+            db.rollout_waiting_on = vec![crate::cluster::rollout::RolloutWait {
+                node: "node-3".to_string(),
+                rollout: 3,
+                granted_at_unix_ms: 1_000,
+                reason: Default::default(),
+                os_rollout: None,
+            }];
+            db.standby = standby;
+        });
+        inputs.cluster.nodes = inputs_with_an_app_on_a_dead_node(None).cluster.nodes;
+        inputs
+    }
+
+    /// Every finding's suggestion, by id.
+    fn suggestions(report: &WtfReport) -> BTreeMap<&str, &str> {
+        report
+            .critical
+            .iter()
+            .chain(&report.warnings)
+            .map(|finding| (finding.id.as_str(), finding.suggestion.as_str()))
+            .collect()
+    }
+
+    const FAILOVER: &str = "`relish volumes failover db -n default --yes`";
+    const RETIRE: &str = "`relish decommission-node node-3 --workloads-stopped --reason <why>`";
+    /// The findings that advise retiring a dead node.
+    const ON_A_DEAD_HOME: [&str; 3] = ["volume-home-away", "node-dead", "rollout-waiting"];
+
+    /// Dropping `[standby]` silences the warning and deletes the last copy.
+    fn assert_files_out_before_standby_dropped(suggestion: &str) {
+        let copy_out = suggestion.find("first copy the old volume's files out");
+        let drop = suggestion.find("drop `[standby]`").expect(suggestion);
+        assert!(copy_out.expect(suggestion) < drop, "{suggestion}");
+    }
+
+    fn assert_says_what_retiring_costs(suggestion: &str) {
+        for part in [
+            "starts empty",
+            "without a standby",
+            "by hand, with root on node-2",
+            "until you drop `[standby]`",
+        ] {
+            assert!(suggestion.contains(part), "no {part:?}: {suggestion}");
+        }
+        assert!(!suggestion.contains("a move"), "{suggestion}");
+    }
+
+    /// An app whose node died while its standby holds a good copy the
+    /// leader won't use by itself was told, in four findings, to retire the
+    /// node, which starts it empty. Each names the failover first, and then
+    /// what retiring the node costs.
+    #[test]
+    fn a_dead_home_with_a_good_copy_is_failed_over_before_it_is_retired() {
+        // What the leader said of a copy 2m 38s old at its node's last
+        // word, minutes later (a power cut, `max_loss = "3m"`).
+        let mut evidence = standby(crate::standby::StandbyState::Stale, Some(158));
+        evidence.max_loss_secs = 180;
+        evidence.home_silent_secs = Some(198);
+        evidence.withheld = Some(
+            "its copy was 2m 38s old when its node was last heard from (or this leader took \
+             over), and the node may have gone on writing for 1m more under its writer lease: up \
+             to 3m 39s of writes, past its max_loss of 3m"
+                .to_string(),
+        );
+        evidence.whole_copy.as_mut().unwrap().may_lose_secs = 219;
+        let mut inputs = a_dead_home(Some(evidence));
+        let report = diagnose(&inputs);
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            let suggestion = advice[id];
+            let failover = suggestion.find(FAILOVER).expect(suggestion);
+            let retire = suggestion.find(RETIRE).expect(suggestion);
+            assert!(failover < retire, "{id}: {suggestion}");
+            assert!(suggestion.contains("lose up to 3m 39s"), "{suggestion}");
+            assert_says_what_retiring_costs(suggestion);
+        }
+        assert!(advice["failover-withheld"].contains(FAILOVER));
+        // One age and one sum, in every finding.
+        let stale = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-stale")
+            .unwrap();
+        let text = format!("{} {}", stale.title, stale.details[0]);
+        assert!(
+            text.contains("2m 38s old when its node was last heard from"),
+            "{text}"
+        );
+        assert!(text.contains("up to 3m 39s of writes"), "{text}");
+        assert!(!text.contains("if its node died now"), "{text}");
+
+        // A node gossip only suspects: the app's replica may still run.
+        let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+        db.volume_home_away = None;
+        inputs.applications.replicas = available(vec![db]);
+        let report = diagnose(&inputs);
+        let suggestion = suggestions(&report)["replicas-unknown"];
+        let failover = suggestion.find(FAILOVER).expect(suggestion);
+        let retire = suggestion.find("`relish decommission-node");
+        assert!(failover < retire.expect(suggestion), "{suggestion}");
+        assert_says_what_retiring_costs(suggestion);
+    }
+
+    /// With nothing holding the leader back, it fails the app over by
+    /// itself: there's nothing to do, and retiring the node meanwhile would
+    /// start the app empty.
+    #[test]
+    fn a_dead_home_the_leader_will_fail_over_needs_nothing_done() {
+        let report = diagnose(&a_dead_home(Some(standby(
+            crate::standby::StandbyState::Current,
+            Some(60),
+        ))));
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            let suggestion = advice[id];
+            let wait = suggestion.find("nothing to do for app db/default");
+            assert!(wait.is_some(), "{id}: {suggestion}");
+            assert!(
+                suggestion
+                    .find("relish decommission-node")
+                    .is_none_or(|at| Some(at) > wait),
+                "{id}: {suggestion}"
+            );
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{suggestion}"
+            );
+        }
+    }
+
+    /// A standby with no copy a failover can use says so, and the advice
+    /// stays what it is for an app without one.
+    #[test]
+    fn a_dead_home_without_a_usable_copy_says_so_and_keeps_the_advice() {
+        let seeding = standby(crate::standby::StandbyState::Seeding, None);
+        let report = diagnose(&a_dead_home(Some(seeding)));
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            let suggestion = advice[id];
+            assert!(
+                suggestion.contains("has a standby, but no copy to start from"),
+                "{suggestion}"
+            );
+            assert!(suggestion.contains(RETIRE), "{suggestion}");
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{suggestion}"
+            );
+            assert!(!suggestion.contains("with root on"), "{suggestion}");
+        }
+
+        // A copy that's there, on a node that can't take the app: no
+        // finding offers the failover the leader would refuse.
+        let mut unfenced = standby(crate::standby::StandbyState::Current, Some(60));
+        let why = "node-2 can't stop the app if its workload owner dies";
+        unfenced.withheld = Some(why.to_string());
+        unfenced.no_failover = Some(why.to_string());
+        let report = diagnose(&a_dead_home(Some(unfenced)));
+        let advice = suggestions(&report);
+        for id in ON_A_DEAD_HOME {
+            assert!(advice[id].contains(why), "{}", advice[id]);
+            assert!(advice[id].contains(RETIRE), "{}", advice[id]);
+            assert_says_what_retiring_costs(advice[id]);
+        }
+        for (id, suggestion) in advice {
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{id}: {suggestion}"
+            );
+        }
+    }
+
+    /// Without a standby nothing changes.
+    #[test]
+    fn a_dead_home_without_a_standby_keeps_todays_advice() {
+        let report = diagnose(&a_dead_home(None));
+        let advice = suggestions(&report);
+        assert_eq!(
+            advice["volume-home-away"],
+            format!(
+                "bring node-3 back (start bun, or the machine) and the app starts there with its \
+                 data; if node-3 is gone for good, {RETIRE} writes its volume off and lets the \
+                 app start on another node with an empty volume"
+            )
+        );
+        assert_eq!(
+            advice["node-dead"],
+            format!(
+                "node node-3 is Dead; if it is gone for good, retire it with {RETIRE}; if not, \
+                 check the host"
+            )
+        );
+        assert_eq!(
+            advice["rollout-waiting"],
+            format!(
+                "bring node-3 back (start bun, or the machine) and the rollout carries on; if \
+                 node-3 is gone for good, {RETIRE} retires it, its replicas move and the step ends"
+            )
+        );
+        for suggestion in advice.values() {
+            assert!(!suggestion.contains("standby"), "{suggestion}");
+        }
+    }
+
+    /// A node several standby-protected apps lived on names each way out,
+    /// then the cost of retiring it once.
+    #[test]
+    fn a_dead_node_names_the_failover_of_each_app_it_held() {
+        let mut evidence = standby(crate::standby::StandbyState::Current, Some(60));
+        evidence.withheld = Some("the app says failover = \"manual\"".to_string());
+        let mut inputs = a_dead_home(Some(evidence));
+        let db = inputs.applications.replicas.value().unwrap()[0].clone();
+        let apps = ["db", "orders", "users", "wiki", "zoo"].map(|name| ReplicaObservation {
+            app: name.to_string(),
+            ..db.clone()
+        });
+        inputs.applications.replicas = available(apps.to_vec());
+        let report = diagnose(&inputs);
+        let suggestion = suggestions(&report)["node-dead"];
+        for name in ["db", "orders", "users"] {
+            let command = format!("relish volumes failover {name} -n default --yes");
+            assert!(suggestion.contains(&command), "{suggestion}");
+        }
+        assert!(suggestion.contains("2 more apps"), "{suggestion}");
+        assert!(!suggestion.contains("failover wiki"), "{suggestion}");
+        assert_eq!(suggestion.matches("with root on").count(), 1);
     }
 
     /// Review of #3292: a failover that needs recovery names its move and
@@ -8654,6 +9207,21 @@ pub(super) mod tests {
                 .all(|finding| finding.id != "standby-stale")
         );
         assert_eq!(finding.details.len(), 1, "{:?}", finding.details);
+        // #3453: no move of the app deletes the copy any more, and nothing
+        // takes over meanwhile.
+        for part in [
+            "with root on node-2",
+            "has no standby",
+            "neither copy takes over by itself",
+        ] {
+            assert!(finding.suggestion.contains(part), "{}", finding.suggestion);
+        }
+        assert!(
+            !finding.suggestion.contains("don't move the app"),
+            "{}",
+            finding.suggestion
+        );
+        assert_files_out_before_standby_dropped(&finding.suggestion);
 
         // Review of #3288: the node holding the copy is down as well.
         let mut inputs = db_with(|db| {
@@ -8684,6 +9252,50 @@ pub(super) mod tests {
         );
     }
 
+    /// #3453: back on the node its copy was taken from, the app is said to
+    /// run there again, without claiming which volume it has, and still has
+    /// no standby; with the app down, the failover isn't offered.
+    #[test]
+    fn an_app_back_on_its_old_home_says_nothing_copies_it() {
+        use crate::standby::StandbyState;
+        let back = || {
+            let mut kept = standby(StandbyState::Stale, Some(900));
+            kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                old_home: "node-1".into(),
+                now_on: "node-1".into(),
+                in_place_volume: None,
+            });
+            kept.no_failover = Some("started afresh".into());
+            kept
+        };
+        let report = diagnose(&db_with(|db| db.standby = Some(back())));
+        let finding = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-new-volume")
+            .expect("a standby-new-volume warning");
+        assert!(
+            finding
+                .title
+                .contains("runs on node-1 again, where its standby's copy was taken"),
+            "{}",
+            finding.title
+        );
+        assert!(!finding.title.contains("new volume"), "{}", finding.title);
+        for part in ["has no standby", "neither copy takes over by itself"] {
+            assert!(finding.suggestion.contains(part), "{}", finding.suggestion);
+        }
+        assert_files_out_before_standby_dropped(&finding.suggestion);
+
+        let report = diagnose(&a_dead_home(Some(back())));
+        for (id, suggestion) in suggestions(&report) {
+            assert!(
+                !suggestion.contains("relish volumes failover"),
+                "{id}: {suggestion}"
+            );
+        }
+    }
+
     /// Follow-up to #3288: a volume made again in place says so, and where.
     #[test]
     fn a_volume_made_again_in_place_says_where() {
@@ -8707,6 +9319,7 @@ pub(super) mod tests {
             "{}",
             finding.title
         );
+        assert_files_out_before_standby_dropped(&finding.suggestion);
         assert!(
             finding.details[0].starts_with("new volume in place at node-1: /data was made again"),
             "{:?}",
@@ -8763,6 +9376,9 @@ pub(super) mod tests {
                 limit_seconds,
                 probe: "exec pg_isready -q".to_string(),
                 last_failure: Some("exited 2".to_string()),
+                failing_seconds: None,
+                failed_probes: 0,
+                max_failed_probes: None,
                 withdrawals_last_hour,
             },
         }
@@ -8869,6 +9485,7 @@ pub(super) mod tests {
             }],
             down_sidecars: Vec::new(),
             crashing_sidecars: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -8933,6 +9550,7 @@ pub(super) mod tests {
                 state: crate::bun::agent::SidecarState::Backoff,
                 restart_count: 6,
             }],
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -8988,6 +9606,7 @@ pub(super) mod tests {
                 restart_count: 1,
             }],
             crashing_sidecars: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
@@ -9037,6 +9656,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: vec![LaunchFailureObservation {
                 node: "node-1".to_string(),
                 instance: "default__ghost-0".to_string(),
@@ -9102,6 +9722,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9145,6 +9766,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9186,6 +9808,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9248,6 +9871,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9356,6 +9980,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9412,6 +10037,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9485,6 +10111,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9637,6 +10264,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -9996,6 +10624,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -10056,6 +10685,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -10101,6 +10731,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             last_rehearsal: Some(last),
@@ -10193,6 +10824,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -10248,6 +10880,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -10297,6 +10930,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
         };
@@ -10425,6 +11059,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -10481,6 +11116,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -10514,6 +11150,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -11237,6 +11874,7 @@ pub(super) mod tests {
             crashing_sidecars: Vec::new(),
             health: Vec::new(),
             never_ready: Vec::new(),
+            exited: Vec::new(),
             launch_failures: Vec::new(),
             cpu_autoscale: None,
             standby: None,
@@ -12435,8 +13073,8 @@ pub(super) mod tests {
             finding.details,
             [
                 "started by alice at 2026-12-19T21:28:45Z",
-                "released default/db replica 0 (move m4): don't wipe node-3 until db#0 runs \
-                 healthy elsewhere; its last good copy was set aside as \
+                "released default/db replica 0 (move m4): don't wipe node-3 until you've \
+                 checked db#0 has its data elsewhere; its last good copy was set aside as \
                  /data.move-tombstone-m4-e1 on node-3; `relish volumes` lists it if it's \
                  still there",
             ]
@@ -12450,15 +13088,387 @@ pub(super) mod tests {
         assert_eq!(
             finding.suggestion,
             "a released move doesn't hold the drain, and its replica is scheduled like any \
-             other again: `relish move status m4` shows why it was released, `relish status` \
-             whether the replica runs healthy, and `relish volumes` whether the copy the \
-             move set aside is still on node-3. Until the replica runs healthy elsewhere, \
-             keep node-3's disk as it is"
+             other again: `relish move status m4` shows why it was released, and `relish \
+             volumes` whether the copy the move set aside is still on node-3. A replica can \
+             run healthy on an empty volume, so don't go by `relish status`: keep node-3's \
+             disk as it is until you've checked the replica has its data elsewhere"
         );
         assert!(!finding.suggestion.contains("reporting drained"));
         assert!(cordon_notes(&report).is_empty(), "the warning is its row");
         assert!(finding_on(&report, "drain-move-unfinished", "node.node-3").is_none());
         assert!(report.critical.is_empty());
+    }
+
+    /// Several released moves read as several: each replica's data is the
+    /// test, never its health (#3189 review).
+    #[test]
+    fn several_released_moves_ask_for_each_replicas_data_not_its_health() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Drained);
+        status.released = vec![released_move("db", 4), released_move("queue", 5)];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-move-released", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "a released move doesn't hold the drain, and its replica is scheduled like any \
+             other again: `relish move status m4`, `relish move status m5` show why each was \
+             released, and `relish volumes` whether the copies the moves set aside are still \
+             on node-3. A replica can run healthy on an empty volume, so don't go by `relish \
+             status`: keep node-3's disk as it is until you've checked each replica has its \
+             data elsewhere"
+        );
+    }
+
+    /// The tombstone `released_move` or a move needing recovery left on
+    /// `node-3`, as the collector found it there.
+    fn kept_tombstone(id: u64, phase: crate::moves::MovePhase) -> MoveTombstoneObservation {
+        MoveTombstoneObservation {
+            node_id: "node-3".into(),
+            namespace: "default".into(),
+            app: "db".into(),
+            ordinal: 0,
+            path: format!("/data.move-tombstone-m{id}-e1"),
+            disk_bytes: 3 << 30,
+            move_id: crate::moves::MoveId(id),
+            phase,
+            target: "node-b".into(),
+            mode: crate::moves::MoveMode::Cold,
+            reason: Some("target node-b was lost".into()),
+        }
+    }
+
+    /// #3189: nothing removes the tombstone of a move that was released,
+    /// and it may be the replica's last good copy. With no drain on its
+    /// node nothing else in `wtf` says so; the warning names the move, the
+    /// volume and its size, and gives the removal only for after someone
+    /// has checked the replica has its data: a replica runs healthy on an
+    /// empty volume too, so health isn't the test.
+    #[test]
+    fn a_released_moves_tombstone_is_a_warning_naming_the_move_and_the_volume() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.move_tombstones =
+            available(vec![kept_tombstone(4, crate::moves::MovePhase::Released)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "move-tombstone-kept", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "volume /data.move-tombstone-m4-e1 of default/db on node node-3 may be the last \
+             good copy of replica 0: move m4 was released (3.0 GiB)"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "move m4 set it aside on node-3 when it moved default/db replica 0 to node-b, \
+                 and was released before it completed, so node-3 keeps it until you remove it",
+                "why: target node-b was lost",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it was released. A replica can run healthy on \
+             an empty volume, so don't go by `relish status`: keep node-3's disk as it is \
+             until you've checked the replica has its data. After that, if nothing needs the \
+             old copy, remove it with `relish volumes delete db /data.move-tombstone-m4-e1 \
+             -n default --node node-3`, which can't be undone"
+        );
+        assert!(finding_on(&report, "volume-orphaned", "node.node-3").is_none());
+        assert!(report.critical.is_empty());
+    }
+
+    /// #3189: a move that needs recovery keeps its tombstone too, and the
+    /// way on is the move's: its target keeps trying the replica until
+    /// `relish move resolve`.
+    #[test]
+    fn a_tombstone_of_a_move_that_needs_recovery_is_a_warning_with_the_moves_way_on() {
+        let mut inputs = healthy_inputs();
+        let mut tombstone = kept_tombstone(4, crate::moves::MovePhase::RecoveryRequired);
+        tombstone.reason = None;
+        inputs.cluster.move_tombstones = available(vec![tombstone]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "move-tombstone-kept", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "volume /data.move-tombstone-m4-e1 of default/db on node node-3 may be the last \
+             good copy of replica 0: move m4 needs recovery (3.0 GiB)"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "move m4 set it aside on node-3 when it moved default/db replica 0 to node-b, \
+                 and needs recovery, so node-3 keeps it until you remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m4` releases it to ordinary scheduling. A \
+             replica can run healthy on an empty volume, so don't go by its health: keep \
+             node-3's disk as it is until you've checked the replica has its data. After \
+             that, if nothing needs the old copy, remove it with `relish volumes delete db \
+             /data.move-tombstone-m4-e1 -n default --node node-3`, which can't be undone"
+        );
+    }
+
+    /// #3189 review: a failover's tombstone is the dead source's old copy,
+    /// which may hold writes the standby never got. The finding says it
+    /// was a failover, and the removal waits for those writes too.
+    #[test]
+    fn a_failovers_tombstone_says_so_and_asks_for_the_lost_writes_first() {
+        use crate::moves::{MoveMode, MovePhase};
+        let mut inputs = healthy_inputs();
+        let mut released = kept_tombstone(4, MovePhase::Released);
+        released.mode = MoveMode::Failover;
+        let mut recovering = kept_tombstone(5, MovePhase::RecoveryRequired);
+        recovering.mode = MoveMode::Failover;
+        recovering.reason = None;
+        inputs.cluster.move_tombstones = available(vec![released, recovering]);
+
+        let report = diagnose(&inputs);
+
+        let kept: Vec<&WtfFinding> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            kept[0].details,
+            [
+                "move m4 set it aside on node-3 when it failed default/db replica 0 over to \
+                 node-b, and was released before it completed, so node-3 keeps it until you \
+                 remove it",
+                "why: target node-b was lost",
+                "it may hold writes the failover lost: copy out what you need before you \
+                 remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            kept[0].suggestion,
+            "`relish move status m4` shows why it was released. A replica can run healthy on \
+             an empty volume, so don't go by `relish status`: keep node-3's disk as it is \
+             until you've checked the replica has its data and you've copied out any writes \
+             the failover lost. After that, if nothing needs the old copy, remove it with \
+             `relish volumes delete db /data.move-tombstone-m4-e1 -n default --node node-3`, \
+             which can't be undone"
+        );
+        assert_eq!(
+            kept[1].details,
+            [
+                "move m5 set it aside on node-3 when it failed default/db replica 0 over to \
+                 node-b, and needs recovery, so node-3 keeps it until you remove it",
+                "it may hold writes the failover lost: copy out what you need before you \
+                 remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            kept[1].suggestion,
+            "`relish move status m5` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m5` releases it to ordinary scheduling. A \
+             replica can run healthy on an empty volume, so don't go by its health: keep \
+             node-3's disk as it is until you've checked the replica has its data and \
+             you've copied out any writes the failover lost. After that, if nothing needs \
+             the old copy, remove it with `relish volumes delete db \
+             /data.move-tombstone-m5-e1 -n default --node node-3`, which can't be undone"
+        );
+    }
+
+    /// #3189 review: a restore's tombstone is the volume's old home, set
+    /// aside when an archive was unpacked elsewhere. The replica starts
+    /// from the archive, so the old copy may hold everything written since
+    /// it was taken: the details say so, and the removal waits for those
+    /// writes too, whether the move was released or needs recovery.
+    #[test]
+    fn a_restores_tombstone_says_the_replica_was_restored_from_an_archive() {
+        use crate::moves::{MoveMode, MovePhase};
+        let mut inputs = healthy_inputs();
+        let mut released = kept_tombstone(4, MovePhase::Released);
+        released.mode = MoveMode::Restore;
+        let mut recovering = kept_tombstone(5, MovePhase::RecoveryRequired);
+        recovering.mode = MoveMode::Restore;
+        recovering.reason = None;
+        inputs.cluster.move_tombstones = available(vec![released, recovering]);
+
+        let report = diagnose(&inputs);
+
+        let kept: Vec<&WtfFinding> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            kept[0].details,
+            [
+                "move m4 set it aside on node-3 when it restored default/db replica 0 onto \
+                 node-b from an archive, and was released before it completed, so node-3 \
+                 keeps it until you remove it",
+                "why: target node-b was lost",
+                "it may hold writes newer than the archive: copy out what you need before you \
+                 remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            kept[0].suggestion,
+            "`relish move status m4` shows why it was released. A replica can run healthy on \
+             an empty volume, so don't go by `relish status`: keep node-3's disk as it is \
+             until you've checked the replica has its data and you've copied out any writes \
+             newer than the archive. After that, if nothing needs the old copy, remove it \
+             with `relish volumes delete db /data.move-tombstone-m4-e1 -n default --node \
+             node-3`, which can't be undone"
+        );
+        assert_eq!(
+            kept[1].details,
+            [
+                "move m5 set it aside on node-3 when it restored default/db replica 0 onto \
+                 node-b from an archive, and needs recovery, so node-3 keeps it until you \
+                 remove it",
+                "it may hold writes newer than the archive: copy out what you need before you \
+                 remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            kept[1].suggestion,
+            "`relish move status m5` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m5` releases it to ordinary scheduling. A \
+             replica can run healthy on an empty volume, so don't go by its health: keep \
+             node-3's disk as it is until you've checked the replica has its data and \
+             you've copied out any writes newer than the archive. After that, if nothing \
+             needs the old copy, remove it with `relish volumes delete db \
+             /data.move-tombstone-m5-e1 -n default --node node-3`, which can't be undone"
+        );
+    }
+
+    /// #3189 review: a cold move carried the data itself, so its tombstone
+    /// holds no writes the replica lacks by design: neither the failover's
+    /// nor the restore's extra words appear, released or needing recovery.
+    #[test]
+    fn a_cold_moves_tombstone_asks_for_no_writes_to_be_copied_out() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        inputs.cluster.move_tombstones = available(vec![
+            kept_tombstone(4, MovePhase::Released),
+            kept_tombstone(5, MovePhase::RecoveryRequired),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        let kept: Vec<&WtfFinding> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .collect();
+        assert_eq!(kept.len(), 2);
+        for finding in kept {
+            let text = format!("{} {}", finding.details.join(" "), finding.suggestion);
+            assert!(!text.contains("copied out"), "{text}");
+            assert!(!text.contains("copy out"), "{text}");
+            assert!(!text.contains("it may hold writes"), "{text}");
+            assert!(
+                finding
+                    .suggestion
+                    .contains("until you've checked the replica has its data. After that"),
+                "{}",
+                finding.suggestion
+            );
+        }
+    }
+
+    /// #3189: a draining node's drain already names a released move's
+    /// tombstone (`drain-move-released`) and a move that needs recovery
+    /// (`drain-move-unfinished`), so the tombstone isn't reported twice.
+    /// A tombstone of another move on the same node still is.
+    #[test]
+    fn a_tombstone_its_nodes_drain_already_names_is_reported_once_by_the_drain() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.released = vec![released_move("db", 4)];
+        status.moving_cold = vec![cold("db", Some((5, MovePhase::RecoveryRequired, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        inputs.cluster.move_tombstones = available(vec![
+            kept_tombstone(4, MovePhase::Released),
+            kept_tombstone(5, MovePhase::RecoveryRequired),
+            kept_tombstone(6, MovePhase::Released),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "drain-move-released", "node.node-3").is_some());
+        assert!(finding_on(&report, "drain-move-unfinished", "node.node-3").is_some());
+        let kept: Vec<&str> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .map(|finding| finding.title.as_str())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].contains("/data.move-tombstone-m6-e1"), "{kept:?}");
+    }
+
+    /// #3189: a copy a move left on its target is still `volume-orphaned`,
+    /// and the finding's first detail is the line `relish volumes` prints,
+    /// which names the move.
+    #[test]
+    fn a_copy_a_move_left_behind_is_an_orphaned_volume_whose_reason_names_the_move() {
+        use crate::bun::volume_retirement::NodeVolumes;
+        let rows = crate::relish::volumes_cmd::classify(
+            vec![NodeVolumes {
+                node: "node-2".into(),
+                volumes: vec![crate::grill::volume::ManagedVolumeRecord {
+                    namespace: "default".into(),
+                    app: "db".into(),
+                    path: "/data.move-orphan-m4".into(),
+                    backend: crate::grill::btrfs::VolumeBackend::Plain,
+                    size_limit_bytes: None,
+                    disk_bytes: 1 << 30,
+                    retiring: false,
+                    owed_copy: None,
+                    tombstone: None,
+                }],
+            }],
+            &[],
+        );
+        let mut inputs = healthy_inputs();
+        inputs.cluster.orphan_volumes = available(vec![OrphanVolumeObservation {
+            node_id: "node-2".into(),
+            namespace: "default".into(),
+            app: "db".into(),
+            path: "/data.move-orphan-m4".into(),
+            disk_bytes: 1 << 30,
+            reason: rows[0].reason.clone(),
+            removing: false,
+            owed_copy: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "volume-orphaned", "node.node-2").expect("a warning");
+        assert!(
+            finding.details[0].starts_with("the copy of /data that move m4 was bringing")
+                && finding.details[0].contains("It may be incomplete"),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish volumes delete db /data.move-orphan-m4 -n default --node node-2"),
+            "{}",
+            finding.suggestion
+        );
     }
 
     /// Every drain finding names a released move first, as `relish drain

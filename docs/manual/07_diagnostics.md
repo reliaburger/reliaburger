@@ -314,7 +314,8 @@ A node that left the cluster in the middle of a rollout step keeps the step,
 and with it part of the rollout's budget, so the rest of the rollout waits.
 `wtf` reports it as a `rollout-waiting` warning naming the node: bring it
 back, or retire it with `relish decommission-node` so its replicas move and
-the step ends.
+the step ends. An app with a `[standby]` starts empty then, so the warning
+names its failover first.
 
 An instance whose binary isn't on its node, or isn't executable, is `failed`
 with the reason, such as `binary not found: /usr/local/bin/ghost-server`.
@@ -484,11 +485,14 @@ A drain becomes a warning when it needs you to decide something:
   same, in place of the "do the maintenance" row, because the copy the
   move set aside on the node may be the replica's last good one. The details
   say where in the sentence `relish drain status` prints: `released
-  default/db replica 0 (move m4): don't wipe node-3 until db#0 runs healthy
-  elsewhere; its last good copy was set aside as /data.move-tombstone-m4-e1
-  on node-3; `relish volumes` lists it if it's still there`. Nothing has
-  looked for the copy on the node, so check with `relish volumes`. Every
-  other drain warning on the node carries that line too.
+  default/db replica 0 (move m4): don't wipe node-3 until you've checked db#0
+  has its data elsewhere; its last good copy was set aside as
+  /data.move-tombstone-m4-e1 on node-3; `relish volumes` lists it if it's
+  still there`. Nothing has looked for the copy on the node, so check with
+  `relish volumes`. Nothing has read the replica's data either, and a
+  replica can run healthy on an empty volume, so don't go by `relish
+  status`: look at the data. Every other drain warning on the node carries
+  that line too.
 
 Each cold move has a `cold:` line in a drain warning's details. One the
 drain didn't ask for says who did: `cold: app web/default replica 0: move m5
@@ -767,12 +771,13 @@ means, the numbers that decide it and the line of code that does (see
 | `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned. For an OS rollout's drain, raised while the rollout is paused on the node, until `relish os resume` or `relish os abort` |
 | `drain-forced-stops` | warning | A forced drain holds replicas stopped until the node is uncordoned: ones whose data is on the node, and ones no other node could take, whose apps run short meanwhile; `strands` names their apps |
 | `drain-move-unfinished` | warning | A move off a draining node is `recovery-required`; it holds the drain, whoever asked for it, until `relish move resolve` |
-| `drain-move-released` | warning | A move off a draining or drained node was `released` and is still its replica's latest move; it doesn't hold the drain, but the copy it set aside on the node may be the replica's last good one, so don't wipe the node yet |
+| `drain-move-released` | warning | A move off a draining or drained node was `released` and is still its replica's latest move; it doesn't hold the drain, but the copy it set aside on the node may be the replica's last good one, so don't wipe the node until you've checked the replica has its data elsewhere |
 | `drain-move-stuck` | warning | A cold move a drain waits on has had no progress recorded for longer than the leader allows its phase (10 minutes before activation or to start, 15 to turn healthy) |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
-| `volume-orphaned` | warning | A managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node; the finding names the node, the size and the `relish volumes delete` command that removes it. A move's tombstone isn't one: `relish volumes` lists it as `tombstone` |
+| `volume-orphaned` | warning | A managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node; the finding names the node, the size and the `relish volumes delete` command that removes it. A copy a move left half-moved on its target (`<volume>.move-orphan-<id>`) is one, and its reason names the move. A move's tombstone isn't one: `relish volumes` lists it as `tombstone` |
+| `move-tombstone-kept` | warning | A node holds the tombstone of a move that didn't complete: the move was `released` or is `recovery-required`, so the node keeps the old copy until you remove it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the `relish volumes delete` command, for once you've checked the replica has its data: it can run healthy on an empty volume, so its health isn't the test. A failover's or a restore's tombstone says so, since it may hold writes the new copy doesn't have. A tombstone its node's drain already names (`drain-move-released`, `drain-move-unfinished`) isn't reported again ([remedy](12_operations.md#moving-a-replica-to-another-node)) |
 | `volume-owed-copy` | critical | A cold move or a failover handed a managed volume to a node and its copy isn't live there, so the node won't make the volume empty and the app doesn't start there. The finding names the move to follow with `relish move status`, and the `relish volumes delete` that accepts an empty start once the app is stopped and the council no longer lists the move |
 | `move-fence-blocked` | critical, warning | A node's move fence keeps it from acting on placements: critical when `move-fence.json` can't be read, a warning while the leader's answers name a council the fence has left (the node follows that council after about a minute) ([remedy](12_operations.md#moving-a-replica-to-another-node)) |
 | `cert-expired` | critical | A certificate has expired |
@@ -814,15 +819,15 @@ means, the numbers that decide it and the line of code that does (see
 | `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
 | `sidecar-down` | warning | An app runs, but a sidecar beside it is down short of a crash loop: `not-ready` (failing its own health check), or in backoff or restarting after fewer than 3 restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
-| `standby-stale` | warning | An app's standby copy is late: too old for the app to fail over by itself within its `max_loss`, or soon to be |
+| `standby-stale` | warning | An app's standby copy is late: too old for the app to fail over by itself within its `max_loss`, or soon to be. While the app's node is silent, the age is the one the copy had when the node was last heard from, as the leader counts it |
 | `standby-lost` | warning | An app has `[standby]`, but no node holds its copy |
 | `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
-| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one |
+| `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one until you drop `[standby]`; meanwhile the volume it runs on has no standby, also once the app is back on its old node ([how to start over](images-and-volumes#standby-copies)) |
 | `failover-needs-recovery` | warning | An app failed over onto its standby, and the new home never started it: the failover holds the app until an operator resolves it |
 | `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node, or a standby node that can't fence it or whose reports to the leader are overdue) |
 | `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
 | `volume-held-after-recovery` | critical | After a council recovery, a volume app isn't started on a home that doesn't hold its volume: `relish stop` it, then restore and apply it, or apply it to start it empty |
-| `volume-home-away` | critical | An app waits for the node holding its volume |
+| `volume-home-away` | critical | An app waits for the node holding its volume. With a usable standby copy, the suggestion is `relish volumes failover`, or to wait for the leader to fail the app over by itself; writing the node off starts the app empty |
 | `volume-home-unheard` | warning, critical after a minute | An app that requires a label waits because the node holding its volume is back, but hasn't said yet which labels it has |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |
@@ -907,7 +912,7 @@ have no node.
 | `placement.drain_forced` | A forced drain stopped a replica that couldn't move. Its data stays on the node, nothing starts it elsewhere, and it starts there again once the drain ends. With `blocker` `no_node` it stopped a replica that waited because no other node could take it (`reason` is the scheduler's): that one keeps no data there, and its app runs that many replicas short until the drain ends |
 | `placement.move_target` | A drain started with `--move-volumes` moves a volume replica cold, and the leader chose where: of the nodes that can take it (alive, not draining, retired or cordoned, admitted by the scheduler's filter, holding no replica of the app), the one with the fewest placements. The node the replica's last move was cancelled to sits the request out, unless it's the only one left. The evidence has that count, how many nodes could take it, the runner-up, the move's id under `move` and the node that sat out under `sat_out` |
 | `placement.move_no_target` | A drain should move a volume replica cold and no node can take it, so it stays and the drain waits. The evidence gives the leader's reason; recorded once per wait. A replica that has a node to go to and waits for its app's budget, a rollout or another relocation isn't recorded here: `relish drain status` says why it has no move yet |
-| `restart.process_exited` | The process stopped, so the node restarted it within the restart budget, after the backoff |
+| `restart.process_exited` | The process exited, so the node restarted it within the restart budget, after the backoff. `exit_code` says what it exited with, when the runtime knows |
 | `restart.start_failed` | The runtime couldn't start the instance, so the node cleaned up and tried again |
 | `restart.awaits_writer_lease` | The instance stopped, and it runs under a writer lease the node doesn't hold: the lease ran out with no leader to renew it, or the app failed over. The node doesn't start it again, and counts no restart, until a leader grants the lease. Recorded once per wait, as a `stop` event; `refusal` says why ([#3351](https://github.com/reliaburger/reliaburger/issues/3351)) |
 | `restart.health_failed` | The instance failed `threshold` health probes in a row, so the node withdrew it from traffic, and it went on failing for `restart_after`, so the node restarted it. The evidence names the probe, `not_ready_seconds` and `restart_after_seconds` |

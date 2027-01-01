@@ -4148,27 +4148,67 @@ So the model now states it as its second assumption, beside the one about
 gossip, and the design doc says so too.
 
 The review of these fixes found the one-way binding was too one-way. A
-council the fence had left could never be followed again, and #694's
-double recovery can bring one back: two survivors recovered at the same
-epoch, and the node happened to hear the loser first. The node would then
-skip every answer from the council the cluster actually runs, forever, and
-act on nothing. Now thirty stale answers in a row, about a minute, count as
-the truth: the node follows that council and drops its fence, and until
-then `relish wtf` says why the node is idle (`move-fence-blocked`). But
-only when no order settles it. A second look found the hole in "a minute
-means it's real": a leader of the same council whose state machine has
-fallen behind serves an older generation of it, and following that would
-let it put a replica back where the fence had retired it. So the fence now
-reads the generation's parts, and an earlier state of the same council
-stays stale for good. The
-same review caught the record-clock cap fighting the volume import step 2
-adds: a big import sits in one phase for longer than thirty minutes on
-purpose. Step 2 now writes an import's progress into the record every few
-minutes while the bytes grow, which moves the record's clock on, so only
-an import that has really stopped is cancelled. (The hashing before the
-copy needed the same, as the second loose end above tells.) The fit check also
-reserves the replicas already moving to a target, so two moves can't both
-claim the same last gigabyte.
+council the fence had left could never be followed again, and #694's double
+recovery can bring one back: two survivors recovered at the same epoch, and
+the node happened to hear the loser first. The node would then skip every
+answer from the council the cluster actually runs, forever, and act on
+nothing. Now a minute of stale answers counts as the truth: the node follows
+that council and drops its fence, and until then `relish wtf` says why the
+node is idle (`move-fence-blocked`). But only when no order settles it. A
+second look found the hole in "a minute means it's real": a leader of the
+same council whose state machine has fallen behind serves an older
+generation of it, and following that would let it put a replica back where
+the fence had retired it. So the fence now reads the generation's parts, and
+an earlier state of the same council stays stale for good. The same review
+caught the record-clock cap fighting the volume import step 2 adds: a big
+import sits in one phase for longer than thirty minutes on purpose. Step 2
+now writes an import's progress into the record every few minutes while the
+bytes grow, which moves the record's clock on, so only an import that has
+really stopped is cancelled. (The hashing before the copy needed the same,
+as the second loose end above tells.) The fit check also reserves the
+replicas already moving to a target, so two moves can't both claim the same
+last gigabyte.
+
+That minute was wrong too, and it took until 0.4.3 to notice
+([#3448](https://github.com/reliaburger/reliaburger/issues/3448)). We'd
+written it as thirty answers, because a node polls every two seconds. Except
+when it doesn't. A `tokio::time::interval` whose task was busy makes up for
+the ticks it missed by firing them back to back, which tokio calls
+`MissedTickBehavior::Burst` and uses by default. Block the reconciler for a
+minute, and thirty polls arrive in about a second, all answered by the same
+lagging leader. The node drops its fence, and two copies of a replica may
+write.
+
+Our first idea was to keep the time of the first stale answer and wait 60
+seconds from it. Try it on one answer, a stall of a minute, then the burst.
+The 60 seconds have passed, and the node spent them hearing nothing. What we
+want is the time it was *listening*, so each answer adds the gap since the
+last one, and no gap may add more than two polls:
+
+```rust
+let heard = match &self.stale {
+    Some(run) if run.council == council => {
+        let gap = Duration::from_nanos(now_ns.saturating_sub(run.last_ns));
+        run.heard + gap.min(STALE_GAP_CAP)
+    }
+    _ => Duration::ZERO,
+};
+```
+
+The `if` after the pattern is a *match guard*: the arm is taken only when the
+pattern fits and the condition holds. So the `_` arm covers both "no run yet"
+and "a run of some other council", and both start from nothing. The old
+counter added up answers about different councils, which was no evidence for
+any of them.
+
+The tests pass the time in, so a minute of polls takes no time to run:
+`a_burst_of_stale_answers_does_not_drop_the_fence`,
+`a_stall_between_stale_answers_does_not_count_as_hearing_them` and
+`two_councils_named_in_turn_are_never_followed` all failed on the counter. We
+also set the reconciler's timer to `MissedTickBehavior::Delay`, which polls
+once after a stall and then waits out its interval. That alone would have
+hidden the bug until something else made a node poll early. If a limit is
+meant to be a time, measure time.
 
 ### Progress you can see
 
@@ -4655,3 +4695,139 @@ table in the manual. The test also checks the order that matters most:
 section, `draining_with_move_volumes_carries_every_acknowledged_write`, now
 reads the same events from three real nodes after its volume has moved, and
 checks that `wtf` never called the moving replica blocked.
+
+### The tombstone nobody removes
+
+Teaching `relish wtf` to leave tombstones out of `volume-orphaned` fixed bad
+advice, and left a hole
+([#3189](https://github.com/reliaburger/reliaburger/issues/3189)). A
+tombstone inside its retention day needs no warning: its node removes it. But
+what about one whose move was released, or needs recovery? Its node keeps it
+until someone removes it, and it may be the last good copy of the data.
+`relish drain status` named it, and so did `wtf`, but only while the node was
+draining. Uncordon the node, or release a move nobody drained for, and `wtf`
+went back to `0 warning` with the only good copy sitting on a disk someone
+might wipe.
+
+Who knows that a move didn't complete? The node's ledger does, but the
+ledger isn't served anywhere, and a new field on what a node reports about
+its volumes would have been a wire change. The council knows too, and
+`GET /v1/moves` already serves it. Can we trust that list, when it keeps only
+the last 50 finished moves? For these two outcomes, yes: a move that needs
+recovery is never dropped, and a released move that carried volumes stays
+until a later move of its replica supersedes it. So the collector
+(`collect_move_tombstones` in `src/relish/wtf/collect.rs`) takes each node's
+volumes, reads the move's id and epoch back out of every tombstone's name
+with `TombstoneName::parse`, and keeps the ones whose record says `released`
+or `recovery-required`. The record must match the tombstone's node, app and
+epoch as well as its id. A data directory that came from another cluster can
+hold a tombstone called `m4`, and this cluster's `m4` is some other move.
+
+What it can't see, it doesn't guess. A tombstone whose record has left the
+list, or one the node renamed and crashed before writing down, gets no
+warning: nothing `relish` can read says whether its move completed. The
+manual says so, and says to look at `relish volumes` before wiping a node
+that was ever a move's source. If the list of moves can't be read at all and
+a node holds a tombstone, the check is `UNKNOWN` and names the tombstone,
+which is the honest answer.
+
+The finding is `move-tombstone-kept`, one per tombstone, and its words are
+built in one function, like the drain's. It opens by taking the observation
+apart:
+
+```rust
+let MoveTombstoneObservation {
+    node_id: node,
+    namespace,
+    app,
+    ordinal,
+    path,
+    move_id: id,
+    target,
+    ..
+} = tombstone;
+```
+
+That's a destructuring `let`. The left side is a pattern shaped like the
+struct: `namespace` binds the field of that name, `node_id: node` binds the
+field `node_id` to a new name, `node`, and `..` says "and I don't care about
+the rest". `tombstone` is a reference, so every name is a reference too, and
+nothing is copied. Go would need seven assignments for this. The reward is
+`format!` strings that read like the sentence they print:
+
+```rust
+title: format!(
+    "volume {path} of {namespace}/{app} on node {node} may be the last good copy of \
+     replica {ordinal}: move {id} {ended} ({size})"
+),
+```
+
+The suggestion ends with the `relish volumes delete` command, and is careful
+about the order: keep the node's disk as it is until you've checked the
+replica has its data, and only then, if nothing needs the old copy, remove
+it. For a move that needs recovery it gives the move's own way on first
+(`relish move resolve`), in the words `drain-move-unfinished` uses.
+
+Our first version said "until the replica runs healthy", and a review caught
+it. What does healthy prove about the data? Nothing: an empty database is
+healthy. Stop the app, run `relish volumes delete` on the target and start it
+again, or lose the target altogether, and the replica comes up on an empty
+volume, passes its health check, and `wtf` would have told you to remove the
+last good copy. Nothing in `relish` can read a volume and say whether the
+data in it is the right data, so the finding doesn't pretend to. It says a
+replica can run healthy on an empty volume, and asks you to look. The drain's
+"don't wipe" line and `drain-move-released` had the same fault and got the
+same words.
+
+Not every tombstone comes from a cold move, either. A failover sets the
+source's old copy aside, and a restore sets aside the volume's old home. The
+observation carries the move's `mode`, and the details line says which it
+was. How do we know? Two sources, and neither is enough
+alone. The node's ledger marks a failover's tombstone (that's what makes the
+node keep it), and `GET /v1/volumes` serves the mark, but it's `None` until
+the node has read its ledger. The council's record has the mode, and only it
+tells a restore from a cold move. So the collector calls it a failover if
+either says so:
+
+```rust
+let mode = match volume.tombstone {
+    Some(TombstoneOrigin::Failover) => MoveMode::Failover,
+    Some(TombstoneOrigin::Move) | None => record.mode,
+};
+```
+
+`A | B` in a pattern means "either", so the second arm covers a ledger that
+says `Move` and one that says nothing. A failover's tombstone may hold writes
+the standby never received, so its finding adds a line about them, and its
+suggestion asks you to copy them out before you remove anything.
+
+We gave a restore the cold move's words at first, and the review caught that
+too. A cold move carries the data itself, so its old copy holds nothing the
+new one lacks. A restore starts the replica from an archive, and whatever was
+written after the archive was taken is only in the old copy. That's the
+failover's problem with a different cause, so a restore gets the same extra
+line and the same extra condition, worded for an archive: "writes newer than
+the archive". One `match` on the mode picks the words, and a cold move's arm
+is `None`, so `a_cold_moves_tombstone_asks_for_no_writes_to_be_copied_out`
+can check it says neither.
+
+Now, a draining node with a released move would get two warnings about one
+tombstone. Which should win? The drain's. `drain-move-released` says "don't
+wipe node-3 yet", which is the thing to know when someone is about to do
+maintenance on it, and it's the sentence `relish drain status` prints. So
+`check_move_tombstones` skips a tombstone whose node's drain lists its move
+as released or as needing recovery, and
+`a_tombstone_its_nodes_drain_already_names_is_reported_once_by_the_drain`
+checks both, plus a third tombstone on the same node that the drain doesn't
+name and `wtf` still reports.
+
+The other thing a move can leave is on the target: a staged copy no move
+owes any more, set aside as `<volume>.move-orphan-<id>`. Nothing ever
+removes that by itself, so `orphaned` is the right state for it. The reason
+was wrong, though: "prod/db no longer declares /data.move-orphan-m4" is true
+of a name no app would ever declare, and hides where the copy came from. A
+second small parser, `MoveOrphanName::parse`, reads the volume and the move
+out of the path, and the line now says a move was bringing the copy to this
+node, that nothing removes it, and that it may be incomplete. `relish wtf`
+prints the same line as the first detail of its `volume-orphaned` warning,
+because it takes the reason from `classify` and never writes its own.

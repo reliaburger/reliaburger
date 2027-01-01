@@ -209,6 +209,16 @@ pub struct StandbyRecord {
     /// the old one is kept, and no node copies until the operator drops
     /// `[standby]` and applies it again. Never cleared but with the record.
     pub new_volume_in_place: Option<NewVolumeInPlace>,
+    /// The node the app was first started afresh on, with a new volume,
+    /// after its home was written off ([`Standbys::note_placement`]): the
+    /// standby keeps the old volume's last copy from then on, wherever the
+    /// app goes next, and back on its old home too (#3453). Never cleared
+    /// but with the record: only dropping `[standby]` or deleting the app
+    /// ends it.
+    // `deserialize_with` turns off serde's "a missing Option is None": a
+    // record without it would have let go of the copy.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub new_volume_on: Option<NodeId>,
     /// The newest complete cut recorded for any generation, and the node
     /// holding it (review of #3288). Unlike `last_cut`, a new assignment or
     /// a loss keeps it: until a newer whole cut of the same volume is
@@ -258,27 +268,56 @@ impl StandbyRecord {
         }
     }
 
-    /// Whether the replica now on `home` at `epoch` runs on a volume that
-    /// isn't the one this record copies (review of #3288): it's on another
-    /// node, and no move carried it there, since a move hands the replica a
-    /// new epoch. That happens only when an operator writes the home off
-    /// (decommissions it, or changes the app's labels so it no longer
-    /// matches) and the scheduler starts the replica afresh. The standby
-    /// then holds the last copy of the old volume, which nothing else does.
+    /// Whether the replica, just placed on `home` at `epoch`, starts on a
+    /// volume that isn't the one this record copies (review of #3288): it's
+    /// on another node, and no move carried it there. That happens only when
+    /// an operator writes the home off (decommissions it, or changes the
+    /// app's labels so it no longer matches) and the scheduler starts the
+    /// replica afresh. The standby then holds the last copy of the old
+    /// volume, which nothing else does.
+    ///
+    /// What carries the volume here is the last move that wasn't cancelled,
+    /// at an epoch since the record's, if `home` was its target: a stopped
+    /// app restored onto a node that's then written off starts empty on
+    /// another one. (A failover rewrites the record itself,
+    /// [`Standbys::hand_over`].) A later epoch alone says nothing: a
+    /// cancelled move leaves one too, also with the app placed nowhere, its
+    /// home retired or the app stopped under the move (#3453). And where the
+    /// council has forgotten the move, it can't tell, so it keeps the copy
+    /// (#3473); [`super::failover::bridged_by_cancels`], which lets a
+    /// failover start from a copy, takes that the other way.
     ///
     /// Whatever the record's phase: a standby still seeding, or none at
-    /// all, leaves [`Self::last_whole_cut`] as the only copy. A failover
-    /// or a move always arrives at a later epoch.
-    pub fn new_volume_elsewhere(&self, home: &NodeId, epoch: u64) -> bool {
-        &self.home != home && epoch <= self.epoch && self.last_whole_cut.is_some()
+    /// all, leaves [`Self::last_whole_cut`] as the only copy.
+    ///
+    /// The next move that does carry the volume makes the answer no, so the
+    /// council asks once, as it places the replica, and stores it
+    /// ([`Self::new_volume_on`]).
+    fn starts_afresh(&self, home: &NodeId, epoch: u64, moves: &crate::moves::Moves) -> bool {
+        let replica = crate::moves::Replica {
+            app: self.app.clone(),
+            ordinal: self.ordinal,
+        };
+        &self.home != home
+            && self.last_whole_cut.is_some()
+            && !moves
+                .records
+                .values()
+                .rev()
+                .find(|record| {
+                    record.replica == replica
+                        && (self.epoch..epoch).contains(&record.epoch)
+                        && record.phase != crate::moves::MovePhase::Cancelled
+                })
+                .is_some_and(|last| &last.target == home)
     }
 
     /// Whether the record is held where it is, its copy kept for the old
     /// volume: the app runs on a new one, elsewhere or in place. Nothing
     /// copies, and the leader changes nothing, until the operator drops
     /// `[standby]`.
-    pub fn held_back(&self, home: &NodeId, epoch: u64) -> bool {
-        self.new_volume_in_place.is_some() || self.new_volume_elsewhere(home, epoch)
+    pub fn held_back(&self) -> bool {
+        self.new_volume_in_place.is_some() || self.new_volume_on.is_some()
     }
 
     /// Whether the current generation's standby holds a recorded whole cut
@@ -451,8 +490,9 @@ pub enum StandbyRefusal {
     /// replaced disk, a wiped volumes directory, a reinstalled node).
     #[error(
         "{app}'s cut {name} is of a new volume at {volume} on its node, and its standby keeps \
-         the last copy of the old one; drop [standby] from the app and apply it again to \
-         copy the new volume"
+         the last copy of the old one; to copy the new volume, first copy the old one's files \
+         out on the standby's node, then drop [standby] from the app, which deletes that \
+         copy, and apply it again"
     )]
     OtherVolume {
         /// The app.
@@ -477,7 +517,9 @@ pub enum StandbyRefusal {
     /// place.
     #[error(
         "{app}'s volume {volume} was made again on {node}, and its standby keeps the last copy \
-         of the old one; drop [standby] from the app and apply it again to copy the new volume"
+         of the old one; to copy the new volume, first copy the old one's files out on the \
+         standby's node, then drop [standby] from the app, which deletes that copy, and apply \
+         it again"
     )]
     HeldBack {
         /// The app.
@@ -486,6 +528,19 @@ pub enum StandbyRefusal {
         node: String,
         /// The volume.
         volume: String,
+    },
+    /// A cut for a standby held back since the app was started afresh on
+    /// another node (#3453).
+    #[error(
+        "{app} was started afresh on {node} with a new volume, and its standby keeps the last \
+         copy of the old one; to copy the new volume, {}",
+        super::advice::start_over("the node holding it")
+    )]
+    StartedAfresh {
+        /// The app.
+        app: String,
+        /// The node it was first started afresh on.
+        node: String,
     },
     /// A cut no later in the sequence than the one recorded.
     #[error("{app}'s standby already holds cut {sequence} of its generation or a later one")]
@@ -638,6 +693,27 @@ impl Standbys {
             .filter(move |record| record.node.as_ref() == Some(node))
     }
 
+    /// The apps whose old volume's last copy is on `node`, and lost with it:
+    /// the record holds it back, or is about to, since `homeless` says the
+    /// app waits for a node with its home gone for good.
+    pub fn held_copies_on(
+        &self,
+        node: &str,
+        homeless: impl Fn(&StandbyRecord) -> bool,
+    ) -> Vec<AppId> {
+        self.records
+            .values()
+            .filter(|record| record.held_back() || homeless(record))
+            .filter(|record| {
+                record
+                    .last_whole_cut
+                    .as_ref()
+                    .is_some_and(|whole| whole.node.0 == node)
+            })
+            .map(|record| record.app.clone())
+            .collect()
+    }
+
     /// Forget `app`'s record: the app is gone, or its spec has no
     /// `[standby]`. The generation counter keeps counting.
     pub fn forget(&mut self, app: &AppId) -> bool {
@@ -688,10 +764,7 @@ impl Standbys {
                 self.room_for(app)?;
                 self.last_generation += 1;
                 let last_whole_cut = self.last_whole_cut(app);
-                let new_volume_in_place = self
-                    .records
-                    .get(app)
-                    .and_then(|record| record.new_volume_in_place.clone());
+                let (new_volume_in_place, new_volume_on) = self.holds(app);
                 self.records.insert(
                     app.clone(),
                     StandbyRecord {
@@ -704,6 +777,7 @@ impl Standbys {
                         phase: StandbyPhase::Seeding,
                         last_cut: None,
                         new_volume_in_place,
+                        new_volume_on,
                         last_whole_cut,
                         base: base.clone(),
                         fits: *fits,
@@ -748,10 +822,7 @@ impl Standbys {
                 // late lands nowhere.
                 self.last_generation += 1;
                 let last_whole_cut = self.last_whole_cut(app);
-                let new_volume_in_place = self
-                    .records
-                    .get(app)
-                    .and_then(|record| record.new_volume_in_place.clone());
+                let (new_volume_in_place, new_volume_on) = self.holds(app);
                 self.records.insert(
                     app.clone(),
                     StandbyRecord {
@@ -764,6 +835,7 @@ impl Standbys {
                         phase: StandbyPhase::Lost,
                         last_cut: None,
                         new_volume_in_place,
+                        new_volume_on,
                         last_whole_cut,
                         base: None,
                         fits: false,
@@ -822,6 +894,9 @@ impl Standbys {
                 // An operator who failed a held-back app over chose the
                 // copy over the new volume: the new generation copies it.
                 new_volume_in_place: None,
+                // Refused while the app is started afresh
+                // ([`super::failover::usable_for`]).
+                new_volume_on: None,
                 // The cut it activated is the newest whole one of this
                 // volume, now the new home's.
                 last_whole_cut: self
@@ -830,6 +905,35 @@ impl Standbys {
                     .and_then(|record| record.last_whole_cut.clone()),
             },
         );
+    }
+
+    /// Note that the council placed `app`'s replica on `home` at `epoch`. The
+    /// first time that starts it afresh, with the old volume's last copy
+    /// left on its standby, the record holds that copy from then on.
+    pub fn note_placement(
+        &mut self,
+        app: &AppId,
+        home: &NodeId,
+        epoch: u64,
+        moves: &crate::moves::Moves,
+    ) {
+        if let Some(record) = self.records.get_mut(app)
+            && record.new_volume_on.is_none()
+            && record.starts_afresh(home, epoch, moves)
+        {
+            record.new_volume_on = Some(home.clone());
+        }
+    }
+
+    /// What holds the app's record back so far, which a new assignment or a
+    /// loss keeps.
+    fn holds(&self, app: &AppId) -> (Option<NewVolumeInPlace>, Option<NodeId>) {
+        self.records.get(app).map_or((None, None), |record| {
+            (
+                record.new_volume_in_place.clone(),
+                record.new_volume_on.clone(),
+            )
+        })
     }
 
     /// The app's newest whole cut so far, which a new assignment or a loss
@@ -860,6 +964,12 @@ impl Standbys {
             .records
             .get_mut(app)
             .ok_or_else(|| StandbyRefusal::NoRecord(app.to_string()))?;
+        if let Some(first) = &record.new_volume_on {
+            return Err(StandbyRefusal::StartedAfresh {
+                app: app.to_string(),
+                node: first.to_string(),
+            });
+        }
         if let Some(held) = &record.new_volume_in_place {
             return Err(StandbyRefusal::HeldBack {
                 app: app.to_string(),

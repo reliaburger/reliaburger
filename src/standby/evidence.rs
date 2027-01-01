@@ -18,8 +18,10 @@ pub struct StandbyEvidence {
     pub state: StandbyState,
     /// The app's `max_loss`, in seconds.
     pub max_loss_secs: u64,
-    /// How old the newest complete copy is, in seconds: the data a failover
-    /// now would lose. `None` before the first copy.
+    /// How old the newest complete copy was when the app's node was last
+    /// heard from, in seconds: now, while that node is up. `None` before
+    /// the first copy. A copy kept of a volume the app no longer runs on
+    /// (`new_volume`) is aged to now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_age_secs: Option<u64>,
     /// Why it's lost, or why its node was last replaced.
@@ -34,7 +36,7 @@ pub struct StandbyEvidence {
     pub seeding_for_secs: Option<u64>,
     /// Set when the app was started afresh on another node with a new
     /// volume, and the standby keeps the last copy of the old one
-    /// ([`super::StandbyRecord::new_volume_elsewhere`]).
+    /// ([`super::StandbyRecord::new_volume_on`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_volume: Option<NewVolume>,
     /// Why the leader would leave the app's failover to an operator if its
@@ -47,6 +49,29 @@ pub struct StandbyEvidence {
     /// take its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_stuck: Option<FailoverStuck>,
+    /// How long the leader hasn't heard from the app's node, in seconds,
+    /// once that's longer than a writer lease: the age above stopped then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_silent_secs: Option<u64>,
+    /// The newest whole copy there is, on whichever node holds it, or
+    /// `None` without one. While a new standby seeds, that's an earlier
+    /// standby's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_copy: Option<WholeCopy>,
+    /// Why `relish volumes failover` would refuse to start the app from
+    /// `whole_copy` now, or `None` when it wouldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_failover: Option<String>,
+}
+
+/// The copy a failover would start the app from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholeCopy {
+    /// The node holding it.
+    pub node: String,
+    /// The most writes a failover onto it may lose, in seconds
+    /// ([`super::failover::loss_bound_secs`]).
+    pub may_lose_secs: u64,
 }
 
 /// A failover that needs recovery: committed, and not started on its new
@@ -62,9 +87,22 @@ pub struct FailoverStuck {
     pub reason: Option<String>,
 }
 
+/// What [`failover_evidence`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailoverEvidence {
+    /// [`StandbyEvidence::withheld`].
+    pub withheld: Option<String>,
+    /// [`StandbyEvidence::failover_stuck`].
+    pub stuck: Option<FailoverStuck>,
+    /// [`StandbyEvidence::no_failover`].
+    pub no_failover: Option<String>,
+}
+
 /// What `state` says about `app`'s failover that an operator should
-/// know: why the leader would leave it to them, and a failover that needs
-/// recovery. Reads the copy's age at `home_heard_unix_ms`, when the leader
+/// know: why the leader would leave it to them, whether they could do it
+/// themselves (as the council and `relish volumes failover` would judge
+/// it), and a failover that needs recovery. `live` names the cluster's live
+/// members, `None` when the caller can't tell. Reads the copy's age at `home_heard_unix_ms`, when the leader
 /// last heard from the app's home, as its failover does (review of #3385):
 /// while it waits out a dead home the copy goes on ageing, but nothing more
 /// is there to lose. Reads the standby's fencing from
@@ -75,17 +113,27 @@ pub fn failover_evidence(
     app: &AppId,
     home_heard_unix_ms: u64,
     fencing: &super::failover::FencingMap,
-) -> (Option<String>, Option<FailoverStuck>) {
-    let withheld = super::failover::candidates(state, false)
-        .into_iter()
-        .find(|change| &change.app == app)
-        .and_then(|change| {
+    live: Option<&std::collections::HashSet<String>>,
+) -> FailoverEvidence {
+    let (withheld, no_failover) = match super::failover::manual(state, app, None) {
+        Err(refusal) => (None, Some(refusal.to_string())),
+        Ok(change) => {
             let target = super::failover::TargetFencing::of(fencing, &change.to);
-            super::failover::withheld_all(state, &change, home_heard_unix_ms, target)
-                .into_iter()
-                .find(|why| !why.waits_for_report())
-        })
-        .map(|why| why.to_string());
+            let reasons: Vec<_> =
+                super::failover::withheld_all(state, &change, home_heard_unix_ms, target)
+                    .into_iter()
+                    .filter(|why| !why.waits_for_report())
+                    .collect();
+            let refused = reasons
+                .iter()
+                .find(|why| !why.by_hand_possible())
+                .map(ToString::to_string);
+            let away = live
+                .is_some_and(|live| !live.contains(&change.to.0))
+                .then(|| format!("{}, which holds the copy, is out of the cluster", change.to));
+            (reasons.first().map(ToString::to_string), refused.or(away))
+        }
+    };
     let stuck = state
         .moves
         .records
@@ -101,7 +149,11 @@ pub fn failover_evidence(
             target: record.target.0.clone(),
             reason: record.reason.clone(),
         });
-    (withheld, stuck)
+    FailoverEvidence {
+        withheld,
+        stuck,
+        no_failover,
+    }
 }
 
 /// An app started afresh elsewhere, whose standby keeps the old volume's
@@ -116,6 +168,15 @@ pub struct NewVolume {
     /// ([`super::StandbyRecord::new_volume_in_place`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_place_volume: Option<String>,
+}
+
+impl NewVolume {
+    /// Whether the app is back on the node its copy was taken from, after
+    /// running elsewhere: on its old volume or another one, which the
+    /// council can't tell (#3453).
+    pub fn back_home(&self) -> bool {
+        self.in_place_volume.is_none() && self.now_on == self.old_home
+    }
 }
 
 impl StandbyEvidence {
@@ -157,9 +218,13 @@ impl StandbyEvidence {
                 |_| format!("{}s", self.max_loss_secs),
                 |loss| loss.to_string(),
             );
+        let then = match self.home_silent_secs {
+            Some(_) => " when its node was last heard from",
+            None => "",
+        };
         let age = self
             .copy_age_secs
-            .map(|secs| format!("copy {} old", short_duration(secs)));
+            .map(|secs| format!("copy {} old{then}", short_duration(secs)));
         if let Some(moved) = &self.new_volume
             && let Some(volume) = &moved.in_place_volume
         {
@@ -170,6 +235,18 @@ impl StandbyEvidence {
                 moved.now_on,
                 self.node.as_deref().unwrap_or("?"),
                 age.unwrap_or_else(|| "no copy".to_string()),
+            );
+        }
+        if let Some(moved) = &self.new_volume
+            && moved.back_home()
+        {
+            return format!(
+                "standby on {} keeps a copy of the volume the app had on {home} before it was \
+                 started afresh, {}; the app runs on {home} again, where nothing has copied its \
+                 volume since, so it has no standby (max_loss {window})",
+                self.node.as_deref().unwrap_or("?"),
+                age.unwrap_or_else(|| "no copy".to_string()),
+                home = moved.old_home,
             );
         }
         if let Some(moved) = &self.new_volume {
@@ -233,8 +310,7 @@ pub fn short_duration(secs: u64) -> String {
 }
 
 /// The standby evidence of `app`, whose spec is `spec` and whose replica
-/// is now on `placed` (node and ownership epoch), if it's placed; `None`
-/// when it has no `[standby]`.
+/// is now on `placed`, if it's placed; `None` when it has no `[standby]`.
 ///
 /// `now_unix_ms` is the leader's wall clock as it answers. Every time in a
 /// record is on the leader's clock too: when it assigned the standby, and
@@ -248,7 +324,7 @@ pub fn evidence(
     standbys: &Standbys,
     app: &AppId,
     spec: &AppSpec,
-    placed: Option<(&crate::meat::NodeId, u64)>,
+    placed: Option<&crate::meat::NodeId>,
     now_unix_ms: u64,
     home_heard_unix_ms: u64,
 ) -> Option<StandbyEvidence> {
@@ -266,23 +342,37 @@ pub fn evidence(
             new_volume: None,
             withheld: None,
             failover_stuck: None,
+            home_silent_secs: None,
+            whole_copy: None,
+            no_failover: None,
         });
     };
     let state = record.state(home_heard_unix_ms, max_loss.as_millis());
-    let new_volume = match &record.new_volume_in_place {
-        Some(held) => Some(NewVolume {
+    let new_volume = match (&record.new_volume_on, &record.new_volume_in_place) {
+        (Some(first), _) => Some(NewVolume {
+            old_home: record.home.0.clone(),
+            now_on: placed.unwrap_or(first).0.clone(),
+            in_place_volume: None,
+        }),
+        (None, Some(held)) => Some(NewVolume {
             old_home: held.node.0.clone(),
             now_on: held.node.0.clone(),
             in_place_volume: Some(held.volume.clone()),
         }),
-        None => placed
-            .filter(|(node, epoch)| record.new_volume_elsewhere(node, *epoch))
-            .map(|(node, _)| NewVolume {
-                old_home: record.home.0.clone(),
-                now_on: node.0.clone(),
-                in_place_volume: None,
-            }),
+        (None, None) => None,
     };
+    // Once the app has failed over, the cut it started from is on its own
+    // node: no copy to fall back on.
+    let whole_copy = record
+        .usable_cut()
+        .filter(|(holder, _)| new_volume.is_some() || *holder != &record.home)
+        .map(|(holder, cut)| WholeCopy {
+            node: holder.0.clone(),
+            may_lose_secs: super::failover::loss_bound_secs(
+                cut.taken_at_unix_ms,
+                home_heard_unix_ms,
+            ),
+        });
     if new_volume.is_some()
         && let Some((holder, cut)) = record.usable_cut()
     {
@@ -305,13 +395,17 @@ pub fn evidence(
             new_volume,
             withheld: None,
             failover_stuck: None,
+            home_silent_secs: None,
+            whole_copy,
+            no_failover: None,
         });
     }
+    let silent_secs = now_unix_ms.saturating_sub(home_heard_unix_ms) / 1000;
     Some(StandbyEvidence {
         node: record.node.as_ref().map(|node| node.0.clone()),
         state,
         max_loss_secs,
-        copy_age_secs: record.cut_age_ms(now_unix_ms).map(|age| age / 1000),
+        copy_age_secs: record.cut_age_ms(home_heard_unix_ms).map(|age| age / 1000),
         reason: record.reason.clone(),
         fits: record.fits,
         seeding_for_secs: (state == StandbyState::Seeding)
@@ -319,6 +413,10 @@ pub fn evidence(
         new_volume,
         withheld: None,
         failover_stuck: None,
+        home_silent_secs: (silent_secs > crate::moves::writer_lease::LEASE.as_secs())
+            .then_some(silent_secs),
+        whole_copy,
+        no_failover: None,
     })
 }
 
@@ -432,6 +530,50 @@ mod tests {
         );
     }
 
+    /// A copy's age, and what it may lose, stop where the app's node was
+    /// last heard from: that's what a failover is judged by.
+    #[test]
+    fn a_silent_homes_copy_keeps_the_age_it_had_at_its_last_word() {
+        let mut standbys = assigned();
+        standbys
+            .apply(
+                &StandbyChange::Cut {
+                    app: db(),
+                    generation: 1,
+                    node: NodeId::new("b"),
+                    cut: StandbyCut {
+                        name: "g1-1".into(),
+                        sequence: 1,
+                        recorded_at_unix_ms: 0,
+                        taken_at_unix_ms: 1_000,
+                        epoch: 0,
+                        bytes: 5,
+                        volume_ids: Default::default(),
+                    },
+                    at_unix_ms: 2_000,
+                },
+                &on_a(),
+            )
+            .unwrap();
+        let (heard, now) = (159_400, 357_000);
+        let silent = evidence(&standbys, &db(), &spec(), None, now, heard).unwrap();
+        assert_eq!(
+            silent.describe(),
+            "standby on b, copy 2m 38s old when its node was last heard from (max_loss 5m)"
+        );
+        assert_eq!(silent.home_silent_secs, Some(197));
+        assert_eq!(
+            silent.whole_copy,
+            Some(WholeCopy {
+                node: "b".into(),
+                may_lose_secs: 219,
+            })
+        );
+        // Within a lease the node may just be between two renewals.
+        let up = evidence(&standbys, &db(), &spec(), None, heard + 9_000, heard).unwrap();
+        assert_eq!(up.home_silent_secs, None);
+    }
+
     /// Review of #3288: a first copy says how long it has been on its way,
     /// on the leader's clock, and counts as slow an hour past its window.
     #[test]
@@ -490,7 +632,8 @@ mod tests {
             )
             .unwrap();
         let c = NodeId::new("c");
-        let moved = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000, 61_000).unwrap();
+        standbys.note_placement(&db(), &c, 0, &Default::default());
+        let moved = evidence(&standbys, &db(), &spec(), Some(&c), 61_000, 61_000).unwrap();
         assert_eq!(
             moved.new_volume,
             Some(NewVolume {
@@ -504,13 +647,17 @@ mod tests {
             "standby on b keeps the last copy of the volume the app had on a, copy 1m old; the \
              app now runs on c with a new volume that has no standby (max_loss 5m)"
         );
+        // #3453: back on its old home, which may have a new volume of its
+        // own, it says so, and that nothing has copied it.
         let a = NodeId::new("a");
+        let back = evidence(&standbys, &db(), &spec(), Some(&a), 61_000, 61_000).unwrap();
         assert_eq!(
-            evidence(&standbys, &db(), &spec(), Some((&a, 0)), 61_000, 61_000)
-                .unwrap()
-                .new_volume,
-            None
+            back.describe(),
+            "standby on b keeps a copy of the volume the app had on a before it was started \
+             afresh, copy 1m old; the app runs on a again, where nothing has copied its volume \
+             since, so it has no standby (max_loss 5m)"
         );
+        assert!(back.needs_attention());
 
         // Review of #3288, B: a new standby d seeding when the app started
         // afresh still names b's copy, the one that holds the data.
@@ -530,7 +677,7 @@ mod tests {
                 &on_a(),
             )
             .unwrap();
-        let reseeding = evidence(&standbys, &db(), &spec(), Some((&c, 0)), 61_000, 61_000).unwrap();
+        let reseeding = evidence(&standbys, &db(), &spec(), Some(&c), 61_000, 61_000).unwrap();
         assert_eq!(reseeding.node.as_deref(), Some("b"));
         assert_eq!(reseeding.copy_age_secs, Some(60));
     }

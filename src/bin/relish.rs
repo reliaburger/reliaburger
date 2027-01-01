@@ -751,6 +751,11 @@ enum Command {
         /// it, someone else's lease refuses the change, naming them.
         #[arg(long)]
         break_lease: bool,
+        /// Build the file's `[build.*]` sections first, as `relish build`
+        /// does, and apply only if every one of them built. The file must
+        /// be a local one. With --dry-run, say what it would build.
+        #[arg(long, conflicts_with = "rerun_jobs")]
+        build: bool,
         /// Return once every app in the file runs its replicas, passes its
         /// health checks and has finished rolling out, printing progress.
         /// Exits 1 when one isn't ready in time, naming it and why; 3, 4 or
@@ -3232,6 +3237,7 @@ async fn main() -> ExitCode {
             dry_run,
             rerun_jobs,
             break_lease,
+            build,
             wait,
             timeout,
         } => match reliaburger::relish::manifest::ManifestSource::parse(
@@ -3239,6 +3245,21 @@ async fn main() -> ExitCode {
             path.as_deref().or(file.as_deref()).unwrap_or_default(),
         ) {
             Err(error) => Err(error),
+            Ok(source) if build && dry_run => {
+                reliaburger::relish::apply_build::dry_run(&source, cli.output).await
+            }
+            Ok(source) if build => {
+                use reliaburger::relish::{apply_build, apply_wait};
+                let wait = wait.then_some(timeout);
+                // Exits as `--wait` does: 1 only for "applied, not ready".
+                return match apply_build::run(&source, cli.output, break_lease, wait).await {
+                    Err(error) => {
+                        report(&error);
+                        ExitCode::from(apply_wait::failure_exit_code(&error))
+                    }
+                    outcome => finish_outcome(outcome),
+                };
+            }
             Ok(source) if wait => {
                 use reliaburger::relish::apply_wait;
                 // Without --timeout the wait outlives the slowest app's
@@ -6843,7 +6864,7 @@ mod tests {
     fn parse_apply_command() {
         let cli = parse(&["relish", "apply", "config.toml"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Apply { ref path, file: None, dry_run: false, rerun_jobs: false, break_lease: false, wait: false, timeout: None } if path.as_deref() == Some("config.toml"))
+            matches!(cli.command, Command::Apply { ref path, file: None, dry_run: false, rerun_jobs: false, break_lease: false, build: false, wait: false, timeout: None } if path.as_deref() == Some("config.toml"))
         );
     }
 
@@ -6874,6 +6895,27 @@ mod tests {
 
     /// #2240: `--wait` takes no value, so `apply --wait app.toml` reads
     /// the file as the manifest; `--timeout` bounds it and needs it.
+    #[test]
+    fn parse_apply_build_alone_with_wait_and_with_dry_run() {
+        for (flags, waits, dry) in [
+            (vec!["--build"], false, false),
+            (vec!["--build", "--wait", "--timeout", "90s"], true, false),
+            (vec!["--build", "--dry-run"], false, true),
+        ] {
+            let args: Vec<&str> = ["relish", "apply", "app.toml"]
+                .into_iter()
+                .chain(flags)
+                .collect();
+            let cli = parse(&args).unwrap();
+            assert!(
+                matches!(cli.command, Command::Apply { build: true, wait, dry_run, .. } if wait == waits && dry_run == dry)
+            );
+        }
+        // A job's rerun applies nothing, so there's nothing to build for.
+        let rerun = ["relish", "apply", "app.toml", "--build", "--rerun-jobs"];
+        assert!(parse(&rerun).is_err());
+    }
+
     #[test]
     fn parse_apply_wait_and_its_timeout() {
         let cli = parse(&["relish", "apply", "--wait", "app.toml"]).unwrap();

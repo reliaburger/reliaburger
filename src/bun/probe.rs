@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use super::health::{HealthCheckConfig, HealthStatus, ProbeKind};
+use super::health::{HealthCheckConfig, HealthStatus, ProbeKind, failure_words};
 use crate::grill::{Grill, InstanceId};
 
 /// Most exec probes one node runs at once (#634, decision 7). Each is a
@@ -79,6 +79,9 @@ pub struct ProbeReport {
     /// bytes. The app wrote it, so it's shown as untrusted text. `None` for
     /// the network kinds.
     pub output: Option<String>,
+    /// The status an HTTP check was answered with, when it was answered.
+    /// The number only: the reason phrase and the body are the app's text.
+    pub http_status: Option<u16>,
 }
 
 impl From<HealthStatus> for ProbeReport {
@@ -86,7 +89,15 @@ impl From<HealthStatus> for ProbeReport {
         Self {
             status,
             output: None,
+            http_status: None,
         }
+    }
+}
+
+impl ProbeReport {
+    /// How the probe failed, in the node's words; `None` when it passed.
+    pub fn failure(&self) -> Option<String> {
+        failure_words(self.status, self.output.as_deref(), self.http_status)
     }
 }
 
@@ -169,7 +180,7 @@ pub async fn probe_instance<G: Grill>(
 ) -> Result<ProbeReport, ProbeError> {
     match &config.kind {
         ProbeKind::Exec { command } => probe_exec(target, command, config.timeout).await,
-        _ => probe(config, target.host).await.map(ProbeReport::from),
+        _ => probe_network(config, target.host).await,
     }
 }
 
@@ -178,11 +189,18 @@ pub async fn probe_instance<G: Grill>(
 /// needs the runtime, so it goes through [`probe_instance`]; here it's a
 /// local error.
 pub async fn probe(config: &HealthCheckConfig, host: &str) -> Result<HealthStatus, ProbeError> {
+    probe_network(config, host)
+        .await
+        .map(|report| report.status)
+}
+
+/// [`probe`], with the status an HTTP check was answered with.
+async fn probe_network(config: &HealthCheckConfig, host: &str) -> Result<ProbeReport, ProbeError> {
     match &config.kind {
         ProbeKind::Http { path, tls, port } => {
             probe_http(path, *tls, *port, host, config.timeout).await
         }
-        ProbeKind::Tcp { port } => Ok(probe_tcp(host, *port, config.timeout).await),
+        ProbeKind::Tcp { port } => Ok(probe_tcp(host, *port, config.timeout).await.into()),
         ProbeKind::Exec { .. } => Err(ProbeError::Unsupported("exec")),
     }
 }
@@ -231,6 +249,7 @@ async fn probe_exec<G: Grill>(
                 "no exit within {}s; the command was killed",
                 timeout.as_secs()
             )),
+            http_status: None,
         });
     };
     let output = ran.map_err(|error| ProbeError::Exec(error.to_string()))?;
@@ -256,6 +275,7 @@ async fn probe_exec<G: Grill>(
     Ok(ProbeReport {
         status,
         output: Some(cut_to(evidence, EXEC_OUTPUT_LIMIT)),
+        http_status: None,
     })
 }
 
@@ -279,22 +299,26 @@ async fn probe_http(
     port: u16,
     host: &str,
     timeout: Duration,
-) -> Result<HealthStatus, ProbeError> {
+) -> Result<ProbeReport, ProbeError> {
     let url = probe_url(path, tls, port, host)?;
     let client = probe_client().as_ref().map_err(Clone::clone)?;
     match tokio::time::timeout(timeout, client.get(url).timeout(timeout).send()).await {
-        Ok(Ok(response)) => Ok(if response.status().is_success() {
-            HealthStatus::Healthy
-        } else {
-            HealthStatus::Unhealthy
+        Ok(Ok(response)) => Ok(ProbeReport {
+            status: if response.status().is_success() {
+                HealthStatus::Healthy
+            } else {
+                HealthStatus::Unhealthy
+            },
+            output: None,
+            http_status: Some(response.status().as_u16()),
         }),
         Ok(Err(error)) if error.is_builder() => Err(ProbeError::Request(error.to_string())),
         Ok(Err(error)) => Ok(if error.is_timeout() {
-            HealthStatus::Timeout
+            HealthStatus::Timeout.into()
         } else {
-            HealthStatus::ConnectionRefused
+            HealthStatus::ConnectionRefused.into()
         }),
-        Err(_) => Ok(HealthStatus::Timeout),
+        Err(_) => Ok(HealthStatus::Timeout.into()),
     }
 }
 
@@ -809,10 +833,13 @@ mod tests {
             assert!(socket.read(&mut request).await.unwrap() > 0);
             socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\n\r\n").await.unwrap();
         });
-        assert_eq!(
-            probe(&test_config(port), "127.0.0.1").await.unwrap(),
-            HealthStatus::Unhealthy
-        );
+        // The answer is named by its number, never by the phrase the app
+        // wrote beside it (#3375).
+        let report = probe_network(&test_config(port), "127.0.0.1")
+            .await
+            .unwrap();
+        assert_eq!(report.status, HealthStatus::Unhealthy);
+        assert_eq!(report.failure().as_deref(), Some("302"));
         server.await.unwrap();
     }
 

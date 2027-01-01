@@ -26,7 +26,10 @@ use crate::meat::NodeId;
 use crate::mustard::membership::MembershipSnapshot;
 
 use super::transport::ReportingTransport;
-use super::types::{NodeCapabilityReport, NodeReadinessReport, ReportingMessage, StateReport};
+use super::types::{
+    NodeCapabilityReport, NodeReadinessReport, ReportHealthStatus, ReportingMessage, RunningApp,
+    StateReport,
+};
 
 /// How many stale windows an entry may age before it is evicted outright
 /// (as opposed to merely listed in `stale_nodes`).
@@ -100,6 +103,54 @@ pub struct AggregatedState {
     pub capability_overdue_since: HashMap<NodeId, Instant>,
     /// Fresh critical-subsystem evidence. Absence means unready.
     pub readiness: HashMap<NodeId, NodeReadinessReport>,
+    /// How many reports so far brought news the leader acts on
+    /// ([`brings_news`]). The leader's loop runs early when it grows
+    /// (#3374); the number itself means nothing.
+    pub news: u64,
+}
+
+/// Whether `report` says something the leader acts on that `previous`, the
+/// same node's last report, didn't: an instance that serves or has stopped
+/// being healthy, or a version the node has finished deploying. It's what a
+/// node reports early for (`bun::agent::report_news`), read from the other
+/// end, so a report that came on the timer counts just the same.
+fn brings_news(previous: &StateReport, report: &StateReport) -> bool {
+    let known: HashSet<_> = previous.running_apps.iter().filter_map(standing).collect();
+    report
+        .running_apps
+        .iter()
+        .filter_map(standing)
+        .any(|instance| !known.contains(&instance))
+        || report
+            .rollouts
+            .iter()
+            .any(|version| !previous.rollouts.contains(version))
+}
+
+/// Which instance `app` is and whether it serves, or `None` while it's
+/// neither serving nor in trouble. The execution tells a replacement from
+/// the instance whose index it took.
+fn standing(
+    app: &RunningApp,
+) -> Option<(
+    &str,
+    &str,
+    u32,
+    Option<&crate::grill::RuntimeExecution>,
+    bool,
+)> {
+    let serves = match app.health_status {
+        ReportHealthStatus::Healthy => true,
+        ReportHealthStatus::Unhealthy { .. } => false,
+        ReportHealthStatus::Starting | ReportHealthStatus::Unknown => return None,
+    };
+    Some((
+        &app.namespace,
+        &app.app_name,
+        app.instance_id,
+        app.execution.as_ref(),
+        serves,
+    ))
 }
 
 impl AggregatedState {
@@ -159,6 +210,8 @@ pub struct ReportAggregator<T: ReportingTransport> {
     capability_entries: HashMap<NodeId, CapabilityEntry>,
     readiness_entries: HashMap<NodeId, ReadinessEntry>,
     watch_tx: watch::Sender<AggregatedState>,
+    /// See [`AggregatedState::news`].
+    news: u64,
     rollup_store: Option<Arc<RwLock<RollupStore>>>,
     /// The queue into the rollup ingest task, while [`run`](Self::run) runs.
     rollup_tx: Option<tokio::sync::mpsc::Sender<crate::mayo::rollup::NodeRollup>>,
@@ -211,6 +264,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
             capability_entries: HashMap::new(),
             readiness_entries: HashMap::new(),
             watch_tx,
+            news: 0,
             rollup_store,
             rollup_tx: None,
             rollups_dropped: 0,
@@ -408,6 +462,16 @@ impl<T: ReportingTransport> ReportAggregator<T> {
         self.refresh_report_deadlines(false);
         self.report_freshness
             .insert(report.node_id.clone(), Instant::now());
+        // The first report of an epoch isn't news: a new leader hears from
+        // every node at once, and has its learning period for that.
+        let epoch = self.current_epoch();
+        if self
+            .entries
+            .get(&report.node_id)
+            .is_some_and(|last| last.epoch == epoch && brings_news(&last.report, &report))
+        {
+            self.news += 1;
+        }
         self.entries.insert(
             report.node_id.clone(),
             ReportEntry {
@@ -629,6 +693,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
             capabilities,
             capability_overdue_since,
             readiness,
+            news: self.news,
         }
     }
 
@@ -652,7 +717,7 @@ impl<T: ReportingTransport> ReportAggregator<T> {
 mod tests {
     use super::*;
     use crate::reporting::transport::InMemoryReportingNetwork;
-    use crate::reporting::types::ResourceUsage;
+    use crate::reporting::types::{ResourceUsage, RolloutReport};
     use std::time::SystemTime;
 
     fn addr(port: u16) -> std::net::SocketAddr {
@@ -1603,5 +1668,143 @@ mod tests {
             state.stale_since.get(&NodeId::new("silent")),
             Some(&(listening + timeout))
         );
+    }
+
+    fn running(name: &str, generation: &str, health: ReportHealthStatus) -> RunningApp {
+        RunningApp {
+            execution: Some(crate::grill::RuntimeExecution {
+                instance_id: crate::grill::InstanceId(format!("default__{name}-0-{generation}")),
+                generation: crate::grill::RuntimeGeneration::process(generation),
+            }),
+            app_name: name.to_string(),
+            namespace: "default".to_string(),
+            instance_id: 0,
+            image: "web:v1".to_string(),
+            port: Some(30_000),
+            health_status: health,
+            uptime: Duration::from_secs(1),
+            resource_usage: Default::default(),
+        }
+    }
+
+    /// Store `reports` of one node in turn, and say which brought news.
+    async fn news_of(reports: Vec<StateReport>) -> Vec<bool> {
+        let net = InMemoryReportingNetwork::new();
+        let transport = net.register(addr(1)).await;
+        let (mut aggregator, rx) = ReportAggregator::new(
+            transport,
+            test_config(),
+            CancellationToken::new(),
+            None,
+            None,
+            None,
+        );
+        reports
+            .into_iter()
+            .map(|report| {
+                let before = rx.borrow().news;
+                aggregator.insert_local_report(report);
+                let after = rx.borrow().news;
+                after > before
+            })
+            .collect()
+    }
+
+    fn with(apps: Vec<RunningApp>) -> StateReport {
+        StateReport {
+            running_apps: apps,
+            ..report("w1")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_instance_that_serves_or_stops_being_healthy_is_news_once() {
+        use ReportHealthStatus::{Healthy, Starting, Unhealthy};
+        let web = |health| with(vec![running("web", "g1", health)]);
+        let sick = |failures| {
+            web(Unhealthy {
+                consecutive_failures: failures,
+            })
+        };
+        assert_eq!(
+            news_of(vec![
+                with(vec![]),
+                web(Starting),
+                web(Healthy),
+                web(Healthy),
+                sick(3),
+                sick(4),
+                web(Healthy),
+                with(vec![]),
+            ])
+            .await,
+            [false, false, true, false, true, false, true, false]
+        );
+    }
+
+    /// A replacement takes over the old instance's index.
+    #[tokio::test]
+    async fn a_replacement_under_the_same_index_is_news() {
+        let web = |generation| {
+            with(vec![running(
+                "web",
+                generation,
+                ReportHealthStatus::Healthy,
+            )])
+        };
+        assert_eq!(
+            news_of(vec![with(vec![]), web("g1"), web("g2")]).await,
+            [false, true, true]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_deploy_is_news_and_a_started_one_is_not() {
+        let converged = |fingerprints: &[&str]| StateReport {
+            rollouts: fingerprints
+                .iter()
+                .map(|fingerprint| RolloutReport {
+                    app_name: "web".to_string(),
+                    namespace: "default".to_string(),
+                    fingerprint: fingerprint.to_string(),
+                })
+                .collect(),
+            ..report("w1")
+        };
+        assert_eq!(
+            news_of(vec![
+                converged(&["v1"]),
+                converged(&[]),
+                converged(&["v2"]),
+                converged(&["v2"]),
+            ])
+            .await,
+            [false, false, true, false]
+        );
+    }
+
+    /// A new leader hears of everything at once, and its learning period
+    /// has its own clock: the tick takes those.
+    #[tokio::test]
+    async fn the_first_report_of_a_node_in_an_epoch_is_not_news() {
+        let net = InMemoryReportingNetwork::new();
+        let transport = net.register(addr(1)).await;
+        let (epoch_tx, epoch_rx) = watch::channel(1);
+        let (mut aggregator, rx) = ReportAggregator::new(
+            transport,
+            test_config(),
+            CancellationToken::new(),
+            None,
+            Some(epoch_rx),
+            None,
+        );
+        aggregator.insert_local_report(with(vec![]));
+        epoch_tx.send(2).unwrap();
+        aggregator.insert_local_report(with(vec![running(
+            "web",
+            "g1",
+            ReportHealthStatus::Healthy,
+        )]));
+        assert_eq!(rx.borrow().news, 0);
     }
 }

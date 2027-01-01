@@ -45,6 +45,9 @@ pub struct DeployConfig {
     pub health_timeout: Duration,
     /// Automatically revert on health check failure.
     pub auto_rollback: bool,
+    /// Give up on a replacement after this many failed probes in a row;
+    /// `None` waits out the health wait, however many fail (#3375).
+    pub max_failed_probes: Option<u32>,
 }
 
 impl Default for DeployConfig {
@@ -56,6 +59,7 @@ impl Default for DeployConfig {
             drain_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
             auto_rollback: true,
+            max_failed_probes: None,
         }
     }
 }
@@ -97,6 +101,13 @@ impl DeployConfig {
                 ));
             }
         }
+        if spec.max_failed_probes == Some(0) {
+            return Err(
+                "max_failed_probes must be at least 1: leave it out to wait the whole \
+                 health_timeout"
+                    .to_string(),
+            );
+        }
         let config = Self::from_spec(spec);
         config.validate()?;
         Ok(config)
@@ -129,6 +140,7 @@ impl DeployConfig {
         if let Some(v) = spec.auto_rollback {
             cfg.auto_rollback = v;
         }
+        cfg.max_failed_probes = spec.max_failed_probes;
         cfg
     }
 
@@ -1756,6 +1768,7 @@ mod tests {
             drain_timeout: Some("60s".to_string()),
             health_timeout: Some("2m".to_string()),
             auto_rollback: Some(false),
+            max_failed_probes: Some(5),
         };
         let cfg = DeployConfig::from_spec(&spec);
         assert_eq!(cfg.max_surge, 2);
@@ -1763,6 +1776,9 @@ mod tests {
         assert_eq!(cfg.drain_timeout, Duration::from_secs(60));
         assert_eq!(cfg.health_timeout, Duration::from_secs(120));
         assert!(!cfg.auto_rollback);
+        assert_eq!(cfg.max_failed_probes, Some(5));
+        // A slow starter's first probes fail too, so it's off by default.
+        assert_eq!(DeployConfig::default().max_failed_probes, None);
     }
 
     // -- Duration parsing ---

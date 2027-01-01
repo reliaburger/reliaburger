@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod apply_build;
 pub mod apply_wait;
 pub mod apps_cmd;
 pub mod audit_cmd;
@@ -24,6 +25,7 @@ pub mod diff;
 pub mod events_cmd;
 pub mod exec_answer;
 pub mod exec_session;
+pub mod failing_checks;
 pub mod fault;
 pub mod fmt;
 pub mod gym;
@@ -353,6 +355,13 @@ pub enum RelishError {
     /// The API returned an error.
     #[error("API error (status {status}): {body}")]
     ApiError { status: u16, body: String },
+
+    /// An image build ran and failed.
+    #[error("build failed: {reason}")]
+    BuildFailed {
+        /// The last of what the build printed, or why the node gave up.
+        reason: String,
+    },
 
     /// `relish drain` stopped waiting with work left on the node: its
     /// timeout passed, or only workloads that can't move remain (#656).

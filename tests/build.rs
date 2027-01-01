@@ -55,6 +55,8 @@ struct HarnessOptions {
     architecture: String,
     /// Members gossip has declared dead.
     down: Vec<NodeMembershipInfo>,
+    /// Binds an applied image's tag to the digest the catalogue holds.
+    binder: Option<reliaburger::pickle::binding::ImageBinder>,
 }
 
 struct Harness {
@@ -64,9 +66,16 @@ struct Harness {
 
 impl Harness {
     async fn start(options: HarnessOptions) -> Self {
+        Self::start_on(ProcessGrill::new(), options).await
+    }
+
+    /// A node whose workloads run on `grill`.
+    async fn start_on<G>(grill: G, options: HarnessOptions) -> Self
+    where
+        G: reliaburger::grill::Grill + Clone + 'static,
+    {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let shutdown = CancellationToken::new();
-        let grill = ProcessGrill::new();
         let port_allocator = PortAllocator::new(44000, 45000);
         let agent_shutdown = shutdown.clone();
         let mut agent = BunAgent::new(grill, port_allocator, cmd_rx, agent_shutdown);
@@ -165,6 +174,10 @@ impl Harness {
             None,
         )
         .layer(axum::Extension(known));
+        let app = match options.binder {
+            Some(binder) => app.layer(axum::Extension(binder)),
+            None => app,
+        };
         let server_shutdown = shutdown.clone();
         let server_task = tokio::spawn(async move {
             axum::serve(listener, app)
@@ -1498,6 +1511,239 @@ async fn a_buildah_build_for_one_architecture_lands_as_one_signed_image() {
     assert_eq!(buildah_output(&settings, &["containers", "-q"]).trim(), "");
     assert_eq!(buildah_output(&settings, &["images", "-q"]).trim(), "");
 
+    registry_shutdown.cancel();
+}
+
+/// #3377: `relish apply --build` with a real Buildah. The manifest names one
+/// tag throughout; each run builds it, pushes it and binds the app to the
+/// digest that was pushed, so a changed page is a new spec. A Dockerfile
+/// that fails applies nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Buildah and RELIABURGER_BUILDAH_TESTS=1; run with make test-linux"]
+async fn apply_build_rolls_a_changed_image_out_under_the_same_tag() {
+    use reliaburger::meat::AppId;
+    use reliaburger::relish::OutputFormat::Json;
+    use reliaburger::relish::apply_build::{ApplyData, Stage, build_and_apply};
+    use reliaburger::relish::{client::BunClient, manifest::ManifestSource};
+
+    assert!(
+        std::env::var("RELIABURGER_BUILDAH_TESTS").is_ok(),
+        "set RELIABURGER_BUILDAH_TESTS=1 after installing Buildah"
+    );
+    let council = single_node_leader_with_security().await;
+    let (registry_port, catalog, registry_shutdown, _dir) =
+        start_registry_with_council(Some(Arc::clone(&council))).await;
+    let storage = tempfile::tempdir().unwrap();
+    let harness = Harness::start(HarnessOptions {
+        council: Some(Arc::clone(&council)),
+        node_name: Some("node-1".to_string()),
+        architecture: std::env::consts::ARCH.to_string(),
+        registry_port,
+        pickle_catalog: Some(catalog),
+        build_settings: Some(isolated_build_settings(storage.path())),
+        binder: Some(reliaburger::pickle::binding::ImageBinder::with_upstream(
+            // Never asked: the catalogue holds the tag.
+            Arc::new(reliaburger::pickle::upstream::OciUpstream::new(
+                Default::default(),
+            )),
+        )),
+        ..Default::default()
+    })
+    .await;
+    let client = BunClient::new_with_token(&harness.base_url, None).with_service_endpoints(
+        reliaburger::bun::capabilities::ServiceEndpoints {
+            registry: Some(format!("http://127.0.0.1:{registry_port}")),
+            ..Default::default()
+        },
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let context = directory.path().join("web");
+    std::fs::create_dir(&context).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(context.join(name), text).unwrap();
+    write("Dockerfile", "FROM scratch\nCOPY page /page\n");
+    let manifest = directory.path().join("app.toml");
+    std::fs::write(
+        &manifest,
+        "[build.web]\ncontext = \"web\"\ndestination = \"pickle://web:dev\"\n\
+         [app.web]\nimage = \"web:dev\"\n",
+    )
+    .unwrap();
+    let source = ManifestSource::File(manifest);
+    let web = AppId::new("web", "default");
+
+    let mut specs = Vec::new();
+    for page in ["one", "two"] {
+        write("page", page);
+        let data = build_and_apply(&source, Json, None, &client).await.unwrap();
+        let ApplyData::Applied(data) = data else {
+            panic!("nothing was asked to wait: {data:?}");
+        };
+        assert_eq!(data.stages.reached, Stage::Apply);
+        assert_eq!(data.stages.image_count, 1);
+        let pushed = council.manifest_catalog().await;
+        let pushed = pushed.get_manifest_by_tag("web", "dev").unwrap();
+        let spec = council.desired_state().await.apps[&web].clone();
+        assert_eq!(
+            spec.image,
+            Some(format!("web:dev@{}", pushed.digest.as_str())),
+            "the app runs what this build pushed"
+        );
+        specs.push(spec);
+    }
+    assert_ne!(specs[0], specs[1], "a changed page is a new spec");
+
+    write("Dockerfile", "FROM scratch\nCOPY missing /page\n");
+    let stopped = build_and_apply(&source, Json, None, &client)
+        .await
+        .unwrap_err();
+    let stages = stopped.stages.expect("the build started");
+    assert_eq!(stages.reached, Stage::Build);
+    let output = stages.first_failure.unwrap().output.unwrap();
+    assert!(
+        output.lines().iter().any(|line| line.contains("missing")),
+        "{output:?}"
+    );
+    let after = council.desired_state().await.apps[&web].clone();
+    assert_eq!(after, specs[1], "a failed build leaves the app alone");
+
+    registry_shutdown.cancel();
+}
+
+/// #3377: `relish apply --build --wait` from an edit to a ready app, with a
+/// real Buildah and runc on a standalone node. Built again with nothing
+/// changed, the image has a new digest all the same (its config records when
+/// it was built), so the app rolls out again: the answer says so, and it
+/// ends ready.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires root, runc, Buildah, static /usr/bin/busybox, RELIABURGER_BUILDAH_TESTS=1 and RELIABURGER_RUNC_TESTS=1; run with make test-linux"]
+async fn an_unchanged_page_built_again_still_ends_ready() {
+    use reliaburger::grill::ImageStore;
+    use reliaburger::grill::runc::RuncGrill;
+    use reliaburger::relish::OutputFormat::Json;
+    use reliaburger::relish::apply_build::{ApplyData, Stage, Wait, build_and_apply};
+    use reliaburger::relish::{client::BunClient, manifest::ManifestSource};
+
+    assert!(
+        std::env::var("RELIABURGER_BUILDAH_TESTS").is_ok()
+            && std::env::var("RELIABURGER_RUNC_TESTS").is_ok(),
+        "set RELIABURGER_BUILDAH_TESTS=1 and RELIABURGER_RUNC_TESTS=1 on a host with Buildah and runc"
+    );
+    assert!(nix::unistd::geteuid().is_root(), "runc needs root");
+
+    let (registry_port, catalog, registry_shutdown, registry_dir) = start_registry().await;
+    let root = runc_residue::RuncRoot::new();
+    let images = ImageStore::new(root.path().join("images"));
+    images.set_cluster_source(Arc::new(reliaburger::pickle::p2p::ClusterSource {
+        state: registry_state(registry_dir.path(), Arc::clone(&catalog), None),
+        members: None,
+        registry_port,
+        peer_scheme: "http".to_string(),
+        concurrency: 4,
+        client: reliaburger::cluster::ClusterHttp::plaintext_with_client(reqwest::Client::new()),
+        upstream: None,
+        pull_through: false,
+        cache_recheck_secs: 0,
+        fill_locks: Default::default(),
+    }));
+    let runtime = RuncGrill::new(
+        root.path().join("bundles"),
+        images,
+        false,
+        root.path().join("state"),
+        env!("CARGO_BIN_EXE_bun").into(),
+    )
+    .unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let harness = Harness::start_on(
+        runtime,
+        HarnessOptions {
+            node_name: Some("node-1".to_string()),
+            architecture: std::env::consts::ARCH.to_string(),
+            registry_port,
+            pickle_catalog: Some(catalog),
+            build_settings: Some(isolated_build_settings(storage.path())),
+            binder: Some(reliaburger::pickle::binding::ImageBinder::with_upstream(
+                // Never asked: the catalogue holds the tag.
+                Arc::new(reliaburger::pickle::upstream::OciUpstream::new(
+                    Default::default(),
+                )),
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = BunClient::new_with_token(&harness.base_url, None).with_service_endpoints(
+        reliaburger::bun::capabilities::ServiceEndpoints {
+            registry: Some(format!("http://127.0.0.1:{registry_port}")),
+            ..Default::default()
+        },
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let context = directory.path().join("web");
+    std::fs::create_dir(&context).unwrap();
+    std::fs::copy("/usr/bin/busybox", context.join("busybox")).unwrap();
+    std::fs::write(context.join("Dockerfile"), "FROM scratch\nCOPY busybox /\n").unwrap();
+    let manifest = directory.path().join("app.toml");
+    // PID 1 has no default handler for SIGTERM, so a bare `sleep` would sit
+    // out the rollout's whole grace period.
+    std::fs::write(
+        &manifest,
+        "[build.rbtest-rebuilt]\ncontext = \"web\"\ndestination = \"pickle://rebuilt:dev\"\n\
+         [app.rbtest-rebuilt]\nimage = \"rebuilt:dev\"\n\
+         command = [\"/busybox\", \"sh\", \"-c\", \
+         \"trap 'exit 0' TERM; /busybox sleep 600 & wait\"]\n",
+    )
+    .unwrap();
+    let source = ManifestSource::File(manifest);
+    let wait = Wait {
+        timeout: Some(Duration::from_secs(120)),
+        poll: Duration::from_millis(500),
+    };
+    for rolls_out in [0, 1] {
+        let data = build_and_apply(&source, Json, Some(wait), &client)
+            .await
+            .unwrap();
+        let ApplyData::Waited(data) = data else {
+            panic!("it was asked to wait: {data:?}");
+        };
+        assert!(data.ready, "{data:?}");
+        let stages = data.stages.unwrap();
+        assert_eq!(stages.reached, Stage::Wait);
+        assert_eq!(stages.first_failure, None);
+        assert_eq!(stages.rolling_out_count, rolls_out, "{stages:?}");
+    }
+
+    // A step that says why it failed on stdout, as compilers do.
+    std::fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /\n\
+         RUN [\"/busybox\", \"sh\", \"-c\", \"echo page.ts: type error; echo on stderr >&2; exit 1\"]\n",
+    )
+    .unwrap();
+    let stopped = build_and_apply(&source, Json, Some(wait), &client)
+        .await
+        .unwrap_err();
+    let output = stopped
+        .stages
+        .unwrap()
+        .first_failure
+        .unwrap()
+        .output
+        .unwrap();
+    let at = |text: &str| output.lines().iter().rposition(|line| line.contains(text));
+    // Buildah relays a step's two streams apart, so their order isn't exact;
+    // its own verdict comes last.
+    let verdict = at("exit status 1").unwrap_or_else(|| panic!("{output:?}"));
+    for printed in ["page.ts: type error", "on stderr"] {
+        // Not the `STEP` line, which quotes the command.
+        let shown = output.lines().iter().position(|line| line == printed);
+        assert!(shown.is_some_and(|line| line < verdict), "{output:?}");
+    }
+
+    client.stop("rbtest-rebuilt", "default").await.unwrap();
     registry_shutdown.cancel();
 }
 

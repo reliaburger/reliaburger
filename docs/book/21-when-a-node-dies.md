@@ -1491,7 +1491,7 @@ increment. Two methods read the new field: `settled()`, true once the
 current generation's standby holds a whole cut, which is what the
 placement poll's `unsettled` list is now made of; and `usable_cut()`, the
 copy a failover could start from, which no longer goes blank while a new
-standby seeds. The guard, `new_volume_elsewhere`, is now "the replica is on
+standby seeds. The guard, `new_volume_elsewhere`, became "the replica is on
 another node at no later epoch, and some node holds a whole cut", and
 `place::next` checks it before anything else, since every other rule
 assumes the replica's volume is the one the record copies.
@@ -1523,6 +1523,125 @@ never takes the copy a failover would use, whatever generation it's of. And
 a cut that leaves out a volume the last whole one has is refused outright,
 unless the app no longer declares it: a cut that's missing half a database
 isn't a copy of it.
+
+### Advice is code too
+
+Everything above keeps a good copy. Then a power-cut test pulled the plug on
+an app's node, and `relish wtf` told us to throw the copy away. The standby
+held data under three minutes old, and the top finding said to write the node
+off, which "lets the app start on another node with an empty volume". The
+right command was there too, in a warning two findings further down
+([#3452](https://github.com/reliaburger/reliaburger/issues/3452)).
+
+Four findings gave that advice, each written before standbys existed, and each
+fine on its own. So we didn't fix four sentences. The words now come from one
+module, `standby/advice.rs`, whose main function returns an enum:
+
+```rust
+pub enum WayOut {
+    /// The leader fails it over by itself: wait.
+    ByItself(String),
+    /// A person can fail it over.
+    ByHand(String),
+    /// Nothing can be failed over now; the words say why.
+    None(String),
+}
+```
+
+Each variant carries its own sentence, and a finding that `match`es on it has
+to say what it does in all three cases, or it doesn't compile. In C or Go
+you'd return a string and a flag, and trust every caller to read the flag.
+
+Which variant it is isn't decided there. The leader already knows whether it
+will fail the app over, and the council already knows whether it would accept
+a failover by hand, so the evidence carries both answers (`withheld` and
+`no_failover`, from `failover::withheld_all` and `failover::manual`). A second
+rule in the CLI would have been shorter, and wrong the first time either
+changed.
+
+The same run showed two sums for one copy: one finding said the failover
+would lose 3m 39s, another 6m 56s. A node that's off writes nothing, so a
+copy's age stops mattering when the node was last heard from. The leader
+counted that way and `standby-stale` counted to now. The evidence now carries
+the leader's age and the leader's sum, and every line prints those.
+
+### Remember it while you can still tell
+
+`new_volume_elsewhere` had a hole. It worked the answer out each time, from
+"another node, at no later epoch". Every move raises the replica's epoch, even
+one you cancel, and from then on the answer was no. The leader gave the app a
+new standby, and ten minutes later the only copy of the old volume was gone
+([#3453](https://github.com/reliaburger/reliaburger/issues/3453)). For one
+release our advice said so: take the files out before you move the app. A
+warning isn't a guard, so now the council keeps the copy.
+
+The epoch can tell a fresh start from a move only at the moment the replica is
+placed. So that's when the council asks, and it stores what it hears:
+
+```rust
+pub fn note_placement(
+    &mut self,
+    app: &AppId,
+    home: &NodeId,
+    epoch: u64,
+    moves: &Moves,
+) {
+    if let Some(record) = self.records.get_mut(app)
+        && record.new_volume_on.is_none()
+        && record.starts_afresh(home, epoch, moves)
+    {
+        record.new_volume_on = Some(home.clone());
+    }
+}
+```
+
+The three conditions joined with `&&`, one of them a pattern, are a *let
+chain*: `record` is bound by the first and used by the others, and the body
+runs only if all three hold. In Go you'd nest two `if`s.
+
+`starts_afresh` needs the moves because "no later epoch" was too simple, as a
+reviewer found. Retire a node while a move is taking its app away, and the
+app's placement goes first. The leader then sees that the move has nowhere to
+start from and cancels it, and a cancelled move raises the epoch too. The app
+starts empty on another node at epoch 1, with the record still at epoch 0, and
+our first version took that for a move that had brought the data along. So now
+it looks for the move itself: the last one since the record's epoch that
+wasn't cancelled. And that move must have gone to the node the app is starting
+on. Restore a stopped app onto one node, write that node off too, and the app
+starts empty on a third, with a finished move on record that says nothing about
+the disk it's on now.
+
+The council forgets all but the last 50 finished moves, so sometimes there's
+no record to find, and it has to guess. A failover already had that question,
+and there a forgotten move proves nothing, so the copy isn't used. Here the
+careful answer is the opposite one: it keeps the copy
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)). Guess wrong
+that way and an app runs without a standby until someone reads `relish wtf`.
+Guess wrong the other way and the last copy of somebody's database is gone.
+
+The state machine calls it in the one function that writes a placement, so
+every replica of the council applies the same entry and stores the same
+answer, and a snapshot carries it. There's no way to clear the field. It goes
+with the record, when you drop `[standby]` or delete the app, and not before.
+
+Should it clear itself when the app goes back to its old home? It looks safe,
+and our first draft did it. But a node that lost its disk comes back under the
+same name with an empty volume, and the council can't see the difference. So
+the copy stays, and `relish wtf` says only what we know: the app runs there
+again, and nothing has copied its volume since.
+
+Going back home opened another door. The record's home and the app's home
+agree again, so `relish volumes failover` would have taken the old copy and
+thrown away everything written since. We drew up a second flag for that, to
+accept the loss by name. It came to 140 lines for something nobody had asked
+for. Refusing took one condition in `usable_for`, the function every failover
+asks for its cut, so the leader, the council, the CLI and the resilience
+assessment all stopped counting the old copy at once. If you want that data,
+copy the files out.
+
+One way to lose the copy is left, and it's yours to choose: retiring the node
+that holds it. The answer to `relish decommission-node` then names each app
+whose old volume went with it.
 
 ### What the tests check
 
@@ -2971,10 +3090,46 @@ There's no `_ =>` arm, on purpose. Rust refuses a `match` that doesn't cover
 every variant, so whoever adds a third blocker can't build until they've said
 which kind it is. A wildcard would have answered for them.
 
-The drain's record has a blind spot of its own. It says what the drain did,
-and keeps saying it until the node is uncordoned, even if an operator has
+The drain's record had a blind spot of its own. It said what the drain did,
+and kept saying it until the node was uncordoned, even if an operator had
 restored the app onto another node meanwhile. The copy here is then an old
-one, so the leader leaves out a node that a later move took the replica from.
+one. At first we had the leader look through its list of moves, and leave out
+a node that the latest one took the replica from.
+
+Writing that down raised a worse question: what else reads that record? The
+scheduler does. It takes the stops away from the count the app asks for, so
+that nothing starts the app again on an empty volume. One replica wanted, one
+stopped, none to run. So restore the app onto another node while the drain is
+on, and the scheduler's next pass stops it there too. We wrote the test before
+believing it, for a restore, a cold move and a failover, and all three ended
+with the app on no node at all.
+
+The stop has to end when the replica is handed on, and the obvious way was to
+ask the list of moves again, after every entry the council applies. We tried
+that against the tests, and it was wrong twice. The list has a move from the
+moment it's asked for. The stop went with the request, so nothing held the app
+stopped while its archive was still being fetched, and a restore that was
+cancelled left it that way. And an old move looks like a new
+one: an app that moved off a node last month, came back when its new home was
+decommissioned, and is now stopped by a drain has "left this node" as its
+latest move, so the drain couldn't hold it at all.
+
+So we end it in the one entry where the replica changes hands, next to the
+line that writes its new placement:
+
+```rust
+if let crate::moves::Applied::Activated { replica, target } = applied {
+    crate::cluster::drain::end_forced_stop(&mut self.state, &replica);
+    // ... place the replica on the target ...
+}
+```
+
+`if let` with a pattern on the left both tests and takes apart: the block runs
+only for the `Activated` variant, and `replica` and `target` are its fields.
+There's no moment at which the app is placed on the new node and still counted
+as stopped, as every council member applies an entry whole or not at all. And
+the leader no longer has to look at any moves to say which nodes hold a
+stopped replica. The record is now right by itself.
 
 One more order of events needed care. `relish drain --move-volumes` stops a
 replica to carry its data away, and the operator may lose patience and add
@@ -3017,6 +3172,13 @@ let error = match tokio::time::timeout(patience, &mut running).await {
 time is up. Passing `&mut running` lends it instead: a mutable reference to a
 `JoinHandle` is a future too, so `timeout` drops only the reference, and we
 still hold the handle to look at next time.
+
+The wait has one more trap in it. We wait up to a minute for a snapshot, and
+the apps of one pass wait their turn, so a forced drain that stops ten apps on
+a hanging disk held the node's reconciler for ten minutes. All ten are on the
+same disk, so the second minute tells us nothing the first didn't. The minute
+now belongs to the pass: each app's wait comes out of what's left, and once
+it's gone the remaining snapshots are started and looked at next time.
 
 After the fifth failure the node gives up and records an event, which
 `relish wtf` turns into a warning that names the node and what to run. The

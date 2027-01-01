@@ -3570,11 +3570,24 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
         },
     )
     .await;
-    wait_until("the surge committed", Duration::from_secs(30), async || {
-        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
-        let desired = nodes[leader].council.desired_state().await;
-        desired.scheduling.get(&web).is_some_and(|p| p.len() > 2)
-    })
+    // The surge alone isn't enough to look for. The leader acts on news at
+    // once (#3374), and the budget lets the old replica leave before the new
+    // one serves, so three placements may last a quarter of a second. The
+    // drain's step stays until the replacement serves.
+    wait_until(
+        "the drain's surge or step committed",
+        Duration::from_secs(30),
+        async || {
+            let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+            let desired = nodes[leader].council.desired_state().await;
+            let surged = desired.scheduling.get(&web).is_some_and(|p| p.len() > 2);
+            let stepped = desired
+                .rollouts
+                .get(&web)
+                .is_some_and(|rollouts| !rollouts.relocating.is_empty());
+            surged || stepped
+        },
+    )
     .await;
     let next = shared_budget_spec(check_port, 601);
     let next_fingerprint = rollout_fingerprint(&next);
@@ -3589,7 +3602,8 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
     .await;
 
     // One sample: at least one instance runs, and the steps in the
-    // council spend at most the one replica. Answers what they spend.
+    // council spend at most the one replica, or stop nothing more than is
+    // down already. Answers what they spend.
     let sample = async |among: &[usize]| -> u32 {
         let running = running_instances(&nodes, among, "web").await;
         assert!(
@@ -3604,7 +3618,22 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
             return 0;
         };
         let spent = rollouts.unavailable_in_flight();
-        assert!(spent <= 1, "the steps spend {spent} of 1: {rollouts:#?}");
+        // One rollout step may go past the budget, alone, on a node whose
+        // replica is down already: here the drain's replacement, which
+        // can't pass its check. Never on a node that was serving.
+        let rolling: Vec<&str> = rollouts
+            .active
+            .iter()
+            .flat_map(|active| active.in_flight())
+            .map(|step| step.node.as_str())
+            .collect();
+        let relocating: u32 = rollouts.relocating.iter().map(|s| s.unavailable).sum();
+        let only_what_is_down =
+            rolling.len() == 1 && !serving.iter().any(|node| node.as_str() == rolling[0]);
+        assert!(
+            spent <= 1 || (relocating <= 1 && only_what_is_down),
+            "the steps spend {spent} of 1: {rollouts:#?}"
+        );
         spent
     };
 

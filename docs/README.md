@@ -160,7 +160,8 @@ a one-node cluster from a checkout, with
 memory and CPU as they go. `relish apply --wait` returns once every app in the
 file runs its replicas, passes its health checks and has finished rolling
 out, and, for an app with a port, once every node routes to every replica. It
-exits 1 naming each app that wasn't ready in time.
+exits 1 naming each app that wasn't ready in time. `--build` builds the file's
+`[build.*]` images first, and applies only if they all built.
 
 **Policies.** `[policy.*]` rules in CEL, such as "apps in `prod` need a memory
 limit", are kept in the council and checked on the leader before an app is

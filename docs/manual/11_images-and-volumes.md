@@ -105,6 +105,9 @@ mirror, `mirrors` now covers every image you apply.
 
 - **Apply again to move.** Applying the same file re-resolves the tag, which
   is how you pick up a new `nginx:1.27` on purpose. The binding line shows it.
+- **Rebuilt under the same tag?** Applying again binds the new digest, so the
+  app rolls out, even if nothing in the image changed: the build's time is part
+  of it. `relish apply --build` builds and applies in one go.
 - **Already pinned?** An image you write as `name@sha256:…` or
   `name:tag@sha256:…` is stored as written.
 - **Registry down?** The apply fails with the registry's error and stores
@@ -355,6 +358,15 @@ port = 8080
 relish build app.toml
 relish apply app.toml
 ```
+
+Or do both, and wait for the verdict, with one command:
+
+```sh
+relish apply app.toml --build --wait
+```
+
+It applies only if every image built
+([trying a code change](01_deploy-an-app.md#trying-a-code-change---build)).
 
 Relish uploads the context to the registry: through the quickstart's registry
 forward (`127.0.0.1:15050`) on a laptop cluster, otherwise at `localhost:5050`,
@@ -642,8 +654,10 @@ middle of an upgrade. A running app stays put for the same reasons, and also
 while its node is out of the cluster: restarting Bun, rebooting or a crash all
 look the same to gossip, and the data is usually still there. While it waits,
 `relish apps` and `relish inspect` say which node it's waiting for, and
-`relish wtf` reports it as critical. Only two things move it: decommissioning
-the node with `relish decommission-node <node> --workloads-stopped --reason
+`relish wtf` reports it as critical. An app with a
+[standby](#standby-copies) fails over onto its copy, by itself
+or with `relish volumes failover`. Do that first: nothing else keeps its data.
+Without one, only two things move it: decommissioning the node with `relish decommission-node <node> --workloads-stopped --reason
 <why>`, which writes its volumes off, or changing the app's
 `placement.required` labels so that node no longer matches. Either way the app
 starts elsewhere on a new, empty volume (restore a snapshot into it if you have
@@ -784,16 +798,28 @@ default (`relish volumes` names the node). Copy the files you need out by
 hand, or copy the whole directory and start a throwaway app on the copy
 through a host-path `source` (the node's allowlist must name it), then remove
 the tombstone. Either way its line names the move, for
-`relish move status m4`. It isn't orphaned, so `--orphaned` and `relish wtf`
-leave it out, but you may remove it sooner. A tombstone isn't one of the
-app's volumes: the snapshot schedule and `relish snapshot create` leave it
+`relish move status m4`. It isn't orphaned, so `--orphaned` leaves it out,
+and `relish wtf` says nothing while its move completed or is still
+finishing. Once the move was released or needs recovery, nothing removes the
+tombstone but you, and `relish wtf` warns with `move-tombstone-kept`, naming
+the move and, for a failover or a restore, saying so: keep it until you've
+checked the replica has its data. A replica can run healthy on an empty
+volume. A failover's tombstone may hold writes the failover lost, and a
+restore's may hold writes newer than the archive, so copy those out first
+too. The steps above for reading a tombstone's files get the data back. A
+tombstone whose move completed you may remove sooner. A tombstone isn't one
+of the app's volumes: the snapshot schedule and `relish snapshot create` leave it
 out, and so do the copies named `.move-orphan-` and `.move-displaced-` that
 a move sets aside. A restore from archives (`relish snapshot restore --from`)
 never writes to a tombstone either: it restores the volumes the app declares,
-and a mount path named like one of these copies can't be declared. A volume shown as `owed a moved copy`, with no disk, is one a
+and a mount path named like one of these copies can't be declared. A volume
+named like `/data.move-orphan-m4` is the other thing a move can leave: a copy
+it was bringing to this node and never switched in. It's `orphaned`, its line
+names the move, and it may be incomplete, so check it before you rely on it.
+A volume shown as `owed a moved copy`, with no disk, is one a
 move or a failover handed to the node whose copy isn't live there yet: its app
 doesn't start there until it is (see "Moving a replica" in
-[Operations](12_operations.md)). Remove one with:
+[Operations](12_operations.md)). Remove a volume with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1
@@ -1033,6 +1059,9 @@ Applying the app again, or uncordoning the node, puts it back on the schedule.
 
 If the snapshot fails (the disk is full, say), the node tries four more times,
 a minute apart, and stops trying if the app starts again or its home changes.
+One that takes longer than a minute counts as failed, but is left to finish; a
+node with several apps to snapshot waits a minute for all of them together, so
+a disk that hangs doesn't keep its other apps waiting.
 After the fifth failure it records a `stop` event, and `relish wtf` warns with
 `last-snapshot-failed` until the app is deployed there again or you've run
 `relish snapshot create`. Keep the volume until then: it holds the only copy
@@ -1048,6 +1077,8 @@ has these limits:
   knows which node held its current data. The volume stays on its node, but
   what the app wrote after the last sweep is in no archive. Run `relish stop`
   first, and delete the app once `relish snapshot list` shows the snapshot.
+- A replica a scale-down retires leaves none, even one `relish drain --force`
+  had stopped: scale down after `relish snapshot list` shows its snapshot.
 - A stopped daemon set leaves none, because it has no home node.
 
 Archives are streamed to a spool file in `<volumes>/.snapshot-spool` and
@@ -1657,8 +1688,42 @@ holding the copy is down too), and the app's new node writes
 `reliaburger_standby_new_volume`, which raises the `standby_new_volume`
 alert after five minutes (a move's placement can reach a node a moment
 before the epoch it hands the replica). The standby stops copying from the
-written-off node. The new volume has no standby until you drop `[standby]` from the
-app, which releases the old copy, and apply it again.
+written-off node.
+
+The old copy then stays until you drop `[standby]` from the app or delete the
+app. Moving the app, draining its node, restarting a node and restoring a
+snapshot leave it alone, and it stays when the app goes back to its old node
+too, since that node may have come back with an empty disk. All that time **the
+volume the app runs on has no standby: if its node dies, neither copy takes
+over by itself**, and `relish volumes failover` is refused, because starting
+from the old copy would throw away what the app wrote since. To give the
+volume a standby:
+
+1. Copy the old volume's files out (below).
+2. Only then drop `[standby]` from the app, which deletes the old copy.
+3. Apply the app with `[standby]` again.
+
+Retiring the node that holds the old copy takes the copy with it: `relish
+decommission-node` names each app that lost one, and the files are then only on
+that node's disk.
+
+One case holds a copy that isn't the last: you restore a stopped app onto
+another node, 50 or more other moves finish, and only then do you start it. The
+leader has forgotten the restore by then and can't tell it from an empty start,
+so it keeps the old copy and the app runs without a standby. The same three
+steps give it one
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)).
+
+So when an app's node dies for good, mind the order:
+
+1. Fail the app over, or wait until the leader has. Once the node is powered
+   off, `relish volumes failover db -n default --yes` starts the app from its
+   copy.
+2. Then decommission the node.
+
+The other way round, the app starts empty, and `relish volumes failover`
+refuses the copy from then on. You can only take the files out by hand, as
+below.
 
 The same goes for a volume made again in place, on the app's own node: a
 replaced disk, a wiped volumes directory, or a node reinstalled under the
@@ -1669,9 +1734,12 @@ to record a copy of a volume with another identity at the same ownership
 epoch, so the last copy of the old volume stays the recorded one, and notes
 it: `relish inspect` and `relish wtf` (`standby-new-volume`) say `new volume
 in place at <node>`, `reliaburger_standby_new_volume` carries
-`in_place_at="<node>"`, and the standby stops copying. Drop `[standby]` and
-apply it again to start copying the new volume. A move carries the volume
-and hands the replica a new epoch, so it isn't refused. The leader also
+`in_place_at="<node>"`, and the standby stops copying. To start copying the new
+volume, copy the old one's files out first, then drop `[standby]`, which
+deletes the old copy, and apply it again. A move carries the volume
+and hands the replica a new epoch, so it isn't refused. `relish volumes
+failover` is still accepted here, and throws away what the app wrote since the
+volume was made again. The leader also
 refuses a copy that leaves out a volume the last complete one has, unless
 the app no longer declares it.
 

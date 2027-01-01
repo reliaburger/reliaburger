@@ -1791,6 +1791,8 @@ async fn gather_statuses(state: &ApiState) -> Vec<InstanceStatus> {
 #[cfg(test)]
 mod agent_fault_tests;
 #[cfg(test)]
+mod apply_build_tests;
+#[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
 mod exec_session_tests;

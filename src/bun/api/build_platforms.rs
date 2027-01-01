@@ -19,7 +19,7 @@ use crate::council::CouncilNode;
 const MAX_NAMED_NODES: usize = 3;
 
 /// What decided the platforms a build targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformSource {
     /// The `[build.*]` section names them.
@@ -33,7 +33,7 @@ pub enum PlatformSource {
 
 /// The platforms a build targets, and why. Part of `POST /v1/build`'s
 /// answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlatformChoice {
     /// The platforms, such as `linux/arm64`.
     pub platforms: Vec<String>,
@@ -313,6 +313,7 @@ mod tests {
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         worker

@@ -373,7 +373,8 @@ pub enum ErrorCode {
     Api,
     /// This binary's source doesn't match what the question needs.
     SourceMismatch,
-    /// Building a patched binary failed.
+    /// Building failed: a patched binary, or an image for `relish apply
+    /// --build`.
     BuildFailed,
     /// This command can't run on this operating system.
     UnsupportedPlatform,
@@ -485,6 +486,13 @@ pub struct AgentError {
     /// The lease in the way, for `lease_held`; absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease: Option<Box<super::lease::LeaseLine>>,
+    /// How far `relish apply --build` got before it failed: the `stages`
+    /// object of its `data`. Absent otherwise.
+    // Left open in the schema, which every command's repeats: `schema apply`
+    // describes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<serde_json::Map<String, serde_json::Value>>")]
+    pub stages: Option<Box<crate::relish::apply_build::Stages>>,
 }
 
 impl AgentError {
@@ -497,6 +505,7 @@ impl AgentError {
             status: None,
             hint: None,
             lease: None,
+            stages: None,
         }
     }
 
@@ -574,6 +583,10 @@ impl From<&RelishError> for AgentError {
                 }
                 agent_error
             }
+            // Not what the build printed: that isn't Reliaburger's text.
+            RelishError::BuildFailed { .. } => {
+                AgentError::new(ErrorCode::BuildFailed, "an image build failed")
+            }
             RelishError::PolicyDenied { .. } => AgentError::new(ErrorCode::Forbidden, message),
             RelishError::ChaosRefused(reason) => {
                 use crate::testkit::chaos::RefusalReason;
@@ -648,6 +661,9 @@ pub enum Outcome<T> {
     Failed {
         /// What went wrong.
         error: AgentError,
+        /// Present when `error.stages` holds text Reliaburger didn't write.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        untrusted_notice: Option<super::untrusted::UntrustedNotice>,
     },
 }
 
@@ -697,7 +713,10 @@ impl<T> Envelope<T> {
             command,
             ok: false,
             relish,
-            outcome: Outcome::Failed { error },
+            outcome: Outcome::Failed {
+                error,
+                untrusted_notice: None,
+            },
         }
     }
 
@@ -741,7 +760,7 @@ impl<T> Envelope<T> {
     pub fn exit_status(&self) -> ExitStatus {
         match &self.outcome {
             Outcome::Answered { .. } => ExitStatus::Answered,
-            Outcome::Failed { error } => error.code.exit_status(),
+            Outcome::Failed { error, .. } => error.code.exit_status(),
         }
     }
 }

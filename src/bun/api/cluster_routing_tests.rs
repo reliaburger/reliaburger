@@ -43,6 +43,8 @@ struct FakeCluster {
     /// A Deployer confined to the `team-a` namespace, a team's chaos token.
     team_a_deployer: String,
     stop: CancellationToken,
+    /// Each node's log store, deleted with the cluster.
+    _log_dirs: Vec<tempfile::TempDir>,
 }
 
 impl FakeCluster {
@@ -177,6 +179,18 @@ fn spawn_fake_agent(
             match command {
                 AgentCommand::Status { response } => {
                     let _ = response.send(instances.clone());
+                }
+                AgentCommand::ResolveExecutionLogs {
+                    app_name,
+                    instance,
+                    response,
+                    ..
+                } => {
+                    let _ = response.send(Ok(crate::bun::agent::LogExecutionSelection {
+                        logical_name: app_name,
+                        instances: instance.iter().cloned().collect(),
+                        selected_instance: instance,
+                    }));
                 }
                 AgentCommand::DesiredApps { response } => {
                     let _ = response.send(desired.clone());
@@ -461,10 +475,26 @@ async fn start_cluster_with_desired(
     let members: Vec<String> = layout.iter().map(|(name, _)| name.to_string()).collect();
     let membership = Arc::new(RwLock::new(membership));
     let mut nodes = Vec::new();
+    let mut log_dirs = Vec::new();
     for ((name, instances), listener) in layout.into_iter().zip(listeners) {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let injected: Injected = Arc::default();
         let snapshots: SnapshotLog = Arc::default();
+        let logs = tempfile::tempdir().unwrap();
+        let mut log_store = LogStore::new(logs.path().to_path_buf());
+        for row in &instances {
+            for line in 1..=8 {
+                log_store.ingest(&crate::ketchup::types::LogRecord {
+                    app: row.app_name.clone(),
+                    namespace: row.namespace.clone(),
+                    instance: row.id.clone(),
+                    stream: crate::ketchup::types::LogStream::Stdout,
+                    line: format!("{} line {line} on {name}", row.id),
+                    position: None,
+                });
+            }
+        }
+        log_dirs.push(logs);
         spawn_fake_agent(
             name.to_string(),
             members.clone(),
@@ -494,7 +524,7 @@ async fn start_cluster_with_desired(
         let app = router_with_upgrade(
             cmd_tx,
             None,
-            None,
+            Some(Arc::new(RwLock::new(log_store))),
             None,
             None,
             None,
@@ -547,6 +577,7 @@ async fn start_cluster_with_desired(
         api_reader: api_reader.plaintext,
         team_a_deployer: team_a_deployer.plaintext,
         stop,
+        _log_dirs: log_dirs,
     }
 }
 
@@ -1576,6 +1607,88 @@ fn the_relay_forwards_each_nodes_routing_for_apply_wait() {
     assert!(relay_allows(&get, "v1/resolve"));
     assert!(!relay_allows(&axum::http::Method::POST, "v1/resolve"));
     assert!(!relay_allows(&get, "v1/resolve/web"));
+}
+
+/// `relish apply --wait` shows the last lines of an instance that's failing
+/// its check, and asks only the node that runs it, so a node that doesn't
+/// answer can't hold them up (#3375). The target checks the caller's token
+/// for the app's logs, as it does without the relay.
+#[test]
+fn the_relay_forwards_one_nodes_log_entries_for_apply_wait() {
+    let get = axum::http::Method::GET;
+    assert!(relay_allows(&get, "v1/logs/entries/web/default"));
+    assert!(!relay_allows(
+        &axum::http::Method::POST,
+        "v1/logs/entries/web/default"
+    ));
+    assert!(!relay_allows(&get, "v1/logs/entries/web"));
+    assert!(!relay_allows(&get, "v1/logs/entries/web/default/more"));
+    assert!(!relay_allows(&get, "v1/logs/query/web/default"));
+    assert!(!relay_allows(&get, "v1/logs/sql"));
+}
+
+/// #3375: the lines `relish apply --wait` shows for a failing check come
+/// through the entry node from the node the instance runs on, last ones
+/// only, and a token that can't read the app's logs there gets none.
+#[tokio::test]
+async fn a_failing_checks_log_lines_come_from_its_own_node_through_the_relay() {
+    let failing = || {
+        let mut row = instance("default__web-0", "web", "starting");
+        row.health = Some(crate::bun::health::InstanceHealth {
+            phase: crate::bun::health::HealthPhase::Starting,
+            for_seconds: Some(1),
+            limit_seconds: Some(60),
+            probe: "http port 8080 path /healthz".to_string(),
+            last_failure: Some("404".to_string()),
+            failing_seconds: Some(1),
+            failed_probes: 2,
+            max_failed_probes: None,
+            withdrawals_last_hour: 0,
+        });
+        row
+    };
+    // Each node has an instance of this name, as after a move.
+    let cluster = start_cluster(vec![
+        ("node-1", vec![failing()]),
+        ("node-2", vec![failing()]),
+    ])
+    .await;
+    let rows = vec![crate::bun::agent::ClusterInstanceStatus {
+        node: "node-2".to_string(),
+        instance: failing(),
+    }];
+    let client = |token: &str| {
+        crate::relish::client::BunClient::new_with_token(&cluster.nodes[0].url, Some(token))
+    };
+    let operator = client(&cluster.operator);
+    let mut reader = crate::relish::failing_checks::TailReader::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let tails = loop {
+        let tails = reader.read(&operator, &rows, |_, _| true);
+        if !tails.is_empty() {
+            break tails;
+        }
+        assert!(std::time::Instant::now() < deadline, "no lines arrived");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let key = ("node-2".to_string(), "default__web-0".to_string());
+    let expected: Vec<String> = (3..=8)
+        .map(|line| format!("default__web-0 line {line} on node-2"))
+        .collect();
+    assert_eq!(tails.get(&key), Some(&expected));
+    // This one may read only the `api` app.
+    let refused = client(&cluster.api_reader)
+        .via_node("node-2")
+        .unwrap()
+        .instance_log_tail("web", "default", "default__web-0", 6)
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(crate::relish::RelishError::ApiError { status: 403, .. })
+        ),
+        "{refused:?}"
+    );
 }
 
 /// `relish wtf` asks every node for its GitOps view, since only a node knows

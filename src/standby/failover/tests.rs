@@ -254,6 +254,7 @@ fn a_failover_without_a_usable_cut_is_refused() {
                 released_registry_writers: Default::default(),
                 released_node_fault: None,
                 released_endpoint_consumer: false,
+                held_copies_lost: Vec::new(),
             },
         );
         state
@@ -467,14 +468,65 @@ fn a_failover_is_in_flight_until_it_ends_and_is_kept_while_latest() {
 /// it's never mistaken for one, before or after the hand-over.
 #[test]
 fn a_failover_is_not_a_new_volume_elsewhere() {
-    let state = current();
-    let before = state.standbys.get(&db()).unwrap();
-    assert!(!before.new_volume_elsewhere(&node("b"), 1));
-    assert!(before.new_volume_elsewhere(&node("b"), 0));
-    let mut state = state;
+    let mut state = current();
     apply(&mut state, &change()).unwrap();
-    let after = state.standbys.get(&db()).unwrap();
-    assert!(!after.new_volume_elsewhere(&node("b"), 1));
+    state
+        .standbys
+        .note_placement(&db(), &node("b"), 1, &state.moves);
+    assert!(!state.standbys.get(&db()).unwrap().held_back());
+}
+
+/// #3453: while the record holds the copy of a volume the app was started
+/// afresh without, nobody fails it over onto that copy, back on its old
+/// home included: not the leader, not an operator, and the council refuses
+/// an entry that says otherwise. The refusal says the current volume has no
+/// standby, and how to give it one, in order.
+#[test]
+fn a_failover_onto_a_copy_from_before_a_fresh_start_is_refused() {
+    for (home, epoch) in [("c", 0), ("a", 0)] {
+        let mut state = current();
+        state
+            .standbys
+            .note_placement(&db(), &node("c"), 0, &state.moves);
+        state.scheduling.get_mut(&db()).unwrap()[0].node_id = node(home);
+        state
+            .standbys
+            .note_placement(&db(), &node(home), epoch, &state.moves);
+        let refused = manual(&state, &db(), None).unwrap_err();
+        assert!(
+            matches!(refused, FailoverRefusal::StartedAfresh { .. }),
+            "on {home}: {refused}"
+        );
+        let said = refused.to_string();
+        for part in [
+            "started afresh on c",
+            "has no standby",
+            "neither copy takes over",
+            "with root on b",
+        ] {
+            assert!(said.contains(part), "no {part:?}: {said}");
+        }
+        let out = said.find("copy the old volume's files out").expect(&said);
+        assert!(out < said.find("drop `[standby]`").expect(&said), "{said}");
+        assert!(candidates(&state, false).is_empty());
+        for automatic in [false, true] {
+            let entry = FailoverChange {
+                from: node(home),
+                automatic,
+                ..change()
+            };
+            assert_eq!(admit(&state, &entry).unwrap_err(), refused);
+        }
+        // What `wtf` and `inspect` ask.
+        let evidence = crate::standby::evidence::failover_evidence(
+            &state,
+            &db(),
+            fresh_heard(),
+            &Default::default(),
+            None,
+        );
+        assert_eq!(evidence.no_failover.as_deref(), Some(said.as_str()));
+    }
 }
 
 /// `relish volumes failover` names the app, and the node when it wants to
@@ -827,7 +879,8 @@ fn failover_evidence_names_a_standby_that_cant_fence() {
     let state = current();
     let with = |fencing: TargetFencing| {
         let known = std::collections::HashMap::from([(NodeId::new("b"), fencing)]);
-        crate::standby::evidence::failover_evidence(&state, &db(), fresh_heard(), &known).0
+        crate::standby::evidence::failover_evidence(&state, &db(), fresh_heard(), &known, None)
+            .withheld
     };
     assert_eq!(with(TargetFencing::Fences), None);
     assert!(
@@ -841,6 +894,38 @@ fn failover_evidence_names_a_standby_that_cant_fence() {
             .contains("check its Bun")
     );
     assert_eq!(with(TargetFencing::NotReportedYet), None);
+
+    // What a failover by hand would be told, by the same rules.
+    let by_hand = |state: &DesiredState, fencing: TargetFencing, live: &[&str]| {
+        let known = std::collections::HashMap::from([(NodeId::new("b"), fencing)]);
+        let live = live.iter().map(ToString::to_string).collect();
+        crate::standby::evidence::failover_evidence(
+            state,
+            &db(),
+            fresh_heard(),
+            &known,
+            Some(&live),
+        )
+        .no_failover
+    };
+    assert_eq!(by_hand(&state, TargetFencing::Fences, &["b"]), None);
+    assert!(
+        by_hand(&state, TargetFencing::CannotFence, &["b"])
+            .unwrap()
+            .contains("b can't stop the app")
+    );
+    assert!(
+        by_hand(&state, TargetFencing::Fences, &["c"])
+            .unwrap()
+            .contains("b, which holds the copy, is out of the cluster")
+    );
+    let mut elsewhere = state.clone();
+    elsewhere.scheduling.get_mut(&db()).unwrap()[0].node_id = NodeId::new("c");
+    assert!(
+        by_hand(&elsewhere, TargetFencing::Fences, &["b", "c"])
+            .unwrap()
+            .contains("its standby copies a, not c")
+    );
 }
 
 /// `current()` after a planned move of `db` from `a` to `c` was cancelled:
@@ -982,9 +1067,15 @@ fn a_failover_that_never_starts_needs_recovery_and_stops_counting() {
         candidates(&state, false).is_empty(),
         "the move holds the replica"
     );
-    let (_, stuck) =
-        crate::standby::evidence::failover_evidence(&state, &db(), 2_000_000, &Default::default());
-    let stuck = stuck.unwrap();
+    let evidence = crate::standby::evidence::failover_evidence(
+        &state,
+        &db(),
+        2_000_000,
+        &Default::default(),
+        None,
+    );
+    assert!(evidence.no_failover.is_some());
+    let stuck = evidence.stuck.unwrap();
     assert_eq!(stuck.target, "b");
     assert!(stuck.reason.unwrap().contains("hasn't said it started"));
 }

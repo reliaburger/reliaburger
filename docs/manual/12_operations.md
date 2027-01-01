@@ -587,8 +587,9 @@ Some work can't move, and the drain names it instead of breaking it:
   the same way, whoever asked for it, with or without `--move-volumes`. A
   move that needs recovery holds the drain until you resolve it; a released
   one doesn't, but `relish drain status` names it first: don't wipe the
-  node until that replica runs healthy elsewhere, since its last good copy
-  may be the one the move set aside there. The status says where it was set
+  node until you've checked that replica has its data elsewhere, since its
+  last good copy may be the one the move set aside there. A replica can run
+  healthy on an empty volume, so its health isn't the test. The status says where it was set
   aside; `relish volumes` lists it if it's still there. A replica with no
   move yet says why: `no move yet:` and the reason, such as the app's budget,
   a rollout in flight, or that the leader is finding a node for it.
@@ -656,8 +657,11 @@ only work that can't move is left: `relish drain node-2 --force` stops it and le
 stay stopped (not started anywhere else on an empty volume) until you
 uncordon the node; then a volume app goes back to its data. On a node with a
 snapshot schedule, each leaves one last snapshot of its managed volumes
-([Snapshots](11_images-and-volumes.md#snapshots)). The status lists
-each under `stopped`, never as moved. Until the node has finished stopping
+([Snapshots](11_images-and-volumes.md#snapshots)). If you can't wait for the
+node, [restore the app's archive](11_images-and-volumes.md#restoring-onto-any-node)
+onto another one: `relish stop` the app, restore it, and apply it again. It
+runs there with the drain still on, and the uncordon leaves it there. The
+status lists each under `stopped`, never as moved. Until the node has finished stopping
 one, the status lists it under `stopping` too, and the node isn't drained
 yet.
 
@@ -947,7 +951,7 @@ one. The `drained` line is then a warning, and so is the drain's end, and
 both repeat what `relish drain status` says first:
 
 ```text
-node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
+node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until you've checked db#0 has its data elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
 ```
 
 `relish timeline --app db` finds all of it: the move, the leader's choice and
@@ -1126,7 +1130,17 @@ council no longer lists it), or a released move's tombstone after a later
 move of the replica completed. `relish volumes` lists them all, as
 `tombstone`, naming the move and saying whether a cold move or a failover set
 it aside; `relish wtf` doesn't count them as orphaned volumes, and the
-snapshot schedule doesn't archive them. Every kind of
+snapshot schedule doesn't archive them. `relish wtf` warns about one whose
+move the cluster still lists as released or waiting for recovery
+(`move-tombstone-kept`), with the move, the volume and the command that
+removes it, for once you've checked the replica has its data. A replica can
+run healthy on an empty volume, so its health isn't the test. A failover's
+or a restore's tombstone says so, since it may hold writes the new copy
+doesn't have: the ones the failover lost, or any newer than the archive. When
+the node is draining, its drain's warning names the tombstone and this one stays quiet. It can't tell
+about a tombstone whose move the cluster no longer lists, or one the node
+never recorded, so look at `relish volumes` before you wipe a node that was
+ever a move's source. Every kind of
 managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes
@@ -1152,8 +1166,10 @@ source whose volume it can't serve, or a target that can't take it, refuses
 the move and the council cancels it with the reason, while the replica keeps
 running where it was. A copy left half-moved by a move that ended oddly is
 kept as `<volume>.move-orphan-<id>`. It may be incomplete (an import can stop
-part-way), so check it before you rely on it: `relish volumes` lists it and `relish
-volumes delete` removes it once you're sure you don't need it.
+part-way), so check it before you rely on it: `relish volumes` lists it as
+`orphaned` with a line naming the move, `relish wtf` warns about it
+(`volume-orphaned`), and `relish volumes delete` removes it once you're sure
+you don't need it.
 
 The council refuses a move, and says why, for a volume app with another
 replica on the source or the target (a volume belongs to its app on each
@@ -1477,7 +1493,9 @@ committed; don't ask again until it says.
 
 A failover is refused, by name, when no node holds a whole copy of the
 volume the app runs on, when the copy is on a retired node, and while a
-move of the app is in flight. A copy taken before a move that was then
+move of the app is in flight. That includes a copy kept from before the app was
+started afresh on another node, even once the app is back on its old one
+([standby copies](images-and-volumes#standby-copies)). A copy taken before a move that was then
 cancelled (a drain that gave up, say) still counts: the replica never left.
 While a replacement standby seeds, the last whole copy, on the node that
 held it, is still used by hand.
