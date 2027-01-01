@@ -1847,7 +1847,11 @@ let specs: Vec<_> = futures_util::stream::iter(volume_apps)
 
 Two tests promised the old rule, and both now promise the new one. `a_volume_app_keeps_a_home_that_restarted_without_its_label` uses a real gossip node that restarts and says it has no labels. `a_failover_moves_a_volume_app_and_labels_dont_move_it_on` checks the other side: a failover still changes the home, even onto a standby that has since lost the label. `changed_required_labels_must_move_a_placement`, for an app without a volume, didn't change. That app has nothing to leave behind, so it still moves.
 
-The manual's recipe for getting back a volume left on another node leaned on the old rule too: stop the app, then steer it with a label. A stopped app remembers its home, so now it would wait. `relish delete` forgets the home and keeps the volumes, so the recipe starts with that.
+The new rule also changed who meets a drain. A volume app on a node without its label used to be gone before a drain could see it. Now it's there, and the drain treats it like any other volume app: it blocks by name, or moves cold with `--move-volumes`, to a node that has the label. Checking that turned up two gaps in what `relish drain` says. Its last line offered `--force` and `uncordon` for a blocked volume app and never `--move-volumes`, the one way on that takes the app along with its data. And when no node had the label, the status said "the leader is finding a node to move it to" for as long as you cared to watch. It now adds "which has to have disk=ssd".
+
+One older test had quietly stopped testing. `an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_yet` catches a leader that reads "not heard yet" as "none", and it did so by watching a volume app leave its home. That app no longer leaves for any label, so the test passed with the bug put back. An app without a volume now runs beside it, and with the bug that one moves. When a rule gets stricter, look for the tests that leaned on the old one to fail.
+
+The manual's recipe for getting back a volume left on another node leaned on the old rule too: stop the app, then steer it with a label. A stopped app remembers its home, so now it would wait. `relish delete` forgets the home and keeps the volumes, so the recipe deletes the app, after it has put the label on the node. The order matters most under GitOps, where the next sync creates a deleted app again within seconds: the label has to be in the repository before the delete, or the app may start on a third node.
 
 ## Changing a running app
 

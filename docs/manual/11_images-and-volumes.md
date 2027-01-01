@@ -755,20 +755,45 @@ app on the old volume, delete the app, which keeps its volumes but forgets
 where it ran, and steer it to that node with a label no other node has:
 
 1. Find the old volume: `relish volumes --orphaned` lists it, with its node.
-2. Delete the app: `relish delete db`. What it wrote on the new volume stays on
+2. On that node, add a label of its own to `[node] labels` in
+   `/etc/reliaburger/node.toml`, such as `holds = "db"`, and restart Bun:
+   `sudo systemctl restart reliaburger`. Then check that the cluster has heard
+   it. `relish nodes -o json` shows each node's labels (the table doesn't):
+
+   ```text
+       "labels": {
+         "holds": "db"
+       },
+   ```
+
+   While that node's entry says `"labels_unheard": true`, or doesn't have the
+   label yet, wait a few seconds and look again.
+3. Delete the app: `relish delete db`. What it wrote on the new volume stays on
    the node it just ran on, in `/var/lib/reliaburger/volumes/default/db/data`
    (the node's volumes directory, then namespace, app and path). Nothing merges
    it with the old data, so if it matters, copy it out first. `relish stop`
    isn't enough: a stopped app goes back to the node it last ran on, whatever
    its labels say.
-3. On the old volume's node, add a label of its own to `[node] labels` in
-   `/etc/reliaburger/node.toml`, such as `holds = "db"`, and restart Bun:
-   `sudo systemctl restart reliaburger`.
 4. Add `"holds=db"` to the app's `placement.required` and apply it. It starts on
-   that node, on the volume that's already there.
+   the labelled node, on the volume that's already there.
 5. Check the data. Then take `"holds=db"` out of the app's config again and
    apply it: the app stays where it is. Only after that take the label off the
    node and restart its Bun.
+
+**If GitOps manages the app**, change the repository before you delete
+anything. `relish delete` refuses such an app without `--force`, and after a
+forced delete the next sync creates it again from the repository. Without the
+label there, it could start on any node, on yet another volume. So after step 2:
+
+- Add `"holds=db"` to the app's `placement.required` in the repository, and
+  wait for the sync. `relish apps db --spec` shows the label once the cluster
+  has it. The app keeps running where it is, since labels don't move it, and
+  `relish wtf` warns with `placement-label-mismatch`.
+- Then run `relish delete db --force`. The next sync (every 30 seconds, unless
+  you changed `poll_interval_secs`) creates the app again, and it starts on the
+  old volume. That replaces step 4.
+- In step 5, take the label out of the repository, and wait for the sync before
+  you take it off the node.
 
 Now the volume with the writes from the meantime is the orphaned one. Once
 you don't need them, `relish volumes delete db /data --node NEW-NODE` removes
