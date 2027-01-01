@@ -387,9 +387,7 @@ pub enum RaftRequest {
     /// because their namespace quota has no room, each with the reason. The
     /// leader proposes it only when the set changes, so an unchanged pass
     /// writes nothing.
-    QuotaBlocked {
-        blocked: Vec<(AppId, crate::meat::quota::QuotaError)>,
-    },
+    QuotaBlocked { blocked: Vec<QuotaBlockedApp> },
     /// Advance the appliance OS rollout in progress (W6). Refused unless
     /// the active rollout has the same id and hasn't ended, so a write the
     /// leader computed before `relish os abort` can't bring it back; a new
@@ -481,14 +479,12 @@ pub enum RaftRequest {
     },
     /// End these recovery holds (#3309): each node has run its app since
     /// the recovery, so it holds the volume, or is no longer the app's
-    /// home. The leader proposes it; applying only removes pairs.
-    VolumeHoldsReleased { pairs: Vec<(AppId, NodeId)> },
+    /// home. The leader proposes it; applying only removes holds.
+    VolumeHoldsReleased { holds: Vec<ReleasedVolumeHold> },
     /// Replace the set of fixed-size apps the leader's scheduling pass placed
     /// only part of, each with how many and why (#702). Proposed only when
     /// the set changes, like `QuotaBlocked`.
-    Unschedulable {
-        apps: Vec<(AppId, crate::meat::types::Unschedulable)>,
-    },
+    Unschedulable { apps: Vec<UnschedulableApp> },
     /// Remove the API tokens that expired more than
     /// [`crate::sesame::token::EXPIRED_TOKEN_GRACE`] before `now_unix_ms`.
     /// The leader proposes it on a timer; the state machine decides what to
@@ -797,6 +793,37 @@ pub enum RaftRequest {
     /// Clears [`DesiredState::recovered_council`] only if it's still that
     /// recovery's: one written for an older recovery changes nothing.
     RecoveryGrantHoldServed { recovery_epoch: u64 },
+}
+
+/// One app in [`RaftRequest::QuotaBlocked`]: the leader's pass left it
+/// unplaced, and `error` is the quota it would have exceeded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuotaBlockedApp {
+    /// The app the pass couldn't place.
+    pub app: AppId,
+    /// Which quota had no room, and by how much.
+    pub error: crate::meat::quota::QuotaError,
+}
+
+/// One hold in [`RaftRequest::VolumeHoldsReleased`]: `node` no longer has
+/// to prove it holds `app`'s volume before it starts the app.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReleasedVolumeHold {
+    /// The held app.
+    pub app: AppId,
+    /// The node the hold was on.
+    pub node: NodeId,
+}
+
+/// One app in [`RaftRequest::Unschedulable`]: the leader's pass placed only
+/// part of it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UnschedulableApp {
+    /// The app that is short of replicas.
+    pub app: AppId,
+    /// How many replicas found a node, out of how many, and why the rest
+    /// didn't.
+    pub why: crate::meat::types::Unschedulable,
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -2285,6 +2312,40 @@ mod tests {
         for entry in removed {
             let error = decode(entry.clone()).expect_err(&entry.to_string());
             assert!(error.to_string().contains("unknown variant"), "{error}");
+        }
+    }
+
+    /// A list of pairs is a JSON array of two-element arrays, which can
+    /// never gain a field. Each of these three is a list of objects.
+    #[test]
+    fn the_lists_in_three_kinds_hold_named_fields() {
+        let app = AppId::new("web", "production");
+        let entries = [
+            serde_json::json!({"QuotaBlocked": {"blocked": [{
+                "app": app,
+                "error": crate::meat::quota::QuotaError::CpuExceeded {
+                    namespace: "production".into(),
+                    current: 900,
+                    requested: 200,
+                    limit: 1000,
+                },
+            }]}}),
+            serde_json::json!({"VolumeHoldsReleased": {"holds": [{
+                "app": app,
+                "node": NodeId::new("node-1"),
+            }]}}),
+            serde_json::json!({"Unschedulable": {"apps": [{
+                "app": app,
+                "why": crate::meat::types::Unschedulable {
+                    placed: 1,
+                    wanted: 3,
+                    reason: crate::meat::types::UnplacedReason::NoReadyNode,
+                },
+            }]}}),
+        ];
+        for entry in entries {
+            let request = decode(entry.clone()).unwrap_or_else(|error| panic!("{entry}: {error}"));
+            assert_eq!(serde_json::to_value(&request).unwrap(), entry);
         }
     }
 

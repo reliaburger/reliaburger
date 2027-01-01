@@ -1480,9 +1480,11 @@ impl StateMachineInner {
                 }
                 self.apply_app_spec(app_id, spec);
             }
-            RaftRequest::VolumeHoldsReleased { pairs } => {
-                for pair in pairs {
-                    self.state.volume_holds.remove(pair);
+            RaftRequest::VolumeHoldsReleased { holds } => {
+                for hold in holds {
+                    self.state
+                        .volume_holds
+                        .remove(&(hold.app.clone(), hold.node.clone()));
                 }
             }
             RaftRequest::AppStop { app_id } => {
@@ -2315,16 +2317,16 @@ impl StateMachineInner {
                 // the leader planned must not leave a ghost reason behind.
                 self.state.quota_blocked = blocked
                     .iter()
-                    .filter(|(app_id, _)| self.state.apps.contains_key(app_id))
-                    .cloned()
+                    .filter(|blocked| self.state.apps.contains_key(&blocked.app))
+                    .map(|blocked| (blocked.app.clone(), blocked.error.clone()))
                     .collect();
             }
             RaftRequest::Unschedulable { apps } => {
                 // As for `QuotaBlocked`: no reason outlives its app.
                 self.state.unschedulable = apps
                     .iter()
-                    .filter(|(app_id, _)| self.state.apps.contains_key(app_id))
-                    .cloned()
+                    .filter(|short| self.state.apps.contains_key(&short.app))
+                    .map(|short| (short.app.clone(), short.why))
                     .collect();
             }
             RaftRequest::UpgradeStart { state, replaces } => {
@@ -9795,8 +9797,8 @@ mod tests {
 
         inner.apply_request(&RaftRequest::QuotaBlocked {
             blocked: vec![
-                (web.clone(), cpu_block("prod")),
-                (ghost.clone(), cpu_block("prod")),
+                quota_blocked(&web, cpu_block("prod")),
+                quota_blocked(&ghost, cpu_block("prod")),
             ],
         });
         assert_eq!(
@@ -9806,7 +9808,7 @@ mod tests {
         assert!(!inner.state.quota_blocked.contains_key(&ghost));
 
         inner.apply_request(&RaftRequest::QuotaBlocked {
-            blocked: vec![(api.clone(), cpu_block("prod"))],
+            blocked: vec![quota_blocked(&api, cpu_block("prod"))],
         });
         assert!(!inner.state.quota_blocked.contains_key(&web));
         assert!(inner.state.quota_blocked.contains_key(&api));
@@ -9819,7 +9821,7 @@ mod tests {
         apply_app(&mut inner, "web", "prod");
         let web = crate::meat::types::AppId::new("web", "prod");
         inner.apply_request(&RaftRequest::QuotaBlocked {
-            blocked: vec![(web.clone(), cpu_block("prod"))],
+            blocked: vec![quota_blocked(&web, cpu_block("prod"))],
         });
 
         inner.apply_request(&RaftRequest::AppDelete { app_id: web });
@@ -9834,11 +9836,31 @@ mod tests {
         apply_app(&mut inner, "web", "prod");
         let web = crate::meat::types::AppId::new("web", "prod");
         inner.apply_request(&RaftRequest::QuotaBlocked {
-            blocked: vec![(web.clone(), cpu_block("prod"))],
+            blocked: vec![quota_blocked(&web, cpu_block("prod"))],
         });
         let json = serde_json::to_vec(&inner.state).unwrap();
         let restored: DesiredState = serde_json::from_slice(&json).unwrap();
         assert_eq!(restored.quota_blocked.get(&web), Some(&cpu_block("prod")));
+    }
+
+    fn quota_blocked(
+        app: &crate::meat::types::AppId,
+        error: crate::meat::quota::QuotaError,
+    ) -> crate::council::types::QuotaBlockedApp {
+        crate::council::types::QuotaBlockedApp {
+            app: app.clone(),
+            error,
+        }
+    }
+
+    fn unschedulable(
+        app: &crate::meat::types::AppId,
+        why: crate::meat::types::Unschedulable,
+    ) -> crate::council::types::UnschedulableApp {
+        crate::council::types::UnschedulableApp {
+            app: app.clone(),
+            why,
+        }
     }
 
     fn short_of_room(placed: u32) -> crate::meat::types::Unschedulable {
@@ -9862,8 +9884,8 @@ mod tests {
 
         inner.apply_request(&RaftRequest::Unschedulable {
             apps: vec![
-                (web.clone(), short_of_room(2)),
-                (ghost.clone(), short_of_room(1)),
+                unschedulable(&web, short_of_room(2)),
+                unschedulable(&ghost, short_of_room(1)),
             ],
         });
         assert_eq!(inner.state.unschedulable.get(&web), Some(&short_of_room(2)));
@@ -9874,7 +9896,7 @@ mod tests {
         assert_eq!(restored.unschedulable.get(&web), Some(&short_of_room(2)));
 
         inner.apply_request(&RaftRequest::Unschedulable {
-            apps: vec![(api.clone(), short_of_room(0))],
+            apps: vec![unschedulable(&api, short_of_room(0))],
         });
         assert!(!inner.state.unschedulable.contains_key(&web));
 

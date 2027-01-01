@@ -70,7 +70,7 @@ pub(crate) fn held_nodes(desired: &DesiredState, app: &AppId) -> Vec<String> {
 }
 
 /// The `VolumeHoldsReleased` write for the holds whose job is done, or
-/// `None` when none is. A pair is done once its node reports the app
+/// `None` when none is. A hold is done once its node reports the app
 /// running there, which proves the node has the volume, or once the node
 /// is no longer one of the app's homes (a restore, a move or a failover
 /// took the app elsewhere), and a deleted app's pairs go too. Left in
@@ -88,7 +88,7 @@ pub(crate) fn hold_releases(
                 .any(|running| running.app_name == app.name && running.namespace == app.namespace)
         })
     };
-    let pairs: Vec<(AppId, NodeId)> = desired
+    let holds: Vec<crate::council::types::ReleasedVolumeHold> = desired
         .volume_holds
         .iter()
         .filter(|(app, node)| match desired.apps.get(app) {
@@ -98,9 +98,12 @@ pub(crate) fn hold_releases(
                     || !crate::cluster::orchestrate::volume_homes(desired, app, spec).contains(node)
             }
         })
-        .cloned()
+        .map(|(app, node)| crate::council::types::ReleasedVolumeHold {
+            app: app.clone(),
+            node: node.clone(),
+        })
         .collect();
-    (!pairs.is_empty()).then_some(crate::council::types::RaftRequest::VolumeHoldsReleased { pairs })
+    (!holds.is_empty()).then_some(crate::council::types::RaftRequest::VolumeHoldsReleased { holds })
 }
 
 /// The managed volumes `assignment` needs that this node, with its volumes
@@ -267,7 +270,10 @@ pub(crate) mod tests {
 
     fn released(request: Option<crate::council::types::RaftRequest>) -> Vec<(AppId, NodeId)> {
         match request {
-            Some(crate::council::types::RaftRequest::VolumeHoldsReleased { pairs }) => pairs,
+            Some(crate::council::types::RaftRequest::VolumeHoldsReleased { holds }) => holds
+                .into_iter()
+                .map(|hold| (hold.app, hold.node))
+                .collect(),
             other => panic!("expected a release, got {other:?}"),
         }
     }

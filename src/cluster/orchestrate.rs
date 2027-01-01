@@ -1225,7 +1225,10 @@ fn quota_blocked_update(
     Some(RaftRequest::QuotaBlocked {
         blocked: planned
             .iter()
-            .map(|(app_id, reason)| (app_id.clone(), reason.clone()))
+            .map(|(app_id, reason)| crate::council::types::QuotaBlockedApp {
+                app: app_id.clone(),
+                error: reason.clone(),
+            })
             .collect(),
     })
 }
@@ -1247,7 +1250,10 @@ fn unschedulable_update(
     Some(RaftRequest::Unschedulable {
         apps: planned
             .iter()
-            .map(|(app_id, short)| (app_id.clone(), *short))
+            .map(|(app_id, short)| crate::council::types::UnschedulableApp {
+                app: app_id.clone(),
+                why: *short,
+            })
             .collect(),
     })
 }
@@ -15234,7 +15240,10 @@ image = "web:v1"
         assert_eq!(
             quota_blocked_update(&recorded, &moved),
             Some(RaftRequest::QuotaBlocked {
-                blocked: vec![(greedy.clone(), reason(200))],
+                blocked: vec![crate::council::types::QuotaBlockedApp {
+                    app: greedy.clone(),
+                    error: reason(200),
+                }],
             }),
             "a changed reason is written"
         );
@@ -15270,7 +15279,10 @@ image = "web:v1"
         else {
             panic!("the first pass records the block");
         };
-        desired.quota_blocked = blocked.into_iter().collect();
+        desired.quota_blocked = blocked
+            .into_iter()
+            .map(|blocked| (blocked.app, blocked.error))
+            .collect();
 
         for _ in 0..3 {
             let again = quota_pass(&desired);
@@ -16982,8 +16994,17 @@ mod scheduler_policy {
         else {
             panic!("the first short pass records the app");
         };
-        assert_eq!(apps, [(app.clone(), first.unschedulable[&app])]);
-        desired.unschedulable = apps.into_iter().collect();
+        assert_eq!(
+            apps,
+            [crate::council::types::UnschedulableApp {
+                app: app.clone(),
+                why: first.unschedulable[&app],
+            }]
+        );
+        desired.unschedulable = apps
+            .into_iter()
+            .map(|short| (short.app, short.why))
+            .collect();
         desired
             .scheduling
             .insert(app.clone(), first.decisions[0].placements.clone());
