@@ -1606,11 +1606,6 @@ impl StateMachineInner {
                 }
                 self.state.manifest_catalog.apply_manifest_commit(commit);
             }
-            RaftRequest::UpdateLayerLocations(_) => {
-                return Some(CouncilResponse::Refused {
-                    reason: "holder replacement requires storage-node copy confirmation".into(),
-                });
-            }
             RaftRequest::ConfirmImageCopy(copy) => {
                 if self.registry_node_retired(copy.node_id) {
                     return Some(CouncilResponse::Refused {
@@ -6675,28 +6670,6 @@ mod tests {
                     commit.manifest.digest.as_str()
                 )
                 .is_none()
-        );
-    }
-
-    #[test]
-    fn unscoped_registry_holder_replacement_is_refused() {
-        let mut inner = StateMachineInner::default();
-        let commit = test_manifest_commit();
-        inner.state.manifest_catalog.apply_manifest_commit(&commit);
-        let digest = commit.manifest.digest;
-        let before = inner.state.manifest_catalog.layer_holders(digest.as_str());
-        let response = inner.apply_request(&RaftRequest::UpdateLayerLocations(
-            crate::pickle::types::UpdateLayerLocations {
-                updates: vec![(digest.clone(), std::collections::BTreeSet::from([99]))],
-            },
-        ));
-        assert!(
-            matches!(response, Some(CouncilResponse::Refused { .. })),
-            "an old full holder set cannot establish present storage ownership"
-        );
-        assert_eq!(
-            inner.state.manifest_catalog.layer_holders(digest.as_str()),
-            before
         );
     }
 

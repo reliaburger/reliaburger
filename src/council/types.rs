@@ -15,9 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::app::AppSpec;
 use crate::meat::types::{AppId, NodeId, Placement, SchedulingDecision};
-use crate::pickle::types::{
-    AttachSignature, DeleteTag, GcReport, ManifestCatalog, ManifestCommit, UpdateLayerLocations,
-};
+use crate::pickle::types::{AttachSignature, DeleteTag, GcReport, ManifestCatalog, ManifestCommit};
 use crate::sesame::types::SecurityState;
 
 // ---------------------------------------------------------------------------
@@ -173,8 +171,6 @@ pub enum RaftRequest {
     ConfigSet { key: String, value: String },
     /// Commit an image manifest to the Pickle registry catalog.
     ManifestCommit(ManifestCommit),
-    /// Update which nodes hold copies of specific layers.
-    UpdateLayerLocations(UpdateLayerLocations),
     /// Report that a node deleted layers during garbage collection.
     GcReport(GcReport),
     /// Delete a tag from the Pickle manifest catalog.
@@ -1886,14 +1882,6 @@ mod tests {
                 tag: "latest".to_string(),
                 holder_nodes: std::collections::BTreeSet::from([1, 2]),
             }),
-            RaftRequest::UpdateLayerLocations(UpdateLayerLocations {
-                updates: vec![(
-                    crate::pickle::types::Digest::from_sha256_hex(
-                        "0000000000000000000000000000000000000000000000000000000000000003",
-                    ),
-                    std::collections::BTreeSet::from([1, 2, 3]),
-                )],
-            }),
             RaftRequest::GcReport(GcReport {
                 node_id: 2,
                 deleted_layers: vec![crate::pickle::types::Digest::from_sha256_hex(
@@ -2279,6 +2267,9 @@ mod tests {
             serde_json::json!({"SchedulingDecision": crate::meat::types::SchedulingDecision {
                 app_id: AppId::new("web", "production"),
                 placements: vec![],
+            }}),
+            serde_json::json!({"UpdateLayerLocations": crate::pickle::types::UpdateLayerLocations {
+                updates: vec![],
             }}),
         ];
         for entry in removed {
