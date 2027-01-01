@@ -9039,8 +9039,8 @@ bytes below are exact and the tokens are an estimate:
 | On every turn | Before | After |
 |---|---|---|
 | Claude Code's default: names, instructions, description | 2,815 B, ~900 tokens | 2,522 B, ~810 |
-| Every tool's definition sent, as in the gym | 12,924 B, ~4,140 | 12,072 B, ~3,860 |
-| The same, once the skill is loaded | 18,456 B, ~5,910 | 15,511 B, ~4,960 |
+| Every tool's definition sent, as in the gym | 12,924 B, ~4,140 | 12,198 B, ~3,900 |
+| The same, once the skill is loaded | 18,456 B, ~5,910 | 15,699 B, ~5,020 |
 
 An average turn in that last round was 17,000 to 22,000 tokens, depending on
 the model. So this is a trim of 1 or 2%, not the reason a run costs what it does.
@@ -9049,12 +9049,16 @@ What went, then, was what the model could read somewhere else for free:
 
 - **The skill's table of commands,** 2 KB. `relish agent --help` prints the
   same one-line descriptions, and `relish agent guide` the full table. The
-  skill names every command and says where to look.
+  skill names every command and says where to look. Only `setup` keeps a few
+  words, because it's easy to take for `relish setup`, which makes a cluster.
 - **Half the skill's description.** It carried the chapter's whole summary,
   down to "prints one line of JSON". A model deciding whether to load the
   skill needs to know when to, what Reliaburger is and where to start.
-- **Twelve argument descriptions that repeated the argument's name.** `report`
-  takes `what_happened`, described as "What happened".
+- **Ten argument descriptions that repeated the argument's name.** `report`
+  takes `what_happened`, described as "What happened". We cut twelve at
+  first, and review put two of `report`'s back. `namespace` alone reads like
+  where the bug is, when it's where the collected apps are, and `fixed_in`
+  alone invites a guess, when it's for a fix the agent found.
 
 The descriptions come from clap's help text, which a person reading
 `--help` still wants. So the command line keeps them, and the tool list leaves

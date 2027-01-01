@@ -531,12 +531,12 @@ fn model_facing_bytes(tools: &[Tool]) -> usize {
 /// `namespace` and `node` filters: the list was 10,207 bytes without it,
 /// trimming four argument descriptions that repeated their output schema
 /// or the manual took it to 10,097, and the 10,534 with it needed cuts to
-/// descriptions that tell a model how to call a tool. Lowered to 9,980
+/// descriptions that tell a model how to call a tool. Lowered to 10,106
 /// bytes for #3380, when [`tools::SELF_EXPLANATORY`] took the description
-/// off twelve arguments whose name or default already said it: 9,975 bytes.
+/// off ten arguments whose name or default already said it: 10,101 bytes.
 /// Claude Code sends this list only in a session without its `ToolSearch`
 /// tool, such as the gym's; other clients send it on every turn.
-const MODEL_FACING_CEILING: usize = 9_980;
+const MODEL_FACING_CEILING: usize = 10_106;
 
 /// The whole `tools/list` answer, output schemas and annotations included:
 /// 88,998 bytes before the first trim. Most of it is the output schemas,
@@ -561,10 +561,10 @@ const MODEL_FACING_CEILING: usize = 9_980;
 /// `rollout-waiting-for-drain` finding, both in the output schema of
 /// `diagnose` and `context`: 103,579 bytes measured on the train with the
 /// drain PRs merged, which leaves 869. `fault_list` had left 87, and other
-/// train PRs add evidence fields next. Lowered to
-/// 103,700 bytes for #3380: 103,517 measured. The output schemas stayed:
-/// Claude Code never puts one in a request, so they cost no tokens.
-const TOOLS_LIST_CEILING: usize = 103_700;
+/// train PRs add evidence fields next. #3380 lowered the ceilings a model
+/// pays for and left this one: Claude Code never puts an output schema in a
+/// request, so they cost no tokens.
+const TOOLS_LIST_CEILING: usize = 102 * 1024;
 
 /// The server's instructions, which Claude Code sends on every turn of every
 /// session that has this server, whether or not it loads the tools (#3380):

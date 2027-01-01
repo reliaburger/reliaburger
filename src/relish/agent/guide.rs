@@ -318,7 +318,10 @@ pub fn skill_command_list(agent: &Command) -> String {
                 .filter(visible)
                 .map(Command::get_name)
                 .collect();
-            if children.is_empty() {
+            if sub.get_name() == "setup" {
+                // Easy to take for `relish setup`, which makes a cluster.
+                "`setup` (wires Reliaburger into this machine's agents, not a cluster)".to_string()
+            } else if children.is_empty() {
                 format!("`{}`", sub.get_name())
             } else {
                 format!("`{} {}`", sub.get_name(), children.join("|"))

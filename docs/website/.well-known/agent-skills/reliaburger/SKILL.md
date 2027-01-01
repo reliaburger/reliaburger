@@ -53,6 +53,6 @@ If you're an agent operating or debugging a Reliaburger cluster:
 
 ## Commands
 
-`relish agent` has `guide`, `version`, `schema`, `source version|tree|grep|show|extract`, `logs`, `spec`, `manual search|show`, `context`, `diagnose`, `explain`, `timeline`, `fault list|inject|clear`, `upgrade-check`, `verify`, `report`, `patch init|build|test|try|diff|apply|destroy`, `setup`, `lease take|renew|release`, `propose`, `proposals`, `withdraw`, `undo`.
+`relish agent` has `guide`, `version`, `schema`, `source version|tree|grep|show|extract`, `logs`, `spec`, `manual search|show`, `context`, `diagnose`, `explain`, `timeline`, `fault list|inject|clear`, `upgrade-check`, `verify`, `report`, `patch init|build|test|try|diff|apply|destroy`, `setup` (wires Reliaburger into this machine's agents, not a cluster), `lease take|renew|release`, `propose`, `proposals`, `withdraw`, `undo`.
 
 `relish agent --help` says what each does, `relish agent guide --section COMMAND` explains one, and `relish agent schema COMMAND` gives the shape of its answer.

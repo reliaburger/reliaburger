@@ -123,7 +123,7 @@ fn the_skill_follows_the_agent_skills_format() {
 /// The most `SKILL.md` may be, in bytes. A client sends the body on every
 /// turn once a model has loaded the skill, so what isn't a rule belongs in
 /// `relish agent guide` or `--help`, which cost only when they're read. It
-/// was 6,100 bytes before #3380 and 3,787 after, with nearly half of it gone: a table that
+/// was 6,100 bytes before #3380 and 3,849 after, with nearly half of it gone: a table that
 /// `relish agent --help` prints too.
 const SKILL_CEILING: usize = 3_850;
 
@@ -167,6 +167,8 @@ fn the_skill_keeps_its_safety_rules() {
         "**Never post, change or file anything without your human.** Draft it, show it, and let \
          them send it.",
         "spend nothing without an explicit yes",
+        "erases their disks: you check and download, and your human runs `relish netboot` and \
+         `relish machines claim`",
     ] {
         assert!(skill.contains(rule), "SKILL.md lost {rule:?}");
     }

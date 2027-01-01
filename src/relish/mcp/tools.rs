@@ -127,8 +127,6 @@ pub const SELF_EXPLANATORY: &[(&str, &str)] = &[
     ("report", "what_happened"),
     ("report", "expected"),
     ("report", "not_tested"),
-    ("report", "namespace"),
-    ("report", "fixed_in"),
 ];
 
 /// The narrowing for `command`, if there is one.

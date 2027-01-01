@@ -3,7 +3,7 @@
   "skills": [
     {
       "description": "Use when operating, debugging or upgrading a Reliaburger cluster, or when you suspect a bug in Reliaburger itself. Reliaburger is a container orchestrator, run with the `relish` CLI. Start with `relish agent context` (the MCP tool `context`); for an app, `relish agent logs APP` and `relish agent spec APP` usually finish the job. Answer once you can name the app, the node and the cause.",
-      "digest": "sha256:34133177888564034ae83070450c2f32fb863a1ab7bbf4f284c458be88eefa78",
+      "digest": "sha256:1c3324646376abb1a652e29e01aa03abf7e588b785efbf65a33142f512b3ded1",
       "name": "reliaburger",
       "type": "skill-md",
       "url": "/.well-known/agent-skills/reliaburger/SKILL.md"

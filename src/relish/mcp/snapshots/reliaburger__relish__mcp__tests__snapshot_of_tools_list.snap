@@ -1285,6 +1285,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "string"
         },
         "fixed_in": {
+          "description": "The release that fixed it, when the agent found one",
           "type": "string"
         },
         "include_logs": {
@@ -1302,6 +1303,7 @@ expression: listed_for_snapshot(server.tools())
           "type": "integer"
         },
         "namespace": {
+          "description": "The namespace of the apps --collect names",
           "type": "string"
         },
         "not_tested": {
