@@ -9826,6 +9826,7 @@ async fn a_follower_answers_what_losing_each_node_would_do() {
     use reliaburger::cluster::resilience::{Goal, Serving, Verdict};
 
     let shutdown = CancellationToken::new();
+    let started = tokio::time::Instant::now();
     let cluster_ports = lease_cluster_ports();
     let base = cluster_ports.base;
     let n1 = start_node("r1", base, vec![], &shutdown).await;
@@ -9839,6 +9840,16 @@ async fn a_follower_answers_what_losing_each_node_would_do() {
         .await,
         "no leader elected"
     );
+
+    // The leader places an app as soon as it's applied, on the nodes it has
+    // heard from: before the others join, that's itself, three times over.
+    for node in nodes {
+        assert!(
+            leader_hears_from(&nodes, &node.name, started).await,
+            "the leader never heard from {}",
+            node.name
+        );
+    }
 
     let config = reliaburger::config::Config::parse(
         r#"
