@@ -784,8 +784,8 @@ promises more, each with its issue.
   A change carries a check: the cluster measures the app before and after,
   answers `held`, `failed` or `inconclusive`, and undoes a change that fails.
   A check can also inject a fault, so a change has to hold while a replica is
-  killed or a database is slow. Planned for 1.0.0, so its design starts now;
-  three watched sessions with people outside the project correct it.
+  killed or a database is slow. Planned for 1.0.0, so its design starts now.
+  The smaller 0.4.5 below ships in the same release.
 - [ ] **0.4.5: "Your own copy"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/43),
   [plan](plans/2026-12-29-plan-after-0.4.2.md#045-your-own-copy)).
@@ -794,7 +794,7 @@ promises more, each with its issue.
   that has passed a security review. Everywhere else an agent still only
   proposes. Copies of production's data come later. A
   [smaller version](plans/2026-12-29-plan-after-0.4.2.md#what-goes-into-100)
-  goes into 1.0.0 as Beta if it's ready by 5 February.
+  goes into 0.4.4, and so into 1.0.0, as Beta if it's ready by 22 January 2027.
 - [ ] **0.4.6: "Stronger walls"**
   ([milestone](https://github.com/reliaburger/reliaburger/milestone/20),
   [research](plans/2026-10-19-research-vm-runtime.md)). A `vm` runtime: change
@@ -831,8 +831,8 @@ promises more, each with its issue.
   ([plan](plans/2026-12-31-plan-upgrades-across-formats.md)), and the first
   whose promises are published with what we did to break them
   ([plan](plans/2026-12-31-plan-torture-report.md)). The candidate is due on
-  12 February 2027. It needs 0.4.2 and 0.4.3. 0.4.4 is planned in, and a
-  small 0.4.5 as Beta if it's ready by 5 February; 0.4.6 and 0.4.7 follow it
+  29 January 2027, and 1.0.0 from 12 February. It needs 0.4.2 and 0.4.3. 0.4.4 is planned in, and a
+  small 0.4.5 as Beta if it's ready by 22 January; 0.4.6 and 0.4.7 follow it
   (maintainer, 1 January 2027). VMs that move, live moves, GPUs, LLMs and groups follow it too.
 - [ ] **VMs that move** (after 1.0.0, no version yet;
   [milestone](https://github.com/reliaburger/reliaburger/milestone/21),
