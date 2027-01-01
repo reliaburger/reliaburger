@@ -565,6 +565,27 @@ app on its old home, and the node that council promoted is still running
 it, under a lease the restored state knows nothing about. Grant the old
 home a lease at once and there are two writers for up to a minute.
 
+The count of how long gossip has called a home dead works the same way, and
+we got its reset wrong at first. Each round starts by asking the followers to
+confirm that this node leads. Any "no" cleared the count, and followers that
+merely answer late are a "no" too, so one slow round made the leader wait its
+two minutes again (#3440). The question to ask is whether this node may have
+stopped leading in between, and Raft already answers it: nobody loses the lead
+and wins it back in the same term. So `HomeWatch::begin_round` clears the
+counts when the term changes, and only then. A round whose proof fails still
+decides nothing, but it does look at gossip, so a home that came back
+meanwhile starts from zero if it dies again.
+
+The term alone isn't enough, as a review of that fix showed. Put the home and
+its standby on one power strip, and the leader elsewhere. When the strip loses
+power for three minutes, nobody is left to stand for election, so the term
+stays the same while the leader counts well past its two minutes. Power comes
+back, the standby boots a few seconds before the home, and the leader has its
+quorum again: it would fail over at once, and throw away writes that were
+about to come back with the home. So a leader whose last proof is more than 30
+seconds old (`PROOF_GAP`) counts from zero again. It couldn't have failed
+anything over in that time anyway.
+
 The fix is the same wait a failover makes. Every recovery records itself
 in the restored state, in `enter_recovery_epoch`, which both recovery paths
 already call:

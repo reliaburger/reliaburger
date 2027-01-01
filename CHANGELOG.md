@@ -41,6 +41,7 @@ Not released yet: this is what the train carries.
 - `relish wtf` no longer reports `cpu-throttling` for an app that was deleted: each node reports throttling only for apps it still runs ([#3369](https://github.com/reliaburger/reliaburger/issues/3369)).
 - `relish secret pubkey --namespace NS` run just after the namespace is committed, on any node, waits up to 15 s for the leader to create its key, then fails with "isn't ready yet; retry", instead of printing nothing; the API answers 503 (`secret_key_not_ready`) for that wait, not 404, and a follower asks the leader ([#3389](https://github.com/reliaburger/reliaburger/issues/3389)).
 - The soak's resilience lane no longer fails a daemon set that ends a node loss one copy short. A daemon set runs one copy per node, so the leader's assessment rightly says it needs no replacement (`not_needed`), but the check held it to its whole count: the 0.4.2 gate's V02 fast rerun failed all twelve of the soak's daemon sets for ending at 2 of 3 with node 1 off. The check now expects the count less the lost node's copy ([#3388](https://github.com/reliaburger/reliaburger/issues/3388)).
+- A leader that misses one leadership check no longer waits its two minutes again before it fails an app over: it keeps counting within its term, unless it goes more than 30 seconds without a quorum. It logs when it starts to count a node as dead, and when the node is back ([#3440](https://github.com/reliaburger/reliaburger/issues/3440)).
 
 ### Known issues
 
