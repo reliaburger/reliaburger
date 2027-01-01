@@ -1280,6 +1280,297 @@ pub(crate) mod tests {
         assert!(held.whole("default", "db").unwrap().is_empty());
     }
 
+    // -- A receipt this node can't read, or can't judge (#3408) -----------
+
+    /// One whole cut of `default/db`, received and receipted, with a row in
+    /// each of `volumes`; each volume's path, and the receipt's.
+    fn received_cut(held: &HeldCuts, name: &str, volumes: &[&str]) -> (Vec<PathBuf>, PathBuf) {
+        let (generation, sequence) = parse_cut_name(name).unwrap();
+        let receipt = HeldReceipt {
+            schema: RECEIPT_SCHEMA,
+            name: name.to_string(),
+            generation,
+            sequence,
+            taken_at_unix_ms: sequence * 1000,
+            epoch: 0,
+            home: "home".into(),
+            volumes: volumes
+                .iter()
+                .map(|volume| ReceivedVolume {
+                    volume: (*volume).to_string(),
+                    sha256: "00".into(),
+                    bytes: 10,
+                    parent: None,
+                    identity: "v1".into(),
+                    owner: None,
+                })
+                .collect(),
+        };
+        let paths: Vec<PathBuf> = volumes
+            .iter()
+            .map(|volume| held.path("default", "db", volume, name).unwrap())
+            .collect();
+        for path in &paths {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("row"), b"the only copy").unwrap();
+        }
+        held.write_receipt("default", "db", &receipt).unwrap();
+        (paths, held.receipt_path("default", "db", name).unwrap())
+    }
+
+    /// [`received_cut`] with the one volume `/data`.
+    fn one_received_cut(held: &HeldCuts, name: &str) -> (PathBuf, PathBuf) {
+        let (mut volumes, receipt) = received_cut(held, name, &["/data"]);
+        (volumes.remove(0), receipt)
+    }
+
+    /// Rewrite a receipt as a later release might: a higher `schema` and a
+    /// field this binary's strict type refuses.
+    fn rewrite_as_a_later_release(receipt: &Path) -> Vec<u8> {
+        let mut later: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+        later["schema"] = serde_json::json!(RECEIPT_SCHEMA + 1);
+        later["compression"] = serde_json::json!("zstd");
+        let bytes = serde_json::to_vec_pretty(&later).unwrap();
+        std::fs::write(receipt, &bytes).unwrap();
+        assert!(serde_json::from_slice::<HeldReceipt>(&bytes).is_err());
+        bytes
+    }
+
+    /// Take every permission off `path`. False under root, which reads and
+    /// searches through a mode of `000`: the test has nothing to show then.
+    fn lock_out(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = if path.is_dir() {
+            std::fs::read_dir(path).is_err()
+        } else {
+            std::fs::read(path).is_err()
+        };
+        if !locked {
+            eprintln!("skipped: root isn't kept out by a mode of 000");
+        }
+        locked
+    }
+
+    /// Give `path` back to its owner, so the temporary directory can go.
+    fn let_in(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// The prune is the one the standby runs for a generation with no
+    /// recorded cut yet, which keeps this cut when it can read the receipt.
+    #[test]
+    fn a_prune_keeps_the_volumes_of_a_receipt_this_binary_cannot_decode() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let (volume, receipt) = one_received_cut(&held, "g1-5");
+        // The control: with the receipt readable, this prune keeps the cut.
+        held.prune("default", "db", &names(&["/data"]), None, 1, None)
+            .unwrap();
+        assert!(volume.join("row").is_file(), "the control prune kept it");
+
+        let bytes = rewrite_as_a_later_release(&receipt);
+        let _ = held.prune("default", "db", &names(&["/data"]), None, 1, None);
+        assert!(
+            volume.join("row").is_file(),
+            "the prune deleted the received volume of a cut whose receipt it couldn't decode"
+        );
+        assert_eq!(
+            std::fs::read(&receipt).unwrap(),
+            bytes,
+            "the receipt itself stays as it was"
+        );
+    }
+
+    /// A receipt that is sound on disk and can't be read right now: a
+    /// passing error (too many open files, an I/O error) looks the same to
+    /// `std::fs::read` as the permission error that stands in for it here.
+    #[test]
+    fn a_prune_keeps_the_volumes_of_a_receipt_whose_read_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let (volume, receipt) = one_received_cut(&held, "g1-5");
+        if !lock_out(&receipt) {
+            return;
+        }
+        let _ = held.prune("default", "db", &names(&["/data"]), None, 1, None);
+        assert!(
+            volume.join("row").is_file(),
+            "the prune deleted the received volume of a cut whose receipt it couldn't read"
+        );
+        assert!(receipt.exists(), "the receipt itself stays");
+    }
+
+    /// A receipt that decodes and names another cut isn't this cut's
+    /// receipt, and isn't proof that the cut has none.
+    #[test]
+    fn a_prune_keeps_the_volumes_of_a_receipt_that_names_another_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let (volume, receipt) = one_received_cut(&held, "g1-5");
+        let mut other: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+        other["name"] = serde_json::json!("g1-6");
+        std::fs::write(&receipt, serde_json::to_vec_pretty(&other).unwrap()).unwrap();
+
+        let _ = held.prune("default", "db", &names(&["/data"]), None, 1, None);
+        assert!(volume.join("row").is_file());
+    }
+
+    /// A receipt of two volumes, one of which can't be looked at (its
+    /// directory can't be searched, so the `stat` fails with something other
+    /// than "not there"). The cut can't be called whole, and it can't be
+    /// called a leftover either: its other volume stays.
+    #[test]
+    fn a_prune_keeps_a_cut_when_one_of_its_volumes_cannot_be_looked_at() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let (volumes, _) = received_cut(&held, "g1-5", &["/wal", "/data"]);
+        let unsearchable = volumes[1].parent().unwrap().to_path_buf();
+        if !lock_out(&unsearchable) {
+            let_in(&unsearchable);
+            return;
+        }
+        let _ = held.prune("default", "db", &names(&["/wal", "/data"]), None, 1, None);
+        let_in(&unsearchable);
+        assert!(
+            volumes[0].join("row").is_file(),
+            "the prune deleted one volume of a cut because it couldn't look at another"
+        );
+        assert!(volumes[1].join("row").is_file());
+    }
+
+    /// One receipt that can't be read says the node can't tell what this
+    /// app's directory holds, so a pass deletes nothing of the app, not even
+    /// a cut that is whole and superseded. Once the receipt reads again, the
+    /// superseded cut goes as it always did.
+    #[test]
+    fn a_prune_deletes_nothing_of_an_app_while_one_of_its_receipts_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let cuts: Vec<(PathBuf, PathBuf)> = (1..=5)
+            .map(|sequence| one_received_cut(&held, &cut_name(1, sequence)))
+            .collect();
+        let sound = std::fs::read(&cuts[4].1).unwrap();
+        rewrite_as_a_later_release(&cuts[4].1);
+
+        let _ = held.prune("default", "db", &names(&["/data"]), Some("g1-3"), 1, None);
+        for (volume, receipt) in &cuts {
+            assert!(volume.join("row").is_file(), "{} went", volume.display());
+            assert!(receipt.is_file(), "{} went", receipt.display());
+        }
+
+        std::fs::write(&cuts[4].1, sound).unwrap();
+        held.prune("default", "db", &names(&["/data"]), Some("g1-3"), 1, None)
+            .unwrap();
+        let left: Vec<bool> = cuts.iter().map(|(volume, _)| volume.exists()).collect();
+        assert_eq!(left, [false, false, true, true, true]);
+    }
+
+    /// The cut the leader recorded and the cut an order pins are the copies
+    /// a failover would use. They stay when their receipt can't be read,
+    /// beside a newer cut that is whole.
+    #[test]
+    fn a_prune_keeps_the_recorded_and_the_pinned_cut_when_their_receipts_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let (pinned, pinned_receipt) = one_received_cut(&held, "g1-4");
+        let (recorded, recorded_receipt) = one_received_cut(&held, "g2-1");
+        let (newer, _) = one_received_cut(&held, "g2-2");
+        rewrite_as_a_later_release(&pinned_receipt);
+        rewrite_as_a_later_release(&recorded_receipt);
+
+        let _ = held.prune(
+            "default",
+            "db",
+            &names(&["/data"]),
+            Some("g2-1"),
+            2,
+            Some("g1-4"),
+        );
+        assert!(pinned.join("row").is_file(), "the pinned cut went");
+        assert!(recorded.join("row").is_file(), "the recorded cut went");
+        assert!(newer.join("row").is_file());
+    }
+
+    /// The same two cuts with no receipt at all, which nothing else in the
+    /// directory excuses: a prune that can judge everything still never
+    /// takes the recorded cut or the pinned one.
+    #[test]
+    fn a_prune_never_deletes_the_recorded_or_the_pinned_cut_whatever_its_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let (pinned, pinned_receipt) = one_received_cut(&held, "g1-4");
+        let (recorded, recorded_receipt) = one_received_cut(&held, "g2-1");
+        let (newer, _) = one_received_cut(&held, "g2-2");
+        std::fs::remove_file(pinned_receipt).unwrap();
+        std::fs::remove_file(recorded_receipt).unwrap();
+
+        held.prune(
+            "default",
+            "db",
+            &names(&["/data"]),
+            Some("g2-1"),
+            2,
+            Some("g1-4"),
+        )
+        .unwrap();
+        assert!(pinned.join("row").is_file(), "the pinned cut went");
+        assert!(recorded.join("row").is_file(), "the recorded cut went");
+        assert!(newer.join("row").is_file());
+    }
+
+    /// What the prune is for, which the rules above mustn't stop: whole
+    /// cuts the record has moved past are deleted, receipt and volume.
+    #[test]
+    fn a_prune_still_deletes_whole_cuts_the_record_has_moved_past() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let cuts: Vec<(PathBuf, PathBuf)> = (1..=5)
+            .map(|sequence| one_received_cut(&held, &cut_name(1, sequence)))
+            .collect();
+        held.prune("default", "db", &names(&["/data"]), Some("g1-3"), 1, None)
+            .unwrap();
+        let left: Vec<(bool, bool)> = cuts
+            .iter()
+            .map(|(volume, receipt)| (volume.exists(), receipt.exists()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (false, false),
+                (false, false),
+                (true, true),
+                (true, true),
+                (true, true)
+            ]
+        );
+    }
+
+    /// A crash between receiving a volume and writing its receipt leaves a
+    /// volume with no receipt. No receipt at all is not a receipt that can't
+    /// be read: the prune still clears it, beside a whole cut it keeps.
+    #[test]
+    fn a_prune_still_clears_a_received_volume_that_has_no_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let held = HeldCuts::new(root.path());
+        let (whole, _) = one_received_cut(&held, "g1-5");
+        let leftover = held.path("default", "db", "/data", "g1-6").unwrap();
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("row"), b"half a copy").unwrap();
+
+        held.prune("default", "db", &names(&["/data"]), Some("g1-5"), 1, None)
+            .unwrap();
+        assert!(
+            !leftover.exists(),
+            "the leftover of a crashed receive stayed"
+        );
+        assert!(!leftover.parent().unwrap().exists(), "its directory stayed");
+        assert!(whole.join("row").is_file());
+    }
+
     // -- Btrfs integration (Linux, root, RELIABURGER_BTRFS_TESTS=1) ------
 
     /// A loop-mounted Btrfs filesystem in a temporary directory, unmounted
