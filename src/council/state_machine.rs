@@ -4795,6 +4795,8 @@ pub struct CouncilStateMachine {
     gitops_triggers: Arc<tokio::sync::watch::Sender<(u64, u64)>>,
     api_tokens: Arc<tokio::sync::watch::Sender<Vec<crate::sesame::types::ApiToken>>>,
     acme: Arc<tokio::sync::watch::Sender<Arc<crate::wrapper::acme::AcmeState>>>,
+    /// How many requests that write app specs this replica has applied.
+    app_specs: Arc<tokio::sync::watch::Sender<u64>>,
     /// The durable snapshot store, open while any handle holds it; `None`
     /// for an in-memory state machine.
     snapshot_store: Option<SnapshotStoreHandle>,
@@ -4819,6 +4821,7 @@ impl CouncilStateMachine {
                 tokio::sync::watch::channel(inner.state.security_state.api_tokens.clone()).0,
             ),
             acme: Arc::new(tokio::sync::watch::channel(inner.state.acme.to_arc()).0),
+            app_specs: Arc::new(tokio::sync::watch::channel(0).0),
             inner: Arc::new(RwLock::new(inner)),
             snapshot_store: None,
             #[cfg(test)]
@@ -4864,6 +4867,13 @@ impl CouncilStateMachine {
         &self,
     ) -> tokio::sync::watch::Receiver<Arc<crate::wrapper::acme::AcmeState>> {
         self.acme.subscribe()
+    }
+
+    /// Watch for applied app specs: the number changes with each one. It's
+    /// a count, not a copy of the specs, because holding a copy would make
+    /// every later write copy them all.
+    pub fn app_spec_updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.app_specs.subscribe()
     }
 
     /// Hand receivers the applied ACME state when it's a different
@@ -5139,6 +5149,21 @@ impl CouncilStateMachine {
 // RaftStateMachine
 // ---------------------------------------------------------------------------
 
+/// Whether `request` is one an operator, GitOps or a controller writes app
+/// specs with. One missing here costs only time: the leader takes its specs
+/// on its next tick. `JobApplyCommit` is left out on purpose, because most
+/// of them carry only jobs, which the loop doesn't place. Nothing the
+/// leader's own loop writes may be here, or the loop would wake itself.
+fn writes_app_specs(request: &RaftRequest) -> bool {
+    matches!(
+        request,
+        RaftRequest::AppSpec { .. }
+            | RaftRequest::TestLeaseAppSpec { .. }
+            | RaftRequest::ProposalApply { .. }
+            | RaftRequest::ProposalUndo { .. }
+    )
+}
+
 impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
     type SnapshotBuilder = MemSnapshotBuilder;
 
@@ -5160,6 +5185,7 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
     {
         let mut guard = self.inner.write().await;
         let mut responses = Vec::new();
+        let mut app_specs = 0;
 
         for entry in entries {
             let log_id = entry.log_id;
@@ -5177,6 +5203,11 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
                 }
                 EntryPayload::Normal(request) => {
                     let response = guard.apply_request_at(&request, position);
+                    if writes_app_specs(&request)
+                        && !matches!(response, Some(CouncilResponse::Refused { .. }))
+                    {
+                        app_specs += 1;
+                    }
                     responses.push(response.unwrap_or(CouncilResponse::Applied {
                         log_index: log_id.index,
                     }));
@@ -5192,6 +5223,9 @@ impl RaftStateMachine<TypeConfig> for CouncilStateMachine {
         self.publish_gitops_triggers(&guard.state);
         self.publish_api_tokens(&guard.state);
         self.publish_acme(&guard.state);
+        if app_specs > 0 {
+            self.app_specs.send_modify(|applied| *applied += app_specs);
+        }
         Ok(responses)
     }
 
@@ -18130,5 +18164,49 @@ mod tests {
         let json = serde_json::to_vec(&inner.state).unwrap();
         let back: DesiredState = serde_json::from_slice(&json).unwrap();
         assert_eq!(back.moves, inner.state.moves);
+    }
+
+    /// #3374: the leader's loop runs early for a new spec, and only for
+    /// that. Its own writes would otherwise wake it for ever.
+    #[tokio::test]
+    async fn only_an_applied_app_spec_announces_one() {
+        let mut machine = CouncilStateMachine::new();
+        let updates = machine.app_spec_updates();
+        let app = AppId::new("web", "default");
+        let mut index = 0;
+        let mut announced = async |request: RaftRequest| {
+            let before = *updates.borrow();
+            index += 1;
+            machine
+                .apply([openraft::Entry {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+                    payload: EntryPayload::Normal(request),
+                }])
+                .await
+                .unwrap();
+            *updates.borrow() != before
+        };
+        let spec = |image: &str| RaftRequest::AppSpec {
+            app_id: app.clone(),
+            spec: web_spec(image),
+        };
+        assert!(announced(spec("web:v1")).await);
+        assert!(announced(spec("web:v2")).await);
+        assert!(!announced(RaftRequest::Noop).await);
+        assert!(
+            !announced(RaftRequest::SchedulingDecisions {
+                expected_log_id: None,
+                decisions: Vec::new(),
+            })
+            .await
+        );
+        // Most of these carry only jobs, so they wait for the tick.
+        assert!(
+            !announced(RaftRequest::JobApplyCommit {
+                operation_id: "none".to_string(),
+                now_epoch_secs: 1,
+            })
+            .await
+        );
     }
 }

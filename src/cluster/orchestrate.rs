@@ -383,12 +383,24 @@ pub fn spawn_leader_scheduler(
         // The resilience assessment in flight, if any (#631).
         let assessing = super::resilience::InFlight::default();
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+        // Runs a pass sooner when there's news (#3374). The tick is the
+        // safety net, and keeps its own time.
+        let mut wake =
+            super::leader_wake::LeaderWake::new(aggregated_rx.clone(), council.app_spec_updates());
         'tick: loop {
+            // Here rather than at the bottom: a pass has many ways to end.
+            wake.end_pass();
             let capacity_request = tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = tick.tick() => None,
                 Some(request) = capacity_requests.recv() => Some(request),
+                () = wake.woken() => None,
             };
+            wake.begin_pass();
+            // A question's pass answers it and places nothing.
+            if capacity_request.is_none() {
+                wake.take_news();
+            }
 
             let is_leader = council.is_leader().await;
             // Leadership edges drive the reconstruction state machine.
@@ -726,7 +738,7 @@ pub fn spawn_leader_scheduler(
                 };
                 // A forecast (#1682) plans from the view the real pass starts
                 // from, and costs this tick one pass: the real one runs on the
-                // next tick, a second later.
+                // next tick.
                 let admit = match capacity_request.take() {
                     Some(super::capacity::SchedulerRequest::Forecast(request)) => {
                         let forecast = forecast_pass(
@@ -9248,6 +9260,7 @@ image = "web:v1"
         let members = vec![member("a", 1), dead, member("unreported", 3)];
 
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -9298,6 +9311,7 @@ image = "web:v1"
         gpu.resource_usage.gpu_total = 4;
         gpu.resource_usage.gpu_used = 1;
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -9346,6 +9360,7 @@ image = "web:v1"
             egress_affected_workloads: Vec::new(),
         };
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -9402,6 +9417,7 @@ image = "web:v1"
             }],
         };
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -9432,6 +9448,7 @@ image = "web:v1"
     fn cache_skips_zero_capacity_reports() {
         let members = vec![member("zero", 1)];
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -9617,6 +9634,7 @@ image = "web:v1"
         // the catalogue must carry both backends with each node's real IP.
         let members = vec![member("node-a", 5001), member("node-b", 5002)];
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -9735,6 +9753,7 @@ image = "web:v1"
 
         let members = vec![member("node-a", 5001)];
         let reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -9973,6 +9992,7 @@ image = "web:v1"
         // both skipped — nothing to resolve.
         let members = vec![member("node-a", 5001)];
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -10429,6 +10449,7 @@ image = "web:v1"
     #[test]
     fn the_autoscaler_leaves_starting_instances_out_of_the_average() {
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -14147,6 +14168,7 @@ image = "web:v1"
     /// `app` listed for it as `(node, ordinal, healthy)`.
     fn reports_running(app: &AppId, running: &[(&str, u32, bool)]) -> AggregatedState {
         let mut reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),
@@ -15523,6 +15545,7 @@ image = "web:v1"
         train.port = None;
         gpu.running_apps.push(train);
         let reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(
@@ -15563,6 +15586,7 @@ image = "web:v1"
         let mut gpu = report(4000, 0);
         gpu.resource_usage.gpu_total = 2;
         let reports = AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: HashMap::from([(

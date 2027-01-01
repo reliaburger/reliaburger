@@ -110,6 +110,7 @@ fn readiness(name: &str) -> crate::reporting::types::NodeReadinessReport {
 /// from each of `capable` saying whether its volumes take cuts.
 fn reports(nodes: &[&str], capable: &[(&str, bool)]) -> AggregatedState {
     let mut state = AggregatedState {
+        news: 0,
         received_at: Default::default(),
         leadership_epoch: None,
         receive_deadlines: Default::default(),
