@@ -459,6 +459,17 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
 const CLUSTER_FACTS: &str = "the cluster's own facts, which belong to no tenant";
 const ADDRESSES: &str =
     "a failover address is the cluster's: a name, a network and the node that holds it";
+
+/// `ADDRESSES` holds only while every purpose an address can have is the
+/// cluster's own. The match has no wildcard, so a purpose that serves a
+/// workload (#662) doesn't compile until `GET /v1/addresses` is classified
+/// again.
+#[allow(dead_code)]
+fn every_address_purpose_is_the_clusters(purpose: crate::address::AddressPurpose) {
+    match purpose {
+        crate::address::AddressPurpose::Ingress => {}
+    }
+}
 const RELAYS: &str = "a relay: the node it forwards to answers, as the caller's own credential";
 const UPGRADE_FACTS: &str = "the cluster upgrade's versions and nodes, which belong to no tenant";
 
