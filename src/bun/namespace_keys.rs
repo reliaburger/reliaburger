@@ -71,6 +71,37 @@ pub fn namespaces_awaiting_a_key(state: &DesiredState) -> Vec<String> {
         .collect()
 }
 
+/// How often [`wait_for_namespace_keys`] looks again.
+const KEY_WAIT_RECHECK: Duration = Duration::from_millis(250);
+
+/// What this node holds to open `namespace`'s values with, waiting up to
+/// `patience` for a key that hasn't reached it yet.
+///
+/// For a launch that isn't on the agent loop, a job's task say. A key that
+/// is missing is asked for at once ([`CouncilNode::request_security_refresh`])
+/// and looked for again until it's here. A key that is here and doesn't
+/// unwrap is answered straight away: waiting doesn't fix that.
+pub async fn wait_for_namespace_keys(
+    council: &CouncilNode,
+    wrapping_ikm: &[u8],
+    namespace: &str,
+    patience: Duration,
+) -> crate::sesame::secret::NamespaceKeys {
+    use crate::sesame::secret::{NamespaceKeys, namespace_keys};
+
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        let keys = namespace_keys(&*council.security_state().await, namespace, wrapping_ikm);
+        if !matches!(keys, NamespaceKeys::Missing)
+            || tokio::time::Instant::now() + KEY_WAIT_RECHECK >= deadline
+        {
+            return keys;
+        }
+        council.request_security_refresh();
+        tokio::time::sleep(KEY_WAIT_RECHECK).await;
+    }
+}
+
 /// Give every namespace in use with no key its key, if this node leads and
 /// holds the wrapping key, then record every key this node has created
 /// since the last call. Returns the namespaces the catch-up gave a key.
@@ -651,6 +682,82 @@ mod tests {
                 .iter()
                 .all(|id| decrypt_secret(&sealed, id).is_err())
         );
+    }
+
+    fn late_key() -> crate::sesame::types::AgeKeypair {
+        crate::sesame::secret::generate_age_keypair(AgeKeyScope::Namespace("late".into()), &IKM, 0)
+            .unwrap()
+            .0
+    }
+
+    /// What a job's task does before it opens its sealed values: the key
+    /// is a moment late, and the wait finds it.
+    #[tokio::test]
+    async fn waiting_for_a_namespaces_key_finds_it_once_it_arrives() {
+        use crate::sesame::secret::NamespaceKeys;
+        let council = leader_council().await;
+        cluster_key(&council).await;
+        let keypair = late_key();
+        let arriving = tokio::spawn({
+            let council = Arc::clone(&council);
+            async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                // A rotation names no namespace, so nothing made this key
+                // on the way in: it arrives when this write does.
+                council
+                    .write(RaftRequest::RotateSecretKey {
+                        scope: keypair.scope.clone(),
+                        new_keypair: keypair,
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let keys = wait_for_namespace_keys(&council, &IKM, "late", Duration::from_secs(30)).await;
+
+        arriving.await.unwrap();
+        assert!(matches!(keys, NamespaceKeys::Identities(identities) if identities.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_key_that_never_arrives_gives_up_after_its_patience() {
+        use crate::sesame::secret::NamespaceKeys;
+        let council = leader_council().await;
+        cluster_key(&council).await;
+        let started = tokio::time::Instant::now();
+
+        let keys =
+            wait_for_namespace_keys(&council, &IKM, "late", Duration::from_millis(600)).await;
+
+        assert!(matches!(keys, NamespaceKeys::Missing));
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "it looked more than once"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A key wrapped with another master key is answered at once.
+    #[tokio::test]
+    async fn a_key_that_does_not_unwrap_is_not_waited_for() {
+        use crate::sesame::secret::NamespaceKeys;
+        let council = leader_council().await;
+        cluster_key(&council).await;
+        council
+            .write(RaftRequest::RotateSecretKey {
+                scope: AgeKeyScope::Namespace("late".into()),
+                new_keypair: late_key(),
+            })
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+
+        let keys =
+            wait_for_namespace_keys(&council, &[9; 32], "late", Duration::from_secs(30)).await;
+
+        assert!(matches!(keys, NamespaceKeys::Unwrappable));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// `default` exists without anyone writing it, so a cluster whose

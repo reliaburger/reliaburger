@@ -1379,11 +1379,24 @@ namespace has its own key, and there's nothing to turn on:
   relish secret pubkey --namespace team-a`.
 - Nothing falls back to another key, ever.
 
-A node learns a new namespace's key a moment after the namespace is made, a
-few seconds at most on a node outside the council. If it's asked to start a
-sealed app before then, the start fails with `namespace team-a's secret key
-hasn't reached this node yet; the launch will be retried`, the node asks for
-the key straight away, and the retry starts the app.
+A node learns a new namespace's key a moment after the namespace is made,
+usually within a few seconds on a node outside the council. If it's asked to
+start a sealed app before then, it asks the leader for the key straight away
+and waits for it, for up to 15 seconds. That's nearly always enough. If the
+key still isn't there, a first start fails with `namespace team-a's secret key
+hasn't reached this node after 15 s; the launch will be retried`, and the node
+tries again: five seconds later, then less often each time, up to every five
+minutes. A rollout of a new version fails the same way without the retry: the
+node keeps the old version, and the app shows `RolloutFailed`, which the same
+spec applied again doesn't clear: change the spec or roll back (see "Rolling
+deploys" in the deploy chapter). A job's task waits the same 15 seconds and then fails that attempt;
+it runs again only if the job's `max_attempts` allows.
+
+If the key is on the node but the node's master key doesn't open it, waiting
+wouldn't help, and the start fails at once with `namespace team-a's secret key
+is on this node but doesn't open with this node's master key ([security]
+master_key_path)`. That node has another cluster's master key, or a damaged
+one.
 
 To put a secret in a namespace that doesn't exist yet, create the namespace
 first. An empty section is enough, and it sets no quota:

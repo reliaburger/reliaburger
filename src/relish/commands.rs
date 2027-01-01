@@ -3832,8 +3832,8 @@ impl std::fmt::Display for GitopsChange<'_> {
     }
 }
 
-/// Rotate or finalise a secret encryption key; the node answers in a
-/// sentence, which `-o json` prints as `{"message": ...}`.
+/// Rotate or finalise a namespace's secret encryption key; the node answers
+/// in a sentence, which `-o json` prints as `message` beside the `namespace`.
 ///
 /// With no `namespace` it's the `default` namespace's key, and the answer
 /// says so: every namespace has its own, and one rotation covers one.

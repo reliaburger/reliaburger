@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// Why a spec with sealed values can't be opened on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SealedLaunchRefusal {
+    /// The node has no council or no wrapping key: nothing to look in.
+    NoSecurityState,
+    /// The namespace's key isn't on this node yet.
+    KeyNotHere,
+    /// The namespace's key is here and this node's master key doesn't
+    /// unwrap it.
+    KeyDoesNotUnwrap,
+}
+
 impl<G: Grill + Clone + 'static> BunAgent<G> {
     pub(super) fn validate_deploy_names(&self, config: &Config) -> Result<(), String> {
         // Jobs take the common job lifecycle (indexed runs the leader grants
@@ -382,47 +394,50 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         )
     }
 
-    /// Every age identity that could decrypt this namespace's secrets, newest
+    /// The age identities to open `spec`'s sealed values with, newest
     /// generation first: the namespace's own keys, never the cluster-wide
     /// ones (F05 I4, #3409).
     ///
-    /// Returning all live generations (not just the active one) is what makes a
-    /// secret survive a rotation window — a value encrypted under the retiring
-    /// key still decrypts until it is retired, and a value re-encrypted under
-    /// the new key decrypts immediately (PKI8).
-    pub(super) async fn decrypt_identities(&self, namespace: &str) -> Vec<age::x25519::Identity> {
-        let Some(cluster) = self.cluster.as_ref() else {
-            return Vec::new();
-        };
-        let Some(ikm) = cluster.wrapping_ikm else {
-            return Vec::new();
-        };
-        let Some(council) = cluster.council.as_ref() else {
-            return Vec::new();
+    /// All live generations come back, not just the active one, which is
+    /// what makes a secret survive a rotation window: a value encrypted
+    /// under the retiring key still decrypts until it is retired, and a
+    /// value re-encrypted under the new key decrypts immediately (PKI8).
+    ///
+    /// A spec with no sealed value needs none, and gets whatever is here.
+    /// One with sealed values is refused when there's nothing to open them
+    /// with, and the refusal says which of three things is wrong.
+    pub(super) async fn identities_for(
+        &self,
+        namespace: &str,
+        spec: &AppSpec,
+    ) -> Result<Vec<age::x25519::Identity>, SealedLaunchRefusal> {
+        use crate::sesame::secret::NamespaceKeys;
+
+        let sealed = spec.env.values().any(|value| value.is_encrypted());
+        let handles = self
+            .cluster
+            .as_ref()
+            .and_then(|cluster| Some((cluster.council.as_ref()?, cluster.wrapping_ikm?)));
+        let Some((council, ikm)) = handles else {
+            return if sealed {
+                Err(SealedLaunchRefusal::NoSecurityState)
+            } else {
+                Ok(Vec::new())
+            };
         };
         // LOOP-INLINE: reads the local council state machine; no quorum round trip
         let security_state = council.security_state().await;
-        crate::sesame::secret::namespace_identities(&security_state, namespace, &ikm)
-    }
-
-    /// What to say when this node holds the cluster's security state and
-    /// still has no key for `namespace`, or `None` when it has no security
-    /// state to look in at all.
-    ///
-    /// A namespace has its key from the entry that first names it, so the
-    /// key exists: it hasn't reached this node. A node with no Raft seat
-    /// reads the leader's view, refreshed every few seconds, and a voter's
-    /// replica can trail by a moment. Waiting here would stall the agent
-    /// loop, so this asks for the refresh to run now and lets the caller
-    /// refuse: the retry finds the key.
-    fn missing_namespace_key(&self, namespace: &str) -> Option<String> {
-        let cluster = self.cluster.as_ref()?;
-        cluster.wrapping_ikm?;
-        let council = cluster.council.as_ref()?;
-        council.request_security_refresh();
-        Some(format!(
-            "namespace {namespace}'s secret key hasn't reached this node yet"
-        ))
+        match crate::sesame::secret::namespace_keys(&security_state, namespace, &ikm) {
+            NamespaceKeys::Identities(identities) => Ok(identities),
+            _ if !sealed => Ok(Vec::new()),
+            NamespaceKeys::Unwrappable => Err(SealedLaunchRefusal::KeyDoesNotUnwrap),
+            NamespaceKeys::Missing => {
+                // Waiting here would stall the agent loop. Ask for the
+                // leader's view now; the deploy worker asks us again.
+                council.request_security_refresh();
+                Err(SealedLaunchRefusal::KeyNotHere)
+            }
+        }
     }
 
     /// Build an OCI spec, decrypting `ENC[AGE:...]` env values with `identity`.
@@ -561,17 +576,27 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .netns_paths
             .get(instance_id)
             .map(|p| p.to_string_lossy().into_owned());
-        let identities = self.decrypt_identities(namespace).await;
-        if identities.is_empty() && spec.env.values().any(|v| v.is_encrypted()) {
-            return Err(BunError::DeployFailed {
-                app_name: app_name.to_string(),
-                reason: match self.missing_namespace_key(namespace) {
-                    Some(missing) => format!("{missing}; the launch will be retried"),
-                    None => "encrypted secrets require cluster security state (unavailable here)"
-                        .to_string(),
-                },
-            });
-        }
+        let identities = match self.identities_for(namespace, spec).await {
+            Ok(identities) => identities,
+            Err(SealedLaunchRefusal::KeyNotHere) => {
+                return Err(BunError::SecretKeyPending {
+                    app_name: app_name.to_string(),
+                    namespace: namespace.to_string(),
+                });
+            }
+            Err(refusal) => {
+                return Err(BunError::DeployFailed {
+                    app_name: app_name.to_string(),
+                    reason: match refusal {
+                        SealedLaunchRefusal::KeyDoesNotUnwrap => {
+                            crate::sesame::secret::key_does_not_unwrap(namespace)
+                        }
+                        _ => "encrypted secrets require cluster security state (unavailable here)"
+                            .to_string(),
+                    },
+                });
+            }
+        };
         // Claim test storage and provision every bind source before launch.
         if let Err(error) = self.prepare_storage(app_name, namespace, spec).await {
             self.fail_unrestorable_copy(instance_id, &error).await;
@@ -801,19 +826,30 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // A replacement never went through `admit_app`, so the node gate for
         // runtime knobs (#1122) holds here, before anything is prepared.
         self.supervisor.admit_runtime_knobs(app_name, spec)?;
-        let identities = self.decrypt_identities(namespace).await;
-        if identities.is_empty() && spec.env.values().any(|v| v.is_encrypted()) {
-            return Err(BunError::DeployFailed {
-                app_name: app_name.to_string(),
-                reason: format!(
-                    "cannot start {}: {}",
-                    instance_id.0,
-                    self.missing_namespace_key(namespace).unwrap_or_else(|| {
-                        "encrypted secrets require cluster security state".to_string()
-                    })
-                ),
-            });
-        }
+        let identities = match self.identities_for(namespace, spec).await {
+            Ok(identities) => identities,
+            Err(SealedLaunchRefusal::KeyNotHere) => {
+                return Err(BunError::SecretKeyPending {
+                    app_name: app_name.to_string(),
+                    namespace: namespace.to_string(),
+                });
+            }
+            Err(refusal) => {
+                return Err(BunError::DeployFailed {
+                    app_name: app_name.to_string(),
+                    reason: format!(
+                        "cannot start {}: {}",
+                        instance_id.0,
+                        match refusal {
+                            SealedLaunchRefusal::KeyDoesNotUnwrap => {
+                                crate::sesame::secret::key_does_not_unwrap(namespace)
+                            }
+                            _ => "encrypted secrets require cluster security state".to_string(),
+                        }
+                    ),
+                });
+            }
+        };
         if let Err(error) = self.prepare_storage(app_name, namespace, spec).await {
             self.fail_unrestorable_copy(instance_id, &error).await;
             return Err(error);

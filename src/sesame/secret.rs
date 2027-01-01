@@ -197,6 +197,53 @@ pub fn namespace_identities(
         .collect()
 }
 
+/// What a node holds to open `namespace`'s values with.
+pub enum NamespaceKeys {
+    /// No key for the namespace in this node's security state. A namespace
+    /// has its key from the entry that first names it, so the key exists
+    /// and hasn't reached this node: its replica, or the leader's view it
+    /// reads, trails that entry.
+    Missing,
+    /// Keys are here, and none unwraps with this node's wrapping key.
+    /// Waiting doesn't change that.
+    Unwrappable,
+    /// The identities to try, newest generation first.
+    Identities(Vec<age::x25519::Identity>),
+}
+
+/// [`namespace_identities`], telling a namespace with no key here apart
+/// from one whose keys this node can't unwrap.
+pub fn namespace_keys(
+    state: &SecurityState,
+    namespace: &str,
+    wrapping_ikm: &[u8],
+) -> NamespaceKeys {
+    if state.decryption_keypairs(namespace).is_empty() {
+        return NamespaceKeys::Missing;
+    }
+    let identities = namespace_identities(state, namespace, wrapping_ikm);
+    if identities.is_empty() {
+        NamespaceKeys::Unwrappable
+    } else {
+        NamespaceKeys::Identities(identities)
+    }
+}
+
+/// What a refusal says when `namespace`'s key isn't on this node. The
+/// caller adds how long it waited and whether anything tries again.
+pub fn key_not_here(namespace: &str) -> String {
+    format!("namespace {namespace}'s secret key hasn't reached this node")
+}
+
+/// What a refusal says when `namespace`'s key is on this node and this
+/// node's master key doesn't unwrap it.
+pub fn key_does_not_unwrap(namespace: &str) -> String {
+    format!(
+        "namespace {namespace}'s secret key is on this node but doesn't open with this node's \
+         master key ([security] master_key_path)"
+    )
+}
+
 /// Why an encrypted value didn't open in `namespace`, and what to do: the
 /// same words wherever a workload is refused for it.
 ///
@@ -384,6 +431,32 @@ mod tests {
             namespace_identities(&state, "team-b", ikm).is_empty(),
             "team-b has no key, and the cluster's is no substitute"
         );
+    }
+
+    #[test]
+    fn a_key_that_does_not_unwrap_is_told_apart_from_one_that_is_missing() {
+        let ikm = b"test-wrapping-material";
+        let (team_a, _) =
+            generate_age_keypair(AgeKeyScope::Namespace("team-a".into()), ikm, 0).unwrap();
+        let state = SecurityState {
+            age_keypairs: vec![team_a],
+            ..SecurityState::default()
+        };
+
+        assert!(matches!(
+            namespace_keys(&state, "team-a", ikm),
+            NamespaceKeys::Identities(identities) if identities.len() == 1
+        ));
+        assert!(matches!(
+            namespace_keys(&state, "team-a", b"another-clusters-material"),
+            NamespaceKeys::Unwrappable
+        ));
+        assert!(matches!(
+            namespace_keys(&state, "team-b", ikm),
+            NamespaceKeys::Missing
+        ));
+        assert!(key_does_not_unwrap("team-a").contains("master_key_path"));
+        assert!(!key_not_here("team-b").contains("retried"));
     }
 
     /// PKI8: a secret sealed under generation N must still decrypt after a
