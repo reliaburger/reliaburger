@@ -237,7 +237,8 @@ enum Scoped {
     NotTenantData(&'static str),
     /// Nothing is known from this test: the harness seeds nothing the row
     /// would show, so the marker check is idle. The text is an issue's
-    /// number where there is one, and empty otherwise.
+    /// number where there is one, and otherwise why the harness can't
+    /// seed the row.
     NotSeeded(&'static str),
 }
 
@@ -247,8 +248,12 @@ enum Scoped {
 const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (Method::Get, "/", Scoped::Filters),
     (Method::Get, "/ui/app/{app}/{namespace}", Scoped::Refuses),
-    (Method::Get, "/ui/node/{name}", Scoped::NotSeeded("")),
-    (Method::Get, "/ui/gitops", Scoped::NotSeeded("")),
+    (Method::Get, "/ui/node/{name}", Scoped::Filters),
+    (
+        Method::Get,
+        "/ui/gitops",
+        Scoped::NotSeeded("GitOps isn't configured in the harness"),
+    ),
     (Method::Get, "/ui/fragment/apps", Scoped::Filters),
     (Method::Get, "/ui/fragment/batches", Scoped::Filters),
     (
@@ -257,7 +262,11 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         Scoped::NotTenantData(CLUSTER_FACTS),
     ),
     (Method::Get, "/ui/fragment/summary", Scoped::Filters),
-    (Method::Get, "/ui/fragment/alerts", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/ui/fragment/alerts",
+        Scoped::NotSeeded("the harness runs no alert evaluator"),
+    ),
     (
         Method::Get,
         "/ui/fragment/app/{app}/{namespace}/instances",
@@ -314,7 +323,13 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     (Method::Get, "/v1/diagnostics/apps", Scoped::Filters),
     (Method::Get, "/v1/diagnostics/rollouts", Scoped::Filters),
     (Method::Post, "/v1/path", Scoped::Refuses),
-    (Method::Get, "/v1/test/leases/{id}", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/test/leases/{id}",
+        Scoped::NotSeeded(
+            "the seeded lease is the Deployer's, so the unscoped reader is refused too",
+        ),
+    ),
     (
         Method::Get,
         "/v1/cluster/nodes",
@@ -361,18 +376,26 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
     ),
     (Method::Get, "/v1/os/rollout", Scoped::NotSeeded("#3462")),
     (Method::Get, "/v1/acme", Scoped::NotSeeded("#3461")),
-    (Method::Get, "/v1/addresses", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/addresses",
+        Scoped::NotSeeded("the harness has no failover address"),
+    ),
     (Method::Get, "/v1/resilience", Scoped::Refuses),
     (Method::Get, "/v1/moves", Scoped::NotSeeded("#3461")),
-    (Method::Get, "/v1/rehearsals", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/rehearsals",
+        Scoped::NotSeeded("a rehearsal needs a backup archive to restore from"),
+    ),
     (Method::Get, "/v1/gitops", Scoped::NotSeeded("#3461")),
     (
         Method::Get,
         "/v1/policies",
         Scoped::NotTenantData(CLUSTER_FACTS),
     ),
-    (Method::Get, "/v1/policies/audit", Scoped::NotSeeded("")),
-    (Method::Get, "/v1/leases", Scoped::NotSeeded("")),
+    (Method::Get, "/v1/policies/audit", Scoped::Filters),
+    (Method::Get, "/v1/leases", Scoped::Filters),
     (Method::Get, "/v1/proposals", Scoped::Filters),
     (Method::Get, "/v1/proposals/{id}", Scoped::Filters),
     (Method::Get, "/v1/chaos/status", Scoped::NotSeeded("#3462")),
@@ -381,12 +404,36 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/snapshots/{namespace}/{app}",
         Scoped::Refuses,
     ),
-    (Method::Get, "/v1/volumes", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/volumes",
+        Scoped::NotSeeded("the mock runtime keeps no volumes"),
+    ),
     (Method::Get, "/v1/fault", Scoped::Filters),
-    (Method::Get, "/v1/fault/attempts", Scoped::NotSeeded("")),
-    (Method::Get, "/v1/resolve", Scoped::NotSeeded("")),
-    (Method::Get, "/v1/resolve/{name}", Scoped::NotSeeded("")),
-    (Method::Get, "/v1/routes", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/fault/attempts",
+        Scoped::NotSeeded("no fault attempt is recorded in the harness"),
+    ),
+    (
+        Method::Get,
+        "/v1/resolve",
+        Scoped::NotSeeded(
+            "a service needs a port, and a port brings health checks that move the instance records the test compares",
+        ),
+    ),
+    (
+        Method::Get,
+        "/v1/resolve/{name}",
+        Scoped::NotSeeded(
+            "a service needs a port, and a port brings health checks that move the instance records the test compares",
+        ),
+    ),
+    (
+        Method::Get,
+        "/v1/routes",
+        Scoped::NotSeeded("no app in the harness has an ingress route"),
+    ),
     (Method::Get, "/v1/metrics", Scoped::Refuses),
     (Method::Get, "/v1/metrics/summary", Scoped::Refuses),
     (Method::Get, "/v1/metrics/keys", Scoped::Refuses),
@@ -404,13 +451,25 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/metrics/app/{app}/{namespace}/chart",
         Scoped::Refuses,
     ),
-    (Method::Get, "/v1/alerts", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/alerts",
+        Scoped::NotSeeded("the harness runs no alert evaluator"),
+    ),
     (Method::Get, "/v1/logs/sql", Scoped::Refuses),
-    (Method::Get, "/v1/deploys/active", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/deploys/active",
+        Scoped::NotSeeded("no rollout is in flight in the harness"),
+    ),
     (Method::Get, "/v1/deploys/operations", Scoped::Filters),
     (Method::Get, "/v1/deploys/history/{app}", Scoped::Refuses),
     (Method::Get, "/v1/nodes/{node}/drain", Scoped::Refuses),
-    (Method::Get, "/v1/images", Scoped::NotSeeded("")),
+    (
+        Method::Get,
+        "/v1/images",
+        Scoped::NotSeeded("the harness has no registry catalogue"),
+    ),
     (Method::Get, "/v1/batch/{id}", Scoped::Refuses),
     (Method::Get, "/v1/batch/summaries", Scoped::Filters),
     (Method::Get, "/v1/batch/{id}/results", Scoped::Refuses),
@@ -419,7 +478,7 @@ const SCOPED_READS: &[(Method, &str, Scoped)] = &[
         "/v1/batch/{id}/tasks/{index}/logs",
         Scoped::Refuses,
     ),
-    (Method::Get, "/v1/build/{id}", Scoped::NotSeeded("")),
+    (Method::Get, "/v1/build/{id}", Scoped::Refuses),
     (
         Method::Get,
         "/v1/secret/public-key",
@@ -595,6 +654,7 @@ struct Seeded {
     batch: String,
     test_lease: String,
     fault: String,
+    build: String,
 }
 
 /// What a 401 from the auth middleware says. A refusal with anything else
@@ -818,6 +878,8 @@ fn body_for(route: &Route) -> Option<(String, Option<&'static str>)> {
 fn call_for(route: &Route, seeded: &Seeded) -> Call {
     let id = if route.path == "/v1/fault/{id}" {
         seeded.fault.as_str()
+    } else if route.path == "/v1/build/{id}" {
+        seeded.build.as_str()
     } else if route.path.contains("/proposal") {
         seeded.proposal.as_str()
     } else if route.path.starts_with("/v1/test/leases/") {
@@ -837,7 +899,13 @@ fn call_for(route: &Route, seeded: &Seeded) -> Call {
         .path
         .replace("{app}", app)
         .replace("{namespace}", NAMESPACE)
-        .replace("{name}", "nightly")
+        .replace(
+            "{name}",
+            match route.path {
+                "/ui/node/{name}" => "node-1",
+                _ => "nightly",
+            },
+        )
         .replace("{node_id}", "node-1")
         .replace("{node}", "node-x")
         .replace("{index}", "0")
@@ -1060,8 +1128,10 @@ impl Cluster {
             .await
             .unwrap();
         for app in ["api", "web", "spare", MARKER_APP] {
+            // Nine replicas of the marker app, for the policy below.
+            let replicas = if app == MARKER_APP { 9 } else { 1 };
             let spec: crate::config::app::AppSpec = toml::from_str(&format!(
-                "image = \"{MARKER}-image-{app}:1\"\nreplicas = 1\n\
+                "image = \"{MARKER}-image-{app}:1\"\nreplicas = {replicas}\n\
                  env = {{ P9 = \"{MARKER}-env\" }}"
             ))
             .unwrap();
@@ -1332,6 +1402,7 @@ impl Cluster {
                 batch: "7".to_string(),
                 test_lease: "7".to_string(),
                 fault: "7".to_string(),
+                build: "7".to_string(),
             },
             _logs: logs,
             address,
@@ -1396,7 +1467,55 @@ impl Cluster {
                 .await,
             test_lease: "7".to_string(),
             fault: "7".to_string(),
+            build: "7".to_string(),
         };
+        // A policy the marker app breaks, so the policy audit has a tenant's
+        // app to list, and a build that pushes to the marker app.
+        for (name, spec) in crate::config::Config::parse(
+            "[policy.p9-nine-is-too-many]\ndeny = 'app.replicas > 8'\nmessage = 'p9'\n",
+        )
+        .unwrap()
+        .policy
+        {
+            cluster
+                .council
+                .write(crate::council::RaftRequest::PolicySpec {
+                    name,
+                    spec: Box::new(spec),
+                })
+                .await
+                .unwrap();
+        }
+        let registered = cluster
+            .council
+            .write(crate::council::RaftRequest::BuildRegister {
+                build: crate::bun::build_runner::BuildRecord {
+                    name: "p9-default-marker-build".to_string(),
+                    runner_node: Some("elsewhere".to_string()),
+                    state: crate::bun::build_runner::BuildState::Failed {
+                        reason: "p9-default-marker-build-output".to_string(),
+                    },
+                    created_at_epoch_secs: 1,
+                    repository: Some(format!("{NAMESPACE}/{MARKER_APP}")),
+                },
+            })
+            .await
+            .unwrap();
+        if let crate::council::types::CouncilResponse::BuildRegistered { build_id } = registered {
+            cluster.seeded.build = build_id.to_string();
+        }
+        // An agent lease on the marker app.
+        let (status, body) = cluster
+            .post(
+                "/v1/leases",
+                &cluster.deployer,
+                serde_json::json!({
+                    "target": {"kind": "app", "namespace": NAMESPACE, "app": MARKER_APP},
+                    "purpose": "p9-default-marker-lease",
+                }),
+            )
+            .await;
+        assert!(status.is_success(), "seeding a lease: {status} {body}");
         // A cluster whose policy has the test operations off, or one with
         // a membership whose members advertise no policy, can't seed these.
         if !seed_tests {
@@ -2088,7 +2207,6 @@ const CONTROL_STOPS: &[(Method, &str, u16, Stop)] = &[
     (Method::Post, "/v1/build/run", 503, Stop::NotRunningHere),
     (Method::Post, "/v1/build/track", 409, Stop::NoSuchObject),
     (Method::Post, "/v1/build/sign", 409, Stop::StateForbidsIt),
-    (Method::Get, "/v1/build/{id}", 404, Stop::NoSuchObject),
     (Method::Post, "/v1/identity/sign", 500, Stop::NotRunningHere),
     (Method::Post, "/v1/secret/rotate", 503, Stop::NotRunningHere),
     (
@@ -2669,8 +2787,8 @@ async fn every_route_refuses_every_wrong_caller_and_changes_nothing() {
     for (method, path, scoped) in SCOPED_READS {
         if let Scoped::NotSeeded(issue) = scoped {
             assert!(
-                issue.is_empty() || is_issue(issue),
-                "{method:?} {path}: NotSeeded({issue:?}) is neither empty nor an issue"
+                !issue.is_empty(),
+                "{method:?} {path}: NotSeeded says neither why nor which issue"
             );
         }
     }

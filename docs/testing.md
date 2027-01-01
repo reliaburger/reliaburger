@@ -1283,9 +1283,12 @@ elsewhere gets:
 - `NotTenantData(reason)`: the row shows every caller the same, because what
   it shows belongs to no tenant. The answer must not carry the marker either.
 - `NotSeeded`: nothing is known from this test. The harness seeds nothing the
-  row would show, so the marker check is idle there. Where an issue covers
-  the row, the entry carries its number. Seeding the row is the way to turn
-  it into `Filters`.
+  row would show, so the marker check is idle there. The entry carries the
+  issue that covers the row, or one line on why the harness can't seed it.
+  Seeding the row is the way to turn it into `Filters` or `Refuses`.
+
+Some reads are shown to filter or refuse and the rest aren't tested; the test
+prints how many of each, and only the printed numbers count.
 
 An answer that doesn't end within a second fails, unless the row is in
 `STREAMS`: a body that wasn't read whole can't be called clean.
