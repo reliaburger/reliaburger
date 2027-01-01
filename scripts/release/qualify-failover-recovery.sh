@@ -859,9 +859,39 @@ copy_has_aged() {
     age=$(standby_field copy_age_secs)
     [[ -n $age && $age -ge 30 && $age -le 75 ]]
 }
+# What `relish wtf` tells an operator while the home is off, every 10 s, one
+# JSON line each in $s_run-wtf.jsonl ("after": seconds since the power went).
+# Its first advice must be the failover, or to wait for the leader's.
+watch_wtf() {
+    local report
+    while true; do
+        report=$(rel --output json wtf 2>/dev/null || true)
+        python3 -c '
+import json, sys
+after, text = int(sys.argv[1]), sys.stdin.read()
+try:
+    report = json.loads(text)
+except ValueError:
+    report = None
+print(json.dumps({"after": after, "wtf": report}, sort_keys=True))' \
+            "$(($(now) - s_cut_at))" <<<"$report" >>"$evidence/$s_run-wtf.jsonl"
+        sleep 10
+    done
+}
+# wait_serving_elsewhere with watch_wtf beside it, stopped before the home is
+# powered on again.
+wait_serving_elsewhere_watching() { # SECONDS
+    local watcher status=0
+    watch_wtf &
+    watcher=$!
+    wait_serving_elsewhere "$1" || status=$?
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    return "$status"
+}
 scenario_power_off() {
     lose_home
-    wait_serving_elsewhere 360 || { s_error="$app wasn't serving elsewhere 360 s after the power-off"; }
+    wait_serving_elsewhere_watching 360 || { s_error="$app wasn't serving elsewhere 360 s after the power-off"; }
     finish_failover
 }
 scenario_home_leads() {
@@ -872,7 +902,7 @@ scenario_home_leads() {
     s_leader=$(leader || true)
     read_pre
     lose_home
-    wait_serving_elsewhere 360 || s_error="$app wasn't serving elsewhere 360 s after the power-off"
+    wait_serving_elsewhere_watching 360 || s_error="$app wasn't serving elsewhere 360 s after the power-off"
     finish_failover
 }
 scenario_standby_crash_waiting() {
