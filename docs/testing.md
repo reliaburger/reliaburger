@@ -1218,7 +1218,7 @@ Promise 9 of [1.0](1.0.md#1-thirteen-promises-hold) says nothing changes
 without a valid token, and nothing an agent proposes happens until a person,
 or a policy a person wrote, approves it. `src/bun/api/refusal_tests.rs` tries
 to break both halves, in the portable suite, so it runs on every pull request.
-It takes a few seconds.
+Each of its tests takes a few seconds.
 
 `every_route_refuses_every_wrong_caller_and_changes_nothing` walks
 `ROUTE_MATRIX` in `src/bun/authz.rs`. For each row it builds one request, with
@@ -1347,7 +1347,8 @@ the four scoped callers. Three rows go twice, the second time with
 
 For every answer to a scoped caller, whatever its status:
 
-- it must not carry the marker, and it must end;
+- it must not carry the marker, and it must end (a 403 from a row in
+  `REFUSALS_NOT_SEARCHED` isn't searched here either);
 - neither node may change, by the same snapshot as above, taken on both;
 - a `Refuses` row must still refuse with a 403 and an access check's text.
   `WORKER_STOPS_BEFORE_THE_SCOPE` lists the four rows where the worker
@@ -1365,8 +1366,9 @@ agree, entry by entry:
 |---|---|---|
 | `FiltersTheLeadersAnswer` | the worker asked the leader with its own token, for the reader and for every scoped caller; the reader's answer carries the marker | the worker filtered what the leader sent whole |
 | `LeaderFilters` | the worker passed the caller's credential on; the reader's answer carries the marker | the leader filtered, as when asked directly |
-| `ThisNodeOnly` | the worker asked nobody, and the reader's answer carries no marker | nothing: there was nothing of `default`'s to filter |
-| `Unanswered(503)` | the worker couldn't answer anyone | nothing |
+| `FiltersWhatItHolds` | the node asked nobody, and the reader's answer carries the marker | the node filtered its own copy (a follower only; a worker holds nothing) |
+| `ThisNodeOnly` | the node asked nobody, and the reader's answer carries no marker | nothing: there was nothing of `default`'s to filter |
+| `Unanswered(503)` | the node couldn't answer anyone | nothing |
 
 Filtering through a worker is shown on the first two kinds only:
 
@@ -1398,19 +1400,82 @@ worker differs from the leader's. To see it fail, take `scope_moves` off the
 forwarded branch of `moves_handler`: `GET /v1/moves` then shows all four
 scoped callers the seeded move.
 
+### Through a follower
+
+A follower with a seat on the council is a third kind of node. Raft keeps its
+copy of the state up to date, so it answers most reads itself, and it can't
+write, so what it is asked to change it sends to the leader.
+`Cluster::start_with_followers` starts the same seeded cluster on a council of
+three voters, and `SecondNode::follower` is its second voter, behind a router
+of its own, once it has applied everything the leader has.
+
+`a_follower_filters_scoped_reads_as_the_leader_does` sends it the same reads
+under the same rules, against `THROUGH_THE_FOLLOWER`:
+
+- `FiltersTheLeadersAnswer`: the same twelve requests as through the worker.
+- `LeaderFilters`: `GET /v1/batch/summaries`, which the follower passes on
+  with the caller's credential. So are the three `GET /v1/batch/{id}...`
+  reads, which refuse a scoped caller with the leader's 403.
+- `FiltersWhatItHolds`: `GET /ui/gitops`, `/ui/fragment/batches`,
+  `/ui/proposals`, `/ui/proposal/{id}`, `/v1/apps`, `/v1/jobs`,
+  `/v1/jobs/definitions`, `/v1/acme`, `/v1/rehearsals`, `/v1/gitops`,
+  `/v1/policies/audit`, `/v1/leases`, `/v1/proposals`, `/v1/proposals/{id}`,
+  `/v1/deploys/active` and `/v1/deploys/operations`.
+- `ThisNodeOnly`: `GET /ui/fragment/alerts`, `/v1/status`, `/v1/top`,
+  `/v1/diagnostics`, `/v1/volumes`, `/v1/fault`, `/v1/resolve`,
+  `/v1/resolve/{name}`, `/v1/routes` and `/v1/alerts`. These read the node's
+  own agent, metrics, disk or alert rules, and this follower runs nothing.
+- `Unanswered(503)`: `GET /v1/images`.
+
+So eleven `Filters` rows are shown to filter at the leader and nowhere else:
+the ten `ThisNodeOnly` ones, as the plain request, and `GET /v1/images`.
+
+`a_follower_passes_no_wrong_callers_request_on_as_itself` is about the other
+direction. It sends the follower every row above `AnyToken`, as every caller
+the matrix says must be refused. A follower that passed such a request on
+with its own service token would have the leader do it. So for each call:
+
+- the follower sends the leader nothing with the service token; the
+  counting port records the method and path of whatever it does send that
+  way, and the failure quotes them;
+- the answer isn't a success;
+- neither node changes.
+
+`FOLLOWER_FINDS_NOTHING` holds the one row where a scoped caller gets a 200:
+`DELETE /v1/fault/{id}` names a fault on the leader's node, the follower has
+no fault by that id, and it says "not found" after asking its own agent. The
+test checks the fault is still listed on the leader afterwards. Refusals
+whose status differs from the leader's are printed. A combination with a
+`KnownGap` in `EXCEPTIONS` is skipped: the matrix test watches it.
+
+Then each row's own caller sends the same request through the follower,
+except `POST /v1/cluster/elect`, which would move the leadership. Nothing is
+asserted about the answers. What's recorded is how the follower passed each
+one on: answered itself, passed on with the caller's credential, or sent
+something as itself. `FOLLOWER_ASKS_AS_ITSELF` lists the rows of the last
+kind with what each sends: the three snapshot writes and the volume removal
+read `GET /v1/diagnostics/apps`, `POST /v1/fault` reads `GET /v1/status` and
+`GET /v1/fault`, `POST /v1/build` reads `GET /v1/capabilities`, and `GET
+/v1/token/list` reads the leader's own list. A row that joins or leaves the
+set fails, and so does anything sent as the follower that isn't a `GET`.
+Those are the rows to read when the set changes, because there the leader
+takes the follower's word for who is asking.
+
 ### What it doesn't show
 
 - **Not compared:** the audit log and the event ring (a refusal is recorded
   there on purpose), files on disk, the log store and its export checkpoint,
   metrics, token last-use times, browser sessions, and the build, task-array
   and local test-lease state a node keeps in memory.
-- **Writes through another node.** Reads go through a node outside the
-  council, as above. No write does, and nothing goes through a follower
-  that has a seat, so a node that passes a write on with its own service
-  identity isn't exercised. The worker's hop to the leader is plain HTTP
-  with a bearer token: no node certificate is presented on it. Nor is a node
-  fault's path past its safety check tested, which needs a gossip membership
-  this harness doesn't have.
+- **Between nodes.** No write goes through the node outside the council,
+  only reads. Through a follower, a wrong caller's request is shown not to
+  be passed on as the follower, and a row's own caller's request is only
+  watched, not held to a status. A follower that trails the leader isn't
+  tested: this one has applied everything before the first call. The hop
+  between nodes is plain HTTP with a bearer token, and no node certificate
+  is presented on it. Fan-out reaches the leader alone, since the third
+  voter has no API here. Nor is a node fault's path past its safety check
+  tested, which needs a gossip membership this harness doesn't have.
 - **A token that expires while its request is in flight.** The token is
   checked once, on the way in.
 - **The dashboard's decision forms** (`BROWSER_FORMS`). They need a browser
@@ -1423,8 +1488,8 @@ scoped callers the seeded move.
   shown it and the four scoped callers aren't. No task really runs there.
   `GET /v1/test/leases/{id}` answers only the lease's owner. The rest carry
   an issue's number.
-- **The `ThisNodeOnly` and `Unanswered` reads through a worker**, listed
-  above.
+- **The `ThisNodeOnly` and `Unanswered` reads through a worker or a
+  follower**, listed above.
 - **The rows in `REFUSALS_NOT_SEARCHED`.**
 - **The rows whose own caller can't succeed here** (`CONTROL_STOPS`): for
   those the request is shown to pass the access checks, not to work.
@@ -1482,6 +1547,14 @@ The worker test's lines start `promise 9 worker:`.
   own answer through the worker carries the marker.
 - `scoped calls whose status differs from the leader's` lists them.
 
+The follower's read test prints the same lines, starting `promise 9
+follower:`. The follower's request test prints `promise 9 follower requests:`
+lines: the calls made by a wrong caller, how many of those the follower
+passed on with the caller's credential, the known gaps it skipped, the
+refusals whose status differs from the leader's, and for the rows' own
+callers how many requests the follower answered itself, passed on as the
+caller, or sent something as itself for, with what it sent.
+
 ### The tables, and adding a route
 
 A new row in `ROUTE_MATRIX` is called by every caller with no change here,
@@ -1495,8 +1568,12 @@ and the test fails until the row has what it needs:
   harness. The test prints the line to paste, with the status it saw; pick
   the reason. A row that starts succeeding fails until its line goes.
 - **An entry in `SCOPED_READS`** for a row any token may read, and for a
-  `Filters` row one in `THROUGH_THE_WORKER`. The worker test prints the
-  table as it saw it when the two disagree.
+  `Filters` row one in `THROUGH_THE_WORKER` and one in
+  `THROUGH_THE_FOLLOWER`. Each test prints its table as it saw it when the
+  two disagree.
+- **`FOLLOWER_ASKS_AS_ITSELF`** if a follower sends something with its own
+  token for the row's own caller. Read the handler first: it must have
+  judged the caller before it asks.
 - **A line in `PUBLIC_ROWS`** for a public row: an open read, or the status it
   answers a stranger who lacks the row's own credential.
 - **A new text in `ACCESS_REFUSALS`** if the row's access check words its
