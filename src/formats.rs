@@ -589,6 +589,7 @@ pub(crate) const FAMILIES: &[Family] = &[
             ("src/address/frame.rs", 0),
             ("src/address/layer.rs", 0),
             ("src/grill/apple.rs", 0),
+            ("src/grill/bundle.rs", 0),
             ("src/grill/host_mounts.rs", 0),
             ("src/grill/image.rs", 0),
             ("src/grill/image_config.rs", 0),
