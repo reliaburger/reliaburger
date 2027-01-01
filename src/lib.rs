@@ -63,6 +63,7 @@ pub(crate) mod refused_address;
 pub mod rehearsal;
 pub mod relish;
 pub mod reporting;
+pub mod schema_floor;
 pub mod sesame;
 pub mod smoker;
 pub mod standby;

@@ -1,4 +1,5 @@
-//! A start-up error in the real Bun binary exits promptly (#816).
+//! Start-up errors in the real Bun binary: one exits promptly (#816), and
+//! an upgrade whose record can't be read stops the boot (#3491).
 //!
 //! Bun hashes its own binary in the background at boot (#765). A start-up
 //! error raised after that point must not wait for the hash: a debug Bun is
@@ -110,5 +111,75 @@ fn a_late_start_up_error_exits_without_waiting_for_the_binary_hash() {
     assert!(
         stderr.contains("refusing a mode change"),
         "unexpected start-up error: {stderr}"
+    );
+}
+
+/// #3491: an upgrade swapped the binary, and Bun can read neither the
+/// marker nor the boot pointer. It used to move the marker aside and boot
+/// as if no upgrade were in flight, unverified and with no revert. It must
+/// refuse to start, name both files and leave them as they are.
+#[test]
+fn bun_refuses_to_start_when_an_upgrade_record_cannot_be_read() {
+    let root = tempfile::tempdir().unwrap();
+    let binary_dir = root.path().join("bin");
+    std::fs::create_dir_all(&binary_dir).unwrap();
+    let pointer = binary_dir.join(".bun.upgrade-pending");
+    let pointer_bytes = br#"{"schema":1,"marker":{"moved":"elsewhere"}}"#;
+    std::fs::write(&pointer, pointer_bytes).unwrap();
+
+    let data = root.path().join("data");
+    reliaburger::compatibility::ensure_state_compatible(&data).unwrap();
+    let marker = data.join("upgrade/marker.json");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    let marker_bytes = br#"{"schema":2,"phase":"Draining"}"#;
+    std::fs::write(&marker, marker_bytes).unwrap();
+
+    let config = write_config(root.path(), &binary_dir);
+    crate::bun_process::first_launch_binaries();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bun"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--runtime")
+        .arg("process")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "bun booted on with an upgrade record it couldn't read; stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "bun unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "upgrade startup recovery failed: an upgrade is in flight and its record can't be read",
+        &marker.display().to_string(),
+        &pointer.display().to_string(),
+        "refusing to start",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "missing {expected:?} in: {stderr}"
+        );
+    }
+    assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+    assert_eq!(std::fs::read(&pointer).unwrap(), pointer_bytes);
+    assert!(
+        !marker.with_file_name("marker.json.stale-1").exists(),
+        "the marker was archived"
     );
 }

@@ -148,6 +148,23 @@ pub enum UpgradeError {
     #[error("invalid upgrade marker {path}: {reason}")]
     InvalidMarker { path: PathBuf, reason: String },
 
+    /// An upgrade swapped this node's binary, and neither file that
+    /// records it can be read: the marker (`marker`, the whole
+    /// [`UpgradeError::InvalidMarker`] message) nor the boot pointer. Bun
+    /// can't verify the upgrade or tell which version to go back to, so it
+    /// refuses to start.
+    #[error(
+        "an upgrade is in flight and its record can't be read: {marker}; \
+         boot pointer {pointer}: {pointer_reason}; refusing to start, because this Bun can \
+         neither verify the upgrade nor tell which version to go back to; both files are \
+         left as they are"
+    )]
+    UpgradeRecordUnreadable {
+        marker: String,
+        pointer: PathBuf,
+        pointer_reason: String,
+    },
+
     /// The requested version has no binary in the store.
     #[error("version {version} is not installed in the binary store")]
     UnknownVersion {

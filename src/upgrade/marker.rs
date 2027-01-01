@@ -17,9 +17,21 @@ use serde::{Deserialize, Serialize};
 
 use super::error::UpgradeError;
 use super::version::BinaryVersion;
+use crate::schema_floor::SchemaFloor;
 
 /// Marker file name within `{data_dir}/upgrade/`.
 pub const MARKER_FILE: &str = "marker.json";
+
+/// The marker `schema` numbers this binary reads, and the one it writes.
+///
+/// The marker crosses releases in both directions (the new binary reads
+/// the old one's, and after a revert the old one reads what the new one
+/// updated), so the number is a floor and not an equality: see
+/// [`crate::schema_floor`].
+pub const MARKER_SCHEMA: SchemaFloor = SchemaFloor {
+    oldest: 1,
+    current: 1,
+};
 
 /// One workload instance recorded before the swap, for post-upgrade
 /// self-verification ("did everything survive?").
@@ -36,7 +48,9 @@ pub struct InstanceInventory {
 /// Node-local upgrade state, persisted across exec and crashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpgradeMarker {
-    /// Marker format version. Currently 1.
+    /// Marker format number: [`MARKER_SCHEMA`]'s `current` when this binary
+    /// starts the upgrade. A binary that updates another's marker keeps
+    /// the number it found.
     pub schema: u32,
     /// Idempotency key from the directive that started this upgrade.
     pub upgrade_id: String,
@@ -111,20 +125,22 @@ impl UpgradeMarker {
 
     /// Load the marker if one exists.
     ///
-    /// A missing file is `Ok(None)` (the normal case). An unreadable or
-    /// unparseable file is an error — the caller archives it as stale
-    /// rather than guessing.
+    /// A missing file is `Ok(None)` (the normal case). A file that is there
+    /// and can't be read, doesn't decode, or has a `schema` below
+    /// [`MARKER_SCHEMA`]'s floor is [`UpgradeError::InvalidMarker`], naming
+    /// the file and the numbers. The caller never takes that for "no
+    /// upgrade", and leaves the file where it is.
     pub fn load(path: &Path) -> Result<Option<Self>, UpgradeError> {
-        let contents = match std::fs::read_to_string(path) {
+        let invalid = |reason: String| UpgradeError::InvalidMarker {
+            path: path.to_path_buf(),
+            reason,
+        };
+        let contents = match std::fs::read(path) {
             Ok(contents) => contents,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(invalid(format!("cannot read it: {e}"))),
         };
-        let marker = serde_json::from_str(&contents).map_err(|e| UpgradeError::InvalidMarker {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
-        Ok(Some(marker))
+        MARKER_SCHEMA.decode(&contents).map(Some).map_err(invalid)
     }
 
     /// Persist the marker atomically (temp file + rename + directory fsync),

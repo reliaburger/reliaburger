@@ -338,7 +338,7 @@ pub enum StartupDecision {
 }
 ```
 
-The logic reads like a table. Marker says `Staged`: the process died *between* staging and the symlink swap, so nothing actually changed; archive the attempt and boot. Marker says `Executed` or `Verifying` and I'm the target version: count this boot: within budget, verify; past budget, flip to `RevertPending` and revert. Same phases but I'm the *previous* version: someone (an operator, probably) already put the old binary back; complete the revert so the failure gets reported instead of silently forgotten. `RevertPending` and I'm the previous version: the revert worked, complete it. And any combination that doesn't add up (running a version the marker never mentions) is `ArchiveStaleMarker`, because the one thing bookkeeping must never do is brick the node. The marker is moved to `marker.json.stale-1` (kept for the post-mortem), not deleted, and boot continues.
+The logic reads like a table. Marker says `Staged`: the process died *between* staging and the symlink swap, so nothing actually changed; archive the attempt and boot. Marker says `Executed` or `Verifying` and I'm the target version: count this boot: within budget, verify; past budget, flip to `RevertPending` and revert. Same phases but I'm the *previous* version: someone (an operator, probably) already put the old binary back; complete the revert so the failure gets reported instead of silently forgotten. `RevertPending` and I'm the previous version: the revert worked, complete it. And any combination that doesn't add up (running a version the marker never mentions) is `ArchiveStaleMarker`, because the one thing bookkeeping must never do is brick the node. The marker is moved to `marker.json.stale-1` (kept for the post-mortem), not deleted, and boot continues. (That's for a marker Bun can read and that describes nothing it can act on. A marker it *can't* read is another matter, and gets its own section below.)
 
 Trace the crash-loop story through it, because this is the automatic rollback promised at the start of the chapter. Upgrade swaps and execs: `Executed`, attempts 0. New binary boots, decision increments to 1 (under the limit of 2): `VerifyUpgrade`. It crashes. The supervisor (systemd in production, the test harness in tests) restarts the symlink, which still points at the new binary. Attempts 2: still `VerifyUpgrade`. Crashes again. Attempts 3: over budget. `RevertAndExecPrevious`. Startup flips the symlink back and execs the old binary, which wakes up, sees `RevertPending`-and-I'm-the-previous-version, and completes the revert: report the failure to the leader, archive the marker, get on with life. No human involved, and every step of that story is a unit test with the same name.
 
@@ -346,11 +346,94 @@ Trace the crash-loop story through it, because this is the automatic rollback pr
 
 That story has a quiet assumption: the new binary gets far enough to count. For a long time it counted in startup recovery, right after it had loaded its config, run about ten validations, checked the state format and taken the registry's upload lock. A release that renamed a config key, or tightened a validation this node's config broke, exited before any of that. The supervisor restarted it, it exited at the same line, and `boot_attempts` stayed at 0 for ever. The node was down until someone logged in and moved the symlink by hand, and on an appliance there's no one to log in (#2415).
 
-So now the very first thing an agent boot does, before it opens its config, is count. The trouble is that the marker lives in the data directory, and only the config says where that is. The old binary solves it for the new one: just before it swaps the symlink, it writes a small pointer beside it, `{binary_dir}/.bun.upgrade-pending`, holding the marker's absolute path and the boot budget. The new binary finds its own directory from the executable path alone, reads the pointer, loads the marker and runs the same `decide_startup`. That's `count_upgrade_boot` in `src/upgrade/manager.rs`. A counted boot is written to disk at once. A boot past the budget flips the symlink back and execs the previous version, still without a config. Everything else (completing a revert, archiving a stale marker) waits for startup recovery as before, and the pointer goes wherever the marker goes: commit, completed revert, stale archive, failed `execv`.
+So now the very first thing an agent boot does, before it opens its config, is count. The trouble is that the marker lives in the data directory, and only the config says where that is. The old binary solves it for the new one: just before it swaps the symlink, it writes a small pointer beside it, `{binary_dir}/.bun.upgrade-pending`, holding the marker's absolute path, the boot budget and (since #3491, below) the upgrade's id and its two versions. The new binary finds its own directory from the executable path alone, reads the pointer, loads the marker and runs the same `decide_startup`. That's `count_upgrade_boot` in `src/upgrade/manager.rs`. A counted boot is written to disk at once. A boot past the budget flips the symlink back and execs the previous version, still without a config. Everything else (completing a revert, archiving a stale marker) waits for startup recovery as before, and the pointer goes wherever the marker goes: commit, completed revert, stale archive, failed `execv`.
 
 Startup recovery runs later in the same boot, so it's handed what the early step did (`EarlyBoot::Counted`), and a boot is never counted twice. Even a command line the new release won't parse counts. `bun` calls clap's `Cli::try_parse()` instead of `Cli::parse()`: `parse` prints the error and exits on its own, while `try_parse` returns a `Result`, so we can count the boot before calling `error.exit()` ourselves. (`error.use_stderr()` tells a real error from `--help` and `--version`, which aren't boots.)
 
 The test is `an_upgrade_that_fails_before_config_load_reverts_by_itself` in `tests/self_upgrade.rs`. It poisons v0.2.0 with a `.fail-early` sidecar, a debug-only hook that exits before the config is read, and waits for the node to come back on v0.1.0 by itself.
+
+### A marker nobody can read
+
+The marker is the one file in this chapter that two releases share, in both directions. The old binary writes it and the new one reads it. After a revert, the old binary reads what the new one updated. Sooner or later one of them gets a marker it can't decode: a later release adds a phase name, and `MarkerPhase` is a closed enum, so serde refuses the whole file. Or the disk has a bad day and the read fails.
+
+What did startup recovery do with that? It logged one warning, renamed the file to `marker.json.stale-1`, deleted the boot pointer and booted normally. "Never brick the node over bookkeeping", we'd said. But look at what the bookkeeping was for. With the marker gone, the boot isn't counted, so a crash-looping release is never reverted. The post-boot verification doesn't run, so the upgrade is neither committed nor reverted. The node runs a version nobody checked, and the cluster's record says nothing failed (#3491). And `bun` made it worse one level up: it answered *any* error from startup recovery with a warning and carried on.
+
+So the rule changed, for this file and its two cousins (the boot pointer here, and the OS update state in Chapter 15a): **a file that is there and can't be read is never deleted, moved, rewritten or taken for "nothing in flight"**. It stays where it is, and what happens next is a stated outcome. Which one? That depends on what the boot still knows without the marker, and the answer is the boot pointer. It used to hold a path and a budget. Now the old binary also copies in the upgrade's id and its previous and target versions, which is just enough to go back:
+
+```rust
+fn startup_without_marker(&self, unreadable: UpgradeError)
+    -> Result<StartupAction, UpgradeError>
+{
+    let pointer_path = pending_pointer_path(&self.store.symlink_path());
+    let pointer = match read_pending_pointer(&pointer_path) {
+        PointerRead::Readable(pointer) => pointer,
+        PointerRead::Absent => {
+            // warn, naming the file
+            return Ok(StartupAction::Continue { verify: None });
+        }
+        PointerRead::Unreadable(pointer_reason) => {
+            return Err(UpgradeError::UpgradeRecordUnreadable {
+                marker: unreadable.to_string(),
+                pointer: pointer_path,
+                pointer_reason,
+            });
+        }
+    };
+    if pointer.previous_version != self.running_version {
+        self.store.activate(&pointer.previous_version)?;
+        return Ok(StartupAction::ExecPrevious);
+    }
+    // record the revert in the history, once, then boot
+    Ok(StartupAction::Continue { verify: None })
+}
+```
+
+Four cases, and it's worth walking through each.
+
+*A pointer, and I'm not the previous version.* I'm the new binary and I can't read the record of my own upgrade. I can't verify it, so I can't commit it. The only safe move is to go back, at once, without spending the boot budget: flip the symlink to the pointer's `previous_version` and exec. `count_upgrade_boot` does the same before the config is read.
+
+*A pointer, and I am the previous version.* The revert has already happened, and I'm what it reverted to. There's nothing further back to go. So boot, but don't forget: write the `Reverted` history entry from the pointer's `upgrade_id`, once. That entry is what the leader polls, so the rollout pauses exactly as it does for an ordinary revert. The marker and the pointer stay. While the marker is there, `prepare` refuses a new upgrade with an error naming the file, so the node takes no upgrade until someone has looked.
+
+*No pointer.* The pointer is written before the symlink moves, so no pointer means no swap. Whatever the marker said, the binary that's running is the one that ran before. Boot, leave the marker, refuse new upgrades as above.
+
+*A pointer I can't read either.* Now the swap happened and the boot knows nothing about it: not which version it's meant to be, not which to go back to. Guessing from the files in the store would be exactly that, a guess (a rollback's "previous" version is the *newer* one). This is the one case where Bun refuses to start. The error names both files and why each couldn't be read, and both are left as they are.
+
+Does that last case loop for ever? Let's be precise about what ends each loop, because a Bun that never starts is worse than one that reverts. The first case ends in one exec: the previous binary either reads the marker (it wrote it) and completes the revert the ordinary way, or lands in the second case and boots. Neither comes back. The refusal is different. The supervisor restarts Bun, and it refuses again, until a read that failed succeeds (a passing I/O error ends by itself) or a person acts: removes or repairs the file, or points the symlink at the version they want. Nothing automatic ends a double failure, and we'd rather say so than pretend. Workloads that were running keep running meanwhile, as they do across any Bun restart (§14.5), though nothing supervises them until Bun is back.
+
+And `bun` no longer gets a vote. The three-way `match` in `main` moved into the library as `startup_step`, a pure function from startup recovery's answer to one of `Boot`, `ExecPrevious` or `Refuse`. An `Err` is always `Refuse`, whatever the error. That's the "decide, then act" split again: the binary's `main` can't be unit-tested, a function returning an enum can.
+
+That made two other errors fatal that used to be warnings, so each got a second look. A revert that can't write `RevertPending` into the marker now goes ahead anyway (the previous version completes a revert from `Executed` too). A completed revert that can't append to the history boots, and keeps the marker so the next start tries again. What's left really can't be verified or reverted: the previous binary is missing from the store, or a counted boot can't be saved.
+
+#### Floors, not equality
+
+The marker always wrote `schema: 1`, and nothing ever compared it. A number nobody reads protects nothing. But what should comparing it mean? The obvious check, "refuse anything but my own number", is wrong for this file: after a revert, the old binary must read what the new one wrote, so a reader that insists on its own number turns every bump into a failed revert.
+
+So the number is a *floor*. `SchemaFloor` in `src/schema_floor.rs` holds two numbers, the one this binary writes (`current`) and the `oldest` one it still reads, and `decode` refuses only below the floor:
+
+```rust
+pub fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T, String> {
+    let document: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+    let Some(found) = document.get("schema").and_then(serde_json::Value::as_u64) else {
+        return Err(format!("no schema number (this Bun reads {self})"));
+    };
+    if found < u64::from(self.oldest) {
+        return Err(format!("schema {found} is older than this Bun reads ({self})"));
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| format!("schema {found} (this Bun reads {self}): {e}"))
+}
+```
+
+`T: DeserializeOwned` is a *trait bound*: the function works for any type serde can build from bytes without borrowing from them. The marker, the pointer and the OS update state all use it. The bytes are parsed twice on purpose. The first pass reads them as a loose `serde_json::Value`, so we can find the number even when the rest doesn't fit our struct, and every refusal can say the number it found and the numbers this Bun reads. The `let ... else` is Rust's way of saying "bind this pattern, or leave": if there's no `schema`, the `else` block must return.
+
+A higher number is read, as long as the fields we know still decode. That only works with a promise attached: a later release may *add* fields to these files, and nothing else. Our types ignore fields they don't know, so additions are invisible to an old reader. A new phase name isn't an addition, and the old reader says so: `schema 2 (this Bun reads schema 1): unknown variant ...`, and then takes one of the four paths above. Raising the number doesn't keep old readers out. It lets a *later* reader drop an old shape by raising its floor. One more detail: a binary that updates another release's marker keeps the number it found, because `schema` is a field of the struct like any other and rides along.
+
+Today the marker's floor and the pointer's are both `oldest: 1, current: 1`. From 1.0 on, a reader accepts its own number and the previous release's.
+
+The tests are in `src/upgrade/manager.rs`, one per case: `startup_recovery_refuses_a_marker_it_cannot_decode_and_leaves_it_in_place` (the new binary goes back), `the_previous_binary_records_a_revert_whose_marker_it_cannot_read`, `an_unreadable_marker_with_no_boot_pointer_boots_and_blocks_the_next_upgrade` and `startup_recovery_refuses_when_neither_marker_nor_pointer_can_be_read`. `a_marker_whose_read_fails_is_not_taken_for_no_upgrade` swaps the undecodable marker for one with mode `000`, `a_marker_with_a_higher_schema_that_decodes_is_read_and_keeps_its_number` covers the floor, and `an_error_from_startup_recovery_always_stops_the_boot` pins `startup_step`. One test runs the real binary: `bun_refuses_to_start_when_an_upgrade_record_cannot_be_read` in `tests/suite/bun_startup_exit.rs` gives `bun` a data directory with both files unreadable and expects a non-zero exit naming them.
+
+What we decided not to do: archive the marker and carry on (the old behaviour, and the bug); run "unverified" with a flag in `/v1/version` (a node that can't read the record can't ever commit, so it would stay unverified for good); and pick a previous version from the store's file names when the pointer is gone too.
 
 ### Why pure?
 

@@ -167,6 +167,26 @@ doesn't say its version, so it can only be a downgrade and needs
 `--allow-downgrade`. If a swapped-in binary still turns out to be neither the
 old nor the new version, the node reverts to the old one by itself.
 
+While an upgrade is in flight on a node, two files record it: the marker,
+`upgrade/marker.json` in the node's data directory, and a boot pointer,
+`.bun.upgrade-pending` beside the `bun` symlink. Bun never deletes or
+rewrites either because it can't read it, and never takes an unreadable one
+for "no upgrade". A new version that can't read the marker goes back to the
+previous version at once. The previous version, if it can't read the marker
+either, records the upgrade as reverted (so the rollout pauses, as for any
+revert) and runs, but it takes no new upgrade until you've removed the
+marker: the refusal starts `invalid upgrade marker` and names the file. If
+Bun can read neither file, it refuses to start:
+
+```
+upgrade startup recovery failed: an upgrade is in flight and its record can't be read: invalid upgrade marker /var/lib/reliaburger/upgrade/marker.json: schema 2 (this Bun reads schema 1): unknown variant `Draining`, ...; boot pointer /usr/local/bin/.bun.upgrade-pending: cannot read it: Permission denied (os error 13); refusing to start, because this Bun can neither verify the upgrade nor tell which version to go back to; both files are left as they are
+```
+
+Nothing ends that by itself unless the read starts working again. Look at
+both files, point the `bun` symlink at the version you want to run, move the
+two files somewhere safe and start Bun. Workloads that were running keep
+running while Bun is down, with nothing supervising them.
+
 The candidate gets 60 seconds to answer. It normally takes milliseconds, but
 on macOS the first run of a new executable waits while the system assesses
 it: about a second for a release `bun`, and longer while the host is starting

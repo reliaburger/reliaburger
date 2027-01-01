@@ -1432,7 +1432,8 @@ fn cleanup_orphaned_pins(
 ///
 /// Runs before the config is read, so it needs nothing but the executable
 /// and the command line. A failure here is reported and left to startup
-/// recovery: never stop a boot over upgrade bookkeeping.
+/// recovery, which decides again once the config is read and refuses the
+/// boot if the upgrade can be neither verified nor reverted (#3491).
 fn count_upgrade_boot(original_argv: &[String]) -> reliaburger::upgrade::manager::EarlyBoot {
     use reliaburger::upgrade::manager::{self, EarlyBoot};
     let Ok(exe_path) = std::env::current_exe() else {
@@ -1686,15 +1687,18 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     };
     let mut upgrade_verify = None;
     if let Some(manager) = &upgrade_manager {
-        use reliaburger::upgrade::manager::StartupAction;
-        match manager.startup_action(&early_boot) {
-            Ok(StartupAction::Continue { verify }) => upgrade_verify = verify,
-            Ok(StartupAction::ExecPrevious) => {
+        use reliaburger::upgrade::manager::{StartupStep, startup_step};
+        // An error here is never a warning: it means the upgrade in flight
+        // can be neither verified nor reverted, and booting on would run a
+        // version nobody checked (#3491).
+        match startup_step(manager.startup_action(&early_boot)) {
+            StartupStep::Boot { verify } => upgrade_verify = verify,
+            StartupStep::ExecPrevious => {
                 // Only returns on error; on success the process is replaced.
                 let error = manager.exec_current_symlink();
                 anyhow::bail!("failed to exec previous version during revert: {error}");
             }
-            Err(e) => reliaburger::diag!("bun: warning: upgrade startup recovery failed: {e}"),
+            StartupStep::Refuse { message } => anyhow::bail!(message),
         }
         // Hash our own binary now, off the request path. `/v1/version`
         // reports the digest, and a joiner's compatibility check gives up

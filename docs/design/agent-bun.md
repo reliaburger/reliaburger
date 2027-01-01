@@ -1321,6 +1321,22 @@ Three decisions shape everything that follows, and each earns its keep against t
    archive and a failed exec. It is node-local, not cluster state. A node
    whose `[upgrades] binary_dir` is not the directory the executable runs
    from counts in startup recovery only.
+
+   The marker and the pointer each carry a `schema` number, read as a
+   floor (`src/schema_floor.rs`): a reader refuses a number below the
+   oldest it reads and reads any higher one whose known fields decode, so
+   both files only ever gain fields. The pointer also carries the
+   upgrade's id and its previous and target versions. A marker that is
+   there and can't be read (a read error, a `schema` below the floor, a
+   shape that doesn't decode) is never archived, deleted or taken for "no
+   upgrade" (#3491). What the pointer says decides: a version other than
+   the pointer's previous one reverts to it at once; the previous version
+   records the revert in the history from the pointer and boots, with the
+   marker left in place so that a new upgrade is refused by name; no
+   pointer means no swap happened, and the running version boots the same
+   way; a pointer that can't be read either makes `bun` refuse to start,
+   naming both files. `bun` treats every error from startup recovery as a
+   refusal (`startup_step`), never as a warning.
 ```
 
 **Cluster-level upgrade orchestration (leader-side, `src/upgrade/orchestrator.rs`).**

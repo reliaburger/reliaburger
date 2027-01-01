@@ -22,8 +22,8 @@ use super::candidate::Candidate;
 use super::compatibility::Probe;
 use super::error::UpgradeError;
 use super::marker::{
-    InstanceInventory, MarkerPhase, MembershipAtStart, StartupDecision, UpgradeMarker,
-    decide_startup,
+    InstanceInventory, MARKER_SCHEMA, MarkerPhase, MembershipAtStart, StartupDecision,
+    UpgradeMarker, decide_startup,
 };
 use super::signing::{self, PublicKey, SignatureEnvelope};
 use super::store::BinaryStore;
@@ -31,6 +31,7 @@ use super::types::{
     BinarySource, NodeUpgradeStatus, UpgradeDirective, UpgradeHistoryEntry, UpgradeOutcome,
 };
 use super::version::BinaryVersion;
+use crate::schema_floor::SchemaFloor;
 
 /// How many history entries `status()` returns.
 const STATUS_HISTORY_LIMIT: usize = 20;
@@ -139,10 +140,47 @@ pub enum EarlyBoot {
 /// node-local and read only by the binary that wrote it or its successor.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PendingPointer {
+    /// Pointer format number: [`POINTER_SCHEMA`]'s `current`.
+    schema: u32,
     /// Absolute path of the upgrade marker.
     marker: PathBuf,
     /// The boot budget of the binary that started the upgrade.
     max_boot_attempts: u32,
+    /// The upgrade the marker describes, and the versions it swaps. They
+    /// are the marker's own, copied here so a boot that can't read the
+    /// marker still knows which version to go back to (#3491).
+    upgrade_id: String,
+    previous_version: BinaryVersion,
+    target_version: BinaryVersion,
+}
+
+/// The pointer `schema` numbers this binary reads, and the one it writes:
+/// a floor, as for the marker ([`crate::schema_floor`]).
+const POINTER_SCHEMA: SchemaFloor = SchemaFloor {
+    oldest: 1,
+    current: 1,
+};
+
+/// What reading the boot pointer found.
+#[derive(Debug)]
+enum PointerRead {
+    /// No pointer: no swap is waiting on a verdict.
+    Absent,
+    Readable(PendingPointer),
+    /// A pointer is there and this binary can't read it, for this reason.
+    /// It's left where it is.
+    Unreadable(String),
+}
+
+fn read_pending_pointer(path: &Path) -> PointerRead {
+    match std::fs::read(path) {
+        Ok(bytes) => match POINTER_SCHEMA.decode(&bytes) {
+            Ok(pointer) => PointerRead::Readable(pointer),
+            Err(reason) => PointerRead::Unreadable(reason),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PointerRead::Absent,
+        Err(error) => PointerRead::Unreadable(format!("cannot read it: {error}")),
+    }
 }
 
 /// The pointer file for the store whose entry symlink is `symlink`:
@@ -173,8 +211,11 @@ fn remove_pending_pointer(symlink: &Path) {
 /// symlink, loads the marker it names and runs [`decide_startup`]. A boot
 /// that counts is persisted at once. One past the budget (or a version the
 /// marker doesn't expect) points the symlink back at the previous version
-/// and asks the caller to exec it. Everything else is left to
-/// [`UpgradeManager::startup_action`].
+/// and asks the caller to exec it. So does a marker this binary can't read:
+/// it can't verify an upgrade whose record it can't read, and the pointer
+/// names the version to go back to (#3491). Everything else is left to
+/// [`UpgradeManager::startup_action`]. Nothing here deletes or rewrites a
+/// file it couldn't read.
 ///
 /// Only the binary directory the executable sits in is searched: a node
 /// whose `[upgrades] binary_dir` puts the store elsewhere counts its boots
@@ -190,19 +231,19 @@ pub fn count_upgrade_boot(
     let store = BinaryStore::new(binary_dir.to_path_buf(), derive_stem(invoked_path));
     let symlink = store.symlink_path();
     let pointer_path = pending_pointer_path(&symlink);
-    let pointer: PendingPointer = match std::fs::read(&pointer_path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(pointer) => pointer,
-            Err(error) => {
-                crate::diag!("bun: warning: ignoring an unreadable upgrade boot pointer: {error}");
-                remove_pending_pointer(&symlink);
-                return Ok(EarlyBoot::Uncounted);
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let pointer = match read_pending_pointer(&pointer_path) {
+        PointerRead::Readable(pointer) => pointer,
+        PointerRead::Absent => return Ok(EarlyBoot::Uncounted),
+        PointerRead::Unreadable(reason) => {
+            // Left in place. Startup recovery counts this boot from the
+            // marker, which the config names.
+            crate::diag!(
+                "bun: warning: cannot read the upgrade boot pointer {}: {reason}; \
+                 it is left as it is, and this boot is counted once the config is read",
+                pointer_path.display()
+            );
             return Ok(EarlyBoot::Uncounted);
         }
-        Err(error) => return Err(error.into()),
     };
     let marker = match UpgradeMarker::load(&pointer.marker) {
         Ok(Some(marker)) => marker,
@@ -211,7 +252,13 @@ pub fn count_upgrade_boot(
             remove_pending_pointer(&symlink);
             return Ok(EarlyBoot::Uncounted);
         }
-        // Startup recovery archives a corrupt marker.
+        Err(unreadable) if *running != pointer.previous_version => {
+            crate::diag!("{}", revert_without_marker_message(&unreadable, &pointer));
+            store.activate(&pointer.previous_version)?;
+            return Ok(EarlyBoot::ExecPrevious { symlink });
+        }
+        // The previous version is back already. Startup recovery records
+        // the revert: the history lives in the data directory.
         Err(_) => return Ok(EarlyBoot::Uncounted),
     };
     match decide_startup(Some(marker), running, pointer.max_boot_attempts) {
@@ -237,6 +284,42 @@ pub fn count_upgrade_boot(
         StartupDecision::NormalBoot
         | StartupDecision::CompleteRevert { .. }
         | StartupDecision::ArchiveStaleMarker { .. } => Ok(EarlyBoot::Uncounted),
+    }
+}
+
+/// The line logged when a binary that can't read an upgrade's marker goes
+/// back to the previous version.
+fn revert_without_marker_message(unreadable: &UpgradeError, pointer: &PendingPointer) -> String {
+    format!(
+        "bun: upgrade {} to {}: {unreadable}; this Bun can't verify an upgrade whose marker \
+         it can't read, so it reverts to {}; the marker is left as it is",
+        pointer.upgrade_id, pointer.target_version, pointer.previous_version
+    )
+}
+
+/// What `bun` does next at start-up, from startup recovery's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupStep {
+    /// Carry on booting. `verify` is as in [`StartupAction::Continue`].
+    Boot { verify: Option<UpgradeMarker> },
+    /// Exec the previous version with
+    /// [`UpgradeManager::exec_current_symlink`].
+    ExecPrevious,
+    /// Stop here, with this error. An error from startup recovery means
+    /// the upgrade in flight can be neither verified nor reverted, and a
+    /// Bun that carried on would run a version nobody checked (#3491).
+    Refuse { message: String },
+}
+
+/// Decide `bun`'s next step from [`UpgradeManager::startup_action`]'s
+/// answer. An error is never a warning: it stops the boot.
+pub fn startup_step(recovery: Result<StartupAction, UpgradeError>) -> StartupStep {
+    match recovery {
+        Ok(StartupAction::Continue { verify }) => StartupStep::Boot { verify },
+        Ok(StartupAction::ExecPrevious) => StartupStep::ExecPrevious,
+        Err(error) => StartupStep::Refuse {
+            message: format!("upgrade startup recovery failed: {error}"),
+        },
     }
 }
 
@@ -650,7 +733,7 @@ impl UpgradeManager {
             .unwrap_or("bun")
             .to_string();
         let marker = UpgradeMarker {
-            schema: 1,
+            schema: MARKER_SCHEMA.current,
             upgrade_id: directive.upgrade_id.clone(),
             previous_version: self.running_version.clone(),
             previous_binary: self.running_version.file_name(&stem),
@@ -710,7 +793,7 @@ impl UpgradeManager {
         }
         // The new binary counts its boot through this pointer before it
         // reads its config (#2415), so it goes down before the swap.
-        if let Err(e) = self.store_pending_pointer() {
+        if let Err(e) = self.store_pending_pointer(&marker) {
             let _ = UpgradeMarker::remove(&self.marker_path);
             remove_pending_pointer(&symlink);
             return e;
@@ -851,7 +934,7 @@ impl UpgradeManager {
             .unwrap_or("bun")
             .to_string();
         let marker = UpgradeMarker {
-            schema: 1,
+            schema: MARKER_SCHEMA.current,
             upgrade_id: rollback_id(&target),
             previous_version: self.running_version.clone(),
             previous_binary: self.running_version.file_name(&stem),
@@ -887,6 +970,10 @@ impl UpgradeManager {
     /// Call once, immediately after config load, before subsystems start,
     /// with what [`count_upgrade_boot`] did earlier in the same boot. A
     /// boot it already counted is not counted again.
+    ///
+    /// An error means the upgrade in flight can be neither verified nor
+    /// reverted. Pass the answer to [`startup_step`]: `bun` must not boot
+    /// on.
     pub fn startup_action(&self, early: &EarlyBoot) -> Result<StartupAction, UpgradeError> {
         // Nothing is fetching yet, so any candidate file is a killed
         // process's leftover, as big as a release (#892).
@@ -912,13 +999,7 @@ impl UpgradeManager {
         let symlink = self.store.symlink_path();
         let marker = match UpgradeMarker::load(&self.marker_path) {
             Ok(marker) => marker,
-            Err(e) => {
-                // Corrupt marker: archive it rather than refuse to boot.
-                crate::diag!("bun: warning: {e}; archiving marker");
-                let _ = UpgradeMarker::archive_stale(&self.marker_path);
-                remove_pending_pointer(&symlink);
-                None
-            }
+            Err(unreadable) => return self.startup_without_marker(unreadable),
         };
 
         match decide_startup(marker, &self.running_version, self.max_boot_attempts) {
@@ -938,13 +1019,19 @@ impl UpgradeManager {
                     marker.boot_attempts,
                     marker.previous_version
                 );
-                marker.store(&self.marker_path)?;
+                // The revert doesn't wait on this write: the previous
+                // version completes a revert from `Executed` too.
+                if let Err(error) = marker.store(&self.marker_path) {
+                    crate::diag!(
+                        "bun: warning: cannot record the revert in the upgrade marker: {error}"
+                    );
+                }
                 self.store.activate(&marker.previous_version)?;
                 Ok(StartupAction::ExecPrevious)
             }
 
             StartupDecision::CompleteRevert { marker } => {
-                self.append_history(&UpgradeHistoryEntry {
+                let recorded = self.append_history(&UpgradeHistoryEntry {
                     upgrade_id: marker.upgrade_id.clone(),
                     from_version: marker.previous_version.clone(),
                     to_version: marker.target_version.clone(),
@@ -954,7 +1041,18 @@ impl UpgradeManager {
                         marker.boot_attempts, marker.target_version
                     ),
                     recorded_at: std::time::SystemTime::now(),
-                })?;
+                });
+                if let Err(error) = recorded {
+                    // The previous version is running, which is the
+                    // revert. The marker stays, so the next start records
+                    // it: the marker goes only once the history is durable.
+                    crate::diag!(
+                        "bun: warning: revert to {} complete, but the upgrade history can't \
+                         be written ({error}); the marker stays until it can",
+                        marker.previous_version
+                    );
+                    return Ok(StartupAction::Continue { verify: None });
+                }
                 let _ = UpgradeMarker::remove(&self.marker_path);
                 remove_pending_pointer(&symlink);
                 crate::diag!(
@@ -972,6 +1070,81 @@ impl UpgradeManager {
                 Ok(StartupAction::Continue { verify: None })
             }
         }
+    }
+
+    /// Startup recovery when the marker is there and can't be read
+    /// (`unreadable` says why). The marker and the pointer are never
+    /// archived, deleted or rewritten here, and the answer is never a
+    /// plain "no upgrade in flight" (#3491). What the boot pointer says
+    /// decides:
+    ///
+    /// - no pointer: the swap never happened (the pointer is written
+    ///   before it), so the running version is the one that ran before.
+    ///   Boot it. The marker stays, and so this node refuses a new upgrade
+    ///   until someone has looked at the file.
+    /// - a pointer, and the previous version is running: the revert has
+    ///   happened. Record it from the pointer, once, and boot.
+    /// - a pointer, and another version is running: it can't verify the
+    ///   upgrade, so go back to the previous version.
+    /// - a pointer this binary can't read either: refuse to start.
+    fn startup_without_marker(
+        &self,
+        unreadable: UpgradeError,
+    ) -> Result<StartupAction, UpgradeError> {
+        let pointer_path = pending_pointer_path(&self.store.symlink_path());
+        let pointer = match read_pending_pointer(&pointer_path) {
+            PointerRead::Readable(pointer) => pointer,
+            PointerRead::Absent => {
+                crate::diag!(
+                    "bun: warning: {unreadable}; no boot pointer is beside {}, so no swap \
+                     happened and {} is the version that ran before; the marker is left as \
+                     it is, and this node takes no upgrade until it is removed",
+                    self.store.symlink_path().display(),
+                    self.running_version
+                );
+                return Ok(StartupAction::Continue { verify: None });
+            }
+            PointerRead::Unreadable(pointer_reason) => {
+                return Err(UpgradeError::UpgradeRecordUnreadable {
+                    marker: unreadable.to_string(),
+                    pointer: pointer_path,
+                    pointer_reason,
+                });
+            }
+        };
+        if pointer.previous_version != self.running_version {
+            crate::diag!("{}", revert_without_marker_message(&unreadable, &pointer));
+            self.store.activate(&pointer.previous_version)?;
+            return Ok(StartupAction::ExecPrevious);
+        }
+        let recorded = reverted_ids(read_history_file(&self.history_path))
+            .contains(&pointer.upgrade_id)
+            || self
+                .append_history(&UpgradeHistoryEntry {
+                    upgrade_id: pointer.upgrade_id.clone(),
+                    from_version: pointer.previous_version.clone(),
+                    to_version: pointer.target_version.clone(),
+                    outcome: UpgradeOutcome::Reverted,
+                    detail: format!("reverted from {}; {unreadable}", pointer.target_version),
+                    recorded_at: std::time::SystemTime::now(),
+                })
+                .map_err(|error| {
+                    crate::diag!("bun: warning: cannot record the revert in the history: {error}")
+                })
+                .is_ok();
+        crate::diag!(
+            "bun: warning: upgrade {} to {} failed: {} is running again{}; {unreadable}; \
+             the marker is left as it is, and this node takes no upgrade until it is removed",
+            pointer.upgrade_id,
+            pointer.target_version,
+            pointer.previous_version,
+            if recorded {
+                ", and the revert is in the upgrade history"
+            } else {
+                ""
+            }
+        );
+        Ok(StartupAction::Continue { verify: None })
     }
 
     /// Post-boot verification succeeded: the swap is permanent. Records
@@ -1044,10 +1217,14 @@ impl UpgradeManager {
     // -----------------------------------------------------------------
 
     /// Write the [`PendingPointer`] beside the entry symlink, atomically.
-    fn store_pending_pointer(&self) -> Result<(), UpgradeError> {
+    fn store_pending_pointer(&self, marker: &UpgradeMarker) -> Result<(), UpgradeError> {
         let pointer = PendingPointer {
+            schema: POINTER_SCHEMA.current,
             marker: std::path::absolute(&self.marker_path)?,
             max_boot_attempts: self.max_boot_attempts,
+            upgrade_id: marker.upgrade_id.clone(),
+            previous_version: marker.previous_version.clone(),
+            target_version: marker.target_version.clone(),
         };
         let path = pending_pointer_path(&self.store.symlink_path());
         let directory = path.parent().ok_or_else(|| UpgradeError::InvalidMarker {
@@ -3209,7 +3386,7 @@ mod tests {
         let mut marker = prepared.marker;
         marker.phase = MarkerPhase::Executed;
         marker.store(&fixture.manager.marker_path).unwrap();
-        fixture.manager.store_pending_pointer().unwrap();
+        fixture.manager.store_pending_pointer(&marker).unwrap();
         fixture
             .manager
             .store()
@@ -3301,7 +3478,19 @@ mod tests {
             EarlyBoot::Uncounted
         );
 
-        fixture.manager.store_pending_pointer().unwrap();
+        let ended = UpgradeMarker {
+            schema: MARKER_SCHEMA.current,
+            upgrade_id: "up-ended".to_string(),
+            previous_version: v("0.1.0"),
+            previous_binary: "bun-v0.1.0".to_string(),
+            target_version: v("0.2.0"),
+            target_binary: "bun-v0.2.0".to_string(),
+            phase: MarkerPhase::Executed,
+            boot_attempts: 0,
+            pre_upgrade_instances: inventory(),
+            membership_at_start: MembershipAtStart::HadPeers,
+        };
+        fixture.manager.store_pending_pointer(&ended).unwrap();
         assert_eq!(
             count_upgrade_boot(&symlink, &v("0.1.0")).unwrap(),
             EarlyBoot::Uncounted
@@ -3334,37 +3523,78 @@ mod tests {
         );
     }
 
-    // -- Failing-test probes: upgrade state this binary can't read (#3408) --
-    //
-    // TODO: these two fail today. They get their `#[ignore = "#<issue>"]`
-    // reason once the issue is filed, or the fix lands with them.
+    // -- Upgrade state this binary can't read (#3491) ----------------------
+
+    /// Rewrite the fixture's marker as a later release might: a higher
+    /// `schema` and a phase name this binary doesn't have. Returns the
+    /// bytes now on disk.
+    fn write_marker_from_a_later_release(fixture: &Fixture) -> Vec<u8> {
+        let marker_path = &fixture.manager.marker_path;
+        let mut later: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(marker_path).unwrap()).unwrap();
+        later["schema"] = serde_json::json!(2);
+        later["phase"] = serde_json::json!("Draining");
+        let bytes = serde_json::to_vec_pretty(&later).unwrap();
+        std::fs::write(marker_path, &bytes).unwrap();
+        assert!(UpgradeMarker::load(marker_path).is_err());
+        bytes
+    }
+
+    fn pointer_path(fixture: &Fixture) -> PathBuf {
+        fixture.binary_dir.join(".bun.upgrade-pending")
+    }
+
+    /// Rewrite the fixture's boot pointer so that it doesn't decode.
+    /// Returns the bytes now on disk.
+    fn write_pointer_that_does_not_decode(fixture: &Fixture) -> Vec<u8> {
+        let pointer = pointer_path(fixture);
+        let mut later: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
+        later["max_boot_attempts"] = serde_json::json!({ "before_config": 2 });
+        let bytes = serde_json::to_vec_pretty(&later).unwrap();
+        std::fs::write(&pointer, &bytes).unwrap();
+        bytes
+    }
+
+    fn symlink_target(fixture: &Fixture) -> String {
+        std::fs::read_link(fixture.binary_dir.join("bun"))
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn manager_running(fixture: &Fixture, version: &str) -> UpgradeManager {
+        let mut manager = fixture.manager.clone();
+        manager.running_version = v(version);
+        manager
+    }
 
     /// An upgrade is in flight and its marker doesn't decode: here a phase
     /// name this binary doesn't have, as a later release would write it.
-    /// Startup recovery must not answer "boot, nothing to verify". Of the
-    /// outcomes it has, only the error can be right: `ExecPrevious` needs
-    /// the previous binary's name and verification needs the inventory,
-    /// and both are in the marker that can't be read. The marker and the
-    /// boot pointer stay where they are, so the next boot (or the binary
-    /// that can read them) still knows an upgrade is in flight.
+    /// Startup recovery must not answer "boot, nothing to verify".
+    ///
+    /// The probe for #3491 expected `Err(InvalidMarker)` here, as the only
+    /// outcome that didn't need the marker. The boot pointer now names
+    /// the previous version, so the new binary can do better than refuse:
+    /// it goes back, both at the early count and in startup recovery. The
+    /// marker and the pointer stay where they are, for the previous
+    /// binary to read.
     #[tokio::test]
     async fn startup_recovery_refuses_a_marker_it_cannot_decode_and_leaves_it_in_place() {
         let fixture = fixture();
         swap_without_exec(&fixture).await;
         let marker_path = fixture.manager.marker_path.clone();
-        let mut later: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
-        later["schema"] = serde_json::json!(2);
-        later["phase"] = serde_json::json!("Draining");
-        let bytes = serde_json::to_vec_pretty(&later).unwrap();
-        std::fs::write(&marker_path, &bytes).unwrap();
-        assert!(UpgradeMarker::load(&marker_path).is_err());
+        let bytes = write_marker_from_a_later_release(&fixture);
 
         // The new binary's boot: the early count, then startup recovery.
         let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0")).unwrap();
-        let mut manager = fixture.manager.clone();
-        manager.running_version = v("0.2.0");
-        let action = manager.startup_action(&early);
+        assert!(matches!(early, EarlyBoot::ExecPrevious { .. }), "{early:?}");
+        assert_eq!(symlink_target(&fixture), "bun-v0.1.0");
+        // Were that exec to fail, startup recovery decides the same.
+        fixture.manager.store().activate(&v("0.2.0")).unwrap();
+        let action = manager_running(&fixture, "0.2.0").startup_action(&EarlyBoot::Uncounted);
 
         assert_ne!(
             action.as_ref().ok(),
@@ -3372,18 +3602,282 @@ mod tests {
             "an upgrade in flight with an unreadable marker booted as if none was"
         );
         assert!(
-            matches!(
-                &action,
-                Err(UpgradeError::InvalidMarker { path, .. }) if *path == marker_path
-            ),
-            "expected a refusal naming the marker, got {action:?}"
+            matches!(&action, Ok(StartupAction::ExecPrevious)),
+            "expected a revert to the previous version, got {action:?}"
         );
+        assert_eq!(symlink_target(&fixture), "bun-v0.1.0");
         assert_eq!(
             std::fs::read_to_string(&marker_path).ok(),
             String::from_utf8(bytes).ok(),
             "the marker was moved or rewritten"
         );
         assert!(pointer_exists(&fixture), "the boot pointer was removed");
+    }
+
+    /// The previous binary, back after that revert, can't read the marker
+    /// either (the new one updated it). It is the reverted state, so it
+    /// boots, and the failure isn't forgotten: the history gets its
+    /// `Reverted` entry from the pointer, once, which is what the leader
+    /// polls. The files stay, and a new upgrade is refused by name.
+    #[tokio::test]
+    async fn the_previous_binary_records_a_revert_whose_marker_it_cannot_read() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let bytes = write_marker_from_a_later_release(&fixture);
+        fixture.manager.store().activate(&v("0.1.0")).unwrap();
+
+        for _boot in 0..2 {
+            let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.1.0")).unwrap();
+            assert_eq!(early, EarlyBoot::Uncounted);
+            assert_eq!(
+                fixture.manager.startup_action(&early).unwrap(),
+                StartupAction::Continue { verify: None }
+            );
+        }
+
+        assert_eq!(
+            fixture.manager.reverted_upgrade_ids().await.unwrap(),
+            vec!["up-early".to_string()],
+            "the revert is recorded once, however many boots follow"
+        );
+        assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+        assert!(pointer_exists(&fixture), "the boot pointer was removed");
+        let refused = fixture
+            .manager
+            .prepare(
+                &directive_for(&fixture, b"another binary", "up-next"),
+                inventory(),
+                MembershipAtStart::HadPeers,
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(UpgradeError::InvalidMarker { path, .. }) if *path == marker_path
+            ),
+            "expected a refusal naming the marker, got {refused:?}"
+        );
+    }
+
+    /// A marker from a later release whose known fields still decode is
+    /// read: a later release only adds fields, and the number is a floor.
+    /// The boot is counted, and the marker keeps the number it came with.
+    #[tokio::test]
+    async fn a_marker_with_a_higher_schema_that_decodes_is_read_and_keeps_its_number() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let mut later: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+        later["schema"] = serde_json::json!(2);
+        later["added_in_a_later_release"] = serde_json::json!({ "anything": true });
+        std::fs::write(&marker_path, serde_json::to_vec_pretty(&later).unwrap()).unwrap();
+
+        let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0")).unwrap();
+        let EarlyBoot::Counted { marker, .. } = early else {
+            panic!("expected the boot to be counted, got {early:?}");
+        };
+        assert_eq!(marker.boot_attempts, 1);
+        let on_disk = UpgradeMarker::load(&marker_path).unwrap().unwrap();
+        assert_eq!(on_disk.schema, 2);
+        assert_eq!(on_disk.phase, MarkerPhase::Verifying);
+    }
+
+    /// A marker below the floor (here one with no number at all) is as
+    /// unreadable as one that doesn't decode, and says which numbers this
+    /// binary reads.
+    #[tokio::test]
+    async fn a_marker_below_the_schema_floor_is_unreadable_and_says_the_numbers() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let mut older: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+        older["schema"] = serde_json::json!(0);
+        std::fs::write(&marker_path, serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+
+        let error = UpgradeMarker::load(&marker_path).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid upgrade marker {}: schema 0 is older than this Bun reads (schema 1)",
+                marker_path.display()
+            )
+        );
+        let action = manager_running(&fixture, "0.2.0").startup_action(&EarlyBoot::Uncounted);
+        assert_eq!(action.unwrap(), StartupAction::ExecPrevious);
+    }
+
+    /// A marker that is there and can't be read (a permission error stands
+    /// in for any read error) is not "no marker": the new binary reverts,
+    /// and the file isn't moved aside.
+    #[tokio::test]
+    async fn a_marker_whose_read_fails_is_not_taken_for_no_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let bytes = std::fs::read(&marker_path).unwrap();
+        std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&marker_path).is_ok() {
+            eprintln!("skipped: root reads a file of mode 000");
+            return;
+        }
+
+        let error = UpgradeMarker::load(&marker_path).unwrap_err();
+        assert!(
+            matches!(&error, UpgradeError::InvalidMarker { path, reason }
+                if *path == marker_path && reason.starts_with("cannot read it: ")),
+            "{error:?}"
+        );
+        let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0")).unwrap();
+        assert!(matches!(early, EarlyBoot::ExecPrevious { .. }), "{early:?}");
+        fixture.manager.store().activate(&v("0.2.0")).unwrap();
+        let action = manager_running(&fixture, "0.2.0").startup_action(&EarlyBoot::Uncounted);
+        assert_eq!(action.unwrap(), StartupAction::ExecPrevious);
+
+        std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+        let stale = marker_path.with_file_name("marker.json.stale-1");
+        assert!(!stale.exists(), "the marker was archived");
+    }
+
+    /// Neither the marker nor the boot pointer can be read: the swap
+    /// happened, and this binary can't verify it or tell which version to
+    /// go back to. Startup recovery answers with an error naming both
+    /// files, `bun` refuses to start on it, and the files are untouched.
+    #[tokio::test]
+    async fn startup_recovery_refuses_when_neither_marker_nor_pointer_can_be_read() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let marker_bytes = write_marker_from_a_later_release(&fixture);
+        let pointer_bytes = write_pointer_that_does_not_decode(&fixture);
+
+        let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0")).unwrap();
+        assert_eq!(early, EarlyBoot::Uncounted);
+        let action = manager_running(&fixture, "0.2.0").startup_action(&early);
+
+        let Err(UpgradeError::UpgradeRecordUnreadable {
+            marker,
+            pointer,
+            pointer_reason,
+        }) = &action
+        else {
+            panic!("expected a refusal naming both files, got {action:?}");
+        };
+        assert!(
+            marker.contains(&marker_path.display().to_string())
+                && marker.contains("schema 2 (this Bun reads schema 1)"),
+            "{marker}"
+        );
+        assert_eq!(*pointer, pointer_path(&fixture));
+        assert!(
+            pointer_reason.starts_with("schema 1 (this Bun reads schema 1): invalid type: map"),
+            "{pointer_reason}"
+        );
+        assert_eq!(symlink_target(&fixture), "bun-v0.2.0");
+        assert_eq!(std::fs::read(&marker_path).unwrap(), marker_bytes);
+        assert_eq!(
+            std::fs::read(pointer_path(&fixture)).unwrap(),
+            pointer_bytes
+        );
+
+        let StartupStep::Refuse { message } = startup_step(action) else {
+            panic!("bun would boot on after a refusal");
+        };
+        assert!(
+            message.starts_with(
+                "upgrade startup recovery failed: an upgrade is in flight and its record \
+                 can't be read: invalid upgrade marker "
+            ),
+            "{message}"
+        );
+    }
+
+    /// `bun` never turns an error from startup recovery into a warning:
+    /// whatever the error, the step is a refusal. The two good answers
+    /// pass through.
+    #[test]
+    fn an_error_from_startup_recovery_always_stops_the_boot() {
+        assert_eq!(
+            startup_step(Ok(StartupAction::Continue { verify: None })),
+            StartupStep::Boot { verify: None }
+        );
+        assert_eq!(
+            startup_step(Ok(StartupAction::ExecPrevious)),
+            StartupStep::ExecPrevious
+        );
+        for error in [
+            UpgradeError::Io(std::io::Error::other("disk on fire")),
+            UpgradeError::UnknownVersion {
+                version: v("0.1.0"),
+            },
+            UpgradeError::InvalidMarker {
+                path: PathBuf::from("/data/upgrade/marker.json"),
+                reason: "cannot read it: input/output error".to_string(),
+            },
+        ] {
+            let expected = format!("upgrade startup recovery failed: {error}");
+            assert_eq!(
+                startup_step(Err(error)),
+                StartupStep::Refuse { message: expected }
+            );
+        }
+    }
+
+    /// The marker says to go back and the previous binary is gone from the
+    /// store: there is nothing to revert to, and that is a refusal too,
+    /// never a normal boot of the version that can't be verified.
+    #[tokio::test]
+    async fn a_revert_with_no_previous_binary_is_a_refusal() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        write_marker_from_a_later_release(&fixture);
+        std::fs::remove_file(fixture.binary_dir.join("bun-v0.1.0")).unwrap();
+
+        let action = manager_running(&fixture, "0.2.0").startup_action(&EarlyBoot::Uncounted);
+        assert!(
+            matches!(&action, Err(UpgradeError::UnknownVersion { version }) if *version == v("0.1.0")),
+            "{action:?}"
+        );
+        assert!(matches!(startup_step(action), StartupStep::Refuse { .. }));
+    }
+
+    /// An unreadable marker with no boot pointer: the pointer is written
+    /// before the swap, so nothing was swapped and the running version is
+    /// the one that ran before. It boots, the marker stays, and a new
+    /// upgrade is refused by name until someone has looked at the file.
+    #[tokio::test]
+    async fn an_unreadable_marker_with_no_boot_pointer_boots_and_blocks_the_next_upgrade() {
+        let fixture = fixture();
+        let directive = directive_for(&fixture, b"new binary", "up-staged");
+        fixture
+            .manager
+            .prepare(&directive, inventory(), MembershipAtStart::HadPeers)
+            .await
+            .unwrap()
+            .unwrap();
+        let marker_path = fixture.manager.marker_path.clone();
+        let bytes = write_marker_from_a_later_release(&fixture);
+        assert!(!pointer_exists(&fixture));
+
+        let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.1.0")).unwrap();
+        assert_eq!(
+            fixture.manager.startup_action(&early).unwrap(),
+            StartupAction::Continue { verify: None }
+        );
+        assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+        assert!(fixture.manager.upgrade_in_flight());
+        let refused = fixture
+            .manager
+            .prepare(&directive, inventory(), MembershipAtStart::HadPeers)
+            .await;
+        assert!(
+            matches!(&refused, Err(UpgradeError::InvalidMarker { path, .. }) if *path == marker_path),
+            "{refused:?}"
+        );
     }
 
     /// The boot pointer is the same promise one step earlier: a pointer
@@ -3393,21 +3887,40 @@ mod tests {
     async fn a_boot_pointer_that_cannot_be_decoded_is_not_deleted() {
         let fixture = fixture();
         swap_without_exec(&fixture).await;
-        let pointer = fixture.binary_dir.join(".bun.upgrade-pending");
-        let mut later: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&pointer).unwrap()).unwrap();
-        later["max_boot_attempts"] = serde_json::json!({ "before_config": 2 });
-        let bytes = serde_json::to_vec_pretty(&later).unwrap();
-        std::fs::write(&pointer, &bytes).unwrap();
+        let bytes = write_pointer_that_does_not_decode(&fixture);
 
         // Refusing the boot is as good as leaving it uncounted: only the
         // file is checked.
         let _ = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0"));
         assert_eq!(
-            std::fs::read_to_string(&pointer).ok(),
+            std::fs::read_to_string(pointer_path(&fixture)).ok(),
             String::from_utf8(bytes).ok(),
             "the boot pointer was deleted or rewritten"
         );
+    }
+
+    /// With the pointer unreadable and the marker sound, the boot is still
+    /// counted: startup recovery reads the marker the config names. The
+    /// pointer goes with the upgrade, when it's committed.
+    #[tokio::test]
+    async fn a_boot_whose_pointer_cannot_be_read_is_counted_from_the_marker() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        write_pointer_that_does_not_decode(&fixture);
+
+        let early = count_upgrade_boot(&fixture.binary_dir.join("bun"), &v("0.2.0")).unwrap();
+        assert_eq!(early, EarlyBoot::Uncounted);
+        let manager = manager_running(&fixture, "0.2.0");
+        let StartupAction::Continue {
+            verify: Some(marker),
+        } = manager.startup_action(&early).unwrap()
+        else {
+            panic!("the boot wasn't counted from the marker");
+        };
+        assert_eq!(marker.boot_attempts, 1);
+        assert!(pointer_exists(&fixture));
+        manager.commit(&marker).unwrap();
+        assert!(!pointer_exists(&fixture), "commit left the pointer");
     }
 
     /// A fixture whose upgrade crash-looped and was pointed back at 0.1.0:
