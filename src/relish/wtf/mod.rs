@@ -23,11 +23,10 @@ pub use model::{
     ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
     ImageCollectionObservation, IsolationObservation, JobWaitObservation,
     LastSnapshotFailureObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
-    MoveFenceObservation, MoveTombstoneObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    SidecarObservation, TokenObservation, WtfCause, WtfFinding, WtfInputs, WtfOk, WtfReport,
-    WtfSummary, WtfUnknown,
+    MoveFenceObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation,
+    NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation,
+    ReplicaObservation, RestartObservation, ServiceObservation, SidecarObservation,
+    TokenObservation, WtfCause, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,
 };
 
 /// Current serialised `wtf` report contract.
