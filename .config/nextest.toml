@@ -430,6 +430,17 @@ filter = 'binary(registry_durability)'
 test-group = "cluster-heavy"
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+# A node with no council seat: each test starts three real TLS Bun processes.
+[[profile.default.overrides]]
+filter = 'binary(seatless_node)'
+test-group = "cluster-heavy"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = 'binary(seatless_node)'
+test-group = "cluster-heavy"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Crash-recovery acceptance kills real Bun and owner processes and reboots
 # their kernel state. The cases share runc, bpffs and cgroup roots, so they
 # run one at a time, with room for the three-node upgrade case.
