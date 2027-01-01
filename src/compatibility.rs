@@ -812,6 +812,15 @@ pub struct Compatibility {
 /// this makes the
 /// release's state bump (82 -> 83). The protocol moves with it (66 -> 67)
 /// for the release's wire changes, listed below as they land.
+/// `max_loss` is a limit the council keeps (#3385). No field changes, but
+/// four meanings do: a stored `max_loss` under 180 s no longer parses; the
+/// council refuses an automatic failover that may lose more than
+/// `max_loss`; a move's `loss_bound_ms` counts the whole 60 s of the writer
+/// lease, not 55; and a standby reports its copy as `stale` once it's late
+/// or too old, with `taken_at_unix_ms` no later than when it first asked
+/// for that cut.
+/// `DesiredAppEvidence` gains an optional `force_stopped_on` (#3367), which
+/// a 0.4.2 reader of `GET /v1/diagnostics/apps` refuses.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

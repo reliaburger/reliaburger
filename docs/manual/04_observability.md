@@ -491,10 +491,12 @@ seconds (`[alerts] evaluation_interval_secs`; `[metrics] alerts_enabled = false`
 turns them off): `cpu_throttle`, CPU above 90% for 5 minutes, and `oom_risk`,
 memory above 95% for 2 minutes (critical); `memory_high`, memory above 85% for
 10 minutes, and `disk_high`, disk above 80% for 5 minutes (warning); and
-four about standby copies, each held for a minute (warning; see
-`images-and-volumes`): `standby_stale`, an app's copy older than its
-`max_loss`; `standby_seeding_slow`, a first copy still on its way an hour
-past `max_loss`; `standby_lost`, no node able to hold one; and
+four about standby copies (warning; see `images-and-volumes`):
+`standby_stale`, held for no time, an app's copy late: too old for the app to
+fail over by itself within its `max_loss`, or soon to be;
+`standby_seeding_slow`, held for a minute, a first copy still on its way an
+hour past `max_loss`; `standby_lost`, held for a minute, no node able to hold
+one; and
 `standby_new_volume`, held for five minutes, an app on a new volume (started
 afresh elsewhere, or made again in place) while its standby keeps the old
 one's last copy. Memory

@@ -312,7 +312,7 @@ fn an_assignment_must_match_where_the_replica_is_placed_and_its_epoch() {
 }
 
 #[test]
-fn a_cut_makes_it_current_and_ages_into_stale_past_the_window() {
+fn a_cut_makes_it_current_and_ages_into_stale_before_it_is_too_old() {
     let mut standbys = seeded();
     assert_eq!(
         standbys.apply(&cut(1, "b", 1, 1_000), &on("a", 0)),
@@ -322,8 +322,10 @@ fn a_cut_makes_it_current_and_ages_into_stale_past_the_window() {
     assert_eq!(record.phase, StandbyPhase::Current);
     assert_eq!(record.last_cut.as_ref().unwrap().recorded_at_unix_ms, 1_005);
     assert_eq!(record.cut_age_ms(61_000), Some(60_000));
-    assert_eq!(record.state(301_000, 300_000), StandbyState::Current);
-    assert_eq!(record.state(301_001, 300_000), StandbyState::Stale);
+    // #3385: in a 5m window a copy is late at 2m 50s, before the 4m it's
+    // still good for.
+    assert_eq!(record.state(171_000, 300_000), StandbyState::Current);
+    assert_eq!(record.state(171_001, 300_000), StandbyState::Stale);
     let (holder, usable) = record.usable_cut().unwrap();
     assert_eq!(holder, &node("b"));
     assert_eq!(usable.sequence, 1);

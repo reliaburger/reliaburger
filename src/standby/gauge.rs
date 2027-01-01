@@ -3,9 +3,12 @@
 //! Every collection tick, the home writes into its own metrics, for each
 //! standby it's the home of, labelled `app="namespace/name"`:
 //!
-//! - with a recorded cut, `reliaburger_standby_copy_age_seconds` and
+//! - with a recorded cut, `reliaburger_standby_copy_age_seconds`,
 //!   `reliaburger_standby_copy_age_ratio` (the age over the app's
-//!   `max_loss`); Mayo's `standby_stale` rule fires when the ratio passes 1;
+//!   `max_loss`) and `reliaburger_standby_copy_late_ratio` (the age over
+//!   the one at which the copy is late, [`super::spec::late_copy_ms`]);
+//!   Mayo's `standby_stale` rule fires when that last one passes 1, before
+//!   the copy is too old for the leader to fail over onto by itself;
 //! - while the first copy of a generation is on its way,
 //!   `reliaburger_standby_seeding_ratio`: how long it has been seeding over
 //!   `max_loss` plus [`super::types::SEED_ALLOWANCE_SECS`]; `standby_seeding_slow` fires
@@ -44,9 +47,15 @@ use crate::mayo::types::MetricKey;
 /// The copy's age, in seconds.
 pub const AGE_METRIC: &str = "reliaburger_standby_copy_age_seconds";
 
-/// The copy's age over the app's `max_loss`: past 1, a failover now would
-/// lose more than the app accepted.
+/// The copy's age over the app's `max_loss`, for a dashboard: no rule reads
+/// it, since a copy is too old for an automatic failover well before 1.
 pub const RATIO_METRIC: &str = "reliaburger_standby_copy_age_ratio";
+
+/// The copy's age over the age at which it's late
+/// ([`super::spec::late_copy_ms`]): past 1, the next copy is overdue, and
+/// this one will soon be too old for the leader to fail over onto. What
+/// `standby_stale` reads.
+pub const LATE_METRIC: &str = "reliaburger_standby_copy_late_ratio";
 
 /// How long a first copy has been on its way, over `max_loss` plus
 /// [`super::types::SEED_ALLOWANCE_SECS`]: past 1, it's slow.
@@ -102,6 +111,8 @@ pub fn samples_for(homes: &[HomeStandby], now_unix_ms: u64) -> Vec<(MetricKey, f
                 let age_ms = now_unix_ms.saturating_sub(taken_at);
                 samples.push((key(AGE_METRIC), age_ms as f64 / 1000.0));
                 samples.push((key(RATIO_METRIC), age_ms as f64 / window));
+                let late_ms = super::spec::late_copy_ms(home.max_loss_ms).max(1) as f64;
+                samples.push((key(LATE_METRIC), age_ms as f64 / late_ms));
             }
             (_, None) => {
                 let seeding_ms = now_unix_ms.saturating_sub(home.assigned_at_unix_ms);
@@ -115,7 +126,7 @@ pub fn samples_for(homes: &[HomeStandby], now_unix_ms: u64) -> Vec<(MetricKey, f
 
 /// The series an alert rule reads: the ones that end on a 0 when the home
 /// stops writing them.
-const ALERTED: [&str; 4] = [RATIO_METRIC, SEEDING_METRIC, LOST_METRIC, NEW_VOLUME_METRIC];
+const ALERTED: [&str; 4] = [LATE_METRIC, SEEDING_METRIC, LOST_METRIC, NEW_VOLUME_METRIC];
 
 /// The samples for `homes` at `now_unix_ms`, plus a 0 for each alerted
 /// series in `written` (what the last call wrote) that isn't written now,
@@ -236,7 +247,9 @@ mod tests {
         let named = by_name(&readings);
         assert_eq!(named[AGE_METRIC], 450.0);
         assert_eq!(named[RATIO_METRIC], 1.5);
-        assert_eq!(named.len(), 2);
+        // #3385: against the 2m 50s at which a 5m window's copy is late.
+        assert_eq!(named[LATE_METRIC], 450.0 / 170.0);
+        assert_eq!(named.len(), 3);
         assert!(
             readings
                 .iter()
@@ -286,12 +299,12 @@ mod tests {
     fn a_series_the_home_stops_writing_ends_on_zero_once() {
         let stale = home(StandbyPhase::Current, Some(1_000));
         let (first, written) = samples_after(&HashSet::new(), &[stale], 451_000);
-        assert_eq!(by_name(&first)[RATIO_METRIC], 1.5);
+        assert_eq!(by_name(&first)[LATE_METRIC], 450.0 / 170.0);
         // No longer the home: the ratio ends on 0; the age, which no rule
         // reads, just stops.
         let (ended, written) = samples_after(&written, &[], 452_000);
         assert_eq!(ended.len(), 1, "{ended:?}");
-        assert_eq!(ended[0].0.name.0, RATIO_METRIC);
+        assert_eq!(ended[0].0.name.0, LATE_METRIC);
         assert_eq!(
             ended[0].0.labels.get("app").map(String::as_str),
             Some("default/db")
@@ -308,7 +321,7 @@ mod tests {
         );
         let (switched, _) = samples_after(&written, &[home(StandbyPhase::Seeding, None)], 452_000);
         let named = by_name(&switched);
-        assert_eq!(named[RATIO_METRIC], 0.0);
+        assert_eq!(named[LATE_METRIC], 0.0);
         assert!(named.contains_key(SEEDING_METRIC));
     }
 
@@ -333,7 +346,7 @@ mod tests {
         record("gauge-test-restored", &[]);
         let first = samples("gauge-test-restored");
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].key.name.0, RATIO_METRIC);
+        assert_eq!(first[0].key.name.0, LATE_METRIC);
         assert_eq!(first[0].value, 0.0);
         let latest = first
             .into_iter()
@@ -357,7 +370,7 @@ mod tests {
     fn a_restored_standby_alert_on_a_node_still_the_home_keeps_firing() {
         let node = "gauge-test-still-home";
         let ratio = MetricKey::with_labels(
-            RATIO_METRIC,
+            LATE_METRIC,
             BTreeMap::from([("app".to_string(), "default/db".to_string())]),
         );
         remember_written(node, [ratio.clone()]);

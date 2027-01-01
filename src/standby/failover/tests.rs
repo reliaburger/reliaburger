@@ -553,49 +553,82 @@ fn fresh_heard() -> u64 {
     1_120_000
 }
 
-/// Review of #3292, item 2: the leader fails over by itself only onto a
-/// copy that was within the window when the home was last heard from, give
-/// or take [`FRESHNESS_SLACK`]; a week-old copy is the operator's to use.
+/// #3385: `max_loss` is the limit. The leader fails over by itself only
+/// when the copy's age at the home's last word plus the minute the home may
+/// go on writing under its lease fit the window; a second past it, or a
+/// week, is the operator's to use.
 #[test]
-fn the_leader_fails_over_only_onto_a_copy_within_its_window() {
+fn the_leader_fails_over_only_when_the_whole_possible_loss_fits_the_window() {
     let state = current();
     let change = candidates(&state, true).remove(0);
-    assert_eq!(
-        withheld(&state, &change, fresh_heard(), TargetFencing::Fences),
-        None
-    );
-    let window = 300_000;
-    let slack = FRESHNESS_SLACK.as_millis() as u64;
-    assert_eq!(
-        withheld(
-            &state,
-            &change,
-            1_000_000 + window + slack,
-            TargetFencing::Fences
-        ),
-        None
-    );
-    let week = 7 * 24 * 3600 * 1000;
-    let refused = withheld(&state, &change, 1_000_000 + week, TargetFencing::Fences).unwrap();
+    let judged = |heard| withheld(&state, &change, heard, TargetFencing::Fences);
+    let (taken, window) = (1_000_000, 300_000);
+    let lease = LEASE.as_millis() as u64;
+    assert_eq!(judged(fresh_heard()), None);
+    assert_eq!(judged(taken + window - lease), None);
+    assert!(matches!(
+        judged(taken + window - lease + 1),
+        Some(Withheld::CopyTooOld { .. })
+    ));
+    let refused = judged(taken + window).unwrap();
     assert_eq!(
         refused,
         Withheld::CopyTooOld {
-            age_ms: week,
+            age_ms: window,
             max_loss_ms: window
         }
     );
-    assert!(refused.to_string().contains("168h"), "{refused}");
-    assert!(matches!(
-        withheld(
-            &state,
-            &change,
-            1_000_000 + window + slack + 1,
-            TargetFencing::Fences
-        ),
-        Some(Withheld::CopyTooOld { .. })
-    ));
+    // The words carry the sum, so an operator can check it.
+    let said = refused.to_string();
+    for part in ["5m old", "1m more", "up to 6m of writes", "max_loss of 5m"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let week = 7 * 24 * 3600 * 1000;
+    assert!(
+        judged(taken + week).unwrap().to_string().contains("168h"),
+        "a week-old copy"
+    );
     // An operator may still.
     assert!(manual(&state, &db(), None).is_ok());
+}
+
+/// #3385: the council holds the limit too, whatever the leader judged: a
+/// window lowered while the failover was on its way, or a leader that got
+/// it wrong. An operator's failover is taken, and its record says it's past
+/// the window.
+#[test]
+fn the_council_refuses_an_automatic_failover_that_may_lose_more_than_the_window() {
+    let edge = 1_000_000 + 240_000;
+    let at = |heard, automatic| FailoverChange {
+        home_heard_unix_ms: heard,
+        at_unix_ms: 1_500_000,
+        automatic,
+        ..change()
+    };
+    assert_eq!(admit(&current(), &at(Some(edge), true)), Ok(false));
+    let refused = admit(&current(), &at(Some(edge + 1), true)).unwrap_err();
+    assert_eq!(
+        refused,
+        FailoverRefusal::OverWindow {
+            app: "default/db".into(),
+            loss_ms: 300_001,
+            max_loss_ms: 300_000,
+        }
+    );
+    assert!(refused.to_string().contains("up to 5m 1s"), "{refused}");
+    // Nobody knows when the home was last heard from: it counts to now.
+    assert!(matches!(
+        admit(&current(), &at(None, true)),
+        Err(FailoverRefusal::OverWindow {
+            loss_ms: 500_000,
+            ..
+        })
+    ));
+    let mut state = current();
+    let by_hand = at(Some(edge + 1), false);
+    apply(&mut state, &by_hand).unwrap();
+    let record = state.moves.latest_for(&replica()).unwrap();
+    assert!(record.failover.as_ref().unwrap().over_window());
 }
 
 /// A week-old copy the standby that just came back briefly still holds,
@@ -989,9 +1022,7 @@ fn the_loss_is_judged_up_to_the_homes_last_contact_not_the_activation() {
         .unwrap();
     // Up to the home's last word, plus what it may still have written
     // under its last lease before its owner killed the app.
-    let tail = (crate::moves::writer_lease::LEASE - crate::moves::writer_lease::KILL_BUDGET)
-        .as_millis() as u64;
-    assert_eq!(facts.loss_bound_ms, 60_000 + tail);
+    assert_eq!(facts.loss_bound_ms, 60_000 + LEASE.as_millis() as u64);
     assert_eq!(facts.cut_age_ms, 300_000);
     assert!(!facts.over_window());
     // Without a last contact (a leader that never heard the home), the

@@ -593,8 +593,8 @@ starts in its place: on three nodes, losing one leaves it at 2 of 3 until
 the node comes back. That's the app as you declared it, not a shortfall.
 
 A volume app with a `[standby]` is judged by the leader's own failover
-rules. Its standby takes over when it holds a whole copy within the app's
-`max_loss`, the app doesn't say `failover = "manual"`, the standby isn't
+rules. Its standby takes over when it holds a whole copy whose failover
+can't lose more than the app's `max_loss`, the app doesn't say `failover = "manual"`, the standby isn't
 held back, the home isn't cordoned, draining, or held by an OS rollout or
 an upgrade, the standby is alive and can fence the app's writer, and the
 council keeps its majority to commit the failover. Then the line says when
@@ -609,8 +609,7 @@ dead first, and the leader fails over at most two apps at a time, so
 several apps of one node come back one pair after another. The app's own
 start comes on top. The copy's age is counted to now, as if the node died
 this moment, while the leader counts it to when it last heard from the
-node and allows `max_loss` plus a minute, so a copy right at that edge may
-go either way. If the council's voters aren't known, the line doesn't
+node, so a copy right at the edge of its window may go either way. If the council's voters aren't known, the line doesn't
 promise a failover and says so. Otherwise the replica waits for its node, and
 the line names every reason the standby doesn't take over, then the
 `relish volumes failover` that would start it by hand when there's a copy
@@ -816,7 +815,7 @@ means, the numbers that decide it and the line of code that does (see
 | `sidecar-crash-loop` | warning | An app runs, but a sidecar beside it is in backoff or restarting after 3 or more restarts |
 | `sidecar-down` | warning | An app runs, but a sidecar beside it is down short of a crash loop: `not-ready` (failing its own health check), or in backoff or restarting after fewer than 3 restarts |
 | `quota-blocked` | warning | A namespace quota keeps an app unplaced |
-| `standby-stale` | warning | An app's standby copy is older than its `max_loss` |
+| `standby-stale` | warning | An app's standby copy is late: too old for the app to fail over by itself within its `max_loss`, or soon to be |
 | `standby-lost` | warning | An app has `[standby]`, but no node holds its copy |
 | `standby-seeding-slow` | warning | An app's standby has been seeding its first copy for longer than its `max_loss` and an hour more |
 | `standby-new-volume` | warning | An app was started afresh on another node with a new volume, and its standby keeps the last copy of the old one |

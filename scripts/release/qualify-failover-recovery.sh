@@ -23,8 +23,11 @@
 #      Btrfs, and the quickstart's guests keep volumes on ext4;
 #   3. it applies `failover-ledger`: a ledger line a second on a managed
 #      volume (node_loss.py's ledger), on a labelled node, with a standby on
-#      the other and `max_loss = "2m"`, and waits until the standby is
-#      current;
+#      the other and `max_loss = "3m"`, the shortest an app may state, and
+#      waits until the standby is current; two of the scenarios whose fault
+#      makes a new leader during the wait run with "10m"
+#      (failover_recovery.py's WIDE_MAX_LOSS says why), and a third,
+#      leader-lost-waiting, shows what "3m" does then;
 #   4. runs each scenario (--only picks some) from wherever the last one
 #      left the app, so the home and the standby swap as it goes. Each waits
 #      for a current standby, reads the ledger's last line and every node's
@@ -63,7 +66,7 @@
 #   --only NAMES                run only these scenarios, in the catalogue's order
 #   --keep                      keep the cluster at the end
 #
-# About 40 minutes for all twelve. Exits 0 when every scenario passed, 1 when
+# About 55 minutes for all fourteen. Exits 0 when every scenario passed, 1 when
 # one failed and 2 on a usage error.
 set -euo pipefail
 
@@ -279,6 +282,43 @@ failovers_since() { # SINCE_MS: how many
     rel --output json move status >"$evidence/.moves.json" 2>/dev/null || { echo 0; return 0; }
     helper failovers "$evidence/.moves.json" "$1"
 }
+council_of() { # INDEX: that node's own view of the council, in .council-INDEX.json
+    curl -fsS --max-time 2 --cacert "$ca" -H @"$private/auth-header" \
+        --connect-to "${vm[$1]}:9117:127.0.0.1:$((api_port + $1 - 1))" \
+        "https://${vm[$1]}:9117/v1/cluster/council" >"$evidence/.council-$1.json" 2>/dev/null
+}
+term_now() { # the newest term any reachable node knows
+    local index term newest=0
+    for index in 1 2 3; do
+        [[ ${down[index]} == 0 ]] && council_of "$index" || continue
+        term=$(helper term "$evidence/.council-$index.json")
+        [[ $term -le $newest ]] || newest=$term
+    done
+    echo "$newest"
+}
+# Time the takeover after the leader NODE was lost at AT, in the background,
+# so what the scenario does next isn't held up: one line in .takeovers once a
+# node leads a later term than TERM. AT is before the loss, so the time is
+# never shorter than the real one.
+leader_lost() { # NODE AT TERM
+    (
+        deadline=$(($(now) + 90))
+        after=null
+        while [[ $(now) -lt $deadline ]]; do
+            for index in 1 2 3; do
+                [[ ${down[index]} == 0 ]] || continue
+                if council_of "$index" && helper leads-after "$evidence/.council-$index.json" "$3"; then
+                    after=$(python3 -c 'import sys, time; print(round(time.time() - float(sys.argv[1]), 1))' "$2")
+                    break 2
+                fi
+            done
+            sleep 0.3
+        done
+        printf '{"node": "%s", "at": %s, "after": %s}\n' "$1" "${2%.*}" "$after" >>"$evidence/.takeovers"
+    ) &
+    s_watchers+=("$!")
+}
+exact_now() { python3 -c 'import time; print(round(time.time(), 1))'; }
 json_field() { python3 -c 'import json, sys; d = json.loads(sys.argv[1]) or {}; print(d.get(sys.argv[2]) or "")' "$@"; }
 boot_of() { gsh "$1" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null; }
 bun_kill() { gsh "$1" 'kill -9 "$(systemctl show -p MainPID --value reliaburger.service)"'; }
@@ -525,6 +565,19 @@ standby_current() { [[ $(standby_field state) == current ]]; }
 wait_until 600 standby_current || die "app" "the standby never held a current copy: $(standby_json)"
 row "app" PASS "$app serves on $(serving | tr ' ' ',') with a current standby on $(standby_field node)"
 
+# Give the app the window its scenario needs. Changing max_loss restarts
+# nothing: only how often it's copied, and what the leader accepts.
+app_window=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import failover_recovery; print(failover_recovery.MAX_LOSS)' "$here")
+window_is() { [[ $(standby_field max_loss_secs) == $((${1%m} * 60)) ]]; }
+set_window() { # LOSS, in minutes, as "3m"
+    [[ $1 != "$app_window" ]] || return 0
+    sed -e "s/^max_loss = .*/max_loss = \"$1\"/" "$evidence/app.toml" >"$evidence/app-$1.toml"
+    rel apply -f "$evidence/app-$1.toml" >>"$evidence/apply.txt" 2>&1 || return 1
+    wait_until 60 window_is "$1" || return 1
+    app_window=$1
+    say "  max_loss is now $1"
+}
+
 # --- 3. the scenarios ----------------------------------------------------------
 # What a scenario fills in; begin_scenario resets it, record_scenario writes it.
 begin_scenario() {
@@ -545,9 +598,16 @@ begin_scenario() {
     s_move=null
     s_boots='{}'
     s_pre='{}'
+    s_withheld=null
+    s_watchers=()
+    : >"$evidence/.takeovers"
     s_home='' s_standby='' s_bystander='' s_leader=''
     avoid=0
     say "scenario $s_name"
+    if ! set_window "$(helper window "$s_name")"; then
+        s_error="couldn't give $app the window $(helper window "$s_name"): $(tail -n 1 "$evidence/apply.txt")"
+        return 1
+    fi
     if ! wait_until 600 standby_current; then
         s_error="no current standby to start from: $(standby_json)"
         return 1
@@ -568,10 +628,13 @@ begin_scenario() {
         s_boots=$(python3 -c 'import json, sys; b = json.loads(sys.argv[1]); b[sys.argv[2]] = sys.argv[3]; print(json.dumps(b))' \
             "$s_boots" "${vm[index]}" "$(boot_of "$index")")
     done
+    read_pre
+    say "  home $s_home, standby $s_standby, bystander $s_bystander, leader ${s_leader:-unknown}"
+}
+read_pre() { # the ledger's last line before the fault
     local tail
     tail=$(ledger_tail "$(index_of "$s_home")" || true)
     s_pre=$(python3 -c 'import json, sys; p = sys.argv[1].split(); print(json.dumps({"seq": int(p[0]), "t": int(p[1])} if len(p) == 2 else {}))' "$tail")
-    say "  home $s_home, standby $s_standby, bystander $s_bystander, leader ${s_leader:-unknown}"
 }
 fault() { # KIND NODE-NAME: note the fault, now
     s_fault_kind=$1
@@ -642,6 +705,7 @@ record_scenario() {
     home_index=$(index_of "$s_home" 2>/dev/null || echo 0)
     standby_index=$(index_of "$s_standby" 2>/dev/null || echo 0)
     avoid=0
+    [[ ${#s_watchers[@]} -eq 0 ]] || wait "${s_watchers[@]}" || true
     # Let the app settle on one node before reading what serves.
     sleep 10
     serving_end=$(writing_nodes)
@@ -663,6 +727,7 @@ record_scenario() {
         S_IN_FLIGHT=$s_in_flight S_RESUMED_AT=$s_resumed_at S_SERVING_AFTER=$s_serving_after \
         S_REJOINED_AFTER=$s_rejoined_after S_SERVING_END=$serving_end S_BOOTS=$s_boots S_MOVE=$s_move \
         S_FAILOVERS=$failovers S_LEDGER=$ledger_text S_COPIES=$copies S_STANDBY_COPIES=$standby_copies S_ERROR=$s_error \
+        S_TAKEOVERS=$(cat "$evidence/.takeovers") S_WITHHELD=$s_withheld \
         python3 - "$evidence/scenarios.jsonl" <<'PY'
 import json, os, sys
 e = os.environ
@@ -678,7 +743,8 @@ record = dict(scenario=e["S_NAME"], t=int(e["S_T"]), home=e["S_HOME"], standby=e
               serving_after=j("S_SERVING_AFTER"), rejoined_after=j("S_REJOINED_AFTER"),
               serving_end=e["S_SERVING_END"].split(), boots=j("S_BOOTS", {}), move=j("S_MOVE"),
               failovers=int(e["S_FAILOVERS"] or 0), ledger=e["S_LEDGER"], copies=j("S_COPIES", {}),
-              standby_copies=j("S_STANDBY_COPIES", {}))
+              standby_copies=j("S_STANDBY_COPIES", {}), withheld=j("S_WITHHELD"),
+              takeovers=[json.loads(line) for line in e["S_TAKEOVERS"].splitlines()])
 if e["S_ERROR"]:
     record["error"] = e["S_ERROR"]
 with open(sys.argv[1], "a") as handle:
@@ -702,15 +768,61 @@ summarise_scenario() {
 # Each scenario, named as failover_recovery.py names it (test_failover_recovery.py
 # checks the two lists match).
 lose_home() { # power the home off and note the cut
-    local index
+    local index term at led
     index=$(index_of "$s_home")
+    term=$(term_now)
+    led=$(leader || true)
+    at=$(exact_now)
     fault power-off "$s_home"
     power_off "$index"
     s_cut_at=$(now)
+    [[ $led != "$s_home" ]] || leader_lost "$s_home" "$at" "$term"
+}
+crash_leader() { # NAME: kill -9 the leader's Bun and time the next takeover
+    local term at
+    term=$(term_now)
+    at=$(exact_now)
+    fault bun-kill "$1"
+    bun_kill "$(index_of "$1")" || s_error="couldn't kill the leader's Bun"
+    leader_lost "$1" "$at" "$term"
+}
+# Crash whoever else leads until the home does: an election among three is
+# luck, and no command hands the lead over.
+make_home_lead() {
+    local current try
+    for try in $(seq 1 15); do
+        wait_until 60 leader || return 1
+        current=$(leader || true)
+        if [[ $current == "$s_home" ]]; then
+            say "  $s_home leads after $((try - 1)) elections"
+            return 0
+        fi
+        [[ -z $current ]] || bun_kill "$(index_of "$current")" || return 1
+        sleep 8
+    done
+    return 1
+}
+# Left by the last copy long enough that the sum can't fit once the wait is
+# added, and not about to be replaced.
+copy_has_aged() {
+    local age
+    age=$(standby_field copy_age_secs)
+    [[ -n $age && $age -ge 30 && $age -le 75 ]]
 }
 scenario_power_off() {
     lose_home
     wait_serving_elsewhere 360 || { s_error="$app wasn't serving elsewhere 360 s after the power-off"; }
+    finish_failover
+}
+scenario_home_leads() {
+    make_home_lead || { s_error="$s_home never led"; return; }
+    # The Buns crashed on the way are back, and the standby copies again.
+    sleep 30
+    wait_until 300 standby_current || { s_error="no current standby once $s_home led: $(standby_json)"; return; }
+    s_leader=$(leader || true)
+    read_pre
+    lose_home
+    wait_serving_elsewhere 360 || s_error="$app wasn't serving elsewhere 360 s after the power-off"
     finish_failover
 }
 scenario_standby_crash_waiting() {
@@ -737,10 +849,34 @@ scenario_leader_crash_waiting() {
     sleep 100
     current=$(leader || true)
     [[ -n $current ]] || { s_error="no leader 100 s after the power-off"; finish_failover; return; }
-    fault bun-kill "$current"
-    bun_kill "$(index_of "$current")" || s_error="couldn't kill the leader's Bun"
+    crash_leader "$current"
     wait_serving_elsewhere 480 || s_error="$app wasn't serving elsewhere 480 s after the power-off"
     finish_failover
+}
+scenario_leader_lost_waiting() {
+    local current home_index deadline
+    home_index=$(index_of "$s_home")
+    wait_until 180 copy_has_aged || { s_error="the copy never aged as it should: $(standby_json)"; return; }
+    lose_home
+    sleep 100
+    current=$(leader || true)
+    [[ -n $current ]] || { s_error="no leader 100 s after the power-off"; power_on "$home_index" || true; return; }
+    crash_leader "$current"
+    # Past when the new leader would have failed over: its takeover, the two
+    # minutes it waits, and the lease and its margin again to spare.
+    deadline=$(($(now) + 220))
+    while [[ $(now) -lt $deadline && $(failover_since "$s_since_ms") == null ]]; do sleep 5; done
+    rel --output json wtf >"$evidence/$s_name-wtf.json" 2>/dev/null || true
+    rel inspect "$app" >"$evidence/$s_name-inspect.txt" 2>/dev/null || true
+    s_withheld=$(python3 -c '
+import json, sys
+print(json.dumps(dict(watched_until=int(sys.argv[1]), wtf=json.loads(sys.argv[2]),
+                      inspect="".join(line for line in open(sys.argv[3]) if "Failover:" in line))))' \
+        "$(now)" "$(helper withheld "$evidence/$s_name-wtf.json")" "$evidence/$s_name-inspect.txt")
+    power_on "$home_index" || s_error="relish local start $home_index failed"
+    wait_serving_elsewhere 300 none || s_error="$app wasn't serving 300 s after its home came back"
+    s_boots=$(python3 -c 'import json, sys; b = json.loads(sys.argv[1]); b[sys.argv[2] + "+"] = sys.argv[3]; print(json.dumps(b))' \
+        "$s_boots" "$s_home" "$(boot_of "$home_index")")
 }
 scenario_leader_crash_committing() {
     local move current
@@ -749,8 +885,7 @@ scenario_leader_crash_committing() {
     move=$(wait_failover_record 300) || { s_error="no failover record 300 s after the power-off"; finish_failover; return; }
     # The leader that wrote it; if it changed since, whoever leads now.
     current=$(leader || echo "$current")
-    fault bun-kill "$current"
-    bun_kill "$(index_of "$current")" || s_error="couldn't kill the leader's Bun"
+    crash_leader "$current"
     s_phase=$(python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1]).get("phase")))' "$move")
     wait_serving_elsewhere 360 || s_error="$app wasn't serving elsewhere 360 s after the power-off"
     finish_failover

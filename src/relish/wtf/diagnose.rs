@@ -2673,9 +2673,9 @@ fn sustained_throttling(instances: &[&CpuThrottleObservation], now_minute: u64) 
 /// burst raises nothing and an episode clears within five minutes of
 /// ending. It's a warning at most. While a CPU autoscaler on the app is
 /// below its max, scaling is the answer, and it's an OK row that says so.
-/// #2114: each app's standby copy against the window it stated. A copy
-/// older than `max_loss` means a failover now would lose more than the app
-/// accepted; no standby at all means its node's death loses the volume.
+/// #2114: each app's standby copy against the window it stated. A late copy
+/// (#3385) is one the leader won't fail over onto by itself, or soon won't;
+/// no standby at all means its node's death loses the volume.
 fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
@@ -2791,14 +2791,35 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                 let age = standby
                     .copy_age_secs
                     .map_or_else(|| "?".to_string(), crate::standby::evidence::short_duration);
+                let shown = |ms: u64| crate::standby::evidence::short_duration(ms / 1000);
+                let usable = shown(crate::standby::spec::oldest_usable_copy_ms(
+                    standby.max_loss_secs.saturating_mul(1000),
+                ));
+                let lost = standby.copy_age_secs.map_or_else(
+                    || "?".to_string(),
+                    |secs| {
+                        shown(crate::standby::failover::loss_bound_ms(
+                            0,
+                            secs.saturating_mul(1000),
+                        ))
+                    },
+                );
+                let verdict = if standby.too_old() {
+                    format!("too old to fail over by itself (over {usable})")
+                } else {
+                    format!("and late: past {usable} it won't fail over by itself")
+                };
                 report.warnings.push(warn(
                     "standby-stale",
                     format!(
-                        "app {}/{}'s standby copy is {age} old, past its max_loss of {window}",
+                        "app {}/{}'s standby copy is {age} old, {verdict}, with a max_loss of \
+                         {window}",
                         app.app, app.namespace
                     ),
                     vec![format!(
-                        "if its node died now, the app would lose {age} of writes; {}",
+                        "if its node died now, the app would lose up to {lost} of writes (the \
+                         copy's age, and the minute a cut-off node may write on under its \
+                         lease); {}",
                         standby.describe()
                     )],
                     format!(
@@ -8554,9 +8575,9 @@ pub(super) mod tests {
         );
     }
 
-    /// #2114: a copy past its window is a warning that says how much a
-    /// failover would lose; no standby at all is one too; a current copy is
-    /// fine.
+    /// #2114, #3385: a late copy is a warning that says whether the app
+    /// still fails over by itself and how much that would lose; no standby
+    /// at all is one too; a current copy is fine.
     #[test]
     fn a_stale_or_lost_standby_is_a_warning_and_a_current_one_is_ok() {
         use crate::standby::StandbyState;
@@ -8570,6 +8591,33 @@ pub(super) mod tests {
             .expect("a standby-stale warning");
         assert!(stale.title.contains("7m old"), "{}", stale.title);
         assert!(stale.title.contains("max_loss of 5m"), "{}", stale.title);
+        assert!(
+            stale
+                .title
+                .contains("too old to fail over by itself (over 4m)"),
+            "{}",
+            stale.title
+        );
+        assert!(
+            stale.details[0].contains("up to 8m of writes"),
+            "{:?}",
+            stale.details
+        );
+
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(StandbyState::Stale, Some(200)));
+        }));
+        let late = report
+            .warnings
+            .iter()
+            .find(|finding| finding.id == "standby-stale")
+            .expect("a standby-stale warning");
+        assert!(
+            late.title
+                .contains("late: past 4m it won't fail over by itself"),
+            "{}",
+            late.title
+        );
 
         let report = diagnose(&db_with(|db| {
             db.standby = Some(standby(StandbyState::Lost, None));

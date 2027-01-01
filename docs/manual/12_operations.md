@@ -1336,9 +1336,11 @@ The leader leaves the failover to you, and says why in its log, in
 is down, in `relish wtf` (`failover-withheld`), when:
 
 - the app says `failover = "manual"`;
-- the copy was older than the app's `max_loss`, plus a minute, when the
-  home was last heard from: failing over would lose more than the app
-  accepted, and only you can say that's better than waiting;
+- the failover might lose more than the app's `max_loss`: the copy's age when
+  the home was last heard from, plus the minute the home may have gone on
+  writing under its lease, is over it. Only you can say that losing more is
+  better than waiting. The leader's line has the sum, and the council refuses
+  such a failover too, whatever the leader thought;
 - the standby is still seeding and the only whole copy is an earlier
   standby's, or the standby is held back (its volume was made again);
 - the home is cordoned, by `relish cordon`, a drain, an OS rollout or an
@@ -1347,6 +1349,29 @@ is down, in `relish wtf` (`failover-withheld`), when:
 - the council was just recovered from a backup or with `--force`: it can't
   know what leases the lost council granted, so it fails nothing over for
   the lease and its margin.
+
+A new leader can't know when the last one heard from the home, so it counts
+to its own takeover. When the home was the leader itself, that's seconds
+later, and `max_loss` has room for it. When the leader is lost *after* the
+home, while it waits out the two minutes, it can be two minutes later, and an
+app with a `max_loss` under about `8m` may then be left to you, although its
+copy was fresh
+([#3446](https://github.com/reliaburger/reliaburger/issues/3446)). If you
+want failovers to survive losing two nodes one after the other, give the app
+a longer window.
+
+All of this compares times from different nodes, so keep their clocks within
+about three seconds of each other, as NTP does. One node whose clock runs
+ahead can't make an old copy look fresh, even when it's the app's node and
+the leader: the standby reports a cut as taken no later than it first asked
+for it, by its own clock. What can still hide a loss is a new leader whose
+clock runs slow, an app's node and standby that both run fast, or a fast
+app's node whose standby forgot when it asked for that copy: its Bun
+restarted in the middle of it, or the copy finished just as the standby was
+briefly told of no such app. An
+automatic failover may then lose more than `max_loss`, by about as much as
+the clocks are out. `relish wtf` doesn't compare the nodes' clocks yet
+([#3445](https://github.com/reliaburger/reliaburger/issues/3445)).
 
 A leader that has just taken over hears each node's capability report
 afresh, within a few seconds. Until the standby's node has reported, the
@@ -1394,11 +1419,12 @@ $ relish timeline --app db
 ```
 
 What the failover lost is at most the writes between the cut and the home's
-last contact with the leader, both on the leader's clock, plus the 55
-seconds a home cut off then could still write under its last lease before
-its owner killed the app. The two minutes spent waiting for gossip to call
-the home dead aren't in it beyond that. That event is a warning, and
-critical when the bound was more than `max_loss`. Its details carry the same numbers (`lost_ms`,
+last contact with the leader, both on the leader's clock, plus the minute a
+home cut off then could still write under its last lease. The two minutes
+spent waiting for gossip to call the home dead aren't in it beyond that. An
+automatic failover's bound is never more than `max_loss`. That event is a
+warning, and critical when the bound was more than `max_loss`, which only a
+failover by hand can be. Its details carry the same numbers (`lost_ms`,
 `cut_age_ms`, `max_loss_ms`, `cut`), and `relish move status -o json` has
 them under `failover` (`loss_bound_ms`).
 
@@ -1483,22 +1509,24 @@ replica](#moving-a-replica-to-another-node)).
 **Breaking a failover on purpose.** Every release is checked by the
 `failover-recovery` profile, and you can run it yourself from a source
 checkout, on a Mac or on a Linux machine with `/dev/kvm`. It builds a
-throwaway three-node quickstart cluster of its own (it never touches
-yours), puts two nodes' volumes on Btrfs, runs a standby-protected app that
-writes a numbered line a second to its volume, and breaks its failover in
-twelve ways: the home losing power; Bun killed on the standby while the
-leader waits, and again the moment the failover commits; the leader's Bun
-killed just before it decides, and again just after; the new home's Bun
-killed once the app serves there; the old home's Bun killed while it
-becomes the standby again; the home back before two minutes, and back the
-moment the failover commits; the home cut off from both peers with its Bun
-running, and again with its Bun hung; and a home whose Bun freezes with a
-lease renewal in flight and wakes up after the failover. After each, it
-reads the app's own ledger in every copy on the two nodes that can run it
-and checks that no two writers' runs overlapped, that nothing reached a
-copy set aside after the failover was decided, that the loss was within
-`max_loss`, that the app ended up on exactly one node, and that the old home
-became the standby again.
+throwaway three-node quickstart cluster of its own (it never touches yours),
+puts two nodes' volumes on Btrfs, runs a standby-protected app that writes a
+numbered line a second to its volume, and breaks its failover in fourteen
+ways: the home losing power, and again while it's also the leader; Bun
+killed on the standby while the leader waits, and again the moment the
+failover commits; the leader's Bun killed just before it decides, with a
+window wide enough for that and again at the shortest, where the app must
+wait for a person, and once more just after it decides; the new home's Bun
+killed once the app serves there; the old home's Bun killed while it becomes
+the standby again; the home back before two minutes, and back the moment the
+failover commits; the home cut off from both peers with its Bun running, and
+again with its Bun hung; and a home whose Bun freezes with a lease renewal
+in flight and wakes up after the failover. After each, it reads the app's
+own ledger in every copy on the two nodes that can run it and checks that no
+two writers' runs overlapped, that nothing reached a copy set aside after
+the failover was decided, that the loss was within `max_loss`, that the app
+ended up on exactly one node, and that the old home became the standby
+again.
 
 ```sh
 scripts/release/qualify-failover-recovery.sh --record /tmp/failover-recovery.md \
@@ -1507,12 +1535,12 @@ scripts/release/qualify-failover-recovery.sh --record /tmp/zombies.md \
   --only zombie-partitioned,zombie-hung-bun
 ```
 
-All twelve take about 40 minutes, and the record says what each
-one proves and what it saw. These are real faults, a `kill -9`, a power
-cut, an nftables partition, a `SIGSTOP`, which is why it's a script with a
-shell on each VM and not part of `relish test --chaos`: the chaos suite
-works through Bun's API, under the cluster's own test policy, and its
-node-kill fault leaves Bun running.
+All fourteen take about 55 minutes, and the record says what each one
+proves, what it saw and how long each new leader took to take over. These
+are real faults, a `kill -9`, a power cut, an nftables partition, a
+`SIGSTOP`, which is why it's a script with a shell on each VM and not part
+of `relish test --chaos`: the chaos suite works through Bun's API, under the
+cluster's own test policy, and its node-kill fault leaves Bun running.
 
 ## Sizing a node's disk
 

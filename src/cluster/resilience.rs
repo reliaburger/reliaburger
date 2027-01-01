@@ -529,8 +529,9 @@ pub enum DataOutcome {
         /// How old the copy is now, on the leader's clock, in seconds: what
         /// starting from it would lose, were the node to die now. The
         /// leader itself counts the age to when it last heard from the
-        /// home, and allows `max_loss` plus [`failover::FRESHNESS_SLACK`],
-        /// so a copy near that edge can be judged either way by the two.
+        /// home, so a copy near the edge of its window
+        /// ([`failover::within_window`]) can be judged either way by the
+        /// two.
         copy_age_secs: u64,
     },
 }

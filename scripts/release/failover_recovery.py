@@ -16,6 +16,11 @@ while the app writes, waits for it to settle, and writes one JSON line:
    before it), "fault" ({"kind", "node", "at", and what the scenario saw:
    "phase" (the failover record's phase, or the standby's state, when the
    fault landed), "in_flight" and "resumed_at" for a frozen Bun}),
+   "takeovers" ([{"node", "at", "after"}]: each leader the scenario lost,
+   when, and the seconds until a node led a later term, None when none was
+   seen to), "withheld" (where the app is left to a person: {"watched_until",
+   "wtf": the failover-withheld finding's details, "inspect": what `relish
+   inspect` says}),
    "serving_after" (seconds from cut_at until the app served on a node
    other than the home, or on the home again where nothing fails over),
    "rejoined_after" (seconds from when the old home was back until it was
@@ -40,6 +45,7 @@ for. Run as a script it judges a scenarios.jsonl
 node printed (`copies`).
 """
 import json
+import re
 import sys
 
 import node_loss
@@ -53,6 +59,18 @@ APP = "failover-ledger"
 LEASE = 60
 SILENCE = 80
 FAILOVER_AFTER = 120
+# What the shortest window allows a new leader to take over in
+# (src/standby/spec.rs).
+LEADER_TAKEOVER = 10
+
+# The app's window: the shortest an app may state (src/standby/spec.rs's
+# MIN_MAX_LOSS). A scenario whose fault makes a new leader while the old one
+# waits needs a wider one (`max_loss`): the new leader can't know when the
+# old one last heard the home, so it counts what may be lost to its own
+# takeover, minutes after the home died, and at the shortest window it
+# leaves that failover to a person (#3385).
+MAX_LOSS = "3m"
+WIDE_MAX_LOSS = "10m"
 
 FAULTS = ("power-off", "bun-kill", "power-on", "partition", "freeze")
 
@@ -64,7 +82,11 @@ SCENARIOS = [
          proves="The baseline: the home loses power, the leader fails the app over to its standby once gossip "
                 "has called the home dead for failover_after and the lease and its margin have passed, the "
                 "app serves from the standby within its window, and the old home comes back as the standby."),
+    dict(name="home-leads", fault="power-off", target="home", phase="home-led", fails_over=True,
+         proves="The home loses power while it's also the leader, at the shortest window: the next leader "
+                "counts what may be lost to its own takeover, and the app still fails over by itself."),
     dict(name="standby-crash-waiting", fault="bun-kill", target="standby", phase="waiting", fails_over=True,
+         max_loss=WIDE_MAX_LOSS,
          proves="The standby's Bun crashes while the leader is still waiting out the home's silence. Its "
                 "copy and its record survive the restart, and the failover still happens, once."),
     dict(name="standby-crash-activating", fault="bun-kill", target="standby", phase="open", fails_over=True,
@@ -72,9 +94,16 @@ SCENARIOS = [
                 "live volume and starts the app. The restarted Bun finishes the activation from its receipt, "
                 "never on an empty volume, and the app starts once."),
     dict(name="leader-crash-waiting", fault="bun-kill", target="leader", phase="waiting", fails_over=True,
+         max_loss=WIDE_MAX_LOSS,
          proves="A leader change mid-failover: the leader's Bun crashes just before it would decide. The next "
                 "leader trusts no silence it didn't see: it counts failover_after again from its own "
                 "takeover (spike F1's m4), then fails over once."),
+    dict(name="leader-lost-waiting", fault="bun-kill", target="leader", phase="waiting", fails_over=False,
+         withheld=True,
+         proves="The same leader change at the shortest window, where it can't fit: the next leader can't know "
+                "when the home went quiet, so the loss it must allow for is past max_loss. It leaves the app "
+                "to a person, `relish wtf` and `relish inspect` say why with the sum, and the app runs again "
+                "on its home once that's back."),
     dict(name="leader-crash-committing", fault="bun-kill", target="leader", phase="open", fails_over=True,
          proves="The leader's Bun crashes the moment its failover entry is committed, before it learns the "
                 "outcome. The next leader reads the entry, writes no second one, and the app serves from "
@@ -171,6 +200,10 @@ def phase_problem(scenario, record):
     if rule is None:
         return None
     seen = fault.get("phase")
+    if rule == "home-led":
+        if record.get("leader") != record.get("home"):
+            return f"the fault missed its phase: {record.get('leader') or 'nobody'} led, not the home"
+        return None
     if rule == "waiting":
         at = fault.get("at")
         if not isinstance(at, int):
@@ -208,6 +241,24 @@ def serve_bound(scenario, record):
     return bound
 
 
+def withheld_problems(record):
+    """What's wrong with how an app was left to a person: not watched for as
+    long as the new leader waits, or no notice with the sum."""
+    found = []
+    withheld = record.get("withheld") or {}
+    fault = record.get("fault") or {}
+    watched = int(withheld.get("watched_until") or 0) - int(fault.get("at") or 0)
+    if watched < FAILOVER_AFTER + SILENCE:
+        found.append(f"the new leader was watched for {max(watched, 0)} s, under the {FAILOVER_AFTER + SILENCE} s "
+                     f"that show it would have failed over by now")
+    for where, text in (("wtf", " ".join(withheld.get("wtf") or []) if isinstance(withheld.get("wtf"), list)
+                         else str(withheld.get("wtf") or "")), ("inspect", str(withheld.get("inspect") or ""))):
+        if not re.search(rf"up to [0-9][0-9smhd ]* of writes, past its max_loss of {MAX_LOSS}", text):
+            found.append(f"`relish {where}` didn't say the failover may lose more than its max_loss of {MAX_LOSS}, "
+                         f"with the sum: {text.strip() or 'nothing'}")
+    return found
+
+
 def problems(record):
     """Everything wrong with one scenario, as sentences."""
     name = record.get("scenario")
@@ -223,7 +274,9 @@ def problems(record):
                      f"not one")
     failovers = int(record.get("failovers") or 0)
     if not scenario["fails_over"]:
-        if failovers:
+        if failovers and scenario.get("withheld"):
+            found.append("the leader failed it over by itself, though that may lose more than its max_loss")
+        elif failovers:
             found.append(f"the leader failed over a home that was back before failover_after ({failovers} "
                          f"failover{'s' if failovers != 1 else ''})")
         summary = node_loss.parse_summary(record.get("ledger"))
@@ -231,6 +284,8 @@ def problems(record):
             found.append("the serving copy's ledger couldn't be read")
         else:
             found += node_loss.ledger_problems(summary)
+        if scenario.get("withheld"):
+            found += withheld_problems(record)
         problem = phase_problem(scenario, record)
         return found + ([problem] if problem else [])
     if failovers != 1:
@@ -275,9 +330,34 @@ def problems(record):
     return found
 
 
+def takeover_notes(record):
+    """How long each takeover took, and, where the new leader then failed the
+    app over, until when it counted what may be lost: the record's bound is
+    the cut to that moment, and the lease."""
+    found = []
+    decided = decided_at(record)
+    move = record.get("move") if isinstance(record.get("move"), dict) else {}
+    facts = move.get("failover") or {}
+    bound, taken = facts.get("loss_bound_ms"), (facts.get("cut") or {}).get("taken_at_unix_ms")
+    takeovers = record.get("takeovers") or []
+    for index, takeover in enumerate(takeovers):
+        after = takeover.get("after")
+        if after is None:
+            found.append(f"no new leader seen after {takeover.get('node')} was lost")
+            continue
+        line = f"a new leader {after:.1f} s after {takeover.get('node')} was lost"
+        if (index == len(takeovers) - 1 and bound and taken and decided is not None
+                and takeover["at"] < decided):
+            line += f" (it counted what may be lost to {round((taken + bound) / 1000) - LEASE - takeover['at']} s after)"
+        if after > LEADER_TAKEOVER:
+            line += f", longer than the {LEADER_TAKEOVER} s the shortest window allows"
+        found.append(line)
+    return found
+
+
 def notes(record):
     """What a reader of the record should know that isn't a failure."""
-    found = []
+    found = takeover_notes(record)
     fault = record.get("fault") or {}
     if record.get("scenario") == "late-grant" and fault.get("in_flight") is True:
         found.append("a request to the leader was in flight when Bun froze (`ss` can't tell a renewal from "
@@ -287,8 +367,7 @@ def notes(record):
                      "on the old home, but no late grant reached it")
     move = record.get("move")
     if isinstance(move, dict) and failover_module().over_window(move):
-        found.append("the failover record calls its cut older than max_loss (it counts the minutes the home "
-                     "lay dead); the ledger judges the loss")
+        found.append("the failover's record says it may have lost more than max_loss")
     return found
 
 
@@ -312,6 +391,16 @@ def leader_of(nodes):
     """The leader's name in `relish nodes -o json`, or None."""
     names = [node.get("node_id") for node in nodes if isinstance(node, dict) and node.get("is_leader")]
     return names[0] if len(names) == 1 else None
+
+
+def withheld_details(report):
+    """The details of `relish wtf -o json`'s failover-withheld finding about
+    the app."""
+    for finding in (report.get("warnings") or []) if isinstance(report, dict) else ():
+        if (isinstance(finding, dict) and finding.get("id") == "failover-withheld"
+                and APP in str(finding.get("title"))):
+            return finding.get("details") or []
+    return []
 
 
 def failovers_since(moves, since_ms):
@@ -352,6 +441,15 @@ def main(arguments):
     if command == "standby" and len(arguments) == 2:
         print(json.dumps(node_loss.standby_evidence(read_json(arguments[1], []), app=APP)))
         return 0
+    if command == "term" and len(arguments) == 2:
+        print(int(read_json(arguments[1], {}).get("term") or 0))
+        return 0
+    if command == "leads-after" and len(arguments) == 3 and arguments[2].isdigit():
+        council = read_json(arguments[1], {})
+        return 0 if council.get("role") == "leader" and int(council.get("term") or 0) > int(arguments[2]) else 1
+    if command == "withheld" and len(arguments) == 2:
+        print(json.dumps(withheld_details(read_json(arguments[1], {}))))
+        return 0
     if command == "serving" and len(arguments) >= 2:
         print(" ".join(serving_nodes(read_json(arguments[1], []), exclude=arguments[2:])))
         return 0
@@ -362,6 +460,9 @@ def main(arguments):
     if command == "scenarios":
         for scenario in SCENARIOS:
             print(scenario["name"])
+        return 0
+    if command == "window" and len(arguments) == 2 and arguments[1] in BY_NAME:
+        print(BY_NAME[arguments[1]].get("max_loss", MAX_LOSS))
         return 0
     if command == "proves" and len(arguments) == 2 and arguments[1] in BY_NAME:
         print(BY_NAME[arguments[1]]["proves"])
@@ -380,8 +481,8 @@ def main(arguments):
         for verdict in verdicts:
             print(json.dumps(verdict, sort_keys=True))
         return 1 if not verdicts or any(verdict["verdict"] == "FAIL" for verdict in verdicts) else 0
-    print("usage: failover_recovery.py scenarios | proves NAME | copies (sections on stdin) | judge FILE | "
-          "leader NODES.json | standby APPS.json | serving INSTANCES.json [EXCLUDE...] | "
+    print("usage: failover_recovery.py scenarios | proves NAME | window NAME | copies (sections on stdin) | judge FILE | "
+          "leader NODES.json | term COUNCIL.json | leads-after COUNCIL.json TERM | withheld WTF.json | standby APPS.json | serving INSTANCES.json [EXCLUDE...] | "
           "failover|failovers MOVES.json SINCE_MS",
           file=sys.stderr)
     return 2
