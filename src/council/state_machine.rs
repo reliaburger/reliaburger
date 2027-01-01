@@ -12004,11 +12004,6 @@ mod tests {
         assert!(inner.state.drains.contains_key("n2"));
     }
 
-    /// #3227: the scheduler records that an app is short a pass or two
-    /// after the drain starts, so a first forced drain finds no replica
-    /// waiting and stops none. Run again once the replica waits, it stops
-    /// it and keeps the stops already recorded; run a third time before
-    /// the scheduler's next pass, it adds nothing.
     /// Review of #3227: the council settles forced stops after every entry
     /// it applies, so a scale-down retires a stopped replica in the state
     /// itself, whichever request changed the count.
@@ -12058,6 +12053,11 @@ mod tests {
         );
     }
 
+    /// #3227: the scheduler records that an app is short a pass or two
+    /// after the drain starts, so a first forced drain finds no replica
+    /// waiting and stops none. Run again once the replica waits, it stops
+    /// it and keeps the stops already recorded; run a third time before
+    /// the scheduler's next pass, it adds nothing.
     #[test]
     fn a_forced_drain_run_again_stops_the_replica_found_waiting() {
         use crate::cluster::drain::Blocker;
