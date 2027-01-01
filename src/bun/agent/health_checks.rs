@@ -144,7 +144,7 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
         last_failure: None,
     };
     if let Some(ops) = notes {
-        ops.note_rollout_check(id, &check).await;
+        ops.note_rollout_check(id, &check);
     }
     // At least one probe runs even if `initial_delay` consumed the deadline,
     // so a tight `health_timeout` degrades to a single-shot check rather than
@@ -184,7 +184,7 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
         let probed_at = std::time::Instant::now();
         check.record(failure, probed_at);
         if let Some(ops) = notes {
-            ops.note_rollout_check(id, &check).await;
+            ops.note_rollout_check(id, &check);
         }
         let Some(why) = &check.last_failure else {
             consecutive += 1;
@@ -884,5 +884,32 @@ mod tests {
         };
         let answer = wait_instance_healthy(&grill, &id, &spec, None, gate, None);
         assert_eq!(answer.await, Ok(()));
+    }
+
+    /// #3375: the gate's notes to the agent loop are only for the status. A
+    /// loop that has stopped taking them doesn't hold the gate past its wait.
+    #[tokio::test]
+    async fn a_stalled_agent_loop_doesnt_hold_the_health_gate() {
+        let grill = MockGrill::new();
+        let id = InstanceId("default__web-0".into());
+        let port = crate::refused_address::refused_address().port();
+        let spec: AppSpec = toml::from_str(&format!(
+            "image = \"web:1\"\nport = {port}\n[health]\npath = \"/\""
+        ))
+        .unwrap();
+        // Room for one note, and nobody reading.
+        let (tx, _unread) = tokio::sync::mpsc::channel(1);
+        let ops = DeployOps { tx };
+        let gate = HealthGate {
+            wait: std::time::Duration::from_secs(1),
+            max_failed_probes: None,
+        };
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            wait_instance_healthy(&grill, &id, &spec, None, gate, Some(&ops)),
+        )
+        .await
+        .expect("the gate waited for the agent loop");
+        assert!(answer.unwrap_err().contains("refused"));
     }
 }

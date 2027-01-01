@@ -583,7 +583,7 @@ Ship a version with a wrong health path and the gate works: the old version serv
 
 The node had known the answer since the first probe, half a second in. It just hadn't told anyone (#3375). The instance's status carries an `InstanceHealth`, built from the counters the steady-state checks keep, and those checks don't run on a replacement: the deploy worker probes it privately, so the counters are empty and the status says "starting" and nothing else. The gate we built above is the reason the caller couldn't see.
 
-So the gate now tells the agent loop what it sees. `wait_instance_healthy` keeps a small `RolloutCheck` (when the wait began, its limit, the failed probes in a row and why the last one failed) and sends a copy after each probe, as one more `DeployOp`. The loop stores it on the instance and the status shows it as an `InstanceHealth` in the `starting` phase:
+So the gate now tells the agent loop what it sees. `wait_instance_healthy` keeps a small `RolloutCheck` (when the wait began, its limit, the failed probes in a row and why the last one failed) and sends a copy after each probe, as one more `DeployOp`. It sends with `try_send`, which gives up at once if the channel is full. Every other `DeployOp` waits for its turn, but a deploy's `health_timeout` mustn't stretch because the loop is busy, and a dropped note costs nothing: the next probe sends another. The loop stores it on the instance and the status shows it as an `InstanceHealth` in the `starting` phase:
 
 ```rust
 health: match (&instance.rollout_check, &instance.health_config) {
