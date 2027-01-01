@@ -161,7 +161,9 @@ that can't unseal the cluster's GitOps credentials (no master key) gets a
 `gitops-config-unreadable` warning, since as leader it couldn't sync. With none
 of these, the `gitops` OK row says so. A token scoped to some apps or
 namespaces isn't shown the cluster's GitOps configuration or the sync's
-warnings, so with one there's no `gitops` row at all. See
+warnings, so with one the `gitops` row is UNKNOWN: "GitOps needs an unscoped
+token". (If the node that answers hasn't compared its own `[gitops]` with
+the cluster's yet, there's no row, as on a cluster without GitOps.) See
 [GitOps](12_operations.md#gitops).
 
 When the cluster declares failover addresses, `wtf` asks the leader who holds
@@ -192,8 +194,10 @@ through a certificate's life, so a certificate a third of its remaining life
 past that point is an `acme-renewal-overdue` warning, and one with seven days
 or less left is a critical `acme-expiring`. `relish acme` shows each
 host's dates and last failure. A token scoped to some apps or namespaces
-reads only its own apps' hosts and nothing about the account, so with one
-`acme-no-account` is never raised: run `wtf` with an unscoped token when a
+reads only its own apps' hosts and nothing about the account. With one, a
+host's own failure and dates are still judged, `acme-no-account` is never
+raised, and in place of the OK row the `acme` row is UNKNOWN: "the ACME
+account needs an unscoped token". Run `wtf` with an unscoped token when a
 first certificate doesn't arrive. See [Ingress](03_networking.md#ingress).
 
 `wtf` asks every node what its council backup loop is doing. A node with

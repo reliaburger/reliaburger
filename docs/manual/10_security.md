@@ -272,13 +272,22 @@ share:
   unscoped tokens: they come from one repository that holds every tenant's
   files. The dashboard's GitOps page shows it the phase, the coordinator
   and the failure count, and `relish status` says its GitOps section needs
-  an unscoped token.
+  an unscoped token. `relish gitops status` without `-o json` prints "GitOps
+  is on; its configuration is not visible to a scoped token", and `relish
+  wtf` gives `gitops` an UNKNOWN row. Both tell from the answering node
+  having compared its own `[gitops]` with the cluster's; on a node that
+  hasn't yet, a scoped token reads "GitOps is off for this cluster" and gets
+  no `gitops` row.
 
 - `relish acme -o json` gives it the hosts its own apps route with `tls =
   "acme"`, each with its certificate dates and last failure. The account
   (its contact email and URL, and why it can't be created), the CA's
   rate-limit pause and hosts no app routes any more are for unscoped
-  tokens, so `relish wtf` can't raise `acme-no-account` for it.
+  tokens. `relish acme` prints "settings:   not visible to a scoped token"
+  above its hosts, and `relish wtf` judges those hosts and gives `acme` an
+  UNKNOWN row in place of its OK, since it can't see whether the account is
+  well. A scoped token whose apps have no `acme` route reads "ACME is not
+  set up", whether or not the cluster has set it up.
 
 `create` prints the plaintext token once, on stdout, and the cluster keeps
 only a hash, so `TOKEN="$(relish token create ...)"` captures it. Its expiry

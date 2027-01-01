@@ -273,7 +273,7 @@ pub async fn collect_with_latency(
     let gitops = collect_gitops(&endpoints, collected_at).await;
     let acme = if cluster_enabled {
         match bounded("acme status", client.acme_status()).await {
-            Ok(status) => Evidence::available(collected_at, status),
+            Ok(status) => acme_evidence(status, collected_at),
             Err(reason) => Evidence::Unavailable { reason },
         }
     } else {
@@ -1654,6 +1654,43 @@ fn collect_registry(
     builder.finish(observed_at)
 }
 
+/// The `gitops` row's reason when the answer was trimmed for a token scoped
+/// to some apps or namespaces.
+pub(crate) const GITOPS_NEEDS_UNSCOPED: &str = "GitOps needs an unscoped token";
+
+/// Whether `status` leaves out a cluster configuration the answering node
+/// knows of: it compared its own `[gitops]` with one. That's the answer a
+/// token scoped to some apps or namespaces gets.
+pub(crate) fn gitops_hidden(status: &crate::lettuce::types::GitOpsStatus) -> bool {
+    use crate::lettuce::types::LocalConfigCheck;
+    status.config.is_none()
+        && matches!(
+            status.local,
+            LocalConfigCheck::NoLocalConfig
+                | LocalConfigCheck::Matches
+                | LocalConfigCheck::Differs { .. }
+                | LocalConfigCheck::Unreadable { .. }
+        )
+}
+
+/// The ACME evidence in `status`. Hosts with no settings is the answer a
+/// token scoped to some apps or namespaces gets: its own hosts, without the
+/// account. The hosts are still judged, and the check can't say the
+/// account is well.
+pub(crate) fn acme_evidence(
+    status: crate::wrapper::acme::status::AcmeStatus,
+    observed_at: u64,
+) -> Evidence<crate::wrapper::acme::status::AcmeStatus> {
+    if status.settings.is_none() && !status.hosts.is_empty() {
+        return Evidence::Degraded {
+            observed_at,
+            value: status,
+            reason: "the ACME account needs an unscoped token".to_string(),
+        };
+    }
+    Evidence::available(observed_at, status)
+}
+
 /// Ask every node how the cluster's GitOps looks from there (#693).
 ///
 /// The sync warnings live in Raft, so any node's answer carries them. Each
@@ -1673,6 +1710,7 @@ async fn collect_gitops(
     .await;
     let mut value = GitOpsObservation::default();
     let mut answered = false;
+    let mut hidden = false;
     let mut missing = Vec::new();
     for (node_id, status) in answers {
         let status = match status {
@@ -1690,6 +1728,7 @@ async fn collect_gitops(
                 .unwrap_or_default();
         }
         answered = true;
+        hidden |= gitops_hidden(&status);
         value.configured |= status.config.is_some();
         match status.local {
             crate::lettuce::types::LocalConfigCheck::Differs { fields } => {
@@ -1708,6 +1747,13 @@ async fn collect_gitops(
     if !answered {
         return Evidence::Unavailable {
             reason: missing.join("; "),
+        };
+    }
+    // No node sent the configuration and one of them knows there is one:
+    // the token is scoped, and the warnings weren't sent either.
+    if hidden && !value.configured {
+        return Evidence::Unavailable {
+            reason: GITOPS_NEEDS_UNSCOPED.to_string(),
         };
     }
     if missing.is_empty() {
@@ -1907,6 +1953,73 @@ fn sidecar_trouble(sidecar: &crate::bun::agent::SidecarStatus) -> Option<Sidecar
 
 #[cfg(test)]
 mod tests {
+    /// An answer with its settings means the whole ACME state was read; so
+    /// does one with no hosts, which a cluster without ACME gives. Hosts
+    /// without settings is what a scoped token gets.
+    #[test]
+    fn an_acme_answer_without_settings_but_with_hosts_is_degraded() {
+        use crate::wrapper::acme::status::{AcmeHostReport, AcmeSettingsView, AcmeStatus};
+        let host = AcmeHostReport {
+            host: "shop.example.com".to_string(),
+            routed: true,
+            certificate: None,
+            failing: None,
+        };
+        let whole = AcmeStatus {
+            settings: Some(AcmeSettingsView {
+                directory: "https://ca.example/dir".to_string(),
+                contact: "ops@example.com".to_string(),
+                extra_roots: false,
+            }),
+            hosts: vec![host.clone()],
+            ..AcmeStatus::default()
+        };
+        assert_eq!(super::acme_evidence(whole, 1).unknown_reason(), None);
+        assert_eq!(
+            super::acme_evidence(AcmeStatus::default(), 1).unknown_reason(),
+            None
+        );
+        let trimmed = AcmeStatus {
+            hosts: vec![host],
+            ..AcmeStatus::default()
+        };
+        assert_eq!(
+            super::acme_evidence(trimmed, 1).unknown_reason(),
+            Some("the ACME account needs an unscoped token")
+        );
+    }
+
+    /// A node that compared its own `[gitops]` with the cluster's knows
+    /// there is a cluster configuration. An answer from it without one was
+    /// trimmed for a scoped token.
+    #[test]
+    fn a_gitops_answer_is_hidden_when_the_node_saw_a_configuration_it_doesnt_send() {
+        use crate::lettuce::types::{GitOpsConfig, GitOpsStatus, LocalConfigCheck};
+        let answer = |config: bool, local: LocalConfigCheck| GitOpsStatus {
+            config: config
+                .then(|| toml::from_str::<GitOpsConfig>("repo = \"https://git/x.git\"").unwrap()),
+            local,
+            ..GitOpsStatus::default()
+        };
+        for local in [
+            LocalConfigCheck::NoLocalConfig,
+            LocalConfigCheck::Matches,
+            LocalConfigCheck::Differs { fields: Vec::new() },
+            LocalConfigCheck::Unreadable {
+                reason: String::new(),
+            },
+        ] {
+            assert!(
+                super::gitops_hidden(&answer(false, local.clone())),
+                "{local:?}"
+            );
+            assert!(!super::gitops_hidden(&answer(true, local)));
+        }
+        for local in [LocalConfigCheck::NoClusterConfig, LocalConfigCheck::Unknown] {
+            assert!(!super::gitops_hidden(&answer(false, local)));
+        }
+    }
+
     /// #1315: every sidecar `relish status` counts as down beside a running
     /// instance is named by `wtf`: a crash loop from three restarts, the
     /// rest as down. Running, starting and stopped ones aren't trouble.

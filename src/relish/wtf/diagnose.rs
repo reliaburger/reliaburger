@@ -3727,7 +3727,10 @@ fn check_acme(inputs: &WtfInputs, report: &mut WtfReport) {
             });
         }
     }
-    if routed > 0 && !found {
+    // Without the account (a scoped token's answer) the hosts' own
+    // failures are still found above, and the UNKNOWN row stands in for
+    // the OK: a first order that's "still running" may have no account.
+    if routed > 0 && !found && inputs.cluster.acme.unknown_reason().is_none() {
         report.ok.push(WtfOk {
             id: "acme".to_string(),
             description: "every tls = \"acme\" host has a current certificate, or its first \
@@ -7747,6 +7750,78 @@ pub(super) mod tests {
             [("acme-no-account".to_string(), "acme.account".to_string())]
         );
         assert!(!report.ok.iter().any(|ok| ok.id == "acme"));
+    }
+
+    /// A token scoped to some apps is answered without the ACME account
+    /// or the GitOps configuration. Those two checks then can't vouch for
+    /// the cluster: each gets an UNKNOWN row that says why, and the `acme`
+    /// check gives no OK while the account may be failing. A host's own
+    /// failure is still found.
+    #[test]
+    fn checks_a_scoped_token_cant_see_whole_are_unknown_not_ok() {
+        use crate::wrapper::acme::state::AcmeHostStatus;
+        use crate::wrapper::acme::status::{AcmeHostReport, AcmeStatus};
+        let host = |name: &str, failing: Option<AcmeHostStatus>| AcmeHostReport {
+            host: name.to_string(),
+            routed: true,
+            certificate: None,
+            failing,
+        };
+        let trimmed = |hosts: Vec<AcmeHostReport>| {
+            crate::relish::wtf::collect::acme_evidence(
+                AcmeStatus {
+                    hosts,
+                    ..AcmeStatus::default()
+                },
+                10,
+            )
+        };
+        let mut inputs = healthy_inputs();
+        inputs.cluster.acme = trimmed(vec![host("shop.example.com", None)]);
+        inputs.cluster.gitops = Evidence::Unavailable {
+            reason: crate::relish::wtf::collect::GITOPS_NEEDS_UNSCOPED.to_string(),
+        };
+        let report = diagnose(&inputs);
+        let unknown: Vec<(&str, &str)> = report
+            .unknown
+            .iter()
+            .filter(|row| row.source == "acme" || row.source == "gitops")
+            .map(|row| (row.source.as_str(), row.reason.as_str()))
+            .collect();
+        assert_eq!(
+            unknown,
+            [
+                ("acme", "the ACME account needs an unscoped token"),
+                ("gitops", "GitOps needs an unscoped token"),
+            ]
+        );
+        assert!(
+            !report
+                .ok
+                .iter()
+                .any(|ok| ok.id == "acme" || ok.id == "gitops"),
+            "{:?}",
+            report.ok
+        );
+
+        inputs.cluster.acme = trimmed(vec![host(
+            "shop.example.com",
+            Some(AcmeHostStatus {
+                failures: 2,
+                last_error: "connection refused".to_string(),
+                last_failure_unix: 5,
+                next_attempt_unix: 65,
+            }),
+        )]);
+        let report = diagnose(&inputs);
+        assert!(
+            report
+                .critical
+                .iter()
+                .any(|finding| finding.id == "acme-no-certificate"),
+            "{:?}",
+            report.critical
+        );
     }
 
     #[test]
