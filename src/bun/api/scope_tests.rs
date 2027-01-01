@@ -1,12 +1,14 @@
-//! What a scoped token reads from the cluster-wide status routes, starting
-//! with `GET /v1/moves`.
+//! What a scoped token reads from the cluster-wide status routes: `GET
+//! /v1/moves` and `/v1/diagnostics`.
 //!
 //! Each route is read by three callers, with entries inside and outside
 //! their scope seeded: an unscoped reader, whose answer is the whole one; a
 //! reader scoped to namespace `team-a`; and a workload's own identity,
 //! read-only and scoped to `web` in `team-a`.
 
-use super::tests::seeded_council;
+use std::collections::BTreeSet;
+
+use super::tests::{LabelledSample, seeded_council, test_setup_with_labelled_metrics};
 use super::*;
 use crate::council::types::RaftRequest;
 use crate::meat::types::{AppId, NodeId, Placement, Resources, SchedulingDecision};
@@ -300,4 +302,130 @@ async fn a_scoped_token_lists_only_its_own_apps_moves() {
     assert_eq!(moved(&own), ["team-a/web"]);
 
     council.raft().shutdown().await.unwrap();
+}
+
+const TEAM_A: &[(&str, &str)] = &[("namespace", "team-a")];
+const TEAM_B: &[(&str, &str)] = &[("namespace", "team-b")];
+const TEAM_A_FAST: &[(&str, &str)] = &[("namespace", "team-a"), ("le", "0.1")];
+const TEAM_A_ALL: &[(&str, &str)] = &[("namespace", "team-a"), ("le", "+Inf")];
+const TEAM_B_FAST: &[(&str, &str)] = &[("namespace", "team-b"), ("le", "0.1")];
+const TEAM_B_ALL: &[(&str, &str)] = &[("namespace", "team-b"), ("le", "+Inf")];
+
+/// One instance's stored samples, a minute apart: a latency histogram's
+/// two buckets and its CPU throttling counters. `app` is the `app` label,
+/// `namespace/name`.
+fn instance_samples(
+    app: &'static str,
+    instance: &'static str,
+    now: u64,
+) -> Vec<LabelledSample<'static>> {
+    let (plain, fast, all) = if app.starts_with("team-a/") {
+        (TEAM_A, TEAM_A_FAST, TEAM_A_ALL)
+    } else {
+        (TEAM_B, TEAM_B_FAST, TEAM_B_ALL)
+    };
+    let mut samples = Vec::new();
+    for labels in [fast, all] {
+        for (at, value) in [(now - 70, 10.0), (now - 10, 20.0)] {
+            samples.push((
+                "http_request_duration_seconds_bucket",
+                app,
+                instance,
+                labels,
+                at,
+                value,
+            ));
+        }
+    }
+    for (name, at, value) in [
+        ("process_cpu_periods_total", now - 70, 1000.0),
+        ("process_cpu_periods_total", now - 10, 1600.0),
+        ("process_cpu_throttled_periods_total", now - 70, 100.0),
+        ("process_cpu_throttled_periods_total", now - 10, 700.0),
+    ] {
+        samples.push((name, app, instance, plain, at, value));
+    }
+    samples
+}
+
+/// `namespace/app` of each entry, sorted, each once.
+fn named<'a>(entries: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let names: BTreeSet<String> = entries
+        .map(|(namespace, app)| format!("{namespace}/{app}"))
+        .collect();
+    names.into_iter().collect()
+}
+
+/// `GET /v1/diagnostics` answers a scoped caller with the CPU throttling
+/// and latency of the instances in its scope, as `/v1/diagnostics/apps`
+/// and `/v1/top` do, and the node's own evidence (its disks) as it stands.
+#[tokio::test]
+async fn a_scoped_token_reads_only_its_own_apps_throttling_and_latency() {
+    let now = crate::mayo::types::Sample::now(0.0).timestamp;
+    let mut samples = Vec::new();
+    for (app, instance) in [
+        ("team-a/web", "team-a__web-0"),
+        ("team-a/worker", "team-a__worker-0"),
+        ("team-b/web", "team-b__web-0"),
+    ] {
+        samples.extend(instance_samples(app, instance, now));
+    }
+    let (app, shutdown, _dir) = test_setup_with_labelled_metrics(&samples).await;
+    // Throttling is reported only for apps with an instance on the node.
+    for (name, namespace) in [("web", "team-a"), ("worker", "team-a"), ("web", "team-b")] {
+        let manifest = format!("[app.{name}]\nimage = \"x:1\"\nnamespace = \"{namespace}\"\n");
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post("/v1/apply")
+                    .body(Body::from(manifest))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body().collect().await.unwrap();
+    }
+
+    type Snapshot = crate::bun::diagnostics::LocalDiagnosticSnapshot;
+    let seen = |snapshot: &Snapshot| {
+        let throttling = snapshot.cpu_throttling.value().expect("throttling");
+        let latency = snapshot.latency.value().expect("latency");
+        (
+            named(
+                throttling
+                    .iter()
+                    .map(|row| (row.namespace.as_str(), row.app.as_str())),
+            ),
+            named(
+                latency
+                    .iter()
+                    .map(|row| (row.namespace.as_str(), row.app.as_str())),
+            ),
+        )
+    };
+    let all = ["team-a/web", "team-a/worker", "team-b/web"].map(String::from);
+
+    let whole: Snapshot = get_as(&app, unscoped(), "/v1/diagnostics").await;
+    assert_eq!(seen(&whole), (all.to_vec(), all.to_vec()), "{whole:?}");
+
+    let namespace: Snapshot = get_as(&app, team_a(), "/v1/diagnostics").await;
+    assert_eq!(
+        seen(&namespace),
+        (all[..2].to_vec(), all[..2].to_vec()),
+        "{namespace:?}"
+    );
+    // The node's own evidence isn't a tenant's, and stays.
+    assert_eq!(namespace.node_id, whole.node_id);
+    assert_eq!(namespace.certificates, whole.certificates);
+    assert_eq!(namespace.backup, whole.backup);
+
+    let own: Snapshot = get_as(&app, workload(), "/v1/diagnostics").await;
+    assert_eq!(
+        seen(&own),
+        (all[..1].to_vec(), all[..1].to_vec()),
+        "{own:?}"
+    );
+
+    shutdown.cancel();
 }

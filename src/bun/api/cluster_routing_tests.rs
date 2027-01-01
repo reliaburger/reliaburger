@@ -409,6 +409,16 @@ async fn start_cluster_with_desired(
     layout: Vec<(&str, Vec<InstanceStatus>)>,
     desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
 ) -> FakeCluster {
+    start_cluster_with_metrics(layout, desired, None).await
+}
+
+/// [`start_cluster_with_desired`] whose nodes all read `metrics` as their
+/// metrics store, when given.
+async fn start_cluster_with_metrics(
+    layout: Vec<(&str, Vec<InstanceStatus>)>,
+    desired: Vec<crate::bun::diagnostics::DesiredAppEvidence>,
+    metrics: Option<Arc<RwLock<MayoStore>>>,
+) -> FakeCluster {
     let created = crate::sesame::token::create_token(
         "operator",
         crate::sesame::types::ApiRole::Admin,
@@ -492,7 +502,7 @@ async fn start_cluster_with_desired(
         };
         let app = router_with_upgrade(
             cmd_tx,
-            None,
+            metrics.clone(),
             None,
             None,
             None,
@@ -1237,6 +1247,73 @@ async fn the_relay_reaches_a_peer_with_the_callers_own_credential() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// `relish wtf` reads each node's `/v1/diagnostics` through the relay,
+/// which forwards the caller's own credential. So the node that answers
+/// filters the per-instance evidence to the caller's scope: a token scoped
+/// to `api` relayed to node-2 reads `api`'s latency and not `web`'s.
+#[tokio::test]
+async fn relayed_diagnostics_are_filtered_by_the_node_that_answers() {
+    use crate::mayo::types::{MetricKey, Sample};
+    let now = Sample::now(0.0).timestamp;
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = MayoStore::new(directory.path().to_path_buf());
+    for (app, instance) in [("default/web", "web-0"), ("default/api", "api-0")] {
+        for le in ["0.1", "+Inf"] {
+            for (at, value) in [(now - 70, 10.0), (now - 10, 20.0)] {
+                let labels = std::collections::BTreeMap::from([
+                    ("app".to_string(), app.to_string()),
+                    ("instance".to_string(), instance.to_string()),
+                    ("namespace".to_string(), "default".to_string()),
+                    ("le".to_string(), le.to_string()),
+                ]);
+                let key = MetricKey::with_labels("http_request_duration_seconds_bucket", labels);
+                store.insert(&key, Sample::at(at, value));
+            }
+        }
+    }
+    store.flush().await.unwrap();
+    let cluster = start_cluster_with_metrics(
+        vec![("node-1", vec![]), ("node-2", vec![])],
+        Vec::new(),
+        Some(Arc::new(RwLock::new(store))),
+    )
+    .await;
+    let latency_apps = |body: &str| -> Vec<String> {
+        let snapshot: crate::bun::diagnostics::LocalDiagnosticSnapshot =
+            serde_json::from_str(body).unwrap();
+        let mut apps: Vec<String> = snapshot
+            .latency
+            .value()
+            .expect("latency")
+            .iter()
+            .map(|row| row.app.clone())
+            .collect();
+        apps.sort();
+        apps
+    };
+    let path = "/v1/nodes/node-2/relay/v1/diagnostics";
+
+    let (status, body) = relay(
+        &cluster,
+        reqwest::Method::GET,
+        path,
+        Some(&cluster.operator),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(latency_apps(&body), ["api", "web"]);
+
+    let (status, body) = relay(
+        &cluster,
+        reqwest::Method::GET,
+        path,
+        Some(&cluster.api_reader),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(latency_apps(&body), ["api"]);
 }
 
 /// A node-kill fault leaves the target's API open while gossip calls it

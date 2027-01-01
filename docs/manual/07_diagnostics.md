@@ -375,6 +375,10 @@ critical on the same app keeps its own step, a crash loop's step answers
 it, and its own step is `relish metrics web --name
 process_cpu_throttled_percent`.
 
+With a token scoped to some apps or namespaces, each node answers with the
+counters of that token's apps only, so the `cpu-throttling` row, and the
+`latency-knee` row below, say nothing about anyone else's.
+
 `latency-knee` reads each instance's stored latency histogram over the last
 20 minutes, adds an app's instances up minute by minute and groups the
 minutes by request rate, as `relish metrics web --by-load` does: "web p99

@@ -219,7 +219,7 @@ async fn test_setup_with_metrics(
 }
 
 /// One stored sample: `(name, app label, instance, extra labels, time, value)`.
-type LabelledSample<'a> = (
+pub(super) type LabelledSample<'a> = (
     &'a str,
     &'a str,
     &'a str,
@@ -242,7 +242,7 @@ async fn test_setup_with_timed_metrics(
 
 /// [`test_setup_with_timed_metrics`], with extra labels per sample (a
 /// histogram bucket's `le`, say).
-async fn test_setup_with_labelled_metrics(
+pub(super) async fn test_setup_with_labelled_metrics(
     samples: &[LabelledSample<'_>],
 ) -> (Router, CancellationToken, tempfile::TempDir) {
     use crate::mayo::types::{MetricKey, Sample};
@@ -7853,8 +7853,14 @@ async fn a_refused_log_export_writes_nothing_and_saves_no_checkpoint() {
         .path()
         .join(crate::ketchup::export::CHECKPOINT_FILENAME);
 
-    let (status, answer) =
-        post_authenticated(app.clone(), "/v1/logs/export", &scoped.plaintext, &body, None).await;
+    let (status, answer) = post_authenticated(
+        app.clone(),
+        "/v1/logs/export",
+        &scoped.plaintext,
+        &body,
+        None,
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,

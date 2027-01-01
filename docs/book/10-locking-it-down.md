@@ -1331,6 +1331,24 @@ for record in &mut moves {
 
 `for record in &mut moves` borrows each element mutably in turn, so the loop edits the vector in place; in Go you'd index (`moves[i].Restore = nil`), because ranging gives you copies. The second half is the part that needed a decision per field. What does a sibling show a scoped caller about its own app? `GET /v1/status` shows the nodes its instances run on and `GET /v1/fault` shows who injected a fault, so a move's nodes, its volumes' mount paths and `requested_by` stay. A restore's source is different: the object store's URL and the archive keys describe the cluster's backup store, which holds every tenant's archives. `restore` is an `Option`, so we set it to `None` and the record's type doesn't change. Its `reason` goes too, because it's free text a node wrote and can quote the store. The record still says `mode: restore`.
 
+**Diagnostics.** `GET /v1/diagnostics` is mostly about the node: its disks, its certificate, its backup loop. Two lists in it are about tenants, each instance's CPU throttling and latency histogram, and they went to every caller. `relish wtf` reaches this route on other nodes through the node relay, so we checked which credential the relay forwards. It's the caller's own (`copy_forwarded_auth`), which means the node that answers knows who asked, and the filter can live in the handler:
+
+```rust
+fn scope_instance_evidence<T>(
+    mut source: DiagnosticSource<Vec<T>>,
+    visible: impl Fn(&T) -> bool,
+) -> DiagnosticSource<Vec<T>> {
+    if let DiagnosticSource::Available { value, .. } | DiagnosticSource::Degraded { value, .. } =
+        &mut source
+    {
+        value.retain(visible);
+    }
+    source
+}
+```
+
+It's generic over `T` because the two lists hold different structs, and the caller passes a closure that knows where each keeps its app and namespace. `impl Fn(&T) -> bool` in argument position means "any type that can be called like this", decided at compile time; it's how Rust spells a callback without a function pointer. The `|` in the `if let` is an or-pattern: both variants carry a `value`, and one arm binds it for either. A source that couldn't be read keeps saying so to everyone.
+
 ### Don't hash under a lock
 
 The last gap is a performance-and-availability one, and it's a nice illustration of how a lock in the wrong place turns a slow function into a denial of service.

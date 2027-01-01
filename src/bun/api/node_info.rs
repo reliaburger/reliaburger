@@ -241,7 +241,15 @@ pub(super) struct DiagnosticsQuery {
 /// `window_seconds` (#2847), not sampled live, so a peak that has ended
 /// still shows and the request doesn't wait. The window is 60 s to an
 /// hour; twenty minutes is the default, what `relish wtf` reads (#2880).
+///
+/// A caller scoped to some apps or namespaces reads the throttling and
+/// latency of the instances in its scope, as `/v1/diagnostics/apps` and
+/// `/v1/top` answer it. The node's own evidence (disks, its certificate,
+/// the backup loop) names no tenant and is the same for every caller. The
+/// node relay forwards this route with the caller's own credential, so the
+/// node that answers is the one that filters.
 pub(super) async fn diagnostics_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     live_identity: Option<axum::Extension<crate::sesame::credentials::LiveNodeIdentity>>,
     renewal: Option<axum::Extension<crate::sesame::renewal_worker::RenewalMonitor>>,
     backup: Option<axum::Extension<crate::council::backup::BackupMonitor>>,
@@ -264,8 +272,15 @@ pub(super) async fn diagnostics_handler(
         crate::bun::diagnostics::collect_disk_usage(&storage_paths, first_observed_at)
     });
 
-    let cpu_throttling = local_cpu_throttling(&state, window_seconds, first_observed_at).await;
-    let latency = local_latency(&state, window_seconds, first_observed_at).await;
+    let auth = auth.as_deref();
+    let cpu_throttling = scope_instance_evidence(
+        local_cpu_throttling(&state, window_seconds, first_observed_at).await,
+        |row| crate::sesame::auth::authorize_scoped(auth, &row.app, &row.namespace).is_ok(),
+    );
+    let latency = scope_instance_evidence(
+        local_latency(&state, window_seconds, first_observed_at).await,
+        |row| crate::sesame::auth::authorize_scoped(auth, &row.app, &row.namespace).is_ok(),
+    );
 
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -355,6 +370,21 @@ pub(super) async fn diagnostics_handler(
             .map(|(problem, since)| crate::bun::diagnostics::MoveFenceEvidence { problem, since }),
         archives_volumes: state.static_capabilities.diagnostics.archives_volumes,
     })
+}
+
+/// Keep the rows of per-instance evidence that `visible` allows. A source
+/// that couldn't be read says so to every caller.
+fn scope_instance_evidence<T>(
+    mut source: crate::bun::diagnostics::DiagnosticSource<Vec<T>>,
+    visible: impl Fn(&T) -> bool,
+) -> crate::bun::diagnostics::DiagnosticSource<Vec<T>> {
+    use crate::bun::diagnostics::DiagnosticSource;
+    if let DiagnosticSource::Available { value, .. } | DiagnosticSource::Degraded { value, .. } =
+        &mut source
+    {
+        value.retain(visible);
+    }
+    source
 }
 
 /// This node's instances' CPU throttling over the last `window_seconds`,

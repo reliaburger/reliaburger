@@ -247,6 +247,8 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Post, "/v1/registry/query", System),
     route(Get, "/v1/capabilities", AnyToken),
     route(Get, "/v1/capabilities/cluster", AnyToken),
+    // Node evidence for `relish wtf`. The per-instance throttling and
+    // latency are scope-filtered by the handler, on the node that answers.
     route(Get, "/v1/diagnostics", AnyToken),
     route(Get, "/v1/diagnostics/apps", AnyToken),
     route(Get, "/v1/diagnostics/rollouts", AnyToken),

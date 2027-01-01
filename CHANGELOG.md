@@ -46,6 +46,8 @@ Not released yet: this is what the train carries.
 
 - `relish move status` (`GET /v1/moves`) shows a token scoped to some apps or namespaces the moves of its own apps only. Of a restore it shows that it is one, its nodes, its volumes and its phase, and leaves out the object store, the archive keys and the recorded reason. An unscoped token reads every move whole, as before ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
 
+- `GET /v1/diagnostics`, which `relish wtf` reads from every node, answers a token scoped to some apps or namespaces with the CPU throttling and latency of its own apps' instances only, as `relish top` already did. The node's own evidence (disks, its certificate, the backup loop) is unchanged, and so is an unscoped token's answer ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
+
 ### Known issues
 
 - Nothing yet.

@@ -260,6 +260,10 @@ share:
   one, with its nodes, volumes and phase; the object store, the archive keys
   and the recorded reason are for unscoped tokens.
 
+- `relish wtf` reads CPU throttling and latency for its own apps'
+  instances, so its `cpu-throttling` and `latency-knee` rows speak for those
+  apps and no others.
+
 `create` prints the plaintext token once, on stdout, and the cluster keeps
 only a hash, so `TOKEN="$(relish token create ...)"` captures it. Its expiry
 goes to stderr. `revoke` refuses to remove the only admin token, and the
