@@ -936,8 +936,9 @@ pub struct NodeCapacity {
     /// when it isn't cordoned.
     pub cordoned_by: Vec<crate::cluster::cordon::NodeCordon>,
     /// How long ago the leader received this node's state report, in
-    /// milliseconds, by the leader's clock (#3373). `None` from a leader
-    /// that doesn't say.
+    /// milliseconds, by the leader's clock. `None` from a leader that
+    /// doesn't say.
+    // #3373: edit_to_verdict.py reads report arrivals from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_age_ms: Option<u64>,
 }
