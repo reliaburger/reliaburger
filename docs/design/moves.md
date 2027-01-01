@@ -444,7 +444,8 @@ the switch (`moves::serving::switch_owed`). Staging no move owes any more
 placed elsewhere after release, or the app was deleted and made again) is
 set aside as `<volume>.move-orphan-<id>` with a plain-directory record (it
 may be incomplete: an import can stop part-way), so
-it never blocks a deploy, `relish volumes` lists it, and `relish volumes
+it never blocks a deploy, `relish volumes` lists it (as orphaned, with a
+reason that names the move, read back from the path), and `relish volumes
 delete` removes it. Nothing is deleted on its own: it may be the only copy
 left of a move that went wrong. A source's tombstone carries the volume's
 record too, so it is listed and deletable the same way.
@@ -538,7 +539,11 @@ aren't carried yet either.
    from the wall clock, which an appliance may move forwards by years at
    its first time sync. A crash between the rename and the ledger's save
    leaves a tombstone the ledger never heard of: it is never removed on its
-   own, and `relish volumes` lists it for an operator. The removal is refused, and tried again on
+   own, and `relish volumes` lists it for an operator. `relish wtf` warns
+   about a tombstone whose move the council's list has as released or
+   waiting for recovery (`move-tombstone-kept`, #3189); it reads the list,
+   not the node's ledger, so a tombstone whose record has left the list, or
+   one the ledger never heard of, gets no warning. The removal is refused, and tried again on
    the next pass, while an instance of the app runs on the node, as
    `relish volumes delete` is.
 5. **Claims.** While a move holds its replica, `relish volumes delete` and

@@ -474,6 +474,35 @@ pub struct OrphanVolumeObservation {
     pub owed_copy: Option<String>,
 }
 
+/// A move's tombstone whose move didn't complete (#3189): the move was
+/// released or needs recovery, so the node keeps the old copy until
+/// someone removes it, and it may be the replica's last good one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveTombstoneObservation {
+    /// The node that holds it: the move's source.
+    pub node_id: String,
+    /// The namespace of the app it was made for.
+    pub namespace: String,
+    /// The app it was made for.
+    pub app: String,
+    /// The ordinal of the replica that moved.
+    pub ordinal: u32,
+    /// The tombstone's path in `relish volumes`
+    /// (`/data.move-tombstone-m4-e2`).
+    pub path: String,
+    /// Bytes it holds on the node's disk.
+    pub disk_bytes: u64,
+    /// The move that set it aside.
+    pub move_id: crate::moves::MoveId,
+    /// How the move ended: `released` or `recovery-required`.
+    pub phase: crate::moves::MovePhase,
+    /// The node the move took the replica to.
+    pub target: String,
+    /// Why the move ended that way, in the council's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// A node whose move fence keeps its placement reconciler from acting
 /// (#3099 review F1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,6 +651,8 @@ pub struct ClusterEvidence {
     pub image_collection: Evidence<Vec<ImageCollectionObservation>>,
     /// Managed volumes no app claims any more, on every node.
     pub orphan_volumes: Evidence<Vec<OrphanVolumeObservation>>,
+    /// Tombstones of moves that didn't complete, on every node (#3189).
+    pub move_tombstones: Evidence<Vec<MoveTombstoneObservation>>,
     /// Nodes whose move fence keeps their placement reconciler from acting.
     pub move_fence: Evidence<Vec<MoveFenceObservation>>,
     /// The nodes whose snapshot schedule uploads volume archives (#2114),

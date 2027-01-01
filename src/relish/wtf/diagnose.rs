@@ -4,9 +4,9 @@ use super::WTF_SCHEMA_VERSION;
 use super::model::{
     ApplicationEvidence, BuildObservation, ClusterEvidence, CordonObservation, CorrelatedEvent,
     CouncilObservation, CpuThrottleObservation, DeployObservation, Evidence, FaultObservation,
-    HealthObservation, LatencyObservation, LogObservation, OrphanRefusalObservation,
-    ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary,
-    WtfUnknown,
+    HealthObservation, LatencyObservation, LogObservation, MoveTombstoneObservation,
+    OrphanRefusalObservation, ReplicaObservation, RestartObservation, WtfFinding, WtfInputs, WtfOk,
+    WtfReport, WtfSummary, WtfUnknown,
 };
 
 // The thresholds live beside the finding ids they decide, so `relish agent
@@ -55,6 +55,7 @@ pub fn diagnose(inputs: &WtfInputs) -> WtfReport {
         check_export_holds(inputs, &mut report);
         check_image_collection(inputs, &mut report);
         check_orphan_volumes(inputs, &mut report);
+        check_move_tombstones(inputs, &mut report);
         check_move_fence(inputs, &mut report);
         check_certificates(inputs, &mut report);
         check_registry(inputs, &mut report);
@@ -205,6 +206,12 @@ fn record_cluster_unknowns(evidence: &ClusterEvidence, report: &mut WtfReport) {
     record_unknown(
         "orphan_volumes",
         &evidence.orphan_volumes,
+        "cluster",
+        report,
+    );
+    record_unknown(
+        "move_tombstones",
+        &evidence.move_tombstones,
         "cluster",
         report,
     );
@@ -2392,6 +2399,108 @@ fn check_orphan_volumes(inputs: &WtfInputs, report: &mut WtfReport) {
             cause: None,
             strands: Vec::new(),
         });
+    }
+}
+
+/// A tombstone whose move didn't complete stays on its node until someone
+/// removes it, and it may be the replica's last good copy (#3189).
+///
+/// A draining node's drain already names a released move's tombstone
+/// (`drain-move-released`) and a move that needs recovery
+/// (`drain-move-unfinished`), in the words `relish drain status` uses, so
+/// the drain's finding stands for those and this one stays quiet.
+fn check_move_tombstones(inputs: &WtfInputs, report: &mut WtfReport) {
+    let Some(tombstones) = inputs.cluster.move_tombstones.value() else {
+        return;
+    };
+    let drains: Vec<(&str, &DrainStatus)> = inputs
+        .cluster
+        .cordons
+        .value()
+        .into_iter()
+        .flatten()
+        .filter_map(|cordon| Some((cordon.node_id.as_str(), cordon.drain.as_ref()?)))
+        .collect();
+    for tombstone in tombstones {
+        let id = tombstone.move_id;
+        let drain_names_it = drains.iter().any(|(node, drain)| {
+            *node == tombstone.node_id
+                && (drain.released.iter().any(|released| released.move_id == id)
+                    || cold_moves_unfinished(drain).any(|cold| cold.move_id == Some(id)))
+        });
+        if drain_names_it {
+            continue;
+        }
+        report.warnings.push(move_tombstone_kept_finding(tombstone));
+    }
+}
+
+/// `move-tombstone-kept`: the words for one tombstone whose move was
+/// released or needs recovery. The removal comes last, and only for once
+/// the replica runs healthy.
+fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFinding {
+    let MoveTombstoneObservation {
+        node_id: node,
+        namespace,
+        app,
+        ordinal,
+        path,
+        move_id: id,
+        target,
+        ..
+    } = tombstone;
+    let size = crate::units::format_bytes(tombstone.disk_bytes);
+    let needs_recovery = tombstone.phase == crate::moves::MovePhase::RecoveryRequired;
+    let (ended, way_on) = if needs_recovery {
+        (
+            "needs recovery",
+            format!(
+                "`relish move status {id}` shows why it stopped; {target} keeps the replica \
+                 and keeps trying it, and `relish move resolve {id}` releases it to ordinary \
+                 scheduling. Until the replica runs healthy"
+            ),
+        )
+    } else {
+        (
+            "was released",
+            format!(
+                "`relish move status {id}` shows why it was released, and `relish status` \
+                 whether the replica runs healthy. Until it does"
+            ),
+        )
+    };
+    let mut details = vec![format!(
+        "move {id} set it aside on {node} when it moved {namespace}/{app} replica {ordinal} to \
+         {target}, and {}, so {node} keeps it until you remove it",
+        if needs_recovery {
+            "needs recovery"
+        } else {
+            "was released before it completed"
+        }
+    )];
+    if let Some(reason) = &tombstone.reason {
+        details.push(format!("why: {reason}"));
+    }
+    details.push(format!(
+        "it holds {} bytes on {node}, which nothing frees until it's removed",
+        tombstone.disk_bytes
+    ));
+    WtfFinding {
+        id: "move-tombstone-kept".to_string(),
+        title: format!(
+            "volume {path} of {namespace}/{app} on node {node} may be the last good copy of \
+             replica {ordinal}: move {id} {ended} ({size})"
+        ),
+        details,
+        suggestion: format!(
+            "{way_on}, keep {node}'s disk as it is; after that, if nothing needs the old copy, \
+             remove it with `relish volumes delete {app} {path} -n {namespace} --node {node}`, \
+             which can't be undone"
+        ),
+        correlated_events: Vec::new(),
+        affected_resource: format!("node.{node}"),
+        cause: None,
+        strands: Vec::new(),
     }
 }
 
@@ -5151,9 +5260,9 @@ pub(super) mod tests {
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
         ExportHoldObservation, FaultObservation, GitOpsObservation, HealthObservation,
         ImageCollectionObservation, IsolationObservation, LaunchFailureObservation, LogObservation,
-        MoveFenceObservation, NodeGitOpsDifference, NodeIsolation, NodeObservation,
-        OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation,
-        RestartObservation, ServiceObservation, TokenObservation, WtfCause,
+        MoveFenceObservation, MoveTombstoneObservation, NodeGitOpsDifference, NodeIsolation,
+        NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation,
+        ReplicaObservation, RestartObservation, ServiceObservation, TokenObservation, WtfCause,
     };
 
     pub(in crate::relish::wtf) const NOW: u64 = 2_000_000;
@@ -5197,6 +5306,7 @@ pub(super) mod tests {
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
+                move_tombstones: available(Vec::new()),
                 move_fence: available(Vec::new()),
                 archiving_nodes: available(vec!["node-1".to_string()]),
                 certificates: available(vec![CertificateObservation {
@@ -5313,6 +5423,7 @@ pub(super) mod tests {
                 export_holds: gone(),
                 image_collection: gone(),
                 orphan_volumes: gone(),
+                move_tombstones: gone(),
                 move_fence: gone(),
                 archiving_nodes: gone(),
                 certificates: gone(),
@@ -12029,6 +12140,183 @@ pub(super) mod tests {
         assert!(cordon_notes(&report).is_empty(), "the warning is its row");
         assert!(finding_on(&report, "drain-move-unfinished", "node.node-3").is_none());
         assert!(report.critical.is_empty());
+    }
+
+    /// The tombstone `released_move` or a move needing recovery left on
+    /// `node-3`, as the collector found it there.
+    fn kept_tombstone(id: u64, phase: crate::moves::MovePhase) -> MoveTombstoneObservation {
+        MoveTombstoneObservation {
+            node_id: "node-3".into(),
+            namespace: "default".into(),
+            app: "db".into(),
+            ordinal: 0,
+            path: format!("/data.move-tombstone-m{id}-e1"),
+            disk_bytes: 3 << 30,
+            move_id: crate::moves::MoveId(id),
+            phase,
+            target: "node-b".into(),
+            reason: Some("target node-b was lost".into()),
+        }
+    }
+
+    /// #3189: nothing removes the tombstone of a move that was released,
+    /// and it may be the replica's last good copy. With no drain on its
+    /// node nothing else in `wtf` says so; the warning names the move, the
+    /// volume and its size, and gives the removal only for after the
+    /// replica runs healthy.
+    #[test]
+    fn a_released_moves_tombstone_is_a_warning_naming_the_move_and_the_volume() {
+        let mut inputs = healthy_inputs();
+        inputs.cluster.move_tombstones =
+            available(vec![kept_tombstone(4, crate::moves::MovePhase::Released)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "move-tombstone-kept", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "volume /data.move-tombstone-m4-e1 of default/db on node node-3 may be the last \
+             good copy of replica 0: move m4 was released (3.0 GiB)"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "move m4 set it aside on node-3 when it moved default/db replica 0 to node-b, \
+                 and was released before it completed, so node-3 keeps it until you remove it",
+                "why: target node-b was lost",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it was released, and `relish status` whether \
+             the replica runs healthy. Until it does, keep node-3's disk as it is; after \
+             that, if nothing needs the old copy, remove it with `relish volumes delete db \
+             /data.move-tombstone-m4-e1 -n default --node node-3`, which can't be undone"
+        );
+        assert!(finding_on(&report, "volume-orphaned", "node.node-3").is_none());
+        assert!(report.critical.is_empty());
+    }
+
+    /// #3189: a move that needs recovery keeps its tombstone too, and the
+    /// way on is the move's: its target keeps trying the replica until
+    /// `relish move resolve`.
+    #[test]
+    fn a_tombstone_of_a_move_that_needs_recovery_is_a_warning_with_the_moves_way_on() {
+        let mut inputs = healthy_inputs();
+        let mut tombstone = kept_tombstone(4, crate::moves::MovePhase::RecoveryRequired);
+        tombstone.reason = None;
+        inputs.cluster.move_tombstones = available(vec![tombstone]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "move-tombstone-kept", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.title,
+            "volume /data.move-tombstone-m4-e1 of default/db on node node-3 may be the last \
+             good copy of replica 0: move m4 needs recovery (3.0 GiB)"
+        );
+        assert_eq!(
+            finding.details,
+            [
+                "move m4 set it aside on node-3 when it moved default/db replica 0 to node-b, \
+                 and needs recovery, so node-3 keeps it until you remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m4` releases it to ordinary scheduling. \
+             Until the replica runs healthy, keep node-3's disk as it is; after that, if \
+             nothing needs the old copy, remove it with `relish volumes delete db \
+             /data.move-tombstone-m4-e1 -n default --node node-3`, which can't be undone"
+        );
+    }
+
+    /// #3189: a draining node's drain already names a released move's
+    /// tombstone (`drain-move-released`) and a move that needs recovery
+    /// (`drain-move-unfinished`), so the tombstone isn't reported twice.
+    /// A tombstone of another move on the same node still is.
+    #[test]
+    fn a_tombstone_its_nodes_drain_already_names_is_reported_once_by_the_drain() {
+        use crate::moves::MovePhase;
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Draining);
+        status.released = vec![released_move("db", 4)];
+        status.moving_cold = vec![cold("db", Some((5, MovePhase::RecoveryRequired, NOW - 30)))];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+        inputs.cluster.move_tombstones = available(vec![
+            kept_tombstone(4, MovePhase::Released),
+            kept_tombstone(5, MovePhase::RecoveryRequired),
+            kept_tombstone(6, MovePhase::Released),
+        ]);
+
+        let report = diagnose(&inputs);
+
+        assert!(finding_on(&report, "drain-move-released", "node.node-3").is_some());
+        assert!(finding_on(&report, "drain-move-unfinished", "node.node-3").is_some());
+        let kept: Vec<&str> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .map(|finding| finding.title.as_str())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].contains("/data.move-tombstone-m6-e1"), "{kept:?}");
+    }
+
+    /// #3189: a copy a move left on its target is still `volume-orphaned`,
+    /// and the finding's first detail is the line `relish volumes` prints,
+    /// which names the move.
+    #[test]
+    fn a_copy_a_move_left_behind_is_an_orphaned_volume_whose_reason_names_the_move() {
+        use crate::bun::volume_retirement::NodeVolumes;
+        let rows = crate::relish::volumes_cmd::classify(
+            vec![NodeVolumes {
+                node: "node-2".into(),
+                volumes: vec![crate::grill::volume::ManagedVolumeRecord {
+                    namespace: "default".into(),
+                    app: "db".into(),
+                    path: "/data.move-orphan-m4".into(),
+                    backend: crate::grill::btrfs::VolumeBackend::Plain,
+                    size_limit_bytes: None,
+                    disk_bytes: 1 << 30,
+                    retiring: false,
+                    owed_copy: None,
+                    tombstone: None,
+                }],
+            }],
+            &[],
+        );
+        let mut inputs = healthy_inputs();
+        inputs.cluster.orphan_volumes = available(vec![OrphanVolumeObservation {
+            node_id: "node-2".into(),
+            namespace: "default".into(),
+            app: "db".into(),
+            path: "/data.move-orphan-m4".into(),
+            disk_bytes: 1 << 30,
+            reason: rows[0].reason.clone(),
+            removing: false,
+            owed_copy: None,
+        }]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "volume-orphaned", "node.node-2").expect("a warning");
+        assert!(
+            finding.details[0].starts_with("the copy of /data that move m4 was bringing")
+                && finding.details[0].contains("It may be incomplete"),
+            "{:?}",
+            finding.details
+        );
+        assert!(
+            finding
+                .suggestion
+                .contains("relish volumes delete db /data.move-orphan-m4 -n default --node node-2"),
+            "{}",
+            finding.suggestion
+        );
     }
 
     /// Every drain finding names a released move first, as `relish drain

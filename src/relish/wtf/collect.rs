@@ -25,10 +25,10 @@ use super::{
     CpuThrottleObservation, DeployObservation, DiskObservation, Evidence, ExportHoldObservation,
     FaultObservation, GitOpsObservation, HealthObservation, ImageCollectionObservation,
     IsolationObservation, JobWaitObservation, LatencyObservation, LaunchFailureObservation,
-    LogObservation, MoveFenceObservation, NodeGitOpsDifference, NodeGitOpsUnreadable,
-    NodeIsolation, NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation,
-    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
-    SidecarObservation, TokenObservation, WtfInputs,
+    LogObservation, MoveFenceObservation, MoveTombstoneObservation, NodeGitOpsDifference,
+    NodeGitOpsUnreadable, NodeIsolation, NodeObservation, OrphanRefusalObservation,
+    OrphanVolumeObservation, RegistryObservation, ReplicaObservation, RestartObservation,
+    ServiceObservation, SidecarObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -322,14 +322,20 @@ pub async fn collect_with_latency(
         // A standalone node has no other node to lose.
         Evidence::available(collected_at, Default::default())
     };
-    let moves = if cluster_enabled {
-        match bounded("moves", client.moves()).await {
-            Ok(listing) => Evidence::available(collected_at, listing.moves),
-            Err(reason) => Evidence::Unavailable { reason },
-        }
+    // One read of the council's moves serves both the tombstones (#3189) and
+    // the copies a move still owes a node.
+    let moves_read = if cluster_enabled {
+        bounded("moves", client.moves())
+            .await
+            .map(|listing| listing.moves)
     } else {
         // Moves live in the council; a standalone node has none.
-        Evidence::available(collected_at, Vec::new())
+        Ok(Vec::new())
+    };
+    let move_tombstones = collect_move_tombstones(&moves_read, &collected, collected_at);
+    let moves = match moves_read {
+        Ok(moves) => Evidence::available(collected_at, moves),
+        Err(reason) => Evidence::Unavailable { reason },
     };
     let recent_logs = collect_logs(client, app, &restarts, collected_at).await;
     let backups = if cluster_enabled {
@@ -352,6 +358,7 @@ pub async fn collect_with_latency(
             export_holds: local.export_holds,
             image_collection: local.image_collection,
             orphan_volumes,
+            move_tombstones,
             move_fence: local.move_fence,
             archiving_nodes: local.archiving_nodes,
             certificates: local.certificates,
@@ -583,6 +590,93 @@ fn collect_orphan_volumes(
             Err(error) => builder.unavailable(format!("node {}: {error}", node.node_id)),
         }
     }
+    builder.finish(observed_at)
+}
+
+/// Every node's move tombstones whose move didn't complete (#3189): the
+/// council's record of the move says it was released or needs recovery.
+///
+/// A tombstone whose move the council no longer lists can't be judged from
+/// here (only its node's ledger knows), so it isn't evidence. Nor is one
+/// part-way through removal, which `volume-orphaned` reports.
+fn collect_move_tombstones(
+    moves: &Result<Vec<crate::moves::MoveRecord>, String>,
+    collected: &[NodeCollection],
+    observed_at: u64,
+) -> Evidence<Vec<MoveTombstoneObservation>> {
+    use crate::moves::tombstones::TombstoneName;
+    let mut builder = EvidenceBuilder::default();
+    let mut unjudged = Vec::new();
+    for node in collected {
+        let volumes = match &node.volumes {
+            Ok(volumes) => volumes,
+            Err(error) => {
+                builder.unavailable(format!("node {}: {error}", node.node_id));
+                continue;
+            }
+        };
+        for volume in volumes.volumes.iter().filter(|volume| !volume.retiring) {
+            let Some(name) = TombstoneName::parse(&volume.path) else {
+                continue;
+            };
+            let moves = match moves {
+                Ok(moves) => moves,
+                Err(_) => {
+                    unjudged.push(format!(
+                        "{} of {}/{} on {}",
+                        volume.path, volume.namespace, volume.app, volumes.node
+                    ));
+                    continue;
+                }
+            };
+            // A data directory that came from another cluster can hold a
+            // tombstone whose id is some other move's here.
+            let record = moves.iter().find(|record| {
+                record.id == name.id
+                    && record.epoch == name.epoch
+                    && record.source.0 == volumes.node
+                    && record.replica.app.name == volume.app
+                    && record.replica.app.namespace == volume.namespace
+            });
+            let Some(record) = record else {
+                continue;
+            };
+            if !matches!(
+                record.phase,
+                crate::moves::MovePhase::Released | crate::moves::MovePhase::RecoveryRequired
+            ) {
+                continue;
+            }
+            builder.values.push(MoveTombstoneObservation {
+                node_id: volumes.node.clone(),
+                namespace: volume.namespace.clone(),
+                app: volume.app.clone(),
+                ordinal: record.replica.ordinal,
+                path: volume.path.clone(),
+                disk_bytes: volume.disk_bytes,
+                move_id: record.id,
+                phase: record.phase,
+                target: record.target.0.clone(),
+                reason: record.reason.clone(),
+            });
+        }
+    }
+    if let (Err(reason), false) = (moves, unjudged.is_empty()) {
+        return Evidence::Unavailable {
+            reason: format!(
+                "{reason}, so nothing says whether the move of {} completed",
+                unjudged.join(", ")
+            ),
+        };
+    }
+    builder.values.sort_by(|left, right| {
+        (&left.node_id, &left.namespace, &left.app, &left.path).cmp(&(
+            &right.node_id,
+            &right.namespace,
+            &right.app,
+            &right.path,
+        ))
+    });
     builder.finish(observed_at)
 }
 
@@ -2604,6 +2698,200 @@ mod tests {
             collect_orphan_volumes(&Err("no leader".into()), &collected, 10),
             Evidence::Unavailable { .. }
         ));
+    }
+
+    fn node_with_volumes(
+        name: &str,
+        volumes: Result<Vec<crate::grill::volume::ManagedVolumeRecord>, String>,
+    ) -> NodeCollection {
+        NodeCollection {
+            node_id: name.to_string(),
+            reachable: true,
+            diagnostics: Err("unused".to_string()),
+            events: Err("unused".to_string()),
+            deploys: Err("unused".to_string()),
+            alerts: Err("unused".to_string()),
+            faults: Err("unused".to_string()),
+            instances: Err("unused".to_string()),
+            version: Err("unused".into()),
+            council: Err("unused".into()),
+            volumes: volumes.map(|volumes| crate::bun::volume_retirement::NodeVolumes {
+                node: name.to_string(),
+                volumes,
+            }),
+        }
+    }
+
+    fn tombstone_record(app: &str, path: &str) -> crate::grill::volume::ManagedVolumeRecord {
+        crate::grill::volume::ManagedVolumeRecord {
+            namespace: "prod".into(),
+            app: app.into(),
+            path: path.into(),
+            backend: crate::grill::btrfs::VolumeBackend::Plain,
+            size_limit_bytes: None,
+            disk_bytes: 4096,
+            retiring: false,
+            owed_copy: None,
+            tombstone: None,
+        }
+    }
+
+    /// A move of `prod/<app>` replica 0 from `node-1` to `node-2` at epoch
+    /// 2, in `phase`.
+    fn move_record(id: u64, app: &str, phase: crate::moves::MovePhase) -> crate::moves::MoveRecord {
+        crate::moves::MoveRecord {
+            id: crate::moves::MoveId(id),
+            replica: crate::moves::Replica {
+                app: crate::meat::types::AppId::new(app, "prod"),
+                ordinal: 0,
+            },
+            source: crate::meat::NodeId::new("node-1"),
+            target: crate::meat::NodeId::new("node-2"),
+            mode: Default::default(),
+            epoch: 2,
+            spec_fingerprint: "f".into(),
+            phase,
+            carries_volumes: true,
+            volumes: vec!["/data".into()],
+            sized_volumes: false,
+            requested_by: "alice".into(),
+            cause: Default::default(),
+            requested_at_unix_ms: 1,
+            changed_at_unix_ms: 2,
+            imported_bytes: 0,
+            imported_entries: 0,
+            transfer: None,
+            reason: Some("target node-2 was lost".into()),
+            restore: None,
+            stopped_in: None,
+            failover: None,
+        }
+    }
+
+    /// #3189: a tombstone becomes evidence only when the council's record
+    /// of its move says the move was released or needs recovery. One whose
+    /// move completed goes by itself in a day, one whose move is still
+    /// finishing isn't decided, and one whose record the council no longer
+    /// keeps, or whose record is another replica's move with the same id
+    /// (a data directory from another cluster), can't be judged.
+    #[test]
+    fn only_tombstones_of_moves_that_did_not_complete_reach_wtf() {
+        use crate::moves::MovePhase;
+        let collected = vec![
+            node_with_volumes(
+                "node-1",
+                Ok(vec![
+                    tombstone_record("db", "/data"),
+                    tombstone_record("db", "/data.move-tombstone-m4-e2"),
+                    tombstone_record("cache", "/data.move-tombstone-m5-e2"),
+                    tombstone_record("done", "/data.move-tombstone-m6-e2"),
+                    tombstone_record("going", "/data.move-tombstone-m7-e2"),
+                    tombstone_record("old", "/data.move-tombstone-m1-e2"),
+                    tombstone_record("other", "/data.move-tombstone-m8-e2"),
+                    tombstone_record("epoch", "/data.move-tombstone-m9-e1"),
+                    tombstone_record("orphan", "/data.move-orphan-m10"),
+                    crate::grill::volume::ManagedVolumeRecord {
+                        retiring: true,
+                        ..tombstone_record("leaving", "/data.move-tombstone-m11-e2")
+                    },
+                ]),
+            ),
+            // The move's target holds no tombstone of it, whatever a
+            // directory there is called.
+            node_with_volumes(
+                "node-2",
+                Ok(vec![tombstone_record("db", "/data.move-tombstone-m4-e2")]),
+            ),
+        ];
+        let moves = Ok(vec![
+            move_record(4, "db", MovePhase::Released),
+            move_record(5, "cache", MovePhase::RecoveryRequired),
+            move_record(6, "done", MovePhase::Completed),
+            move_record(7, "going", MovePhase::SourceIndependent),
+            move_record(8, "another", MovePhase::Released),
+            move_record(9, "epoch", MovePhase::Released),
+            move_record(10, "orphan", MovePhase::Released),
+            move_record(11, "leaving", MovePhase::Released),
+        ]);
+
+        let evidence = collect_move_tombstones(&moves, &collected, 10);
+
+        let Evidence::Available { value, .. } = evidence else {
+            panic!("expected available evidence, got {evidence:?}");
+        };
+        assert_eq!(
+            value,
+            [
+                MoveTombstoneObservation {
+                    node_id: "node-1".into(),
+                    namespace: "prod".into(),
+                    app: "cache".into(),
+                    ordinal: 0,
+                    path: "/data.move-tombstone-m5-e2".into(),
+                    disk_bytes: 4096,
+                    move_id: crate::moves::MoveId(5),
+                    phase: MovePhase::RecoveryRequired,
+                    target: "node-2".into(),
+                    reason: Some("target node-2 was lost".into()),
+                },
+                MoveTombstoneObservation {
+                    node_id: "node-1".into(),
+                    namespace: "prod".into(),
+                    app: "db".into(),
+                    ordinal: 0,
+                    path: "/data.move-tombstone-m4-e2".into(),
+                    disk_bytes: 4096,
+                    move_id: crate::moves::MoveId(4),
+                    phase: MovePhase::Released,
+                    target: "node-2".into(),
+                    reason: Some("target node-2 was lost".into()),
+                },
+            ]
+        );
+    }
+
+    /// #3189: without the council's moves a tombstone can't be judged, so
+    /// the evidence is unknown and names the tombstones; with no tombstone
+    /// anywhere the moves aren't needed. A node that didn't list its
+    /// volumes degrades it.
+    #[test]
+    fn tombstones_are_unknown_without_the_moves_and_degraded_without_a_node() {
+        use crate::moves::MovePhase;
+        let holder = || {
+            node_with_volumes(
+                "node-1",
+                Ok(vec![tombstone_record("db", "/data.move-tombstone-m4-e2")]),
+            )
+        };
+        let no_moves = Err("moves: timed out after 5s".to_string());
+
+        let evidence = collect_move_tombstones(&no_moves, &[holder()], 10);
+        let Evidence::Unavailable { reason } = evidence else {
+            panic!("expected unavailable evidence, got {evidence:?}");
+        };
+        assert_eq!(
+            reason,
+            "moves: timed out after 5s, so nothing says whether the move of \
+             /data.move-tombstone-m4-e2 of prod/db on node-1 completed"
+        );
+
+        let plain = node_with_volumes("node-1", Ok(vec![tombstone_record("db", "/data")]));
+        assert_eq!(
+            collect_move_tombstones(&no_moves, &[plain], 10),
+            Evidence::available(10, Vec::new())
+        );
+
+        let silent = node_with_volumes("node-3", Err("volumes: timed out".into()));
+        let evidence = collect_move_tombstones(
+            &Ok(vec![move_record(4, "db", MovePhase::Released)]),
+            &[holder(), silent],
+            10,
+        );
+        let Evidence::Degraded { value, reason, .. } = evidence else {
+            panic!("expected degraded evidence, got {evidence:?}");
+        };
+        assert_eq!(value.len(), 1);
+        assert_eq!(reason, "node node-3: volumes: timed out");
     }
 
     /// Bun records a restart's instance as the decision's `instance`

@@ -21,7 +21,8 @@ Not released yet: this is what the train carries.
 
 ### Added
 
-- Nothing yet.
+- `relish wtf` warns about a move's tombstone whose move didn't complete, as the `move-tombstone-kept` finding: the move was released or needs recovery, so the node keeps the old copy until you remove it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the command that removes it once the replica runs healthy. A draining node's `drain-move-released` or `drain-move-unfinished` already covers its tombstone, so that one isn't reported twice. `wtf` reads the cluster's list of moves, so it can't warn about a tombstone whose move has left the list ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
+- `relish volumes` gives a copy a move left half-moved on its target (`<volume>.move-orphan-<id>`) a reason that names the move and says the copy may be incomplete, where it said the app no longer declares the path; it's still `orphaned`, and `relish wtf`'s `volume-orphaned` warning carries the same reason ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
 
 ### Changed
 

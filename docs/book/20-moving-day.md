@@ -4464,3 +4464,96 @@ table in the manual. The test also checks the order that matters most:
 section, `draining_with_move_volumes_carries_every_acknowledged_write`, now
 reads the same events from three real nodes after its volume has moved, and
 checks that `wtf` never called the moving replica blocked.
+
+### The tombstone nobody removes
+
+Teaching `relish wtf` to leave tombstones out of `volume-orphaned` fixed bad
+advice, and left a hole
+([#3189](https://github.com/reliaburger/reliaburger/issues/3189)). A
+tombstone inside its retention day needs no warning: its node removes it. But
+what about one whose move was released, or needs recovery? Its node keeps it
+until someone removes it, and it may be the last good copy of the data.
+`relish drain status` named it, and so did `wtf`, but only while the node was
+draining. Uncordon the node, or release a move nobody drained for, and `wtf`
+went back to `0 warning` with the only good copy sitting on a disk someone
+might wipe.
+
+Who knows that a move didn't complete? The node's ledger does, but the
+ledger isn't served anywhere, and a new field on what a node reports about
+its volumes would have been a wire change. The council knows too, and
+`GET /v1/moves` already serves it. Can we trust that list, when it keeps only
+the last 50 finished moves? For these two outcomes, yes: a move that needs
+recovery is never dropped, and a released move that carried volumes stays
+until a later move of its replica supersedes it. So the collector
+(`collect_move_tombstones` in `src/relish/wtf/collect.rs`) takes each node's
+volumes, reads the move's id and epoch back out of every tombstone's name
+with `TombstoneName::parse`, and keeps the ones whose record says `released`
+or `recovery-required`. The record must match the tombstone's node, app and
+epoch as well as its id. A data directory that came from another cluster can
+hold a tombstone called `m4`, and this cluster's `m4` is some other move.
+
+What it can't see, it doesn't guess. A tombstone whose record has left the
+list, or one the node renamed and crashed before writing down, gets no
+warning: nothing `relish` can read says whether its move completed. The
+manual says so, and says to look at `relish volumes` before wiping a node
+that was ever a move's source. If the list of moves can't be read at all and
+a node holds a tombstone, the check is `UNKNOWN` and names the tombstone,
+which is the honest answer.
+
+The finding is `move-tombstone-kept`, one per tombstone, and its words are
+built in one function, like the drain's. It opens by taking the observation
+apart:
+
+```rust
+let MoveTombstoneObservation {
+    node_id: node,
+    namespace,
+    app,
+    ordinal,
+    path,
+    move_id: id,
+    target,
+    ..
+} = tombstone;
+```
+
+That's a destructuring `let`. The left side is a pattern shaped like the
+struct: `namespace` binds the field of that name, `node_id: node` binds the
+field `node_id` to a new name, `node`, and `..` says "and I don't care about
+the rest". `tombstone` is a reference, so every name is a reference too, and
+nothing is copied. Go would need seven assignments for this. The reward is
+`format!` strings that read like the sentence they print:
+
+```rust
+title: format!(
+    "volume {path} of {namespace}/{app} on node {node} may be the last good copy of \
+     replica {ordinal}: move {id} {ended} ({size})"
+),
+```
+
+The suggestion ends with the `relish volumes delete` command, and is careful
+about the order: keep the node's disk as it is until the replica runs
+healthy, and only then, if nothing needs the old copy, remove it. For a move
+that needs recovery it gives the move's own way on first (`relish move
+resolve`), in the words `drain-move-unfinished` uses.
+
+Now, a draining node with a released move would get two warnings about one
+tombstone. Which should win? The drain's. `drain-move-released` says "don't
+wipe node-3 yet", which is the thing to know when someone is about to do
+maintenance on it, and it's the sentence `relish drain status` prints. So
+`check_move_tombstones` skips a tombstone whose node's drain lists its move
+as released or as needing recovery, and
+`a_tombstone_its_nodes_drain_already_names_is_reported_once_by_the_drain`
+checks both, plus a third tombstone on the same node that the drain doesn't
+name and `wtf` still reports.
+
+The other thing a move can leave is on the target: a staged copy no move
+owes any more, set aside as `<volume>.move-orphan-<id>`. Nothing ever
+removes that by itself, so `orphaned` is the right state for it. The reason
+was wrong, though: "prod/db no longer declares /data.move-orphan-m4" is true
+of a name no app would ever declare, and hides where the copy came from. A
+second small parser, `MoveOrphanName::parse`, reads the volume and the move
+out of the path, and the line now says a move was bringing the copy to this
+node, that nothing removes it, and that it may be incomplete. `relish wtf`
+prints the same line as the first detail of its `volume-orphaned` warning,
+because it takes the reason from `classify` and never writes its own.
