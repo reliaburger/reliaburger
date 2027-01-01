@@ -795,6 +795,13 @@ impl StateMachineInner {
         self.state
             .scheduling
             .insert(decision.app_id.clone(), decision.placements.clone());
+        // Here, before any move can hand the replica a later epoch: that's
+        // all that tells a fresh start from a move (#3453).
+        if let Some((home, epoch)) = crate::standby::node::placed(&self.state, &decision.app_id) {
+            self.state
+                .standbys
+                .note_placement(&decision.app_id, &home, epoch);
+        }
     }
 
     /// Apply a request. Returns a request-specific response for entries
@@ -17348,6 +17355,237 @@ mod tests {
             },
             at_unix_ms: 20,
         }))
+    }
+
+    /// `app`'s only replica placed on `node`.
+    fn place_db(inner: &mut StateMachineInner, app: &AppId, node: &str) {
+        inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: app.clone(),
+            placements: vec![Placement {
+                node_id: NodeId::new(node),
+                resources: Resources::new(100, 0, 0),
+                ordinal: 0,
+            }],
+        }));
+    }
+
+    /// What a leader with `b`, `c` and `d` ready would do next for `app`'s
+    /// standby.
+    fn next_standby(
+        state: &DesiredState,
+        app: &AppId,
+        restored: bool,
+    ) -> Option<crate::standby::StandbyChange> {
+        use crate::standby::place;
+        let mut view = place::ClusterView::default();
+        for name in ["b", "c", "d"] {
+            view.candidates.insert(
+                NodeId::new(name),
+                place::Candidate {
+                    node: NodeId::new(name),
+                    labels: crate::meat::NodeLabels::Heard(Default::default()),
+                    ready: true,
+                    snapshots: Some(true),
+                    cordoned: false,
+                    fits: true,
+                },
+            );
+        }
+        let (home, epoch) = crate::standby::node::placed(state, app).unwrap();
+        place::next(
+            place::AppView {
+                app,
+                spec: state.apps.get(app),
+                home: Some((&home, 0, epoch)),
+                record: state.standbys.get(app),
+                restored,
+            },
+            &view,
+            1,
+        )
+    }
+
+    /// The received cut `g1-1` of `default/db`, on disk as a standby keeps
+    /// it.
+    fn received_cut(volumes: &std::path::Path) -> std::path::PathBuf {
+        let app_dir = volumes.join(".standby/default/db");
+        std::fs::create_dir_all(app_dir.join("data/g1-1")).unwrap();
+        let receipt = crate::standby::copy::HeldReceipt {
+            schema: 1,
+            name: "g1-1".into(),
+            generation: 1,
+            sequence: 1,
+            taken_at_unix_ms: 10,
+            epoch: 0,
+            home: "a".into(),
+            volumes: vec![],
+        };
+        let path = app_dir.join("g1-1.receipt.json");
+        std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        path
+    }
+
+    /// What `b`'s Bun does with the cuts it received, from its start until
+    /// well past the grace: the pruning of every pass, and the sweep of
+    /// apps it has no order for.
+    fn b_sweeps(state: &DesiredState, volumes: &std::path::Path) {
+        use crate::standby::{copy::HeldCuts, node, worker};
+        let b = NodeId::new("b");
+        let (orders, standing) = (node::node_view(state, &b), node::standing(state, &b));
+        worker::prune_now("b", &orders, volumes, &Default::default());
+        let cuts = HeldCuts::new(volumes);
+        let mut since = Default::default();
+        let start = std::time::Instant::now();
+        for minutes in [0, 9, 11] {
+            let found: Vec<worker::SideApp> = cuts
+                .apps()
+                .unwrap()
+                .into_iter()
+                .map(|app| (worker::Side::Held, app))
+                .collect();
+            let keeps = |side, app: &_| worker::keeps(side, "b", app, &orders, &standing);
+            let now = start + std::time::Duration::from_secs(minutes * 60);
+            for (_, (namespace, app)) in worker::orphans_due(&found, keeps, &mut since, now) {
+                cuts.forget(&namespace, &app).unwrap();
+            }
+        }
+    }
+
+    /// #3453: an app started afresh after its home was written off keeps
+    /// the old volume's last copy through a cancelled move, a finished one,
+    /// a council restored from a snapshot and a restarted Bun, wherever it
+    /// started, the copy's own node included. Dropping `[standby]` ends it.
+    #[test]
+    fn a_fresh_start_keeps_the_old_copy_through_moves_and_restarts() {
+        use crate::moves::{MoveChange, MoveId, MovePhase::*};
+        for new_home in ["b", "c"] {
+            let volumes = tempfile::tempdir().unwrap();
+            let receipt = received_cut(volumes.path());
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            assert!(matches!(
+                inner.apply_request(&RaftRequest::DecommissionNode {
+                    node_id: "a".into(),
+                    retired_by: "operator".into(),
+                    reason: "gone".into(),
+                    retired_at_unix_ms: 20,
+                    membership_log_id: None,
+                }),
+                Some(CouncilResponse::NodeDecommissioned { .. })
+            ));
+            place_db(&mut inner, &db, new_home);
+            let holds = |state: &DesiredState, when: &str| {
+                let when = format!("{when}, started on {new_home}");
+                assert_eq!(next_standby(state, &db, false), None, "{when}");
+                assert_eq!(next_standby(state, &db, true), None, "{when}");
+                let record = state.standbys.get(&db).unwrap();
+                assert_eq!(record.new_volume_on, Some(NodeId::new(new_home)), "{when}");
+                assert_eq!(record.generation, 1, "{when}");
+                b_sweeps(state, volumes.path());
+                assert!(receipt.exists(), "b deleted the copy {when}");
+                assert!(matches!(
+                    crate::standby::failover::manual(state, &db, None),
+                    Err(crate::standby::failover::FailoverRefusal::StartedAfresh { .. })
+                ));
+            };
+            holds(&inner.state, "at first");
+
+            assert!(
+                inner
+                    .apply_request(&move_request(&db, 0, new_home, "d"))
+                    .is_none()
+            );
+            inner.apply_request(&RaftRequest::Move(Box::new(MoveChange::Cancel {
+                id: MoveId(1),
+                reason: "operator".into(),
+                at_unix_ms: 3,
+            })));
+            holds(&inner.state, "after a cancelled move");
+
+            assert!(
+                inner
+                    .apply_request(&move_request(&db, 0, new_home, "d"))
+                    .is_none()
+            );
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                assert!(inner.apply_request(&move_advance(2, 1, phase)).is_none());
+            }
+            assert_eq!(node_of(&inner, &db, 0), "d");
+            holds(&inner.state, "after a finished move");
+
+            let snapshot = serde_json::to_vec(&inner.state).unwrap();
+            let mut restored: DesiredState = serde_json::from_slice(&snapshot).unwrap();
+            restored.enter_recovery_epoch(7);
+            holds(&restored, "after a council recovery");
+
+            // A stop and a start place it again at the same epoch.
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            b_sweeps(&inner.state, volumes.path());
+            place_db(&mut inner, &db, "d");
+            holds(&inner.state, "after a stop");
+
+            standby_db(&mut inner, "d", false);
+            assert!(inner.state.standbys.get(&db).is_none());
+            b_sweeps(&inner.state, volumes.path());
+            assert!(!receipt.exists(), "released with [standby]");
+            standby_db(&mut inner, "d", true);
+            assert!(matches!(
+                next_standby(&inner.state, &db, false),
+                Some(crate::standby::StandbyChange::Assign { .. })
+            ));
+        }
+    }
+
+    /// #3453: placed back on the node the copy was taken from, by the
+    /// scheduler or by a move, the app may still run on another volume than
+    /// the copied one (a wiped disk), so the copy stays held.
+    #[test]
+    fn an_app_back_on_its_old_home_keeps_the_old_copy() {
+        use crate::moves::MovePhase::*;
+        for by_move in [false, true] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            // Its labels stopped matching a, and then matched again.
+            place_db(&mut inner, &db, "c");
+            if by_move {
+                assert!(
+                    inner
+                        .apply_request(&move_request(&db, 0, "c", "a"))
+                        .is_none()
+                );
+                for phase in [Prepared, SourceFenced, StateReady, ActivationAuthorised] {
+                    assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+                }
+            } else {
+                place_db(&mut inner, &db, "a");
+            }
+            assert_eq!(node_of(&inner, &db, 0), "a");
+            assert_eq!(next_standby(&inner.state, &db, false), None);
+            assert!(
+                refusal(inner.apply_request(&standby_cut(&db, 1, "b", 2)))
+                    .contains("was started afresh on c")
+            );
+            let refused = crate::standby::failover::manual(&inner.state, &db, None).unwrap_err();
+            assert!(
+                refused.to_string().contains("was started afresh on c"),
+                "{refused}"
+            );
+        }
     }
 
     /// Re-check of #3292, item 3: a failover's order outlives it, and its

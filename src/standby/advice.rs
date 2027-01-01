@@ -79,27 +79,28 @@ pub fn after_retiring(holders: &[&str]) -> Option<String> {
     match holders {
         [] => None,
         [holder] => Some(format!(
-            "the app then starts empty; {}",
-            keep_the_copy(holder)
+            "the app then starts empty and without a standby; {}",
+            by_hand_only(holder)
         )),
         _ => Some(format!(
-            "those apps then start empty; for each, {}",
-            keep_the_copy("the node holding it")
+            "those apps then start empty and without a standby; for each, {}",
+            by_hand_only("the node holding it")
         )),
     }
 }
 
 /// How to get an old volume's data out of a standby copy on `holder` that
-/// no failover will use any more, and what deletes the copy before then. A
-/// move hands the app a new epoch, even a cancelled one, and the leader
-/// then takes the volume it runs on for the one to copy.
-pub fn keep_the_copy(holder: &str) -> String {
+/// no failover will use any more, and how long it's there.
+pub fn by_hand_only(holder: &str) -> String {
     format!(
-        "its standby copy can only be taken out by hand, with root on {holder}, and until you \
-         have, don't move the app or run `relish drain --move-volumes` on its node: a move \
-         deletes the copy"
+        "its standby copy can only be taken out by hand, with root on {holder}, and stays there \
+         until you drop `[standby]` from the app"
     )
 }
+
+/// What a held-back copy means for the volume the app runs on meanwhile.
+pub const NO_STANDBY_MEANWHILE: &str = "The volume the app runs on now has no standby: if that \
+     node dies, neither copy takes over by itself";
 
 /// How to get the app's new volume copied while its standby on `holder`
 /// keeps the old one's last copy. Dropping `[standby]` deletes that copy, so

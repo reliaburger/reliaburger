@@ -63,6 +63,14 @@ fn seeded() -> Standbys {
     standbys
 }
 
+/// Where the record says the app was started afresh, once its replica is
+/// placed on `home` at `epoch`.
+fn afresh(standbys: &Standbys, home: &str, epoch: u64) -> Option<NodeId> {
+    let mut standbys = standbys.clone();
+    standbys.note_placement(&db(), &node(home), epoch);
+    standbys.get(&db()).unwrap().new_volume_on.clone()
+}
+
 /// Review of #3288: a replica on another node at no later epoch runs on a
 /// new volume, so a node holding a whole copy keeps it, whatever the
 /// record's phase; a move's new epoch, the same home, or no whole copy
@@ -70,33 +78,61 @@ fn seeded() -> Standbys {
 #[test]
 fn a_replica_elsewhere_at_the_same_epoch_runs_on_a_new_volume() {
     let mut standbys = seeded();
-    let seeding = standbys.get(&db()).unwrap().clone();
-    assert!(!seeding.new_volume_elsewhere(&node("c"), 0));
+    assert_eq!(afresh(&standbys, "c", 0), None);
     standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
-    let current = standbys.get(&db()).unwrap().clone();
-    assert!(current.new_volume_elsewhere(&node("c"), 0));
-    assert!(current.new_volume_elsewhere(&node("b"), 0));
-    assert!(!current.new_volume_elsewhere(&node("c"), 1));
-    assert!(!current.new_volume_elsewhere(&node("a"), 0));
+    assert_eq!(afresh(&standbys, "c", 0), Some(node("c")));
+    assert_eq!(afresh(&standbys, "b", 0), Some(node("b")));
+    assert_eq!(afresh(&standbys, "c", 1), None);
+    assert_eq!(afresh(&standbys, "a", 0), None);
     // Re-seeding on c, or lost: b's whole cut still counts.
     standbys
         .apply(&assign("a", "c", 0, 20), &on("a", 0))
         .unwrap();
-    assert!(
-        standbys
-            .get(&db())
-            .unwrap()
-            .new_volume_elsewhere(&node("d"), 0)
-    );
+    assert_eq!(afresh(&standbys, "d", 0), Some(node("d")));
     standbys
         .apply(&lose("nothing ready", 30), &on("a", 0))
         .unwrap();
+    assert_eq!(afresh(&standbys, "d", 0), Some(node("d")));
+}
+
+/// #3453: once the app was started afresh, the record holds the old copy
+/// wherever the app goes next: no later placement, assignment or loss ends
+/// it, and no cut is recorded over it, back on the old home included. It
+/// goes with the record.
+#[test]
+fn a_fresh_start_is_remembered_until_the_record_goes() {
+    let mut standbys = seeded();
+    standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
+    for (home, epoch) in [("c", 0), ("d", 1), ("a", 2), ("a", 0)] {
+        standbys.note_placement(&db(), &node(home), epoch);
+        let record = standbys.get(&db()).unwrap();
+        assert_eq!(record.new_volume_on, Some(node("c")), "on {home}@{epoch}");
+        assert!(record.held_back());
+    }
+    let refused = standbys
+        .apply(&cut(1, "b", 2, 20), &on("a", 0))
+        .unwrap_err();
     assert!(
-        standbys
-            .get(&db())
-            .unwrap()
-            .new_volume_elsewhere(&node("d"), 0)
+        matches!(refused, StandbyRefusal::StartedAfresh { .. }),
+        "{refused}"
     );
+    let said = refused.to_string();
+    let out = said.find("copy the old volume's files out").expect(&said);
+    assert!(out < said.find("drop `[standby]`").expect(&said), "{said}");
+    standbys
+        .apply(&assign("a", "c", 0, 30), &on("a", 0))
+        .unwrap();
+    standbys
+        .apply(&lose("nothing ready", 40), &on("a", 0))
+        .unwrap();
+    let record = standbys.get(&db()).unwrap();
+    assert_eq!(record.new_volume_on, Some(node("c")));
+    assert_eq!(record.last_whole_cut.as_ref().unwrap().cut.name, "g-1");
+    assert!(standbys.forget(&db()));
+    standbys
+        .apply(&assign("c", "b", 0, 50), &on("c", 0))
+        .unwrap();
+    assert!(!standbys.get(&db()).unwrap().held_back());
 }
 
 /// Review of #3288: the newest whole cut and its node outlive a new
@@ -183,7 +219,7 @@ fn a_cut_of_a_volume_recreated_in_place_is_held_back() {
             at_unix_ms: 25
         })
     );
-    assert!(record.held_back(&node("a"), 0));
+    assert!(record.held_back());
     // Any later cut is held back, even one of the old identity.
     assert!(matches!(
         standbys.apply(&report(a_cut(3, 30, 0), 1), &on("a", 0)),

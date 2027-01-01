@@ -620,13 +620,7 @@ pub(crate) fn council_app_evidence(
                         .scheduling
                         .get(app_id)
                         .and_then(|placements| placements.first())
-                        .map(|placement| {
-                            let epoch = desired.moves.epoch(&crate::moves::Replica {
-                                app: app_id.clone(),
-                                ordinal: placement.ordinal,
-                            });
-                            (&placement.node_id, epoch)
-                        }),
+                        .map(|placement| &placement.node_id),
                     now_unix_secs.saturating_mul(1000),
                     home_heard_unix_ms,
                 )

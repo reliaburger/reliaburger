@@ -831,6 +831,8 @@ pub struct Compatibility {
 /// `StandbyEvidence`, in `GET /v1/diagnostics/apps`, gains the optional
 /// `home_silent_secs`, `whole_copy` and `no_failover`, and its
 /// `copy_age_secs` stops when the app's node was last heard from (#3452).
+/// `StandbyRecord` gains a required `new_volume_on` (state), so a 0.4.2
+/// snapshot with a standby isn't read (#3453).
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

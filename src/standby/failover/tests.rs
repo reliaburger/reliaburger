@@ -467,14 +467,61 @@ fn a_failover_is_in_flight_until_it_ends_and_is_kept_while_latest() {
 /// it's never mistaken for one, before or after the hand-over.
 #[test]
 fn a_failover_is_not_a_new_volume_elsewhere() {
-    let state = current();
-    let before = state.standbys.get(&db()).unwrap();
-    assert!(!before.new_volume_elsewhere(&node("b"), 1));
-    assert!(before.new_volume_elsewhere(&node("b"), 0));
-    let mut state = state;
+    let mut state = current();
+    state.standbys.note_placement(&db(), &node("b"), 1);
+    assert!(!state.standbys.get(&db()).unwrap().held_back());
     apply(&mut state, &change()).unwrap();
-    let after = state.standbys.get(&db()).unwrap();
-    assert!(!after.new_volume_elsewhere(&node("b"), 1));
+    state.standbys.note_placement(&db(), &node("b"), 1);
+    assert!(!state.standbys.get(&db()).unwrap().held_back());
+}
+
+/// #3453: while the record holds the copy of a volume the app was started
+/// afresh without, nobody fails it over onto that copy, back on its old
+/// home included: not the leader, not an operator, and the council refuses
+/// an entry that says otherwise. The refusal says the current volume has no
+/// standby, and how to give it one, in order.
+#[test]
+fn a_failover_onto_a_copy_from_before_a_fresh_start_is_refused() {
+    for (home, epoch) in [("c", 0), ("a", 0)] {
+        let mut state = current();
+        state.standbys.note_placement(&db(), &node("c"), 0);
+        state.scheduling.get_mut(&db()).unwrap()[0].node_id = node(home);
+        state.standbys.note_placement(&db(), &node(home), epoch);
+        let refused = manual(&state, &db(), None).unwrap_err();
+        assert!(
+            matches!(refused, FailoverRefusal::StartedAfresh { .. }),
+            "on {home}: {refused}"
+        );
+        let said = refused.to_string();
+        for part in [
+            "started afresh on c",
+            "has no standby",
+            "neither copy takes over",
+            "with root on b",
+        ] {
+            assert!(said.contains(part), "no {part:?}: {said}");
+        }
+        let out = said.find("copy the old volume's files out").expect(&said);
+        assert!(out < said.find("drop `[standby]`").expect(&said), "{said}");
+        assert!(candidates(&state, false).is_empty());
+        for automatic in [false, true] {
+            let entry = FailoverChange {
+                from: node(home),
+                automatic,
+                ..change()
+            };
+            assert_eq!(admit(&state, &entry).unwrap_err(), refused);
+        }
+        // What `wtf` and `inspect` ask.
+        let evidence = crate::standby::evidence::failover_evidence(
+            &state,
+            &db(),
+            fresh_heard(),
+            &Default::default(),
+            None,
+        );
+        assert_eq!(evidence.no_failover.as_deref(), Some(said.as_str()));
+    }
 }
 
 /// `relish volumes failover` names the app, and the node when it wants to

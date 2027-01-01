@@ -138,6 +138,24 @@ pub enum FailoverRefusal {
         /// What the record says instead, with a leading `: `.
         why: String,
     },
+    /// The app was started afresh with a new volume, and its standby keeps
+    /// the last copy of the old one (#3453): no one may fail it over onto
+    /// that copy until the operator drops `[standby]`.
+    #[error(
+        "{app} was started afresh on {node} with a new volume, and its standby on {holder} keeps \
+         the last copy of the one before, so a failover would throw away what the app wrote \
+         since. {}. To give it one, {}",
+        super::advice::NO_STANDBY_MEANWHILE,
+        super::advice::start_over(holder)
+    )]
+    StartedAfresh {
+        /// The app.
+        app: String,
+        /// The node it was first started afresh on.
+        node: String,
+        /// The node holding the old volume's copy.
+        holder: String,
+    },
     /// The change names another node, generation or cut than the record.
     #[error(
         "{app}'s standby holds cut {held} of generation {generation} on {node}; the failover named {named}"
@@ -237,14 +255,16 @@ pub fn bridged_by_cancels(
 /// at `epoch`), and be on another node. The cut's epoch is `epoch`, or an
 /// earlier one the replica only left through cancelled moves
 /// ([`bridged_by_cancels`]): a home that dies during a drain whose move it
-/// cancelled still has its copy.
+/// cancelled still has its copy. None once the app was started afresh
+/// with a new volume, back on its old home or not: the copy isn't of the
+/// volume it runs on (#3453).
 pub fn usable_for<'a>(
     state: &DesiredState,
     record: &'a StandbyRecord,
     home: &NodeId,
     epoch: u64,
 ) -> Option<&'a WholeCut> {
-    if &record.home != home || record.epoch > epoch {
+    if record.new_volume_on.is_some() || &record.home != home || record.epoch > epoch {
         return None;
     }
     let whole = record.last_whole_cut.as_ref()?;
@@ -265,6 +285,18 @@ fn no_usable_cut(
     home: &NodeId,
     epoch: u64,
 ) -> FailoverRefusal {
+    if let Some((first, whole)) = record.and_then(|record| {
+        record
+            .new_volume_on
+            .as_ref()
+            .zip(record.last_whole_cut.as_ref())
+    }) {
+        return FailoverRefusal::StartedAfresh {
+            app: app.to_string(),
+            node: first.to_string(),
+            holder: whole.node.to_string(),
+        };
+    }
     let why = match record {
         None => ": it has no standby record".to_string(),
         Some(record) if &record.home != home => format!(
@@ -735,7 +767,7 @@ pub fn withheld_all(
     let Some(record) = state.standbys.get(&change.app) else {
         return reasons;
     };
-    if record.held_back(&change.from, change.epoch) {
+    if record.held_back() {
         reasons.push(Withheld::HeldBack);
     }
     // Settled, or re-seeding only because a cancelled move handed the
@@ -868,7 +900,7 @@ pub fn candidates(state: &DesiredState, automatic_only: bool) -> Vec<FailoverCha
         // longer runs on: failing over onto it would throw away the new
         // one. That's an operator's call (`relish volumes failover`), never
         // the leader's ([`withheld`] says so too).
-        if automatic_only && record.held_back(&home, epoch) {
+        if automatic_only && record.held_back() {
             continue;
         }
         let Some(whole) = usable_for(state, record, &home, epoch) else {
