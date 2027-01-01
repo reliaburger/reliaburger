@@ -4,12 +4,13 @@ says what each file means.
 
 Three Beta rows ride on it:
 
-- Secrets encrypted to the cluster key: every heavy check reads the digest
+- Secrets encrypted to their namespace's key (the row's old name says "the
+  cluster key"; `default` shared it up to 0.4.2): every heavy check reads the digest
   of each instance's decrypted `SOAK_SECRET` and compares it with the digest
   the harness expects; at the end the plaintext appears nowhere in the
   evidence, in Bun's journal or in the nodes' log exports.
-- Secret key rotation and a key per namespace: once a tier the cluster key
-  and the soak-secret namespace's key are rotated, finalised too early
+- Secret key rotation and a key per namespace: once a tier `default`'s key
+  (the `cluster` scope here) and the soak-secret namespace's key are rotated, finalised too early
   (refused, naming the app), re-encrypted, rolled and finalised.
 - Secrets from an exec provider: the same reads check `SOAK_PROVIDED`, which
   a provider on each node answers from a root-only file, after every start,

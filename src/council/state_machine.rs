@@ -2124,11 +2124,7 @@ impl StateMachineInner {
                     },
                 });
             }
-            RaftRequest::RotateSecretKey {
-                scope,
-                new_keypair,
-                resealed,
-            } => {
+            RaftRequest::RotateSecretKey { scope, new_keypair } => {
                 // Idempotent retry of the *same* rotation (deduped on the
                 // new generation number): keep the first-applied keypair,
                 // change nothing.
@@ -2158,17 +2154,6 @@ impl StateMachineInner {
                             .to_string(),
                     });
                 }
-                let first_key = !self
-                    .state
-                    .security_state
-                    .age_keypairs
-                    .iter()
-                    .any(|kp| kp.scope == *scope);
-                if !resealed.is_empty()
-                    && let Err(reason) = self.check_reseal(scope, first_key, resealed)
-                {
-                    return Some(CouncilResponse::Refused { reason });
-                }
                 // Mark existing keypairs with the same scope as read-only
                 for kp in &mut self.state.security_state.age_keypairs {
                     if kp.scope == *scope {
@@ -2180,9 +2165,27 @@ impl StateMachineInner {
                     .security_state
                     .age_keypairs
                     .push(new_keypair.clone());
-                if first_key && let AgeKeyScope::Namespace(namespace) = scope {
-                    self.adopt_namespace_key(namespace, resealed);
+            }
+            RaftRequest::WithNamespaceKeys { keys, change } => {
+                let adopted = self.adopt_namespace_keys(keys);
+                let response = self.apply_request_at(change, position);
+                // A namespace and its key commit together or not at all:
+                // a change that changed nothing leaves no key behind.
+                if matches!(
+                    response,
+                    Some(
+                        CouncilResponse::Refused { .. }
+                            | CouncilResponse::PolicyGenerationMoved { .. }
+                            | CouncilResponse::LeaseGenerationMoved { .. }
+                            | CouncilResponse::RevisionMoved
+                    )
+                ) {
+                    self.state
+                        .security_state
+                        .age_keypairs
+                        .retain(|keypair| !adopted.contains(&keypair.scope));
                 }
+                return response;
             }
             RaftRequest::FinalizeSecretRotation { scope } => {
                 // Retire the old (read-only) keys for this scope, but only if an
@@ -3949,7 +3952,9 @@ impl StateMachineInner {
                 for repository in lease.repositories.keys() {
                     self.state.manifest_catalog.retire_repository(repository);
                 }
+                let namespace = lease.namespace.clone();
                 self.state.test_leases.remove(lease_id);
+                self.forget_test_namespace_key(&namespace);
             }
             RaftRequest::TestLeaseCleanupFailed { lease_id, reason } => {
                 let Some(lease) = self.state.test_leases.get_mut(lease_id) else {
@@ -4612,97 +4617,73 @@ impl StateMachineInner {
         self.record_secret_seals(app_id, spec);
     }
 
-    /// The scope whose key seals `app_id`'s secrets: its namespace's key
-    /// when one exists, the cluster-wide key otherwise — mirroring the
-    /// agent's decrypt order (namespace first, then cluster-wide).
+    /// The scope whose key seals `app_id`'s secrets: its namespace's, the
+    /// only keys the agent decrypts its values with (#3409).
     fn effective_secret_scope(&self, app_id: &crate::meat::types::AppId) -> AgeKeyScope {
-        let ns_scope = AgeKeyScope::Namespace(app_id.namespace.clone());
-        let has_ns_key = self
-            .state
-            .security_state
-            .age_keypairs
-            .iter()
-            .any(|kp| kp.scope == ns_scope);
-        if has_ns_key {
-            ns_scope
-        } else {
-            AgeKeyScope::ClusterWide
-        }
+        AgeKeyScope::Namespace(app_id.namespace.clone())
     }
 
-    /// Whether `resealed` may ride on this rotation (F05 I4): only a
-    /// namespace's first key re-seals, only its own apps' values, and only
-    /// values still exactly as the leader read them. An apply that landed
-    /// in between makes the whole entry stale; the leader tries again.
-    fn check_reseal(
-        &self,
-        scope: &AgeKeyScope,
-        first_key: bool,
-        resealed: &[crate::sesame::types::ResealedSecret],
-    ) -> Result<(), String> {
-        let AgeKeyScope::Namespace(namespace) = scope else {
-            return Err("only a namespace's first secret key re-seals stored values".to_string());
-        };
-        if !first_key {
-            return Err(format!(
-                "namespace {namespace} already has a secret key; only its first key re-seals \
-                 stored values"
-            ));
-        }
-        for entry in resealed {
-            let name = format!("{}/{}", entry.app_id, entry.env_key);
-            if entry.app_id.namespace != *namespace {
-                return Err(format!(
-                    "cannot re-seal {name} under namespace {namespace}'s key: \
-                     it belongs to another namespace"
-                ));
-            }
-            if !crate::sesame::secret::is_encrypted(&entry.sealed) {
-                return Err(format!("re-sealed value for {name} is not ENC[AGE:...]"));
-            }
-            let current = self
+    /// Drop a finished test lease's namespace key and seal records (#3409).
+    ///
+    /// Every namespace gets a key, and a test namespace is made for one
+    /// run, so without this each run would leave a key behind for good.
+    /// Only a reserved test namespace that nothing uses any more loses its
+    /// key: no lease, no declaration and no app.
+    fn forget_test_namespace_key(&mut self, namespace: &str) {
+        let in_use = !crate::testkit::lease::valid_test_namespace(namespace)
+            || self.state.namespaces.contains_key(namespace)
+            || self
+                .state
+                .test_leases
+                .values()
+                .any(|lease| lease.namespace == namespace)
+            || self
                 .state
                 .apps
-                .get(&entry.app_id)
-                .and_then(|spec| spec.env.get(&entry.env_key));
-            let unchanged = current.is_some_and(|value| {
-                value.is_encrypted() && value.as_str() == entry.previous.as_str()
-            });
-            if !unchanged {
-                return Err(format!(
-                    "stale re-seal: {name} changed after the leader read it"
-                ));
-            }
+                .keys()
+                .any(|app_id| app_id.namespace == namespace);
+        if in_use {
+            return;
         }
-        Ok(())
+        let scope = AgeKeyScope::Namespace(namespace.to_string());
+        self.state
+            .security_state
+            .age_keypairs
+            .retain(|keypair| keypair.scope != scope);
+        self.state
+            .security_state
+            .secret_seals
+            .retain(|_, seal| seal.scope != scope);
     }
 
-    /// Switch `namespace` to its first key: write the re-sealed values and
-    /// record every app's seals under the namespace scope, which is now
-    /// its effective one (F05 I4).
-    fn adopt_namespace_key(
+    /// Adopt each of `keys` whose namespace has no secret key yet, and
+    /// return the scopes adopted (#3409).
+    ///
+    /// Only a first key comes this way: generation 0, for a namespace. The
+    /// leader read its state a moment before proposing, so two entries can
+    /// carry a key for the same namespace; the first one applied wins on
+    /// every replica, and the other is dropped.
+    fn adopt_namespace_keys(
         &mut self,
-        namespace: &str,
-        resealed: &[crate::sesame::types::ResealedSecret],
-    ) {
-        for entry in resealed {
-            if let Some(spec) = self.state.apps.get_mut(&entry.app_id) {
-                spec.env.insert(
-                    entry.env_key.clone(),
-                    crate::config::EnvValue::Encrypted(entry.sealed.clone()),
-                );
+        keys: &[crate::sesame::types::AgeKeypair],
+    ) -> Vec<AgeKeyScope> {
+        let mut adopted = Vec::new();
+        for keypair in keys {
+            let first_key_of_a_namespace = matches!(keypair.scope, AgeKeyScope::Namespace(_))
+                && keypair.generation == 0
+                && !keypair.read_only;
+            let taken = self
+                .state
+                .security_state
+                .age_keypairs
+                .iter()
+                .any(|existing| existing.scope == keypair.scope);
+            if first_key_of_a_namespace && !taken {
+                self.state.security_state.age_keypairs.push(keypair.clone());
+                adopted.push(keypair.scope.clone());
             }
         }
-        let in_namespace: Vec<(crate::meat::types::AppId, crate::config::app::AppSpec)> = self
-            .state
-            .apps
-            .iter()
-            .filter(|(app_id, _)| app_id.namespace == namespace)
-            .map(|(app_id, spec)| (app_id.clone(), spec.clone()))
-            .collect();
-        for (app_id, spec) in &in_namespace {
-            self.record_secret_seals(app_id, spec);
-        }
+        adopted
     }
 
     /// Record the sealing generation for each of `spec`'s encrypted env
@@ -9293,17 +9274,8 @@ mod tests {
         .unwrap()
     }
 
-    fn reseal(app: &AppId, previous: &str, sealed: &str) -> crate::sesame::types::ResealedSecret {
-        crate::sesame::types::ResealedSecret {
-            app_id: app.clone(),
-            env_key: "DB_PASSWORD".to_string(),
-            previous: previous.to_string(),
-            sealed: sealed.to_string(),
-        }
-    }
-
-    /// A state with the cluster key at generation 0 and one app with a
-    /// cluster-sealed value in each of team-a and team-b.
+    /// A state with the cluster key at generation 0 and one app with an
+    /// encrypted value in each of team-a and team-b.
     fn two_tenant_state() -> (StateMachineInner, AppId, AppId) {
         use crate::sesame::types::AgeKeyScope;
         let mut inner = StateMachineInner::default();
@@ -9323,121 +9295,208 @@ mod tests {
         (inner, web, api)
     }
 
-    #[test]
-    fn a_namespaces_first_key_reseals_its_values_in_the_same_entry() {
-        use crate::sesame::types::AgeKeyScope;
-        let (mut inner, web, api) = two_tenant_state();
-        let team_a = AgeKeyScope::Namespace("team-a".into());
+    fn plain_namespace() -> Box<crate::config::NamespaceSpec> {
+        Box::new(toml::from_str("").unwrap())
+    }
 
-        let response = inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: team_a.clone(),
-            new_keypair: test_age_keypair(team_a.clone(), 0, false),
-            resealed: vec![reseal(&web, "ENC[AGE:a-old]", "ENC[AGE:a-new]")],
+    /// #3409: the key rides in the entry that makes the namespace, so no
+    /// replica ever holds one without the other.
+    #[test]
+    fn a_namespace_and_its_first_key_commit_in_one_entry() {
+        use crate::sesame::types::AgeKeyScope;
+        let mut inner = StateMachineInner::default();
+        let shop = AgeKeyScope::Namespace("shop".into());
+        let key = test_age_keypair(shop.clone(), 0, false);
+
+        let response = inner.apply_request(&RaftRequest::WithNamespaceKeys {
+            keys: vec![key.clone()],
+            change: Box::new(RaftRequest::NamespaceSpec {
+                name: "shop".into(),
+                spec: plain_namespace(),
+            }),
         });
 
         assert!(
             !matches!(response, Some(CouncilResponse::Refused { .. })),
             "{response:?}"
         );
-        assert_eq!(
-            inner.state.apps[&web].env["DB_PASSWORD"].as_str(),
-            "ENC[AGE:a-new]"
-        );
-        assert_eq!(inner.state.apps[&web].env["MODE"].as_str(), "plain");
-        assert_eq!(
-            inner.state.apps[&api].env["DB_PASSWORD"].as_str(),
-            "ENC[AGE:b-old]",
-            "another namespace's values are untouched"
-        );
+        assert!(inner.state.namespaces.contains_key("shop"));
+        assert_eq!(inner.state.security_state.age_keypairs, [key]);
+    }
+
+    /// The app's seals are recorded under the key that arrived with it.
+    #[test]
+    fn an_apps_first_write_records_its_seals_under_the_key_it_came_with() {
+        use crate::sesame::types::AgeKeyScope;
+        let mut inner = StateMachineInner::default();
+        let team_a = AgeKeyScope::Namespace("team-a".into());
+        let web = AppId::new("web", "team-a");
+
+        inner.apply_request(&RaftRequest::WithNamespaceKeys {
+            keys: vec![test_age_keypair(team_a.clone(), 0, false)],
+            change: Box::new(RaftRequest::AppSpec {
+                app_id: web.clone(),
+                spec: Box::new(app_with_secret("ENC[AGE:a]")),
+            }),
+        });
+
         let seal = &inner.state.security_state.secret_seals["team-a/web/DB_PASSWORD"];
         assert_eq!((&seal.scope, seal.generation), (&team_a, 0));
-        assert!(
-            inner
-                .state
-                .security_state
-                .age_keypairs
-                .iter()
-                .all(|kp| !kp.read_only),
-            "a namespace's first key starts no cluster rotation"
-        );
     }
 
     #[test]
-    fn a_stale_reseal_is_refused_and_creates_no_key() {
+    fn a_change_that_is_refused_leaves_no_namespace_key_behind() {
         use crate::sesame::types::AgeKeyScope;
-        let (mut inner, web, _) = two_tenant_state();
-        // An apply landed after the leader read the value.
-        inner.apply_request(&RaftRequest::AppSpec {
-            app_id: web.clone(),
-            spec: Box::new(app_with_secret("ENC[AGE:a-reapplied]")),
-        });
-        let team_a = AgeKeyScope::Namespace("team-a".into());
+        let mut inner = StateMachineInner::default();
+        // A test-lease namespace needs a leased write, so this is refused.
+        let name = "rbtest-0123456789abcdef";
+        assert!(crate::testkit::lease::valid_test_namespace(name));
 
-        let response = inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: team_a.clone(),
-            new_keypair: test_age_keypair(team_a, 0, false),
-            resealed: vec![reseal(&web, "ENC[AGE:a-old]", "ENC[AGE:a-new]")],
-        });
-
-        assert!(
-            matches!(response, Some(CouncilResponse::Refused { ref reason }) if reason.contains("stale")),
-            "{response:?}"
-        );
-        assert!(!inner.state.security_state.has_namespace_key("team-a"));
-        assert_eq!(
-            inner.state.apps[&web].env["DB_PASSWORD"].as_str(),
-            "ENC[AGE:a-reapplied]"
-        );
-    }
-
-    #[test]
-    fn a_namespace_key_cannot_reseal_another_namespaces_values() {
-        use crate::sesame::types::AgeKeyScope;
-        let (mut inner, _, api) = two_tenant_state();
-        let team_a = AgeKeyScope::Namespace("team-a".into());
-
-        let response = inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: team_a.clone(),
-            new_keypair: test_age_keypair(team_a, 0, false),
-            resealed: vec![reseal(&api, "ENC[AGE:b-old]", "ENC[AGE:stolen]")],
+        let response = inner.apply_request(&RaftRequest::WithNamespaceKeys {
+            keys: vec![test_age_keypair(
+                AgeKeyScope::Namespace(name.into()),
+                0,
+                false,
+            )],
+            change: Box::new(RaftRequest::NamespaceSpec {
+                name: name.into(),
+                spec: plain_namespace(),
+            }),
         });
 
         assert!(
             matches!(response, Some(CouncilResponse::Refused { .. })),
             "{response:?}"
         );
-        assert_eq!(
-            inner.state.apps[&api].env["DB_PASSWORD"].as_str(),
-            "ENC[AGE:b-old]"
-        );
-        assert!(!inner.state.security_state.has_namespace_key("team-a"));
+        assert!(inner.state.security_state.age_keypairs.is_empty());
+        assert!(inner.state.namespaces.is_empty());
     }
 
+    /// Two entries can carry a key for one namespace, when the leader read
+    /// its state before the first applied. The first wins on every replica.
     #[test]
-    fn only_a_namespaces_first_key_reseals() {
+    fn a_namespace_keeps_the_first_key_it_was_given() {
         use crate::sesame::types::AgeKeyScope;
-        let (mut inner, web, _) = two_tenant_state();
-        let team_a = AgeKeyScope::Namespace("team-a".into());
-        inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: team_a.clone(),
-            new_keypair: test_age_keypair(team_a.clone(), 0, false),
-            resealed: Vec::new(),
+        let mut inner = StateMachineInner::default();
+        let shop = AgeKeyScope::Namespace("shop".into());
+        let first = test_age_keypair(shop.clone(), 0, false);
+        let mut second = test_age_keypair(shop.clone(), 0, false);
+        second.public_key = "age1second".into();
+
+        for key in [&first, &second] {
+            inner.apply_request(&RaftRequest::WithNamespaceKeys {
+                keys: vec![key.clone()],
+                change: Box::new(RaftRequest::NamespaceSpec {
+                    name: "shop".into(),
+                    spec: plain_namespace(),
+                }),
+            });
+        }
+
+        assert_eq!(inner.state.security_state.age_keypairs, [first]);
+    }
+
+    /// A test lease's namespace is made for one run and never used again,
+    /// so its key goes with the lease, or every `relish test` run would
+    /// leave a key behind for good. A key in use elsewhere stays.
+    #[test]
+    fn a_finished_test_lease_takes_its_namespaces_key_with_it() {
+        use crate::sesame::types::AgeKeyScope;
+        let mut inner = StateMachineInner::default();
+        let shop = test_age_keypair(AgeKeyScope::Namespace("shop".into()), 0, false);
+        inner.state.security_state.age_keypairs.push(shop.clone());
+        assert!(
+            inner
+                .apply_request(&RaftRequest::TestLeaseCreate(test_lease("run1", 100)))
+                .is_none()
+        );
+        let app_id = AppId::new("web", "rbtest-run1");
+        let response = inner.apply_request(&RaftRequest::WithNamespaceKeys {
+            keys: vec![test_age_keypair(
+                AgeKeyScope::Namespace("rbtest-run1".into()),
+                0,
+                false,
+            )],
+            change: Box::new(RaftRequest::TestLeaseAppSpec {
+                lease_id: "run1".into(),
+                observed_at_unix_ms: 20,
+                app_id: app_id.clone(),
+                spec: Box::new(app_with_secret("ENC[AGE:a]")),
+            }),
+        });
+        assert!(response.is_none(), "{response:?}");
+        assert!(inner.state.security_state.has_namespace_key("rbtest-run1"));
+
+        for request in [
+            RaftRequest::TestLeaseBeginCleanup {
+                lease_id: "run1".into(),
+            },
+            RaftRequest::TestLeaseAppDelete {
+                lease_id: "run1".into(),
+                app_id,
+            },
+            RaftRequest::TestLeaseWorkloadsRetired {
+                lease_id: "run1".into(),
+            },
+            RaftRequest::TestLeaseFinishCleanup {
+                lease_id: "run1".into(),
+            },
+        ] {
+            let response = inner.apply_request(&request);
+            assert!(response.is_none(), "{request:?}: {response:?}");
+        }
+
+        assert!(inner.state.test_leases.is_empty());
+        assert_eq!(inner.state.security_state.age_keypairs, [shop]);
+        assert!(inner.state.security_state.secret_seals.is_empty());
+    }
+
+    /// Only a namespace's first key rides on a write: not the cluster's
+    /// key, not a later generation, not a key already read-only.
+    #[test]
+    fn only_a_namespaces_first_key_rides_on_a_write() {
+        use crate::sesame::types::AgeKeyScope;
+        let mut inner = StateMachineInner::default();
+        let shop = AgeKeyScope::Namespace("shop".into());
+
+        inner.apply_request(&RaftRequest::WithNamespaceKeys {
+            keys: vec![
+                test_age_keypair(AgeKeyScope::ClusterWide, 0, false),
+                test_age_keypair(shop.clone(), 1, false),
+                test_age_keypair(shop, 0, true),
+            ],
+            change: Box::new(RaftRequest::NamespaceSpec {
+                name: "shop".into(),
+                spec: plain_namespace(),
+            }),
         });
 
-        for scope in [team_a.clone(), AgeKeyScope::ClusterWide] {
-            let response = inner.apply_request(&RaftRequest::RotateSecretKey {
-                scope: scope.clone(),
-                new_keypair: test_age_keypair(scope.clone(), 1, false),
-                resealed: vec![reseal(&web, "ENC[AGE:a-old]", "ENC[AGE:a-new]")],
-            });
-            assert!(
-                matches!(response, Some(CouncilResponse::Refused { .. })),
-                "{scope:?}: {response:?}"
-            );
-        }
-        assert_eq!(
-            inner.state.apps[&web].env["DB_PASSWORD"].as_str(),
-            "ENC[AGE:a-old]"
+        assert!(inner.state.namespaces.contains_key("shop"));
+        assert!(inner.state.security_state.age_keypairs.is_empty());
+    }
+
+    /// #3409: an app's values are sealed for its namespace and no other
+    /// scope, whether or not the namespace has its key yet.
+    #[test]
+    fn an_apps_secrets_never_count_against_the_cluster_scope() {
+        use crate::sesame::types::AgeKeyScope;
+        let (mut inner, _, _) = two_tenant_state();
+        assert!(
+            inner.state.security_state.secret_seals.is_empty(),
+            "no namespace key existed to seal them, so nothing is recorded"
+        );
+        inner.apply_request(&RaftRequest::RotateSecretKey {
+            scope: AgeKeyScope::ClusterWide,
+            new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
+        });
+
+        let response = inner.apply_request(&RaftRequest::FinalizeSecretRotation {
+            scope: AgeKeyScope::ClusterWide,
+        });
+
+        assert!(
+            !matches!(response, Some(CouncilResponse::Refused { .. })),
+            "{response:?}"
         );
     }
 
@@ -9451,12 +9510,14 @@ mod tests {
         inner.apply_request(&RaftRequest::RotateSecretKey {
             scope: team_a.clone(),
             new_keypair: test_age_keypair(team_a.clone(), 0, false),
-            resealed: vec![reseal(&web, "ENC[AGE:a-old]", "ENC[AGE:a-gen0]")],
+        });
+        inner.apply_request(&RaftRequest::AppSpec {
+            app_id: web.clone(),
+            spec: Box::new(app_with_secret("ENC[AGE:a-gen0]")),
         });
         inner.apply_request(&RaftRequest::RotateSecretKey {
             scope: team_a.clone(),
             new_keypair: test_age_keypair(team_a.clone(), 1, false),
-            resealed: Vec::new(),
         });
         let cluster_read_only = |inner: &StateMachineInner| {
             inner
@@ -9499,21 +9560,6 @@ mod tests {
             .map(|kp| (kp.scope.clone(), kp.generation))
             .collect();
         assert_eq!(left, [(AgeKeyScope::ClusterWide, 0), (team_a, 1)]);
-
-        // A cluster rotation waits only for the cluster-sealed team-b value.
-        inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: AgeKeyScope::ClusterWide,
-            new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
-            resealed: Vec::new(),
-        });
-        let response = inner.apply_request(&RaftRequest::FinalizeSecretRotation {
-            scope: AgeKeyScope::ClusterWide,
-        });
-        assert!(
-            matches!(response, Some(CouncilResponse::Refused { ref reason })
-                if reason.contains("team-b/api/DB_PASSWORD") && !reason.contains("team-a")),
-            "{response:?}"
-        );
     }
 
     /// #709: the root CA backup is sealed to the operator, so nothing keeps
@@ -9536,7 +9582,6 @@ mod tests {
         inner.apply_request(&RaftRequest::RotateSecretKey {
             scope: AgeKeyScope::ClusterWide,
             new_keypair: next,
-            resealed: Vec::new(),
         });
         let response = inner.apply_request(&RaftRequest::FinalizeSecretRotation {
             scope: AgeKeyScope::ClusterWide,
@@ -9613,18 +9658,21 @@ mod tests {
             .state
             .security_state
             .age_keypairs
-            .push(test_age_keypair(AgeKeyScope::ClusterWide, 0, false));
+            .push(test_age_keypair(
+                AgeKeyScope::Namespace("default".into()),
+                0,
+                false,
+            ));
         // The app (and its seal record at generation 0) lands first…
         apply_app(&mut inner, "web", "default");
         // …then a rotation adds generation 1 and retires generation 0.
         inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: AgeKeyScope::ClusterWide,
-            new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
-            resealed: Vec::new(),
+            scope: AgeKeyScope::Namespace("default".into()),
+            new_keypair: test_age_keypair(AgeKeyScope::Namespace("default".into()), 1, false),
         });
 
         let response = inner.apply_request(&RaftRequest::FinalizeSecretRotation {
-            scope: AgeKeyScope::ClusterWide,
+            scope: AgeKeyScope::Namespace("default".into()),
         });
 
         let Some(CouncilResponse::Refused { reason }) = response else {
@@ -9655,12 +9703,15 @@ mod tests {
             .state
             .security_state
             .age_keypairs
-            .push(test_age_keypair(AgeKeyScope::ClusterWide, 0, false));
+            .push(test_age_keypair(
+                AgeKeyScope::Namespace("default".into()),
+                0,
+                false,
+            ));
         apply_app(&mut inner, "web", "default");
         inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: AgeKeyScope::ClusterWide,
-            new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
-            resealed: Vec::new(),
+            scope: AgeKeyScope::Namespace("default".into()),
+            new_keypair: test_age_keypair(AgeKeyScope::Namespace("default".into()), 1, false),
         });
 
         // The re-encrypt step: the spec is re-applied, which re-records
@@ -9668,7 +9719,7 @@ mod tests {
         apply_app(&mut inner, "web", "default");
 
         let response = inner.apply_request(&RaftRequest::FinalizeSecretRotation {
-            scope: AgeKeyScope::ClusterWide,
+            scope: AgeKeyScope::Namespace("default".into()),
         });
 
         assert!(
@@ -9700,13 +9751,11 @@ mod tests {
         inner.apply_request(&RaftRequest::RotateSecretKey {
             scope: AgeKeyScope::ClusterWide,
             new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
-            resealed: Vec::new(),
         });
 
         let response = inner.apply_request(&RaftRequest::RotateSecretKey {
             scope: AgeKeyScope::ClusterWide,
             new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 2, false),
-            resealed: Vec::new(),
         });
 
         let Some(CouncilResponse::Refused { reason }) = response else {
@@ -9737,13 +9786,11 @@ mod tests {
         inner.apply_request(&RaftRequest::RotateSecretKey {
             scope: AgeKeyScope::ClusterWide,
             new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
-            resealed: Vec::new(),
         });
 
         let response = inner.apply_request(&RaftRequest::RotateSecretKey {
             scope: AgeKeyScope::ClusterWide,
             new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
-            resealed: Vec::new(),
         });
 
         assert!(
@@ -9768,7 +9815,11 @@ mod tests {
             .state
             .security_state
             .age_keypairs
-            .push(test_age_keypair(AgeKeyScope::ClusterWide, 0, false));
+            .push(test_age_keypair(
+                AgeKeyScope::Namespace("default".into()),
+                0,
+                false,
+            ));
         // Insert the app directly so no seal entry is recorded.
         inner.state.apps.insert(
             crate::meat::types::AppId::new("web", "default"),
@@ -9776,12 +9827,11 @@ mod tests {
         );
 
         inner.apply_request(&RaftRequest::RotateSecretKey {
-            scope: AgeKeyScope::ClusterWide,
-            new_keypair: test_age_keypair(AgeKeyScope::ClusterWide, 1, false),
-            resealed: Vec::new(),
+            scope: AgeKeyScope::Namespace("default".into()),
+            new_keypair: test_age_keypair(AgeKeyScope::Namespace("default".into()), 1, false),
         });
         let response = inner.apply_request(&RaftRequest::FinalizeSecretRotation {
-            scope: AgeKeyScope::ClusterWide,
+            scope: AgeKeyScope::Namespace("default".into()),
         });
 
         let Some(CouncilResponse::Refused { reason }) = response else {
@@ -9793,7 +9843,7 @@ mod tests {
         // unblocks the finalize.
         apply_app(&mut inner, "web", "default");
         let response = inner.apply_request(&RaftRequest::FinalizeSecretRotation {
-            scope: AgeKeyScope::ClusterWide,
+            scope: AgeKeyScope::Namespace("default".into()),
         });
         assert!(!matches!(response, Some(CouncilResponse::Refused { .. })));
     }
@@ -9808,7 +9858,11 @@ mod tests {
             .state
             .security_state
             .age_keypairs
-            .push(test_age_keypair(AgeKeyScope::ClusterWide, 0, false));
+            .push(test_age_keypair(
+                AgeKeyScope::Namespace("default".into()),
+                0,
+                false,
+            ));
         apply_app(&mut inner, "web", "default");
         assert_eq!(inner.state.security_state.secret_seals.len(), 1);
 
@@ -14197,7 +14251,6 @@ mod tests {
                             gpu: None,
                             max_apps: Some(1),
                             max_replicas: None,
-                            secret_key: false,
                         }),
                     },
                 ),
@@ -14295,7 +14348,6 @@ mod tests {
                             gpu: None,
                             max_apps: Some(1),
                             max_replicas: None,
-                            secret_key: false,
                         }),
                     },
                 ),

@@ -1949,7 +1949,6 @@ async fn quota_blocked_job_shows_its_reason_in_status() {
                 gpu: None,
                 max_apps: None,
                 max_replicas: None,
-                secret_key: false,
             }),
         })
         .await

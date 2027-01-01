@@ -2646,7 +2646,6 @@ async fn runc_reusable_admission_preserves_warm_capacity_and_rechecks_queued_sec
         .write(RaftRequest::RotateSecretKey {
             scope: scope.clone(),
             new_keypair: replacement,
-            resealed: vec![],
         })
         .await
         .unwrap();

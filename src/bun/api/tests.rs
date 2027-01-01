@@ -5445,7 +5445,6 @@ async fn secret_public_key_exposes_only_current_public_material_to_scoped_reader
                 .write(crate::council::RaftRequest::RotateSecretKey {
                     scope: crate::sesame::types::AgeKeyScope::ClusterWide,
                     new_keypair: key,
-                    resealed: Vec::new(),
                 })
                 .await
                 .unwrap();
@@ -5521,8 +5520,14 @@ async fn secret_rotate_finalize_refusal_surfaces_as_conflict() {
 
     let (app, shutdown, tok) = router_for_council(council).await;
 
-    // …a rotation starts (gen 1)…
-    let status = post_status(app.clone(), "/v1/secret/rotate", &tok, "{}").await;
+    // …a rotation of its namespace's key starts (gen 1)…
+    let status = post_status(
+        app.clone(),
+        "/v1/secret/rotate",
+        &tok,
+        r#"{"namespace": "default"}"#,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "starting the rotation succeeds");
 
     // …and an early finalize is refused with the offender named.
@@ -5533,7 +5538,7 @@ async fn secret_rotate_finalize_refusal_surfaces_as_conflict() {
                 .uri("/v1/secret/rotate")
                 .header("authorization", format!("Bearer {tok}"))
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"finalize": true}"#))
+                .body(Body::from(r#"{"finalize": true, "namespace": "default"}"#))
                 .unwrap(),
         )
         .await
@@ -5568,8 +5573,7 @@ async fn secret_rotate_second_rotation_surfaces_as_conflict() {
     shutdown.cancel();
 }
 
-/// Give `namespace` its first key directly, as the leader's opt-in loop
-/// would, and return it.
+/// Give `namespace` its first key directly, and return it.
 async fn give_namespace_a_key(
     council: &crate::council::CouncilNode,
     namespace: &str,
@@ -5585,7 +5589,6 @@ async fn give_namespace_a_key(
         .write(crate::council::RaftRequest::RotateSecretKey {
             scope,
             new_keypair: key.clone(),
-            resealed: Vec::new(),
         })
         .await
         .unwrap();
@@ -5593,8 +5596,8 @@ async fn give_namespace_a_key(
 }
 
 /// F05 I4: `?namespace=` names a namespace's own public key, a namespace
-/// without one is a 404 that says what to do, and a token scoped to other
-/// namespaces can't ask.
+/// that doesn't exist is a 404 that says what to do, and a token scoped to
+/// other namespaces can't ask.
 #[tokio::test]
 async fn secret_public_key_serves_a_namespaces_own_key() {
     let council = seeded_council_with_ikm("public-key-namespace").await;
@@ -5669,7 +5672,7 @@ async fn secret_public_key_serves_a_namespaces_own_key() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(body.contains("secret_key = true"), "{body}");
+    assert!(body.contains("[namespace.team-b]"), "{body}");
 
     let (status, _) = ask(
         "/v1/secret/public-key?namespace=team-a",
@@ -5683,6 +5686,85 @@ async fn secret_public_key_serves_a_namespaces_own_key() {
     );
     let (status, _) = ask("/v1/secret/public-key", team_b_reader.plaintext).await;
     assert_eq!(status, StatusCode::OK, "the cluster key is still public");
+}
+
+/// #3409: a namespace's key is there the moment the namespace is, so a seal
+/// made straight after never uses the cluster's key; `default` has one from
+/// the start, and a namespace nobody made yet is a 404 that says what to do.
+#[tokio::test]
+async fn secret_public_key_of_a_namespace_made_a_moment_ago_is_its_own() {
+    let council = seeded_council_with_ikm("public-key-new-namespace").await;
+    let (admin, admin_secret) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = vec![admin];
+    let (tx, _rx) = mpsc::channel(1);
+    let app = router(
+        tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(council.clone()),
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+    );
+    let ask = |uri: &'static str| {
+        let app = app.clone();
+        let token = admin_secret.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let cluster_key = council
+        .security_state()
+        .await
+        .cluster_age_keypair()
+        .unwrap()
+        .public_key
+        .clone();
+
+    council
+        .write(crate::council::RaftRequest::NamespaceSpec {
+            name: "shop".into(),
+            spec: Box::new(toml::from_str("").unwrap()),
+        })
+        .await
+        .unwrap();
+    for uri in [
+        "/v1/secret/public-key?namespace=shop",
+        "/v1/secret/public-key?namespace=default",
+    ] {
+        let (status, body) = ask(uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let key = json["public_key"].as_str().unwrap();
+        assert!(key.starts_with("age1"), "{uri}: {body}");
+        assert_ne!(key, cluster_key, "{uri} answered with the cluster's key");
+    }
+
+    let (status, body) = ask("/v1/secret/public-key?namespace=nobody").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("[namespace.nobody]"), "{body}");
+    assert!(!body.contains("secret_key"), "{body}");
+    assert!(!body.contains(&cluster_key), "{body}");
 }
 
 /// F05 I4: a namespace's key rotates and finalises on its own, without
@@ -5743,6 +5825,7 @@ async fn namespace_rotation_and_finalise_are_per_namespace_and_audited() {
         generations(&*council.security_state().await),
         [
             ("cluster".to_string(), 0, false),
+            ("default".to_string(), 0, false),
             ("team-a".to_string(), 0, true),
             ("team-a".to_string(), 1, false),
             ("team-b".to_string(), 0, false),
@@ -5762,6 +5845,7 @@ async fn namespace_rotation_and_finalise_are_per_namespace_and_audited() {
         generations(&*council.security_state().await),
         [
             ("cluster".to_string(), 0, false),
+            ("default".to_string(), 0, false),
             ("team-a".to_string(), 1, false),
             ("team-b".to_string(), 0, false),
         ]
@@ -5868,7 +5952,7 @@ async fn only_an_unscoped_admin_rotates_a_namespace_key() {
         )
         .await,
         StatusCode::CONFLICT,
-        "team-b never opted in"
+        "team-b doesn't exist"
     );
     assert!(!council.security_state().await.has_namespace_key("team-b"));
     assert_eq!(

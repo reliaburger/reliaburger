@@ -1374,6 +1374,30 @@ reason, the app's `required` labels. Such a replica used to be listed in
 the list has anything in it
 ([#3218](https://github.com/reliaburger/reliaburger/issues/3218)).
 
+### Upgrading from 0.4.2
+
+The release after 0.4.2 can't roll onto a 0.4.2 cluster. Every namespace now
+has its own secret key ([#3409](https://github.com/reliaburger/reliaburger/issues/3409)),
+which moves the protocol from 66 to 67 and the state format from 82 to 83:
+start a fresh cluster, and carry your configuration over as
+[above](#carrying-your-configuration-to-a-fresh-cluster).
+
+- **Secrets are sealed for their namespace.** A value encrypted to the
+  cluster's key no longer decrypts anywhere, and its app refuses to start,
+  saying so. `relish cluster import --key` seals each value to its
+  namespace's key for you. Anything you apply yourself, or keep in a GitOps
+  repository, has to be encrypted again with
+  `relish secret pubkey --namespace X` ([security](manual/10_security.md#secrets)).
+- **`secret_key` is gone.** A config with `secret_key = true` (or `false`) in
+  a `[namespace.X]` section no longer parses: delete the line. An export
+  that 0.4.2 wrote has it in every namespace, and the import leaves it out.
+- **`relish secret pubkey` and `relish secret rotate` mean the `default`
+  namespace** when you don't pass `--namespace`. They used to mean the
+  cluster's key, which no workload's values use any more.
+- **The import may declare a namespace.** If the export has secrets in a
+  namespace that no `[namespace.X]` section declared, the import adds an
+  empty one, with no quota, so that the namespace has a key to seal to.
+
 ## Signing identity
 
 Configure `RELIABURGER_RELEASE_KEY` as a secret of the `release` GitHub

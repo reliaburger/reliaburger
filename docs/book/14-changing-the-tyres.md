@@ -2364,20 +2364,22 @@ CPU work that shouldn't sit on a runtime thread. Plaintext exists only inside
 that call. Without a key, the same function drops every secret and names it.
 
 The import does the mirror image in `relish`: open each value with the
-operator's private key, seal it to the new cluster's (the namespace's own
-key, when it has one), apply. Before it applies anything it checks that the
+operator's private key, seal it to its namespace's key on the new cluster,
+apply. Before it applies anything it checks that the
 key file's public half is the one `manifest.toml` names, and that every value
 opens with it. A wrong key fails with `wrong key: … is the private key of
 age1…, but this export's secrets are sealed to age1…`, and the new cluster
 stays empty.
 
-One ordering problem hides in there. A namespace with `secret_key = true`
-gets its key from the leader a few seconds after it's applied, and the leader
-re-seals the namespace's values when it does. If the import sealed an app's
-secret to the cluster key just before that, the value would be stranded under
-a key the namespace no longer reads. So the import applies `cluster.toml`
-first and waits until every such namespace has its key before it seals
-anything to it.
+One ordering problem hides in there. A value has to be sealed for its
+namespace's key before its app is applied, and a namespace gets its key in
+the entry that first names it (chapter 10). So the import applies
+`cluster.toml` first, and every namespace it declares has a key at once. A
+namespace the old cluster never declared, whose apps just said
+`namespace = "edge"`, is the awkward case: on the new cluster nothing has
+named it yet, and the app that would can't go first. The import declares it,
+with an empty `[namespace.edge]` that sets no quota, and seals to the key that
+arrives with it. It never seals to the cluster's key.
 
 ### The closure that couldn't return a borrow
 

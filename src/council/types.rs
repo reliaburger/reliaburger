@@ -210,15 +210,11 @@ pub enum RaftRequest {
     /// Allocate the next certificate serial number.
     AllocateSerial,
     /// Start a secret key rotation: add a new age keypair, mark the
-    /// current one as read-only.
-    ///
-    /// A namespace's first key (F05 I4) carries `resealed`: the namespace's
-    /// stored values sealed again under the new key, applied in the same
-    /// entry. Every other rotation leaves it empty.
+    /// current one as read-only. With no key in the scope yet, this is
+    /// its first.
     RotateSecretKey {
         scope: crate::sesame::types::AgeKeyScope,
         new_keypair: crate::sesame::types::AgeKeypair,
-        resealed: Vec<crate::sesame::types::ResealedSecret>,
     },
     /// Finalise a secret key rotation: remove old read-only keypairs.
     FinalizeSecretRotation {
@@ -807,6 +803,83 @@ pub enum RaftRequest {
     /// Clears [`DesiredState::recovered_council`] only if it's still that
     /// recovery's: one written for an older recovery changes nothing.
     RecoveryGrantHoldServed { recovery_epoch: u64 },
+    /// `change`, with the first secret key of each namespace it names that
+    /// had none when the leader proposed it (#3409).
+    ///
+    /// Apply has to be deterministic, so the state machine can't generate
+    /// a key: the leader does, before it proposes, and
+    /// [`crate::council::CouncilNode::write`] wraps the write in this. The
+    /// state machine adopts each key whose namespace still has none, then
+    /// applies `change`, so a namespace and its key commit in one entry and
+    /// no replica ever sees one without the other. A `change` that changes
+    /// nothing (a refusal, a fence that moved) leaves no key behind.
+    WithNamespaceKeys {
+        keys: Vec<crate::sesame::types::AgeKeypair>,
+        change: Box<RaftRequest>,
+    },
+}
+
+impl RaftRequest {
+    /// The namespaces this write declares or puts a workload in: the ones
+    /// that need a secret key by the time it applies (#3409).
+    pub fn namespaces_named(&self) -> std::collections::BTreeSet<String> {
+        use crate::meat::task_array_store::TaskArrayWrite;
+        use crate::sesame::types::DEFAULT_NAMESPACE;
+
+        let of_spec = |namespace: &Option<String>| {
+            namespace
+                .clone()
+                .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string())
+        };
+        let mut named = std::collections::BTreeSet::new();
+        match self {
+            RaftRequest::AppSpec { app_id, .. }
+            | RaftRequest::TestLeaseAppSpec { app_id, .. }
+            | RaftRequest::RolloutReleased { app_id, .. } => {
+                named.insert(app_id.namespace.clone());
+            }
+            RaftRequest::NamespaceSpec { name, .. }
+            | RaftRequest::TestLeaseNamespaceSpec { name, .. } => {
+                named.insert(name.clone());
+            }
+            RaftRequest::TestLeaseJobs { jobs, .. } => {
+                named.extend(jobs.iter().map(|job| job.namespace.clone()));
+            }
+            // A test seals values for its namespace before its first apply.
+            RaftRequest::TestLeaseCreate(lease) => {
+                named.insert(lease.namespace.clone());
+            }
+            RaftRequest::GitOpsWrite { change, .. }
+            | RaftRequest::PolicyFenced { change, .. }
+            | RaftRequest::LeaseFenced { change, .. }
+            | RaftRequest::RevisionFenced { change, .. }
+            | RaftRequest::WithNamespaceKeys { change, .. } => {
+                named = change.namespaces_named();
+            }
+            RaftRequest::TaskArray(write) => match write.as_ref() {
+                TaskArrayWrite::RegisterJobs { jobs, .. } => {
+                    named.extend(jobs.iter().map(|(_, spec)| of_spec(&spec.namespace)));
+                }
+                TaskArrayWrite::DeployBegin { config, .. } => {
+                    named.extend(config.namespace.keys().cloned());
+                    named.extend(config.app.values().map(|spec| of_spec(&spec.namespace)));
+                    named.extend(config.job.values().map(|spec| of_spec(&spec.namespace)));
+                }
+                TaskArrayWrite::RegisterManifest { namespace, .. }
+                | TaskArrayWrite::Register { namespace, .. } => {
+                    named.insert(namespace.clone());
+                }
+                TaskArrayWrite::Job(job) => {
+                    if let crate::meat::job::JobWrite::Put { namespace, .. } = job.as_ref() {
+                        named.insert(namespace.clone());
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        named
+    }
 }
 
 /// What a start does with the paused run it replaces, named by id so a
@@ -1989,7 +2062,6 @@ mod tests {
                     gpu: Some(2),
                     max_apps: Some(50),
                     max_replicas: Some(200),
-                    secret_key: false,
                 }),
             },
             RaftRequest::NamespaceDelete {

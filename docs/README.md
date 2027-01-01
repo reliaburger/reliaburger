@@ -291,7 +291,7 @@ Neither needs a network.
 | etcd | Raft council inside `bun` |
 | kube-proxy, CoreDNS | eBPF service map and `.internal` DNS |
 | An ingress controller | Wrapper ingress |
-| Sealed Secrets | Secrets encrypted to the cluster key |
+| Sealed Secrets | Secrets encrypted to their namespace's key |
 | Harbor or another in-cluster registry | Pickle |
 | Prometheus, Alertmanager | Built-in scraping, four built-in alert rules and webhooks (no PromQL) |
 | A log shipper and store | Built-in capture, streaming and Parquet export |
@@ -2168,13 +2168,16 @@ reservation across leader changes. Workload faults retain their replica limits.
 
 ### Encrypting secrets without cluster files
 
-Authenticated clients can fetch the public age recipient with
-`GET /v1/secret/public-key`. The JSON response contains `public_key` and
-`generation`, never private key material. Scoped read-only credentials may
-fetch it; deployments still require their normal permissions.
+Every namespace has its own age key, and a value decrypts only in the
+namespace it was encrypted for. Authenticated clients can fetch a namespace's
+public age recipient with `GET /v1/secret/public-key?namespace=X`. The JSON
+response contains `public_key` and `generation`, never private key material.
+Scoped read-only credentials may fetch it for the namespaces they're scoped
+to (others get 403); deployments still require their normal permissions.
 
 `relish secret pubkey` (with no directory) makes that request for you, with the
-configured endpoint, token and CA:
+configured endpoint, token and CA. It asks for the `default` namespace's key
+unless you pass `--namespace X`:
 
 ```sh
 relish secret encrypt --pubkey "$(relish secret pubkey)" --value-file db-password.txt
@@ -2189,13 +2192,12 @@ again and re-encrypt if that generation has been finalised before deployment.
 `relish test --filter secrets-config` checks actual container decryption and
 config-file mounting on a cluster with a container runtime.
 
-A namespace with `secret_key = true` in `[namespace.X]` gets its own key, and
-its values then decrypt only with that key. Fetch it with
-`GET /v1/secret/public-key?namespace=X` (`relish secret pubkey --namespace X`);
-a token scoped to other namespaces gets 403. Rotate it with
-`relish secret rotate [--finalize] --namespace X`, which takes an unscoped
-Admin. Until the master key is split, every node can still unwrap every
-namespace's key.
+A namespace gets its key in the same step that creates it: its
+`[namespace.X]` section, or the first app or job that names it. A namespace
+nothing has named yet answers 404, never with another key. Rotate a
+namespace's key with `relish secret rotate [--finalize] --namespace X`, which
+takes an unscoped Admin. Until the master key is split, every node can still
+unwrap every namespace's key.
 
 ### Secrets from an exec provider
 

@@ -56,10 +56,12 @@ async fn encrypted_environment_roundtrip(
     app: &str,
     plaintext: &str,
 ) -> Result<(), String> {
+    // The test's own namespace's key: it has had one since its lease was
+    // made, and no other key opens a value there (#3409).
     let key = ctx
         .step(
             "fetch public encryption key",
-            ctx.client.secret_public_key(None),
+            ctx.client.secret_public_key(Some(&ctx.namespace)),
         )
         .await?
         .map_err(|error| format!("could not fetch public encryption key: {error}"))?;

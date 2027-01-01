@@ -1914,8 +1914,9 @@ enum ClusterAction {
     /// It applies to whichever cluster this relish talks to, so check
     /// `relish status` names the new one first. It takes a token that may
     /// apply everything in the export (an Admin token on a new cluster).
-    /// `--key` opens sealed secrets and seals each to the new cluster's key;
-    /// a missing or wrong key is refused before anything is applied.
+    /// `--key` opens sealed secrets and seals each to its namespace's key on
+    /// this cluster; a missing or wrong key is refused before anything is
+    /// applied.
     /// Running it again is safe, though apps with secrets roll again.
     Import {
         /// The directory `relish cluster export` wrote.
@@ -2567,17 +2568,19 @@ enum SetAction {
 
 #[derive(Subcommand)]
 enum SecretAction {
-    /// Print the cluster's age public key (for `relish secret encrypt`).
+    /// Print a namespace's age public key (for `relish secret encrypt`).
     ///
-    /// Asks the configured cluster for its active key, using the same
-    /// endpoint, token and CA as every other command. Pass the directory
-    /// `relish init` wrote to read the key from disk instead, with no
-    /// cluster running.
+    /// Every namespace has its own key, and a value opens only in the
+    /// namespace it was encrypted for. Asks the configured cluster for the
+    /// namespace's active key, using the same endpoint, token and CA as
+    /// every other command. Pass the directory `relish init` wrote to read
+    /// the `default` namespace's key from disk instead, with no cluster
+    /// running.
     Pubkey {
-        /// Read the key offline from this `relish init` directory.
+        /// Read the `default` namespace's key offline from this
+        /// `relish init` directory.
         dir: Option<PathBuf>,
-        /// Print this namespace's own key instead, for a namespace that set
-        /// `secret_key = true`.
+        /// The namespace whose key to print. Defaults to "default".
         #[arg(long, conflicts_with = "dir")]
         namespace: Option<String>,
     },
@@ -2607,17 +2610,17 @@ enum SecretAction {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Rotate the secret encryption key (start or finalise).
+    /// Rotate a namespace's secret encryption key (start or finalise).
     ///
-    /// Rotates the cluster key, or with `--namespace` that namespace's own
-    /// key. Either way it takes an Admin token scoped to the whole cluster.
+    /// Each namespace's key rotates on its own. It takes an Admin token
+    /// scoped to the whole cluster.
     Rotate {
         /// Finalise rotation: remove old read-only keypair.
         #[arg(long)]
         finalize: bool,
-        /// Rotate this namespace's own key instead of the cluster key.
-        #[arg(long)]
-        namespace: Option<String>,
+        /// The namespace whose key to rotate. Defaults to "default".
+        #[arg(long, default_value = "default")]
+        namespace: String,
     },
 }
 
@@ -4196,7 +4199,7 @@ async fn main() -> ExitCode {
             SecretAction::Rotate {
                 finalize,
                 namespace,
-            } => commands::secret_rotate(*finalize, namespace.as_deref(), cli.output).await,
+            } => commands::secret_rotate(*finalize, namespace, cli.output).await,
             SecretAction::Keygen { out } => reliaburger::relish::cluster_export::keygen(out)
                 .map_err(Into::into)
                 .and_then(|report| reliaburger::relish::output::print_output(&report, cli.output)),
@@ -6235,7 +6238,7 @@ mod tests {
                 action: SecretAction::Pubkey { dir: None, namespace: Some(ref namespace) }
             }) if namespace == "team-a"
         ));
-        // The offline bootstrap only holds the cluster key.
+        // The offline bootstrap only holds the default namespace's key.
         assert!(
             Cli::try_parse_from([
                 "relish",
@@ -6259,8 +6262,16 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Secret {
-                action: SecretAction::Rotate { finalize: true, namespace: Some(ref namespace) }
+                action: SecretAction::Rotate { finalize: true, ref namespace }
             }) if namespace == "team-a"
+        ));
+        // With no namespace it's `default`'s key, never the cluster's.
+        let cli = Cli::try_parse_from(["relish", "secret", "rotate"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Secret {
+                action: SecretAction::Rotate { finalize: false, ref namespace }
+            }) if namespace == "default"
         ));
     }
 

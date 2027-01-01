@@ -1,12 +1,10 @@
-//! Per-namespace secret keys at launch (F05 I4): which values a namespace
-//! can open, and that a value it can't open fails the deploy closed.
+//! Per-namespace secret keys at launch (F05 I4, #3409): a namespace opens
+//! the values sealed for its own key and no others, and a value it can't
+//! open fails the deploy closed.
 
 use crate::config::app::AppSpec;
 use crate::grill::mock::MockGrill;
-use crate::meat::types::AppId;
-use crate::sesame::secret::{
-    encrypt_secret, generate_age_keypair, namespace_identities, reseal_namespace_values,
-};
+use crate::sesame::secret::{encrypt_secret, generate_age_keypair, namespace_identities};
 use crate::sesame::types::{AgeKeyScope, AgeKeypair, SecurityState};
 
 use super::BunAgent;
@@ -67,8 +65,8 @@ fn a_value_sealed_for_one_namespace_fails_closed_in_another() {
         Some("DB_PASSWORD=team-a-only")
     );
 
-    // team-b without a key of its own uses the cluster key, and team-b
-    // with one uses that: neither opens team-a's value.
+    // team-b opens nothing before it has a key, and only its own values
+    // after: either way, not team-a's.
     for team_b_has_a_key in [false, true] {
         if team_b_has_a_key {
             state
@@ -83,70 +81,53 @@ fn a_value_sealed_for_one_namespace_fails_closed_in_another() {
     }
 }
 
+/// The launched spec carries the plaintext, and a retired runc intent's
+/// scrubbed copy keeps only variable names (#512).
 #[test]
-fn after_opting_in_a_cluster_sealed_value_fails_closed_in_that_namespace() {
-    let cluster = keypair(AgeKeyScope::ClusterWide);
-    let mut state = SecurityState {
-        age_keypairs: vec![cluster.clone()],
-        ..SecurityState::default()
-    };
-    let spec = app_with_secret(&encrypt_secret("shared", &cluster.public_key).unwrap());
-    assert!(launch(&state, "team-a", &spec).is_ok(), "before opting in");
-
-    state
-        .age_keypairs
-        .push(keypair(AgeKeyScope::Namespace("team-a".into())));
-
-    let error = launch(&state, "team-a", &spec).unwrap_err();
-    assert!(
-        matches!(error, crate::bun::BunError::DeployFailed { .. }),
-        "{error:?}"
-    );
-    assert!(
-        launch(&state, "team-b", &spec).is_ok(),
-        "a namespace that didn't opt in still uses the cluster key"
-    );
-}
-
-/// Re-sealing changes the ciphertext, not the plaintext, so the launched
-/// spec is the same and a retired runc intent's scrubbed copy, which keeps
-/// only variable names (#512), still matches it.
-#[test]
-fn resealing_keeps_the_launched_spec_and_its_scrubbed_journal_copy() {
-    let cluster = keypair(AgeKeyScope::ClusterWide);
+fn a_namespace_sealed_value_launches_and_its_scrubbed_journal_copy_keeps_no_value() {
     let team_a = keypair(AgeKeyScope::Namespace("team-a".into()));
-    let before_state = SecurityState {
-        age_keypairs: vec![cluster.clone()],
+    let state = SecurityState {
+        age_keypairs: vec![keypair(AgeKeyScope::ClusterWide), team_a.clone()],
         ..SecurityState::default()
     };
-    let app_id = AppId::new("web", "team-a");
-    let mut spec = app_with_secret(&encrypt_secret("db-password", &cluster.public_key).unwrap());
-    let before = launch(&before_state, "team-a", &spec).unwrap();
+    let spec = app_with_secret(&encrypt_secret("db-password", &team_a.public_key).unwrap());
 
-    let resealed = reseal_namespace_values(
-        [(&app_id, &spec)],
-        &namespace_identities(&before_state, "team-a", IKM),
-        &team_a.public_key,
-    )
-    .unwrap();
-    for entry in resealed {
-        spec.env.insert(
-            entry.env_key,
-            crate::config::EnvValue::Encrypted(entry.sealed),
-        );
-    }
-    let after_state = SecurityState {
-        age_keypairs: vec![cluster, team_a],
-        ..SecurityState::default()
-    };
-    let after = launch(&after_state, "team-a", &spec).unwrap();
+    let launched = launch(&state, "team-a", &spec).unwrap();
 
-    assert_eq!(after, before);
-    let journal = before.without_environment_values();
-    assert!(after.matches_journal(&journal));
+    let journal = launched.without_environment_values();
+    assert!(launched.matches_journal(&journal));
     assert!(
         journal.process.env.iter().all(|entry| !entry.contains('=')),
         "the scrubbed copy keeps no value: {:?}",
         journal.process.env
     );
+}
+
+/// A value sealed with the cluster's key opens in no namespace, with or
+/// without a key of its own there, and the refusal says how to seal it again.
+#[test]
+fn a_value_sealed_with_the_clusters_key_is_refused_and_says_to_seal_it_for_the_namespace() {
+    let cluster = keypair(AgeKeyScope::ClusterWide);
+    let spec = app_with_secret(&encrypt_secret("shared", &cluster.public_key).unwrap());
+    let without_a_key = SecurityState {
+        age_keypairs: vec![cluster.clone()],
+        ..SecurityState::default()
+    };
+    let with_a_key = SecurityState {
+        age_keypairs: vec![cluster, keypair(AgeKeyScope::Namespace("team-a".into()))],
+        ..SecurityState::default()
+    };
+
+    for state in [&without_a_key, &with_a_key] {
+        let error = launch(state, "team-a", &spec).unwrap_err();
+        let crate::bun::BunError::DeployFailed { reason, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(reason.contains("DB_PASSWORD"), "{reason}");
+        assert!(
+            reason.contains("relish secret pubkey --namespace team-a"),
+            "{reason}"
+        );
+        assert!(!reason.contains("shared"), "{reason}");
+    }
 }

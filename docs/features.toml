@@ -669,11 +669,11 @@ id = "secrets"
 title = "Secrets"
 
 [[group.feature]]
-name = "Secrets encrypted to the cluster key"
+name = "Secrets encrypted to their namespace's key"
 status = "ready"
 since = "0.1.0"
-summary = "Secret values live in your config as `ENC[AGE:...]`, encrypted to the cluster's public key; from 0.3.4 `relish secret encrypt` reads the value from `--value-file` or standard input, without echo at a terminal."
-restrictions = "Only `env` values take secrets, in apps and jobs."
+summary = "Secret values live in your config as `ENC[AGE:...]`, encrypted to the public key of the namespace they run in; from 0.3.4 `relish secret encrypt` reads the value from `--value-file` or standard input, without echo at a terminal."
+restrictions = "Only `env` values take secrets, in apps and jobs. A value decrypts only in the namespace it was encrypted for; up to 0.4.2 a namespace shared the cluster's key unless it set `secret_key = true`."
 issues = []
 docs = ["docs/manual/10_security.md#secrets"]
 evidence = "Gate from 0.3.6: scripts/release/soak_features/secrets.py reads a secret in every instance, updates it, and checks it never shows up in the evidence or in another namespace, and a FAIL fails the run. It passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.3.6's candidate (qualification/2026-12-11-v0.3.6-sustained-v02-fast.md, qualification/2026-12-11-v0.3.6-jobs-fast.md and qualification/2026-12-11-v0.3.6-jobs-final.md, 'Feature coverage (gated)'), and the earlier final on 0f2d947a8. In the 0.3.6 final: 536 reads with 0 mismatches and 0 leaks in 29,195 files, 7 updates (slowest 27 s), and 4 of 4 cross-namespace reads refused. Ready from the 0.3.6 review."
@@ -682,8 +682,8 @@ evidence = "Gate from 0.3.6: scripts/release/soak_features/secrets.py reads a se
 name = "Secret key rotation and a key per namespace"
 status = "ready"
 since = "0.1.6"
-summary = "`relish secret rotate` rotates the secret key, and each namespace can have a key of its own."
-restrictions = "The cluster master key and service token can't be rotated in place yet (#1654)."
+summary = "Every namespace has a secret key of its own, created with the namespace, and `relish secret rotate --namespace` rotates it."
+restrictions = "The cluster master key and service token can't be rotated in place yet (#1654). Every node holds the master key, which unwraps every namespace's key. Up to 0.4.2 a namespace's own key was opt-in; the key-by-default change has unit and integration tests, and no soak has run on it yet."
 issues = [1654]
 docs = ["docs/manual/10_security.md#a-key-per-namespace"]
 evidence = "Gate from 0.3.6: scripts/release/soak_features/secrets.py rotates and finalises the cluster and a namespace key, and a FAIL fails the run. It passed in the V02 fast tier, the jobs fast tier and the 8-hour jobs final on 0.3.6's candidate (qualification/2026-12-11-v0.3.6-sustained-v02-fast.md, qualification/2026-12-11-v0.3.6-jobs-fast.md and qualification/2026-12-11-v0.3.6-jobs-final.md, 'Feature coverage (gated)'), and the earlier final on 0f2d947a8. In the 0.3.6 final: 2 of 2. Ready from the 0.3.6 review."

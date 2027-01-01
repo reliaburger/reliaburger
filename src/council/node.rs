@@ -464,6 +464,7 @@ impl CouncilNode {
         }
         #[cfg(test)]
         self.quorum_waits.send_modify(|waits| *waits += 1);
+        let request = self.with_namespace_keys(request).await?;
         // An entry no AppendEntries frame can carry would never replicate,
         // and every later commit would wait behind it (#2370).
         let bytes = super::types::json_len(&request);
@@ -493,6 +494,51 @@ impl CouncilNode {
                 other => Err(CouncilError::WriteFailed(other.to_string())),
             },
         }
+    }
+
+    /// `request`, carrying the first secret key of each namespace it names
+    /// that has none yet (#3409).
+    ///
+    /// Every namespace has a key of its own from the entry that first
+    /// names it, so there's never a moment in which its values could only
+    /// be sealed for some other key. Apply must be deterministic and can't
+    /// roll a key, so the proposer does it here, on the way into the log.
+    /// The check reads this node's applied state, which can trail what's
+    /// committed; a second key for a namespace is dropped at apply.
+    ///
+    /// A node without the wrapping key can't wrap a private key. It leaves
+    /// the request alone, and [`crate::bun::namespace_keys`] catches up.
+    async fn with_namespace_keys(&self, request: RaftRequest) -> Result<RaftRequest, CouncilError> {
+        let Some(ikm) = self.wrapping_ikm() else {
+            return Ok(request);
+        };
+        if matches!(request, RaftRequest::WithNamespaceKeys { .. }) {
+            return Ok(request);
+        }
+        let mut named = request.namespaces_named();
+        if named.is_empty() {
+            return Ok(request);
+        }
+        let security = self.local_security_state().await;
+        named.retain(|namespace| !security.has_namespace_key(namespace));
+        if named.is_empty() {
+            return Ok(request);
+        }
+        let mut keys = Vec::with_capacity(named.len());
+        for namespace in named {
+            let scope = crate::sesame::types::AgeKeyScope::Namespace(namespace.clone());
+            let (keypair, _identity) = crate::sesame::secret::generate_age_keypair(scope, ikm, 0)
+                .map_err(|error| {
+                CouncilError::WriteFailed(format!(
+                    "creating namespace {namespace}'s secret key failed: {error}"
+                ))
+            })?;
+            keys.push(keypair);
+        }
+        Ok(RaftRequest::WithNamespaceKeys {
+            keys,
+            change: Box::new(request),
+        })
     }
 
     /// Return the current leader's node ID, if known.

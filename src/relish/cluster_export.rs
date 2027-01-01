@@ -25,7 +25,7 @@ use age::secrecy::ExposeSecret as _;
 use serde::{Deserialize, Serialize};
 
 use crate::bun::cluster_export::{ClusterExport, LeftOutKind};
-use crate::config::{Config, EnvValue};
+use crate::config::{Config, EnvValue, NamespaceSpec};
 use crate::sesame::secret::{SecretError, decrypt_secret, encrypt_secret};
 
 use super::RelishError;
@@ -52,8 +52,9 @@ pub const APPS_FILE: &str = "apps.toml";
 /// the apps because `relish apply` takes jobs and policies separately.
 pub const JOBS_FILE: &str = "jobs.toml";
 
-/// How long the import waits for a namespace with `secret_key = true` to
-/// get its key. The leader creates one within seconds of the apply.
+/// How long the import waits for a namespace's key that isn't ready. A key
+/// normally commits with its namespace, and the leader catches up one that
+/// didn't within seconds.
 const NAMESPACE_KEY_WAIT: Duration = Duration::from_secs(60);
 
 /// What went wrong exporting or importing.
@@ -116,12 +117,12 @@ pub enum ExportError {
     /// A sealed value didn't open with the right key.
     #[error("couldn't open {item} with the key: {cause}")]
     Open { item: String, cause: SecretError },
-    /// A value couldn't be sealed to the new cluster's key.
-    #[error("couldn't seal {item} to the cluster's key: {cause}")]
+    /// A value couldn't be sealed to its namespace's key on the new cluster.
+    #[error("couldn't seal {item} to its namespace's key: {cause}")]
     Seal { item: String, cause: SecretError },
-    /// A namespace never got the secret key it asked for.
+    /// A namespace never got its secret key.
     #[error(
-        "namespace {namespace} asks for its own secret key and has none after {} s; \
+        "namespace {namespace} has no secret key after {} s; \
          check `relish wtf` and run the import again",
         NAMESPACE_KEY_WAIT.as_secs()
     )]
@@ -335,7 +336,7 @@ pub fn read_export(directory: &Path) -> Result<LoadedExport, ExportError> {
     }
     let manifest: ExportManifest = toml::from_str(&text).map_err(|e| parse_error(e.to_string()))?;
 
-    let cluster = read_config(&directory.join(CLUSTER_FILE))?.unwrap_or_default();
+    let cluster = read_cluster_config(&directory.join(CLUSTER_FILE))?.unwrap_or_default();
     let mut namespaces = BTreeMap::new();
     let namespaces_dir = directory.join(NAMESPACES_DIR);
     if namespaces_dir.is_dir() {
@@ -382,6 +383,36 @@ fn read_file(path: &Path) -> Result<String, ExportError> {
         path: path.to_path_buf(),
         cause,
     })
+}
+
+/// Read `cluster.toml`, leaving out the `secret_key` line an export from
+/// 0.4.2 or earlier wrote in every `[namespace.X]`.
+///
+/// The export is what carries a cluster across a format change, so this
+/// `relish` has to read the ones older releases wrote. The setting chose
+/// between the cluster's key and a key of the namespace's own; every
+/// namespace has its own now (#3409), so the line has nothing left to say.
+fn read_cluster_config(path: &Path) -> Result<Option<Config>, ExportError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let parse_error = |cause: String| ExportError::Parse {
+        path: path.to_path_buf(),
+        cause,
+    };
+    let mut raw: toml::Table =
+        toml::from_str(&read_file(path)?).map_err(|error| parse_error(error.to_string()))?;
+    if let Some(toml::Value::Table(namespaces)) = raw.get_mut("namespace") {
+        for (_, namespace) in namespaces.iter_mut() {
+            if let toml::Value::Table(namespace) = namespace {
+                namespace.remove("secret_key");
+            }
+        }
+    }
+    let text = toml::to_string(&raw).map_err(|error| parse_error(error.to_string()))?;
+    Config::parse(&text)
+        .map(Some)
+        .map_err(|cause| parse_error(cause.to_string()))
 }
 
 fn read_config(path: &Path) -> Result<Option<Config>, ExportError> {
@@ -758,9 +789,6 @@ pub async fn import(
         client.apply(&loaded.cluster).await?;
         imported.add(&loaded.cluster);
     }
-    if identity.is_some() {
-        wait_for_namespace_keys(client, &loaded.cluster).await?;
-    }
     for (namespace, files) in &loaded.namespaces {
         for config in [&files.apps, &files.jobs] {
             if *config == Config::default() {
@@ -770,7 +798,8 @@ pub async fn import(
             if let Some(identity) = &identity
                 && count_secrets(&config) > 0
             {
-                let public_key = cluster_key_for(client, namespace).await?;
+                let (public_key, declared) = namespace_key_for(client, namespace).await?;
+                imported.namespaces += usize::from(declared);
                 secrets += reseal(&mut config, identity, &public_key)?;
             }
             client.apply(&config).await?;
@@ -785,37 +814,49 @@ pub async fn import(
     })
 }
 
-/// Wait until every namespace in `cluster` that asks for its own secret key
-/// has one, so no value is sealed to the cluster key just before the
-/// namespace's key replaces it.
-async fn wait_for_namespace_keys(client: &BunClient, cluster: &Config) -> Result<(), RelishError> {
+/// The key the new cluster opens `namespace`'s values with: the
+/// namespace's own, never the cluster's. Also says whether the import had
+/// to declare the namespace to get it.
+///
+/// A namespace has its key from the first write that names it. One the
+/// export never declared (its apps just said `namespace = "x"`) doesn't
+/// exist on the new cluster until its apps are applied, and they can't be
+/// applied before their values are sealed. So the import declares it, with
+/// an empty `[namespace.x]`, which sets no quota.
+async fn namespace_key_for(
+    client: &BunClient,
+    namespace: &str,
+) -> Result<(String, bool), RelishError> {
     let deadline = tokio::time::Instant::now() + NAMESPACE_KEY_WAIT;
-    for (namespace, spec) in &cluster.namespace {
-        if !spec.secret_key {
-            continue;
-        }
-        while client.secret_public_key(Some(namespace)).await.is_err() {
-            if tokio::time::Instant::now() >= deadline {
+    let mut declared = false;
+    loop {
+        match client.secret_public_key(Some(namespace)).await {
+            Ok(key) => return Ok((key.public_key, declared)),
+            Err(RelishError::ApiError { status: 404, .. }) if !declared => {
+                let mut declaration = Config::default();
+                declaration
+                    .namespace
+                    .insert(namespace.to_string(), NamespaceSpec::default());
+                client.apply(&declaration).await?;
+                declared = true;
+            }
+            // 503: the key isn't ready. 404 after declaring: the node
+            // asked hasn't caught up with the apply.
+            Err(RelishError::ApiError {
+                status: 404 | 503, ..
+            }) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(RelishError::ApiError {
+                status: 404 | 503, ..
+            }) => {
                 return Err(ExportError::NamespaceKeyMissing {
-                    namespace: namespace.clone(),
+                    namespace: namespace.to_string(),
                 }
                 .into());
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            Err(error) => return Err(error),
         }
-    }
-    Ok(())
-}
-
-/// The key the new cluster opens `namespace`'s values with: the
-/// namespace's own, or the cluster's when it has none.
-async fn cluster_key_for(client: &BunClient, namespace: &str) -> Result<String, RelishError> {
-    match client.secret_public_key(Some(namespace)).await {
-        Ok(key) => Ok(key.public_key),
-        Err(RelishError::ApiError { status: 404, .. }) => {
-            Ok(client.secret_public_key(None).await?.public_key)
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -1035,6 +1076,29 @@ mod tests {
             loaded.namespaces["default"].apps.app,
             export.apps["default"]
         );
+    }
+
+    /// An export from 0.4.2 or earlier has `secret_key = true` or `false`
+    /// in every namespace. It's how a cluster crosses to this release, so
+    /// it still reads; the line is dropped, since every namespace has its
+    /// own key now (#3409).
+    #[test]
+    fn an_export_from_before_every_namespace_had_a_key_still_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let export = sample_export();
+        write_export(directory.path(), &layout(&export).unwrap()).unwrap();
+        let cluster_file = directory.path().join(CLUSTER_FILE);
+        let written = std::fs::read_to_string(&cluster_file).unwrap();
+        assert!(written.contains("max_apps = 10\n"), "{written}");
+        let older = written.replace("max_apps = 10\n", "max_apps = 10\nsecret_key = true\n");
+        std::fs::write(&cluster_file, older).unwrap();
+
+        let loaded = read_export(directory.path()).unwrap();
+
+        assert_eq!(loaded.cluster.namespace, export.namespaces);
+        assert_eq!(loaded.cluster.permission, export.permissions);
+        assert_eq!(loaded.cluster.policy, export.policies);
+        assert_eq!(loaded.cluster.address, export.addresses);
     }
 
     #[test]

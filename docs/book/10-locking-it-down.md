@@ -1655,11 +1655,11 @@ Rotation happens in two steps:
 The Raft commands:
 
 ```rust
-RotateSecretKey { scope, new_keypair, resealed }  // mark old as read-only, add new
-FinalizeSecretRotation { scope }                   // delete read-only keypairs
+RotateSecretKey { scope, new_keypair }  // mark old as read-only, add new
+FinalizeSecretRotation { scope }         // delete read-only keypairs
 ```
 
-(`resealed` is empty for every rotation but one, a namespace's first key; we'll get to it in "One key per namespace" below.)
+(`scope` says whose key it is. Since "One key per namespace" below, that's always a namespace's.)
 
 This dual-key window means rotation is never a cliff. You start it, re-encrypt your secrets at your own pace, then finalise when ready.
 
@@ -1864,89 +1864,107 @@ Not directly. But they can paste the ciphertext into one of their own apps, depl
 
 `AgeKeyScope` has had a `Namespace(String)` variant since chapter 4, and the agent already tried a namespace's keys before the cluster's. Two things were missing. Nothing ever created a namespace key, and even if something had, the agent fell back to the cluster key whenever the namespace key didn't open a value. A boundary you can step around by sealing to the other key isn't one.
 
-So a namespace now opts in:
+**The first version was opt-in, and that was the wrong default.** For a few releases a namespace asked for its own key with `secret_key = true`. We chose that because switching changes what decrypts: every value already sealed to the cluster key had to move, and the leader re-sealed them for you in the same Raft entry as the new key. It worked, and almost nobody was protected by it, because the protection only existed for people who'd read far enough to turn it on. One of the promises we make for 1.0 is that one team's secrets stay with that team. A promise that holds only after you set a flag isn't the promise we wrote down. And after 1.0, changing the default would mean migrating everyone's secrets. So before the formats freeze, the setting went away (#3409): every namespace has its own key, `default` included, and there's nothing to turn off. We're before 1.0, so there's no migration either. The format numbers went up, and a fresh cluster starts with the new rule.
 
-```toml
-[namespace.team-a]
-secret_key = true
-```
+Removing the opt-in removed code. The re-seal, its `ResealedSecret` records, the compare-and-swap check that guarded them: all gone. What replaced them is one question. When does a namespace get its key?
 
-Why opt in rather than give every namespace its own key? Because switching changes what decrypts. Every value already sealed to the cluster key has to move, and a GitOps repo full of cluster-sealed values will fail its next deploy until someone re-encrypts them. That's a decision the operator should make on purpose, one namespace at a time.
+**Who makes the key.** The obvious place is the state machine: apply the write that creates the namespace, generate a keypair. That would be a bug. Every replica applies every entry, and each would roll its own random key, so three nodes would hold three different "team-a keys" and agree on nothing. Raft apply has to be deterministic; we met the same rule with the CRL's clock. So the randomness has to happen before the entry exists, on the node that proposes it.
 
-**Who makes the key.** The obvious place is the state machine: apply the `[namespace.team-a]` write, see `secret_key = true`, generate a keypair. That would be a bug. Every replica applies every entry, and each would roll its own random key, so three nodes would hold three different "team-a keys" and agree on nothing. Raft apply has to be deterministic; we met the same rule with the CRL's clock. So the randomness happens on the leader, before the entry exists. `bun::namespace_keys` runs a loop on every node (followers do nothing, like the token sweep) that asks the local state which namespaces are waiting:
+The opt-in version did that on a timer: every five seconds the leader looked for namespaces waiting for a key. Five seconds is a long time. For that long a new namespace had no key of its own, and the old code filled the gap with the cluster's key. A script that created a namespace and sealed a value for it in the same second got an error where it expected a key (#3389), and one that didn't check sealed to nothing. With no cluster key to fall back on, that gap would turn into five seconds of refused deploys after every new namespace.
+
+So the key now travels *with* the namespace. Every write goes through `CouncilNode::write`, and that's where we catch it:
 
 ```rust
-pub fn namespaces_awaiting_a_key(state: &DesiredState) -> Vec<String> {
-    state
-        .namespaces
-        .iter()
-        .filter(|(name, spec)| {
-            spec.secret_key && !state.security_state.has_namespace_key(name.as_str())
-        })
-        .map(|(name, _)| name.clone())
-        .collect()
+async fn with_namespace_keys(&self, request: RaftRequest) -> Result<RaftRequest, CouncilError> {
+    let Some(ikm) = self.wrapping_ikm() else {
+        return Ok(request);
+    };
+    // ...
+    let mut named = request.namespaces_named();
+    let security = self.local_security_state().await;
+    named.retain(|namespace| !security.has_namespace_key(namespace));
+    if named.is_empty() {
+        return Ok(request);
+    }
+    // generate generation 0 for each name left ...
+    Ok(RaftRequest::WithNamespaceKeys {
+        keys,
+        change: Box::new(request),
+    })
 }
 ```
 
-The loop ticks every five seconds, and it doesn't clone the desired state to ask. `CouncilNode::read_desired` takes a closure and runs it against the state under a read lock, so the check borrows: `council.read_desired(namespaces_awaiting_a_key)` passes the function itself as the closure, since a plain `fn(&DesiredState) -> Vec<String>` satisfies `impl FnOnce(&DesiredState) -> T`. A quiet cluster pays for one read lock and writes nothing.
+`let Some(ikm) = ... else { return ... }` is a *let-else*: bind the pattern, or run the `else` block, which has to leave the function. It keeps the happy path unindented, where an `if let` would nest everything that follows. `retain` is `Vec::retain`'s cousin on a `BTreeSet`: it keeps the elements the closure says yes to and drops the rest in place, and here the closure borrows `security` from the enclosing scope, which a closure may do without being asked.
 
-**Moving the values.** Creating the key is the easy half. The namespace's apps still carry values sealed to the cluster key, and the moment the namespace has a key of its own, those values stop opening there. The leader re-seals them: it unwraps the cluster identities, decrypts each of the namespace's `ENC[AGE:...]` values, and encrypts the same plaintext to the new public key. Age is quick, but it's still CPU work, so it runs under `spawn_blocking`, and the plaintext never leaves that call.
+`namespaces_named` is a `match` over the request: an app write names its app's namespace, a namespace write names itself, a job submission names its jobs' namespaces, and the wrappers (a GitOps write, a policy fence) answer for the write they carry by calling it again on the inside. `Box<RaftRequest>` is what lets an enum contain itself. Without the box the compiler couldn't work out the size of `RaftRequest`, because it would have to be at least as large as itself.
 
-Then comes the part that's easy to get wrong. If the key went into one Raft entry and the re-sealed values into another, there'd be a window between them in which the namespace had a key and none of its values opened, and a leader crash in that window would leave it there for good. So both ride in the same entry, the `resealed` field on `RotateSecretKey`:
+The new variant is the last piece:
 
 ```rust
-pub struct ResealedSecret {
-    pub app_id: AppId,
-    pub env_key: String,
-    pub previous: String, // the ciphertext the leader read
-    pub sealed: String,   // the same plaintext, sealed to the namespace key
+WithNamespaceKeys {
+    keys: Vec<AgeKeypair>,
+    change: Box<RaftRequest>,
 }
 ```
 
-Why carry `previous`? Because the leader read the apps a moment before it proposed the entry, and an apply could have landed in between. Overwriting that newer value with a re-sealed copy of the old one would silently undo someone's deploy. The state machine checks every entry before it applies any of them: the app must still hold exactly `previous`, it must live in that namespace (a namespace's key never rewrites another namespace's values), and only a namespace's *first* key may re-seal at all. Any mismatch refuses the whole entry, no key and no values, and the leader tries again on the next tick. It's optimistic concurrency, the same compare-and-swap idea as an etcd transaction, done with the data the entry already carries.
+The state machine adopts each key whose namespace still has none, then applies `change`. One entry, so no replica ever holds the namespace without its key, and a leader crash can't leave one behind without the other. `relish init` makes the `default` namespace's key beside the cluster's, since nobody ever writes `default` into existence.
 
-The check uses a let chain with an `Err` pattern:
+**Two keys for one namespace.** The proposer checks its *applied* state, and applied state trails the log. Two writes to a new namespace, proposed a millisecond apart, can both find no key and both carry one. Which wins? The first one applied, on every replica, because every replica applies the same entries in the same order:
 
 ```rust
-if !resealed.is_empty()
-    && let Err(reason) = self.check_reseal(scope, first_key, resealed)
-{
-    return Some(CouncilResponse::Refused { reason });
+let taken = self.state.security_state.age_keypairs
+    .iter()
+    .any(|existing| existing.scope == keypair.scope);
+if first_key_of_a_namespace && !taken {
+    self.state.security_state.age_keypairs.push(keypair.clone());
+    adopted.push(keypair.scope.clone());
 }
 ```
 
-and the apply that follows uses another, `if first_key && let AgeKeyScope::Namespace(namespace) = scope`, which only binds `namespace` when the scope really is a namespace. After writing the values, it re-records the seals of every app in the namespace under the new scope, so a later cluster finalise doesn't wait on values that no longer need the cluster key.
+The second key is dropped, and nobody ever saw it. This is the comfortable side of determinism: we don't have to prevent the race, only make every replica resolve it the same way. `first_key_of_a_namespace` is the guard against a write smuggling in something else: generation 0, a namespace scope, not read-only. Anything other than that is ignored, so this path can't rotate a key or touch the cluster's.
 
-**No fallback.** With the key in place, the decryption side gets simpler, not more complicated:
+And if `change` is refused? Then the namespace wasn't created, and its key shouldn't be either. The apply remembers which scopes it adopted and takes them out again when the answer is a refusal or a fence that moved. A namespace and its key commit together or not at all.
+
+**No fallback.** The decryption side has no branch left in it:
 
 ```rust
 pub fn decryption_keypairs(&self, namespace: &str) -> Vec<&AgeKeypair> {
-    if self.has_namespace_key(namespace) {
-        self.age_keypairs_for_scope(&AgeKeyScope::Namespace(namespace.to_string()))
-    } else {
-        self.age_keypairs_for_scope(&AgeKeyScope::ClusterWide)
-    }
+    self.age_keypairs_for_scope(&AgeKeyScope::Namespace(namespace.to_string()))
 }
 ```
 
-One set or the other, never both. The return type is a vector of borrows, `Vec<&AgeKeypair>`: the keypairs stay where they are in `SecurityState`, and the caller can't keep the vector longer than it holds the state, which the borrow checker enforces without us writing a lifetime (elision ties the output borrows to `&self`). A value that no key in the set opens fails the deploy closed, exactly as an undecryptable cluster value always has.
+The namespace's keys and nothing else. The return type is a vector of borrows, `Vec<&AgeKeypair>`: the keypairs stay where they are in `SecurityState`, and the caller can't keep the vector longer than it holds the state, which the borrow checker enforces without us writing a lifetime (elision ties the output borrows to `&self`). A namespace with no key gets an empty vector, and an empty vector opens nothing. That's the property we wanted: there is no input for which this function hands back the cluster's key.
 
-Does re-sealing disturb what the previous section built for runc intents? It changes the ciphertext, not the plaintext, so the launched spec is identical before and after, and a retired intent's scrubbed copy, names only, still matches it. `resealing_keeps_the_launched_spec_and_its_scrubbed_journal_copy` pins exactly that. The stored app spec does change, though, so each app with encrypted values rolls once when its namespace opts in.
+A value that no key opens fails the deploy closed, as it always has. What changed is what the failure says. Age ciphertext doesn't name its recipient, so the node can't tell *whose* key a stray value was sealed for without trying other keys, and trying the cluster's key on a tenant's value, even just to write a better error, is exactly the habit we're removing. So the message names every cause and the one fix:
 
-**Rotation per namespace.** `relish secret rotate --namespace team-a` and `--finalize --namespace team-a` run the same two-step dance as the cluster key, on that scope only; the state machine already scoped everything by `AgeKeyScope`, which is why it needed no change. Rotating a namespace that never opted in is a `409`, since a rotation can't do the re-seal that opting in does. `relish secret pubkey --namespace team-a` prints the key to encrypt with. The rotate body is now parsed with `#[serde(deny_unknown_fields)]`, because `{"namespcae": "team-a"}` used to parse as an empty request and would have rotated the *cluster* key.
+```text
+failed to decrypt secret "DB_PASSWORD": it isn't sealed for namespace team-a's key
+(a value sealed for the cluster's key or another namespace's doesn't open here);
+seal it again with the key from `relish secret pubkey --namespace team-a`
+```
+
+That's what a GitOps repository full of cluster-sealed values gets on its first sync to a new cluster: the sync applies, and each app refuses to start with those words. Apps and jobs share them through one function, `sesame::secret::not_sealed_for`.
+
+**Asking for the key.** `relish secret pubkey` takes `--namespace` and means `default` without it, like every other command. It never prints the cluster's key: a value sealed for that opens nowhere, and printing it would be handing people a trap. What should the API say about a namespace with no key? Not the cluster's key, obviously. But also not "no" on a follower's word, because a follower's replica can be a few milliseconds behind the entry that just created the namespace. So a node that finds no key passes the question to the leader, and the leader confirms it still leads and looks again before it answers: `404`, with "apply a config with a `[namespace.X]` section", for a namespace nothing has named, and `503` for one that's in use but still waiting for the safety net below.
+
+**The safety net.** The five-second loop survived, with a smaller job. A node without the wrapping key can't wrap a private key, and one day someone will add a kind of write and forget to teach `namespaces_named` about it. So the leader still looks for namespaces in use without a key and gives each one its key, on a `Noop`. It doesn't re-seal anything. A value applied before the key existed can't have been sealed for it, and "helpfully" translating a cluster-sealed value would be the fallback again under another name. `CouncilNode::read_desired` takes a closure and runs it against the state under a read lock, so the check borrows: `council.read_desired(namespaces_awaiting_a_key)` passes the function itself, since a plain `fn(&DesiredState) -> Vec<String>` satisfies `impl FnOnce(&DesiredState) -> T`. A quiet cluster pays for one read lock and writes nothing.
+
+**Rotation per namespace.** `relish secret rotate --namespace team-a` and `--finalize --namespace team-a` run the two-step dance on that scope only; the state machine already scoped everything by `AgeKeyScope`, which is why it needed no change. Rotating a namespace that doesn't exist is a `409`. The rotate body is parsed with `#[serde(deny_unknown_fields)]`, because `{"namespcae": "team-a"}` used to parse as an empty request and would have rotated the *cluster* key.
 
 Who may rotate? The maintainer's answer was: only an Admin scoped to the whole cluster, for now. An Admin scoped to team-a can't rotate team-a's key. That's stricter than it needs to be, but loosening it later is easy, and tightening it after people rely on it isn't.
 
-**What it doesn't protect against.** Every node still holds the master key, which unwraps every namespace's private key. So the boundary stands between tenants' tokens and workloads, not between a tenant and a compromised node; a root shell on any node reads every namespace's secrets. Splitting the master key (F03b in the roadmap) is what changes that. Re-sealing also can't recall copies: a cluster-sealed value from an old commit still opens in any namespace that hasn't opted in, until you rotate and finalise the cluster key or change the secret itself. And job specs aren't stored desired state, so they're not re-sealed; a job in an opted-in namespace needs its values encrypted to the namespace key.
+**What about the cluster's key?** Nothing decrypts with it any more. `relish init` still makes it, and the API will still rotate and serve it if you leave the namespace out, but `relish` doesn't ask. We left it in place rather than widen this change; the read-through of every Raft request before the format freeze is where it gets removed or given a job.
+
+**What it doesn't protect against.** Every node still holds the master key, which unwraps every namespace's private key. So the boundary stands between tenants' tokens and workloads, not between a tenant and a compromised node; a root shell on any node reads every namespace's secrets. Splitting the master key (F03b in the roadmap) is what changes that. And nothing recalls copies: if team-a's ciphertext leaked to someone who can deploy to team-a, rotate and finalise team-a's key, or change the secret itself.
 
 The tests sit at four levels:
 
-- `sesame::types`: `a_namespace_with_its_own_key_never_falls_back_to_the_cluster_key` and its mirror for a namespace without one.
-- `council::state_machine`: `a_namespaces_first_key_reseals_its_values_in_the_same_entry`, `a_stale_reseal_is_refused_and_creates_no_key`, `a_namespace_key_cannot_reseal_another_namespaces_values`, `only_a_namespaces_first_key_reseals`, and `namespace_rotation_and_finalise_leave_the_cluster_scope_alone`.
-- the agent: `a_value_sealed_for_one_namespace_fails_closed_in_another`, `after_opting_in_a_cluster_sealed_value_fails_closed_in_that_namespace` (the test `security-sesame.md` §10 always listed), and the intent check above.
-- the leader loop and the API: `the_leader_creates_an_opted_in_namespaces_key_and_reseals_its_values` (including its `secret.namespace_key_created` audit event, with no plaintext in it), `namespace_rotation_and_finalise_are_per_namespace_and_audited`, `only_an_unscoped_admin_rotates_a_namespace_key`, and `secret_public_key_serves_a_namespaces_own_key`.
+- `sesame::types`: `a_namespace_with_its_own_key_never_falls_back_to_the_cluster_key` and `a_namespace_without_a_key_decrypts_nothing`.
+- `council::state_machine`: `a_namespace_and_its_first_key_commit_in_one_entry`, `a_change_that_is_refused_leaves_no_namespace_key_behind`, `a_namespace_keeps_the_first_key_it_was_given`, `only_a_namespaces_first_key_rides_on_a_write`, `an_apps_secrets_never_count_against_the_cluster_scope` and `namespace_rotation_and_finalise_leave_the_cluster_scope_alone`.
+- the agent: `a_value_sealed_for_one_namespace_fails_closed_in_another` and `a_value_sealed_with_the_clusters_key_is_refused_and_says_to_seal_it_for_the_namespace`.
+- the council and the API: `a_namespace_has_its_key_as_soon_as_its_declaration_commits`, `a_namespace_an_app_names_first_has_its_key_in_the_same_entry`, `a_value_sealed_for_one_namespace_never_opens_in_another_that_says_nothing_about_keys` (none of them runs the timer), `the_leader_gives_a_namespace_in_use_the_key_it_lacks` for the safety net, `secret_public_key_of_a_namespace_made_a_moment_ago_is_its_own`, `namespace_rotation_and_finalise_are_per_namespace_and_audited` and `only_an_unscoped_admin_rotates_a_namespace_key`.
 
-We checked the fallback tests the cheap way: put the old "namespace keys, then cluster keys" order back and watch four of them fail.
+The three the issue asked for were written first and failed first: against the old code a namespace that said nothing about keys opened a cluster-sealed value happily. The lesson we'd take from the opt-in detour is about defaults. A safety property behind a flag protects the people who needed it least.
 
 `RotateSecretKey` grew a field and `NamespaceSpec` a flag, both in the Raft log and the snapshot, so the protocol and state generations in `src/compatibility.rs` went up by one each.
 
@@ -2975,6 +2993,7 @@ Phase 10 adds a complete security layer on top of the Phase 4 PKI foundation:
 - SecurityState (CAs, tokens, keypairs, CRL, secret seals) is replicated through Raft
 - The agent provisions identity during deploy and rotates certificates every 30 minutes
 - API tokens are managed via `relish token create/list/rotate/revoke`; Deployer and ReadOnly tokens live 90 days by default, and a rotation keeps the old secret working for a grace period
+- Every namespace has its own secret key, created in the Raft entry that creates the namespace, and a value opens only in the namespace it was sealed for
 - Secret keys rotate with a dual-key transition window, one rotation at a time, and finalise verifies every stored secret is re-sealed before the old key is retired
 - The CRL tracks revoked certificates
 - Egress DNS re-resolves asynchronously

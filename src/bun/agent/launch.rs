@@ -383,8 +383,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     }
 
     /// Every age identity that could decrypt this namespace's secrets, newest
-    /// generation first: the namespace's own keys once it has one, the
-    /// cluster-wide keys otherwise, never both (F05 I4).
+    /// generation first: the namespace's own keys, never the cluster-wide
+    /// ones (F05 I4, #3409).
     ///
     /// Returning all live generations (not just the active one) is what makes a
     /// secret survive a rotation window — a value encrypted under the retiring
@@ -424,21 +424,16 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     ) -> Result<crate::grill::oci::OciSpec, BunError> {
         // Try each live generation's identity until one decrypts the value, so
         // a secret encrypted under any still-present key is readable across a
-        // rotation window (PKI8).
-        let decryptor: Option<crate::grill::oci::SecretDecryptor> = if identities.is_empty() {
-            None
-        } else {
-            Some(Box::new(move |encrypted: &str| {
-                let mut last_err = String::from("no age identity could decrypt the value");
-                for id in &identities {
-                    match crate::sesame::secret::decrypt_secret(encrypted, id) {
-                        Ok(plain) => return Ok(plain),
-                        Err(e) => last_err = e.to_string(),
-                    }
-                }
-                Err(last_err)
-            }) as crate::grill::oci::SecretDecryptor)
-        };
+        // rotation window (PKI8). With no identity at all (a namespace whose
+        // key hasn't arrived) every encrypted value is refused, never passed
+        // through as ciphertext.
+        let owner = namespace.to_string();
+        let decryptor: crate::grill::oci::SecretDecryptor = Box::new(move |encrypted: &str| {
+            identities
+                .iter()
+                .find_map(|id| crate::sesame::secret::decrypt_secret(encrypted, id).ok())
+                .ok_or_else(|| crate::sesame::secret::not_sealed_for(&owner))
+        });
         // A decryption failure fails the deploy closed (M4): the container must
         // not start with a broken secret injected as `DECRYPT_ERROR:...`.
         crate::grill::oci::generate_oci_spec_with_decryptor(
@@ -450,7 +445,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             cgroup_str,
             volumes_dir,
             netns_path,
-            decryptor.as_ref(),
+            Some(&decryptor),
         )
         .map_err(|reason| BunError::DeployFailed {
             app_name: app_name.to_string(),

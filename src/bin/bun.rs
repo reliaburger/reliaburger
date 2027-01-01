@@ -2852,8 +2852,8 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
             node_name.clone(),
             shutdown.clone(),
         ));
-        // Leader-only: give each namespace that opted in with
-        // `secret_key = true` its first key, re-sealing its values (F05 I4).
+        // Leader-only: give a namespace that somehow has no secret key its
+        // key. Normally the key commits with the namespace (#3409).
         tokio::spawn(reliaburger::bun::namespace_keys::run_namespace_key_loop(
             Arc::clone(council),
             Some(Arc::clone(&event_store)),

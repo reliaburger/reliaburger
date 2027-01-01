@@ -1308,8 +1308,9 @@ events, so use `relish audit` to look back.
 
 ## Secrets
 
-Secrets live in your config, encrypted to the cluster's age public key. Only
-`env` values take them, in apps and jobs:
+Secrets live in your config, encrypted to an age public key. Every namespace
+has a key of its own, and a value decrypts only in the namespace it was
+encrypted for. Only `env` values take them, in apps and jobs:
 
 ```toml
 [app.api]
@@ -1317,18 +1318,21 @@ image = "ghcr.io/example/api:1.4.2"
 env = { DB_PASSWORD = "ENC[AGE:YWdlLWVuY3J5cHRpb24...]" }
 ```
 
-Encrypt a value with the cluster's public key. `relish secret pubkey` asks the
-cluster for its current key, using the same endpoint, token and CA as every
-other command, so it works straight after `relish setup --quickstart`. Give it
-the directory `relish init` wrote to read the key from disk instead, with no
-cluster running:
+Encrypt a value with the public key of the namespace the app or job runs in.
+`relish secret pubkey` asks the cluster for that key, using the same endpoint,
+token and CA as every other command, so it works straight after
+`relish setup --quickstart`. With no `--namespace` it prints the `default`
+namespace's key, which is where a workload with no `namespace` runs:
 
 ```sh
-relish secret pubkey                  # ask the cluster
-relish secret pubkey cluster          # offline, from `relish init` output
+relish secret pubkey                       # the default namespace's key
+relish secret pubkey --namespace team-a    # team-a's key
 relish secret encrypt --pubkey "$(relish secret pubkey)" --value-file db-password.txt
-printf %s "$DB_PASSWORD" | relish secret encrypt --pubkey "$(relish secret pubkey)"
+printf %s "$DB_PASSWORD" | relish secret encrypt --pubkey "$(relish secret pubkey --namespace team-a)"
 ```
+
+Give it the directory `relish init` wrote to read the `default` namespace's key
+from disk instead, with no cluster running: `relish secret pubkey cluster`.
 
 `secret encrypt` reads the value from `--value-file`, or from standard input
 when you give it neither a file nor a value. At a terminal it asks for the
@@ -1357,70 +1361,75 @@ sidecar can read the app's database password. Sidecars get the app's
 mounts too, so a file is no hiding place either. If a sidecar shouldn't
 hold a secret, run it as an app of its own.
 
-To rotate the key: `relish secret rotate` makes a new keypair and prints its
-public key, while the old one keeps decrypting. Re-encrypt your values with the
-new key, re-apply, then run `relish secret rotate --finalize`. It refuses, and
-names the offenders, while any stored secret still needs the old key. Plain
-`secret pubkey` follows the rotation; the offline form reads the file from
-`init`, which still holds the original key. Either step works through any
-node: a node that isn't the council leader passes it on to the leader, which
-checks your token again and makes the change.
-
-Finalising retires every old key. Nothing else is sealed to them: the root CA
-backup is sealed to you, not to a cluster key (see "The root CA backup").
-
-A fresh cluster has fresh keys, so its nodes can't open the old cluster's
-values. `relish cluster export --seal-to` carries them across sealed to a key
-you make with `relish secret keygen`, and `relish cluster import --key` seals
-each one to the new cluster's key (see "Carrying your configuration to a
-fresh cluster" in `operations`).
-
 ### A key per namespace
 
-By default every namespace shares the cluster key, so a value encrypted for
-one namespace decrypts in any other: anyone who can deploy to namespace B and
-has a copy of namespace A's ciphertext can read it. Give a namespace its own
-key to stop that:
+One team's secrets stay with that team. If every namespace shared one key,
+anyone who could deploy to namespace B and had a copy of namespace A's
+ciphertext could paste it into an app of their own and read it. So each
+namespace has its own key, and there's nothing to turn on:
+
+- A namespace gets its key in the same step that creates it: when you apply
+  its `[namespace.X]` section, or the first app or job that names it. The
+  `default` namespace has its key from the moment the cluster exists.
+- A namespace's values decrypt only with its own key. A value encrypted for
+  another namespace, or for the cluster's own key, doesn't decrypt, and the
+  instance refuses to start. The failed deploy says so:
+  `failed to decrypt secret "DB_PASSWORD": it isn't sealed for namespace
+  team-a's key ...; seal it again with the key from
+  relish secret pubkey --namespace team-a`.
+- Nothing falls back to another key, ever.
+
+To put a secret in a namespace that doesn't exist yet, create the namespace
+first. An empty section is enough, and it sets no quota:
 
 ```toml
 [namespace.team-a]
-secret_key = true
 ```
 
-After you apply it, the leader creates team-a's key within a few seconds and
-re-seals every encrypted value team-a's apps already have, in the same step,
-so they keep starting. Each of those apps rolls once, because its stored
-spec changed. From then on:
+Apply it, and `relish secret pubkey --namespace team-a` answers at once. Asked
+about a namespace nothing has named, it says the namespace doesn't exist yet
+and exits non-zero; it never prints another key in its place.
 
-- team-a's values decrypt only with team-a's key. A value encrypted to the
-  cluster key, or to another namespace's key, no longer decrypts in team-a,
-  and the instance refuses to start.
-- other namespaces can't decrypt team-a's values.
+If you keep your config in a GitOps repository, encrypt each value for the
+namespace its app runs in. A value encrypted for the wrong key syncs, and
+then its app fails to start with the message above.
 
-Re-encrypt the values in your own config (or GitOps repo) with the new key,
-or the next apply puts the old cluster-sealed values back and those apps stop
-starting:
+The cluster still has a key of its own from `relish init`. No app or job
+value decrypts with it, and `relish` no longer prints it.
 
-```sh
-relish secret pubkey --namespace team-a
-relish secret encrypt --pubkey "$(relish secret pubkey --namespace team-a)" --value-file db-password.txt
-```
+### Rotating a namespace's key
 
-The re-seal covers apps only. Encrypt a job's values in an opted-in
-namespace with the namespace key from the start.
-
-Rotate and finalise a namespace's key the same way as the cluster key, with
-`--namespace`. It doesn't touch the cluster key or any other namespace's:
+`relish secret rotate` makes a new keypair for a namespace and prints its
+public key, while the old one keeps decrypting. Re-encrypt the namespace's
+values with the new key, re-apply, then run `relish secret rotate --finalize`.
+It refuses, and names the offenders, while any stored secret still needs the
+old key. Like `pubkey`, both take `--namespace` and mean `default` without it:
 
 ```sh
 relish secret rotate --namespace team-a
 relish secret rotate --finalize --namespace team-a
 ```
 
-Only an Admin token with no scope can rotate a namespace's key, even one
-scoped to that namespace can't. Rotating a namespace that hasn't set
-`secret_key = true` fails; opt in first. Turning `secret_key` off again
-doesn't remove the key, and its values keep needing it.
+Rotating one namespace's key doesn't touch any other's. `secret pubkey`
+follows the rotation; the offline form reads the file from `init`, which
+still holds the `default` namespace's original key. Either step works through
+any node: a node that isn't the council leader passes it on to the leader,
+which checks your token again and makes the change.
+
+Only an Admin token with no scope can rotate a namespace's key. Even one
+scoped to that namespace can't.
+
+Finalising retires every old key of that namespace. Nothing else is sealed to
+them: the root CA backup is sealed to you, not to a cluster key (see "The root
+CA backup").
+
+A fresh cluster has fresh keys, so its nodes can't open the old cluster's
+values. `relish cluster export --seal-to` carries them across sealed to a key
+you make with `relish secret keygen`, and `relish cluster import --key` seals
+each one to its namespace's key on the new cluster (see "Carrying your
+configuration to a fresh cluster" in `operations`). If the export has secrets
+in a namespace that no `[namespace.X]` section declared, the import declares
+it, with no quota, so that it has a key to seal to.
 
 What this doesn't do:
 
@@ -1428,15 +1437,16 @@ What this doesn't do:
   split (F03b), every node holds the master key, and the master key unwraps
   every namespace's key. The boundary is between tenants' tokens and
   workloads, not between a tenant and someone with root on a node.
-- **It doesn't recall old copies.** A value encrypted to the cluster key still
-  decrypts in every namespace that hasn't opted in. If team-a's ciphertext
-  might have leaked, change the secret itself, or rotate and finalise the
-  cluster key.
+- **It doesn't recall old copies.** If team-a's ciphertext might have leaked
+  to someone who can deploy to team-a, change the secret itself, or rotate
+  and finalise team-a's key.
 
-The leader records `secret.namespace_key_created` (with how many values it
-re-sealed, never the values), and every rotation or finalise records
-`secret.rotated` or `secret.rotation_finalised` with the namespace in its
-details. See them with `relish events`.
+Every rotation or finalise records `secret.rotated` or
+`secret.rotation_finalised` with the namespace in its details. A namespace's
+first key comes with the namespace and isn't an event of its own. If the
+leader ever finds a namespace without a key, it gives it one within a few
+seconds and records `secret.namespace_key_created`. See them with
+`relish events`.
 
 ### Secrets from a provider
 
@@ -1880,8 +1890,9 @@ exposed `master.key`, build a new cluster rather than rotating what you can:
 1. Create it: `relish init` on fresh or reinstalled machines, or
    `relish machines claim --create` for appliances. It gets its own master
    key and CAs.
-2. Encrypt your secrets again with `relish secret encrypt`, using the new
-   cluster's key from `relish secret pubkey`. The old ciphertexts still open
+2. Encrypt your secrets again with `relish secret encrypt`, using each
+   namespace's key on the new cluster from `relish secret pubkey`. The old
+   ciphertexts still open
    with the leaked key.
 3. Apply your configs to the new cluster and move traffic to it.
 4. Shut down every node of the old cluster and wipe its disks.

@@ -760,9 +760,8 @@ impl<G: Grill + Clone + 'static> TaskRunner for OwnedRunner<G> {
         };
         let resolved = match self.resolve_template(template).await {
             Ok(resolved) => resolved,
-            Err(_) => {
-                return Attempt::refused("cannot decrypt this job's namespace secrets");
-            }
+            // The reason names the variable and the namespace, never a value.
+            Err(reason) => return Attempt::refused(reason),
         };
         let backend = match resolved.runtime {
             crate::config::job::JobRuntime::Process => crate::grill::records::RuntimeKind::Process,
@@ -1367,12 +1366,21 @@ fn decrypt_template(
     mut spec: crate::config::job::JobSpec,
     identities: Vec<age::x25519::Identity>,
 ) -> Result<crate::config::job::JobSpec, String> {
+    let namespace = spec
+        .namespace
+        .clone()
+        .unwrap_or_else(|| crate::sesame::types::DEFAULT_NAMESPACE.to_string());
     for (key, value) in &mut spec.env {
         if let crate::config::types::EnvValue::Encrypted(sealed) = value {
             let plain = identities
                 .iter()
                 .find_map(|identity| crate::sesame::secret::decrypt_secret(sealed, identity).ok())
-                .ok_or_else(|| format!("no live namespace key can decrypt {key}"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "failed to decrypt secret {key:?}: {}",
+                        crate::sesame::secret::not_sealed_for(&namespace)
+                    )
+                })?;
             *value = crate::config::types::EnvValue::Plain(plain);
         }
     }
@@ -1697,7 +1705,12 @@ mod tests {
             "TOKEN".into(),
             crate::config::types::EnvValue::Encrypted(sealed),
         );
-        assert!(decrypt_template(spec.clone(), vec![other]).is_err());
+        let refusal = decrypt_template(spec.clone(), vec![other]).unwrap_err();
+        assert!(refusal.contains("\"TOKEN\""), "{refusal}");
+        assert!(
+            refusal.contains("relish secret pubkey --namespace team-a"),
+            "{refusal}"
+        );
         assert!(decrypt_template(spec.clone(), vec![]).is_err());
         let resolved = decrypt_template(spec.clone(), vec![identity]).unwrap();
         assert_eq!(

@@ -629,12 +629,11 @@ relish join --token <token> --node-id <id> --ca-fingerprint sha256:... <api-addr
 relish join --token <t> --node-id <id> <addr> --ca-fingerprint sha256:... [--identity-dir <dir>]
 
 # Secrets
-relish secret pubkey [dir]          # Print the cluster age public key (API, or offline from dir)
+relish secret pubkey [dir]          # Print the default namespace's age public key (API, or offline from dir)
+relish secret pubkey --namespace <ns>               # Print another namespace's key
 relish secret encrypt --pubkey <key> <value> # Encrypt a value for ENC[AGE:...] fields
-relish secret rotate                # Start secret-key rotation
-relish secret rotate --finalize     # Finalise rotation (drop the old read-only keypair)
-relish secret pubkey --namespace <ns>               # A namespace's own key (secret_key = true)
-relish secret rotate [--finalize] --namespace <ns>  # Rotate one namespace's key (unscoped Admin)
+relish secret rotate [--namespace <ns>]             # Start rotating a namespace's key (default: default; unscoped Admin)
+relish secret rotate --finalize [--namespace <ns>]  # Finalise rotation (drop the old read-only keypair)
 
 # Root CA backup (offline) and intermediate rotation
 relish ca backup --from <backup> --out <file> [--passphrase-file <path> | --identity <file>] [--recipient <age1...> | --new-passphrase-file <path>]

@@ -867,9 +867,10 @@ class Applied(unittest.TestCase):
 
 
 class Workloads(unittest.TestCase):
-    def test_the_static_manifest_gives_the_namespace_its_own_key_and_nothing_else(self):
+    def test_the_static_manifest_declares_the_namespace_and_nothing_else(self):
+        # Declaring it is what gives it its key: there's no setting (#3409).
         manifest = tomllib.loads((RELEASE / "sustained" / "features" / "secrets.toml").read_text())
-        self.assertEqual(manifest, {"namespace": {"soak-secret": {"secret_key": True}}})
+        self.assertEqual(manifest, {"namespace": {"soak-secret": {}}})
 
     def test_the_pulse_runs_the_secrets_config_cases(self):
         pulse = layer_tests.shell_functions("qualify-sustained.sh")["catalogue_pulse"]

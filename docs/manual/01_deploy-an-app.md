@@ -759,9 +759,8 @@ namespace "shop" would exceed CPU quota: …`). Running attempts are never
 stopped; new ones start as old ones finish. `max_apps` and `max_replicas`
 count apps only. See "Execution and capacity limits" in the batch jobs chapter.
 
-A `[namespace]` block can also give the namespace its own secret key with
-`secret_key = true`, so its encrypted values don't decrypt anywhere else. See
-"A key per namespace" in the security chapter.
+Every namespace has its own secret key, so a value encrypted for one doesn't
+decrypt in another. See "A key per namespace" in the security chapter.
 
 ## When some replicas don't fit
 
