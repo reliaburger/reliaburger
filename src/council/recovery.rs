@@ -981,6 +981,45 @@ mod tests {
         state.config.get("marker").map(String::as_str)
     }
 
+    /// A backup from a newer release is refused for its version, before
+    /// anything inside it is decoded (#3403). The state denies unknown
+    /// fields, so decoding first would answer "unknown field" for what is
+    /// really "this backup is newer than this binary".
+    #[tokio::test]
+    async fn a_newer_backup_is_refused_by_its_version_before_its_state_is_decoded() {
+        use crate::council::backup::{BackupConfig, BackupKey, BackupStore, seal_snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        let store = BackupStore::from_url(&format!("file://{}", dir.path().display())).unwrap();
+        // A state with a field this release doesn't know.
+        let state = DesiredState::default();
+        let key = BackupKey::for_state(&state, std::time::SystemTime::UNIX_EPOCH);
+        let mut payload = serde_json::to_value(&state).unwrap();
+        payload["surprise"] = serde_json::json!([]);
+        let payload = serde_json::to_vec(&payload).unwrap();
+        let mut sealed = seal_snapshot(&MASTER, &payload, &BackupConfig::default()).unwrap();
+
+        // At this release's version, the state is what's wrong.
+        store.put(&key, &sealed).await.unwrap();
+        let unknown_field = restore_backup(&store, &key, &MASTER).await.unwrap_err();
+        assert!(
+            unknown_field.contains("unknown field `surprise`"),
+            "{unknown_field}"
+        );
+
+        // At a newer version, the version is, and nothing says "field".
+        sealed.version += 1;
+        store.put(&key, &sealed).await.unwrap();
+        let newer = restore_backup(&store, &key, &MASTER).await.unwrap_err();
+        assert!(
+            newer.contains(&format!(
+                "backup envelope version {} is not supported",
+                sealed.version
+            )),
+            "{newer}"
+        );
+        assert!(!newer.contains("unknown field"), "{newer}");
+    }
+
     #[tokio::test]
     async fn restore_falls_back_past_an_unsealable_backup() {
         let dir = tempfile::tempdir().unwrap();

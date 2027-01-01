@@ -6391,6 +6391,60 @@ mod tests {
         );
     }
 
+    /// A persisted snapshot from a newer release is refused for its version,
+    /// before its state is decoded (#3403): the state denies unknown
+    /// fields, and "unknown field" is the wrong answer to "this snapshot is
+    /// newer than this binary".
+    #[tokio::test]
+    async fn a_newer_snapshot_is_refused_by_its_version_before_its_state_is_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("newer.redb");
+        persist_known_snapshot(&path).await;
+        // Give the stored state a field this release doesn't know, under a
+        // checksum that matches it.
+        let rewrite = |version: u32| {
+            let db = Database::create(&path).unwrap();
+            let wtx = db.begin_write().unwrap();
+            {
+                let mut t = wtx.open_table(SNAPSHOT).unwrap();
+                let stored = t.get(SNAP_DATA_KEY).unwrap().unwrap().value().to_vec();
+                let mut state: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+                state["surprise"] = serde_json::json!([]);
+                let bytes = serde_json::to_vec(&state).unwrap();
+                t.insert(SNAP_DATA_KEY, bytes.as_slice()).unwrap();
+                t.insert(SNAP_CHECKSUM_KEY, snapshot_checksum(&bytes).as_slice())
+                    .unwrap();
+                t.insert(SNAP_VERSION_KEY, version.to_le_bytes().as_slice())
+                    .unwrap();
+            }
+            wtx.commit().unwrap();
+        };
+
+        // At this release's version, the state is what's wrong.
+        rewrite(SNAPSHOT_FORMAT_VERSION);
+        let db = std::sync::Arc::new(Database::create(&path).unwrap());
+        let unknown_field = CouncilStateMachine::with_store(db).unwrap_err();
+        assert!(
+            unknown_field
+                .to_string()
+                .contains("unknown field `surprise`"),
+            "{unknown_field}"
+        );
+
+        // At a newer version, the version is.
+        rewrite(SNAPSHOT_FORMAT_VERSION + 1);
+        let db = std::sync::Arc::new(Database::create(&path).unwrap());
+        let newer = CouncilStateMachine::with_store(db).unwrap_err();
+        assert!(
+            matches!(
+                newer,
+                SnapshotStoreError::UnsupportedVersion { found, supported }
+                    if found == SNAPSHOT_FORMAT_VERSION + 1 && supported == SNAPSHOT_FORMAT_VERSION
+            ),
+            "expected an unsupported-version error, got: {newer}"
+        );
+    }
+
     #[tokio::test]
     async fn with_store_fails_closed_on_a_flipped_checksum_byte() {
         // Same failure mode when the rot lands in the checksum itself.
