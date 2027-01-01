@@ -613,7 +613,10 @@ pub struct DiffSummary {
 // Coordinator election
 // ---------------------------------------------------------------------------
 
-/// A coordinator election entry, written to Raft.
+/// Which node drives GitOps syncs, and why it changed. The runner derives
+/// it from Raft leadership and keeps it in memory. No log entry carries
+/// one: the `GitOpsCoordinatorElection` kind, which nothing proposed, is
+/// gone (#3403).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CoordinatorElection {
     /// Node ID of the elected coordinator.

@@ -181,8 +181,6 @@ pub enum RaftRequest {
         replicas: u32,
         reason: String,
     },
-    /// Elect a GitOps coordinator.
-    GitOpsCoordinatorElection(crate::lettuce::types::CoordinatorElection),
     /// Update GitOps sync state.
     GitOpsSyncUpdate(Box<crate::lettuce::types::SyncState>),
     /// Attach a cryptographic signature to an image manifest.
@@ -1065,7 +1063,9 @@ pub struct DesiredState {
     pub rollouts: Shared<HashMap<AppId, crate::meat::deploy_types::AppRollouts>>,
     /// GitOps sync state.
     pub gitops_sync_state: Option<crate::lettuce::types::SyncState>,
-    /// GitOps coordinator election.
+    /// Always `None`: nothing writes it since the log entry that did was
+    /// removed (#3403). The coordinator is the Raft leader, and the sync
+    /// state records its name.
     pub gitops_coordinator: Option<crate::lettuce::types::CoordinatorElection>,
     /// The cluster's GitOps configuration, credentials sealed (#693). Every
     /// leader syncs from this, never from its own `node.toml`.
@@ -2270,6 +2270,11 @@ mod tests {
             }}),
             serde_json::json!({"UpdateLayerLocations": crate::pickle::types::UpdateLayerLocations {
                 updates: vec![],
+            }}),
+            serde_json::json!({"GitOpsCoordinatorElection": crate::lettuce::types::CoordinatorElection {
+                node_id: "node-1".into(),
+                reason: crate::lettuce::types::CoordinatorElectionReason::Initial,
+                timestamp: 1,
             }}),
         ];
         for entry in removed {

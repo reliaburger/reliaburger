@@ -1791,9 +1791,6 @@ impl StateMachineInner {
                     self.state.autoscale_overrides.push((key, replicas));
                 }
             }
-            RaftRequest::GitOpsCoordinatorElection(election) => {
-                self.state.gitops_coordinator = Some(election.clone());
-            }
             RaftRequest::GitOpsSyncUpdate(sync_state) => {
                 let mut next = *sync_state.clone();
                 let previous = self
