@@ -1771,7 +1771,10 @@ Fresh `available` evidence permits the case, fresh `unavailable` evidence may
 produce a typed skip when the selected profile makes it optional, and
 `unknown` or expired evidence produces `Unknown` rather than a green skip.
 `GET /v1/capabilities/cluster` retains one result per expected node, including
-peers which failed authentication, timed out or returned stale evidence.
+peers which failed authentication, timed out or returned stale evidence. A
+peer on a later release may name a capability, an operation, an endpoint or a
+policy field the collecting node doesn't know: the collector leaves those out
+of that peer's report and lists them in the entry's `unread` (#3404).
 
 **`relish test --chaos`**
 

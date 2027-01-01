@@ -5282,7 +5282,9 @@ dropped unless its `schema_version` was exactly ours. That holds until the
 first rolling upgrade across a release that raises the number, when every
 node calls every peer on the other release `Unknown` until the upgrade ends.
 Now a collector uses any report it can decode, from schema 3 up, and ignores
-fields it doesn't know. "Numbers of their own" in the upgrades chapter has
+fields it doesn't know. A capability, an operation, an endpoint or a policy
+field it has no name for is left out of the report and listed beside it, in
+the entry's `unread`. "Numbers of their own" in the upgrades chapter has
 the story.
 
 ## Make the server own the mess

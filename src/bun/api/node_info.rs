@@ -190,6 +190,7 @@ pub(super) async fn cluster_capabilities_handler(
             node_id: local.node_id.clone(),
             address: "local".to_string(),
             report: Box::new(local),
+            unread: Vec::new(),
         },
     ];
     let members = match &state.membership {

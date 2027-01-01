@@ -1164,6 +1164,7 @@ mod tests {
                 placement: Some(tracker.capability_snapshot().await),
                 ..Default::default()
             }),
+            unread: Vec::new(),
         }
     }
 

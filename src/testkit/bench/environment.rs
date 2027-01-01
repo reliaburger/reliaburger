@@ -113,6 +113,7 @@ mod tests {
                     node_id: "node-a".to_string(),
                     address: "10.0.0.1:9117".to_string(),
                     report: Box::new(local.clone()),
+                    unread: Vec::new(),
                 },
                 CollectedNodeCapability::Unknown {
                     node_id: "node-b".to_string(),

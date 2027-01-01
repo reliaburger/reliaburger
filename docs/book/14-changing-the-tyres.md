@@ -2820,9 +2820,47 @@ let report: ClusterCapabilities = serde_json::from_slice(bytes).map_err(|error| 
 
 Is there a floor at all? Only if there's an older shape this binary can't use, and here there is: schemas 1 and 2 had no evidence list, and the evidence list is all that `state()` reads. Such a report wouldn't decode anyway, because the field is required. The floor exists for the message. "Schema 2, older than 3, upgrade that node" tells you what to do. "Missing field `capabilities` at line 1 column 2171" doesn't.
 
-What's still refused, each with its reason in the `Unknown` entry: a schema below 3, a report that doesn't decode, a report from another node than the one asked, and stale evidence.
+What's still refused, each with its reason in the `Unknown` entry: a schema below 3, a report that doesn't decode, a report from another node than the one asked, and stale evidence. A report doesn't decode when a field this binary needs is missing, or when a part it can name has a shape it can't read.
 
-"Doesn't decode" hides a limit worth saying out loud. A capability is an enum, so a *name* this binary doesn't know is a decode failure, and so is a new key inside `service_endpoints` or `test_policy`, which deny unknown fields. A later release can add a top-level field freely. It can't add a capability name without the previous release being taught to skip it first. A test pins that refusal so nobody mistakes it for covered, and the stored examples of every format ([#3408](https://github.com/reliaburger/reliaburger/issues/3408)) are where it gets caught.
+"Doesn't decode" hid a limit, and the first version of this change only pinned it with a test. A top-level field isn't the only thing a later release adds. It adds a *capability*. `Capability` is an enum, so a name this binary doesn't know is a decode failure, and one bad entry fails the whole report. The same goes for a new operation in the policy list, and for a new key inside `service_endpoints` or `test_policy`, which carry `#[serde(deny_unknown_fields)]`. So the day 1.1 adds a capability, every 1.0 node calls every 1.1 peer `unknown` again. That's the failure we'd just fixed, one level down.
+
+What should a reader do with a name it doesn't have? For the evidence list the answer is easy. `state()` looks an entry up by name and answers `Unknown` when there isn't one, so skipping the entry says the truth: this binary knows nothing about that capability.
+
+The policy needs more care. Ignoring an unknown field in a policy can be unsafe: if the field is a new restriction, a reader that drops it sees a policy more permissive than the one the peer wrote. So before deciding, we traced who uses a *peer's* policy. Nobody decides anything from it. `relish wtf`, the bench fingerprint and the quickstart's wait for Pickle read a peer's build, runtime, registry and placement evidence. What a caller may do is decided by the node that receives the request, from the `[testing]` table in its own config, every time. A 1.0 node that can't read a 1.1 peer's new rule can't be talked into anything by that: the 1.1 peer still enforces it.
+
+What the drop can do is make the view lie by omission, so the collector says what it left out. The report is decoded twice over: first into a `serde_json::Value`, which is serde's "any JSON" tree, then into the real type.
+
+```rust
+let mut document: serde_json::Value = serde_json::from_slice(bytes).map_err(cannot_read)?;
+let unread = set_aside_what_this_binary_cannot_name(&mut document);
+let report: ClusterCapabilities = serde_json::from_value(document).map_err(cannot_read)?;
+```
+
+`set_aside_what_this_binary_cannot_name` removes four kinds of thing from the tree, all of them names, and returns what it removed: an evidence entry whose `capability` isn't one of ours, an operation that isn't one of ours (in `operations` and in `test_policy.allowed_operations`), and a key of `service_endpoints` or `test_policy` that isn't a field of the struct. The list goes out beside the report in the cluster view:
+
+```json
+{ "status": "evidence", "node_id": "node-2", "report": { ... },
+  "unread": ["capability teleportation", "test_policy.forbidden_hours"] }
+```
+
+It's absent when it's empty, so two nodes on the same release write exactly what they wrote before.
+
+The helper that filters a list is generic over the enum it checks names against:
+
+```rust
+fn retain_named<Name: serde::de::DeserializeOwned>(
+    list: &mut serde_json::Value,
+    name_field: Option<&str>,
+    label: &str,
+    unread: &mut Vec<String>,
+) {
+    // ...
+    let known = Name::deserialize(serde_json::Value::from(name)).is_ok();
+```
+
+`<Name: DeserializeOwned>` is a *type parameter with a trait bound*: the function works for any type serde can decode, and the caller picks one with the turbofish, `retain_named::<Capability>(...)`. There's no list of capability names to keep in step with the enum. The enum's own decoder is the list. The field filter uses the same trick the other way round. It serialises the struct's `Default` value and keeps only the keys that come out, so the known fields can't drift from the struct either.
+
+Three things this deliberately doesn't do. The attributes stay on the types: the same `ClusterTestPolicy` reads `[testing]` from a node's config, and there an unknown key is a typing mistake that must stay an error. Only names are set aside: an entry this binary *can* name but can't read (a state it doesn't know, a missing expiry, a `safety_class` that isn't one of ours) still fails the whole report, because that's a statement this binary would act on and has misread. And only the collector is lenient. `relish` decoding the answer of the node it talks to is as strict as before. It skips or refuses work from that answer, so there a half-read policy could matter.
 
 Two files got the same rule in the same change, because they have the same readers: old binaries reading what new tooling wrote. `os-channel.json` names the newest OS release, and a node checked `schema != 1`. The quickstart's release metadata did the same. Both also had a second lock on the same door. `OsChannel` carried `#[serde(deny_unknown_fields)]`, so a new field was refused whatever the number said. That attribute is the right call for a request body, where a misspelt field should be an error. It's the wrong one for a file that a later release writes and an earlier one must read. The channel's signature is checked before a byte is parsed, so only a release key can add a field anyway. Now both read any schema from 1 up that decodes, and refuse a lower one by name.
 

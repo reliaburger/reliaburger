@@ -285,6 +285,14 @@ pub enum CollectedNodeCapability {
         node_id: String,
         address: String,
         report: Box<ClusterCapabilities>,
+        /// What the peer's report said that this binary can't name, and so
+        /// left out of `report`: `capability <name>`, `operation <name>`,
+        /// `service_endpoints.<field>`, `test_policy.<field>`. A peer on a
+        /// later release has these, so `report` is that peer's evidence as
+        /// far as this binary reads it, and its policy may hold a rule not
+        /// shown. Absent when nothing was left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unread: Vec<String>,
     },
     Unknown {
         node_id: String,
@@ -363,10 +371,11 @@ pub async fn collect_peer_capability(
     }
 
     match read_peer_report(&bytes, node_id, unix_millis(std::time::SystemTime::now())) {
-        Ok(report) => CollectedNodeCapability::Evidence {
+        Ok(PeerReport { report, unread }) => CollectedNodeCapability::Evidence {
             node_id: node_id.to_string(),
             address: address.to_string(),
             report: Box::new(report),
+            unread,
         },
         Err(reason) => unknown(reason),
     }
@@ -379,19 +388,24 @@ struct StatedSchema {
     schema_version: u32,
 }
 
+/// A peer's report, and what it said that this binary can't name.
+#[derive(Debug)]
+struct PeerReport {
+    report: ClusterCapabilities,
+    unread: Vec<String>,
+}
+
 /// Decide whether `bytes` is a report from `node_id` this binary can use,
 /// or say why not.
 ///
 /// The peer may run another release, so its `schema_version` is never
-/// compared with ours for equality: any report that decodes is used,
-/// unknown fields and all. What's refused is a schema older than
-/// [`OLDEST_READABLE_CAPABILITY_SCHEMA`], a shape that doesn't decode, a
-/// report from another node, and stale evidence.
-fn read_peer_report(
-    bytes: &[u8],
-    node_id: &str,
-    now_unix_ms: u64,
-) -> Result<ClusterCapabilities, String> {
+/// compared with ours for equality, and what it names that this binary
+/// can't is set aside first ([`set_aside_what_this_binary_cannot_name`]).
+/// What's refused is a schema older than
+/// [`OLDEST_READABLE_CAPABILITY_SCHEMA`], a shape that doesn't decode (a
+/// part this binary *can* name, malformed, is one), a report from another
+/// node, and stale evidence.
+fn read_peer_report(bytes: &[u8], node_id: &str, now_unix_ms: u64) -> Result<PeerReport, String> {
     let stated = serde_json::from_slice::<StatedSchema>(bytes)
         .ok()
         .map(|stated| stated.schema_version);
@@ -403,14 +417,16 @@ fn read_peer_report(
              {OLDEST_READABLE_CAPABILITY_SCHEMA}, the oldest this binary reads: upgrade that node"
         ));
     }
-    let report: ClusterCapabilities =
-        serde_json::from_slice(bytes).map_err(|error| match stated {
-            Some(stated) => format!(
-                "peer capability report (schema {stated}; this binary writes \
+    let cannot_read = |error: serde_json::Error| match stated {
+        Some(stated) => format!(
+            "peer capability report (schema {stated}; this binary writes \
              {CAPABILITY_SCHEMA_VERSION}) can't be read: {error}"
-            ),
-            None => format!("peer capability report can't be read: {error}"),
-        })?;
+        ),
+        None => format!("peer capability report can't be read: {error}"),
+    };
+    let mut document: serde_json::Value = serde_json::from_slice(bytes).map_err(cannot_read)?;
+    let unread = set_aside_what_this_binary_cannot_name(&mut document);
+    let report: ClusterCapabilities = serde_json::from_value(document).map_err(cannot_read)?;
     if report.node_id != node_id {
         return Err(format!(
             "peer identity mismatch: expected {node_id}, received {}",
@@ -420,7 +436,120 @@ fn read_peer_report(
     if report.expires_at_unix_ms <= now_unix_ms {
         return Err("peer capability evidence is stale".to_string());
     }
-    Ok(report)
+    Ok(PeerReport { report, unread })
+}
+
+/// Remove from a peer's report the parts a later release may add and this
+/// binary has no name for, and return what was removed.
+///
+/// Four things, all of them *names*:
+///
+/// - an evidence entry whose `capability` isn't a [`Capability`];
+/// - an `operations` entry, or a `test_policy.allowed_operations` member,
+///   that isn't an
+///   [`OperationPermission`](crate::testkit::safety::OperationPermission);
+/// - a key of `service_endpoints` that isn't a [`ServiceEndpoints`] field;
+/// - a key of `test_policy` that isn't a
+///   [`ClusterTestPolicy`](crate::testkit::safety::ClusterTestPolicy) field.
+///
+/// Leaving them out is safe because of how a peer's report is used: it's
+/// shown (`relish wtf`, the bench fingerprint, the quickstart's wait for
+/// Pickle), and nothing decides what a caller may do from a peer's policy.
+/// Each node enforces its own, from its own config, on every request. So an
+/// unread rule can't make this node more permissive. It can make the view
+/// look complete when it isn't, which is why the names are returned and
+/// served beside the report.
+///
+/// Everything else stays in, so the strict decode that follows still
+/// refuses a part this binary can name and can't read. Both types keep
+/// `deny_unknown_fields`: the same `ClusterTestPolicy` reads `[testing]`
+/// from a node's config, where an unknown key is a typing mistake.
+fn set_aside_what_this_binary_cannot_name(document: &mut serde_json::Value) -> Vec<String> {
+    use crate::testkit::safety::{ClusterTestPolicy, OperationPermission};
+
+    let mut unread = Vec::new();
+    if let Some(entries) = document.get_mut("capabilities") {
+        retain_named::<Capability>(entries, Some("capability"), "capability", &mut unread);
+    }
+    if let Some(entries) = document.get_mut("operations") {
+        retain_named::<OperationPermission>(entries, Some("operation"), "operation", &mut unread);
+    }
+    if let Some(endpoints) = document.get_mut("service_endpoints") {
+        retain_fields_of(
+            endpoints,
+            &ServiceEndpoints::default(),
+            "service_endpoints",
+            &mut unread,
+        );
+    }
+    if let Some(policy) = document.get_mut("test_policy") {
+        if let Some(allowed) = policy.get_mut("allowed_operations") {
+            retain_named::<OperationPermission>(
+                allowed,
+                None,
+                "test_policy.allowed_operations",
+                &mut unread,
+            );
+        }
+        retain_fields_of(
+            policy,
+            &ClusterTestPolicy::default(),
+            "test_policy",
+            &mut unread,
+        );
+    }
+    unread
+}
+
+/// Drop each member of a JSON list whose name is a string `Name` doesn't
+/// have. The name is the member itself, or its `name_field`. A member with
+/// no string there is left for the decode to refuse.
+fn retain_named<Name: serde::de::DeserializeOwned>(
+    list: &mut serde_json::Value,
+    name_field: Option<&str>,
+    label: &str,
+    unread: &mut Vec<String>,
+) {
+    let Some(members) = list.as_array_mut() else {
+        return;
+    };
+    members.retain(|member| {
+        let name = match name_field {
+            Some(field) => member.get(field),
+            None => Some(member),
+        };
+        let Some(name) = name.and_then(serde_json::Value::as_str) else {
+            return true;
+        };
+        let known = Name::deserialize(serde_json::Value::from(name)).is_ok();
+        if !known {
+            unread.push(format!("{label} {name}"));
+        }
+        known
+    });
+}
+
+/// Drop each key of a JSON object that `shape` doesn't write. `shape` is
+/// the type's own default value, so the list of fields can't drift from
+/// the struct.
+fn retain_fields_of<Shape: Serialize>(
+    object: &mut serde_json::Value,
+    shape: &Shape,
+    label: &str,
+    unread: &mut Vec<String>,
+) {
+    let (Some(fields), Ok(serde_json::Value::Object(known))) =
+        (object.as_object_mut(), serde_json::to_value(shape))
+    else {
+        return;
+    };
+    fields.retain(|key, _| {
+        let keep = known.contains_key(key);
+        if !keep {
+            unread.push(format!("{label}.{key}"));
+        }
+        keep
+    });
 }
 
 impl ClusterCapabilities {
@@ -1586,18 +1715,150 @@ mod tests {
         );
     }
 
-    /// The known limit of "accept what decodes": a capability *name* this
-    /// binary doesn't know is a decode failure, and so is a new key in
-    /// `service_endpoints` or `test_policy`. A later release that adds one
-    /// needs this binary taught first (#3408's fixtures pin that).
+    fn accepted(collected: CollectedNodeCapability) -> (ClusterCapabilities, Vec<String>) {
+        match collected {
+            CollectedNodeCapability::Evidence { report, unread, .. } => (*report, unread),
+            CollectedNodeCapability::Unknown { reason, .. } => {
+                panic!("the report was dropped: {reason}")
+            }
+        }
+    }
+
+    /// The peer runs a release that added a capability. The entry this
+    /// binary can't name is left out and named beside the report; every
+    /// entry it can name is used as before (#3404).
     #[tokio::test]
-    async fn a_report_with_a_capability_this_binary_cannot_name_is_refused_with_the_reason() {
+    async fn an_evidence_entry_this_binary_cannot_name_is_skipped_and_the_rest_is_used() {
         let mut document = peer_document();
         document["schema_version"] = (CAPABILITY_SCHEMA_VERSION + 1).into();
-        document["capabilities"][0]["capability"] = "teleportation".into();
+        let entries = document["capabilities"].as_array().unwrap().len();
+        let mut added = document["capabilities"][0].clone();
+        added["capability"] = "teleportation".into();
+        added["added_by_a_later_release"] = true.into();
+        document["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, added);
+
+        let (report, unread) = accepted(collect_document(document).await);
+        assert_eq!(unread, ["capability teleportation"]);
+        assert_eq!(report.capabilities.len(), entries);
+        assert_eq!(
+            report.state(Capability::Metrics),
+            CapabilityState::Available
+        );
+        assert_eq!(report.state(Capability::Logs), CapabilityState::Unavailable);
+    }
+
+    /// Skipping is for names only. An entry this binary can name, in a
+    /// shape it can't read, says something this binary would act on, so
+    /// the whole report is refused.
+    #[tokio::test]
+    async fn an_entry_with_a_known_name_that_is_malformed_is_still_refused() {
+        let mut document = peer_document();
+        document["capabilities"][0]["state"] = "sideways".into();
         let reason = refusal(collect_document(document).await);
         assert!(reason.contains("can't be read"), "{reason}");
-        assert!(reason.contains("teleportation"), "{reason}");
+        assert!(reason.contains("sideways"), "{reason}");
+
+        let mut document = peer_document();
+        document["capabilities"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("expires_at_unix_ms");
+        let reason = refusal(collect_document(document).await);
+        assert!(
+            reason.contains("missing field `expires_at_unix_ms`"),
+            "{reason}"
+        );
+
+        // A name that isn't a string is no name at all.
+        let mut document = peer_document();
+        document["capabilities"][0]["capability"] = 7.into();
+        let reason = refusal(collect_document(document).await);
+        assert!(reason.contains("can't be read"), "{reason}");
+
+        let mut document = peer_document();
+        document["test_policy"]["safety_class"] = "lunar".into();
+        let reason = refusal(collect_document(document).await);
+        assert!(reason.contains("can't be read"), "{reason}");
+        assert!(reason.contains("lunar"), "{reason}");
+
+        let mut document = peer_document();
+        document["service_endpoints"]["registry"] = 5.into();
+        let reason = refusal(collect_document(document).await);
+        assert!(reason.contains("can't be read"), "{reason}");
+    }
+
+    /// A later release may declare a listener this binary has no use for.
+    #[tokio::test]
+    async fn an_endpoint_this_binary_doesnt_know_is_left_out_and_named() {
+        let mut document = peer_document();
+        document["service_endpoints"]["registry"] = "http://10.0.0.1:5050".into();
+        document["service_endpoints"]["dashboard"] = "http://10.0.0.1:7070".into();
+
+        let (report, unread) = accepted(collect_document(document).await);
+        assert_eq!(unread, ["service_endpoints.dashboard"]);
+        assert_eq!(
+            report.service_endpoints.registry.as_deref(),
+            Some("http://10.0.0.1:5050")
+        );
+    }
+
+    /// A peer's policy is what that peer enforces on requests sent to it.
+    /// Nothing here decides anything from it, so a rule this binary can't
+    /// read is left out, and named, so the view never passes for complete.
+    #[tokio::test]
+    async fn policy_this_binary_cannot_name_is_left_out_and_named() {
+        let mut document = peer_document();
+        document["test_policy"]["max_lease_seconds"] = 120.into();
+        document["test_policy"]["forbidden_hours"] = serde_json::json!(["09:00-17:00"]);
+        document["test_policy"]["allowed_operations"] =
+            serde_json::json!(["inject_workload_faults", "bend_time"]);
+        let operations = document["operations"].as_array().unwrap().len();
+        let mut added = document["operations"][0].clone();
+        added["operation"] = "bend_time".into();
+        document["operations"].as_array_mut().unwrap().push(added);
+
+        let (report, unread) = accepted(collect_document(document).await);
+        assert_eq!(
+            unread,
+            [
+                "operation bend_time",
+                "test_policy.allowed_operations bend_time",
+                "test_policy.forbidden_hours",
+            ]
+        );
+        assert_eq!(report.operations.len(), operations);
+        assert_eq!(report.test_policy.max_lease_seconds, 120);
+        assert_eq!(
+            report.test_policy.allowed_operations,
+            [crate::testkit::safety::OperationPermission::InjectWorkloadFaults].into()
+        );
+    }
+
+    /// Only the read of a peer's report is lenient. The same types still
+    /// refuse a field they don't know anywhere else, which is what catches
+    /// a misspelt key in `[testing]`. And a report with nothing left out
+    /// is written exactly as before.
+    #[tokio::test]
+    async fn the_types_stay_strict_and_a_fully_read_report_has_no_unread_list() {
+        let error = serde_json::from_value::<crate::testkit::safety::ClusterTestPolicy>(
+            serde_json::json!({ "max_lease_second": 5 }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field"), "{error}");
+        let error =
+            serde_json::from_value::<ServiceEndpoints>(serde_json::json!({ "dashboard": "x" }))
+                .unwrap_err();
+        assert!(error.to_string().contains("unknown field"), "{error}");
+        assert!(serde_json::from_value::<Capability>("teleportation".into()).is_err());
+
+        let collected = collect_document(peer_document()).await;
+        let written = serde_json::to_value(&collected).unwrap();
+        assert!(written.get("unread").is_none(), "{written}");
+        let (_, unread) = accepted(collected);
+        assert!(unread.is_empty());
     }
 
     #[tokio::test]
