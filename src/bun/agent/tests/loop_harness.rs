@@ -464,6 +464,7 @@ fn clustered_agent(
         raft_metrics_rx: Some(council.raft().metrics()),
         council: Some(council),
         snapshot_rx,
+        report_wake: Default::default(),
         wrapping_ikm: Some([7; 32]),
         partition_blocklists: PartitionBlocklists::default(),
         crl_handle: Default::default(),

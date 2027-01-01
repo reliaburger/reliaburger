@@ -444,7 +444,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// reports no healthy instance from the moment the old one starts
     /// retiring until the rollout finishes, and every other node's connect
     /// hook refuses the service meanwhile (#1353).
-    fn reported_state(
+    pub(super) fn reported_state(
         &self,
         instance: &crate::bun::supervisor::WorkloadInstance,
     ) -> ContainerState {

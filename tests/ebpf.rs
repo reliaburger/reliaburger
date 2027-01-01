@@ -8471,6 +8471,7 @@ async fn consumer_kernel_agent(
             raft_metrics_rx: None,
             council: None,
             snapshot_rx,
+            report_wake: Default::default(),
             wrapping_ikm: None,
             partition_blocklists: Default::default(),
             crl_handle: Default::default(),

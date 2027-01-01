@@ -519,10 +519,10 @@ pub(super) const REMOTE_WITHDRAWAL_RETRY: std::time::Duration =
 
 /// How long a blue-green cut-over waits for the leader's catalogue to name
 /// every green backend healthy before it retires blue anyway (#2714).
-/// Green reaches the catalogue through this node's next state report
-/// (every `report_interval_secs`, 5 s by default), the leader's next
-/// reconcile tick (2 s) and this node's next placement poll, so a healthy
-/// cluster answers in well under ten seconds. A leader that can't commit
+/// Green reaches the catalogue through this node's state report (early,
+/// since green is news, or else within `report_interval_secs`, 5 s by
+/// default), the leader's next reconcile tick (2 s) and this node's next
+/// placement poll, so a healthy cluster answers in well under ten seconds. A leader that can't commit
 /// anything holds the cut-over up for this long, no longer.
 pub(super) const REPLACEMENT_ROUTING_PATIENCE: std::time::Duration =
     std::time::Duration::from_secs(30);

@@ -781,6 +781,7 @@ pub async fn start(
     // leader over one connection it keeps open (#2605). It has no listener:
     // replies are not part of this protocol.
     let (snapshot_tx, snapshot_rx) = mpsc::channel(16);
+    let report_wake = Arc::new(tokio::sync::Notify::new());
     let worker_transport = TcpReportingSender::new(raft_connector.clone(), node_gate.clone());
     let rollup_council_rx = council_rx.clone();
     let mut worker = ReportWorker::new(
@@ -790,7 +791,8 @@ pub async fn start(
         snapshot_tx,
         council_rx,
         shutdown.clone(),
-    );
+    )
+    .with_wake(Arc::clone(&report_wake), membership_rx.clone());
     if let Some(tracker) = readiness.clone() {
         worker = worker.with_readiness(tracker);
     }
@@ -821,6 +823,7 @@ pub async fn start(
         raft_metrics_rx: Some(raft_metrics_rx),
         council: Some(council),
         snapshot_rx,
+        report_wake,
         wrapping_ikm: params.wrapping_ikm,
         partition_blocklists: crate::bun::agent::PartitionBlocklists {
             gossip: Some(gossip_blocklist),

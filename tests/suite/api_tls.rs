@@ -279,6 +279,7 @@ async fn consumer_reconciler_retries_lost_receipts_after_tls_leader_change() {
             raft_metrics_rx: None,
             council: None,
             snapshot_rx,
+            report_wake: Default::default(),
             wrapping_ikm: None,
             partition_blocklists: Default::default(),
             crl_handle: Default::default(),

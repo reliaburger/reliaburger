@@ -25,7 +25,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- A node tells the leader at once when an app starts serving, runs into trouble or finishes a deploy, instead of at its next five-second report. The timer stays as the fallback, and early reports are limited per node and for the whole cluster ([#3374](https://github.com/reliaburger/reliaburger/issues/3374)).
 
 ### Fixed
 
