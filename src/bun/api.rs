@@ -1760,6 +1760,8 @@ mod late_publication_tests;
 
 #[cfg(test)]
 mod permission_tests;
+#[cfg(test)]
+mod refusal_tests;
 
 #[cfg(test)]
 mod address_tests;

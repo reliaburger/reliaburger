@@ -1175,6 +1175,45 @@ Put the old `require_system` back and it fails on five routes, one line each for
 
 One thing about axum made this harder than a loop. A handler's arguments are extractors, and they all run before the body does: `Json<RenewalRequest>` rejects a request that doesn't parse with a 415 or a 422, before the handler gets to ask who's calling. Send junk to `/v1/cluster/renew` as a read-only token and you learn nothing about its gate. So the probe carries a real body for each route that parses one first. For a dozen node-to-node routes whose message types are elaborate (a CSR, a Raft proposal), the test records them as unreached, compares that list against an exact expected set, and leaves them to a static check, `every_system_route_requires_the_system_principal`, which reads each handler's source and insists it calls `require_system`. If a route leaves the unreached list, the assertion says so, and somebody gets to delete a line.
 
+### Every row, every wrong caller, and nothing moved
+
+That test answers "is the door shut?" for a caller too small for the row. 1.0 promises something wider: nothing changes without a valid token. Two things were still missing. The callers were contexts we injected past the token check, so a bug in how a token is read couldn't show. And a 403 only tells you what the handler said. A handler can write first and refuse second, and the status looks exactly the same.
+
+`every_route_refuses_every_wrong_caller_and_changes_nothing`, in `src/bun/api/refusal_tests.rs`, closes both. It mints real tokens with `create_token`, puts them in the council and in the auth layer's list, and sends each in an `Authorization` header through the real middleware. There are thirteen wrong callers: no token, a string that isn't a token, a token nobody issued, an expired Admin token, one revoked through the API, the old secret of a rotated token after its grace period, an Admin token scoped to another namespace, a Deployer on an Admin row, a read-only token, an agent's token, a node's certificate with no token, a person's Admin token on a node's row, and another cluster's node certificate with that cluster's service token.
+
+What should each of them get? The matrix already knows, so the test derives it from the row:
+
+```rust
+fn expectation(route: &Route, kind: CallerKind) -> Expectation {
+    // ...
+    match kind {
+        NoToken | Nonsense | NeverIssued | Expired | Revoked | RotatedOut
+        | NodeCertificateAlone => unauthorized,
+        OtherNamespace if changes || node_only => forbidden,
+        OtherNamespace => Answers,
+        ReadOnly if changes || node_only => forbidden,
+        ReadOnly => Answers,
+        Agent if AGENT_MAY_CALL.contains(&(route.method, route.path)) => MayPropose,
+        Agent if changes || node_only => forbidden,
+        // ...
+    }
+}
+```
+
+Two bits of Rust are doing the work. The `|` between patterns means "any of these", as in a C `switch` with several `case` labels on one body. The `if` after a pattern is a *match guard*: the arm is taken only when the pattern matches and the condition holds, and otherwise the `match` carries on down the arms. So `OtherNamespace if changes || node_only` and the plain `OtherNamespace` below it read as an if and its else. The compiler still insists every `CallerKind` ends up somewhere, which is why a fourteenth caller can't be added without saying what it expects.
+
+There's no list of routes in the test. A route mounted tomorrow is called by all thirteen the same day, because `matrix_covers_every_mounted_route` makes it a row and the loop walks the rows.
+
+Now for "nothing changed". Before and after every call the test takes a snapshot: the council's whole `DesiredState` turned into a `serde_json::Value`, the auth layer's token list, the agent's instance records, and a count of the commands the API sent the agent that do more than read. Comparing two `Value`s is one `==`, and when they differ the test walks the top-level keys to say which section moved, so a failure reads `POST /v1/nodes/{node}/cordon as ReadOnly: 200 OK, and it changed ["council.cordons", "council.last_applied_log"]`. That last key earns its place. The state machine records the id of the last Raft entry it applied, so any committed write shows up there, including one to a section nobody thought to look at. The agent's count comes from a small task sitting between the router and a real `BunAgent` on the mock runtime. It passes every command on and counts the ones that aren't in a list of known reads. The list is an allow-list on purpose: a command added next month counts as acting until somebody says it only reads.
+
+A refusal proves little if the request was never going to work. Send `not json` to a handler that parses before it authorises and you get a 400 for everyone, which tells you nothing about the gate. So each row gets the body its own caller would send, and once all the refusals are done that caller sends the same request to a second cluster that started the same. It must get past the access checks. Where it can't then succeed, because the in-process cluster has no upgrade manager, say, or no move with that id, a table called `CONTROL_STOPS` holds the row, the exact status and the reason, and the test fails if a row joins or leaves that set without the table saying so. The same goes for the few combinations whose status can't be asserted at all (`EXCEPTIONS`): an entry naming a row the matrix no longer has fails, and so does one that turns out to be refused after all. A skip list that can go stale is just a slower way of not testing something.
+
+An agent's token gets a third kind of expectation. On the rows it proposes and takes leases through, it must not be turned away for being an agent, and afterwards everything but the proposals and the agent leases must be as it was. That is chapter 19's rule, that an agent proposes and never acts, as a comparison: the agent's proposal to scale `api` is sitting in the council, and `api` still has one replica.
+
+The second test, `a_proposal_changes_nothing_until_a_person_or_a_policy_approves_it`, then leans on the same snapshot for the five ways an approval could go wrong: the author approves, the approver's token expires between reading the proposal and approving it (the test mints a token with two seconds to live and waits), a person changes the app in between, somebody approves twice, and an agent asks an approve policy for one replica more than it allows. After each one, only the proposal's own bookkeeping may differ. The last case ends with the agent asking for exactly what the policy allows and getting it at once, so the waiting before it was about the request and not a policy that never fires.
+
+Does the test itself work? We took one check out to see. With `authorize_cluster_admin` removed from the cordon handler it fails on that row, once for each caller the check had been stopping, with the status and the changed sections. The printed counts (routes, callers, combinations, exceptions by reason) go into the 1.0 torture report, and [docs/testing.md](../testing.md#every-route-every-wrong-caller) says how to read them and what to add for a new route.
+
 ### A block means what it says
 
 The manual says a `[permission]` block limits a token to what it lists. Four kinds of route didn't ask the block anything. A Deployer token whose block granted only `logs` on `db` could still restore an old snapshot over `db`'s volume, or delete its snapshots, because the snapshot handlers checked the role and the scope and stopped. Builds, fault injection and test leases had the same gap.

@@ -1205,6 +1205,139 @@ and immutable publication identity remain part of acknowledgement. These
 controlled local/object-store cases don't establish power-loss survival or a
 real cloud's durability guarantees; those have separate owners.
 
+## Every route, every wrong caller
+
+Promise 9 of [1.0](1.0.md#1-thirteen-promises-hold) says nothing changes
+without a valid token, and nothing an agent proposes happens until a person,
+or a policy a person wrote, approves it. `src/bun/api/refusal_tests.rs` tries
+to break both halves, in the portable suite, so it runs on every pull request.
+It takes a few seconds.
+
+`every_route_refuses_every_wrong_caller_and_changes_nothing` walks
+`ROUTE_MATRIX` in `src/bun/authz.rs`. For each row it builds one request, with
+the body the row's own caller would send, and sends it as thirteen callers who
+must not get their way:
+
+| Caller | What it presents | What must happen |
+|---|---|---|
+| `NoToken`, `Nonsense`, `NeverIssued` | nothing, a bearer that isn't a token, a token nobody issued | 401 on every row that isn't public |
+| `Expired`, `Revoked`, `RotatedOut` | an Admin token past its expiry, one revoked through the API, and a rotated token's old secret after its grace period | 401 |
+| `OtherNamespace` | an Admin token scoped to another namespace | 403 on every row that changes something (404 where a proposal is hidden from it); an answer on a read |
+| `TooLowRole` | a Deployer's token on a row that needs an Admin | 403 |
+| `ReadOnly` | a read-only token | 403 on every row above `AnyToken` |
+| `Agent` | an agent's token granted Deployer | 403 on every row that changes something, except the ones it proposes and takes leases through |
+| `NodeCertificateAlone` | a node's TLS certificate and no token | 401 |
+| `UserTokenOnNodeRoute` | a person's Admin token on a `System` row | 403 |
+| `ForeignCluster` | another cluster's node certificate and service token | 403 on every row, public ones too |
+
+The tokens are real: minted with `create_token`, stored in the council and in
+the auth layer's list, and sent in an `Authorization` header through the real
+middleware. Only the TLS certificate is attached by a test layer, because an
+in-process router has no handshake; it goes in the same request extension the
+connection layer uses.
+
+Before and after every call the test takes a snapshot and compares the two:
+
+- the council's whole `DesiredState`, serialised, which holds the apps, the
+  placements (`scheduling`), tokens, permissions, policies, cordons, drains,
+  moves, proposals and leases, and the id of the last Raft entry applied, so
+  any committed write shows;
+- the token list the auth layer checks bearers against;
+- the node agent's instance records, as `GET /v1/status` reads them, from a
+  real `BunAgent` on the mock runtime;
+- how many commands that act (anything not in `only_reads`) the API sent the
+  agent.
+
+A refusal that changed any of them fails, and so does a read. It doesn't
+compare the audit log and the event ring (a refusal is recorded there on
+purpose), token last-use times, browser sessions, the log store or the
+metrics, which the harness can't reach or doesn't run.
+
+Then the row's own caller sends the same request to a second cluster that
+starts the same. It must get past the access checks, and succeed unless
+`CONTROL_STOPS` says why it can't here: the object isn't there, or the
+subsystem isn't running in the harness. That's what shows the request was one
+worth refusing.
+
+### Reading its numbers
+
+The test prints what the [torture report](plans/2026-12-31-plan-torture-report.md)
+quotes. nextest hides a passing test's output, so ask for it:
+
+```bash
+cargo nextest run --lib -E 'test(refusal_tests)' --success-output immediate
+```
+
+- `routes` is the number of rows in the matrix, and `caller kinds` the
+  thirteen above.
+- `combinations run` counts the calls made, with one line per caller.
+- `a refusal with an exact status` counts the calls that had to be a 401, a
+  403 or a hidden 404.
+- `a read the caller may make` counts the calls a read-only or scoped token
+  is entitled to. The test only checks they changed nothing.
+- `an agent proposing or taking a lease` counts the agent's calls on the rows
+  in `AGENT_MAY_CALL`, where only the proposals and agent leases may change.
+- `status not asserted (exceptions)` counts the calls an entry of
+  `EXCEPTIONS` covered, by reason. Those four lines add up to
+  `combinations run`.
+- `combinations not called (exceptions)` counts the `SeeTheMaintainer`
+  entries.
+- `combinations that don't exist` counts the pairs the matrix rules out, such
+  as a lower role on a row any token may read. Run, not called and don't
+  exist add up to routes times caller kinds.
+- `public rows called by a stranger` counts `PUBLIC_ROWS`.
+- `rows whose own caller succeeds with the same request` is the control, with
+  one line per reason for the rest.
+
+### The tables, and adding a route
+
+A new row in `ROUTE_MATRIX` is called by every caller with no change here.
+What you may have to add:
+
+- **A body.** If the handler parses one before it asks who's calling, add the
+  row to `body_for`, or a wrong caller gets a 400 or a 422 where the test
+  wants a 403.
+- **A line in `CONTROL_STOPS`** if the row's own caller can't succeed in the
+  harness. The test prints the line to paste, with the status it saw; pick
+  the reason. A row that starts succeeding fails until its line goes.
+- **A line in `PUBLIC_ROWS`** for a public row: an open read, or the status it
+  answers a stranger who lacks the row's own credential.
+- **`AGENT_MAY_CALL`** only if an agent's token is meant to use the row.
+- **`EXCEPTIONS`** as the last resort, when a combination's status can't be
+  asserted. Each entry names the row, the caller and the reason. The call is
+  still made and the cluster still compared, except for `SeeTheMaintainer`.
+
+Every table is checked against the matrix: an entry for a row that no longer
+exists fails, and so does an exception that is never used or that turns out
+to be refused after all.
+
+### The proposals
+
+`a_proposal_changes_nothing_until_a_person_or_a_policy_approves_it` takes the
+same cluster through the five cases: approve as the author (an agent, then a
+person), let the approver's token expire between reading the proposal and
+approving it (a real two-second expiry), change the app between the proposal
+and the approval, approve twice (the same person, then another), and ask an
+approve policy for something just outside what it allows (one replica too
+many, the right size from a person, another kind of change). Around each step
+it compares the whole snapshot, and only the proposals and agent leases may
+differ until a person or the policy approves. `proposal_tests.rs` keeps the
+finer rules and the audit records.
+
+### Showing it can fail
+
+Take one access check out and run it. With the `authorize_cluster_admin`
+call removed from `node_cordon_handler`, the test fails naming
+`POST /v1/nodes/{node}/cordon` for the four callers that check had been
+stopping (the other namespace's Admin, the Deployer, the read-only token and
+the agent), each with the 200 it got and `council.cordons` among what
+changed. That's the bug [#3414](https://github.com/reliaburger/reliaburger/issues/3414)
+plants for this promise.
+
+Promise 13, one team's secrets staying with that team, is the other half of
+[#3420](https://github.com/reliaburger/reliaburger/issues/3420) and isn't
+tested here yet: it needs [#3409](https://github.com/reliaburger/reliaburger/issues/3409).
+
 ## Fuzzing
 
 The decoders that read bytes from another machine have
