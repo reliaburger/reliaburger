@@ -3570,11 +3570,24 @@ async fn drain_beside_a_slow_rollout(first: usize, kill_leader: bool) {
         },
     )
     .await;
-    wait_until("the surge committed", Duration::from_secs(30), async || {
-        let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
-        let desired = nodes[leader].council.desired_state().await;
-        desired.scheduling.get(&web).is_some_and(|p| p.len() > 2)
-    })
+    // The surge alone isn't enough to look for. The leader acts on news at
+    // once (#3374), and the budget lets the old replica leave before the new
+    // one serves, so three placements may last a quarter of a second. The
+    // drain's step stays until the replacement serves.
+    wait_until(
+        "the drain's surge or step committed",
+        Duration::from_secs(30),
+        async || {
+            let leader = wait_for_leader(&nodes, &all, Duration::from_secs(30)).await;
+            let desired = nodes[leader].council.desired_state().await;
+            let surged = desired.scheduling.get(&web).is_some_and(|p| p.len() > 2);
+            let stepped = desired
+                .rollouts
+                .get(&web)
+                .is_some_and(|rollouts| !rollouts.relocating.is_empty());
+            surged || stepped
+        },
+    )
     .await;
     let next = shared_budget_spec(check_port, 601);
     let next_fingerprint = rollout_fingerprint(&next);
