@@ -386,6 +386,169 @@ async fn an_app_deploys_beside_a_job_filled_node_on_another_node() {
     assert_eq!(placed.expect("the app was never placed"), ["idle"]);
 }
 
+/// #3374: the leader acts on a new spec, and on a report with news, when
+/// they arrive. Each round needs one pass for the spec, which fits nowhere
+/// yet, and one for the report that makes room. On the tick alone that's
+/// two ticks of two seconds a round, and with only one of them working,
+/// one tick.
+#[tokio::test]
+async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick() {
+    use reliaburger::cluster::orchestrate::spawn_leader_scheduler;
+
+    const ROUNDS: u64 = 5;
+    let router = InMemoryRaftRouter::new();
+    let council = std::sync::Arc::new(
+        CouncilNode::new(
+            1,
+            fast_council_config(),
+            InMemoryRaftNetworkFactory::new(1, router.clone()),
+            MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    router.register(1, &council).await;
+    council
+        .initialize(BTreeMap::from([(1, node_info(1, 9447))]))
+        .await
+        .unwrap();
+    let mut metrics = council.metrics();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while metrics.borrow().current_leader != Some(1) {
+            metrics.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    let node = NodeId::new("only");
+    let member = MembershipSnapshot {
+        node_id: node.clone(),
+        address: addr(7001),
+        state: NodeState::Alive,
+        incarnation: 1,
+        is_council: false,
+        is_leader: false,
+        labels: BTreeMap::new(),
+        first_seen: std::time::Instant::now(),
+        resources: None,
+    };
+    let mut first = job_filled_report("only", 0);
+    first.resource_usage.cpu_total_millicores = 1000;
+    let mut reports = reliaburger::reporting::aggregator::AggregatedState {
+        leadership_epoch: Some(council.current_term()),
+        ..Default::default()
+    };
+    reports.reports.insert(node.clone(), first);
+    reports.receive_deadlines.insert(
+        node.clone(),
+        tokio::time::Instant::now() + Duration::from_secs(300),
+    );
+    reports.capabilities.insert(
+        node.clone(),
+        reliaburger::reporting::types::NodeCapabilityReport {
+            node_id: node.clone(),
+            capabilities: reliaburger::meat::cluster_state::NodeCapabilities {
+                containers: true,
+                ..Default::default()
+            },
+            egress_enforcement: Vec::new(),
+            egress_degraded: false,
+            egress_affected_workloads: Vec::new(),
+        },
+    );
+    reports.readiness.insert(
+        node.clone(),
+        reliaburger::reporting::types::NodeReadinessReport {
+            node_id: node.clone(),
+            evidence: reliaburger::bun::readiness::NodeReadinessEvidence {
+                ready: true,
+                observed_at_unix_ms: 1,
+                subsystems: Vec::new(),
+            },
+        },
+    );
+    let (_members, membership_rx) = watch::channel(vec![member]);
+    let (reports, reports_rx) = watch::channel(reports);
+    let shutdown = CancellationToken::new();
+    let _admission = spawn_leader_scheduler(
+        council.clone(),
+        membership_rx,
+        reports_rx,
+        reliaburger::cluster::orchestrate::LeaderSchedulerSettings {
+            dns_required: false,
+            reconstruction: Default::default(),
+            stale_node_grace: Duration::from_secs(300),
+            report_interval: Duration::from_secs(5),
+            drain_view: Default::default(),
+            volume_transport: reliaburger::moves::VolumeTransport::InsecureOptIn,
+        },
+        None,
+        None,
+        shutdown.clone(),
+    );
+
+    let router = crate::rollout_failed::api_router(&council);
+    // A hang guard; the time is checked below. Round 0 only sees the
+    // leader past its learning period.
+    let took = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut rounds = Vec::new();
+        for round in 0..=ROUNDS {
+            let began = tokio::time::Instant::now();
+            let app = reliaburger::meat::AppId::new(format!("web-{round}"), "default");
+            // Through the API: what it commits isn't a bare app spec.
+            crate::rollout_failed::apply(
+                &router,
+                &format!("[app.web-{round}]\nimage = 'example:v1'\ncpu = '900m'\n"),
+            )
+            .await;
+            if round > 0 {
+                while !council
+                    .desired_state()
+                    .await
+                    .unschedulable
+                    .contains_key(&app)
+                {
+                    metrics.changed().await.unwrap();
+                }
+                reports.send_modify(|state| {
+                    let report = state.reports.get_mut(&node).unwrap();
+                    report.resource_usage.cpu_total_millicores += 1000;
+                    state.news += 1;
+                });
+            }
+            while council
+                .desired_state()
+                .await
+                .scheduling
+                .get(&app)
+                .is_none_or(|placements| placements.is_empty())
+            {
+                metrics.changed().await.unwrap();
+            }
+            if round > 0 {
+                rounds.push(began.elapsed());
+            }
+        }
+        rounds
+    })
+    .await;
+
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+    let rounds = took.expect("an app was never placed");
+    // With either half broken, every round waits for a tick and takes about
+    // two seconds. So one quick round is proof enough, and a busy machine
+    // may be slow in the others.
+    let fastest = rounds.iter().min().unwrap();
+    assert!(
+        *fastest < Duration::from_secs(1),
+        "the leader waited for its tick in every round: {rounds:?}"
+    );
+}
+
 /// The leader's tick publishes the endpoint catalogue before it plans. The
 /// pass must be planned from state read after that write: planned from the
 /// state read before it, the council refuses it ("admission revision

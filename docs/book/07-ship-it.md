@@ -2608,8 +2608,31 @@ The first attempt at that passed with the old rule, which was a surprise. The an
 
 Look for the clock in your own model when you test something distributed. If everything arrives at once in there, you've tested the easy half.
 
+### And the leader looks up
+
+A report that arrives early is no use if the leader reads it two seconds later. Its scheduling loop ticks every two seconds, and a rolling deploy waits for that tick three times: to grant the step, to route to the replacement, to finish the rollout. So the loop got a second way to start:
+
+```rust
+let capacity_request = tokio::select! {
+    _ = shutdown.cancelled() => break,
+    _ = tick.tick() => None,
+    Some(request) = capacity_requests.recv() => Some(request),
+    () = wake.woken() => None,
+};
+```
+
+`select!` waits for several futures, takes the first to finish and **drops the others**. That last part deserves a moment. In Go, the cases you don't take in a `select` are channels, and nothing happens to them. In Rust they're half-run functions, and dropping one throws its local variables away. If `woken` had noticed some news, kept that in a local and then lost the race to the tick, the news would be gone. So it keeps what it knows in `self`, and there's a test that drops it half-way. The word to look for in a crate's documentation is *cancel safe*.
+
+Here the tick rule is easier to break than it was on the node. A thousand nodes send two hundred reports a second, and a pass over a cluster that size is real work, so the leader can't look up for each one. It compares a report with the same node's last one, and only wakes if something new serves, has failed or has finished deploying. And what if there's always news? After each pass, the loop rests four times as long as the pass took before it lets another early one in. That bounds the cost to a fifth of the loop's time without anybody having to know how long a pass takes on a cluster we've never seen.
+
+The other trap was the leader waking itself. Every pass may write to Raft: placements, endpoints, rollout steps. If a write counted as news, one deploy would keep the loop running for ever. So only a spec that somebody *else* commits counts.
+
+We also nearly let a question swallow the answer. `relish` can ask the same loop for a forecast ("would this fit?"), and that runs a pass too, one that stops before it places anything. Our first version marked all news as handled whenever a pass began. A forecast that came in right behind a new spec would have put that spec back on the tick. No test caught it; reading the loop again from top to bottom did, and now there's a test.
+
+Our tests for all this were green while the thing didn't work. They wrote an app spec straight to the council and watched the leader wake. But `relish apply` never writes a bare spec. It wraps it in a *fence*, an entry that says "apply this only if the policies are still the ones I checked", and GitOps and `relish scale` have wrappers of their own. The list of what wakes the leader named the spec and not the wrappers, so a real apply still waited for the tick. A reviewer saw it. The lesson isn't about fences: a test that enters below the door your users come in by can't tell you whether the door opens. The test of the whole loop goes through the API now.
+
 ### What's left
 
-A node now reports its news at once, instead of at its next five-second report. But an edit doesn't get faster by everything the two reports used to cost, because the waits overlap. Get the report there early, and it waits for the leader's next tick, and after that for the node's next placement poll. Those two are what an edit waits for now. They need each other: a leader that acts at once has still to be asked.
+An edit still doesn't get faster by everything those waits used to cost, because they overlap. Get the report there early and have the leader act on it at once, and the edit waits for the node's next placement poll, which comes every two seconds too. The leader's tick and that poll had been running in step, so for a part of each edit we've only swapped one wait for the other. That poll is what an edit waits for most now.
 
 The stopwatch had something to learn too. It credits a stage to the last report before the leader acts. When the timer's own report happens to land just before a tick, that hides the early one that came well before it. So for the report's own delay we went back to the raw samples. Change what a tool measures, and it's worth checking that the tool still measures it.
