@@ -5,6 +5,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+// Every equality check on a format number outside this module, and its check.
+#[cfg(test)]
+mod checks;
+pub mod level;
+
 /// Formats understood by one binary. Equality is the initial rolling-upgrade policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -2623,3 +2623,141 @@ changes weekly teaches people to bump it without looking.
 
 And we didn't make the list a document. The families table in the plan was
 written by hand the same week, and it had nine rows.
+
+## One number, and the range around it
+
+Go back to "The rule that can brick a cluster". Every check there asks one question: *are your two numbers the same as mine?* That's the right question before 1.0, when a format change means a fresh cluster. It's the wrong one for a rolling upgrade, which is two releases running side by side for as long as the upgrade takes. If the formats differ and every check wants them equal, the first upgraded node refuses all its peers.
+
+And this can't wait for the release that first changes a format. A 1.0 node will one day sit beside a 1.1 node. If 1.0 ships asking for equality, nothing we write in 1.1 can make it say yes. The old release decides, so the rule has to be in it ([#3404](https://github.com/reliaburger/reliaburger/issues/3404)).
+
+The design is in [the upgrade plan](../plans/2026-12-31-plan-upgrades-across-formats.md). In short:
+
+- **One number, the format level,** where there were two. Nobody has ever needed to raise `protocol` without thinking about `state`.
+- **Each binary speaks a range of levels:** its own, and at most the one before. 1.0 speaks level 1. The next release to change a format speaks 1 and 2.
+- **The council stores the active level,** the one the whole cluster writes at. An upgrade replaces every binary first and raises the active level last, in one Raft entry.
+
+This section builds only the core: the types and the rules, as pure functions, in `src/compatibility/level.rs`. Nothing calls them yet. The pair still guards every channel, and the checks move over one at a time.
+
+### A level, and a range you can't build wrong
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FormatLevel(u32);
+
+impl FormatLevel {
+    pub const fn new(level: u32) -> Self {
+        Self(level)
+    }
+}
+```
+
+It's a newtype, like `NodeId`: a `u32` the compiler won't let you mix up with a port or a count. `PartialOrd` and `Ord` in the derive list are new for us here. They give the type `<`, `>` and `max`, comparing the number inside, which is what "is this level in the range?" needs. The `const` before `fn` means the compiler can run the function itself, so `FormatLevel::new(1)` can initialise a `const`. In C you'd reach for a macro.
+
+The range is where the type system earns its keep:
+
+```rust
+pub struct FormatRange {
+    oldest: FormatLevel,
+    newest: FormatLevel,
+}
+
+impl FormatRange {
+    pub const MAX_LEVELS: u32 = 2;
+
+    pub fn new(oldest: FormatLevel, newest: FormatLevel) -> Result<Self, FormatRangeError> {
+        if oldest > newest {
+            return Err(FormatRangeError::Backwards { oldest, newest });
+        }
+        if newest.get() - oldest.get() >= Self::MAX_LEVELS {
+            return Err(FormatRangeError::TooWide { oldest, newest });
+        }
+        Ok(Self { oldest, newest })
+    }
+}
+```
+
+The fields have no `pub`, so code outside the module can't write `FormatRange { oldest, newest }`. The only ways in are `new`, which refuses a backwards range and one wider than two levels, and `only`, for a single level. So every `FormatRange` that exists is a valid one, and the functions that take one never check again. In Go you'd write a constructor and hope nobody builds the struct literal; in Python you'd validate in `__init__` and hope nobody assigns to the attribute afterwards. Here the compiler does the hoping.
+
+Why two levels and never three? Because an upgrade goes one release at a time. A binary reads what the release before it wrote, and nothing older. Every extra level is another copy of every format to keep, test and carry.
+
+The order of the two `if`s matters. The subtraction can't go below zero, because the line before it has returned for `oldest > newest`. Get it the other way round and `1 - 2` on a `u32` panics in a debug build and wraps to four billion in a release build. A property test feeds `new` any two `u32`s to hold us to that.
+
+### Three rules
+
+```rust
+pub fn accept_peer(
+    ours: FormatRange,
+    theirs: FormatRange,
+    active: Option<FormatLevel>,
+) -> Result<(), FormatRefusal> {
+    match active {
+        Some(active) if ours.contains(active) && theirs.contains(active) => Ok(()),
+        Some(active) => Err(FormatRefusal::OutsideActive { ours, theirs, active }),
+        None if ours.overlaps(theirs) => Ok(()),
+        None => Err(FormatRefusal::NoLevelInCommon { ours, theirs }),
+    }
+}
+```
+
+**Both ranges contain the active level.** That's the level both sides write, so both have to read it. A node that speaks 1 and 2 and a node that speaks only 1 work together while the cluster is at 1. Once it's at 2, the second one is out.
+
+**Before the active level is known, a level in common is enough.** A joining node hasn't seen the council's state yet, so it can't know the active level. That's the `Option`: `None` means "not known yet", and the compiler makes every caller say which case it's in. A sentinel like level 0 would work until somebody forgot to check for it.
+
+The `if` after a pattern is a *match guard*: the arm is taken only when the pattern matches and the condition holds. Otherwise `match` tries the next arm, which is how the second `Some(active)` catches what the first let through.
+
+Why not always ask for a level in common? Take a node that speaks 1 and 2 and one that speaks 2 and 3, in a cluster at level 1. They share level 2. But the cluster writes level 1, and the second node can't read it. Overlap tells you two binaries *could* talk. Only the active level tells you whether they can talk *here*.
+
+**A stamp opens inside the range.** `accept_stamp(ours, found)` is the data directory's version of the same question, and `accept_backup` a council backup's. The stamp will mean "the highest level anything in this directory may have been written at". A node raises it before it writes the first byte at a new level, and never lowers it. A crash between the two leaves a stamp that's too high, which costs nothing. The other order would leave data the stamp doesn't admit to.
+
+None of the three functions knows what *this binary's* range is. They take it as an argument. The alternative was a global, like `CURRENT`, and a way for tests to override it. But the tests we need run a node that speaks level 1 beside a node that speaks 1 and 2, in one process, and one global can't be both. And a switch that changes what a binary claims to speak is a switch somebody can leave on in a release. So `main` will own the value and pass it down.
+
+### A refusal names both sides
+
+The old refusals said `found protocol 26, state 43; this binary (...) needs protocol 27, state 44`. "Needs" was honest: only one answer was acceptable. With ranges there are three facts, and the fix depends on which side is out:
+
+```text
+incompatible format levels: the other side speaks level 1, this binary speaks levels 1 to 2, and the cluster is at level 2: upgrade the other side to a release that speaks level 2. See https://github.com/reliaburger/reliaburger/blob/main/docs/releasing.md#compatibility-before-100
+```
+
+The order is the one "A refusal you can act on" settled on: what was found, what this binary speaks, then what to do, then the link. `FormatRange` prints itself as `level 1` or `levels 1 to 2`, through `fmt::Display`, so every message says it the same way. A side that's behind is told to upgrade. A side that's ahead of the active level skipped a release, and is told to go one release at a time. With no level in common, the message says which side is too far behind.
+
+### Tests
+
+The unit tests are the issue's cases, by name: `a_node_that_speaks_1_to_2_and_one_that_speaks_1_accept_each_other_at_active_1`, `at_active_2_a_node_that_speaks_only_1_is_refused`, a stamp inside the range and one outside, and each message word for word.
+
+The rules are small enough to state as laws, so `proptest` checks them over any ranges:
+
+- **Acceptance is symmetric.** Both sides run the same rule on the same facts. If they could disagree, one node would keep sending to a peer that drops everything it says.
+- **A range accepts itself.** Two nodes on one release always work together.
+- **An active level outside either range refuses.** Always.
+- **Knowing the active level never admits more.** A pair accepted at some active level was accepted at first contact too. So a node can't be let in by what it learns later.
+
+```rust
+fn any_level() -> impl Strategy<Value = FormatLevel> {
+    prop_oneof![
+        8 => 0u32..8,
+        1 => (u32::MAX - 3)..=u32::MAX,
+    ]
+    .prop_map(FormatLevel::new)
+}
+```
+
+`prop_oneof!` picks between strategies, and the numbers before `=>` are weights. Left to itself, `proptest` would draw levels from all of `u32`, and two random ranges would almost never touch: every case would be a refusal, and the properties would pass without testing anything. So eight draws in nine come from 0 to 7, where ranges collide all the time. The ninth comes from the top of `u32`, where arithmetic on a level could wrap.
+
+### A test in place of a search
+
+The issue's finish line reads: "`rg` finds no equality check on formats outside the module that owns them". That works on the day somebody runs `rg`. The week after, a new record gets a `schema` field and an `if record.schema != SCHEMA`, and nobody searches.
+
+So the search is a test. `src/compatibility/checks.rs` parses `src/` with `syn`, the way the format list above does, and counts every `==` or `!=` that names a format number, every `require_current`, every `match` arm on a format constant, and the one `strip_prefix` that compares a report's header. Each file that has one today is in a list, with its count and whom the check concerns: the pair, peers, replicated state, a node's own files, files that cross releases on purpose, or not a cluster format at all. A new check fails the test. So does a listed one that's gone, and that's what makes the list shrink as each channel moves over to the range.
+
+The list also holds two checks that a search for the pair never finds, because they compare numbers of their own. A reviewer asked for the wider search: any number another node wrote. A node throws away a peer's capability report unless its `schema_version` is exactly 3. And the state machine validates a test lease's `schema_version` against the *binary's* constant when it applies the entry, so two releases would apply the same log entry differently, which is the thing a Raft state machine must never do. Both are in the list under "has to go before 1.0", next to the pair's, and a second test pins how many of those are left.
+
+### What we decided not to do
+
+We didn't reach for `std::ops::RangeInclusive<u32>`. It's the standard library's range, and `1..=2` reads well. But anyone can build `5..=1` or `1..=900` with it, and then every function that takes one has to check.
+
+We didn't give the types `Serialize` yet. What the range looks like on the wire, and under which key, is decided when the first channel carries it. A derive now would be a wire format by accident.
+
+We didn't replace the pair in the same change. The 0.4.3 train is still moving and will bump `CURRENT` again, and a change that touches forty files under a moving train merges badly. The core can sit beside the pair and wait.
+
+And we didn't write "overlap" as the only rule, though it's simpler and was the first sketch. The example above (1–2 meets 2–3 at active level 1) is why.

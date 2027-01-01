@@ -2644,6 +2644,38 @@ only inferred outside the client, a decode inside a macro's arguments, or a
 reader that isn't `relish`: the dashboard, another node, an outside
 controller.
 
+### No new equality check on a format number
+
+Two releases run side by side during an upgrade only if no check asks the
+other side for the same number. So comparing format numbers belongs to one
+module, `src/compatibility/`, whose `level` compares ranges
+([#3404](https://github.com/reliaburger/reliaburger/issues/3404)).
+
+`compatibility::checks::no_new_equality_check_on_a_format_number_outside_this_module`
+parses `src/` with `syn` and counts, outside test code and outside that
+module: `==` and `!=` where a side names `CURRENT`, a constant with
+`SCHEMA`, `VERSION` or `FORMAT` in its name, a `schema`, `schema_version` or
+`state_format` field, or a `version` or `format` field against a constant
+or a literal; calls to `require_current`; a `strip_prefix` of
+`report_header()`; and `match` arms on such a constant. It runs in
+`make test`, and fails when:
+
+- a file has a check and isn't in `KNOWN`, or has more than its row says:
+  compare levels through `src/compatibility/level.rs` instead. If the
+  number really isn't a cluster format (somebody else's protocol, a tool's
+  own file), list it and say whom it concerns;
+- a file has fewer checks than its row says, or none: lower the count or
+  remove the row.
+
+Each row says whom the check concerns. The ones on the pair, on a number a
+peer wrote and on replicated state have to be gone before 1.0.0;
+`the_checks_that_must_go_before_1_0_are_counted` pins how many are left, so
+the number only goes down.
+
+The check reads names, not types. It doesn't see two pairs compared under
+names that say nothing (`format_jump` in `src/upgrade/compatibility.rs`),
+or a strict decode that fails on a shape it doesn't know.
+
 ## Temporary files
 
 A test cleans up what it creates in `$TMPDIR`. macOS never empties that
