@@ -4763,10 +4763,53 @@ title: format!(
 ```
 
 The suggestion ends with the `relish volumes delete` command, and is careful
-about the order: keep the node's disk as it is until the replica runs
-healthy, and only then, if nothing needs the old copy, remove it. For a move
-that needs recovery it gives the move's own way on first (`relish move
-resolve`), in the words `drain-move-unfinished` uses.
+about the order: keep the node's disk as it is until you've checked the
+replica has its data, and only then, if nothing needs the old copy, remove
+it. For a move that needs recovery it gives the move's own way on first
+(`relish move resolve`), in the words `drain-move-unfinished` uses.
+
+Our first version said "until the replica runs healthy", and a review caught
+it. What does healthy prove about the data? Nothing: an empty database is
+healthy. Stop the app, run `relish volumes delete` on the target and start it
+again, or lose the target altogether, and the replica comes up on an empty
+volume, passes its health check, and `wtf` would have told you to remove the
+last good copy. Nothing in `relish` can read a volume and say whether the
+data in it is the right data, so the finding doesn't pretend to. It says a
+replica can run healthy on an empty volume, and asks you to look. The drain's
+"don't wipe" line and `drain-move-released` had the same fault and got the
+same words.
+
+Not every tombstone comes from a cold move, either. A failover sets the
+source's old copy aside, and a restore sets aside the volume's old home. The
+observation carries the move's `mode`, and the details line says which it
+was. How do we know? Two sources, and neither is enough
+alone. The node's ledger marks a failover's tombstone (that's what makes the
+node keep it), and `GET /v1/volumes` serves the mark, but it's `None` until
+the node has read its ledger. The council's record has the mode, and only it
+tells a restore from a cold move. So the collector calls it a failover if
+either says so:
+
+```rust
+let mode = match volume.tombstone {
+    Some(TombstoneOrigin::Failover) => MoveMode::Failover,
+    Some(TombstoneOrigin::Move) | None => record.mode,
+};
+```
+
+`A | B` in a pattern means "either", so the second arm covers a ledger that
+says `Move` and one that says nothing. A failover's tombstone may hold writes
+the standby never received, so its finding adds a line about them, and its
+suggestion asks you to copy them out before you remove anything.
+
+We gave a restore the cold move's words at first, and the review caught that
+too. A cold move carries the data itself, so its old copy holds nothing the
+new one lacks. A restore starts the replica from an archive, and whatever was
+written after the archive was taken is only in the old copy. That's the
+failover's problem with a different cause, so a restore gets the same extra
+line and the same extra condition, worded for an archive: "writes newer than
+the archive". One `match` on the mode picks the words, and a cold move's arm
+is `None`, so `a_cold_moves_tombstone_asks_for_no_writes_to_be_copied_out`
+can check it says neither.
 
 Now, a draining node with a released move would get two warnings about one
 tombstone. Which should win? The drain's. `drain-move-released` says "don't

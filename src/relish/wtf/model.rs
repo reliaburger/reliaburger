@@ -524,6 +524,9 @@ pub struct MoveTombstoneObservation {
     pub phase: crate::moves::MovePhase,
     /// The node the move took the replica to.
     pub target: String,
+    /// What kind of move set it aside: `cold`, `failover` or `restore`. A
+    /// failover's or a restore's may hold writes the new copy doesn't have.
+    pub mode: crate::moves::MoveMode,
     /// Why the move ended that way, in the council's words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

@@ -485,11 +485,14 @@ A drain becomes a warning when it needs you to decide something:
   same, in place of the "do the maintenance" row, because the copy the
   move set aside on the node may be the replica's last good one. The details
   say where in the sentence `relish drain status` prints: `released
-  default/db replica 0 (move m4): don't wipe node-3 until db#0 runs healthy
-  elsewhere; its last good copy was set aside as /data.move-tombstone-m4-e1
-  on node-3; `relish volumes` lists it if it's still there`. Nothing has
-  looked for the copy on the node, so check with `relish volumes`. Every
-  other drain warning on the node carries that line too.
+  default/db replica 0 (move m4): don't wipe node-3 until you've checked db#0
+  has its data elsewhere; its last good copy was set aside as
+  /data.move-tombstone-m4-e1 on node-3; `relish volumes` lists it if it's
+  still there`. Nothing has looked for the copy on the node, so check with
+  `relish volumes`. Nothing has read the replica's data either, and a
+  replica can run healthy on an empty volume, so don't go by `relish
+  status`: look at the data. Every other drain warning on the node carries
+  that line too.
 
 Each cold move has a `cold:` line in a drain warning's details. One the
 drain didn't ask for says who did: `cold: app web/default replica 0: move m5
@@ -768,13 +771,13 @@ means, the numbers that decide it and the line of code that does (see
 | `drain-timed-out` | warning | A drain's timeout passed with work left; nothing was stopped and the node stays cordoned. For an OS rollout's drain, raised while the rollout is paused on the node, until `relish os resume` or `relish os abort` |
 | `drain-forced-stops` | warning | A forced drain holds replicas stopped until the node is uncordoned: ones whose data is on the node, and ones no other node could take, whose apps run short meanwhile; `strands` names their apps |
 | `drain-move-unfinished` | warning | A move off a draining node is `recovery-required`; it holds the drain, whoever asked for it, until `relish move resolve` |
-| `drain-move-released` | warning | A move off a draining or drained node was `released` and is still its replica's latest move; it doesn't hold the drain, but the copy it set aside on the node may be the replica's last good one, so don't wipe the node yet |
+| `drain-move-released` | warning | A move off a draining or drained node was `released` and is still its replica's latest move; it doesn't hold the drain, but the copy it set aside on the node may be the replica's last good one, so don't wipe the node until you've checked the replica has its data elsewhere |
 | `drain-move-stuck` | warning | A cold move a drain waits on has had no progress recorded for longer than the leader allows its phase (10 minutes before activation or to start, 15 to turn healthy) |
 | `disk-high` | warning, critical | A filesystem is 85% full (critical at 95%) |
 | `export-failing` | warning | A node can't export its logs or metrics, so their caps and retention are on hold |
 | `image-collection-failing` | warning | A node's image collection keeps failing or being refused, so it removes no unpacked image; the finding says how many bytes the node's unpacked images take, counted as `du` counts them |
 | `volume-orphaned` | warning | A managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node; the finding names the node, the size and the `relish volumes delete` command that removes it. A copy a move left half-moved on its target (`<volume>.move-orphan-<id>`) is one, and its reason names the move. A move's tombstone isn't one: `relish volumes` lists it as `tombstone` |
-| `move-tombstone-kept` | warning | A node holds the tombstone of a move that didn't complete: the move was `released` or is `recovery-required`, so the node keeps the old copy until you remove it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the `relish volumes delete` command for once the replica runs healthy. A tombstone its node's drain already names (`drain-move-released`, `drain-move-unfinished`) isn't reported again ([remedy](12_operations.md#moving-a-replica-to-another-node)) |
+| `move-tombstone-kept` | warning | A node holds the tombstone of a move that didn't complete: the move was `released` or is `recovery-required`, so the node keeps the old copy until you remove it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the `relish volumes delete` command, for once you've checked the replica has its data: it can run healthy on an empty volume, so its health isn't the test. A failover's or a restore's tombstone says so, since it may hold writes the new copy doesn't have. A tombstone its node's drain already names (`drain-move-released`, `drain-move-unfinished`) isn't reported again ([remedy](12_operations.md#moving-a-replica-to-another-node)) |
 | `volume-owed-copy` | critical | A cold move or a failover handed a managed volume to a node and its copy isn't live there, so the node won't make the volume empty and the app doesn't start there. The finding names the move to follow with `relish move status`, and the `relish volumes delete` that accepts an empty start once the app is stopped and the council no longer lists the move |
 | `move-fence-blocked` | critical, warning | A node's move fence keeps it from acting on placements: critical when `move-fence.json` can't be read, a warning while the leader's answers name a council the fence has left (the node follows that council after about a minute) ([remedy](12_operations.md#moving-a-replica-to-another-node)) |
 | `cert-expired` | critical | A certificate has expired |

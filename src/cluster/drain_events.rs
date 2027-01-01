@@ -2169,9 +2169,9 @@ mod tests {
         assert_eq!(
             events[0].message,
             "n1 is drained after 42s: it stays cordoned until relish uncordon n1; released \
-             default/db replica 0 (move m4): don't wipe n1 until db#0 runs healthy elsewhere; \
-             its last good copy was set aside as /data.move-tombstone-m4-e1 on n1; `relish \
-             volumes` lists it if it's still there"
+             default/db replica 0 (move m4): don't wipe n1 until you've checked db#0 has its data \
+             elsewhere; its last good copy was set aside as /data.move-tombstone-m4-e1 on n1; \
+             `relish volumes` lists it if it's still there"
         );
         assert_eq!(
             events[0].details["released"],
@@ -2187,9 +2187,9 @@ mod tests {
         assert_eq!(
             events[0].message,
             "drain of n1 ended: the node was drained; released default/db replica 0 (move m4): \
-             don't wipe n1 until db#0 runs healthy elsewhere; its last good copy was set \
-             aside as /data.move-tombstone-m4-e1 on n1; `relish volumes` lists it if it's \
-             still there"
+             don't wipe n1 until you've checked db#0 has its data elsewhere; its last good \
+             copy was set aside as /data.move-tombstone-m4-e1 on n1; `relish volumes` lists \
+             it if it's still there"
         );
         assert_eq!(
             events[0].details["released"],
