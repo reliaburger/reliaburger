@@ -2207,7 +2207,6 @@ mod capacity_contract {
                 None,
                 Some(status_reader),
                 Some(task_arrays),
-                None,
             );
             let server_shutdown = shutdown.clone();
             let server_task = tokio::spawn(async move {

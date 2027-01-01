@@ -243,7 +243,6 @@ impl Harness {
             None,
             Some(status_reader),
             Some(task_arrays),
-            None,
         );
         let app = match options.auth_context {
             Some(auth) => app.layer(axum::middleware::from_fn(

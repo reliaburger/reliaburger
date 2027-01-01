@@ -540,8 +540,9 @@ impl KnownMembers {
 
 /// The gossip control-plane directory, which names the leader and its API
 /// endpoint to every node, including workers outside Raft that have no
-/// leader in their own metrics. `bun` attaches it as a layer; without it a
-/// follower finds the leader through Raft alone.
+/// leader in their own metrics. [`router_from_state`] attaches it as a
+/// layer when [`ApiState::directory`] is set; without it a follower finds
+/// the leader through Raft alone.
 #[derive(Clone)]
 pub struct LeaderDirectory(
     pub tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>,
@@ -589,10 +590,12 @@ pub struct ApiState {
     /// Cluster membership for cross-node queries (populated from gossip).
     pub membership: Option<Arc<RwLock<Vec<NodeMembershipInfo>>>>,
     /// The gossip control-plane directory, which names the leader and its
-    /// API address to every node — workers outside Raft included. Leader
-    /// forwarding (`leader_api_url`) resolves the leader through it, so a
-    /// node with no Raft seat still forwards rather than answering 503.
-    /// `None` on small embedded/test routers, which fall back to Raft.
+    /// API address to every node, workers outside Raft included. Leader
+    /// forwarding ([`leader_api_url`]) finds the leader through it, so a
+    /// node with no Raft seat forwards instead of answering 503 (#3487).
+    /// [`api_state`] leaves it `None`, and forwarding then goes by Raft
+    /// alone; `bun` sets it, and [`router_from_state`] hands the same
+    /// directory to the handlers that extract a [`LeaderDirectory`].
     pub directory: Option<tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>>,
     /// API token store, seeded from the council's `SecurityState` and refreshed
     /// live. Read by the auth middleware. Production Bun always supplies one;
@@ -733,7 +736,6 @@ pub fn router(
         None,
         None,
         None,
-        None,
     )
 }
 
@@ -775,10 +777,88 @@ pub fn router_with_upgrade(
     jwt_verifier: Option<crate::sesame::auth::WorkloadJwtVerifier>,
     status: Option<super::agent::StatusReader>,
     task_arrays: Option<Arc<super::task_array_leader::TaskArrayService>>,
-    directory: Option<tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>>,
 ) -> Router {
+    router_from_state(
+        api_state(
+            cmd_tx,
+            mayo,
+            log_store,
+            deploy_history,
+            pickle_catalog,
+            alerts,
+            council,
+            token_store,
+            service_token,
+            rollup_store,
+            membership,
+            gitops_webhook_tx,
+            gitops_webhook_validator,
+            api_port,
+            events,
+            upgrade,
+            aggregated_rx,
+            trust_domain,
+            node_name,
+            build,
+            cluster_http,
+            registry_port,
+            registry_scheme,
+            max_context_bytes,
+            require_signatures,
+            static_capabilities,
+            readiness,
+            local_test_leases,
+            status,
+            task_arrays,
+        ),
+        jwt_verifier,
+    )
+}
+
+/// Build the state the API router's handlers share, for
+/// [`router_from_state`]. The two steps are separate so a caller can set a
+/// field no argument here carries before the router, and the background
+/// tasks it starts, take their copies: `bun` sets
+/// [`ApiState::directory`] that way.
+#[allow(clippy::too_many_arguments)]
+pub fn api_state(
+    cmd_tx: mpsc::Sender<AgentCommand>,
+    mayo: Option<Arc<RwLock<MayoStore>>>,
+    log_store: Option<Arc<RwLock<LogStore>>>,
+    deploy_history: Option<Arc<RwLock<crate::bun::agent::DeployHistory>>>,
+    pickle_catalog: Option<Arc<RwLock<ManifestCatalog>>>,
+    alerts: Option<Arc<RwLock<AlertEvaluator>>>,
+    council: Option<Arc<crate::council::CouncilNode>>,
+    token_store: Option<crate::sesame::auth::TokenStore>,
+    service_token: Option<String>,
+    rollup_store: Option<Arc<RwLock<RollupStore>>>,
+    membership: Option<Arc<RwLock<Vec<NodeMembershipInfo>>>>,
+    gitops_webhook_tx: Option<mpsc::Sender<()>>,
+    gitops_webhook_validator: Option<
+        Arc<tokio::sync::Mutex<crate::lettuce::webhook::WebhookValidator>>,
+    >,
+    api_port: u16,
+    events: Option<Arc<RwLock<crate::bun::events::EventStore>>>,
+    upgrade: Option<Arc<crate::upgrade::manager::UpgradeManager>>,
+    aggregated_rx: Option<
+        tokio::sync::watch::Receiver<crate::reporting::aggregator::AggregatedState>,
+    >,
+    trust_domain: String,
+    node_name: Option<String>,
+    build: super::build_runner::BuildSettings,
+    cluster_http: crate::cluster::ClusterHttp,
+    registry_port: u16,
+    registry_scheme: &'static str,
+    max_context_bytes: u64,
+    require_signatures: bool,
+    static_capabilities: crate::bun::capabilities::StaticCapabilities,
+    readiness: super::readiness::ReadinessTracker,
+    local_test_leases: Option<crate::testkit::lease::LocalLeaseStore>,
+    status: Option<super::agent::StatusReader>,
+    task_arrays: Option<Arc<super::task_array_leader::TaskArrayService>>,
+) -> ApiState {
     let token_last_used = crate::sesame::auth::new_token_last_used();
-    let state = ApiState {
+    ApiState {
         cmd_tx,
         status,
         readiness,
@@ -794,10 +874,10 @@ pub fn router_with_upgrade(
         council,
         rollup_store,
         membership,
-        directory,
-        token_store: token_store.clone(),
-        token_last_used: token_last_used.clone(),
-        service_token: service_token.clone(),
+        directory: None,
+        token_store,
+        token_last_used,
+        service_token,
         cluster_http,
         api_port,
         upgrade,
@@ -826,17 +906,27 @@ pub fn router_with_upgrade(
         )),
         exec_sessions: Arc::new(tokio::sync::Semaphore::new(exec_session::MAX_EXEC_SESSIONS)),
         stored_spec_changes: Arc::new(tokio::sync::Mutex::new(())),
-    };
+    }
+}
 
+/// Build the API router around `state`, and start the background tasks that
+/// share it.
+pub fn router_from_state(
+    state: ApiState,
+    jwt_verifier: Option<crate::sesame::auth::WorkloadJwtVerifier>,
+) -> Router {
     spawn_node_fault_reaper(state.clone());
     audit::spawn_refusal_sweeper(state.clone());
     super::task_array_leader::spawn_leader_loop(state.clone());
 
     let mut auth_state = crate::sesame::auth::AuthState::new(
-        token_store.unwrap_or_else(crate::sesame::auth::new_token_store),
-        service_token,
+        state
+            .token_store
+            .clone()
+            .unwrap_or_else(crate::sesame::auth::new_token_store),
+        state.service_token.clone(),
     )
-    .with_last_used(token_last_used);
+    .with_last_used(state.token_last_used.clone());
     if let Some(verifier) = jwt_verifier {
         auth_state = auth_state.with_jwt_verifier(verifier);
     }
@@ -1257,10 +1347,14 @@ pub fn router_with_upgrade(
         ))
         .with_state(state.clone());
 
-    public
-        .merge(auth_routes)
-        .merge(protected)
-        .layer(axum::middleware::map_response(ui::forbid_framing))
+    let app = public.merge(auth_routes).merge(protected);
+    // The handlers that take the directory as an extension read the same one
+    // `leader_api_url` reads from the state.
+    let app = match state.directory.clone() {
+        Some(directory) => app.layer(axum::Extension(LeaderDirectory(directory))),
+        None => app,
+    };
+    app.layer(axum::middleware::map_response(ui::forbid_framing))
         .layer(axum::middleware::from_fn(keep_node_routes_node_only))
         .layer(axum::middleware::from_fn_with_state(
             state,

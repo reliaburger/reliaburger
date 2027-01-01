@@ -347,7 +347,6 @@ pub async fn start_hollow_node(spec: HollowSpec) -> std::io::Result<HollowNode> 
         None,
         Some(status.clone()),
         None,
-        None,
     );
     let api_shutdown = shutdown.clone();
     let api_task = tokio::spawn(async move {

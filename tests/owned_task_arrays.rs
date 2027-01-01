@@ -1520,7 +1520,6 @@ async fn runc_common_job_api_runs_encrypted_singletons_and_gates_hooks_on_accept
         None,
         None,
         Some(service),
-        None,
     );
     let server_shutdown = shutdown.clone();
     let server = tokio::spawn(async move {

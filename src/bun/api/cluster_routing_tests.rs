@@ -563,7 +563,6 @@ async fn start_cluster_with_metrics(
             None,
             None,
             None,
-            None,
         )
         .layer(axum::Extension(known.clone()));
         let url = format!("http://{}", listener.local_addr().unwrap());

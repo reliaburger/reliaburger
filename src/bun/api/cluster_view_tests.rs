@@ -199,7 +199,6 @@ impl Setup {
             None,
             None,
             None,
-            None,
         );
         match self.known {
             Some(known) => router.layer(axum::Extension(known)),

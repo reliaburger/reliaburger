@@ -4114,7 +4114,6 @@ mod tests {
             None,
             None,
             Some(Arc::clone(&service)),
-            None,
         );
         (service, shutdown)
     }

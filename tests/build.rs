@@ -151,7 +151,6 @@ impl Harness {
             None,
             None,
             None,
-            None,
         )
         .layer(axum::Extension(known));
         let app = match options.binder {

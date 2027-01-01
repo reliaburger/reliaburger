@@ -507,7 +507,6 @@ pub(super) async fn setup_with_auth_leases_events_and_council(
         None,
         None,
         None,
-        None,
     );
     (app, shutdown)
 }
@@ -561,7 +560,6 @@ pub(super) async fn setup_with_council_and_deploy_history(
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
-        None,
         None,
         None,
         None,
@@ -1366,7 +1364,6 @@ async fn a_clear_answers_within_its_budget_when_the_agent_is_busy() {
         None,
         None,
         None,
-        None,
     );
     let started = tokio::time::Instant::now();
     let response = tokio::time::timeout(
@@ -1656,7 +1653,6 @@ async fn setup_with_leases_council_and_arrays(
         None,
         None,
         Some(Arc::clone(&arrays)),
-        None,
     );
     (app, arrays, shutdown)
 }
@@ -4140,7 +4136,6 @@ async fn lease_created_through_a_lagging_follower_is_in_its_replica_when_returne
             None,
             None,
             None,
-            None,
         );
         let stop = CancellationToken::new();
         routers.push(router.clone());
@@ -6552,7 +6547,6 @@ async fn workload_admission_fixture(
         None,
         None,
         Some(service),
-        None,
     );
     (app, council, rx)
 }
@@ -7345,7 +7339,6 @@ async fn setup_with_capabilities(
         false,
         statics,
         crate::bun::readiness::ReadinessTracker::new(),
-        None,
         None,
         None,
         None,
@@ -11561,7 +11554,6 @@ fn webhook_setup_for_council(
         None,
         None,
         None,
-        None,
     );
     (app, webhook_rx, shutdown)
 }
@@ -11882,7 +11874,6 @@ async fn webhook_fails_closed_without_a_configured_secret() {
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
-        None,
         None,
         None,
         None,
@@ -13188,7 +13179,6 @@ fn hung_write_router(
         None,
         None,
         task_arrays,
-        None,
     );
     (app, commands)
 }
@@ -13798,7 +13788,6 @@ fn webhook_boundary_setup(
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
-        None,
         None,
         None,
         None,
@@ -14920,6 +14909,198 @@ async fn worker_outside_the_council(
     (app, worker)
 }
 
+/// A node outside the council (Raft id 9, in no membership) whose API state
+/// holds `directory`, set the way `bun` sets it: the only thing that tells
+/// such a node who leads.
+async fn worker_with_directory(
+    token: crate::sesame::types::ApiToken,
+    directory: tokio::sync::watch::Receiver<crate::mustard::directory::NodeDirectory>,
+) -> (Router, Arc<crate::council::CouncilNode>) {
+    use crate::council::log_store::MemLogStore;
+    use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+    let worker = Arc::new(
+        crate::council::CouncilNode::new(
+            9,
+            crate::council::types::CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(9, InMemoryRaftRouter::new()),
+            MemLogStore::new(),
+            crate::council::state_machine::CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let (commands, _receiver) = mpsc::channel(4);
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = vec![token];
+    let mut state = api_state(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(worker.clone()),
+        Some(store),
+        Some("internal".into()),
+        None,
+        None,
+        None,
+        None,
+        1,
+        None,
+        None,
+        None,
+        "default".to_string(),
+        None,
+        crate::bun::build_runner::BuildSettings::with_timeout(900),
+        crate::cluster::ClusterHttp::plaintext(),
+        5050,
+        "http",
+        256 * 1024 * 1024,
+        false,
+        crate::bun::capabilities::StaticCapabilities::default(),
+        crate::bun::readiness::ReadinessTracker::new(),
+        None,
+        None,
+        None,
+    );
+    state.directory = Some(directory);
+    (router_from_state(state, None), worker)
+}
+
+/// A directory whose leader hint names `node` at `api`, in `term`.
+fn directory_naming(
+    node: &str,
+    api: std::net::SocketAddr,
+    term: u64,
+) -> crate::mustard::directory::NodeDirectory {
+    crate::mustard::directory::NodeDirectory {
+        leader: Some(crate::mustard::message::LeaderHint {
+            node_id: crate::meat::NodeId::new(node),
+            term,
+            recovery_epoch: 0,
+            api_address: api,
+            reporting_address: api,
+        }),
+        ..Default::default()
+    }
+}
+
+/// #3487: a node with no council seat knows the leader from gossip alone, and
+/// gossip lags an election. While its directory still names the old leader,
+/// a write through it goes to a node that can no longer commit it. That node
+/// must refuse and the worker must pass the refusal on: the write is never
+/// reported as done, and it's in nobody's state. Once the directory names
+/// the new leader, the same write lands there.
+#[tokio::test]
+async fn a_write_through_a_node_whose_directory_names_the_old_leader_is_refused_until_it_names_the_new_one()
+ {
+    let (admin, admin_key) = a_user_token(crate::sesame::types::ApiRole::Admin);
+    let (nodes, network) = council_and_network(3).await;
+    let mut apis = Vec::new();
+    for node in &nodes {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        apis.push(listener.local_addr().unwrap());
+        let app = router_over(node.clone(), admin.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+    let (gossip, directory) = tokio::sync::watch::channel(directory_naming("node-1", apis[0], 1));
+    let (worker, worker_council) = worker_with_directory(admin, directory).await;
+    let apply = |namespace: &'static str| {
+        let (worker, key) = (worker.clone(), admin_key.clone());
+        async move {
+            let body = format!("[namespace.{namespace}]\nmax_apps = 5\n");
+            send_bounded(worker, "POST", "/v1/apply", &key, &body, &[]).await
+        }
+    };
+    let holds = |node: &Arc<crate::council::CouncilNode>, namespace: &'static str| {
+        let node = node.clone();
+        async move {
+            node.desired_state()
+                .await
+                .namespaces
+                .contains_key(namespace)
+        }
+    };
+
+    // The directory is right: the write lands on node 1.
+    let (status, reply) = apply("before").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(holds(&nodes[0], "before").await, "node 1 committed it");
+
+    // Node 1 loses its followers, which elect one of themselves. Gossip
+    // hasn't caught up: the worker's directory still names node 1, which
+    // still names itself and can't confirm it. It refuses what the worker
+    // forwards.
+    network.partition(1, 2).await;
+    network.partition(1, 3).await;
+    nodes[0].cap_leader_confirmation(std::time::Duration::from_millis(300));
+    let new_leader = tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
+        loop {
+            for index in [1, 2] {
+                if nodes[index].is_leader().await {
+                    return index;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("nodes 2 and 3 elect a leader");
+    let (status, reply) = apply("cut-off").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(
+        reply.contains("already forwarded to this node, which can't confirm it leads"),
+        "the old leader's own refusal reaches the caller: {reply}"
+    );
+
+    // The partition heals and node 1 follows the new leader. The worker's
+    // request arrives marked as forwarded, so node 1 doesn't pass it on a
+    // second time: it refuses again, and says the election is why.
+    network.heal().await;
+    let new_leader_id = new_leader as u64 + 1;
+    tokio::time::timeout(crate::council::ELECTION_HANG_GUARD, async {
+        while nodes[0].current_leader().await != Some(new_leader_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("node 1 follows the new leader");
+    let (status, reply) = apply("stale").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert!(
+        reply.contains("already forwarded to this node"),
+        "the old leader's own refusal reaches the caller: {reply}"
+    );
+    for node in &nodes {
+        for refused in ["cut-off", "stale"] {
+            assert!(
+                !holds(node, refused).await,
+                "a refused write is in nobody's state: {refused}"
+            );
+        }
+    }
+
+    // Gossip catches up, and the same kind of write lands on the new leader.
+    let term = nodes[new_leader].metrics().borrow().current_term;
+    gossip
+        .send(directory_naming(
+            &format!("node-{new_leader_id}"),
+            apis[new_leader],
+            term,
+        ))
+        .unwrap();
+    let (status, reply) = apply("after").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(holds(&nodes[new_leader], "after").await);
+
+    worker_council.shutdown().await.unwrap();
+    for node in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
 /// A failover of `default/db` from node-1 to node-2, completed.
 fn a_completed_failover() -> crate::moves::MoveRecord {
     crate::moves::MoveRecord {
@@ -15231,7 +15412,6 @@ async fn a_strict_follower_hides_plain_config_its_lenient_leader_showed() {
         None,
         None,
         None,
-        None,
     );
 
     let (status, reply) = send_bounded(
@@ -15371,7 +15551,6 @@ async fn console_node_on(
         false,
         workload_fault_static_capabilities(),
         crate::bun::readiness::ReadinessTracker::new(),
-        None,
         None,
         None,
         None,
@@ -16669,7 +16848,6 @@ async fn setup_with_council_members_and_reports(
         false,
         crate::bun::capabilities::StaticCapabilities::default(),
         crate::bun::readiness::ReadinessTracker::new(),
-        None,
         None,
         None,
         None,

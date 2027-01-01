@@ -131,7 +131,6 @@ impl StandaloneNode {
             None,
             None,
             Some(Arc::clone(&service)),
-            None,
         );
         Self {
             app,

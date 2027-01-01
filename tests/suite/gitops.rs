@@ -1362,7 +1362,6 @@ fn webhook_router(council: &Arc<CouncilNode>, secret: &str) -> (axum::Router, mp
         None,
         None,
         None,
-        None,
     );
     (router, webhook_rx)
 }

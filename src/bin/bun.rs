@@ -4130,7 +4130,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         });
     }
 
-    let leader_directory = registry_directory.clone().map(api::LeaderDirectory);
+    let leader_directory = registry_directory.clone();
     let registry_forwarder = if let Some(directory) = registry_directory {
         // Like `cluster_http`, a fresh connection pool after each leaf
         // renewal, so a proposal never goes out with a retired leaf (#2713).
@@ -4165,7 +4165,7 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         );
     }
 
-    let app = api::router_with_upgrade(
+    let mut api_state = api::api_state(
         cmd_tx,
         Some(Arc::clone(&mayo_store)),
         Some(Arc::clone(&log_store)),
@@ -4201,16 +4201,14 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
         static_capabilities,
         readiness.clone(),
         Some(local_test_leases.clone()),
-        jwt_verifier,
         Some(status_reader),
         Some(Arc::clone(&task_arrays)),
-        // The gossip directory, so leader forwarding works on a node with no
-        // Raft seat (a worker). Same receiver the `LeaderDirectory` layer below
-        // uses; cloned here because `registry_directory` was moved above.
-        leader_directory
-            .as_ref()
-            .map(|api::LeaderDirectory(rx)| rx.clone()),
     );
+    // The one place the gossip directory reaches the API: leader forwarding
+    // reads it from the state, so a node with no council seat, which Raft
+    // tells nothing about the leader, still finds it (#3487).
+    api_state.directory = leader_directory;
+    let app = api::router_from_state(api_state, jwt_verifier);
     // Whether this node moves volumes without node certificates (#657, S2-4),
     // as source and leader (the reconciler reads the same value).
     let transfer_policy = reliaburger::moves::serving::VolumeTransferPolicy {
@@ -4254,10 +4252,6 @@ async fn run_agent(cli: Cli) -> anyhow::Result<()> {
     };
     let app = match api_backup_monitor {
         Some(monitor) => app.layer(axum::Extension(monitor)),
-        None => app,
-    };
-    let app = match leader_directory {
-        Some(directory) => app.layer(axum::Extension(directory)),
         None => app,
     };
     let app = match &api_identity {

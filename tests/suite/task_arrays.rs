@@ -284,7 +284,6 @@ impl Harness {
             None,
             None,
             Some(service),
-            None,
         );
         let server_shutdown = shutdown.clone();
         let server = tokio::spawn(async move {

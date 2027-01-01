@@ -86,7 +86,6 @@ fn router_with_service(
         None,
         None,
         service,
-        None,
     );
     let app = match binder {
         Some(binder) => app.layer(axum::Extension(binder)),
