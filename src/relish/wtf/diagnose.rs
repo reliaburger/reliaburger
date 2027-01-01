@@ -12284,6 +12284,7 @@ pub(super) mod tests {
                     disk_bytes: 1 << 30,
                     retiring: false,
                     owed_copy: None,
+                    tombstone: None,
                 }],
             }],
             &[],
