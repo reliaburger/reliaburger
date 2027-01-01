@@ -259,7 +259,8 @@ share:
 - `relish move status` lists the moves of its own apps. A restore shows as
   one, with its nodes, volumes and phase; the list leaves out its object
   store, archive keys and recorded reason. The app's own events
-  (`relish events`, `relish timeline`) still name the store.
+  (`relish events`, `relish timeline`) still name the store
+  ([#3475](https://github.com/reliaburger/reliaburger/issues/3475)).
 
 - `relish wtf` reads CPU throttling and latency for its own apps'
   instances, so its `cpu-throttling` and `latency-knee` rows speak for those
