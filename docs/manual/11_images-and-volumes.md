@@ -1695,6 +1695,13 @@ Retiring the node that holds the old copy takes the copy with it: `relish
 decommission-node` names each app that lost one, and the files are then only on
 that node's disk.
 
+One case holds a copy that isn't the last: you restore a stopped app onto
+another node, 50 or more other moves finish, and only then do you start it. The
+leader has forgotten the restore by then and can't tell it from an empty start,
+so it keeps the old copy and the app runs without a standby. The same three
+steps give it one
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)).
+
 So when an app's node dies for good, mind the order:
 
 1. Fail the app over, or wait until the leader has. Once the node is powered

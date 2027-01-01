@@ -488,7 +488,10 @@ mod tests {
         now: u64,
     ) -> Option<StandbyChange> {
         let home = node(home);
-        standbys.note_placement(&db(), &home, epoch, &Default::default());
+        // A later epoch is a move's, which the council has a record of.
+        if epoch == 0 {
+            standbys.note_placement(&db(), &home, epoch, &Default::default());
+        }
         let change = next(
             AppView {
                 app: &db(),

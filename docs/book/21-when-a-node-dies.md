@@ -1605,8 +1605,16 @@ app's placement goes first. The leader then sees that the move has nowhere to
 start from and cancels it, and a cancelled move raises the epoch too. The app
 starts empty on another node at epoch 1, with the record still at epoch 0, and
 our first version took that for a move that had brought the data along. So now
-every epoch since the record's must belong to a cancelled move. A move or a
-failover that did carry the volume breaks that chain.
+it looks for the move itself: one since the record's epoch that wasn't
+cancelled.
+
+The council forgets all but the last 50 finished moves, so sometimes there's
+no record to find, and it has to guess. A failover already had that question,
+and there a forgotten move proves nothing, so the copy isn't used. Here the
+careful answer is the opposite one: it keeps the copy
+([#3473](https://github.com/reliaburger/reliaburger/issues/3473)). Guess wrong
+that way and an app runs without a standby until someone reads `relish wtf`.
+Guess wrong the other way and the last copy of somebody's database is gone.
 
 The state machine calls it in the one function that writes a placement, so
 every replica of the council applies the same entry and stores the same

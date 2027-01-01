@@ -73,8 +73,7 @@ fn afresh(standbys: &Standbys, home: &str, epoch: u64) -> Option<NodeId> {
 
 /// Review of #3288: a replica on another node at no later epoch runs on a
 /// new volume, so a node holding a whole copy keeps it, whatever the
-/// record's phase; a move's new epoch, the same home, or no whole copy
-/// anywhere isn't that.
+/// record's phase; the same home, or no whole copy anywhere, isn't that.
 #[test]
 fn a_replica_elsewhere_at_the_same_epoch_runs_on_a_new_volume() {
     let mut standbys = seeded();
@@ -82,7 +81,9 @@ fn a_replica_elsewhere_at_the_same_epoch_runs_on_a_new_volume() {
     standbys.apply(&cut(1, "b", 1, 10), &on("a", 0)).unwrap();
     assert_eq!(afresh(&standbys, "c", 0), Some(node("c")));
     assert_eq!(afresh(&standbys, "b", 0), Some(node("b")));
-    assert_eq!(afresh(&standbys, "c", 1), None);
+    // At a later epoch whose move the council has forgotten: it can't tell,
+    // so it keeps the copy (#3473).
+    assert_eq!(afresh(&standbys, "c", 1), Some(node("c")));
     assert_eq!(afresh(&standbys, "a", 0), None);
     // Re-seeding on c, or lost: b's whole cut still counts.
     standbys

@@ -469,10 +469,6 @@ fn a_failover_is_in_flight_until_it_ends_and_is_kept_while_latest() {
 #[test]
 fn a_failover_is_not_a_new_volume_elsewhere() {
     let mut state = current();
-    state
-        .standbys
-        .note_placement(&db(), &node("b"), 1, &state.moves);
-    assert!(!state.standbys.get(&db()).unwrap().held_back());
     apply(&mut state, &change()).unwrap();
     state
         .standbys

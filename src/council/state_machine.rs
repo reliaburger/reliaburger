@@ -17382,9 +17382,19 @@ mod tests {
         app: &AppId,
         restored: bool,
     ) -> Option<crate::standby::StandbyChange> {
+        next_standby_among(state, app, restored, &["b", "c", "d"])
+    }
+
+    /// [`next_standby`], with only the `ready` nodes.
+    fn next_standby_among(
+        state: &DesiredState,
+        app: &AppId,
+        restored: bool,
+        ready: &[&str],
+    ) -> Option<crate::standby::StandbyChange> {
         use crate::standby::place;
         let mut view = place::ClusterView::default();
-        for name in ["b", "c", "d"] {
+        for name in ready.iter().copied() {
             view.candidates.insert(
                 NodeId::new(name),
                 place::Candidate {
@@ -17561,17 +17571,47 @@ mod tests {
     /// start elsewhere is still a fresh one, and the copy stays held.
     #[test]
     fn a_home_retired_during_a_move_leaves_the_old_copy_held() {
-        start_afresh_after_an_unplaced_cancel(false);
+        start_afresh_after_an_unplaced_cancel(false, false);
+    }
+
+    /// #3473: the same once the council has forgotten the cancelled move,
+    /// under as many later ones as it keeps. It can't tell what became of
+    /// the volume then, so it keeps the copy.
+    #[test]
+    fn a_forgotten_cancelled_move_leaves_the_old_copy_held() {
+        start_afresh_after_an_unplaced_cancel(false, true);
+        start_afresh_after_an_unplaced_cancel(true, true);
+    }
+
+    /// As many moves of another app, begun and ended, as the council keeps:
+    /// it has forgotten every move that ended before them.
+    fn forget_earlier_moves(inner: &mut StateMachineInner) {
+        let web = placed_web(inner, web_spec("web:v1"), &["x"]);
+        for _ in 0..crate::moves::types::FINISHED_MOVES_KEPT {
+            assert!(
+                inner
+                    .apply_request(&move_request(&web, 0, "x", "d"))
+                    .is_none()
+            );
+            let id = *inner.state.moves.records.keys().last().unwrap();
+            inner.apply_request(&RaftRequest::Move(Box::new(
+                crate::moves::MoveChange::Cancel {
+                    id,
+                    reason: "operator".into(),
+                    at_unix_ms: 3,
+                },
+            )));
+        }
     }
 
     /// The same when the app was stopped during the move, and its home
     /// retired after.
     #[test]
     fn a_stop_during_a_move_leaves_the_old_copy_held() {
-        start_afresh_after_an_unplaced_cancel(true);
+        start_afresh_after_an_unplaced_cancel(true, false);
     }
 
-    fn start_afresh_after_an_unplaced_cancel(stopped: bool) {
+    fn start_afresh_after_an_unplaced_cancel(stopped: bool, forgotten: bool) {
         use crate::moves::{MoveChange, MoveId, MovePhase::*};
         let volumes = tempfile::tempdir().unwrap();
         let receipt = received_cut(volumes.path());
@@ -17611,17 +17651,23 @@ mod tests {
             inner.apply_request(&retire),
             Some(CouncilResponse::NodeDecommissioned { .. })
         ));
+        if !stopped {
+            assert!(inner.apply_request(&cancel).is_none());
+        }
+        if forgotten {
+            forget_earlier_moves(&mut inner);
+            assert!(!inner.state.moves.records.contains_key(&MoveId(1)));
+        }
         if stopped {
             standby_db(&mut inner, "c", true);
         } else {
-            assert!(inner.apply_request(&cancel).is_none());
             place_db(&mut inner, &db, "c");
         }
         assert_eq!(
             crate::standby::node::placed(&inner.state, &db),
             Some((NodeId::new("c"), 1))
         );
-        let when = format!("stopped: {stopped}");
+        let when = format!("stopped: {stopped}, forgotten: {forgotten}");
         assert_eq!(next_standby(&inner.state, &db, false), None, "{when}");
         let record = inner.state.standbys.get(&db).unwrap();
         assert_eq!(record.new_volume_on, Some(NodeId::new("c")), "{when}");
@@ -17652,6 +17698,101 @@ mod tests {
         assert_eq!(node_of(&inner, &db, 0), "d");
         assert!(!inner.state.standbys.get(&db).unwrap().held_back());
         assert!(next_standby(&inner.state, &db, false).is_some());
+    }
+
+    /// #3473: a move's record isn't needed for long. The leader's next
+    /// standby pass writes the app's new home into the standby record, even
+    /// when no node can take the standby, so a later write of the same
+    /// placement is no fresh start once the move is forgotten.
+    #[test]
+    fn a_moved_app_isnt_held_once_its_move_is_forgotten() {
+        use crate::moves::{MoveId, MovePhase::*};
+        let mut inner = StateMachineInner::default();
+        let db = standby_db(&mut inner, "a", true);
+        inner.apply_request(&standby_assign(&db, "a", "b"));
+        assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+        assert!(
+            inner
+                .apply_request(&move_request(&db, 0, "a", "b"))
+                .is_none()
+        );
+        for phase in [
+            Prepared,
+            SourceFenced,
+            StateReady,
+            ActivationAuthorised,
+            Active,
+            SourceIndependent,
+            Completed,
+        ] {
+            assert!(inner.apply_request(&move_advance(1, 0, phase)).is_none());
+        }
+        // Only b is ready, and the app runs there.
+        let lost = next_standby_among(&inner.state, &db, false, &["b"]).unwrap();
+        assert!(
+            matches!(lost, crate::standby::StandbyChange::Lose { .. }),
+            "{lost:?}"
+        );
+        assert!(
+            inner
+                .apply_request(&RaftRequest::Standby(Box::new(lost)))
+                .is_none()
+        );
+        forget_earlier_moves(&mut inner);
+        assert!(!inner.state.moves.records.contains_key(&MoveId(1)));
+        place_db(&mut inner, &db, "b");
+        let record = inner.state.standbys.get(&db).unwrap();
+        assert_eq!((&record.home, record.epoch), (&NodeId::new("b"), 1));
+        assert!(!record.held_back());
+    }
+
+    /// #3473, a known choice: an app restored onto another node while it's
+    /// stopped keeps its old standby record, since no pass reads the home of
+    /// an app that isn't placed. If the council has forgotten the restore by
+    /// the time the app starts, it can't tell that start from a fresh one,
+    /// and holds the old copy: the app has no standby until its operator
+    /// drops `[standby]`. The other way round it might delete the last copy.
+    #[test]
+    fn a_stopped_apps_forgotten_restore_is_held_to_be_safe() {
+        use crate::moves::{MoveId, MovePhase::*};
+        for forgotten in [false, true] {
+            let mut inner = StateMachineInner::default();
+            let db = standby_db(&mut inner, "a", true);
+            inner.apply_request(&standby_assign(&db, "a", "b"));
+            assert!(inner.apply_request(&standby_cut(&db, 1, "b", 1)).is_none());
+            inner.apply_request(&RaftRequest::AppStop { app_id: db.clone() });
+            inner.apply_request(&RaftRequest::SchedulingDecision(SchedulingDecision {
+                app_id: db.clone(),
+                placements: vec![],
+            }));
+            assert!(
+                inner
+                    .apply_request(&restore_request(&db, "a", "c", &["/data"]))
+                    .is_none()
+            );
+            for phase in [
+                Prepared,
+                SourceFenced,
+                StateReady,
+                ActivationAuthorised,
+                Active,
+                SourceIndependent,
+                Completed,
+            ] {
+                let said = inner.apply_request(&move_advance(1, 0, phase));
+                assert!(said.is_none(), "{phase}: {said:?}");
+            }
+            if forgotten {
+                forget_earlier_moves(&mut inner);
+                assert!(!inner.state.moves.records.contains_key(&MoveId(1)));
+            }
+            standby_db(&mut inner, "c", true);
+            assert_eq!(node_of(&inner, &db, 0), "c");
+            assert_eq!(
+                inner.state.standbys.get(&db).unwrap().held_back(),
+                forgotten
+            );
+        }
     }
 
     /// Review of #3453: the hold starts only when the app is placed again.

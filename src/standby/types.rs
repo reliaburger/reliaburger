@@ -53,7 +53,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::failover::bridged_by_cancels;
 use crate::meat::NodeId;
 use crate::meat::types::AppId;
 
@@ -277,11 +276,14 @@ impl StandbyRecord {
     /// replica afresh. The standby then holds the last copy of the old
     /// volume, which nothing else does.
     ///
-    /// A failover or a move that carried the volume left a later epoch
-    /// behind. So did a cancelled move, which carried nothing: every epoch
-    /// since the record's must be one of those ([`bridged_by_cancels`]),
-    /// since a home can be retired, or the app stopped, with a move under
-    /// way that's cancelled only after (#3453).
+    /// What carries the volume is a move that wasn't cancelled, at an epoch
+    /// since the record's. (A failover rewrites the record itself,
+    /// [`Standbys::hand_over`].) A later epoch alone says nothing: a
+    /// cancelled move leaves one too, also with the app placed nowhere, its
+    /// home retired or the app stopped under the move (#3453). And where the
+    /// council has forgotten the move, it can't tell, so it keeps the copy
+    /// (#3473); [`super::failover::bridged_by_cancels`], which lets a
+    /// failover start from a copy, takes that the other way.
     ///
     /// Whatever the record's phase: a standby still seeding, or none at
     /// all, leaves [`Self::last_whole_cut`] as the only copy.
@@ -296,7 +298,11 @@ impl StandbyRecord {
         };
         &self.home != home
             && self.last_whole_cut.is_some()
-            && bridged_by_cancels(moves, &replica, self.epoch, epoch)
+            && !moves.records.values().any(|record| {
+                record.replica == replica
+                    && (self.epoch..epoch).contains(&record.epoch)
+                    && record.phase != crate::moves::MovePhase::Cancelled
+            })
     }
 
     /// Whether the record is held where it is, its copy kept for the old
