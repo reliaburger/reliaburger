@@ -646,7 +646,7 @@ tokio::select! {
 }
 ```
 
-We met `select!` and `biased` in chapter 1: the first future to finish wins, and the other is dropped, which cancels it. With `biased` an exit wins over a probe that something else on the port happened to answer. The last line covers a race: an `exec` probe of a process that has just gone fails before the watch looks again, and we'd rather report the cause than the symptom. `map_or` takes the value for `None` first, then the function for `Some`.
+We met `select!` and `biased` in chapter 1: the first future to finish wins, and the other is dropped, which cancels it. With `biased` an exit wins over a probe that something else on the port happened to answer. The last line, which the real code bounds with a two-second `timeout` so that a hung runtime can't outlast the deploy's own limit, covers a race: an `exec` probe of a process that has just gone fails before the watch looks again, and we'd rather report the cause than the symptom. `map_or` takes the value for `None` first, then the function for `Some`.
 
 We had a choice here. Kubernetes restarts the new container with backoff and lets the rollout sit there until `progressDeadlineSeconds`, ten minutes by default. That forgives an app which exits once because its database wasn't up. It also means a bad deploy takes ten minutes to admit it. Ours already promised to stop a failed replacement at once and go back to what worked, and since nothing restarted a replacement before, no deploy that used to succeed fails now. It only fails sooner.
 

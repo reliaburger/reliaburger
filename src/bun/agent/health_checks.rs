@@ -121,16 +121,29 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
             let Err(why) = outcome else {
                 return Ok(());
             };
-            process_exit(grill, id).await.map_or(Err(why), exited)
+            // The gate's time may be up, so a runtime that hangs here is
+            // left behind rather than waited for.
+            tokio::time::timeout(EXIT_ANSWER_LIMIT, process_exit(grill, id))
+                .await
+                .ok()
+                .flatten()
+                .map_or(Err(why), exited)
         }
     }
 }
 
-/// How often the gate asks whether its replacement's process is still there.
-const EXIT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often the gate asks whether its replacement's process is still there:
+/// as often as it probes the network. Each ask is a few small reads, never a
+/// `runc` process once the launcher's pid is known.
+const EXIT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long the gate waits for the runtime to say how a process that's gone
+/// ended, once there's nothing else to wait for.
+const EXIT_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Wait until `id`'s process has exited. A runtime that doesn't answer isn't
-/// an exit: it's asked again.
+/// an exit: it's asked again. One that hangs is asked once, and holds up
+/// neither the probes nor the deploy.
 async fn watch_for_exit<G: Grill>(grill: &G, id: &InstanceId) -> ProcessExit {
     loop {
         if let Some(exit) = process_exit(grill, id).await {
@@ -146,8 +159,10 @@ pub(super) async fn process_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option
     if !matches!(grill.has_exited(id).await, Ok(true)) {
         return None;
     }
+    // It has exited, whether or not the runtime says with which code.
+    let code = tokio::time::timeout(EXIT_ANSWER_LIMIT / 2, grill.exit_code(id)).await;
     Some(ProcessExit {
-        code: grill.exit_code(id).await.ok().flatten(),
+        code: code.ok().and_then(Result::ok).flatten(),
     })
 }
 
@@ -973,5 +988,101 @@ mod tests {
         .await
         .expect("the gate waited for the agent loop");
         assert!(answer.unwrap_err().contains("refused"));
+    }
+
+    /// A spec whose implicit TCP check probes `port` on this host.
+    fn listening_on(port: u16) -> AppSpec {
+        toml::from_str(&format!("image = \"web:1\"\nport = {port}")).unwrap()
+    }
+
+    fn gate_of(wait: std::time::Duration) -> HealthGate {
+        HealthGate {
+            wait,
+            max_failed_probes: None,
+        }
+    }
+
+    /// #3444: a container the runtime hasn't started yet hasn't exited, and
+    /// neither has one it can't tell about. Both get their `health_timeout`.
+    #[tokio::test]
+    async fn a_container_that_hasnt_started_yet_hasnt_exited() {
+        let grill = MockGrill::new();
+        let id = InstanceId("default__web-0".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spec = listening_on(listener.local_addr().unwrap().port());
+        grill.set_state(&id, ContainerState::Pending);
+        grill.set_state_unavailable_times(&id, 3);
+        let gate = gate_of(std::time::Duration::from_secs(20));
+        let wait = wait_instance_healthy(&grill, &id, &spec, None, gate, None);
+        let start = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            grill.set_state(&id, ContainerState::Running);
+        };
+        let (answer, ()) = tokio::join!(wait, start);
+        assert_eq!(answer, Ok(()));
+    }
+
+    /// #3444: a runtime that stops answering while an app starts can't say
+    /// that it exited. The probes go on without it, so an app that answers
+    /// them is healthy, and one that doesn't fails at its `health_timeout`.
+    #[tokio::test]
+    async fn a_runtime_that_hangs_holds_up_neither_the_probes_nor_the_deadline() {
+        for listens in [true, false] {
+            let grill = MockGrill::new();
+            let id = InstanceId("default__web-0".into());
+            // Bound and not listening: it refuses until it's told to listen.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let spec = listening_on(socket.local_addr().unwrap().port());
+            let gate = gate_of(std::time::Duration::from_secs(4));
+            let wait = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                wait_instance_healthy(&grill, &id, &spec, None, gate, None),
+            );
+            let hang = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let forever = Some(std::time::Duration::from_secs(600));
+                grill.set_call_delay(crate::grill::mock::MockCall::State, forever);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if listens {
+                    (Some(socket.listen(16).unwrap()), None)
+                } else {
+                    (None, Some(socket))
+                }
+            };
+            let (answer, _held) = tokio::join!(wait, hang);
+            let answer = answer.expect("the gate waited for the runtime");
+            match listens {
+                true => assert_eq!(answer, Ok(())),
+                false => {
+                    let why = answer.unwrap_err();
+                    assert!(why.contains("failed its health check"), "{why}");
+                }
+            }
+        }
+    }
+
+    /// #3444: an exit whose code the runtime doesn't give is still an exit.
+    #[tokio::test]
+    async fn an_exit_code_that_never_comes_doesnt_hide_the_exit() {
+        let grill = MockGrill::new();
+        let id = InstanceId("default__web-0".into());
+        let spec = listening_on(crate::refused_address::refused_address().port());
+        grill.set_state(&id, ContainerState::Stopped);
+        grill.set_call_delay(
+            crate::grill::mock::MockCall::ExitCode,
+            Some(std::time::Duration::from_secs(600)),
+        );
+        let gate = gate_of(std::time::Duration::from_secs(10));
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            wait_instance_healthy(&grill, &id, &spec, None, gate, None),
+        )
+        .await
+        .expect("the gate waited for the exit code");
+        assert_eq!(
+            answer.unwrap_err(),
+            "default__web-0 exited before it was ready, rolling back"
+        );
     }
 }
