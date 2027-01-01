@@ -2415,9 +2415,18 @@ payments`" and checks that it appears nowhere but inside the wrapper.
 Fetching them could have broken the feature. `relish logs` asks every node and
 waits for the slow ones, and a cluster with a node down is exactly where
 somebody is watching an apply. So the wait asks the failing instance's own
-node, which has just answered for its status, through the relay, and gives it
-one second. Without an answer the check is named with no lines, and the next
-look asks again. The relay forwards only a list of paths, so
+node, which has just answered for its status, through the relay.
+
+The first version did that inside the look and gave it one second. Review
+pointed out that a slow answer then held back the one line people were
+waiting for. Now nothing waits: `TailReader` starts each read as a task in a
+`JoinSet`, tokio's bag of running tasks, and each look takes whatever has
+finished with `try_join_next`, which returns at once. The check is named
+first, and its lines come with a later look. Dropping a `JoinSet` cancels
+what's still in it, so a read that hangs ends with the command.
+`a_log_read_that_hangs_doesnt_delay_the_checks_line` has a node that never
+answers for its logs; before the change the line came out after the read's
+timeout. The relay forwards only a list of paths, so
 `v1/logs/entries/{app}/{namespace}` had to join it. The target node checks
 the caller's token for that app's logs, as it does without the relay.
 

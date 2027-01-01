@@ -8,12 +8,13 @@
 //! fetched apart from everything else and travel only inside
 //! [`Untrusted`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::Serialize;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::RelishError;
@@ -31,9 +32,9 @@ pub const LISTED_CHECKS: usize = 3;
 /// How many of an instance's last log lines are shown.
 pub const LOG_LINES: usize = 5;
 
-/// The longest a node may take to answer with an instance's log lines. The
-/// check is named without them after that, and the next look asks again.
-const LOG_TIMEOUT: Duration = Duration::from_secs(1);
+/// The longest a node may take to answer with an instance's log lines.
+/// Nothing waits for them, and the next look after that asks again.
+const LOG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long fetched lines are shown before they're fetched again.
 const LOG_REFRESH: Duration = Duration::from_secs(5);
@@ -247,7 +248,13 @@ impl Remembered {
     /// Bring `app` up to date with the look it came from: remember what it's
     /// failing, or give it back what `rows`, every instance seen in that
     /// look, don't show as passing since.
-    pub fn update(&mut self, app: &mut AppReadiness, rows: &[ClusterInstanceStatus]) {
+    /// Lines in `tails` that arrived since go with the check they're for.
+    pub fn update(
+        &mut self,
+        app: &mut AppReadiness,
+        rows: &[ClusterInstanceStatus],
+        tails: &LogTails,
+    ) {
         let key = (app.namespace.clone(), app.app.clone());
         if app.ready {
             self.0.remove(&key);
@@ -264,14 +271,20 @@ impl Remembered {
                             && row.instance.is_ready()
                     })
                 })
-                .map(|check| FailingCheck {
-                    reason: app
-                        .reason
-                        .as_deref()
-                        .and_then(|why| exit_in(why, &check.instance))
-                        .unwrap_or(check.reason),
-                    current: false,
-                    ..check
+                .map(|check| {
+                    let key = (check.node.clone(), check.instance.clone());
+                    FailingCheck {
+                        current: false,
+                        reason: app
+                            .reason
+                            .as_deref()
+                            .and_then(|why| exit_in(why, &check.instance))
+                            .unwrap_or(check.reason),
+                        logs: check
+                            .logs
+                            .or_else(|| tails.get(&key).and_then(|lines| wrap(lines))),
+                        ..check
+                    }
                 })
                 .collect();
         } else {
@@ -290,63 +303,69 @@ impl Remembered {
     }
 }
 
-/// Fetches the log lines of instances failing their checks, and keeps them
-/// a few seconds: the wait looks every second, and the lines rarely change.
+/// Reads the log lines of instances failing their checks in the background,
+/// so a slow answer never delays naming a check, and keeps them a few
+/// seconds: the wait looks every second, and the lines rarely change.
+///
+/// Dropping it stops the reads still going.
 #[derive(Debug, Default)]
-pub struct TailReader(HashMap<InstanceKey, (Instant, Vec<String>)>);
+pub struct TailReader {
+    /// The lines read so far, and when.
+    read: HashMap<InstanceKey, (Instant, Vec<String>)>,
+    /// The instances being asked about now.
+    asking: HashSet<InstanceKey>,
+    /// Those reads; `None` for one that failed or ran out of time.
+    answers: JoinSet<(InstanceKey, Option<Vec<String>>)>,
+}
 
 impl TailReader {
-    /// The last lines of the first [`LISTED_CHECKS`] failing instances of
-    /// each app `wanted` names, among `rows`. An instance whose node
-    /// doesn't answer has none: that never hides its check.
-    pub async fn read(
+    /// The lines read so far, without waiting. Asks for those of the first
+    /// [`LISTED_CHECKS`] failing instances of each app `wanted` names, among
+    /// `rows`, for a later call to return. An instance whose node doesn't
+    /// answer has none: that never hides its check.
+    pub fn read(
         &mut self,
         client: &BunClient,
         rows: &[ClusterInstanceStatus],
         wanted: impl Fn(&str, &str) -> bool,
     ) -> LogTails {
-        let mut listed: HashMap<(&str, &str), usize> = HashMap::new();
-        let failing: Vec<&ClusterInstanceStatus> = rows
-            .iter()
-            .filter(|row| {
-                let app = (
-                    row.instance.namespace.as_str(),
-                    row.instance.app_name.as_str(),
-                );
-                if !is_failing(row) || !wanted(app.0, app.1) {
-                    return false;
-                }
-                let listed = listed.entry(app).or_default();
-                *listed += 1;
-                *listed <= LISTED_CHECKS
-            })
-            .collect();
-        let key = |row: &ClusterInstanceStatus| (row.node.clone(), row.instance.id.clone());
         let now = Instant::now();
-        let stale: Vec<_> = failing
-            .iter()
-            .filter(|row| {
-                self.0.get(&key(row)).is_none_or(|(read, lines)| {
-                    lines.is_empty() || now.duration_since(*read) >= LOG_REFRESH
-                })
-            })
-            .map(|row| async move {
-                let lines = tokio::time::timeout(LOG_TIMEOUT, log_tail(client, row)).await;
-                (key(row), lines)
-            })
-            .collect();
-        for (key, answer) in futures_util::future::join_all(stale).await {
-            // A failed read keeps the lines it had.
-            if let Ok(Ok(lines)) = answer {
-                self.0.insert(key, (now, lines));
+        while let Some(answer) = self.answers.try_join_next() {
+            if let Ok((key, lines)) = answer {
+                self.asking.remove(&key);
+                // A failed read keeps the lines it had.
+                if let Some(lines) = lines {
+                    self.read.insert(key, (now, lines));
+                }
             }
         }
-        failing
+        let mut listed: HashMap<(&str, &str), usize> = HashMap::new();
+        for row in rows {
+            let app = (
+                row.instance.namespace.as_str(),
+                row.instance.app_name.as_str(),
+            );
+            if !is_failing(row) || !wanted(app.0, app.1) {
+                continue;
+            }
+            let listed = listed.entry(app).or_default();
+            *listed += 1;
+            let key = (row.node.clone(), row.instance.id.clone());
+            let fresh = self.read.get(&key).is_some_and(|(read, lines)| {
+                !lines.is_empty() && now.duration_since(*read) < LOG_REFRESH
+            });
+            if *listed > LISTED_CHECKS || fresh || !self.asking.insert(key.clone()) {
+                continue;
+            }
+            let (client, row) = (client.clone(), row.clone());
+            self.answers.spawn(async move {
+                let answer = tokio::time::timeout(LOG_TIMEOUT, log_tail(&client, &row)).await;
+                (key, answer.ok().and_then(Result::ok))
+            });
+        }
+        self.read
             .iter()
-            .filter_map(|row| {
-                let (_, lines) = self.0.get(&key(row))?;
-                Some((key(row), lines.clone()))
-            })
+            .map(|(key, (_, lines))| (key.clone(), lines.clone()))
             .collect()
     }
 }

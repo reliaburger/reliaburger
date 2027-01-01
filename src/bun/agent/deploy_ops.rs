@@ -1083,21 +1083,19 @@ impl DeployOps {
         .await
     }
 
-    /// Tell the loop how the wait for a replacement is going (#3375). It has
-    /// no answer to wait for; the channel keeps it ahead of every later op.
-    pub(super) async fn note_rollout_check(
+    /// Tell the loop how the wait for a replacement is going (#3375), if it
+    /// has room to hear it. It's only for the status, and the next probe
+    /// sends another, so a full channel drops it rather than hold the gate.
+    pub(super) fn note_rollout_check(
         &self,
         instance_id: &InstanceId,
         check: &crate::bun::health::RolloutCheck,
     ) {
         // A closed loop is a node shutting down: no status to keep right.
-        let _ = self
-            .tx
-            .send(DeployOp::NoteRolloutCheck {
-                instance_id: instance_id.clone(),
-                check: Box::new(check.clone()),
-            })
-            .await;
+        let _ = self.tx.try_send(DeployOp::NoteRolloutCheck {
+            instance_id: instance_id.clone(),
+            check: Box::new(check.clone()),
+        });
     }
 
     /// Fail an instance the runtime refused to launch, with the reason.
