@@ -836,10 +836,17 @@ crash_leader() { # NAME: kill -9 the leader's Bun and time the next takeover
     bun_kill "$(index_of "$1")" || s_error="couldn't kill the leader's Bun"
     leader_lost "$1" "$at" "$term"
 }
-# Crash whoever else leads until the home does: an election among three is
-# luck, and no command hands the lead over.
+another_leads() { # NAME: someone else leads now
+    local current
+    current=$(leader || true)
+    [[ -n $current && $current != "$1" ]]
+}
+# Stop whoever else leads until the home does: an election among three is
+# luck, and no command hands the lead over. Each one stays down until another
+# node leads, because a leader whose Bun is only killed is back within seconds
+# and goes on leading in the same term.
 make_home_lead() {
-    local current try
+    local current index try
     for try in $(seq 1 15); do
         wait_until 60 leader || return 1
         current=$(leader || true)
@@ -847,8 +854,15 @@ make_home_lead() {
             say "  $s_home leads after $((try - 1)) elections"
             return 0
         fi
-        [[ -z $current ]] || bun_kill "$(index_of "$current")" || return 1
-        sleep 8
+        [[ -n $current ]] || continue
+        index=$(index_of "$current")
+        gsh "$index" 'systemctl stop reliaburger.service' || return 1
+        down[index]=1
+        wait_until 120 another_leads "$current" || true
+        gsh "$index" 'systemctl start reliaburger.service' || return 1
+        down[index]=0
+        # All three back before the next election, or there's no quorum.
+        sleep 15
     done
     return 1
 }

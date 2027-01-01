@@ -612,5 +612,38 @@ class Readers(unittest.TestCase):
         self.assertEqual(json.loads(self.run_helper("standby", "FILE", document=rows).stdout)["node"], "n3")
 
 
+
+class TheHomeIsMadeToLead(unittest.TestCase):
+    def test_a_leader_stays_down_until_another_node_leads(self):
+        """A Bun that's only killed is back within seconds and goes on leading
+        in the same term, so no number of kills gives the home its turn."""
+        source = SCRIPT.read_text()
+        start = source.index("# Stop whoever else leads") if "# Stop whoever else leads" in source else \
+            source.index("# Crash whoever else leads")
+        functions = source[start:source.index("# Left by the last copy")]
+        if "another_leads()" in source:
+            functions = source[source.index("another_leads()"):start] + functions
+        stubs = """
+s_home=n3 down=(0 0 0 0) lead=n1
+say() { echo "$1"; }
+sleep() { :; }
+leader() { echo "$lead"; }
+index_of() { echo "${1#n}"; }
+bun_kill() { :; }
+wait_until() { shift; "$@" >/dev/null; }
+gsh() { # only a stop costs a node the lead: n1, then n2, then n1 ...
+    [[ $2 == *"systemctl stop"* ]] || return 0
+    echo "stopped n$1"
+    case $1-${turn:-0} in 1-0) lead=n2 turn=1 ;; 2-1) lead=n1 turn=2 ;; *) lead=n3 ;; esac
+}
+"""
+        done = subprocess.run(["bash", "-c", f"{stubs}\n{functions}\nmake_home_lead && echo \"down ${{down[*]}}\""],
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.stdout.split("\n")[:3], ["stopped n1", "stopped n2", "stopped n1"])
+        self.assertIn("n3 leads after 3 elections", done.stdout)
+        self.assertIn("down 0 0 0 0", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
