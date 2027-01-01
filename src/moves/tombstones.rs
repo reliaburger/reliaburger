@@ -187,34 +187,6 @@ impl TombstoneName {
     }
 }
 
-/// What the mount path of a copy a move left on its target says: the
-/// volume it was meant to become, and the move that staged it. The volume
-/// layer sets such a copy aside as `<volume>.move-orphan-<id>` once no move
-/// owes it any more (`grill::volume`); `relish volumes` reads the move back
-/// from the name (#3189).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MoveOrphanName {
-    /// The volume's own mount path.
-    pub volume: String,
-    /// The move that staged the copy.
-    pub id: MoveId,
-}
-
-impl MoveOrphanName {
-    /// Read a mount path like `/data.move-orphan-m4`, or `None` for any
-    /// other path.
-    pub fn parse(path: &str) -> Option<Self> {
-        let (volume, id) = path.rsplit_once(".move-orphan-")?;
-        if !volume.starts_with('/') || volume.len() < 2 || !id.starts_with('m') {
-            return None;
-        }
-        Some(Self {
-            volume: volume.to_string(),
-            id: id.parse().ok()?,
-        })
-    }
-}
-
 /// Every tombstone this node still holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TombstoneLedger {
@@ -421,36 +393,6 @@ mod tests {
             "/data.move-tombstone-m4",
         ] {
             assert_eq!(TombstoneName::parse(path), None, "{path}");
-        }
-    }
-
-    /// #3189: the copy a move left on its target names its move too.
-    #[test]
-    fn a_move_orphans_mount_path_reads_back_and_nothing_else_does() {
-        assert_eq!(
-            MoveOrphanName::parse("/data.move-orphan-m4"),
-            Some(MoveOrphanName {
-                volume: "/data".into(),
-                id: MoveId(4),
-            })
-        );
-        assert_eq!(
-            MoveOrphanName::parse("/var/lib/db.move-orphan-m12")
-                .unwrap()
-                .volume,
-            "/var/lib/db"
-        );
-        for not_one in [
-            "/data",
-            "/data.move-tombstone-m4-e2",
-            ".move-orphan-m4",
-            "/.move-orphan-m4",
-            "/data.move-orphan-4",
-            "/data.move-orphan-m0",
-            "/data.move-orphan-m4.img",
-            "/data.move-orphan-",
-        ] {
-            assert_eq!(MoveOrphanName::parse(not_one), None, "{not_one}");
         }
     }
 
