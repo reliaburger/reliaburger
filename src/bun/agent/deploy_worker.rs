@@ -1,6 +1,7 @@
 //! The deploy worker: the task that drives one deploy's runtime steps off
 //! the loop, asking the loop through [`DeployOps`] for every change of state.
 
+use super::health_checks::{answered_exit, exited_since_ready, watch_passed};
 use super::*;
 
 /// How many instances of one batch retire at once (#1440). Each one's
@@ -273,9 +274,17 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         spec: &AppSpec,
         container_ip: Option<std::net::Ipv4Addr>,
         gate: HealthGate,
+        passed: &[InstanceId],
     ) -> Result<(), String> {
-        let health =
-            wait_instance_healthy(&self.grill, id, spec, container_ip, gate, Some(&self.ops));
+        let health = async {
+            tokio::select! {
+                biased;
+                why = watch_passed(&self.grill, passed) => Err(why),
+                result = wait_instance_healthy(
+                    &self.grill, id, spec, container_ip, gate, Some(&self.ops),
+                ) => result,
+            }
+        };
         if let Some(operation) = &self.operation {
             tokio::select! {
                 biased;
@@ -1288,8 +1297,24 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         // catch-up for anything the planner didn't reach.
         let mut retired: usize = 0;
         let mut next_replica_index: usize = 0;
+        // Replicas that never became ready have nothing to go back to, so
+        // their replacements restart as a first deploy's do.
+        let watches = replacing == Replacing::Serving;
         loop {
             if self.report_cancellation(events).await {
+                new_failed = true;
+                break;
+            }
+            let passed = if watches {
+                started.healthy.clone()
+            } else {
+                Vec::new()
+            };
+            // Before every start and retirement, and before finalising: a
+            // replacement that has exited since its gate costs no further
+            // old instance (#3451).
+            if let Some(why) = exited_since_ready(&self.grill, &passed).await {
+                self.report_failure(events, why).await;
                 new_failed = true;
                 break;
             }
@@ -1335,8 +1360,15 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     // while they get in only with this node's next report.
                     // Until then, a replica still serves beside it.
                     if retired + 1 == existing.len() {
-                        self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
-                            .await;
+                        let routed = routable_replacements(spec, &started.healthy, &started.ports);
+                        if let Err(why) = self
+                            .await_routed_while_running(app_name, namespace, &routed, &passed)
+                            .await
+                        {
+                            self.report_failure(events, why).await;
+                            new_failed = true;
+                            break;
+                        }
                     }
                     // Drain and stop the old instance on this spawned deploy
                     // task (M7), then send only the fast bookkeeping to the
@@ -1380,14 +1412,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                             .await;
                         return std::ops::ControlFlow::Break(());
                     }
-                    match self.ops.finish_retire(&old_id).await {
-                        // Stopped, drained and withdrawn locally; only other
-                        // nodes' confirmations are outstanding. That can take
-                        // as long as a lost node's view lease, and starting
-                        // another generation wouldn't make it any shorter.
-                        Err(BunError::ProducerReleasePending { .. }) => {
-                            self.ops.defer_retire(&old_id).await;
-                        }
+                    match self.settle_retirement(&old_id).await {
                         Ok(()) => {}
                         Err(error) => {
                             let retention = self
@@ -1450,6 +1475,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     &new_id,
                     gate,
                     &mut started,
+                    &passed,
                     events,
                 )
                 .await
@@ -1466,6 +1492,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         }
 
         if new_failed {
+            self.drop_exited(&mut started, &deploy_config).await;
             self.abort_rollout(
                 AbortedRollout {
                     app_name,
@@ -1503,7 +1530,9 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         // for the replacements to be routed (#2748), then retires as one
         // batch, so their waits overlap (#1440).
         if !outstanding.is_empty() {
-            self.await_rolled_replacements_routed(app_name, namespace, spec, &started)
+            let routed = routable_replacements(spec, &started.healthy, &started.ports);
+            self.ops
+                .await_replacements_routed(app_name, namespace, &routed)
                 .await;
         }
         let outcomes = self
@@ -1672,7 +1701,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
     /// Start one rolling replacement under `new_id` from `spec`, wait for its
     /// health check, and publish it as a backend. Everything it reserves or
     /// learns goes into `started`, so an abort can clean it up. `Err` carries
-    /// the reason the replacement didn't come up healthy.
+    /// the reason the replacement didn't come up healthy, or that one of the
+    /// replacements that `passed` before it has exited meanwhile.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_replacement(
         &self,
@@ -1682,6 +1712,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         new_id: &InstanceId,
         gate: HealthGate,
         started: &mut Replacements,
+        passed: &[InstanceId],
         events: &mpsc::Sender<ApplyEvent>,
     ) -> Result<(), String> {
         let host_port = self
@@ -1766,7 +1797,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         // and only published as a backend below — once it answers the
         // health check the operator configured, not merely because its
         // process came up.
-        self.wait_for_deploy_health(new_id, spec, container_ip, gate)
+        self.wait_for_deploy_health(new_id, spec, container_ip, gate, passed)
             .await?;
         let _ = events
             .send(ApplyEvent::Progress {
@@ -2103,12 +2134,8 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                     {
                         break Err(format!("could not stop {id}: {error}"));
                     }
-                    match self.ops.finish_retire(&id).await {
-                        Err(BunError::ProducerReleasePending { .. }) => {
-                            self.ops.defer_retire(&id).await;
-                        }
-                        Ok(()) => {}
-                        Err(error) => break Err(format!("could not retire {id}: {error}")),
+                    if let Err(error) = self.settle_retirement(&id).await {
+                        break Err(format!("could not retire {id}: {error}"));
                     }
                 }
                 crate::meat::deploy_types::RollingStep::StartNew => {
@@ -2135,6 +2162,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                             &id,
                             gate,
                             &mut restored,
+                            &[],
                             events,
                         )
                         .await
@@ -2228,16 +2256,58 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
     /// a rollout has started, before its last old instance on this node
     /// retires (#2748). The same wait as a blue-green cut-over's, with the
     /// same patience: see [`Self::cut_over`].
-    async fn await_rolled_replacements_routed(
+    ///
+    /// Given up on, with the reason, once a replacement that `passed` its
+    /// gate has exited: no old instance goes for it (#3451).
+    async fn await_routed_while_running(
         &self,
         app_name: &str,
         namespace: &str,
-        spec: &AppSpec,
-        started: &Replacements,
+        routed: &[(InstanceId, u16)],
+        passed: &[InstanceId],
+    ) -> Result<(), String> {
+        tokio::select! {
+            biased;
+            why = watch_passed(&self.grill, passed) => return Err(why),
+            _ = self.ops.await_replacements_routed(app_name, namespace, routed) => {}
+        }
+        exited_since_ready(&self.grill, passed)
+            .await
+            .map_or(Ok(()), Err)
+    }
+
+    /// Take the replacements that have exited out of the healthy ones before
+    /// an abort that rolls back, so it discards them and brings their old
+    /// instances back first. An abort that can't bring any back keeps them:
+    /// once it's over they're supervised again and restart. That's one
+    /// without `auto_rollback`, and a cancelled one, whose restorations stop
+    /// at their first health wait.
+    async fn drop_exited(
+        &self,
+        started: &mut Replacements,
+        config: &crate::meat::deploy_types::DeployConfig,
     ) {
-        let routed = routable_replacements(spec, &started.healthy, &started.ports);
-        self.ops
-            .await_replacements_routed(app_name, namespace, &routed)
+        let cancelled = self
+            .operation
+            .as_ref()
+            .is_some_and(|operation| operation.cancellation_requested());
+        if !config.auto_rollback || cancelled {
+            return;
+        }
+        for id in started.healthy.clone() {
+            if answered_exit(&self.grill, &id).await.is_some() {
+                started.healthy.retain(|healthy| *healthy != id);
+            }
+        }
+    }
+
+    /// Tell the deploy's caller why it failed.
+    async fn report_failure(&self, events: &mpsc::Sender<ApplyEvent>, message: String) {
+        let _ = events
+            .send(ApplyEvent::Error {
+                status: None,
+                message,
+            })
             .await;
     }
 
@@ -2254,18 +2324,35 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
     /// [`super::deploy_ops::REPLACEMENT_ROUTING_PATIENCE`], until the
     /// committed catalogue this node holds names every green backend
     /// healthy; then it withdraws, drains and stops blue.
+    ///
+    /// `Err` is a green instance, one of `passed`, that exited before blue
+    /// began to go (#3451): blue hasn't been touched.
     pub(super) async fn cut_over(
         &self,
         app_name: &str,
         namespace: &str,
         replacements: &[(InstanceId, u16)],
+        passed: &[InstanceId],
         old: &[InstanceId],
         drain_timeout: std::time::Duration,
-    ) -> Vec<Result<(), BunError>> {
-        self.ops
-            .await_replacements_routed(app_name, namespace, replacements)
-            .await;
-        self.retire_old_instances(old, drain_timeout).await
+    ) -> Result<Vec<Result<(), BunError>>, String> {
+        self.await_routed_while_running(app_name, namespace, replacements, passed)
+            .await?;
+        Ok(self.retire_old_instances(old, drain_timeout).await)
+    }
+
+    /// Finish retiring a stopped instance, or leave its addresses to the agent
+    /// loop: it's drained and withdrawn locally, and only other nodes'
+    /// confirmations are outstanding. That can take as long as a lost node's
+    /// view lease, and starting another generation wouldn't shorten it.
+    async fn settle_retirement(&self, id: &InstanceId) -> Result<(), BunError> {
+        match self.ops.finish_retire(id).await {
+            Err(BunError::ProducerReleasePending { .. }) => {
+                self.ops.defer_retire(id).await;
+                Ok(())
+            }
+            outcome => outcome,
+        }
     }
 
     /// Retire a batch of old instances, each as [`Self::retire_old_instance`]
@@ -2559,7 +2646,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             // blue fleet that can.
             let gate = HealthGate::rollout(spec);
             match self
-                .wait_for_deploy_health(&new_id, spec, container_ip, gate)
+                .wait_for_deploy_health(&new_id, spec, container_ip, gate, new_ids)
                 .await
             {
                 Ok(()) => {
@@ -2590,22 +2677,26 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
         if !new_failed && self.report_cancellation(events).await {
             new_failed = true;
         }
-        // Nothing of blue has retired yet, so an abort only tears green down.
-        let aborted = |green| AbortedRollout {
+        // Before the cut-over nothing of blue has retired, so an abort only
+        // tears green down.
+        // An abort after the cut-over brings all of blue back.
+        let aborted = |started, remaining_old, retired| AbortedRollout {
             app_name,
             namespace,
             spec,
             previous,
-            started: green,
-            remaining_old: &existing,
-            retired: 0,
+            started,
+            remaining_old,
+            retired,
             replica_count,
             config: &deploy_config,
             replacing: Replacing::Serving,
             started_at,
         };
         if new_failed {
-            self.abort_rollout(aborted(&green), events).await;
+            self.drop_exited(&mut green, &deploy_config).await;
+            self.abort_rollout(aborted(&green, &existing, 0), events)
+                .await;
             return std::ops::ControlFlow::Break(());
         }
         let Replacements {
@@ -2641,22 +2732,48 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
                         message: error.to_string(),
                     })
                     .await;
-                self.abort_rollout(aborted(&green), events).await;
+                self.abort_rollout(aborted(&green, &existing, 0), events)
+                    .await;
                 return std::ops::ControlFlow::Break(());
             }
         }
         // Blue leaves the cluster's routing only once green is in it (#2714),
         // then all of blue retires at once, so its waits overlap (#1440).
         let routed = routable_replacements(spec, new_ids, new_ports);
-        let outcomes = self
+        let cut_over = self
             .cut_over(
                 app_name,
                 namespace,
                 &routed,
+                new_ids,
                 &existing,
                 deploy_config.drain_timeout,
             )
             .await;
+        // Green may also have gone while blue drained. Then blue has stopped,
+        // and starts again.
+        let exited = match &cut_over {
+            Err(why) => Some((why.clone(), 0)),
+            Ok(outcomes) if outcomes.iter().all(Result::is_ok) => {
+                let why = exited_since_ready(&self.grill, new_ids).await;
+                why.map(|why| (why, existing.len()))
+            }
+            Ok(_) => None,
+        };
+        if let Some((why, retired)) = exited {
+            self.report_failure(events, why).await;
+            for old_id in &existing[..retired] {
+                if let Err(error) = self.settle_retirement(old_id).await {
+                    self.report_failure(events, format!("could not retire {old_id}: {error}"))
+                        .await;
+                }
+            }
+            self.drop_exited(&mut green, &deploy_config).await;
+            self.abort_rollout(aborted(&green, &existing[retired..], retired), events)
+                .await;
+            return std::ops::ControlFlow::Break(());
+        }
+        let outcomes = cut_over.unwrap_or_default();
         if let Some(error) = outcomes.into_iter().find_map(Result::err) {
             {
                 let retention = self

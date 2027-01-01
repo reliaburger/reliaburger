@@ -123,11 +123,7 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
             };
             // The gate's time may be up, so a runtime that hangs here is
             // left behind rather than waited for.
-            tokio::time::timeout(EXIT_ANSWER_LIMIT, process_exit(grill, id))
-                .await
-                .ok()
-                .flatten()
-                .map_or(Err(why), exited)
+            answered_exit(grill, id).await.map_or(Err(why), exited)
         }
     }
 }
@@ -164,6 +160,49 @@ pub(super) async fn process_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option
     Some(ProcessExit {
         code: code.ok().and_then(Result::ok).flatten(),
     })
+}
+
+/// [`process_exit`], for a caller with more to do than wait: a runtime that
+/// hasn't answered in [`EXIT_ANSWER_LIMIT`] hasn't said that it exited.
+pub(super) async fn answered_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option<ProcessExit> {
+    tokio::time::timeout(EXIT_ANSWER_LIMIT, process_exit(grill, id))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Why a rollout can't go on, if one of the replacements that `passed` their
+/// gates has exited since (#3451). Nothing restarts it until its rollout is
+/// over, so it's as dead as one that exits before it's ready.
+pub(super) async fn exited_since_ready<G: Grill>(
+    grill: &G,
+    passed: &[InstanceId],
+) -> Option<String> {
+    let exits = passed
+        .iter()
+        .map(|id| async move { Some(exited_after_ready(id, answered_exit(grill, id).await?)) });
+    futures_util::future::join_all(exits)
+        .await
+        .into_iter()
+        .flatten()
+        .next()
+}
+
+/// Wait until one of the replacements that `passed` exits, and say so as
+/// [`exited_since_ready`] does. With none it waits for ever.
+pub(super) async fn watch_passed<G: Grill>(grill: &G, passed: &[InstanceId]) -> String {
+    let mut watches: futures_util::stream::FuturesUnordered<_> = passed
+        .iter()
+        .map(|id| async move { exited_after_ready(id, watch_for_exit(grill, id).await) })
+        .collect();
+    match futures_util::StreamExt::next(&mut watches).await {
+        Some(why) => why,
+        None => std::future::pending().await,
+    }
+}
+
+fn exited_after_ready(id: &InstanceId, exit: ProcessExit) -> String {
+    format!("{id} {exit} after it was ready, before its rollout finished, rolling back")
 }
 
 /// [`wait_instance_healthy`]'s probes, which know nothing of an exit.
