@@ -2656,8 +2656,7 @@ impl<G: Grill + Clone + 'static> DeployWorker<G> {
             new_failed = true;
         }
         // Before the cut-over nothing of blue has retired, so an abort only
-        // tears green down.
-        // An abort after the cut-over brings all of blue back.
+        // tears green down. After it, an abort brings all of blue back.
         let aborted = |started, remaining_old, retired| AbortedRollout {
             app_name,
             namespace,

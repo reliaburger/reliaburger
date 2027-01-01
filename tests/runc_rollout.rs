@@ -9,7 +9,7 @@ use std::path::Path;
 
 use reliaburger::bun::agent::{AgentCommand, ApplyEvent, BunAgent, InstanceStatus};
 use reliaburger::grill::runc::RuncGrill;
-use reliaburger::grill::{ImageStore, InstanceId};
+use reliaburger::grill::{Grill, ImageStore, InstanceId};
 use tokio::sync::{mpsc, oneshot};
 
 fn runtime(root: &Path) -> RuncGrill {
@@ -23,15 +23,10 @@ fn runtime(root: &Path) -> RuncGrill {
     .unwrap()
 }
 
-fn instance(root: &Path) -> InstanceId {
-    InstanceId(format!(
-        "rbtest-owned-runc-{}",
-        root.file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .trim_start_matches('.')
-    ))
+/// The namespace [`runc_residue::RuncRoot`] claims the cgroups of.
+fn namespace(root: &Path) -> String {
+    let suffix = root.file_name().unwrap().to_str().unwrap();
+    format!("cap-{}", suffix.trim_start_matches('.').to_lowercase())
 }
 
 fn install_fixture(root: &Path, id: &InstanceId) {
@@ -46,9 +41,9 @@ fn install_fixture(root: &Path, id: &InstanceId) {
 #[ignore = "requires root, runc, static /usr/bin/busybox, ip and nft; run with make test-linux"]
 async fn runc_a_replacement_that_exits_after_its_gate_rolls_back() {
     let root = runc_residue::RuncRoot::new();
-    let name = instance(root.path()).0;
+    let namespace = namespace(root.path());
     let id = |generation: &str, ordinal: u32| {
-        InstanceId(format!("default__{name}-{generation}{ordinal}"))
+        InstanceId(format!("{namespace}__web-{generation}{ordinal}"))
     };
     for generation in ["", "g1-", "g2-"] {
         for ordinal in 0..2 {
@@ -70,9 +65,9 @@ async fn runc_a_replacement_that_exits_after_its_gate_rolls_back() {
 
     let deploy = async |command: &str| {
         let config = reliaburger::config::Config::parse(&format!(
-            "[app.{name}]\nimage = '/empty-fixture'\nreplicas = 2\n\
+            "[app.web]\nnamespace = '{namespace}'\nimage = '/empty-fixture'\nreplicas = 2\n\
              command = ['/bin/busybox', 'sh', '-c', '{command}']\n\
-             [app.{name}.deploy]\ndrain_timeout = '4s'\nhealth_timeout = '20s'\n"
+             [app.web.deploy]\ndrain_timeout = '4s'\nhealth_timeout = '20s'\n"
         ))
         .unwrap();
         let (events, mut results) = mpsc::channel(64);
@@ -101,8 +96,8 @@ async fn runc_a_replacement_that_exits_after_its_gate_rolls_back() {
     let still = grill.pid(&id("", 1)).await.unwrap();
     let (response, stopped) = oneshot::channel();
     tx.send(AgentCommand::Stop {
-        app_name: name.clone(),
-        namespace: "default".into(),
+        app_name: "web".into(),
+        namespace: namespace.clone(),
         response,
     })
     .await
@@ -112,7 +107,9 @@ async fn runc_a_replacement_that_exits_after_its_gate_rolls_back() {
     task.await.unwrap();
 
     assert!(
-        errors[0].contains(&format!("{} exited with code 7", id("g1-", 0))),
+        errors
+            .first()
+            .is_some_and(|why| why.contains(&format!("{} exited with code 7", id("g1-", 0)))),
         "{errors:?}"
     );
     assert!(errors.last().unwrap().contains("rolled back"), "{errors:?}");
