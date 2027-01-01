@@ -798,16 +798,24 @@ default (`relish volumes` names the node). Copy the files you need out by
 hand, or copy the whole directory and start a throwaway app on the copy
 through a host-path `source` (the node's allowlist must name it), then remove
 the tombstone. Either way its line names the move, for
-`relish move status m4`. It isn't orphaned, so `--orphaned` and `relish wtf`
-leave it out, but you may remove it sooner. A tombstone isn't one of the
+`relish move status m4`. It isn't orphaned, so `--orphaned` leaves it out,
+and `relish wtf` says nothing while its move completed or is still
+finishing. Once the move was released or needs recovery, nothing removes the
+tombstone but you, and `relish wtf` warns with `move-tombstone-kept`, naming
+the move: keep it until the replica runs healthy. A tombstone whose move
+completed you may remove sooner. A tombstone isn't one of the
 app's volumes: the snapshot schedule and `relish snapshot create` leave it
 out, and so do the copies named `.move-orphan-` and `.move-displaced-` that
 a move sets aside. A restore from archives (`relish snapshot restore --from`)
 never writes to a tombstone either: it restores the volumes the app declares,
-and a mount path named like one of these copies can't be declared. A volume shown as `owed a moved copy`, with no disk, is one a
+and a mount path named like one of these copies can't be declared. A volume
+named like `/data.move-orphan-m4` is the other thing a move can leave: a copy
+it was bringing to this node and never switched in. It's `orphaned`, its line
+names the move, and it may be incomplete, so check it before you rely on it.
+A volume shown as `owed a moved copy`, with no disk, is one a
 move or a failover handed to the node whose copy isn't live there yet: its app
 doesn't start there until it is (see "Moving a replica" in
-[Operations](12_operations.md)). Remove one with:
+[Operations](12_operations.md)). Remove a volume with:
 
 ```sh
 relish volumes delete old /data -n prod --node node-1

@@ -1594,6 +1594,7 @@ mod tests {
                 export_holds: available(Vec::new()),
                 image_collection: available(Vec::new()),
                 orphan_volumes: available(Vec::new()),
+                move_tombstones: available(Vec::new()),
                 move_fence: available(Vec::new()),
                 archiving_nodes: available(Vec::new()),
                 certificates: available(Vec::new()),

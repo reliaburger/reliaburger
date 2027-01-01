@@ -365,7 +365,13 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "volume-orphaned",
         severities: WARNING,
-        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it",
+        meaning: "a managed volume no app claims any more (its app was deleted, dropped it from its spec, or keeps its volume on another node) holds disk on its node until `relish volumes delete` removes it. A copy a move left half-moved on its target (`<volume>.move-orphan-<id>`) is one, and its reason names the move",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "move-tombstone-kept",
+        severities: WARNING,
+        meaning: "a node holds the tombstone of a move that didn't complete: the move was `released` after it activated or is `recovery-required`, so the node keeps the old copy until someone removes it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the `relish volumes delete` command for once the replica runs healthy. A tombstone its node's drain already names (`drain-move-released`, `drain-move-unfinished`) isn't reported again",
         thresholds: &[],
     },
     FindingKind {

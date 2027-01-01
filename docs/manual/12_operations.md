@@ -1129,7 +1129,14 @@ council no longer lists it), or a released move's tombstone after a later
 move of the replica completed. `relish volumes` lists them all, as
 `tombstone`, naming the move and saying whether a cold move or a failover set
 it aside; `relish wtf` doesn't count them as orphaned volumes, and the
-snapshot schedule doesn't archive them. Every kind of
+snapshot schedule doesn't archive them. `relish wtf` warns about one whose
+move the cluster still lists as released or waiting for recovery
+(`move-tombstone-kept`), with the move, the volume and the command that
+removes it once the replica runs healthy; when the node is draining, its
+drain's warning names the tombstone and this one stays quiet. It can't tell
+about a tombstone whose move the cluster no longer lists, or one the node
+never recorded, so look at `relish volumes` before you wipe a node that was
+ever a move's source. Every kind of
 managed volume moves: a plain directory, a loop-ext4 volume or a Btrfs
 subvolume with a quota. The target gives the copy the kind a new volume of
 that size would get on it (so a loop volume moved onto a Btrfs node becomes
@@ -1155,8 +1162,10 @@ source whose volume it can't serve, or a target that can't take it, refuses
 the move and the council cancels it with the reason, while the replica keeps
 running where it was. A copy left half-moved by a move that ended oddly is
 kept as `<volume>.move-orphan-<id>`. It may be incomplete (an import can stop
-part-way), so check it before you rely on it: `relish volumes` lists it and `relish
-volumes delete` removes it once you're sure you don't need it.
+part-way), so check it before you rely on it: `relish volumes` lists it as
+`orphaned` with a line naming the move, `relish wtf` warns about it
+(`volume-orphaned`), and `relish volumes delete` removes it once you're sure
+you don't need it.
 
 The council refuses a move, and says why, for a volume app with another
 replica on the source or the target (a volume belongs to its app on each
