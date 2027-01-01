@@ -251,6 +251,7 @@ pub struct AcmeState {
 
 /// One change the leader makes to [`AcmeState`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum AcmeChange {
     /// Set the cluster's settings. With `seed`, only when there are none:
     /// that's how a node's `[ingress]` section bootstraps them without

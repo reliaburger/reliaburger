@@ -372,6 +372,7 @@ pub const ROLLBACK_TARGETS_PER_APP: usize = 10;
 /// back to, the spec whose rollout failed, if any, and the cluster-wide
 /// rollout the leader is running (#1776).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppRollouts {
     /// The last [`ROLLBACK_TARGETS_PER_APP`] distinct specs that finished
     /// rolling out healthy on every node, oldest first. The newest is the
@@ -413,6 +414,7 @@ pub const REPLICA_STEPS_KEPT: usize = 256;
 /// Who holds a [`ReplicaStep`], and so who releases it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
 pub enum StepHolder {
     /// A drain of the node the replica leaves (#656). The leader's drain
     /// planner releases it, and the council drops it when the drain ends.
@@ -430,6 +432,7 @@ pub enum StepHolder {
 /// lets one replica leave a node: a drain grants one before it stops a
 /// replica it's moving off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReplicaStep {
     /// The replica's ordinal. An app holds at most one step per ordinal.
     pub ordinal: u32,
@@ -462,6 +465,7 @@ pub const ROLLOUT_STEPS_KEPT: usize = 256;
 /// instances the whole app may run above its replica count, and how many
 /// may be down, at any moment of the rollout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RolloutBudget {
     /// Instances above the app's replica count, across every node.
     pub max_surge: u32,
@@ -497,6 +501,7 @@ pub enum RolloutOutcome {
 /// share to `fingerprint`, spending `surge` and `unavailable` of the
 /// rollout's budget until the step finishes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeStep {
     /// The node the step rolls.
     pub node: String,
@@ -524,6 +529,7 @@ impl NodeStep {
 /// One cluster-wide rollout of an app (#1776): the version it rolls to,
 /// its budget, and its steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterRollout {
     /// Counts the app's rollouts from 1.
     pub id: u64,
@@ -592,6 +598,7 @@ impl ClusterRollout {
 /// An ended rollout as the council keeps it (#3077): what it rolled to,
 /// how it ended and how many steps it took, without the steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RolloutSummary {
     /// Counts the app's rollouts from 1.
     pub id: u64,
@@ -643,6 +650,7 @@ impl RolloutSummary {
 /// One app's change to its rollout record, as the leader plans it each
 /// tick and commits it (`RaftRequest::RolloutsAdvanced`, #1776).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RolloutAdvance {
     /// The app.
     pub app_id: AppId,
@@ -936,6 +944,7 @@ impl AppRollouts {
 
 /// A rollout a node aborted, as the leader commits it (`RolloutFailed`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RolloutFailure {
     /// [`rollout_fingerprint`] of the spec that failed.
     pub fingerprint: String,

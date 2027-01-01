@@ -97,6 +97,7 @@ pub struct NodeUpgradeStatus {
 /// leader resumes exactly where the old one stopped — that is how "the
 /// leader upgrades last" works at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterUpgradeState {
     pub upgrade_id: String,
     pub target_version: BinaryVersion,
@@ -184,6 +185,7 @@ impl ClusterUpgradeState {
 
 /// One platform's build of an upgrade target: its digest and signatures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlatformBinary {
     /// `{os}-{arch}` as nodes report it on `/v1/version` (`linux-x86_64`).
     pub platform: String,
@@ -220,6 +222,7 @@ pub enum UpgradeDirection {
 
 /// Where the cluster-level rolling upgrade stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ClusterUpgradePhase {
     /// Leader is verifying the binary and distributing it via Pickle.
     Preparing,
@@ -253,6 +256,7 @@ pub enum NodeRole {
 
 /// One node's progress within the cluster upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeUpgradeRecord {
     pub node_id: String,
     /// API address for directives and version polling.
@@ -278,6 +282,7 @@ pub struct NodeUpgradeRecord {
 
 /// Transient directive failures the orchestrator is riding out for one node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectiveRetry {
     /// Attempts so far, all of which failed transiently.
     pub attempts: u32,
@@ -291,6 +296,7 @@ pub struct DirectiveRetry {
 
 /// Per-node phase within the cluster upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum NodeUpgradePhase {
     Pending,
     /// Directive accepted (2xx from /v1/upgrade/apply).

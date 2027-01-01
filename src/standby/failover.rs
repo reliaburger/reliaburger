@@ -46,6 +46,7 @@ pub const MAX_FAILOVERS_AT_ONCE: usize = 2;
 
 /// One failover: a Raft entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailoverChange {
     /// The app.
     pub app: AppId,

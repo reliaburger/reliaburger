@@ -813,6 +813,11 @@ pub struct Compatibility {
 /// snapshots and council backups (state); `RecoveryClaim` denies them too.
 /// `DesiredState::gitops_coordinator`, which nothing wrote, is gone, so a
 /// snapshot or backup that still has the key doesn't decode (state).
+/// Every type an entry or a snapshot carries, at any depth, denies unknown
+/// fields (143 more types; `src/replicated.rs` lists and checks them). The
+/// same types are strict wherever else they're decoded: in API bodies and
+/// answers that carry them (protocol) and in the node's own files that
+/// hold them (node state).
 /// Raft messages carry the same entries and snapshots between members
 /// (protocol). An older node can't decode the new entries, and a newer one
 /// can't decode the removed and renamed ones: it needs both numbers bumped.

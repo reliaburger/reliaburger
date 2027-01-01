@@ -92,6 +92,7 @@ pub const RECOVERY_GRANT_HOLD: Duration = SILENCE_BEFORE_FAILOVER;
 /// grants for [`RECOVERY_GRANT_HOLD`] (#3285). Kept in council state
 /// (`DesiredState::recovered_council`) until a leader has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveredCouncil {
     /// The recovery epoch the recovery started.
     pub recovery_epoch: u64,

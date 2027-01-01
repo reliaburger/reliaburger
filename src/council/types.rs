@@ -166,7 +166,9 @@ impl RecoveryClaim {
 /// without something the node that wrote it applied, and the replicas would
 /// differ; a node that stops is the safer failure. The attribute covers the
 /// fields written in this enum. A variant that wraps another type
-/// (`Move(Box<MoveChange>)`) is as strict as that type is.
+/// (`Move(Box<MoveChange>)`) is as strict as that type is, so every type
+/// an entry or a snapshot carries has the attribute too, and
+/// `src/replicated.rs` fails the suite when one doesn't.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub enum RaftRequest {

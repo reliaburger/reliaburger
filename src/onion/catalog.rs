@@ -31,6 +31,7 @@ pub const MAX_ENDPOINT_CONSUMERS: usize = 65_536;
 /// lookup. `node_id` is informational (which node runs it) and lets the
 /// leader rebuild the catalogue idempotently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogBackend {
     /// Original execution identity, when durable runtime evidence is available.
     #[serde(default)]
@@ -66,6 +67,7 @@ impl CatalogBackend {
 /// A service's cluster-wide entry: its VIP, declared port, and every
 /// backend across the cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogService {
     /// The service's virtual IP. Deterministic from the qualified id, but
     /// stored so the allocation the leader chose (which may have probed off
@@ -92,6 +94,7 @@ pub struct CatalogService {
 /// hash collision between two *different* services is resolved once,
 /// centrally, rather than raced per node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointCatalog {
     /// Services keyed by their qualified id.
     pub services: BTreeMap<String, CatalogService>,
@@ -226,6 +229,7 @@ impl EndpointCatalog {
 /// follows the change, not the cluster. Each changed service travels whole,
 /// so applying the changes needs nothing but the committed catalogue.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointChanges {
     /// Services added or changed, keyed by qualified id, each in full.
     pub changed: BTreeMap<String, CatalogService>,

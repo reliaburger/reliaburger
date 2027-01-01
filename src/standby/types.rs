@@ -128,6 +128,7 @@ impl fmt::Display for StandbyState {
 /// standby. The volumes' cuts are taken one after the other, not
 /// atomically together (decided question 6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StandbyCut {
     /// The snapshot's name, the same for every volume of the cut. The next
     /// incremental send is against it, so both sides keep it until a newer
@@ -158,6 +159,7 @@ pub struct StandbyCut {
 /// A volume made again in place on an app's home, which the council
 /// refused to copy over the last whole cut of the old one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewVolumeInPlace {
     /// The node whose volume was made again.
     pub node: NodeId,
@@ -171,6 +173,7 @@ pub struct NewVolumeInPlace {
 /// across a re-seed and a loss, so the copy a failover needs is never
 /// forgotten while a new standby seeds, or while none can.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WholeCut {
     /// The node that holds it.
     pub node: NodeId,
@@ -182,6 +185,7 @@ pub struct WholeCut {
 
 /// One app's standby.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StandbyRecord {
     /// The app.
     pub app: AppId,
@@ -304,6 +308,7 @@ impl StandbyRecord {
 /// [`StandbyChange::Clear`] is the leader's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "change")]
+#[serde(deny_unknown_fields)]
 pub enum StandbyChange {
     /// Give the app's standby to `node`, copied from the replica `ordinal`
     /// on `home` at ownership `epoch`. A node, home, ordinal or epoch other
@@ -580,6 +585,7 @@ pub enum StandbyApplied {
 
 /// Every app's standby.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Standbys {
     /// The last generation handed out, across the cluster.
     pub last_generation: u64,

@@ -60,6 +60,7 @@ pub struct InjectionId {
 /// needs an explicitly enabled Linux cgroup-v2 pressure controller.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type")]
+#[serde(deny_unknown_fields)]
 pub enum FaultType {
     /// Add latency to traffic towards the target service.
     Delay {
@@ -764,6 +765,7 @@ pub const AGENT_FAULT_MAX_DURATION: Duration = Duration::from_secs(15 * 60);
 /// agent's, and for an agent's, the person who minted it. Revoking an agent
 /// token clears the faults it injected, found by its name and this kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaultAuthor {
     /// `human` or `agent`.
     pub kind: crate::sesame::types::TokenKind,
@@ -788,6 +790,7 @@ impl FaultAuthor {
 ///
 /// The agent assigns an ID and converts this into a `FaultRule`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FaultRequest {
     /// What kind of fault to inject.
     pub fault_type: FaultType,

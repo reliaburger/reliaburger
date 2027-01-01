@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 /// experiment can remove a voter from service. The boot identity and increasing
 /// sequence let the target reject an activation that arrives after cleanup.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeFaultReservation {
     /// Monotonically increasing cluster allocation number.
     pub sequence: u64,
@@ -21,6 +22,7 @@ pub struct NodeFaultReservation {
 
 /// Replicated ownership; a new leader inherits the outstanding reservation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeFaultReservations {
     /// Last allocated number, retained after cleanup to prevent reuse.
     pub last_sequence: u64,

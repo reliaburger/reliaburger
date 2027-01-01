@@ -131,6 +131,7 @@ impl fmt::Display for CordonReason {
 /// cordon` and `uncordon` keep that model: a cordon says "this node takes no
 /// new work", not "until I say so".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CordonMark {
     /// Who set it: the name of the operator's token, as the audit trail
     /// prints it ([`operator_setter`]), or the run that holds the node

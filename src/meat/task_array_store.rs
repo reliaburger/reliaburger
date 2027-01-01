@@ -101,6 +101,7 @@ thread_local! {
 
 /// One submitted array: what to run, and how far it has got.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskArrayRecord {
     /// The name given at submission (`relish run --batch NAME`).
     pub name: String,
@@ -216,6 +217,7 @@ impl From<ManifestCohort> for CohortWire {
 }
 /// Durable mapping from a manifest's profile names to stable array identities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskManifest {
     pub name: String,
     pub namespace: String,
@@ -229,6 +231,7 @@ pub struct TaskManifest {
 
 /// A change to the set of task arrays. Carried by one Raft entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum TaskArrayWrite {
     /// Atomically admit a bounded heterogeneous group of ordinary singletons.
     RegisterJobs {

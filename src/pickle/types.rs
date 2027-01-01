@@ -87,6 +87,7 @@ impl fmt::Display for Digest {
 
 /// Describes a single layer or config blob in an image manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LayerDescriptor {
     /// Content-addressed digest of the blob.
     pub digest: Digest,
@@ -110,6 +111,7 @@ pub struct LayerDescriptor {
 /// This is the Raft-persisted representation. It tracks which tags
 /// point to this manifest and when it was pushed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageManifest {
     /// Content-addressed digest of the manifest itself.
     pub digest: Digest,
@@ -180,6 +182,7 @@ impl ImageManifest {
 
 /// Commit a manifest to the Raft catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestCommit {
     /// GC generation observed while verifying the publishing node's local blobs.
     /// Cluster publication refuses if collection advanced any declared holder.
@@ -194,6 +197,7 @@ pub struct ManifestCommit {
 
 /// Evidence that one storage node verified an existing image under its GC guard.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageCopyConfirmation {
     /// Exact repository whose committed metadata supplies the dependency list.
     pub repository: String,
@@ -212,6 +216,7 @@ pub struct ImageCopyConfirmation {
 
 /// Report that a node has deleted layers during GC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GcReport {
     /// The node that ran GC.
     pub node_id: u64,
@@ -224,6 +229,7 @@ pub struct GcReport {
 /// The manifest it pointed at stays in the catalogue, untagged, until
 /// [`ExpireManifest`] removes it after the retention window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteTag {
     /// Repository name.
     pub repository: String,
@@ -241,6 +247,7 @@ pub struct DeleteTag {
 /// The leader proposes it; the state machine rechecks everything at apply
 /// time, so a manifest tagged again, or pinned by an app or job, survives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpireManifest {
     /// Repository holding the manifest.
     pub repository: String,
@@ -259,6 +266,7 @@ pub struct ExpireManifest {
 /// [`DeleteTag`], it only untags: the image stays pullable by digest until
 /// [`ExpireManifest`] removes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PruneTag {
     /// Repository holding the tag.
     pub repository: String,
@@ -338,6 +346,7 @@ impl TagPins {
 
 /// One tag: the image it names and when it was last pushed (#2539).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TagRecord {
     /// The manifest digest the tag points at.
     pub digest: String,
@@ -531,6 +540,7 @@ pub struct PlatformSummary {
 
 /// The manifest catalog stored in Raft as part of DesiredState.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestCatalog {
     /// Exact lease generation owning each reserved repository, even before a manifest.
     pub repository_owners: BTreeMap<String, String>,
@@ -1299,6 +1309,7 @@ impl ManifestCatalog {
 
 /// A cryptographic signature over an image manifest digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageSignature {
     /// How the image was signed.
     pub method: SigningMethod,
@@ -1312,6 +1323,7 @@ pub struct ImageSignature {
 
 /// How an image was signed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SigningMethod {
     /// Keyless signing via workload identity OIDC token.
     /// The build job's SPIFFE identity serves as the signing credential.
@@ -1339,6 +1351,7 @@ pub enum VerificationMaterial {
 
 /// Attach a signature to an existing manifest in Raft.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AttachSignature {
     /// Digest of the manifest to sign.
     pub manifest_digest: Digest,

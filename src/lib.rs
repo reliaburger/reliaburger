@@ -37,12 +37,15 @@ mod blocking_rule;
 // The list of every wire and stored format, and its check (#3403).
 #[cfg(test)]
 mod formats;
+// Every replicated type refuses a field it doesn't know, and its check (#3403).
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzz;
 pub mod grill;
 pub mod http_client;
 pub mod ketchup;
 pub mod lettuce;
+#[cfg(test)]
+mod replicated;
 // The source rules' parser for macro arguments (#1860): tests only.
 #[cfg(test)]
 mod macro_args;

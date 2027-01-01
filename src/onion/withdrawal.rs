@@ -19,6 +19,7 @@ pub const RECOVERY_EPOCH_SHIFT: u32 = 40;
 
 /// Removed destinations and ownership of their original virtual address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceWithdrawal {
     /// Original allocation and only the backends that must be withdrawn.
     pub service: CatalogService,
@@ -48,6 +49,7 @@ pub struct EndpointWithdrawalReceipt {
 
 /// A publication's withdrawn exposures and the consumers still owing confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointWithdrawal {
     /// Qualified service identities with their original destinations.
     pub services: BTreeMap<String, ServiceWithdrawal>,
@@ -57,6 +59,7 @@ pub struct EndpointWithdrawal {
 
 /// Committed publication sequence and outstanding remote withdrawal obligations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EndpointWithdrawals {
     /// Generation of the active catalogue, starting at zero before publication.
     pub generation: u64,

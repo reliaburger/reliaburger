@@ -73,6 +73,7 @@ impl std::str::FromStr for MoveId {
 /// (`{app}-{ordinal}`). A move keeps it; the replica's service name and DNS
 /// don't change.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Replica {
     /// The app.
     pub app: AppId,
@@ -126,6 +127,7 @@ impl MoveMode {
 /// Where a restore's data comes from (#2115): an object store, and one
 /// archive for each of the app's managed volumes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreSource {
     /// The object store, as `[storage.snapshots] upload_url` names it
     /// (`file://`, `s3://`, `gs://`). The target opens it with the
@@ -158,6 +160,7 @@ pub struct RestoreSource {
 
 /// One volume of a restore, and the archive it comes back from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreArchive {
     /// The volume's mount path in the app's spec.
     pub volume: String,
@@ -287,6 +290,7 @@ impl fmt::Display for MovePhase {
 
 /// One move of one replica.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveRecord {
     /// Its id.
     pub id: MoveId,
@@ -361,6 +365,7 @@ pub struct MoveRecord {
 /// What a failover started the replica from, and how much it lost (#2114):
 /// the promise the app's `max_loss` made, kept or not, in numbers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailoverFacts {
     /// The standby's cut the target started from.
     pub cut: crate::standby::StandbyCut,
@@ -419,6 +424,7 @@ pub enum TransferStage {
 /// `relish move status` and `relish drain status` show it; the leader's
 /// decisions read its own watch and `imported_bytes`, never this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Transfer {
     /// The stage.
     pub stage: TransferStage,
@@ -616,6 +622,7 @@ pub struct MoveListing {
 /// move`, or a drain of the source node with `--move-volumes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind")]
+#[serde(deny_unknown_fields)]
 pub enum MoveCause {
     /// `relish move`, by whoever `requested_by` names.
     #[default]
@@ -651,6 +658,7 @@ pub enum VolumeTransport {
 /// One change to the cluster's moves: a Raft entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "change")]
+#[serde(deny_unknown_fields)]
 pub enum MoveChange {
     /// Start a move. The council gives it the next id.
     Request {
@@ -1060,6 +1068,7 @@ pub enum MoveRefusal {
 
 /// Every move the cluster knows of, and each replica's ownership epoch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Moves {
     /// The last id handed out.
     pub last_id: u64,

@@ -51,6 +51,7 @@ pub const DIRECTIVE_RETRY_WINDOW: Duration = Duration::from_secs(120);
 
 /// A cluster-wide OS rollout, as stored in Raft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OsRollout {
     /// Unique per run; a resume gets a new one.
     pub rollout_id: String,
@@ -87,6 +88,7 @@ pub struct OsRollouts {
 /// every reboot, so each step is written into it, in the same entry that
 /// makes the change, and `relish timeline` reads them from there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OsRolloutStep {
     /// Unix seconds.
     pub at: u64,
@@ -149,6 +151,7 @@ impl OsRolloutChange {
 
 /// Where the rollout as a whole is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum OsRolloutPhase {
     Running,
     /// Stopped for the operator: `relish os resume` or `abort`.
@@ -170,6 +173,7 @@ impl OsRolloutPhase {
 
 /// One node's part in a rollout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OsNodeRecord {
     pub node_id: String,
     /// The node's API address (`host:port`).
@@ -193,6 +197,7 @@ pub struct OsNodeRecord {
 
 /// Where one node is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum OsNodePhase {
     /// Not started.
     Pending,

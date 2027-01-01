@@ -621,6 +621,7 @@ pub(crate) const FAMILIES: &[Family] = &[
             ("src/durable.rs", 0),
             ("src/fuzz/mod.rs", 0),
             ("src/fuzz/seeds.rs", 0),
+            ("src/replicated.rs", 0),
             ("src/testkit/cases/workload_identity.rs", 0),
             ("src/testkit/lease.rs", 0),
             ("src/testkit/oci.rs", 0),
@@ -633,7 +634,7 @@ pub(crate) const FAMILIES: &[Family] = &[
 /// `cfg(any(test, feature = "ebpf"))` code ships when the feature is on, so
 /// it's counted; `blocking_rule::is_cfg_test` skips it, which is right for
 /// that rule and would hide a stored record from this one.
-fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn is_test_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let is_test_attribute = attr
             .path()

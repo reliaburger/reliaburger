@@ -2580,6 +2580,35 @@ existing call changes a format without changing the count; the release
 fixtures of [#3408](https://github.com/reliaburger/reliaburger/issues/3408)
 are for that.
 
+### Replicated types refuse unknown fields
+
+`src/replicated.rs` checks one thing the list above can't: that every type a
+Raft log entry or a snapshot carries has `#[serde(deny_unknown_fields)]`. A
+follower that skips a field it doesn't know applies less than the node that
+wrote the entry, and the replicas differ.
+
+`replicated::every_replicated_type_refuses_unknown_fields_or_says_why`
+parses `src/` with `syn`, starts at `RaftRequest` and `DesiredState`, and
+follows every field's type, by the last segment of its name, to its
+definition, and on from there. It fails when:
+
+- a struct with named fields, or an enum with a struct-like variant, is
+  reached without the attribute: add it, and a sample to `SAMPLES`. If the
+  type can't take it, add a row to `EXCEPTIONS` with the reason;
+- a name is defined more than once in `src/`: say which file the replicated
+  types mean, in `SAME_NAME`;
+- a name isn't defined in `src/` at all: add it to `FOREIGN` with where it
+  comes from;
+- a row of any of those lists is no longer needed: take it out.
+
+`every_sample_is_refused_for_its_unknown_field` then decodes one JSON sample
+per type, each with a field named `surprise`, and expects serde to refuse it
+for that field. `every_replicated_type_with_the_attribute_has_a_sample`
+compares the samples with what the walk found, so neither list goes stale.
+
+The attribute goes wherever the type goes. A replicated type that an API
+answer or a node's own file also holds is strict there too.
+
 ## Temporary files
 
 A test cleans up what it creates in `$TMPDIR`. macOS never empties that

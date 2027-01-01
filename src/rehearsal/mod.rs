@@ -350,6 +350,7 @@ impl RehearsalRecord {
 
 /// Every app's last rehearsals, newest first, as the council keeps them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rehearsals {
     /// By app (`namespace/name`, as [`AppId`] displays), newest first, at
     /// most [`REHEARSALS_KEPT_PER_APP`] each. Keyed by text so the record

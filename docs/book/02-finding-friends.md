@@ -1285,7 +1285,23 @@ pub enum RaftRequest {
 
 `DesiredState`, the type a snapshot holds, has the attribute too. A top-level field an old node doesn't know is a whole collection it would lose on restore without a word.
 
-It has limits, and they're worth knowing. It covers only the type it sits on. On an enum it checks the fields written inside struct-like variants such as `AppDelete { .. }`, but a variant that wraps another type, like `Move(Box<MoveChange>)`, is only as strict as `MoveChange` itself. It has nothing to say about variant names either: an unknown variant was always an error. And serde can't combine it with `#[serde(flatten)]`, which the council's types don't use.
+It has limits, and they're worth knowing. It covers only the type it sits on. On an enum it checks the fields written inside struct-like variants such as `AppDelete { .. }`, but a variant that wraps another type, like `Move(Box<MoveChange>)`, is only as strict as `MoveChange` itself. It has nothing to say about variant names either: an unknown variant was always an error. And serde can't combine it with `#[serde(flatten)]`, which none of these types use.
+
+That first limit is the dangerous one. Putting the attribute on `RaftRequest` and `DesiredState` looked like the job done, and it wasn't half of it. Between them the two carry about two hundred other types with named fields, defined in more than forty files all over the crate, and a field dropped four levels down makes replicas differ just as well as one dropped at the top. So the rule reaches every one of them now. Each has the attribute, or sits in a short list of exceptions with its reason. Today the list has two rows, and neither type is ever a JSON object.
+
+A rule like that lasts until the next person adds a field of a new type. How would they know? We don't ask them to remember. A test reads the source.
+
+### A test that reads the source
+
+`src/replicated.rs` uses `syn`, the library Rust's derive macros use to parse Rust. Give it the text of a file and it hands back a tree: this file has a struct called `DrainRecord`, with these attributes and these fields, and the type of this field is `Option<Vec<ForcedStop>>`. Python has the same idea in its `ast` module, and Go in `go/ast`. Nothing is compiled and nothing runs. It's reading, with structure.
+
+The test parses every file under `src/` and notes each struct, enum and type alias outside test code. Then it walks. It starts at `RaftRequest` and `DesiredState`, looks at the type of each field, and takes every name in it: `Option<Vec<ForcedStop>>` gives `Option`, `Vec` and `ForcedStop`. A name the crate defines gets the same treatment, and so on down, until there's nothing new. A struct with named fields, or an enum with a struct-like variant, must carry the attribute or be a listed exception. A tuple struct such as `NodeId(String)` has no field names in its JSON, so nothing is asked of it, but the walk still goes through it to whatever it wraps.
+
+Names are matched by their last segment, so `crate::meat::types::AppId` and a plain `AppId` are the same thing to the walk. That's crude, and we made it fail loudly wherever it could be wrong. Two types called `Outcome`? The test stops and asks which one the council means, in a small table. A name the crate doesn't define at all, like openraft's `LogId`? It has to be in another table, which says where it comes from. Nothing is skipped quietly. And each table complains about a row it no longer needs, so the tables shrink as the code does.
+
+Reading the source proves the attribute is written. It doesn't prove it works. So the same file holds one JSON sample per type, each with a field called `surprise`, and a second test decodes every one and expects serde to refuse it *for that field*. The two lists are compared. Add the attribute without a sample, or take it off a type that has one, and a test fails.
+
+There's a price, and we should say it. Many of these types aren't only the council's. An `AppId` or a `MoveRecord` also travels in API answers and sits in files on a node's disk, and the attribute goes wherever the type goes. A strict reader of an API answer is a client that breaks when the server learns a new field, which is the opposite of what you want from a client. For now the replicated log wins that argument, because a diverged replica is worse than a refused answer. The way out is to give answers their own types.
 
 Would an old follower ever see such an entry? Today, no. Every Raft message carries the sender's format numbers, and a node refuses a peer whose numbers differ ([chapter 14](14-changing-the-tyres.md)). But 1.0 has to let a cluster upgrade one node at a time, so that check will one day admit a range of versions ([#3403](https://github.com/reliaburger/reliaburger/issues/3403)). When it does, this is the lock behind it.
 

@@ -32,6 +32,7 @@ use crate::sesame::types::TokenKind;
 
 /// Every proposal the council keeps, and the counter that numbers them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Proposals {
     /// Proposals by id: pending ones, applied ones inside the undo window,
     /// and up to [`MAX_TERMINAL_KEPT`] compacted records.

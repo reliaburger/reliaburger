@@ -73,6 +73,7 @@ pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 /// One drain, as the council holds it: who started it, when, how long it
 /// may take, and whether it may stop what can't move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrainRecord {
     /// Who started it: the name of the operator's token
     /// ([`crate::cluster::cordon::operator_setter`]), or `OS rollout <id>`.
@@ -118,6 +119,7 @@ impl DrainOptions {
 /// principal can be any text, an OIDC `sub` included (the review of #3106).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum DrainOwner {
     /// `relish drain`.
     Operator,
@@ -139,6 +141,7 @@ impl DrainRecord {
 
 /// A replica a forced drain stopped rather than moved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForcedStop {
     /// The app.
     pub app: AppId,
