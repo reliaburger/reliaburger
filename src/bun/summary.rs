@@ -2070,6 +2070,7 @@ mod tests {
     fn member(name: &str, state: &str) -> crate::bun::agent::NodeStatus {
         crate::bun::agent::NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: name.to_string(),
             address: "127.0.0.1:9000".to_string(),
             api_address: None,
@@ -2138,6 +2139,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),

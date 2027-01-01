@@ -711,6 +711,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: vec![node.to_string()],
             managed_volumes: volumes.iter().map(ToString::to_string).collect(),

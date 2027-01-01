@@ -451,6 +451,9 @@ pub fn render(inspection: &Inspection) -> String {
                         "  Waiting:   for {home}, which holds its volume and is out of the cluster"
                     );
                 }
+                if let Some(home) = &app.volume_home_unheard {
+                    let _ = writeln!(out, "  Waiting:   for {}", home.describe());
+                }
                 if let Some(standby) = &app.standby {
                     let _ = writeln!(out, "  Standby:   {}", standby.describe());
                     // Review of #3292: say when the leader wouldn't fail
@@ -682,6 +685,7 @@ mod tests {
     fn member(node_id: &str, state: &str, is_leader: bool) -> NodeStatus {
         NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: node_id.to_string(),
             address: "127.0.0.1:7946".to_string(),
             api_address: None,
@@ -711,6 +715,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -1176,6 +1181,7 @@ mod tests {
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
                 volume_home_away: Some("node-2".to_string()),
+                volume_home_unheard: None,
                 ..desired(1, &[("node-2", 1)])
             }]),
             nodes: vec![NodeReport {
@@ -1188,6 +1194,35 @@ mod tests {
         assert!(
             output.contains(
                 "  Waiting:   for node-2, which holds its volume and is out of the cluster\n"
+            ),
+            "{output}"
+        );
+    }
+
+    /// #3454: one waiting to hear its home's labels says that.
+    #[test]
+    fn a_volume_app_waiting_for_its_homes_labels_says_so() {
+        let inspection = Inspection {
+            name: "hello".to_string(),
+            unreachable: BTreeMap::new(),
+            resilience: None,
+            desired: Ok(vec![DesiredAppEvidence {
+                volume_home_unheard: Some(crate::bun::diagnostics::UnheardVolumeHome {
+                    node: "node-2".to_string(),
+                    for_secs: 4,
+                }),
+                ..desired(1, &[])
+            }]),
+            nodes: vec![NodeReport {
+                node: "node-1".to_string(),
+                answer: NodeAnswer::Answered(Vec::new()),
+            }],
+        };
+        let output = render(&inspection);
+        assert!(
+            output.contains(
+                "  Waiting:   for node-2, which holds its volume, to say which labels it has \
+                 (4 s so far)\n"
             ),
             "{output}"
         );

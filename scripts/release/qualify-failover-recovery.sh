@@ -52,7 +52,7 @@
 # Usage:
 #   qualify-failover-recovery.sh --record FILE [--base-url URL [--qualified-digest SHA]]
 #                                [--relish PATH] [--development-binaries DIR]
-#                                [--evidence DIR] [--only NAME[,NAME...]] [--keep]
+#                                [--evidence DIR] [--only NAME[:COUNT][,NAME[:COUNT]...]] [--keep]
 #                                [-- SETUP-ARGUMENT...]
 #
 #   --base-url URL              a candidate: fetch candidate.json (checked against
@@ -63,15 +63,20 @@
 #                               `relish setup --development-binaries` takes them
 #   --record FILE               the Markdown record (never overwritten)
 #   --evidence DIR              transcripts (default: a new directory under TMPDIR)
-#   --only NAMES                run only these scenarios, in the catalogue's order
+#   --only NAMES                run only these scenarios, in the catalogue's order;
+#                               NAME:COUNT runs one COUNT times
 #   --keep                      keep the cluster at the end
 #
-# About 55 minutes for all fourteen. Exits 0 when every scenario passed, 1 when
+# Every scenario checks that the app's ledger continues the one it had before
+# the fault, so an app that came back on a new, empty volume fails.
+# leader-lost-waiting runs three times: what it caught was a race (#3454).
+#
+# About 75 minutes for all fourteen, sixteen runs. Exits 0 when every scenario passed, 1 when
 # one failed and 2 on a usage error.
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --record FILE [--base-url URL [--qualified-digest SHA]] [--relish PATH] [--development-binaries DIR] [--evidence DIR] [--only NAME[,NAME...]] [--keep] [-- SETUP-ARGUMENT...]" >&2
+    echo "usage: $0 --record FILE [--base-url URL [--qualified-digest SHA]] [--relish PATH] [--development-binaries DIR] [--evidence DIR] [--only NAME[:COUNT][,NAME[:COUNT]...]] [--keep] [-- SETUP-ARGUMENT...]" >&2
     exit 2
 }
 refuse() {
@@ -106,19 +111,31 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n $record ]] || usage
-catalogue=$(helper scenarios)
-scenarios=()
-if [[ -n $only ]]; then
-    IFS=, read -r -a wanted <<<"$only"
-    for name in "${wanted[@]}"; do
-        grep -qx -- "$name" <<<"$catalogue" || refuse "unknown scenario $name; the profile has: ${catalogue//$'\n'/ }"
+# The scenarios to run, in the catalogue's order, each as often as ONLY says
+# (once without a count), or as the catalogue says when ONLY is empty.
+choose_scenarios() { # ONLY
+    local catalogue entry name count times wanted=()
+    catalogue=$(helper scenarios)
+    scenarios=()
+    IFS=, read -r -a wanted <<<"$1"
+    for entry in ${wanted[@]+"${wanted[@]}"}; do
+        grep -qx -- "${entry%%:*}" <<<"$catalogue" ||
+            refuse "unknown scenario ${entry%%:*}; the profile has: ${catalogue//$'\n'/ }"
+        [[ $entry != *:* || ${entry#*:} =~ ^[1-9][0-9]?$ ]] || refuse "$entry: the count is a number from 1 to 99"
     done
     while read -r name; do
-        [[ ",$only," != *",$name,"* ]] || scenarios+=("$name")
+        times=0
+        [[ -n $1 ]] || times=$(helper times "$name")
+        for entry in ${wanted[@]+"${wanted[@]}"}; do
+            [[ ${entry%%:*} == "$name" ]] || continue
+            times=1
+            [[ $entry != *:* ]] || times=${entry#*:}
+        done
+        for ((count = 0; count < times; count++)); do scenarios+=("$name"); done
     done <<<"$catalogue"
-else
-    while read -r name; do scenarios+=("$name"); done <<<"$catalogue"
-fi
+}
+scenarios=()
+choose_scenarios "$only"
 [[ ! -e $record ]] || refuse "$record already exists; records are never overwritten"
 [[ -d $(dirname "$record") ]] || refuse "no directory $(dirname "$record") for the record"
 case $(uname -s) in
@@ -452,7 +469,7 @@ finish() {
         echo
         echo "## What each scenario proves"
         echo
-        for name in "${scenarios[@]}"; do
+        printf '%s\n' "${scenarios[@]}" | uniq | while read -r name; do
             printf -- '- **%s**: %s\n' "$name" "$(helper proves "$name")"
         done
     } >"$record"
@@ -583,6 +600,10 @@ set_window() { # LOSS, in minutes, as "3m"
 begin_scenario() {
     local index
     s_name=$1
+    # The name of this run's files: the scenario's, with a number from the
+    # second run of it on.
+    s_run=$1
+    [[ ${2:-1} -eq 1 ]] || s_run=$1-$2
     s_error=
     s_t=$(now)
     s_since_ms=$(( (s_t - 5) * 1000 ))
@@ -598,12 +619,13 @@ begin_scenario() {
     s_move=null
     s_boots='{}'
     s_pre='{}'
+    s_ledger_before=
     s_withheld=null
     s_watchers=()
     : >"$evidence/.takeovers"
     s_home='' s_standby='' s_bystander='' s_leader=''
     avoid=0
-    say "scenario $s_name"
+    say "scenario $s_run"
     if ! set_window "$(helper window "$s_name")"; then
         s_error="couldn't give $app the window $(helper window "$s_name"): $(tail -n 1 "$evidence/apply.txt")"
         return 1
@@ -631,9 +653,11 @@ begin_scenario() {
     read_pre
     say "  home $s_home, standby $s_standby, bystander $s_bystander, leader ${s_leader:-unknown}"
 }
-read_pre() { # the ledger's last line before the fault
-    local tail
-    tail=$(ledger_tail "$(index_of "$s_home")" || true)
+read_pre() { # the home's ledger before the fault: its summary, and its last line
+    local tail home_index
+    home_index=$(index_of "$s_home")
+    s_ledger_before=$(live_summary "$home_index" || true)
+    tail=$(ledger_tail "$home_index" || true)
     s_pre=$(python3 -c 'import json, sys; p = sys.argv[1].split(); print(json.dumps({"seq": int(p[0]), "t": int(p[1])} if len(p) == 2 else {}))' "$tail")
 }
 fault() { # KIND NODE-NAME: note the fault, now
@@ -700,19 +724,27 @@ finish_failover() { # [RESTORE-COMMAND...]
         "$s_boots" "$s_home" "$(boot_of "$home_index")")
     wait_rejoined 480 "$back_from" || say "  $s_home isn't the standby 480 s after it came back"
 }
-# What each node's Bun said about failovers during the scenario, so that a slow
-# takeover can be explained afterwards (#3440).
+# What each node's Bun said about failovers, the council and its recovery, and
+# the scheduler's and gossip's own lines, during the scenario, so that a slow
+# takeover (#3440) or a wrong placement (#3454) can be explained afterwards. Bun
+# logs no line for an election, so each node's own view of the council at the
+# end (its role, the term and the leader) goes with them; "takeovers" in
+# scenarios.jsonl times the change.
 save_failover_log() {
-    local index lines log="$evidence/$s_name-failover.log"
+    local index lines log="$evidence/$s_run-failover.log"
     : >"$log"
     for index in 1 2 3; do
         if [[ ${down[index]} == 1 ]]; then
             echo "${vm[index]}: off, its log wasn't read" >>"$log"
         elif lines=$(gsh "$index" "journalctl -u reliaburger.service --no-pager -q -o short-iso-precise \
-            --since @$((s_t - 5)) | grep 'failover: ' || true" 2>/dev/null); then
+            --since @$((s_t - 5)) | grep -E '\]: (failover|council|council reconciler|recovery|raft|cluster|scheduler|orchestrator|mustard): ' \
+            || true" 2>/dev/null); then
             [[ -z $lines ]] || sed "s/^/${vm[index]}: /" <<<"$lines" >>"$log"
         else
             echo "${vm[index]}: its log couldn't be read" >>"$log"
+        fi
+        if [[ ${down[index]} == 0 ]] && council_of "$index"; then
+            printf '%s: council now: %s\n' "${vm[index]}" "$(tr -d '\n' <"$evidence/.council-$index.json")" >>"$log"
         fi
     done
 }
@@ -740,7 +772,7 @@ record_scenario() {
     failovers=$(failovers_since "$s_since_ms")
     [[ $s_move != null ]] || s_move=$(failover_since "$s_since_ms")
     S_NAME=$s_name S_T=$s_t S_HOME=$s_home S_STANDBY=$s_standby S_BYSTANDER=$s_bystander S_LEADER=$s_leader \
-        S_CUT_AT=$s_cut_at S_PRE=$s_pre S_KIND=$s_fault_kind S_NODE=$s_fault_node S_AT=$s_fault_at S_PHASE=$s_phase \
+        S_CUT_AT=$s_cut_at S_PRE=$s_pre S_LEDGER_BEFORE=$s_ledger_before S_KIND=$s_fault_kind S_NODE=$s_fault_node S_AT=$s_fault_at S_PHASE=$s_phase \
         S_IN_FLIGHT=$s_in_flight S_RESUMED_AT=$s_resumed_at S_SERVING_AFTER=$s_serving_after \
         S_REJOINED_AFTER=$s_rejoined_after S_SERVING_END=$serving_end S_BOOTS=$s_boots S_MOVE=$s_move \
         S_FAILOVERS=$failovers S_LEDGER=$ledger_text S_COPIES=$copies S_STANDBY_COPIES=$standby_copies S_ERROR=$s_error \
@@ -760,6 +792,7 @@ record = dict(scenario=e["S_NAME"], t=int(e["S_T"]), home=e["S_HOME"], standby=e
               serving_after=j("S_SERVING_AFTER"), rejoined_after=j("S_REJOINED_AFTER"),
               serving_end=e["S_SERVING_END"].split(), boots=j("S_BOOTS", {}), move=j("S_MOVE"),
               failovers=int(e["S_FAILOVERS"] or 0), ledger=e["S_LEDGER"], copies=j("S_COPIES", {}),
+              ledger_before=e["S_LEDGER_BEFORE"],
               standby_copies=j("S_STANDBY_COPIES", {}), withheld=j("S_WITHHELD"),
               takeovers=[json.loads(line) for line in e["S_TAKEOVERS"].splitlines()])
 if e["S_ERROR"]:
@@ -773,7 +806,7 @@ PY
 import json, sys
 v = json.loads(sys.argv[1])
 print(v["verdict"]); print(v["detail"] or v["notes"] or "every check held")' "$verdict" >"$evidence/.verdict"
-    row "$s_name" "$(sed -n 1p "$evidence/.verdict")" "$(summarise_scenario) $(sed -n 2p "$evidence/.verdict")"
+    row "$s_run" "$(sed -n 1p "$evidence/.verdict")" "$(summarise_scenario) $(sed -n 2p "$evidence/.verdict")"
 }
 summarise_scenario() {
     local phase=
@@ -883,13 +916,13 @@ scenario_leader_lost_waiting() {
     # minutes it waits, and the lease and its margin again to spare.
     deadline=$(($(now) + 220))
     while [[ $(now) -lt $deadline && $(failover_since "$s_since_ms") == null ]]; do sleep 5; done
-    rel --output json wtf >"$evidence/$s_name-wtf.json" 2>/dev/null || true
-    rel inspect "$app" >"$evidence/$s_name-inspect.txt" 2>/dev/null || true
+    rel --output json wtf >"$evidence/$s_run-wtf.json" 2>/dev/null || true
+    rel inspect "$app" >"$evidence/$s_run-inspect.txt" 2>/dev/null || true
     s_withheld=$(python3 -c '
 import json, sys
 print(json.dumps(dict(watched_until=int(sys.argv[1]), wtf=json.loads(sys.argv[2]),
                       inspect="".join(line for line in open(sys.argv[3]) if "Failover:" in line))))' \
-        "$(now)" "$(helper withheld "$evidence/$s_name-wtf.json")" "$evidence/$s_name-inspect.txt")
+        "$(now)" "$(helper withheld "$evidence/$s_run-wtf.json")" "$evidence/$s_run-inspect.txt")
     power_on "$home_index" || s_error="relish local start $home_index failed"
     wait_serving_elsewhere 300 none || s_error="$app wasn't serving 300 s after its home came back"
     s_boots=$(python3 -c 'import json, sys; b = json.loads(sys.argv[1]); b[sys.argv[2] + "+"] = sys.argv[3]; print(json.dumps(b))' \
@@ -995,7 +1028,7 @@ scenario_zombie_partitioned() {
     s_cut_at=$(now)
     wait_serving_elsewhere 360 || s_error="$app wasn't serving elsewhere 360 s after the cut"
     # What the zombie wrote, while it's still cut off: its live copy.
-    copies_json "$home_index" >"$evidence/$s_name-zombie-copies.json" 2>/dev/null || true
+    copies_json "$home_index" >"$evidence/$s_run-zombie-copies.json" 2>/dev/null || true
     finish_failover partition "$home_index" off
 }
 scenario_zombie_hung_bun() {
@@ -1009,7 +1042,7 @@ scenario_zombie_hung_bun() {
     bun_signal "$home_index" STOP || s_error="couldn't freeze $s_home's Bun"
     s_cut_at=$(now)
     wait_serving_elsewhere 360 || s_error="$app wasn't serving elsewhere 360 s after the cut"
-    copies_json "$home_index" >"$evidence/$s_name-zombie-copies.json" 2>/dev/null || true
+    copies_json "$home_index" >"$evidence/$s_run-zombie-copies.json" 2>/dev/null || true
     heal_hung() { bun_signal "$home_index" CONT && partition "$home_index" off; }
     finish_failover heal_hung
 }
@@ -1056,8 +1089,8 @@ scenario_late_grant() {
     leader_index=$(index_of "$leader_name")
     fault freeze "$s_home"
     avoid=$home_index
-    outcome=$(freeze_in_flight "$home_index" "${address[leader_index]}" 2>"$evidence/$s_name-freeze.err" || true)
-    echo "$outcome" >"$evidence/$s_name-freeze.txt"
+    outcome=$(freeze_in_flight "$home_index" "${address[leader_index]}" 2>"$evidence/$s_run-freeze.err" || true)
+    echo "$outcome" >"$evidence/$s_run-freeze.txt"
     s_cut_at=$(now)
     s_fault_at=$s_cut_at
     case $outcome in
@@ -1065,7 +1098,7 @@ scenario_late_grant() {
         *) s_in_flight=false ;;
     esac
     move=$(wait_failover_record 360) || s_error="no failover record 360 s after Bun froze"
-    copies_json "$home_index" >"$evidence/$s_name-zombie-copies.json" 2>/dev/null || true
+    copies_json "$home_index" >"$evidence/$s_run-zombie-copies.json" 2>/dev/null || true
     # Back in touch the instant the failover is committed, before it can
     # have heard the new placement: the answer waiting in its socket lands
     # first.
@@ -1076,8 +1109,12 @@ scenario_late_grant() {
     finish_failover true
 }
 
+previous=
 for name in "${scenarios[@]}"; do
-    if begin_scenario "$name"; then
+    [[ $name == "$previous" ]] || nth=0
+    nth=$((nth + 1))
+    previous=$name
+    if begin_scenario "$name" "$nth"; then
         "scenario_${name//-/_}" || true
     fi
     record_scenario

@@ -184,6 +184,7 @@ pub async fn collect_with_latency(
         Ok(_) => {
             let status = NodeStatus {
                 unreachable_since_unix_ms: None,
+                labels_unheard: false,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -204,6 +205,7 @@ pub async fn collect_with_latency(
         Err(_error) => {
             let status = NodeStatus {
                 unreachable_since_unix_ms: None,
+                labels_unheard: false,
                 node_id: local_node_id,
                 address: client.base_url().to_string(),
                 api_address: None,
@@ -1105,6 +1107,7 @@ fn collect_replicas(
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
                 volume_home_away: desired.volume_home_away.clone(),
+                volume_home_unheard: desired.volume_home_unheard.clone(),
                 volume_held_on: desired.volume_held_on.clone(),
                 unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
@@ -2011,6 +2014,7 @@ mod tests {
     fn node(address: &str) -> NodeStatus {
         NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: "node-1".to_string(),
             address: address.to_string(),
             api_address: None,
@@ -2084,6 +2088,7 @@ mod tests {
                 volume_held_on: Vec::new(),
                 blocked: None,
                 volume_home_away: None,
+                volume_home_unheard: None,
                 unschedulable: None,
                 volume_homes: Vec::new(),
                 managed_volumes: Vec::new(),
@@ -2315,6 +2320,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let member = |node_id: &str, is_leader: bool| NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: node_id.into(),
             address: address.to_string(),
             api_address: Some(address),
@@ -2629,6 +2635,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: vec!["node-1".into()],
             managed_volumes: vec!["/data".into()],
@@ -2772,6 +2779,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -3202,6 +3210,7 @@ mod tests {
                     get(move || async move {
                         Json(vec![NodeStatus {
                             unreachable_since_unix_ms: None,
+                            labels_unheard: false,
                             node_id: "node-a".into(),
                             address: address.to_string(),
                             api_address: Some(address),

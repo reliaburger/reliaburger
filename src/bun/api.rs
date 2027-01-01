@@ -308,8 +308,8 @@ pub struct RosterMember {
     pub state: crate::mustard::state::NodeState,
     /// The member's SWIM incarnation.
     pub incarnation: u64,
-    /// The member's placement labels.
-    pub labels: std::collections::BTreeMap<String, String>,
+    /// The member's placement labels, or that it hasn't said yet.
+    pub labels: crate::meat::NodeLabels,
 }
 
 /// A remembered member and when gossip last called it alive or suspect.
@@ -324,6 +324,9 @@ struct KnownMember {
     /// left); `None` while it's alive. What ran on it is unknown since
     /// then (#2826).
     unreachable_since: Option<std::time::Instant>,
+    /// When this node first listed it without having heard its labels;
+    /// `None` once it has (#3454).
+    labels_unheard_since: Option<std::time::Instant>,
 }
 
 impl KnownMembers {
@@ -380,11 +383,17 @@ impl KnownMembers {
                         .unwrap_or(now),
                 )
             };
+            let labels_unheard_since = member.labels.heard().is_none().then(|| {
+                before
+                    .and_then(|known| known.labels_unheard_since)
+                    .unwrap_or(now)
+            });
             next.push(KnownMember {
                 member: member.clone(),
                 last_heard,
                 joined,
                 unreachable_since,
+                labels_unheard_since,
             });
         }
         for known in &previous {
@@ -480,6 +489,27 @@ impl KnownMembers {
             .collect()
     }
 
+    /// Members that aren't down and haven't said which labels they have, each
+    /// with how many seconds ago this node first listed it so (#3454).
+    pub async fn labels_unheard_secs(
+        &self,
+        now: std::time::Instant,
+    ) -> std::collections::HashMap<crate::meat::NodeId, u64> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .filter(|known| !known.member.state.is_down())
+            .filter_map(|known| {
+                let since = known.labels_unheard_since?;
+                Some((
+                    known.member.info.node_id.clone(),
+                    now.saturating_duration_since(since).as_secs(),
+                ))
+            })
+            .collect()
+    }
+
     /// Every remembered member, live or down, with its API endpoint and what
     /// gossip last said about it.
     pub async fn members(&self) -> Vec<(NodeMembershipInfo, crate::mustard::state::NodeState)> {
@@ -489,6 +519,12 @@ impl KnownMembers {
             .iter()
             .map(|known| (known.member.info.clone(), known.member.state))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn roster(&self) -> Vec<RosterMember> {
+        let table = self.0.read().await;
+        table.iter().map(|known| known.member.clone()).collect()
     }
 
     /// Remembered members that are down: dead to gossip, or reaped by it.

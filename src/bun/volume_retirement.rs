@@ -281,6 +281,7 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_away: None,
+            volume_home_unheard: None,
             unschedulable: None,
             volume_homes: homes.iter().map(ToString::to_string).collect(),
             managed_volumes: volumes.iter().map(ToString::to_string).collect(),

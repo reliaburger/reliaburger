@@ -308,6 +308,17 @@ pub fn render_nodes(rows: &[NodeRow]) -> String {
             );
         }
     }
+    let unheard: Vec<&NodeRow> = rows.iter().filter(|r| r.status.labels_unheard).collect();
+    if !unheard.is_empty() {
+        out.push('\n');
+        for row in unheard {
+            let _ = writeln!(
+                out,
+                "{} hasn't said yet which labels it has, so no app that requires one starts there",
+                row.status.node_id
+            );
+        }
+    }
     out
 }
 
@@ -348,6 +359,7 @@ mod tests {
     fn member(name: &str, state: &str, leader: bool) -> NodeStatus {
         NodeStatus {
             unreachable_since_unix_ms: None,
+            labels_unheard: false,
             node_id: name.to_string(),
             address: format!("10.0.0.{}:7946", name.trim_start_matches("node-")),
             api_address: None,
@@ -457,6 +469,32 @@ mod tests {
         let order: Vec<&str> = rows.iter().map(|r| r.status.node_id.as_str()).collect();
         assert_eq!(order, ["node-2", "node-3", "node-4", "node-1"]);
         insta::assert_snapshot!(render_nodes(&rows));
+    }
+
+    /// #3454: a node that hasn't said which labels it has isn't shown as one
+    /// without any, in the table or to a script.
+    #[test]
+    fn a_node_whose_labels_are_unheard_says_so() {
+        let mut silent = member("node-2", "alive", false);
+        silent.labels_unheard = true;
+        let members = vec![member("node-1", "alive", true), silent];
+        let rows = node_rows(members, &[], &[], None);
+        let table = render_nodes(&rows);
+        assert!(
+            table.contains("node-2 hasn't said yet which labels it has"),
+            "{table}"
+        );
+        assert!(!table.contains("node-1 hasn't said"), "{table}");
+        let value = serde_json::to_value(&rows).unwrap();
+        let of = |name: &str| {
+            let rows = value.as_array().unwrap();
+            rows.iter()
+                .find(|row| row["node_id"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(of("node-2")["labels_unheard"], true);
+        assert!(of("node-1").get("labels_unheard").is_none());
     }
 
     #[test]
