@@ -935,6 +935,11 @@ pub struct NodeCapacity {
     /// Every reason it's cordoned for, with who set each. Empty
     /// when it isn't cordoned.
     pub cordoned_by: Vec<crate::cluster::cordon::NodeCordon>,
+    /// How long ago the leader received this node's state report, in
+    /// milliseconds, by the leader's clock (#3373). `None` from a leader
+    /// that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_age_ms: Option<u64>,
 }
 
 impl NodeCapacity {
@@ -1993,6 +1998,7 @@ mod tests {
             gpu_total,
             cordoned: false,
             cordoned_by: Vec::new(),
+            report_age_ms: None,
         };
         let section = CapacitySection::from_nodes(&[node("node-1", 2, 4), node("node-2", 0, 4)]);
         assert_eq!(section.nodes_reporting, 2);
@@ -2154,6 +2160,7 @@ mod tests {
             gpu_total: 2,
             cordoned: false,
             cordoned_by: Vec::new(),
+            report_age_ms: Some(2_500),
         }
     }
 

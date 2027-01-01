@@ -722,6 +722,11 @@ pub struct Compatibility {
 /// `failover`), left out when unset, in `GET /v1/volumes`. The release's
 /// bumps cover both.
 ///
+/// How old a node's report is (#3373): `NodeCapacity` gains
+/// `report_age_ms`, defaulted and left out when absent, in `GET
+/// /v1/cluster/capacity`. An older reader ignores it and a newer one reads
+/// an older leader's answer without it, so it needs no bump.
+///
 /// Sealed volume archives (#2115): archive manifest schema 2 and the
 /// sealed archive envelope live in the object store, not in the wire or
 /// state formats, and carry their own versions (`MANIFEST_SCHEMA` and

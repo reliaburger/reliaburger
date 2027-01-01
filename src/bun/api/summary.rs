@@ -622,6 +622,10 @@ pub(super) fn capacity_from_reports(
             gpu_total: usage.gpu_total,
             cordoned: !cordoned_by.is_empty(),
             cordoned_by,
+            report_age_ms: reports
+                .received_at
+                .get(&node)
+                .and_then(|received| u64::try_from(received.elapsed().as_millis()).ok()),
         });
     }
     capacity

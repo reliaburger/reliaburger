@@ -72,6 +72,9 @@ pub struct AggregatedState {
     pub leadership_epoch: Option<u64>,
     /// Local monotonic receive deadlines; never serialized or sender-provided.
     pub receive_deadlines: HashMap<NodeId, Instant>,
+    /// When this aggregator received each report in `reports`, by its own
+    /// monotonic clock (#3373).
+    pub received_at: HashMap<NodeId, Instant>,
     /// Latest report from each worker node.
     pub reports: HashMap<NodeId, StateReport>,
     /// Nodes whose last report was *received* longer ago than
@@ -602,6 +605,12 @@ impl<T: ReportingTransport> ReportAggregator<T> {
             .collect();
 
         AggregatedState {
+            received_at: self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.epoch == epoch)
+                .map(|(node, entry)| (node.clone(), entry.received_at))
+                .collect(),
             leadership_epoch: self.epoch_rx.as_ref().map(|_| epoch),
             receive_deadlines: self
                 .entries
@@ -1534,6 +1543,34 @@ mod tests {
     /// #702: the leader counts a stale node's grace from when it went
     /// stale: its last report plus the stale timeout, or for a member this
     /// epoch never heard from, when the epoch started listening.
+    #[tokio::test(start_paused = true)]
+    async fn the_state_says_when_each_report_arrived() {
+        let net = InMemoryReportingNetwork::new();
+        let (mut aggregator, _view) = ReportAggregator::new(
+            net.register(addr(3)).await,
+            test_config(),
+            CancellationToken::new(),
+            None,
+            None,
+            None,
+        );
+        aggregator.insert_local_report(report("first"));
+        let first = Instant::now();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        aggregator.insert_local_report(report("second"));
+        let second = Instant::now();
+
+        let received = aggregator.build_aggregated_state().received_at;
+
+        assert_eq!(
+            received,
+            HashMap::from([
+                (NodeId::new("first"), first),
+                (NodeId::new("second"), second),
+            ])
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_stale_node_says_when_it_went_stale() {
         let net = InMemoryReportingNetwork::new();

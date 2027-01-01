@@ -421,6 +421,7 @@ mod tests {
             gpu_total: 0,
             cordoned: !cordoned_by.is_empty(),
             cordoned_by,
+            report_age_ms: None,
         }
     }
 
