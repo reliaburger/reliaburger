@@ -25,7 +25,7 @@ Not released yet: this is what the train carries.
 
 ### Changed
 
-- Nothing yet.
+- The `reliaburger` skill and the MCP server's instructions and tool descriptions are shorter, so an agent spends fewer tokens on every turn: about 90 fewer of 900 in Claude Code's default setup, 270 fewer of 4,100 in a client that sends every tool's definition, and 940 fewer of 5,900 there once it has loaded the skill. No tool was removed or renamed. The skill names the `relish agent` commands, and `relish agent --help` says what each does ([#3380](https://github.com/reliaburger/reliaburger/issues/3380)).
 
 ### Fixed
 

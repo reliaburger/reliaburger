@@ -5085,7 +5085,7 @@ rest:
 | `relish agent guide` | The chapter embedded in the binary, split into its `## ` sections |
 | `docs/website/llms.txt` | The chapter's summary and brief, then a link to every manual chapter, pinned to the release tag |
 | `docs/website/agents.md`, `agents.html` | The whole chapter, as Markdown and as a page in the site's shell |
-| `plugins/reliaburger/skills/reliaburger/SKILL.md` | The summary (as the description), the brief and the command table |
+| `plugins/reliaburger/skills/reliaburger/SKILL.md` | A short description, the brief and the names of the commands |
 | `plugins/reliaburger/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | The summary and the version |
 | `plugins/reliaburger/.mcp.json` | `relish mcp`, from the same constant `relish agent setup` registers |
 | `docs/website/.well-known/agent-skills/` | A copy of the skill and an index with its digest (#1582, below) |
@@ -5196,8 +5196,7 @@ command lands. There's an insta snapshot of each generated file and of the
 `relish agent guide` envelope. Other tests check that generation is
 deterministic, that regenerating from its own output changes nothing, that a
 missing or doubled marker is an error, that an edited chapter makes every
-file quoting it stale, and that a skill description over the format's 1,024
-characters is refused. Three read the embedded chapter. One checks that the
+file quoting it stale, and that the skill names every command. Three read the embedded chapter. One checks that the
 guide's 80 KiB default returns every section, untrimmed and with no `next`
 asking for more. One fails when the chapter outgrows that budget, with a
 message saying to split the chapter or raise `GUIDE_MAX_BYTES` deliberately.
@@ -7603,7 +7602,8 @@ Gemini CLI, can still give the second.
 Per run is the wrong unit for cost, too. Reliaburger runs carry the plugin's
 skill and the MCP tool list in every turn's context, so an Opus run cost
 more on Reliaburger than on Kubernetes in the pilot even where it ran fewer
-commands. That's the design, since each platform is compared with its own
+commands. (The skill's share is only its description; see "What a client
+really sends".) That's the design, since each platform is compared with its own
 tooling, and only Reliaburger has a skill to load. But a cheap run that's
 wrong isn't cheap: you pay again for the retry. So the result and the
 records give the cost per correct answer beside the cost per run, which is
@@ -8998,6 +8998,92 @@ down to 16,100, roughly 4,800 tokens to 4,000, with `spec` in
 `schema`'s place. The ceiling test is back at 10 KiB, so the bytes we saved can't
 quietly come back. The whole `tools/list` is bigger than the list a model
 reads, 94,605 bytes, because its output schemas stayed, for the reason above.
+
+### What a client really sends
+
+"The skill and the tool list ride along in every turn" is what we wrote
+above, and what the issue for the next trim said too (#3380). Before cutting
+anything we checked, and most of it was wrong.
+
+We had 323 recorded Reliaburger sessions from the benchmark, the last of
+them on 0.3.6. Each one says how many tokens went in on every turn, but not
+what they were. So we ran the real `claude` against a stand-in for the
+Messages API: a Python HTTP server on loopback that answers every request
+with a canned reply and keeps the request. It costs nothing, and it shows the
+exact JSON a model would have read. Three things came out:
+
+- **The skill's body isn't there.** Claude Code puts a skill's name and
+  description in front of the model, and the body only once the model calls
+  the `Skill` tool. In the 323 sessions no model ever did. The description
+  goes out on every turn of every session, including the ones about something
+  else entirely.
+- **The tool list often isn't there either.** By default Claude Code
+  [defers MCP tools](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search):
+  the model sees sixteen names and the server's instructions, and fetches a
+  definition with `ToolSearch` when it wants one. The gym restricts a session
+  to two built-in tools with `--tools`, which leaves `ToolSearch` out, so the
+  gym pays for the whole list. Other MCP clients may too.
+- **Output schemas are never there.** Each tool goes to the model as a
+  `name`, a `description` and an `input_schema`. The 90 KB of output schemas
+  cost a client some parsing, and a model nothing.
+
+The sessions also gave us a better rate than "bytes divided by four".
+Between two benchmark rounds (9 and 13 December) the tool list and the
+client stayed the same, while our instructions and description grew by 513
+bytes. Every session's first turn grew by 165 tokens more than its
+Kubernetes twin's, the same for Haiku and Sonnet. That's 3.1 bytes a token.
+An earlier pair of rounds, where the tool list shrank by 1,845 bytes, gives
+about the same for JSON, after allowing for what else had changed. So the
+bytes below are exact and the tokens are an estimate:
+
+| On every turn | Before | After |
+|---|---|---|
+| Claude Code's default: names, instructions, description | 2,815 B, ~900 tokens | 2,522 B, ~810 |
+| Every tool's definition sent, as in the gym | 12,924 B, ~4,140 | 12,072 B, ~3,860 |
+| The same, once the skill is loaded | 18,456 B, ~5,910 | 15,511 B, ~4,960 |
+
+An average turn in that last round was 17,000 to 22,000 tokens, depending on
+the model. So this is a trim of 1 or 2%, not the reason a run costs what it does.
+
+What went, then, was what the model could read somewhere else for free:
+
+- **The skill's table of commands,** 2 KB. `relish agent --help` prints the
+  same one-line descriptions, and `relish agent guide` the full table. The
+  skill names every command and says where to look.
+- **Half the skill's description.** It carried the chapter's whole summary,
+  down to "prints one line of JSON". A model deciding whether to load the
+  skill needs to know when to, what Reliaburger is and where to start.
+- **Twelve argument descriptions that repeated the argument's name.** `report`
+  takes `what_happened`, described as "What happened".
+
+The descriptions come from clap's help text, which a person reading
+`--help` still wants. So the command line keeps them, and the tool list leaves
+out the ones a constant names:
+
+```rust
+pub const SELF_EXPLANATORY: &[(&str, &str)] = &[
+    ("source grep", "ignore_case"),
+    ("logs", "namespace"),
+    // ...
+];
+```
+
+`&[(&str, &str)]` is a slice of pairs of string slices. In a `const` the
+compiler lays it out in the binary's read-only data, so there's no list to
+build at start-up and nothing to free. A test takes every argument that has no
+description in the real tool list and compares that set with this one, in
+both directions: an entry for an argument that's gone fails, and so does a new
+argument someone forgot to describe.
+
+We left alone the tools themselves. `source_tree` was never called in 323
+sessions and `report` never in the 205 that offered it, where agents ran
+`relish agent report` in the shell instead. That's evidence about thirteen
+scenarios on one version, not about everyone's clusters, and a removed tool
+breaks whoever did use it. The safety rules stayed too, word for word: two
+tests now hold the sentences about `untrusted` text, about asking a person
+before a step that changes something, and about never posting alone. A
+ceiling test pushes the text to shrink, so something has to say which
+sentences may not.
 
 ### Small models that don't stop
 
