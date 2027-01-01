@@ -1308,6 +1308,29 @@ let api_token = mint(&crate::sesame::types::WorkloadJwtClaims {
 
 One Rust detail in the minting: the two tokens exist only when the cluster has an OIDC key, so the code builds an `Option<(String, String)>` and splits it with `Option::unzip` into the `Option<String>` pair the result struct wants. Without OIDC both are `None`, and both files are written empty, as `token` always was.
 
+### Four reads that answered everyone
+
+We'd fixed `/v1/status`, the dashboard and the fault list, each time with the same closure, and each time we said the lesson was "a route that names no app needs a filter". Then a review before 0.4.3 listed the `AnyToken` routes whose handlers took no `AuthContext`, or took one and only checked the role. Four status reads were on it. A workload's own JWT is a read-only context scoped to its app (`workload_context`), so "any token" here included every container in the cluster.
+
+The rule we settled on has two halves. Filter where a sibling filters, and leave out what can't be filtered. And do both on the node that authenticated the caller, never on a view fetched with the node's own service token: the peer that answers a service token can't know who asked.
+
+**Moves.** `GET /v1/moves` took no caller at all. `scope_moves` keeps the records whose app `authorize_scoped` allows, and that's nearly the whole fix:
+
+```rust
+moves.retain(|record| {
+    let app = &record.replica.app;
+    crate::sesame::auth::authorize_scoped(auth, &app.name, &app.namespace).is_ok()
+});
+for record in &mut moves {
+    if record.mode == crate::moves::MoveMode::Restore {
+        record.restore = None;
+        record.reason = None;
+    }
+}
+```
+
+`for record in &mut moves` borrows each element mutably in turn, so the loop edits the vector in place; in Go you'd index (`moves[i].Restore = nil`), because ranging gives you copies. The second half is the part that needed a decision per field. What does a sibling show a scoped caller about its own app? `GET /v1/status` shows the nodes its instances run on and `GET /v1/fault` shows who injected a fault, so a move's nodes, its volumes' mount paths and `requested_by` stay. A restore's source is different: the object store's URL and the archive keys describe the cluster's backup store, which holds every tenant's archives. `restore` is an `Option`, so we set it to `None` and the record's type doesn't change. Its `reason` goes too, because it's free text a node wrote and can quote the store. The record still says `mode: restore`.
+
 ### Don't hash under a lock
 
 The last gap is a performance-and-availability one, and it's a nice illustration of how a lock in the wrong place turns a slow function into a denial of service.

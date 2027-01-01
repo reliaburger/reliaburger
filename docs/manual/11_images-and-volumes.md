@@ -1022,7 +1022,9 @@ archive the same way, and takes `--archive` too.
 the target opens it with the credentials in the target's environment, as the
 snapshot schedule does. A `file://` store must be at the same path on both.
 The store URL takes no user, password, query or fragment (no presigned URLs):
-it's kept in the move's record, which any token can read.
+it's kept in the move's record, which any unscoped token can read (a
+scoped token sees its own apps' moves, without the store or the archive
+keys).
 
 A restore is refused while the app runs on a node gossip can see: stop it
 first, so nothing writes to the copy being replaced. "Dead" to gossip only

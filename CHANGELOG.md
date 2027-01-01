@@ -44,6 +44,8 @@ Not released yet: this is what the train carries.
 - `relish logs-export` to an `s3://` or `gs://` destination (`POST /v1/logs/export`) now needs an unscoped Admin token, as copying a node's logs already did: an Admin token scoped to some apps or namespaces is refused, because the node ships every tenant's logs ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
 - A node fault (`relish fault node-kill`, `node-drain`, `node-pressure`, and a council partition) now needs an unscoped Admin token: an Admin token scoped to some apps or namespaces is refused, because the fault reaches every app the node runs. Workload faults are as they were ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
 
+- `relish move status` (`GET /v1/moves`) shows a token scoped to some apps or namespaces the moves of its own apps only. Of a restore it shows that it is one, its nodes, its volumes and its phase, and leaves out the object store, the archive keys and the recorded reason. An unscoped token reads every move whole, as before ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
+
 ### Known issues
 
 - Nothing yet.

@@ -252,6 +252,14 @@ declarations. A
 namespace's app serves (see `networking`), and it clears faults by naming a
 service and a namespace in its scope.
 
+A scoped token's reads are narrowed the same way. Routes that name an app
+refuse it outside its scope, and the listings that name none show its own
+share:
+
+- `relish move status` lists the moves of its own apps. A restore shows as
+  one, with its nodes, volumes and phase; the object store, the archive keys
+  and the recorded reason are for unscoped tokens.
+
 `create` prints the plaintext token once, on stdout, and the cluster keeps
 only a hash, so `TOKEN="$(relish token create ...)"` captures it. Its expiry
 goes to stderr. `revoke` refuses to remove the only admin token, and the

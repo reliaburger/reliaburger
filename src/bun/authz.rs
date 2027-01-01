@@ -312,7 +312,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     // The resilience assessment (#631): a read, but it names every app and
     // node, so the handler refuses a namespace-scoped token.
     route(Get, "/v1/resilience", AnyToken),
-    // Cold moves (#657): anyone may see them; asking for or cancelling one
+    // Cold moves (#657): anyone may see them, a scoped token its own
+    // apps' only, without a restore's store and archive keys (the handler
+    // filters); asking for or cancelling one
     // moves a workload between nodes, an operator's call. Reports are a
     // node's own, under its service identity.
     route(Get, "/v1/moves", AnyToken),

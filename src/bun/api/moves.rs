@@ -738,8 +738,12 @@ pub(super) async fn restore_request_handler(
 }
 
 /// `GET /v1/moves` — every move in flight and the last ones that ended,
-/// newest first.
-pub(super) async fn moves_handler(State(state): State<ApiState>) -> Response {
+/// newest first. A caller scoped to some apps or namespaces reads the moves
+/// of the apps in its scope ([`scope_moves`]).
+pub(super) async fn moves_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+) -> Response {
     let Some(council) = &state.council else {
         return Json(MoveListing { moves: Vec::new() }).into_response();
     };
@@ -747,7 +751,40 @@ pub(super) async fn moves_handler(State(state): State<ApiState>) -> Response {
         .read_desired(|desired| desired.moves.records.values().cloned().collect())
         .await;
     moves.reverse();
-    Json(MoveListing { moves }).into_response()
+    Json(MoveListing {
+        moves: scope_moves(moves, auth.as_deref()),
+    })
+    .into_response()
+}
+
+/// Trim `moves` to what `auth` may see.
+///
+/// An unscoped caller, the bootstrap window and the service principal see
+/// every record whole. A scoped caller sees the moves of the apps its scope
+/// allows, with what `GET /v1/status` and `GET /v1/fault` show it about its
+/// own apps: the nodes, the volumes' mount paths and who asked. A restore's
+/// source is left out: the object store and the archive keys are the
+/// cluster's backup store, and the home an operator stated is off is a fact
+/// about a node. So is a restore's `reason`, free text that can quote
+/// either. The record still says `mode: restore`.
+fn scope_moves(
+    mut moves: Vec<MoveRecord>,
+    auth: Option<&crate::sesame::auth::AuthContext>,
+) -> Vec<MoveRecord> {
+    if crate::sesame::auth::require_unscoped(auth).is_ok() {
+        return moves;
+    }
+    moves.retain(|record| {
+        let app = &record.replica.app;
+        crate::sesame::auth::authorize_scoped(auth, &app.name, &app.namespace).is_ok()
+    });
+    for record in &mut moves {
+        if record.mode == crate::moves::MoveMode::Restore {
+            record.restore = None;
+            record.reason = None;
+        }
+    }
+    moves
 }
 
 /// `POST /v1/moves/{id}/cancel` — cancel a move before activation (admin
