@@ -21,6 +21,8 @@ Not released yet: this is what the train carries.
 - Check your images' labels before you upgrade. A node now refuses an image whose config names an architecture the node can't run, even if the binary inside would have run or an emulator would have run it. The usual case is an amd64 binary cross-compiled on an Apple silicon Mac and packed `FROM scratch` with a plain `docker build`, which labels the image `arm64`. Rebuild it with `docker buildx build --platform linux/amd64` ([#3376](https://github.com/reliaburger/reliaburger/issues/3376)).
 - `[app.x.standby] max_loss` must be at least `3m` (it was `1m`): `relish apply`, a GitOps sync and `relish cluster import` refuse a shorter one and say why. Raise it in your config before you carry it over; an app at `5m` or more needs no change ([#3385](https://github.com/reliaburger/reliaburger/issues/3385)).
 
+- **Breaking:** Bun refuses to start with more `[node] labels` than gossip can carry. Count each node's before you upgrade: at most 16 labels, each name and each value at most 64 bytes, and all of them together at most 512 bytes. A node over a limit doesn't start after the upgrade until its config is edited. The error names the file and the limit, as in `invalid config in /etc/reliaburger/node.toml: node.labels in "node config": the node has 17 labels, and may have at most 16`. Until now the other nodes never heard the labels past the limit, and nothing said so: on 0.4.2, a node listed with fewer labels by `relish nodes -o json`, asked of another node, than its `/etc/reliaburger/node.toml` has is over one ([#3454](https://github.com/reliaburger/reliaburger/issues/3454)).
+
 ### Added
 
 - Nothing yet.
@@ -40,6 +42,8 @@ Not released yet: this is what the train carries.
 
 ### Fixed
 
+- **Data loss:** an app with a managed volume and `placement.required` labels could start on another node with a new, empty volume after its own node came back. A node's labels arrive a moment after the node itself, and the leader read "not heard yet" as "no labels", so it gave up the app's home. It's a rare race: we saw it once, after a node had been off for over five minutes and the leader's Bun had restarted. It affects 0.1.3 to 0.4.2. An app without `placement.required` can't hit it. The app now keeps its node until the node says which labels it has, and one that has to wait for that says so in `relish apps`, `relish inspect` and `relish wtf`. If it happened to you, the old data is still on the old node, listed by `relish volumes --orphaned`: don't delete it and don't decommission that node, and follow [getting a volume left on another node back](docs/manual/11_images-and-volumes.md#getting-back-a-volume-left-on-another-node) ([#3454](https://github.com/reliaburger/reliaburger/issues/3454)).
+- In the same gap, an ordinary replica, a daemon set's copy or a standby on such a node was given up as well, and restarted or seeded again elsewhere. They stay. `relish nodes` says when a node's labels haven't been heard, instead of showing none ([#3454](https://github.com/reliaburger/reliaburger/issues/3454)).
 - A new leader no longer advises a failover by hand while it waits for the standby node's first capability report: it says it's waiting, and fails over by itself ([#3363](https://github.com/reliaburger/reliaburger/issues/3363)).
 - `standby_stale` on a former home ends within one evaluation after a failover, instead of firing on for minutes ([#3364](https://github.com/reliaburger/reliaburger/issues/3364)).
 - `relish exec -t` starts the command at your terminal's size, instead of on a 0×0 terminal ([#3334](https://github.com/reliaburger/reliaburger/issues/3334)).
@@ -55,7 +59,7 @@ Not released yet: this is what the train carries.
 
 ### Known issues
 
-- Nothing yet.
+- Taking a label out of a node's own `[node] labels` still releases the home of a volume app that requires it: the app starts on another matching node with a new, empty volume, and the old one stays on the node. Move the app to another node that has the label first, then change the label ([#3457](https://github.com/reliaburger/reliaburger/issues/3457)).
 
 ## [0.4.2] - 2026-12-31
 

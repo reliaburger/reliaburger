@@ -4234,6 +4234,30 @@ the copies it appears in, and fails if any two runs overlap in time. By the
 last scenario each node holds six copies, the history of every failover so
 far, and on the Linux run after the fix none overlapped: 12 of 12 again.
 
+### The check that passed an empty volume
+
+On 1 January 2027, `leader-lost-waiting` passed, and it shouldn't have. In
+that scenario nothing may fail over: the app waits for its home and goes back
+to it. The record said the app was serving and its ledger had no gaps. Both
+were true. But the app was serving on the *other* labelled node, and its
+ledger began at line 1, because its volume was new. The 113 lines written
+before the fault were still on the old home, and no check looked for them.
+[Chapter 2](02-finding-friends.md) has the bug (#3454). This is about the
+check.
+
+"It serves, and its ledger is whole" describes an app that kept its data. It
+also describes one that lost everything and started again. So each scenario now
+reads the home's ledger before the fault too, and compares. The serving ledger
+must start with the same run at the same first line, and it may go back only
+as far as the cut the failover's own record names. Without a failover it may
+not go back at all, and the app must be on the home it had.
+
+The run that fooled us is now a fixture: its first six scenarios, as recorded,
+in `fixtures/failover-recovery-empty-volume.jsonl`. The test judges the sixth
+a failure and the four before it a pass, so the new rule isn't just stricter
+about everything. Since the bug was a race, a full run does this scenario three
+times.
+
 ## Pulling the plug for real
 
 Twelve scenarios in VMs prove a lot, but a VM never had its power lead

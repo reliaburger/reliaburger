@@ -647,9 +647,30 @@ the node with `relish decommission-node <node> --workloads-stopped --reason
 <why>`, which writes its volumes off, or changing the app's
 `placement.required` labels so that node no longer matches. Either way the app
 starts elsewhere on a new, empty volume (restore a snapshot into it if you have
-one). A bigger `cpu` or `memory` request doesn't move it, even when its node is
-now short of room. A host-path volume is never chowned: make it readable (or writable) by
-the container's mapped user yourself.
+one). Taking a required label out of the node's own `[node] labels` and
+restarting its Bun counts as the second: the node no longer matches, so the app
+leaves its data behind
+([#3457](https://github.com/reliaburger/reliaburger/issues/3457)).
+
+In both cases, move the app first ([moving a
+replica](12_operations.md#moving-a-replica-to-another-node)) to a node that
+matches before and after the change, and only then change the label or
+`placement.required`. The other order doesn't work. The
+scheduler starts the app on a matching node, empty, within a second or so, and
+a move there is then refused: `default/db-0 is already on node-2`. The data is
+still on the old node ([getting it
+back](#getting-back-a-volume-left-on-another-node)).
+
+A node that comes back is listed before it has said which labels it has. For
+those few seconds an app that requires a label waits for it too, and
+`relish inspect` says `Waiting: for node-2, which holds its volume, to say
+which labels it has (3 s so far)`. `relish wtf` reports `volume-home-unheard`,
+a warning that turns critical after a minute, because by then the node's own
+gossip (UDP, port 9443) isn't reaching the leader.
+
+A bigger `cpu` or `memory` request doesn't move it, even when its node is
+now short of room. A host-path volume is never chowned: make it readable (or
+writable) by the container's mapped user yourself.
 
 Every volume, managed or host path, is mounted `nosuid,nodev`: a set-uid
 binary in it gains nothing, and a device node in it can't be opened (see
@@ -684,6 +705,30 @@ fails the deploy, rather than run it unbounded; leave `size` out there. The
 size is fixed when the volume is created: a deploy that changes it on an
 existing volume is refused, with a message naming the volume, because
 resizing isn't supported yet.
+
+### Getting back a volume left on another node
+
+An app that started on a new, empty volume has lost nothing yet: its old volume
+is still on the node it came from, and only `relish volumes delete` removes it.
+Until you have the data back, don't delete that volume and don't decommission
+that node. To start the app on it again, steer the app to that node with a
+label no other node has:
+
+1. Stop the app: `relish stop db`. What it wrote to the new volume stays on the
+   new node; copy it out first if you need it.
+2. Find the old volume: `relish volumes --orphaned` lists it, with its node.
+3. On that node, add a label of its own to `[node] labels` in
+   `/etc/reliaburger/node.toml`, such as `holds = "db"`, and restart Bun:
+   `sudo systemctl restart reliaburger`.
+4. Add `"holds=db"` to the app's `placement.required` and apply it. It starts on
+   that node, on the volume that's already there.
+5. Check the data. Then take `"holds=db"` out of the app's config again and
+   apply it: the app stays where it is. Only after that take the label off the
+   node and restart its Bun. An app with a `[standby]` has none until this
+   step, since no other node has the label.
+
+Once you're sure, `relish volumes delete db /data --node NEW-NODE` removes the
+other volume.
 
 ### Removing a volume
 
