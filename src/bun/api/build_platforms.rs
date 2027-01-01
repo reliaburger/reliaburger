@@ -6,7 +6,7 @@
 //! declared dead, could be either architecture. The build then covers both,
 //! because an image no current node was asked about is one it might not run.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,24 +68,55 @@ pub(crate) async fn platforms_for(
     known: Option<&KnownMembers>,
     spec: &BuildSpec,
 ) -> PlatformChoice {
-    if !spec.platform.is_empty() {
-        return PlatformChoice {
-            platforms: spec.platform.clone(),
-            source: PlatformSource::Config,
-            reason: "named in the config".to_string(),
-        };
+    if let Some(choice) = named_in(spec) {
+        return choice;
     }
-    choose(&node_architectures(state, known).await)
+    choose(&ask_nodes(state, known).await.architectures)
 }
 
-/// Every node an image built now could be placed on, cordoned ones
+/// The platforms `spec` names, if it names any.
+fn named_in(spec: &BuildSpec) -> Option<PlatformChoice> {
+    (!spec.platform.is_empty()).then(|| PlatformChoice {
+        platforms: spec.platform.clone(),
+        source: PlatformSource::Config,
+        reason: "named in the config".to_string(),
+    })
+}
+
+/// What the cluster's nodes said when a build asked them.
+pub(crate) struct NodeAnswers {
+    architectures: BTreeMap<String, NodeArchitecture>,
+    /// Whether each node that said so has Buildah.
+    buildah: HashMap<String, bool>,
+}
+
+impl NodeAnswers {
+    /// Whether `node` said it has Buildah.
+    pub(crate) fn can_build(&self, node: &str) -> bool {
+        self.buildah.get(node) == Some(&true)
+    }
+
+    /// The nodes that didn't say whether they have Buildah.
+    pub(crate) fn unheard(&self) -> Vec<&str> {
+        self.architectures
+            .keys()
+            .filter(|name| !self.buildah.contains_key(*name))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The platforms for `spec`: the ones it names, or the cluster's own.
+    pub(crate) fn platforms_for(&self, spec: &BuildSpec) -> PlatformChoice {
+        named_in(spec).unwrap_or_else(|| choose(&self.architectures))
+    }
+}
+
+/// Ask every node an image built now could be placed on, cordoned ones
 /// included. A node missing from the live members still counts while the
 /// roster remembers it or it holds a council seat, unless it was retired.
-async fn node_architectures(
-    state: &ApiState,
-    known: Option<&KnownMembers>,
-) -> BTreeMap<String, NodeArchitecture> {
+pub(crate) async fn ask_nodes(state: &ApiState, known: Option<&KnownMembers>) -> NodeAnswers {
     let mut nodes = BTreeMap::new();
+    let mut buildah = HashMap::new();
     let mut retired = HashSet::new();
     if let Some(council) = &state.council {
         // Copied out in one statement: never hold a watch borrow.
@@ -122,6 +153,9 @@ async fn node_architectures(
             CollectedNodeCapability::Evidence {
                 node_id, report, ..
             } => {
+                if let Some(has_buildah) = report.buildah {
+                    buildah.insert(node_id.clone(), has_buildah);
+                }
                 let architecture = report.runtime.architecture;
                 nodes.insert(node_id, NodeArchitecture::Reported(architecture));
             }
@@ -131,7 +165,11 @@ async fn node_architectures(
         }
     }
     nodes.retain(|name, _| !retired.contains(name));
-    nodes
+    buildah.retain(|name, _| !retired.contains(name));
+    NodeAnswers {
+        architectures: nodes,
+        buildah,
+    }
 }
 
 /// The nodes the operator has retired. A node with no council seat knows
@@ -225,7 +263,7 @@ fn counted(count: usize, architecture: &str) -> String {
 }
 
 /// Names for a sentence: `a`, `a and b`, `a, b, c and 4 more`.
-fn listed(names: &[&str]) -> String {
+pub(crate) fn listed(names: &[&str]) -> String {
     let shown = names.len().min(MAX_NAMED_NODES);
     let rest = names.len() - shown;
     if rest > 0 {

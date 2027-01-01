@@ -831,6 +831,9 @@ pub struct Compatibility {
 /// `StandbyEvidence`, in `GET /v1/diagnostics/apps`, gains the optional
 /// `home_silent_secs`, `whole_copy` and `no_failover`, and its
 /// `copy_age_secs` stops when the app's node was last heard from (#3452).
+/// `ClusterCapabilities`, which nodes ask each other for, gains an optional
+/// `buildah` (#3442). A reader without it ignores it, and a node that doesn't
+/// send it counts as one that didn't say.
 ///
 /// Bumping either number makes the checked-in gossip and Raft fuzz seeds
 /// stale: run `make fuzz-corpus-seed` in the same change (#1941). Keep the

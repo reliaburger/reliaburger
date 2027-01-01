@@ -36,14 +36,13 @@ use task_harness::TestTasks;
 /// paths can be exercised as the system principal.
 const TEST_SERVICE_TOKEN: &str = "rbrg_test_service_token";
 
-/// Optional pieces for the harness: a council, a membership table, a
-/// builder-capability view and the local registry port.
+/// Optional pieces for the harness: a council, a membership table and the
+/// local registry port.
 #[derive(Default)]
 struct HarnessOptions {
     council: Option<Arc<CouncilNode>>,
     node_name: Option<String>,
     membership: Option<Vec<NodeMembershipInfo>>,
-    builder_nodes: Vec<String>,
     registry_port: u16,
     pickle_catalog: Option<Arc<RwLock<reliaburger::pickle::types::ManifestCatalog>>>,
     require_signatures: bool,
@@ -88,29 +87,9 @@ impl Harness {
             drop(volumes);
         });
 
-        // The capability view peers report through the state pipeline.
-        let aggregated = {
-            let mut state = reliaburger::reporting::aggregator::AggregatedState::default();
-            for name in &options.builder_nodes {
-                let node = reliaburger::meat::NodeId(name.clone());
-                state.reports.insert(
-                    node.clone(),
-                    reliaburger::reporting::types::StateReport {
-                        node_id: node,
-                        timestamp: std::time::SystemTime::UNIX_EPOCH,
-                        running_apps: vec![],
-                        cached_specs: vec![],
-                        rollouts: Vec::new(),
-                        resource_usage: Default::default(),
-                        event_log: vec![],
-                        has_buildah: true,
-                        job_reservations: Default::default(),
-                        capacity_refusals: Vec::new(),
-                    },
-                );
-            }
-            state
-        };
+        // No state reports, as on every node but the leader: nothing here
+        // may depend on which node takes a build (#3442).
+        let aggregated = reliaburger::reporting::aggregator::AggregatedState::default();
         // A dropped sender is fine: `borrow()` keeps serving the last value.
         let (_aggregated_tx, aggregated_rx) = watch::channel(aggregated);
 
@@ -448,11 +427,27 @@ async fn upload_trivial_context(registry_port: u16) -> String {
     digest
 }
 
+/// The `/v1/capabilities` of a node that says `architecture`, and whether it
+/// has Buildah.
+fn capabilities_route(name: &str, architecture: &str, buildah: bool) -> axum::Router {
+    use reliaburger::bun::capabilities::{ClusterCapabilities, WiredSubsystems};
+    let statics = node_capabilities(name, architecture);
+    let answer = move || async move {
+        let mut report = ClusterCapabilities::derive(&statics, &WiredSubsystems::default());
+        report.buildah = Some(buildah);
+        axum::Json(report)
+    };
+    axum::Router::new().route("/v1/capabilities", axum::routing::get(answer))
+}
+
 /// A mock builder node: accepts `/v1/build/run` (or refuses it) and
 /// serves a canned status for the remote build id.
-async fn start_mock_builder(refuse_runs: bool) -> (std::net::SocketAddr, CancellationToken) {
+async fn start_mock_builder(
+    name: &str,
+    refuse_runs: bool,
+) -> (std::net::SocketAddr, CancellationToken) {
     use axum::routing::{get, post};
-    let app = axum::Router::new()
+    let app = capabilities_route(name, "x86_64", true)
         .route(
             "/v1/build/run",
             post(move || async move {
@@ -774,8 +769,8 @@ async fn builder_failure_retries_on_another_builder() {
     let (registry_port, _catalog, registry_shutdown, _dir) = start_registry().await;
     let digest = upload_trivial_context(registry_port).await;
 
-    let (bad_addr, bad_shutdown) = start_mock_builder(true).await;
-    let (good_addr, good_shutdown) = start_mock_builder(false).await;
+    let (bad_addr, bad_shutdown) = start_mock_builder("bad-builder", true).await;
+    let (good_addr, good_shutdown) = start_mock_builder("good-builder", false).await;
 
     let harness = Harness::start(HarnessOptions {
         node_name: Some("entry".to_string()),
@@ -793,7 +788,6 @@ async fn builder_failure_retries_on_another_builder() {
                 jobs: None,
             },
         ]),
-        builder_nodes: vec!["bad-builder".to_string(), "good-builder".to_string()],
         registry_port,
         ..Default::default()
     })
@@ -833,37 +827,25 @@ async fn builder_failure_retries_on_another_builder() {
 /// The `platform` list each build a [`mock_peer`] was handed named.
 type BuiltPlatforms = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
-/// A peer with Buildah that reports `architecture` and records what each
-/// build it is handed targets.
+/// A peer that reports `architecture`, and whether it has Buildah, and
+/// records what each build it is handed targets.
 async fn mock_peer(
     name: &str,
     architecture: &str,
+    buildah: bool,
     built: &BuiltPlatforms,
 ) -> (NodeMembershipInfo, CancellationToken) {
-    use axum::routing::{get, post};
-    use reliaburger::bun::capabilities::{ClusterCapabilities, WiredSubsystems};
-    let statics = node_capabilities(name, architecture);
     let built = Arc::clone(built);
-    let app = axum::Router::new()
-        .route(
-            "/v1/capabilities",
-            get(move || async move {
-                axum::Json(ClusterCapabilities::derive(
-                    &statics,
-                    &WiredSubsystems::default(),
-                ))
-            }),
-        )
-        .route(
-            "/v1/build/run",
-            post(move |body: axum::Json<serde_json::Value>| async move {
-                built.lock().unwrap().push(body["spec"]["platform"].clone());
-                (
-                    axum::http::StatusCode::ACCEPTED,
-                    axum::Json(serde_json::json!({ "build_id": 7 })),
-                )
-            }),
-        );
+    let app = capabilities_route(name, architecture, buildah).route(
+        "/v1/build/run",
+        axum::routing::post(move |body: axum::Json<serde_json::Value>| async move {
+            built.lock().unwrap().push(body["spec"]["platform"].clone());
+            (
+                axum::http::StatusCode::ACCEPTED,
+                axum::Json(serde_json::json!({ "build_id": 7 })),
+            )
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let shutdown = CancellationToken::new();
@@ -884,6 +866,12 @@ fn member(name: &str, address: std::net::SocketAddr) -> NodeMembershipInfo {
         api_advertised: true,
         jobs: None,
     }
+}
+
+/// An address nothing listens on: bound and dropped.
+fn unused_address() -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
 }
 
 /// Submit a build to a cluster of one node per architecture in
@@ -908,23 +896,18 @@ async fn submit_to_cluster_of(
     let mut membership = Vec::new();
     let mut shutdowns = vec![registry_shutdown];
     for (index, architecture) in peers.iter().enumerate() {
-        let (peer, shutdown) =
-            mock_peer(&format!("node-{}", index + 2), architecture, &built).await;
+        let name = format!("node-{}", index + 2);
+        let (peer, shutdown) = mock_peer(&name, architecture, index == 0, &built).await;
         membership.push(peer);
         shutdowns.push(shutdown);
     }
-    // Bound and dropped, so nothing listens there.
-    let refused = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
+    let refused = unused_address();
     membership.extend(silent.iter().map(|name| member(name, refused)));
     let harness = Harness::start(HarnessOptions {
         node_name: Some("node-1".to_string()),
         architecture: own.to_string(),
         membership: Some(membership),
         down: down.iter().map(|name| member(name, refused)).collect(),
-        builder_nodes: vec!["node-2".to_string()],
         registry_port,
         ..Default::default()
     })
@@ -1004,6 +987,89 @@ async fn a_node_that_is_down_makes_the_build_cover_both() {
     assert_eq!(answer["platforms_from"], "fallback");
     let reason = answer["platforms_reason"].as_str().unwrap();
     assert!(reason.contains("node-3 is down"), "{reason}");
+}
+
+// --- Which node builds (#3442) ---
+
+/// Submit a build to `node-1`, which has no Buildah, in a cluster with
+/// `peers` and the `down` node. Returns the status and the answer.
+async fn submit_without_local_buildah(
+    peers: &[NodeMembershipInfo],
+    down: &[NodeMembershipInfo],
+) -> (u16, serde_json::Value) {
+    assert!(
+        !buildah_present(),
+        "this delegation test requires a host without Buildah"
+    );
+    let (registry_port, _catalog, registry_shutdown, _dir) = start_registry().await;
+    let digest = upload_trivial_context(registry_port).await;
+    let harness = Harness::start(HarnessOptions {
+        node_name: Some("node-1".to_string()),
+        architecture: "aarch64".to_string(),
+        membership: Some(peers.to_vec()),
+        down: down.to_vec(),
+        registry_port,
+        ..Default::default()
+    })
+    .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/build", harness.base_url))
+        .json(&serde_json::json!({
+            "name": "hello",
+            "context_digest": digest,
+            "spec": { "context": ".", "destination": "pickle://hello:v1" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    registry_shutdown.cancel();
+    (status, response.json().await.unwrap())
+}
+
+/// Nodes send their state reports to the leader alone, so a follower has
+/// none to read: it asks the other nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_without_buildah_hands_the_build_to_a_peer_that_has_it() {
+    let built = BuiltPlatforms::default();
+    let (plain, _plain) = mock_peer("node-2", "aarch64", false, &built).await;
+    let (builder, _builder) = mock_peer("node-3", "aarch64", true, &built).await;
+    let (status, answer) = submit_without_local_buildah(&[plain, builder], &[]).await;
+    assert_eq!(status, 202, "{answer}");
+    assert_eq!(answer["platforms_reason"], "all 3 nodes");
+    assert_eq!(built.lock().unwrap().len(), 1, "node-3 takes the build");
+}
+
+/// Every node answered and none can build: the message says so, and blames
+/// nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_where_every_node_lacks_buildah_says_so() {
+    let built = BuiltPlatforms::default();
+    let (plain, _plain) = mock_peer("node-2", "aarch64", false, &built).await;
+    let (status, answer) = submit_without_local_buildah(&[plain], &[]).await;
+    assert_eq!(status, 503);
+    let error = answer["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("no builder available: no node in this cluster has Buildah on its PATH."),
+        "{error}"
+    );
+    assert!(!error.contains("node-2"), "{error}");
+}
+
+/// A node that didn't answer, or is down, may be the one with Buildah.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_did_not_answer_is_named_when_no_other_can_build() {
+    let built = BuiltPlatforms::default();
+    let (plain, _plain) = mock_peer("node-2", "aarch64", false, &built).await;
+    let silent = member("node-3", unused_address());
+    let down = member("node-4", unused_address());
+    let (status, answer) = submit_without_local_buildah(&[plain, silent], &[down]).await;
+    assert_eq!(status, 503);
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.starts_with("no builder available: "), "{error}");
+    assert!(error.contains("node-3 and node-4 didn't answer"), "{error}");
+    assert!(!error.contains("node-2"), "{error}");
+    assert!(error.contains("docker push <node>:5050/"), "{error}");
 }
 
 /// JOB4: with a council, build records live in the Raft state machine.

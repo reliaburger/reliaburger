@@ -6,8 +6,8 @@
 //! response. This module lifts that handler body into a spawned
 //! runner behind a small tracker: `POST /v1/build` answers `202` with
 //! a build id immediately, `GET /v1/build/{id}` reports progress, and
-//! nodes without `buildah` delegate to a peer that reported the
-//! capability in its state reports.
+//! nodes without `buildah` delegate to a peer that says it has it when
+//! asked for its capabilities.
 //!
 //! Since 12b.2 (JOB4/JOB7/D18) the tracker is Raft-durable when a
 //! council exists: ids come from a replicated counter (never reused
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::meat::batch_ids::epoch_now_secs;
 
 use super::api::ApiState;
-use super::api::build_platforms::{PlatformChoice, platforms_for};
+use super::api::build_platforms::{PlatformChoice, ask_nodes, platforms_for};
 
 /// How long a terminal build record is kept before registration-time
 /// pruning removes it.
@@ -962,26 +962,43 @@ async fn run_bounded(
     }
 }
 
-/// Why a build was refused when neither this node nor any peer has
-/// Buildah, and what to do instead.
-///
-/// The quickstart guest and the appliance image both ship Buildah (#2144),
-/// so this comes from a cluster of Linux servers set up without it. The ways
-/// out are building elsewhere and pushing into Pickle, which takes any OCI
-/// client, or joining a node that can build: bun hands a build to any peer
-/// that reports Buildah.
-pub const NO_BUILDER_ERROR: &str = "no builder available: no node in this cluster has Buildah \
-     on its PATH. Build the image on a machine with Docker, Podman or Buildah and push it \
-     into Pickle, as in `docker push <node>:5050/<name>:<tag>` with a deployer token \
+/// What to do when no node can build: the end of [`no_builder_error`].
+const NO_BUILDER_WAYS_OUT: &str = "Build the image on a machine with Docker, Podman or Buildah \
+     and push it into Pickle, as in `docker push <node>:5050/<name>:<tag>` with a deployer token \
      (`relish manual images`, under Pushing with docker, podman, skopeo or crane), or add \
      a node with Buildah (an appliance, or a Linux node with the buildah package) to the \
      cluster to build here";
+
+/// Why a build was refused when neither this node nor any peer that answered
+/// has Buildah, and what to do instead. `unheard` names the nodes that
+/// didn't say: one of them may have it.
+///
+/// The quickstart guest and the appliance image both ship Buildah (#2144),
+/// so this usually comes from a cluster of Linux servers set up without it.
+/// The ways out are building elsewhere and pushing into Pickle, which takes
+/// any OCI client, or joining a node that can build: bun hands a build to
+/// any peer that reports Buildah.
+pub fn no_builder_error(unheard: &[&str]) -> String {
+    let why = match unheard {
+        [] => "no node in this cluster has Buildah on its PATH".to_string(),
+        names => format!(
+            "no node that answered has Buildah on its PATH, and {} didn't answer. \
+             Try again once {} back",
+            super::api::build_platforms::listed(names),
+            if names.len() == 1 { "it's" } else { "they're" },
+        ),
+    };
+    format!("no builder available: {why}. {NO_BUILDER_WAYS_OUT}")
+}
 
 /// Whether this node can build (probed per call — cheap, and the
 /// submit path is rare).
 pub async fn local_buildah_available() -> bool {
     tokio::process::Command::new("buildah")
         .arg("--version")
+        .stdin(std::process::Stdio::null())
+        // A caller that gives up waiting mustn't leave it running.
+        .kill_on_drop(true)
         .output()
         .await
         .map(|out| out.status.success())
@@ -1004,12 +1021,12 @@ pub struct PeerBuilder {
     pub registry_address: String,
 }
 
-/// All capable peer builders, in membership order: any member whose
-/// latest state report says it has buildah, excluding this node.
-/// Multiple candidates make builder failure retryable (D18).
+/// All capable peer builders, in membership order: every member that
+/// `can_build` says can, excluding this node. Multiple candidates make
+/// builder failure retryable (D18).
 pub fn find_peer_builders(
     members: &[super::api::NodeMembershipInfo],
-    aggregated: &crate::reporting::aggregator::AggregatedState,
+    can_build: impl Fn(&str) -> bool,
     self_name: Option<&str>,
     cluster_http: &crate::cluster::ClusterHttp,
     registry_port: u16,
@@ -1017,12 +1034,7 @@ pub fn find_peer_builders(
     members
         .iter()
         .filter(|m| Some(m.node_id.0.as_str()) != self_name)
-        .filter(|m| {
-            aggregated
-                .reports
-                .get(&m.node_id)
-                .is_some_and(|report| report.has_buildah)
-        })
+        .filter(|m| can_build(&m.node_id.0))
         .map(|m| PeerBuilder {
             api_url: cluster_http.url(&m.address.to_string(), ""),
             registry_address: format!("{}:{registry_port}", m.address.ip()),
@@ -1692,7 +1704,7 @@ fn parse_build_request(body: &str) -> Result<BuildSubmitRequest, Response> {
 }
 
 /// `POST /v1/build`: run locally when buildah is present, else
-/// delegate to a peer that reported the capability (transferring the
+/// delegate to a peer that says it has Buildah (transferring the
 /// context blob and retrying across candidates, D18/JOB5), else 503. A
 /// spec that names no platform gets the cluster's here, so whichever node
 /// builds is told which.
@@ -1811,28 +1823,28 @@ pub async fn build_submit_handler(
     }
 
     // Delegate to a capable peer, trying each candidate in turn (D18).
-    let candidates = match (&state.membership, &state.aggregated_rx) {
-        (Some(membership), Some(aggregated_rx)) => {
-            let members = membership.read().await.clone();
-            find_peer_builders(
-                &members,
-                &aggregated_rx.borrow(),
-                state.node_name.as_deref(),
-                &state.cluster_http,
-                state.registry_port,
-            )
-        }
-        _ => Vec::new(),
+    // Ask the nodes themselves: their state reports reach only the leader,
+    // and any node may take a build (#3442).
+    let answers = ask_nodes(&state, known.as_deref()).await;
+    let candidates = match &state.membership {
+        Some(membership) => find_peer_builders(
+            &membership.read().await,
+            |node| answers.can_build(node),
+            state.node_name.as_deref(),
+            &state.cluster_http,
+            state.registry_port,
+        ),
+        None => Vec::new(),
     };
     if candidates.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": NO_BUILDER_ERROR })),
+            Json(serde_json::json!({ "error": no_builder_error(&answers.unheard()) })),
         )
             .into_response();
     }
 
-    let platforms = platforms_for(&state, known.as_deref(), &request.spec).await;
+    let platforms = answers.platforms_for(&request.spec);
     request.spec.platform.clone_from(&platforms.platforms);
 
     let mut last_error = String::new();
@@ -2179,8 +2191,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::reporting::aggregator::AggregatedState;
-    use crate::reporting::types::{ResourceUsage, StateReport};
 
     // --- Persistent build-signer (JOB7 follow-up) ---
 
@@ -2876,32 +2886,11 @@ mod tests {
         );
     }
 
-    fn report(node: &crate::meat::NodeId, has_buildah: bool) -> StateReport {
-        StateReport {
-            node_id: node.clone(),
-            timestamp: std::time::SystemTime::UNIX_EPOCH,
-            running_apps: vec![],
-            cached_specs: vec![],
-            rollouts: Vec::new(),
-            resource_usage: ResourceUsage::default(),
-            event_log: vec![],
-            has_buildah,
-            job_reservations: Default::default(),
-            capacity_refusals: Vec::new(),
-        }
-    }
-
     #[test]
     fn peer_builder_selection_prefers_capable_non_self() {
         let builder = crate::meat::NodeId("builder".to_string());
         let plain = crate::meat::NodeId("plain".to_string());
-        let mut aggregated = AggregatedState::default();
-        aggregated
-            .reports
-            .insert(builder.clone(), report(&builder, true));
-        aggregated
-            .reports
-            .insert(plain.clone(), report(&plain, false));
+        let can_build = |node: &str| node == "builder";
 
         let members = vec![
             super::super::api::NodeMembershipInfo {
@@ -2919,7 +2908,7 @@ mod tests {
         ];
 
         let http = crate::cluster::ClusterHttp::plaintext();
-        let builders = find_peer_builders(&members, &aggregated, Some("plain"), &http, 5050);
+        let builders = find_peer_builders(&members, can_build, Some("plain"), &http, 5050);
         assert_eq!(
             builders,
             vec![PeerBuilder {
@@ -2931,7 +2920,7 @@ mod tests {
         );
 
         // The capable node itself is excluded — "peer" means peer.
-        let builders = find_peer_builders(&members, &aggregated, Some("builder"), &http, 5050);
+        let builders = find_peer_builders(&members, can_build, Some("builder"), &http, 5050);
         assert!(builders.is_empty());
     }
 
@@ -2940,7 +2929,7 @@ mod tests {
     // and it has to say why and name the two ways out.
     #[test]
     fn a_cluster_with_no_builder_names_the_ways_out() {
-        let message = NO_BUILDER_ERROR;
+        let message = no_builder_error(&[]);
         assert!(message.starts_with("no builder available: "), "{message}");
         assert!(message.contains("Buildah"), "{message}");
         assert!(!message.contains("never"), "{message}");
@@ -2966,9 +2955,10 @@ mod tests {
             "{}",
             chapter.file
         );
-        assert!(NO_BUILDER_ERROR.contains("under Pushing with docker, podman, skopeo or crane"));
+        let message = no_builder_error(&["node-2"]);
+        assert!(message.contains("under Pushing with docker, podman, skopeo or crane"));
         // relish prints the body as it comes, JSON and all, where a double
         // quote would show escaped.
-        assert!(!NO_BUILDER_ERROR.contains('"'));
+        assert!(!message.contains('"'), "{message}");
     }
 }

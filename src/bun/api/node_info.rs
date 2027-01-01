@@ -128,6 +128,19 @@ pub(super) async fn local_capability_report(
     };
     let mut wired = wired;
     wired.member_count = membership_count;
+    // Probe now rather than trust startup: the host may have enabled the cpu
+    // and memory controllers (#2242), or installed Buildah, since.
+    let policy = &state.static_capabilities.test_policy;
+    let (node_pressure, buildah) = tokio::join!(
+        crate::smoker::node_pressure::probe(crate::smoker::node_pressure::NodePressureLimits {
+            max_cpu_percentage: policy.max_node_pressure_cpu_percent,
+            max_memory_percentage: policy.max_node_pressure_memory_percent,
+        }),
+        tokio::time::timeout(
+            crate::bun::capabilities::BUILDAH_PROBE_TIMEOUT,
+            crate::bun::build_runner::local_buildah_available(),
+        ),
+    );
     crate::bun::capabilities::ClusterCapabilities::derive_with_observations(
         &state.static_capabilities,
         &wired,
@@ -136,23 +149,8 @@ pub(super) async fn local_capability_report(
             placement: Some(placement),
             cluster_id,
             council_quorum,
-            // Probe now rather than trust startup: the host may have enabled
-            // the cpu and memory controllers since (#2242).
-            node_pressure: Some(
-                crate::smoker::node_pressure::probe(
-                    crate::smoker::node_pressure::NodePressureLimits {
-                        max_cpu_percentage: state
-                            .static_capabilities
-                            .test_policy
-                            .max_node_pressure_cpu_percent,
-                        max_memory_percentage: state
-                            .static_capabilities
-                            .test_policy
-                            .max_node_pressure_memory_percent,
-                    },
-                )
-                .await,
-            ),
+            node_pressure: Some(node_pressure),
+            buildah: buildah.ok(),
         },
     )
 }

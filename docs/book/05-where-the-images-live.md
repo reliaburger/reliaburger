@@ -2024,6 +2024,27 @@ Then the second test failed, in words we hadn't written: `context path ... does 
 
 `a_node_accepts_a_context_that_only_the_client_has` gives the node's check a path that isn't there. `a_missing_context_or_dockerfile_is_refused_before_anything_uploads` gives `relish` a good section followed by a bad one, and checks that the stub registry never heard from it.
 
+### Who can build?
+
+Three nodes, Buildah on one. You send a build to a node that hasn't got it, and it should pass the work on. Chapter 12 does that: each node says in its state reports whether it has Buildah, and the node you asked picks one that does.
+
+Can you see the problem? State reports go to the leader. Ask the leader and the build runs. Ask the third node, and it looks through the reports it has received, which is none, and tells you that no node in this cluster has Buildah. One cluster, one question, two answers ([#3442](https://github.com/reliaburger/reliaburger/issues/3442)).
+
+We found it by reading, so the first job was to see it happen. `a_follower_without_buildah_hands_the_build_to_a_peer_that_has_it` starts a node with two peers, one of which can build. Given the leader's reports it passed. Given a follower's it got the 503.
+
+The cure was already in the building. To pick the platforms, the node asks every other node for its capabilities. So each node now answers one more question there, and `ask_nodes` reads both answers from one collection:
+
+```rust
+#[serde(default)]
+pub buildah: Option<bool>,
+```
+
+Why not a plain `bool`? Because there are three answers. `Some(true)` and `Some(false)` come from a Buildah that replied or wasn't there. `None` means `buildah --version` was still running after three seconds. In Go you'd reach for a `*bool` and hope nobody forgets the nil check. With an `Option` the compiler doesn't let you forget. The value comes out of one expression: `tokio::time::timeout` returns a `Result`, and `.ok()` turns `Ok(answer)` into `Some(answer)` and an expired timer into `None`.
+
+The same distinction decides what the error may claim. "No node in this cluster has Buildah" is only true if every node said so. When `node-3` is down or silent, it may be the builder, so the error says that no node *that answered* has Buildah, and names `node-3`.
+
+`find_peer_builders` used to take the whole table of reports to look up one flag. Now it takes the question: `can_build: impl Fn(&str) -> bool`, any function from a node's name to yes or no. The handler passes a closure over the answers, and the unit test passes `|node| node == "builder"`.
+
 ### One command from an edit to a verdict
 
 Change a line of Go, and finding out whether it worked took two commands: `relish build app.toml`, then `relish apply --wait app.toml`. Forget the first and you wait patiently for the old code. An agent does worse. It has to remember the order, parse two answers and decide whose failure it's looking at. `relish apply --build --wait` is both commands in one, with one answer ([#3377](https://github.com/reliaburger/reliaburger/issues/3377)).
