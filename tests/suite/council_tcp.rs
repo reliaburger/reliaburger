@@ -1256,6 +1256,67 @@ async fn a_member_whose_view_is_behind_admits_a_leader_its_voters_name() {
     shutdown.cancel();
 }
 
+/// Node 2 lost its seat to node 4 while it was down, and node 4 leads now.
+/// Node 2's own membership still says `{1, 2}`, so it takes node 4 for a
+/// stranger. Voter 1 kept its seat and names node 4, so node 2 must accept
+/// node 4 as the leader to fetch the security view from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_lost_its_seat_asks_a_leader_its_old_voters_name() {
+    let shutdown = CancellationToken::new();
+    let tls = TlsSetup::new();
+
+    let voucher = lone_council(1).await;
+    let voucher_address =
+        serve_with_vouching(&voucher, 1, &tls.identity("n1", 10), &shutdown).await;
+    voucher
+        .initialize(BTreeMap::from([
+            (1, info_at(1, voucher_address)),
+            (4, info_at(4, addr(1))),
+        ]))
+        .await
+        .unwrap();
+
+    let identity = tls.identity("n2", 11);
+    let former = lone_council(2).await;
+    let (former_address, check) =
+        serve_with_vouching_expecting(&former, 2, &identity, BTreeMap::new(), &shutdown).await;
+    former
+        .initialize(BTreeMap::from([
+            (1, info_at(1, voucher_address)),
+            (2, info_at(2, former_address)),
+        ]))
+        .await
+        .unwrap();
+    check
+        .refresh_expected_council(former.raft())
+        .await
+        .unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    reliaburger::sesame::identity_store::save(directory.path(), &identity).unwrap();
+    let live = reliaburger::sesame::credentials::LiveNodeIdentity::load(directory.path()).unwrap();
+    let client = reliaburger::sesame::security_view::SecurityViewClient::new(
+        &live,
+        CrlHandle::default(),
+        "service-token",
+        check.expected_council().clone(),
+    )
+    .unwrap();
+
+    // Nothing listens at the address, so the fetch fails either way. What
+    // matters is that the node tried, rather than refusing the leader.
+    let error = client.fetch(&former, "n4", addr(1)).await.unwrap_err();
+    assert!(
+        !error.contains("not a council voter"),
+        "voter n1 names n4, but this node won't ask it: {error}"
+    );
+    // A node no voter names stays refused, before anything is sent to it.
+    let error = client.fetch(&former, "n9", addr(1)).await.unwrap_err();
+    assert!(error.contains("not a council voter"), "{error}");
+
+    shutdown.cancel();
+}
+
 /// A node with no council expects the council it joined (voter 1). A
 /// leader that came later (node 3) is a stranger to it until voter 1 names
 /// it; then it is served. A node nobody names stays refused, and a refresh
