@@ -1271,6 +1271,8 @@ def evaluate(evidence, snapshot):
     jobs_enabled = metadata.get("job_soak") is True
     job_found=job_findings(evidence,snapshot,now,fault_window,state)
     findings += job_found
+    if jobs_enabled:
+        job_fault_rate(state, read_json(snapshot, "jobs.json"))
     # An error reported by an earlier check doesn't hold back this settle.
     job_problems=[item for item in job_found if item["severity"]!="info"]
     for node in expected_nodes:
@@ -1622,24 +1624,53 @@ MEM_AVAILABLE = re.compile(r"^MemAvailable:\s+(\d+)\s*kB", re.M)
 
 
 def guest_memory_low(state, node, text, now, fault_window):
-    """Keep NODE's lowest MemAvailable seen outside fault windows: recorded,
-    not gated (the soak coverage plan's resource budget)."""
+    """Keep NODE's lowest MemAvailable, outside fault windows and over the
+    whole run: recorded, not gated (the soak coverage plan's resource budget).
+    A fault moves apps onto the other nodes, so the true low is often in one."""
     match = MEM_AVAILABLE.search(text or "")
-    if match is None or fault_window:
+    if match is None:
         return
     available = int(match.group(1))
-    lowest = state.setdefault("guest_memory_low", {})
-    if node not in lowest or available < lowest[node]["available_kb"]:
-        lowest[node] = dict(available_kb=available, ts=now)
+    for key in ("guest_memory_low_any",) if fault_window else ("guest_memory_low_any", "guest_memory_low"):
+        lowest = state.setdefault(key, {})
+        if node not in lowest or available < lowest[node]["available_kb"]:
+            lowest[node] = dict(available_kb=available, ts=now)
 
 
-def guest_memory_line(state):
-    lowest = state.get("guest_memory_low", {})
+def guest_memory_line(state, faults=False):
+    lowest = state.get("guest_memory_low_any" if faults else "guest_memory_low", {})
+    title = ("- Lowest guest MemAvailable, fault windows included (recorded, not gated): " if faults
+             else "- Lowest guest MemAvailable outside fault windows (recorded, not gated): ")
     if not lowest:
-        return "- Lowest guest MemAvailable outside fault windows (recorded, not gated): not measured"
-    return "- Lowest guest MemAvailable outside fault windows (recorded, not gated): " + ", ".join(
+        return title + "not measured"
+    return title + ", ".join(
         f"{node} {entry['available_kb'] // 1024} MiB at {time.strftime('%H:%M', time.gmtime(entry['ts']))} UTC"
         for node, entry in sorted(lowest.items()))
+
+
+# --- the job rate during faults ---------------------------------------------------
+
+def job_fault_rate(state, jobs):
+    """Count the tasks accepted between two samples that both lie in a fault
+    window: the run's average hides what a fault does to the rate."""
+    if not isinstance(jobs, dict) or not jobs.get("progress"):
+        return
+    sample = dict(ts=jobs.get("heartbeat", 0), fault=bool(jobs.get("fault_window")),
+                  accepted=sum(mode.get("succeeded", 0) for mode in jobs["progress"].values()))
+    rate = state.setdefault("job_fault_rate", dict(seconds=0, accepted=0, last=None))
+    last, rate["last"] = rate["last"], sample
+    if last and last["fault"] and sample["fault"] and sample["ts"] > last["ts"] \
+            and sample["accepted"] >= last["accepted"]:
+        rate["seconds"] += sample["ts"] - last["ts"]
+        rate["accepted"] += sample["accepted"] - last["accepted"]
+
+
+def job_fault_rate_line(state, target):
+    rate = state.get("job_fault_rate") or {}
+    if not rate.get("seconds"):
+        return "Accepted while a fault window was open: not measured."
+    return (f"Accepted while a fault window was open: {rate['accepted'] / rate['seconds']:,.1f}/s "
+            f"over {rate['seconds']} s, against the {target}/s target (recorded, not gated).")
 
 
 # --- policies (#1311) --------------------------------------------------------
@@ -2889,6 +2920,8 @@ def render(evidence, record):
         lines += ["", "Complete disk inventories are recorded. Global retention bounds and the 12-hour job qualification remain #668; this gate cannot certify an unimplemented retention policy.", ""]
         qualification = job_qualification(job_report, state, metadata, elapsed)
         lines += job_qualification_lines(qualification)
+        if qualification.get("target_rate"):
+            lines += [job_fault_rate_line(state, qualification["target_rate"]), ""]
         if day:
             lines += day_lines(day)
         evidence_json = record.with_name(record.stem + ".jobs.json")
@@ -2919,6 +2952,7 @@ def render(evidence, record):
         lines.append("- Soak policies checked in force: not measured")
     clock_steps = state.get("clock_steps", {})
     lines.append(guest_memory_line(state))
+    lines.append(guest_memory_line(state, faults=True))
     lines.append("- Guest clock steps by Lima's guest agent: " + (", ".join(
         f"{node} {count}" for node, count in sorted(clock_steps.items())) or "none"))
     lines.append(f"- Checks evaluated: {state.get('checks', 0)} ({', '.join(f'{kind} {n}' for kind, n in sorted(state.get('check_counts', {}).items()))})")
