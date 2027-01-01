@@ -946,6 +946,8 @@ has these limits:
   knows which node held its current data. The volume stays on its node, but
   what the app wrote after the last sweep is in no archive. Run `relish stop`
   first, and delete the app once `relish snapshot list` shows the snapshot.
+- A replica a scale-down retires leaves none, even one `relish drain --force`
+  had stopped: scale down after `relish snapshot list` shows its snapshot.
 - A stopped daemon set leaves none, because it has no home node.
 
 Archives are streamed to a spool file in `<volumes>/.snapshot-spool` and
