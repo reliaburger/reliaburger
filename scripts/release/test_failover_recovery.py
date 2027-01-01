@@ -438,6 +438,32 @@ class Continuity(unittest.TestCase):
         problems = profile.problems(record(ledger=new_home_ledger(old_last_t=TAKEN - 60)))
         self.assertTrue(any("holds later writes than that" in problem for problem in problems), problems)
 
+    def after_downtime(self, back_at, kept=71):
+        """The home was off for over five minutes, then the app wrote again
+        from BACK_AT until the power went. The cut ends at line KEPT of the 71
+        from before: 9b481a14f's leader-crash-committing, 1 January 2027."""
+        off = CUT_AT - 344
+        text = summarise(ledger((1, 71, BOOT_A, "r1", off - 70),
+                                (72, 72 + CUT_AT - 2 - back_at, BOOT_A_AGAIN, "r2", back_at)))
+        served = summarise(ledger((1, kept, BOOT_A, "r1", off - 70), (kept + 1, kept + 23, BOOT_B, "r3", DECIDED + 20)))
+        return profile.problems(record(
+            ledger_before=text, ledger=served, move=move(taken=CUT_AT - 15),
+            pre={"seq": 72 + CUT_AT - 2 - back_at, "t": CUT_AT - 2}))
+
+    def test_time_the_app_was_down_before_the_cut_isnt_lost(self):
+        # The cut was taken 2 s before the app wrote again, so it held every line.
+        self.assertEqual(self.after_downtime(back_at=CUT_AT - 13), [])
+
+    def test_a_cut_that_misses_lines_written_since_the_app_came_back_fails(self):
+        problems = self.after_downtime(back_at=CUT_AT - 60)
+        self.assertTrue(any("holds later writes than that" in problem for problem in problems), problems)
+        self.assertTrue(any("holds writes only up to" in problem for problem in problems), problems)
+
+    def test_a_cut_that_misses_the_last_lines_before_the_downtime_fails(self):
+        problems = self.after_downtime(back_at=CUT_AT - 13, kept=70)
+        self.assertTrue(any("holds later writes than that" in problem for problem in problems), problems)
+        self.assertTrue(any("past the app's 180 s max_loss" in problem for problem in problems), problems)
+
     def test_going_back_at_all_without_a_failover_fails(self):
         text = summarise(ledger((1, 500, BOOT_A, "r1", NOW), (501, 700, BOOT_A_AGAIN, "r2", CUT_AT + 360)))
         problems = profile.problems(self.left_alone(ledger=text))

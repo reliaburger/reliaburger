@@ -238,7 +238,7 @@ def continuity_problems(record):
     back = f"the ledger goes back to line {kept}, written at {kept_t}; it had reached line {newest['last']} before the fault"
     if not int(record.get("failovers") or 0) or not taken:
         return [f"{back}, and no failover explains that"]
-    if kept_t < taken - node_loss.LINE_EVERY - node_loss.CLOCK_SKEW:
+    if node_loss.complete_to(before, kept, kept_t) < taken - node_loss.LINE_EVERY - node_loss.CLOCK_SKEW:
         return [f"{back}, and the failover's cut, taken at {taken}, holds later writes than that"]
     return []
 
