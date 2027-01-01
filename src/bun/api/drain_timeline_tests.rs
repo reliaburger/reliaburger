@@ -227,6 +227,7 @@ impl Leader {
         };
         let now = tokio::time::Instant::now();
         let mut reports = crate::reporting::aggregator::AggregatedState {
+            news: 0,
             received_at: Default::default(),
             leadership_epoch: None,
             receive_deadlines: Default::default(),

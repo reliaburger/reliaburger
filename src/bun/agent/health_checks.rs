@@ -3,6 +3,7 @@
 
 use super::discovery_ownership::{Landing, WriteOwner};
 use super::*;
+use crate::bun::restart::{EXITED_BEFORE_READY, ProcessExit};
 
 /// What [`BunAgent::publish_instance_health`] did with an instance's health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,11 +88,86 @@ impl HealthGate {
 /// steady-state cadence — all bounded by the deploy's `health_timeout`
 /// deadline. Returns the failure message for the deploy's error event.
 ///
+/// A replacement whose process exits fails at once, whatever its exit code
+/// (#3444). Nothing restarts it until its rollout is over, so it can't
+/// become ready however long the gate waits.
+///
 /// An app that sets `[deploy] max_failed_probes` fails sooner, after that
 /// many failed probes in a row. Each failed probe is noted to the agent loop
 /// through `notes`, so the instance's status says what's failing while the
 /// deploy still waits (#3375).
 pub(super) async fn wait_instance_healthy<G: Grill>(
+    grill: &G,
+    id: &InstanceId,
+    spec: &AppSpec,
+    container_ip: Option<std::net::Ipv4Addr>,
+    gate: HealthGate,
+    notes: Option<&DeployOps>,
+) -> Result<(), String> {
+    let exited = |exit: ProcessExit| {
+        Err(format!(
+            "{} {exit}{EXITED_BEFORE_READY}, rolling back",
+            id.0
+        ))
+    };
+    tokio::select! {
+        // The exit first: a probe may be answered by something else that
+        // listens on the port.
+        biased;
+        exit = watch_for_exit(grill, id) => exited(exit),
+        outcome = probe_until_healthy(grill, id, spec, container_ip, gate, notes) => {
+            // An exec probe of a process that has just gone fails before the
+            // watch looks again. The exit is the reason, not the probe.
+            let Err(why) = outcome else {
+                return Ok(());
+            };
+            // The gate's time may be up, so a runtime that hangs here is
+            // left behind rather than waited for.
+            tokio::time::timeout(EXIT_ANSWER_LIMIT, process_exit(grill, id))
+                .await
+                .ok()
+                .flatten()
+                .map_or(Err(why), exited)
+        }
+    }
+}
+
+/// How often the gate asks whether its replacement's process is still there:
+/// as often as it probes the network. Each ask is a few small reads, never a
+/// `runc` process once the launcher's pid is known.
+const EXIT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long the gate waits for the runtime to say how a process that's gone
+/// ended, once there's nothing else to wait for.
+const EXIT_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait until `id`'s process has exited. A runtime that doesn't answer isn't
+/// an exit: it's asked again. One that hangs is asked once, and holds up
+/// neither the probes nor the deploy.
+async fn watch_for_exit<G: Grill>(grill: &G, id: &InstanceId) -> ProcessExit {
+    loop {
+        if let Some(exit) = process_exit(grill, id).await {
+            return exit;
+        }
+        tokio::time::sleep(EXIT_WATCH_INTERVAL).await;
+    }
+}
+
+/// How `id`'s process ended, or `None` while it runs or when the runtime
+/// doesn't answer.
+pub(super) async fn process_exit<G: Grill>(grill: &G, id: &InstanceId) -> Option<ProcessExit> {
+    if !matches!(grill.has_exited(id).await, Ok(true)) {
+        return None;
+    }
+    // It has exited, whether or not the runtime says with which code.
+    let code = tokio::time::timeout(EXIT_ANSWER_LIMIT / 2, grill.exit_code(id)).await;
+    Some(ProcessExit {
+        code: code.ok().and_then(Result::ok).flatten(),
+    })
+}
+
+/// [`wait_instance_healthy`]'s probes, which know nothing of an exit.
+async fn probe_until_healthy<G: Grill>(
     grill: &G,
     id: &InstanceId,
     spec: &AppSpec,
@@ -789,12 +865,13 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// restart path. `retry_restart` records the `restart` event when it
     /// restarts the instance at once; an exit inside the backoff keeps
     /// `retry_pending`, and the later retry records it instead (#1652).
-    pub(super) async fn observe_app_exit(&mut self, id: &InstanceId) {
+    pub(super) async fn observe_app_exit(&mut self, id: &InstanceId, exit: ProcessExit) {
         // Its sidecars restart with it, not on their own (#1120).
         self.sidecars.cancel_relaunches(id);
         if let Some(instance) = self.supervisor.get_instance_mut(id) {
             instance.retry_pending = true;
             instance.restart_cause = Some(crate::bun::restart::RestartCause::ProcessExited);
+            instance.last_exit = Some(exit);
             if let Ok(s) = instance.state.transition_to(ContainerState::Stopping) {
                 instance.state = s;
             }
@@ -911,5 +988,101 @@ mod tests {
         .await
         .expect("the gate waited for the agent loop");
         assert!(answer.unwrap_err().contains("refused"));
+    }
+
+    /// A spec whose implicit TCP check probes `port` on this host.
+    fn listening_on(port: u16) -> AppSpec {
+        toml::from_str(&format!("image = \"web:1\"\nport = {port}")).unwrap()
+    }
+
+    fn gate_of(wait: std::time::Duration) -> HealthGate {
+        HealthGate {
+            wait,
+            max_failed_probes: None,
+        }
+    }
+
+    /// #3444: a container the runtime hasn't started yet hasn't exited, and
+    /// neither has one it can't tell about. Both get their `health_timeout`.
+    #[tokio::test]
+    async fn a_container_that_hasnt_started_yet_hasnt_exited() {
+        let grill = MockGrill::new();
+        let id = InstanceId("default__web-0".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spec = listening_on(listener.local_addr().unwrap().port());
+        grill.set_state(&id, ContainerState::Pending);
+        grill.set_state_unavailable_times(&id, 3);
+        let gate = gate_of(std::time::Duration::from_secs(20));
+        let wait = wait_instance_healthy(&grill, &id, &spec, None, gate, None);
+        let start = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            grill.set_state(&id, ContainerState::Running);
+        };
+        let (answer, ()) = tokio::join!(wait, start);
+        assert_eq!(answer, Ok(()));
+    }
+
+    /// #3444: a runtime that stops answering while an app starts can't say
+    /// that it exited. The probes go on without it, so an app that answers
+    /// them is healthy, and one that doesn't fails at its `health_timeout`.
+    #[tokio::test]
+    async fn a_runtime_that_hangs_holds_up_neither_the_probes_nor_the_deadline() {
+        for listens in [true, false] {
+            let grill = MockGrill::new();
+            let id = InstanceId("default__web-0".into());
+            // Bound and not listening: it refuses until it's told to listen.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let spec = listening_on(socket.local_addr().unwrap().port());
+            let gate = gate_of(std::time::Duration::from_secs(4));
+            let wait = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                wait_instance_healthy(&grill, &id, &spec, None, gate, None),
+            );
+            let hang = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let forever = Some(std::time::Duration::from_secs(600));
+                grill.set_call_delay(crate::grill::mock::MockCall::State, forever);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if listens {
+                    (Some(socket.listen(16).unwrap()), None)
+                } else {
+                    (None, Some(socket))
+                }
+            };
+            let (answer, _held) = tokio::join!(wait, hang);
+            let answer = answer.expect("the gate waited for the runtime");
+            match listens {
+                true => assert_eq!(answer, Ok(())),
+                false => {
+                    let why = answer.unwrap_err();
+                    assert!(why.contains("failed its health check"), "{why}");
+                }
+            }
+        }
+    }
+
+    /// #3444: an exit whose code the runtime doesn't give is still an exit.
+    #[tokio::test]
+    async fn an_exit_code_that_never_comes_doesnt_hide_the_exit() {
+        let grill = MockGrill::new();
+        let id = InstanceId("default__web-0".into());
+        let spec = listening_on(crate::refused_address::refused_address().port());
+        grill.set_state(&id, ContainerState::Stopped);
+        grill.set_call_delay(
+            crate::grill::mock::MockCall::ExitCode,
+            Some(std::time::Duration::from_secs(600)),
+        );
+        let gate = gate_of(std::time::Duration::from_secs(10));
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            wait_instance_healthy(&grill, &id, &spec, None, gate, None),
+        )
+        .await
+        .expect("the gate waited for the exit code");
+        assert_eq!(
+            answer.unwrap_err(),
+            "default__web-0 exited before it was ready, rolling back"
+        );
     }
 }

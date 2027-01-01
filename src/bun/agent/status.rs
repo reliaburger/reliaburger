@@ -78,7 +78,9 @@ pub struct InstanceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_seconds: Option<u64>,
     /// Why a `failed` instance could not launch, such as
-    /// `binary not found: /usr/local/bin/app` (#881).
+    /// `binary not found: /usr/local/bin/app` (#881), or how the process of
+    /// one that's starting again ended, such as `exited with code 1`
+    /// (#3444).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The image reference the node started this instance from, bound to
@@ -113,6 +115,25 @@ impl InstanceStatus {
     /// check, passing it, so it takes traffic (#634).
     pub fn is_ready(&self) -> bool {
         self.state == crate::bun::health::HealthPhase::Ready.word()
+    }
+
+    /// How the instance's process ended, when that's why it isn't ready:
+    /// `exited with code 1` (#3444). `None` for one that's ready, one that
+    /// still runs its first process and one that couldn't launch.
+    pub fn exit_words(&self) -> Option<String> {
+        if self.is_ready() || self.state == ContainerState::Failed.to_string() {
+            return None;
+        }
+        // A rollout's replacement isn't restarted, so the node gives its
+        // exit code and no reason.
+        self.reason.clone().or_else(|| {
+            self.exit_code
+                .filter(|_| {
+                    self.pid.is_none()
+                        && self.state == crate::bun::health::HealthPhase::Starting.word()
+                })
+                .map(|code| crate::bun::restart::ProcessExit { code: Some(code) }.to_string())
+        })
     }
 
     /// Whether the instance's process is up, ready or not: what `relish
@@ -811,7 +832,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         runtime_unknown: false,
                         status_age_ms: None,
                         age_seconds: Some(instance.created_at.elapsed().as_secs()),
-                        reason: instance.launch_failure.clone(),
+                        reason: instance
+                            .launch_failure
+                            .clone()
+                            .or_else(|| instance.exit_to_report().map(|exit| exit.to_string())),
                         image: (!instance.image.is_empty()).then(|| instance.image.clone()),
                         data_on_node: self
                             .deployed_specs

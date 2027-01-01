@@ -625,6 +625,35 @@ It covers a rollout's new instances only. A first deploy has nothing to roll bac
 
 `a_replacement_failing_its_check_says_so_in_its_status` drives both strategies with a responder that answers 404 and reads the status while the deploy is still going. `max_failed_probes_rolls_a_deploy_back_early_and_only_when_set` times the rollback with the limit and without it, and `a_slow_starter_inside_max_failed_probes_deploys` answers 503 three times, then 200, under a limit of four.
 
+### An exited process isn't a slow starter
+
+The gate had a bigger blind spot, and it took the agent gym to find it (#3444). Its crash-loop scenario deploys a `web` that prints `fatal: DATABASE_URL is not set` and exits after five seconds. Thirty-four seconds after that exit the instance read `starting`, with no pid, exit code 1 and no restarts, and `relish wtf` had nothing to say. What was everybody waiting for?
+
+The gate was waiting for a port. It asked the runtime whether the process runs once, before its first probe, and never again. After that a refused connection was a refused connection, whether the app was still loading or long dead. With a declared `[health]` that had been true since 0.1.0, but the wait was a minute, and it ended with "failed its health check", which sounds plausible. Then 0.4.0 gave every app with a `port` an implicit TCP check and five minutes to pass it (chapter 1), and a crash on startup turned into a five-minute outage.
+
+Couldn't the node's own supervision restart it? It watches every instance from `HealthWait` on, which is why a *first* deploy never had this bug. But a replacement stays `Starting` until the rollout is finalised, on purpose, so that a rollback can tear it down without a restart racing it. So the gate is the only thing looking, and it has to look at both:
+
+```rust
+tokio::select! {
+    biased;
+    exit = watch_for_exit(grill, id) => exited(exit),
+    outcome = probe_until_healthy(grill, id, spec, container_ip, gate, notes) => {
+        let Err(why) = outcome else {
+            return Ok(());
+        };
+        process_exit(grill, id).await.map_or(Err(why), exited)
+    }
+}
+```
+
+We met `select!` and `biased` in chapter 1: the first future to finish wins, and the other is dropped, which cancels it. With `biased` an exit wins over a probe that something else on the port happened to answer. The last line, which the real code bounds with a two-second `timeout` so that a hung runtime can't outlast the deploy's own limit, covers a race: an `exec` probe of a process that has just gone fails before the watch looks again, and we'd rather report the cause than the symptom. `map_or` takes the value for `None` first, then the function for `Some`.
+
+We had a choice here. Kubernetes restarts the new container with backoff and lets the rollout sit there until `progressDeadlineSeconds`, ten minutes by default. That forgives an app which exits once because its database wasn't up. It also means a bad deploy takes ten minutes to admit it. Ours already promised to stop a failed replacement at once and go back to what worked, and since nothing restarted a replacement before, no deploy that used to succeed fails now. It only fails sooner.
+
+A first deploy keeps its restarts, because there's nothing to go back to. What it lacked was the reason. The state sweep knew that the process had gone, and threw the exit code away. Now `Observed::Exited` carries a `ProcessExit`, the instance keeps it while it starts again, and the status and the `restart` event say `exited with code 1`. It would have been easier to leave the code in the status's `exit_code` field. We nearly did. But a cold move reads that field as proof that the process is gone before another node may write to its volume, and a stale one would have said so about a process that was running again. Before you make a field mean a little more, look at who reads it.
+
+`exit_while_starting.rs` in the agent's tests runs every kind of check against real processes, exiting early and late, with 0 and with 7, one replica and two. Before the fix all 28 rollouts took the full `health_timeout`; now they take under three seconds. `a_slow_starter_that_is_alive_still_deploys` opens its port two seconds late and must still pass.
+
 ### Stop must wait for the process to actually exit
 
 The second problem is subtler and it bit the ordinary `relish stop` too. The agent sent SIGTERM, then immediately marked the instance `Stopped` and moved on. But SIGTERM is a *request*. A process can take a moment to flush and exit, or ignore the signal entirely. Recording `Stopped` before the process is gone lets two sources of truth drift apart: the supervisor says "stopped", the container says "still running, still serving". That divergence is exactly the kind of lie that makes an orchestrator untrustworthy.
@@ -2579,8 +2608,31 @@ The first attempt at that passed with the old rule, which was a surprise. The an
 
 Look for the clock in your own model when you test something distributed. If everything arrives at once in there, you've tested the easy half.
 
+### And the leader looks up
+
+A report that arrives early is no use if the leader reads it two seconds later. Its scheduling loop ticks every two seconds, and a rolling deploy waits for that tick three times: to grant the step, to route to the replacement, to finish the rollout. So the loop got a second way to start:
+
+```rust
+let capacity_request = tokio::select! {
+    _ = shutdown.cancelled() => break,
+    _ = tick.tick() => None,
+    Some(request) = capacity_requests.recv() => Some(request),
+    () = wake.woken() => None,
+};
+```
+
+`select!` waits for several futures, takes the first to finish and **drops the others**. That last part deserves a moment. In Go, the cases you don't take in a `select` are channels, and nothing happens to them. In Rust they're half-run functions, and dropping one throws its local variables away. If `woken` had noticed some news, kept that in a local and then lost the race to the tick, the news would be gone. So it keeps what it knows in `self`, and there's a test that drops it half-way. The word to look for in a crate's documentation is *cancel safe*.
+
+Here the tick rule is easier to break than it was on the node. A thousand nodes send two hundred reports a second, and a pass over a cluster that size is real work, so the leader can't look up for each one. It compares a report with the same node's last one, and only wakes if something new serves, has failed or has finished deploying. And what if there's always news? After each pass, the loop rests four times as long as the pass took before it lets another early one in. That bounds the cost to a fifth of the loop's time without anybody having to know how long a pass takes on a cluster we've never seen.
+
+The other trap was the leader waking itself. Every pass may write to Raft: placements, endpoints, rollout steps. If a write counted as news, one deploy would keep the loop running for ever. So only a spec that somebody *else* commits counts.
+
+We also nearly let a question swallow the answer. `relish` can ask the same loop for a forecast ("would this fit?"), and that runs a pass too, one that stops before it places anything. Our first version marked all news as handled whenever a pass began. A forecast that came in right behind a new spec would have put that spec back on the tick. No test caught it; reading the loop again from top to bottom did, and now there's a test.
+
+Our tests for all this were green while the thing didn't work. They wrote an app spec straight to the council and watched the leader wake. But `relish apply` never writes a bare spec. It wraps it in a *fence*, an entry that says "apply this only if the policies are still the ones I checked", and GitOps and `relish scale` have wrappers of their own. The list of what wakes the leader named the spec and not the wrappers, so a real apply still waited for the tick. A reviewer saw it. The lesson isn't about fences: a test that enters below the door your users come in by can't tell you whether the door opens. The test of the whole loop goes through the API now.
+
 ### What's left
 
-A node now reports its news at once, instead of at its next five-second report. But an edit doesn't get faster by everything the two reports used to cost, because the waits overlap. Get the report there early, and it waits for the leader's next tick, and after that for the node's next placement poll. Those two are what an edit waits for now. They need each other: a leader that acts at once has still to be asked.
+An edit still doesn't get faster by everything those waits used to cost, because they overlap. Get the report there early and have the leader act on it at once, and the edit waits for the node's next placement poll, which comes every two seconds too. The leader's tick and that poll had been running in step, so for a part of each edit we've only swapped one wait for the other. That poll is what an edit waits for most now.
 
 The stopwatch had something to learn too. It credits a stage to the last report before the leader acts. When the timer's own report happens to land just before a tick, that hides the early one that came well before it. So for the report's own delay we went back to the raw samples. Change what a tool measures, and it's worth checking that the tool still measures it.

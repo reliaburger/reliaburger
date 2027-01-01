@@ -48,6 +48,14 @@ impl AppSpecWrites {
     }
 }
 
+/// Why a launch with no pid has no process to record.
+fn no_process(evidence: &launch_evidence::LaunchEvidence) -> String {
+    match evidence.exit {
+        Some(exit) => format!("it {exit} as it started"),
+        None => "it exited as it started, or the runtime couldn't read its pid".to_string(),
+    }
+}
+
 impl<G: Grill + Clone + 'static> BunAgent<G> {
     /// Commit permission to execute only after the runtime has prepared this attempt.
     pub(super) async fn transition_deploy_state(
@@ -87,6 +95,11 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         instance_id: &InstanceId,
         evidence: &launch_evidence::LaunchEvidence,
     ) -> Result<(), BunError> {
+        if evidence.exit.is_some()
+            && let Some(instance) = self.supervisor.get_instance_mut(instance_id)
+        {
+            instance.last_exit = evidence.exit;
+        }
         let Some(dir) = self.records_dir.clone() else {
             return Ok(());
         };
@@ -156,10 +169,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         };
         // No pid almost always means the process had already exited (#2689).
         let Some(pid) = pid else {
-            return Err(fail(
-                "it has no running process to record: it exited as it started, \
-                 or the runtime couldn't read its pid",
-            ));
+            return Err(fail(&format!(
+                "it has no running process to record: {}",
+                no_process(evidence)
+            )));
         };
         let Some(pid_started_at) = crate::grill::records::process_start_time(pid) else {
             return Err(fail("runtime process identity could not be observed"));
@@ -305,11 +318,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         // The runtime names a pid for every instance whose process runs, so
         // none almost always means it had already exited (#2689).
         .ok_or_else(|| {
-            fail(
-                "the replacement has no running process to record for adoption: \
-                 it exited as it started, or the runtime couldn't read its pid"
-                    .into(),
-            )
+            fail(format!(
+                "the replacement has no running process to record for adoption: {}",
+                no_process(&instance.launch)
+            ))
         })?;
         let pid_started_at = crate::grill::records::process_start_time(pid).ok_or_else(|| {
             fail("replacement process exited before its identity could be recorded".into())
@@ -956,6 +968,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 identity_mount,
                 launch_failure: None,
                 restart_cause: None,
+                last_exit: None,
                 became_ready,
                 rollout_check: None,
             };

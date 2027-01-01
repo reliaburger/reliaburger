@@ -167,6 +167,7 @@ fn report(name: &str, gpu_used: u32, gpu_total: u32) -> StateReport {
 fn fresh(reports: Vec<StateReport>) -> AggregatedState {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     AggregatedState {
+        news: 0,
         received_at: Default::default(),
         leadership_epoch: None,
         receive_deadlines: reports

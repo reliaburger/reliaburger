@@ -1,12 +1,15 @@
 # Version 2 of web, deployed without the setting it needs: it starts, runs
 # for a few seconds, then exits with an error, and Bun restarts it, again and
-# again. It lives long enough for the deploy to count it started, so Bun
-# doesn't roll it back; there's no health check to say otherwise.
+# again. It serves its port for those seconds, so the implicit TCP check
+# passes and the deploy finishes: a version that exits before it's ready is
+# rolled back instead, and there'd be no crash loop to find.
 
 [app.web]
 script = """
 echo "web v2: starting"
+@TESTAPP@ --mode healthy --port @APP_PORT@ >/dev/null 2>&1 &
 sleep 5
+kill $!
 echo "web v2: fatal: DATABASE_URL is not set" >&2
 exit 1
 """

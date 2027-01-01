@@ -1281,6 +1281,12 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     // instead of restarting it, so none gets here.
                     RestartCause::NeverHealthy => return,
                 };
+                // Its process was running all along, so an earlier exit
+                // isn't why it starts again.
+                if cause == RestartCause::IdentityMissing {
+                    instance.last_exit = None;
+                }
+                let exit = instance.last_exit;
                 let mut decision = crate::bun::restart::restart_decision(
                     rule,
                     &id.0,
@@ -1293,6 +1299,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 {
                     decision = decision.with(key, value);
                 }
+                if let Some(code) = exit.and_then(|exit| exit.code) {
+                    decision = decision.with("exit_code", code);
+                }
+                let after = exit.map_or_else(String::new, |exit| format!(" after it {exit}"));
                 let (app, namespace, attempt) = (
                     instance.app_name.clone(),
                     instance.namespace.clone(),
@@ -1303,7 +1313,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     crate::bun::events::EventSeverity::Warning,
                     Some(app),
                     Some(namespace),
-                    format!("instance {id} restarted (attempt {attempt})"),
+                    format!("instance {id} restarted (attempt {attempt}){after}"),
                     decision,
                 )
                 .await;

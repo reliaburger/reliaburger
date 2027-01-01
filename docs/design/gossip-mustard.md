@@ -511,6 +511,10 @@ The timer keeps its cadence whatever happens to an early report. A lost or faile
 
 **Who may count them.** A report may have been collected at any moment, so acting on one is always safe. A rule that needs several reports, or time between them, has to check that itself: see the carried rollout step in [deployments.md](deployments.md).
 
+**The leader acts at once too.** Its scheduling loop ticks every 2 s, and also runs when a report brings news or a new app spec commits (`src/cluster/leader_wake.rs`). The aggregator decides what news is by comparing a report with the same node's last one: an instance that now serves or is no longer healthy, or a version the node has finished deploying. So a report that came on the timer counts just the same. A node's first report in a leadership epoch isn't news, since a new leader hears from everybody and has a learning period for that. The tick is never moved. It picks up everything else: deletions, stops, autoscaling, an apply that carries jobs, capacity, membership, and any wake-up that's lost.
+
+An early pass waits 50 ms for more news, and starts no sooner after the last pass than four times as long as that one took (at least 100 ms). So early passes take at most a fifth of the loop's time, however much news there is. None of the leader's own writes is news, or a pass would cause the next. Nothing in the loop counts passes: its rules go by clocks, by report times or by what changed, and the two reports a carried rollout step waits for are spaced by their times (§3.2 of the deployments design doc).
+
 ```rust
 /// Sent by each node to the leader at the reporting interval, or early with
 /// news (the shipped flat star, §3.5). Also sent as a full report during the leader

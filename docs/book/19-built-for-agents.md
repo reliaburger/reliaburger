@@ -7030,6 +7030,15 @@ fault_kind = "crash_loop"
 checks = ["app", "node", "fault_kind"]
 ```
 
+`web-v2-crashes.toml` serves its port for five seconds and then exits, every
+time. It has to serve first. Its first draft never listened at all, and when
+0.4.0 taught deploys to wait for an app's port, v2's deploy waited five minutes
+and there was no crash loop to find. The gym still asked for one, and the
+baseline still answered, wrongly. Half of that was a real bug, which
+[chapter 7](07-ship-it.md#an-exited-process-isnt-a-slow-starter) fixes. The other
+half was the gym's: a version that exits before it's ready is now rolled back,
+so a crash loop after a deploy needs a version that works for a moment.
+
 The runner can't know in advance which node the scheduler will pick, so a
 truth that starts with `@` is a fact it reads from the live cluster after
 setup: `@instance:web` is the node running web, `@follower` the council
