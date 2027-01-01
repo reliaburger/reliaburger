@@ -568,6 +568,10 @@ async fn the_leader_acts_on_a_spec_and_on_a_report_without_waiting_for_its_tick(
             }
             if round > 0 {
                 rounds.push(began.elapsed());
+            } else {
+                // For ten seconds after its election, the leader leaves new
+                // specs to the tick.
+                tokio::time::sleep(Duration::from_secs(10)).await;
             }
         }
         rounds
@@ -751,6 +755,9 @@ async fn a_new_leader_places_nothing_early_while_a_node_it_knows_has_not_reporte
     let router = crate::rollout_failed::api_router(&council);
     let web = reliaburger::meat::AppId::new("web", "default");
     crate::rollout_failed::apply(&router, "[app.web]\nimage = 'example:v1'\nreplicas = 2\n").await;
+    // Wake the leader early too: a spec alone doesn't, right after an
+    // election.
+    reports.send_modify(|state| state.news += 1);
     // Longer than the wake and the tick take, and far shorter than the
     // learning period's own 15 s limit.
     tokio::time::sleep(Duration::from_secs(3)).await;

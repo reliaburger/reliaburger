@@ -30,6 +30,12 @@ const COALESCE: Duration = Duration::from_millis(50);
 /// long that pass took.
 const GAP_PER_PASS: u32 = 4;
 
+/// How long after an election a new spec waits for the tick. When a cluster
+/// forms, its first leader is elected before the other nodes have joined,
+/// and an app placed at once would land on that one node whole. Afterwards
+/// nothing moves it.
+const SPECS_WAIT_AFTER_ELECTION: Duration = Duration::from_secs(10);
+
 /// The shortest gap after a pass, however quick it was.
 const MIN_GAP: Duration = Duration::from_millis(100);
 
@@ -43,6 +49,8 @@ pub(super) struct LeaderWake {
     due: Option<Instant>,
     /// No early pass before this.
     earliest: Instant,
+    /// No early pass for a spec before this.
+    specs_from: Instant,
     pass_began: Option<Instant>,
 }
 
@@ -60,8 +68,14 @@ impl LeaderWake {
             news_seen,
             due: None,
             earliest: Instant::now(),
+            specs_from: Instant::now(),
             pass_began: None,
         }
+    }
+
+    /// This node has just become the leader. Reports still wake it at once.
+    pub(super) fn elected(&mut self) {
+        self.specs_from = Instant::now() + SPECS_WAIT_AFTER_ELECTION;
     }
 
     /// A pass begins, for whatever reason.
@@ -98,7 +112,12 @@ impl LeaderWake {
                             continue;
                         }
                     }
-                    () = changed(&mut self.specs) => {}
+                    () = changed(&mut self.specs) => {
+                        // The tick's pass takes it.
+                        if Instant::now() < self.specs_from {
+                            continue;
+                        }
+                    }
                 }
                 self.due = Some(Instant::now() + COALESCE);
                 continue;
@@ -180,6 +199,27 @@ mod tests {
         assert_eq!(rig.due_in().await, Some(COALESCE));
         rig.pass(Duration::ZERO).await;
         assert_eq!(rig.due_in().await, None);
+    }
+
+    /// The first leader of a cluster that's forming may know only itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_spec_right_after_an_election_waits_for_the_tick() {
+        let mut rig = Rig::new();
+        rig.wake.elected();
+        rig.spec();
+        assert_eq!(rig.due_in().await, None);
+        // `due_in` gave up after ten seconds, so the wait is over.
+        rig.spec();
+        assert_eq!(rig.due_in().await, Some(COALESCE));
+    }
+
+    /// A failover plans from reports, and mustn't get slower.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_right_after_an_election_wakes_the_leader() {
+        let mut rig = Rig::new();
+        rig.wake.elected();
+        rig.news();
+        assert_eq!(rig.due_in().await, Some(COALESCE));
     }
 
     /// A thousand nodes report 200 times a second with nothing new to say.

@@ -413,6 +413,7 @@ pub fn spawn_leader_scheduler(
                     .filter(|m| m.state == NodeState::Alive)
                     .count();
                 reconstruction.on_leader_elected(alive_count);
+                wake.elected();
             } else if !is_leader && was_leader {
                 reconstruction.on_leader_lost();
             }
