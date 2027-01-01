@@ -2437,8 +2437,13 @@ fn check_move_tombstones(inputs: &WtfInputs, report: &mut WtfReport) {
 
 /// `move-tombstone-kept`: the words for one tombstone whose move was
 /// released or needs recovery. The removal comes last, and only for once
-/// the replica runs healthy.
+/// someone has checked the replica has its data. Its health isn't the
+/// test: a replica runs healthy on an empty volume (after `relish volumes
+/// delete` on its node, or when its target was retired), and the tombstone
+/// would then be the only copy. Nothing here can read a volume's data, so
+/// the person must look.
 fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFinding {
+    use crate::moves::MoveMode;
     let MoveTombstoneObservation {
         node_id: node,
         namespace,
@@ -2451,27 +2456,38 @@ fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFindi
     } = tombstone;
     let size = crate::units::format_bytes(tombstone.disk_bytes);
     let needs_recovery = tombstone.phase == crate::moves::MovePhase::RecoveryRequired;
+    let failover = tombstone.mode == MoveMode::Failover;
     let (ended, way_on) = if needs_recovery {
         (
             "needs recovery",
             format!(
                 "`relish move status {id}` shows why it stopped; {target} keeps the replica \
                  and keeps trying it, and `relish move resolve {id}` releases it to ordinary \
-                 scheduling. Until the replica runs healthy"
+                 scheduling. A replica can run healthy on an empty volume, so don't go by \
+                 its health"
             ),
         )
     } else {
         (
             "was released",
             format!(
-                "`relish move status {id}` shows why it was released, and `relish status` \
-                 whether the replica runs healthy. Until it does"
+                "`relish move status {id}` shows why it was released. A replica can run \
+                 healthy on an empty volume, so don't go by `relish status`"
             ),
         )
     };
+    let did = match tombstone.mode {
+        MoveMode::Cold => format!("moved {namespace}/{app} replica {ordinal} to {target}"),
+        MoveMode::Failover => {
+            format!("failed {namespace}/{app} replica {ordinal} over to {target}")
+        }
+        MoveMode::Restore => {
+            format!("restored {namespace}/{app} replica {ordinal} onto {target} from an archive")
+        }
+    };
     let mut details = vec![format!(
-        "move {id} set it aside on {node} when it moved {namespace}/{app} replica {ordinal} to \
-         {target}, and {}, so {node} keeps it until you remove it",
+        "move {id} set it aside on {node} when it {did}, and {}, so {node} keeps it until you \
+         remove it",
         if needs_recovery {
             "needs recovery"
         } else {
@@ -2481,6 +2497,17 @@ fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFindi
     if let Some(reason) = &tombstone.reason {
         details.push(format!("why: {reason}"));
     }
+    if failover {
+        details.push(
+            "it may hold writes the failover lost: copy out what you need before you remove it"
+                .to_string(),
+        );
+    }
+    let lost_writes = if failover {
+        " and you've copied out any writes the failover lost"
+    } else {
+        ""
+    };
     details.push(format!(
         "it holds {} bytes on {node}, which nothing frees until it's removed",
         tombstone.disk_bytes
@@ -2493,9 +2520,10 @@ fn move_tombstone_kept_finding(tombstone: &MoveTombstoneObservation) -> WtfFindi
         ),
         details,
         suggestion: format!(
-            "{way_on}, keep {node}'s disk as it is; after that, if nothing needs the old copy, \
-             remove it with `relish volumes delete {app} {path} -n {namespace} --node {node}`, \
-             which can't be undone"
+            "{way_on}: keep {node}'s disk as it is until you've checked the replica has its \
+             data{lost_writes}. After that, if nothing needs the old copy, remove it with \
+             `relish volumes delete {app} {path} -n {namespace} --node {node}`, which can't \
+             be undone"
         ),
         correlated_events: Vec::new(),
         affected_resource: format!("node.{node}"),
@@ -4768,7 +4796,9 @@ fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) 
         .collect();
     // The status names where each copy was set aside from the move's
     // record; nothing has looked for it on the node, so neither sentence
-    // says it's there.
+    // says it's there. Nor has anything read the replica's data, and a
+    // replica runs healthy on an empty volume, so the test is the data,
+    // which the person must check (#3189 review).
     let (shows, was, replica, copy) = match drain.released.len() {
         1 => (
             "shows",
@@ -4793,9 +4823,10 @@ fn drain_move_released_finding(cordon: &CordonObservation, drain: &DrainStatus) 
         details: drain_details(cordon, drain),
         suggestion: format!(
             "a released move doesn't hold the drain, and its replica is scheduled like any \
-             other again: {} {shows} why {was} released, `relish status` whether {replica} \
-             runs healthy, and `relish volumes` whether {copy} still on {node}. Until \
-             {replica} runs healthy elsewhere, keep {node}'s disk as it is",
+             other again: {} {shows} why {was} released, and `relish volumes` whether {copy} \
+             still on {node}. A replica can run healthy on an empty volume, so don't go by \
+             `relish status`: keep {node}'s disk as it is until you've checked {replica} has \
+             its data elsewhere",
             moves.join(", ")
         ),
         correlated_events: Vec::new(),
@@ -12116,8 +12147,8 @@ pub(super) mod tests {
             finding.details,
             [
                 "started by alice at 2026-12-19T21:28:45Z",
-                "released default/db replica 0 (move m4): don't wipe node-3 until db#0 runs \
-                 healthy elsewhere; its last good copy was set aside as \
+                "released default/db replica 0 (move m4): don't wipe node-3 until you've \
+                 checked db#0 has its data elsewhere; its last good copy was set aside as \
                  /data.move-tombstone-m4-e1 on node-3; `relish volumes` lists it if it's \
                  still there",
             ]
@@ -12131,15 +12162,38 @@ pub(super) mod tests {
         assert_eq!(
             finding.suggestion,
             "a released move doesn't hold the drain, and its replica is scheduled like any \
-             other again: `relish move status m4` shows why it was released, `relish status` \
-             whether the replica runs healthy, and `relish volumes` whether the copy the \
-             move set aside is still on node-3. Until the replica runs healthy elsewhere, \
-             keep node-3's disk as it is"
+             other again: `relish move status m4` shows why it was released, and `relish \
+             volumes` whether the copy the move set aside is still on node-3. A replica can \
+             run healthy on an empty volume, so don't go by `relish status`: keep node-3's \
+             disk as it is until you've checked the replica has its data elsewhere"
         );
         assert!(!finding.suggestion.contains("reporting drained"));
         assert!(cordon_notes(&report).is_empty(), "the warning is its row");
         assert!(finding_on(&report, "drain-move-unfinished", "node.node-3").is_none());
         assert!(report.critical.is_empty());
+    }
+
+    /// Several released moves read as several: each replica's data is the
+    /// test, never its health (#3189 review).
+    #[test]
+    fn several_released_moves_ask_for_each_replicas_data_not_its_health() {
+        let mut inputs = healthy_inputs();
+        let mut status = drain(DrainPhase::Drained);
+        status.released = vec![released_move("db", 4), released_move("queue", 5)];
+        inputs.cluster.cordons = available(vec![draining_node(status)]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "drain-move-released", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.suggestion,
+            "a released move doesn't hold the drain, and its replica is scheduled like any \
+             other again: `relish move status m4`, `relish move status m5` show why each was \
+             released, and `relish volumes` whether the copies the moves set aside are still \
+             on node-3. A replica can run healthy on an empty volume, so don't go by `relish \
+             status`: keep node-3's disk as it is until you've checked each replica has its \
+             data elsewhere"
+        );
     }
 
     /// The tombstone `released_move` or a move needing recovery left on
@@ -12155,6 +12209,7 @@ pub(super) mod tests {
             move_id: crate::moves::MoveId(id),
             phase,
             target: "node-b".into(),
+            mode: crate::moves::MoveMode::Cold,
             reason: Some("target node-b was lost".into()),
         }
     }
@@ -12162,8 +12217,9 @@ pub(super) mod tests {
     /// #3189: nothing removes the tombstone of a move that was released,
     /// and it may be the replica's last good copy. With no drain on its
     /// node nothing else in `wtf` says so; the warning names the move, the
-    /// volume and its size, and gives the removal only for after the
-    /// replica runs healthy.
+    /// volume and its size, and gives the removal only for after someone
+    /// has checked the replica has its data: a replica runs healthy on an
+    /// empty volume too, so health isn't the test.
     #[test]
     fn a_released_moves_tombstone_is_a_warning_naming_the_move_and_the_volume() {
         let mut inputs = healthy_inputs();
@@ -12189,10 +12245,11 @@ pub(super) mod tests {
         );
         assert_eq!(
             finding.suggestion,
-            "`relish move status m4` shows why it was released, and `relish status` whether \
-             the replica runs healthy. Until it does, keep node-3's disk as it is; after \
-             that, if nothing needs the old copy, remove it with `relish volumes delete db \
-             /data.move-tombstone-m4-e1 -n default --node node-3`, which can't be undone"
+            "`relish move status m4` shows why it was released. A replica can run healthy on \
+             an empty volume, so don't go by `relish status`: keep node-3's disk as it is \
+             until you've checked the replica has its data. After that, if nothing needs the \
+             old copy, remove it with `relish volumes delete db /data.move-tombstone-m4-e1 \
+             -n default --node node-3`, which can't be undone"
         );
         assert!(finding_on(&report, "volume-orphaned", "node.node-3").is_none());
         assert!(report.critical.is_empty());
@@ -12227,10 +12284,110 @@ pub(super) mod tests {
         assert_eq!(
             finding.suggestion,
             "`relish move status m4` shows why it stopped; node-b keeps the replica and keeps \
-             trying it, and `relish move resolve m4` releases it to ordinary scheduling. \
-             Until the replica runs healthy, keep node-3's disk as it is; after that, if \
-             nothing needs the old copy, remove it with `relish volumes delete db \
+             trying it, and `relish move resolve m4` releases it to ordinary scheduling. A \
+             replica can run healthy on an empty volume, so don't go by its health: keep \
+             node-3's disk as it is until you've checked the replica has its data. After \
+             that, if nothing needs the old copy, remove it with `relish volumes delete db \
              /data.move-tombstone-m4-e1 -n default --node node-3`, which can't be undone"
+        );
+    }
+
+    /// #3189 review: a failover's tombstone is the dead source's old copy,
+    /// which may hold writes the standby never got. The finding says it
+    /// was a failover, and the removal waits for those writes too.
+    #[test]
+    fn a_failovers_tombstone_says_so_and_asks_for_the_lost_writes_first() {
+        use crate::moves::{MoveMode, MovePhase};
+        let mut inputs = healthy_inputs();
+        let mut released = kept_tombstone(4, MovePhase::Released);
+        released.mode = MoveMode::Failover;
+        let mut recovering = kept_tombstone(5, MovePhase::RecoveryRequired);
+        recovering.mode = MoveMode::Failover;
+        recovering.reason = None;
+        inputs.cluster.move_tombstones = available(vec![released, recovering]);
+
+        let report = diagnose(&inputs);
+
+        let kept: Vec<&WtfFinding> = report
+            .warnings
+            .iter()
+            .filter(|finding| finding.id == "move-tombstone-kept")
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(
+            kept[0].details,
+            [
+                "move m4 set it aside on node-3 when it failed default/db replica 0 over to \
+                 node-b, and was released before it completed, so node-3 keeps it until you \
+                 remove it",
+                "why: target node-b was lost",
+                "it may hold writes the failover lost: copy out what you need before you \
+                 remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            kept[0].suggestion,
+            "`relish move status m4` shows why it was released. A replica can run healthy on \
+             an empty volume, so don't go by `relish status`: keep node-3's disk as it is \
+             until you've checked the replica has its data and you've copied out any writes \
+             the failover lost. After that, if nothing needs the old copy, remove it with \
+             `relish volumes delete db /data.move-tombstone-m4-e1 -n default --node node-3`, \
+             which can't be undone"
+        );
+        assert_eq!(
+            kept[1].details,
+            [
+                "move m5 set it aside on node-3 when it failed default/db replica 0 over to \
+                 node-b, and needs recovery, so node-3 keeps it until you remove it",
+                "it may hold writes the failover lost: copy out what you need before you \
+                 remove it",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            kept[1].suggestion,
+            "`relish move status m5` shows why it stopped; node-b keeps the replica and keeps \
+             trying it, and `relish move resolve m5` releases it to ordinary scheduling. A \
+             replica can run healthy on an empty volume, so don't go by its health: keep \
+             node-3's disk as it is until you've checked the replica has its data and \
+             you've copied out any writes the failover lost. After that, if nothing needs \
+             the old copy, remove it with `relish volumes delete db \
+             /data.move-tombstone-m5-e1 -n default --node node-3`, which can't be undone"
+        );
+    }
+
+    /// #3189 review: a restore's tombstone is the volume's old home, set
+    /// aside when an archive was unpacked elsewhere. The details say so;
+    /// the rule for removing it is the cold move's.
+    #[test]
+    fn a_restores_tombstone_says_the_replica_was_restored_from_an_archive() {
+        use crate::moves::{MoveMode, MovePhase};
+        let mut inputs = healthy_inputs();
+        let mut tombstone = kept_tombstone(4, MovePhase::Released);
+        tombstone.mode = MoveMode::Restore;
+        inputs.cluster.move_tombstones = available(vec![tombstone]);
+
+        let report = diagnose(&inputs);
+
+        let finding = finding_on(&report, "move-tombstone-kept", "node.node-3").expect("a warning");
+        assert_eq!(
+            finding.details,
+            [
+                "move m4 set it aside on node-3 when it restored default/db replica 0 onto \
+                 node-b from an archive, and was released before it completed, so node-3 \
+                 keeps it until you remove it",
+                "why: target node-b was lost",
+                "it holds 3221225472 bytes on node-3, which nothing frees until it's removed",
+            ]
+        );
+        assert_eq!(
+            finding.suggestion,
+            "`relish move status m4` shows why it was released. A replica can run healthy on \
+             an empty volume, so don't go by `relish status`: keep node-3's disk as it is \
+             until you've checked the replica has its data. After that, if nothing needs the \
+             old copy, remove it with `relish volumes delete db /data.move-tombstone-m4-e1 \
+             -n default --node node-3`, which can't be undone"
         );
     }
 

@@ -857,9 +857,6 @@ mod tests {
         assert!(table.contains("starts on an empty volume"), "{table}");
     }
 
-    /// The old copy a move left on its source is never declared by name,
-    /// so it used to read as orphaned, "no longer declares", with a
-    /// suggestion to delete it. It's the move's safety copy, which the node
     /// #3189: a copy a move left half-moved on its target stays until
     /// someone removes it, so it's orphaned, and its line names the move
     /// and says it may be incomplete, not that the app dropped the volume.
@@ -912,6 +909,9 @@ mod tests {
         assert_eq!(rows[0].state, VolumeState::Removing);
     }
 
+    /// The old copy a move left on its source is never declared by name,
+    /// so it used to read as orphaned, "no longer declares", with a
+    /// suggestion to delete it. It's the move's safety copy, which the node
     /// removes once the move is safely done: it shows as a tombstone naming
     /// the move, and `--orphaned` (and so `relish wtf`) leaves it out.
     #[test]

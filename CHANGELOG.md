@@ -21,12 +21,12 @@ Not released yet: this is what the train carries.
 
 ### Added
 
-- `relish wtf` warns about a move's tombstone whose move didn't complete, as the `move-tombstone-kept` finding: the move was released or needs recovery, so the node keeps the old copy until you remove it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the command that removes it once the replica runs healthy. A draining node's `drain-move-released` or `drain-move-unfinished` already covers its tombstone, so that one isn't reported twice. `wtf` reads the cluster's list of moves, so it can't warn about a tombstone whose move has left the list ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
+- `relish wtf` warns about a move's tombstone whose move didn't complete, as the `move-tombstone-kept` finding: the move was released or needs recovery, so the node keeps the old copy until you remove it, and it may be the replica's last good one. The finding names the move, the volume, its node and size, and the command that removes it, for once you've checked the replica has its data: a replica can run healthy on an empty volume, so its health isn't the test. A failover's tombstone says so, and asks you to copy out any writes the failover lost first. A draining node's `drain-move-released` or `drain-move-unfinished` already covers its tombstone, so that one isn't reported twice. `wtf` reads the cluster's list of moves, so it can't warn about a tombstone whose move has left the list ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
 - `relish volumes` gives a copy a move left half-moved on its target (`<volume>.move-orphan-<id>`) a reason that names the move and says the copy may be incomplete, where it said the app no longer declares the path; it's still `orphaned`, and `relish wtf`'s `volume-orphaned` warning carries the same reason ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
 
 ### Changed
 
-- Nothing yet.
+- `relish wtf`'s `drain-move-released` warning and the drain's "don't wipe" line (`relish drain status`, the timeline) no longer go by the replica's health: they say to keep the node's disk until you've checked the replica has its data elsewhere, since a replica can run healthy on an empty volume ([#3189](https://github.com/reliaburger/reliaburger/issues/3189)).
 
 ### Fixed
 

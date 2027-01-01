@@ -675,8 +675,10 @@ the tombstone. Either way its line names the move, for
 and `relish wtf` says nothing while its move completed or is still
 finishing. Once the move was released or needs recovery, nothing removes the
 tombstone but you, and `relish wtf` warns with `move-tombstone-kept`, naming
-the move: keep it until the replica runs healthy. A tombstone whose move
-completed you may remove sooner. A tombstone isn't one of the
+the move and, for a failover, saying so: keep it until you've checked the
+replica has its data. A replica can run healthy on an empty volume. If the
+data isn't there, the steps above for reading a tombstone's files get it
+back. A tombstone whose move completed you may remove sooner. A tombstone isn't one of the
 app's volumes: the snapshot schedule and `relish snapshot create` leave it
 out, and so do the copies named `.move-orphan-` and `.move-displaced-` that
 a move sets aside. A restore from archives (`relish snapshot restore --from`)

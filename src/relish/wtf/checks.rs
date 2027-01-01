@@ -201,7 +201,10 @@ pub const CHECKS: &[CheckKind] = &[
                 orphaned, but one whose move was released or needs recovery, as the \
                 cluster's list of moves has it, stays until someone removes it and may be \
                 the replica's last good copy, so it's a warning naming the move and the \
-                volume, unless its node's drain already names it.",
+                volume, unless its node's drain already names it. The warning asks you to \
+                check the replica has its data before you remove the tombstone, since a \
+                replica runs healthy on an empty volume, and says when a failover set it \
+                aside.",
         docs: "11_images-and-volumes.md#removing-a-volume",
         manual: "images-and-volumes",
     },

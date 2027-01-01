@@ -587,8 +587,9 @@ Some work can't move, and the drain names it instead of breaking it:
   the same way, whoever asked for it, with or without `--move-volumes`. A
   move that needs recovery holds the drain until you resolve it; a released
   one doesn't, but `relish drain status` names it first: don't wipe the
-  node until that replica runs healthy elsewhere, since its last good copy
-  may be the one the move set aside there. The status says where it was set
+  node until you've checked that replica has its data elsewhere, since its
+  last good copy may be the one the move set aside there. A replica can run
+  healthy on an empty volume, so its health isn't the test. The status says where it was set
   aside; `relish volumes` lists it if it's still there. A replica with no
   move yet says why: `no move yet:` and the reason, such as the app's budget,
   a rollout in flight, or that the leader is finding a node for it.
@@ -890,7 +891,7 @@ one. The `drained` line is then a warning, and so is the drain's end, and
 both repeat what `relish drain status` says first:
 
 ```text
-node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until db#0 runs healthy elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
+node-2 is drained after 42s: it stays cordoned until relish uncordon node-2; released default/db replica 0 (move m1): don't wipe node-2 until you've checked db#0 has its data elsewhere; its last good copy was set aside as /data.move-tombstone-m1-e1 on node-2; `relish volumes` lists it if it's still there
 ```
 
 `relish timeline --app db` finds all of it: the move, the leader's choice and
@@ -1072,7 +1073,10 @@ it aside; `relish wtf` doesn't count them as orphaned volumes, and the
 snapshot schedule doesn't archive them. `relish wtf` warns about one whose
 move the cluster still lists as released or waiting for recovery
 (`move-tombstone-kept`), with the move, the volume and the command that
-removes it once the replica runs healthy; when the node is draining, its
+removes it, for once you've checked the replica has its data. A replica can
+run healthy on an empty volume, so its health isn't the test. A failover's
+tombstone says so, since it may hold writes the failover lost. When the node
+is draining, its
 drain's warning names the tombstone and this one stays quiet. It can't tell
 about a tombstone whose move the cluster no longer lists, or one the node
 never recorded, so look at `relish volumes` before you wipe a node that was

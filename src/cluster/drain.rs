@@ -1064,11 +1064,12 @@ pub struct ReleasedMove {
 impl ReleasedMove {
     /// What to tell whoever is about to do maintenance on `node`, the
     /// drained node: `released default/db replica 0 (move m4): don't wipe
-    /// node-2 until db#0 runs healthy elsewhere; its last good copy was set
-    /// aside as /data.move-tombstone-m4-e1 on node-2; `relish volumes`
-    /// lists it if it's still there`. The path comes from the move's
-    /// record, and nothing has looked for it on the node, so the sentence
-    /// doesn't say it's there. `relish drain status`, `relish wtf` and the
+    /// node-2 until you've checked db#0 has its data elsewhere; its last
+    /// good copy was set aside as /data.move-tombstone-m4-e1 on node-2;
+    /// `relish volumes` lists it if it's still there`. The path comes from
+    /// the move's record, and nothing has looked for it on the node, so the
+    /// sentence doesn't say it's there. The test is the replica's data, not
+    /// its health: it runs healthy on an empty volume too. `relish drain status`, `relish wtf` and the
     /// timeline all say it in these words.
     pub fn warning(&self, node: &str) -> String {
         let copies: Vec<String> = self
@@ -1077,9 +1078,9 @@ impl ReleasedMove {
             .map(|tombstone| format!("{} on {}", tombstone.path, tombstone.node))
             .collect();
         format!(
-            "released {}/{} replica {} (move {}): don't wipe {node} until {}#{} runs healthy \
-             elsewhere; its last good copy was set aside as {}; `relish volumes` lists it if \
-             it's still there",
+            "released {}/{} replica {} (move {}): don't wipe {node} until you've checked {}#{} \
+             has its data elsewhere; its last good copy was set aside as {}; `relish \
+             volumes` lists it if it's still there",
             self.app.namespace,
             self.app.name,
             self.ordinal,
@@ -1162,8 +1163,9 @@ pub struct DrainStatus {
     /// waits for recovery (the drain doesn't finish then).
     pub moving_cold: Vec<ColdMoveWorkload>,
     /// Moves off the node that were released after they activated: they
-    /// don't hold the drain, but don't wipe the node until each replica
-    /// runs healthy elsewhere, as its last good copy may be the tombstone.
+    /// don't hold the drain, but don't wipe the node until someone has
+    /// checked each replica has its data elsewhere, as its last good copy
+    /// may be the tombstone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<ReleasedMove>,
     /// Replicas that block the drain.
@@ -1876,6 +1878,27 @@ pub fn forced_stop_count(desired: &crate::council::types::DesiredState, app: &Ap
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+
+    /// #3189 review: a replica runs healthy on an empty volume, so the
+    /// warning asks for its data, not its health, before the node is wiped.
+    #[test]
+    fn a_released_moves_warning_asks_for_the_replicas_data_not_its_health() {
+        let released = ReleasedMove {
+            app: AppId::new("db", "default"),
+            ordinal: 0,
+            move_id: crate::moves::MoveId(4),
+            tombstones: vec![TombstoneRef {
+                node: "node-2".into(),
+                path: "/data.move-tombstone-m4-e1".into(),
+            }],
+        };
+        assert_eq!(
+            released.warning("node-2"),
+            "released default/db replica 0 (move m4): don't wipe node-2 until you've checked \
+             db#0 has its data elsewhere; its last good copy was set aside as \
+             /data.move-tombstone-m4-e1 on node-2; `relish volumes` lists it if it's still there"
+        );
+    }
 
     use super::*;
     use crate::meat::types::{NodeId, Placement};

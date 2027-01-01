@@ -595,6 +595,8 @@ fn collect_orphan_volumes(
 
 /// Every node's move tombstones whose move didn't complete (#3189): the
 /// council's record of the move says it was released or needs recovery.
+/// Each says what kind of move set it aside, since a failover's may hold
+/// writes the failover lost.
 ///
 /// A tombstone whose move the council no longer lists can't be judged from
 /// here (only its node's ledger knows), so it isn't evidence. Nor is one
@@ -647,6 +649,20 @@ fn collect_move_tombstones(
             ) {
                 continue;
             }
+            // A failover's tombstone may hold writes the failover lost,
+            // so it's one if either source says so. The node's ledger
+            // (`volume.tombstone`, #3353) is the authority: it's what
+            // makes the node keep the tombstone. But it's `None` until
+            // the node has read its ledger, and a ledger entry written
+            // without the flag reads as a move's, so the council's record
+            // backs it up. Only the record tells a restore from a cold
+            // move: the ledger files both under `Move`.
+            let mode = match volume.tombstone {
+                Some(crate::moves::tombstones::TombstoneOrigin::Failover) => {
+                    crate::moves::MoveMode::Failover
+                }
+                Some(crate::moves::tombstones::TombstoneOrigin::Move) | None => record.mode,
+            };
             builder.values.push(MoveTombstoneObservation {
                 node_id: volumes.node.clone(),
                 namespace: volume.namespace.clone(),
@@ -657,6 +673,7 @@ fn collect_move_tombstones(
                 move_id: record.id,
                 phase: record.phase,
                 target: record.target.0.clone(),
+                mode,
                 reason: record.reason.clone(),
             });
         }
@@ -2832,6 +2849,7 @@ mod tests {
                     move_id: crate::moves::MoveId(5),
                     phase: MovePhase::RecoveryRequired,
                     target: "node-2".into(),
+                    mode: crate::moves::MoveMode::Cold,
                     reason: Some("target node-2 was lost".into()),
                 },
                 MoveTombstoneObservation {
@@ -2844,9 +2862,81 @@ mod tests {
                     move_id: crate::moves::MoveId(4),
                     phase: MovePhase::Released,
                     target: "node-2".into(),
+                    mode: crate::moves::MoveMode::Cold,
                     reason: Some("target node-2 was lost".into()),
                 },
             ]
+        );
+    }
+
+    /// The mode `collect_move_tombstones` gives the one tombstone of move
+    /// 4, whose record says `mode` and whose node's ledger says `origin`.
+    fn collected_mode(
+        mode: crate::moves::MoveMode,
+        origin: Option<crate::moves::tombstones::TombstoneOrigin>,
+    ) -> crate::moves::MoveMode {
+        let collected = vec![node_with_volumes(
+            "node-1",
+            Ok(vec![crate::grill::volume::ManagedVolumeRecord {
+                tombstone: origin,
+                ..tombstone_record("db", "/data.move-tombstone-m4-e2")
+            }]),
+        )];
+        let moves = Ok(vec![crate::moves::MoveRecord {
+            mode,
+            ..move_record(4, "db", crate::moves::MovePhase::Released)
+        }]);
+        let Evidence::Available { value, .. } = collect_move_tombstones(&moves, &collected, 10)
+        else {
+            panic!("expected available evidence");
+        };
+        assert_eq!(value.len(), 1);
+        value[0].mode
+    }
+
+    /// #3189 review: a cold move's tombstone reads as one, whether or not
+    /// the node's ledger has said what set it aside.
+    #[test]
+    fn a_cold_moves_tombstone_is_collected_as_a_cold_moves() {
+        use crate::moves::{MoveMode, tombstones::TombstoneOrigin};
+        assert_eq!(collected_mode(MoveMode::Cold, None), MoveMode::Cold);
+        assert_eq!(
+            collected_mode(MoveMode::Cold, Some(TombstoneOrigin::Move)),
+            MoveMode::Cold
+        );
+    }
+
+    /// #3189 review: a failover's tombstone may hold writes the failover
+    /// lost, so it's a failover's if either source says so: the node's
+    /// ledger, which is what keeps it, or the council's record, when the
+    /// node hasn't read its ledger or it predates the ledger's flag.
+    #[test]
+    fn a_failovers_tombstone_is_collected_as_a_failovers_from_either_source() {
+        use crate::moves::{MoveMode, tombstones::TombstoneOrigin};
+        assert_eq!(collected_mode(MoveMode::Failover, None), MoveMode::Failover);
+        assert_eq!(
+            collected_mode(MoveMode::Failover, Some(TombstoneOrigin::Failover)),
+            MoveMode::Failover
+        );
+        assert_eq!(
+            collected_mode(MoveMode::Failover, Some(TombstoneOrigin::Move)),
+            MoveMode::Failover
+        );
+        assert_eq!(
+            collected_mode(MoveMode::Cold, Some(TombstoneOrigin::Failover)),
+            MoveMode::Failover
+        );
+    }
+
+    /// #3189 review: only the council's record tells a restore from a cold
+    /// move, since the node's ledger files both under "move".
+    #[test]
+    fn a_restores_tombstone_is_collected_as_a_restores() {
+        use crate::moves::{MoveMode, tombstones::TombstoneOrigin};
+        assert_eq!(collected_mode(MoveMode::Restore, None), MoveMode::Restore);
+        assert_eq!(
+            collected_mode(MoveMode::Restore, Some(TombstoneOrigin::Move)),
+            MoveMode::Restore
         );
     }
 
