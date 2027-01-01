@@ -392,7 +392,11 @@ seconds, and hands the build to one that has it. With none, the build stops
 with `no builder available` and two ways out: build the image elsewhere and
 [push it](#pushing-with-docker-podman-skopeo-or-crane), or add a node with
 Buildah. If a node is down or didn't answer, the error names it, because it may
-be the one that can build; try again once it's back. The API gives the same
+be the one that can build; try again once it's back. A node waits 20 seconds
+for its own Buildah. If `buildah --version` takes longer, which a very busy
+node can manage, and no other node can build, the error says that Buildah on
+this node didn't answer within 20 s. Buildah is probably installed, so try
+again. The API gives the same
 errors, as a 503 from `POST /v1/build`. To see who can build, look at `buildah`
 under each node in `GET /v1/capabilities/cluster`. The five-minute tour builds
 `examples/demo/burger` this way. A build has 15 minutes per stage

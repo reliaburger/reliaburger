@@ -2039,7 +2039,7 @@ The cure was already in the building. To pick the platforms, the node asks every
 pub buildah: Option<bool>,
 ```
 
-Why not a plain `bool`? Because there are three answers. `Some(true)` and `Some(false)` come from a Buildah that replied or wasn't there. `None` means `buildah --version` was still running after three seconds. In Go you'd reach for a `*bool` and hope nobody forgets the nil check. With an `Option` the compiler doesn't let you forget. The probe is two lines:
+Why not a plain `bool`? Because there are three answers. `Some(true)` and `Some(false)` come from a Buildah that replied or wasn't there. `None` means `buildah --version` was still running when the node stopped waiting: three seconds for a capability report, which has to fit inside a five-second collection. In Go you'd reach for a `*bool` and hope nobody forgets the nil check. With an `Option` the compiler doesn't let you forget. The probe is two lines:
 
 ```rust
 let answer = tokio::time::timeout(deadline, output).await.ok()?;
@@ -2050,7 +2050,22 @@ Some(answer.is_ok_and(|out| out.status.success()))
 
 Anyone with a token can ask for a node's capabilities, and each request now started a process. So the node keeps its last answer for 15 seconds, which is how long a capability report is valid anyway. The answer sits behind a `tokio::sync::Mutex`, and a request holds the lock while it probes. Ten requests at once therefore start one `buildah`, and nine of them wait for its answer.
 
-The same distinction decides what the error may claim. "No node in this cluster has Buildah" is only true if every node said so. When `node-3` is down or silent, it may be the builder, so the error says that no node *that answered* has Buildah, and names `node-3`.
+Then the merge queue taught us that we'd thrown the third answer away ourselves. Two tests that build with a real Buildah failed in the same run, both with a 503: `no node in this cluster has Buildah on its PATH`. Buildah was installed, and a third Buildah test passed minutes later. The two that failed were the first to start Buildah, side by side, on a busy machine with a cold disk. The node that took each build gave its own Buildah the report's three seconds, and ended the wait with `.unwrap_or(false)`. That one call turned "hasn't answered yet" into "isn't there", and the error told the reader to go and install a program they already had. An operator with a slow node would have been told the same.
+
+There were two mistakes, and each has its own fix. The first is the deadline. Three seconds is right for a report, which anyone may ask for and which mustn't hold up a collection. Somebody who asked for a build would sooner wait than be refused, so a build request gives Buildah 20 seconds (`BUILD_REQUEST_PROBE_TIMEOUT`). The second is the `unwrap_or`. The handler now keeps the `Option` and matches on it at the end:
+
+```rust
+let error = match local {
+    None => silent_builder_error(probe.deadline),
+    Some(_) => no_builder_error(&answers.unheard()),
+};
+```
+
+A `match` on an `Option` must handle both `Some` and `None`, or it doesn't compile. `Some(_)` takes either `bool`; the underscore is a pattern that matches anything and binds no name. A node whose Buildah stayed silent still asks its peers, and hands over the build if one of them can take it. Only if none can does it answer: `Buildah on this node didn't answer within 20 s, and no other node that answered has it. Try again`. It doesn't mention installing anything.
+
+To test this we needed a Buildah that's slow on demand, so `BuildSettings` carries a `BuildahProbe`: the program to run and how long to wait. In production that's `buildah` and 20 seconds. `a_builder_that_answers_after_four_seconds_still_gets_the_build` names a shell script that sleeps for four seconds and expects a 202. `a_builder_that_never_answers_is_not_called_missing` names one that sleeps for 30, waits one second, and expects the new message word for word. Both failed first, with the very message the merge queue got. Real Buildah isn't on the laptops we develop on, so only CI's privileged Linux job runs the two tests that started this.
+
+The same distinction decides what the error may claim about other nodes. "No node in this cluster has Buildah" is only true if every node said so. When `node-3` is down or silent, it may be the builder, so the error says that no node *that answered* has Buildah, and names `node-3`.
 
 `find_peer_builders` used to take the whole table of reports to look up one flag. Now it takes the question: `can_build: impl Fn(&str) -> bool`, any function from a node's name to yes or no. The handler passes a closure over the answers, and the unit test passes `|node| node == "builder"`.
 

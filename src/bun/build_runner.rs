@@ -51,6 +51,14 @@ pub const RUNNING_BUILD_DEADLINE_SECS: u64 = 24 * 3600;
 /// state to Raft: long enough to ride out a leader election.
 const FINAL_STATE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long a build request waits for this node's own Buildah to answer.
+///
+/// Far longer than the capability report's [`BUILDAH_PROBE_TIMEOUT`], which
+/// has to fit inside a five-second collection. Only someone who asked for a
+/// build waits this long, and the first `buildah --version` on a busy node
+/// with a cold disk has taken over three seconds.
+pub const BUILD_REQUEST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// How this node runs image builds.
 #[derive(Debug, Clone)]
 pub struct BuildSettings {
@@ -61,6 +69,27 @@ pub struct BuildSettings {
     /// `[images] build_cache_max_bytes`: how much Buildah storage may stay
     /// behind after a build's own images are removed.
     pub cache_max_bytes: u64,
+    /// How a build request asks whether this node's Buildah is there.
+    pub probe: BuildahProbe,
+}
+
+/// The program that answers for Buildah, and how long a build request waits
+/// for it. Tests name a script and a short wait.
+#[derive(Debug, Clone)]
+pub struct BuildahProbe {
+    /// Run as `<program> --version`.
+    pub program: std::path::PathBuf,
+    /// How long it has to answer.
+    pub deadline: std::time::Duration,
+}
+
+impl Default for BuildahProbe {
+    fn default() -> Self {
+        Self {
+            program: "buildah".into(),
+            deadline: BUILD_REQUEST_PROBE_TIMEOUT,
+        }
+    }
 }
 
 impl BuildSettings {
@@ -70,6 +99,7 @@ impl BuildSettings {
             timeout_secs,
             storage: crate::pickle::build::BuildahStorage::under(storage_base),
             cache_max_bytes,
+            probe: BuildahProbe::default(),
         }
     }
 
@@ -1005,12 +1035,16 @@ async fn probe_buildah(program: &std::path::Path, deadline: std::time::Duration)
     Some(answer.is_ok_and(|out| out.status.success()))
 }
 
-/// Whether this node can build, probed now. A Buildah that doesn't answer in
-/// time can't.
-pub async fn local_buildah_available() -> bool {
-    probe_buildah("buildah".as_ref(), BUILDAH_PROBE_TIMEOUT)
-        .await
-        .unwrap_or(false)
+/// Why a build was refused when this node's own Buildah didn't answer within
+/// `waited` and no peer that answered can build. It says nothing of Buildah
+/// being absent: a slow answer is usually a busy node, and trying again is
+/// the way out.
+pub fn silent_builder_error(waited: std::time::Duration) -> String {
+    format!(
+        "no builder available: Buildah on this node didn't answer within {} s, and no other \
+         node that answered has it. Try again",
+        waited.as_secs()
+    )
 }
 
 /// The last answer a probe gave, and when.
@@ -1858,7 +1892,12 @@ pub async fn build_submit_handler(
         }
     }
 
-    if local_buildah_available().await {
+    // `None` is a Buildah that didn't answer in time, which isn't one that
+    // is absent: a peer may still take the build, and if none can, the error
+    // says which of the two it was.
+    let probe = &state.build.probe;
+    let local = probe_buildah(&probe.program, probe.deadline).await;
+    if local == Some(true) {
         return accept_build(&state, known.as_deref(), request).await;
     }
 
@@ -1877,9 +1916,13 @@ pub async fn build_submit_handler(
         None => Vec::new(),
     };
     if candidates.is_empty() {
+        let error = match local {
+            None => silent_builder_error(probe.deadline),
+            Some(_) => no_builder_error(&answers.unheard()),
+        };
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": no_builder_error(&answers.unheard()) })),
+            Json(serde_json::json!({ "error": error })),
         )
             .into_response();
     }
@@ -2005,12 +2048,19 @@ pub async fn build_run_handler(
     if let Err(resp) = crate::sesame::auth::require_system(auth.as_deref()) {
         return resp;
     }
-    if !local_buildah_available().await {
+    let probe = &state.build.probe;
+    let refusal = match probe_buildah(&probe.program, probe.deadline).await {
+        Some(true) => None,
+        Some(false) => Some("buildah is not on this node's PATH".to_string()),
+        None => Some(format!(
+            "buildah on this node didn't answer within {} s",
+            probe.deadline.as_secs()
+        )),
+    };
+    if let Some(error) = refusal {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": "buildah is not on this node's PATH, or didn't answer"
-            })),
+            Json(serde_json::json!({ "error": error })),
         )
             .into_response();
     }
