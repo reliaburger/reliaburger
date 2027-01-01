@@ -10084,7 +10084,9 @@ fn council_app_evidence_names_where_a_forced_drain_stopped_a_volume_app() {
         desired.last_placed_nodes.insert(db.clone(), last);
         desired.scheduling.insert(db, placed);
         change(&mut desired);
-        let row = serde_json::to_value(&council_app_evidence(&desired, None)[0]).unwrap();
+        let row =
+            serde_json::to_value(&council_app_evidence(&desired, None, &Default::default())[0])
+                .unwrap();
         serde_json::from_value(row["force_stopped_on"].clone()).unwrap_or_default()
     };
     let one = "image = \"x:1\"\n[[volumes]]\npath = \"/data\"\n";
