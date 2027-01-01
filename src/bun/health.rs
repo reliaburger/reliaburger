@@ -930,6 +930,39 @@ mod tests {
             assert_eq!(health.describe(), "starting 2m10s/10m");
         }
 
+        /// #3375: how long a check has been failing is measured from the
+        /// first failure in a row, and a pass ends it. An HTTP failure is
+        /// named by its status.
+        #[test]
+        fn a_failing_check_counts_from_its_first_failure_in_a_row() {
+            let now = Instant::now();
+            let mut counters = HealthCounters::new();
+            counters.start_startup(now);
+            counters.record_unhealthy(now);
+            counters.record_healthy();
+            counters.record_unhealthy(now + Duration::from_secs(5));
+            counters.record_unhealthy(now + Duration::from_secs(8));
+            counters.last_failure = failure_words(HealthStatus::Unhealthy, None, Some(503));
+            let health = |counters: &HealthCounters| {
+                instance_health(
+                    ContainerState::HealthWait,
+                    counters,
+                    &config(),
+                    now + Duration::from_secs(12),
+                )
+                .unwrap()
+            };
+            let failing = health(&counters);
+            assert_eq!(failing.for_seconds, Some(12));
+            assert_eq!(failing.failing_seconds, Some(7));
+            assert_eq!(failing.failed_probes, 2);
+            assert_eq!(failing.last_failure.as_deref(), Some("503"));
+            counters.record_healthy();
+            let passing = health(&counters);
+            assert_eq!(passing.failing_seconds, None);
+            assert_eq!(passing.failed_probes, 0);
+        }
+
         #[test]
         fn a_not_ready_instance_says_when_it_restarts_and_why() {
             let now = Instant::now();

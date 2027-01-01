@@ -697,7 +697,11 @@ fn phase(
             format!("placed on {}", on.join(", "))
         });
     }
-    if running >= desired && rolled_out == Some(false) && failing.is_empty() {
+    if running >= desired
+        && rolled_out == Some(false)
+        && failing.is_empty()
+        && evidence.rollout_failed.is_none()
+    {
         parts.push("finishing the rollout".to_string());
     }
     if let Some(routes) = routes {
@@ -2392,6 +2396,7 @@ mod tests {
         .await;
         assert!(report.gave_up);
         assert_eq!(report.apps[0].failing_count, 0);
+        assert_eq!(report.apps[0].phase, "1/1 running");
         let mut data = data(report.apps, false);
         data.gave_up = true;
         let text = render(&data);
@@ -2511,7 +2516,7 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/v1/nodes/node-1/relay/v1/logs/entries/web/default",
-                get(|| std::future::pending::<()>()),
+                get(std::future::pending::<()>),
             )
             .route(
                 "/v1/nodes/node-2/relay/v1/logs/entries/web/default",

@@ -6787,6 +6787,17 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-placement-apply_wait_names_a_wrong_health_path_while_it_waits",
+          "binary": "reliaburger::placement",
+          "test": "apply_wait_names_a_wrong_health_path_while_it_waits",
+          "requires": [
+            "cluster-tests"
+          ],
+          "sources": [
+            "tests/placement.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-placement-apply_wait_returns_only_once_every_node_routes_to_the_service",
           "binary": "reliaburger::placement",
           "test": "apply_wait_returns_only_once_every_node_routes_to_the_service",

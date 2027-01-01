@@ -144,7 +144,7 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
         last_failure: None,
     };
     if let Some(ops) = notes {
-        ops.note_rollout_check(id, Some(check.clone())).await;
+        ops.note_rollout_check(id, &check).await;
     }
     // At least one probe runs even if `initial_delay` consumed the deadline,
     // so a tight `health_timeout` degrades to a single-shot check rather than
@@ -184,7 +184,7 @@ pub(super) async fn wait_instance_healthy<G: Grill>(
         let probed_at = std::time::Instant::now();
         check.record(failure, probed_at);
         if let Some(ops) = notes {
-            ops.note_rollout_check(id, Some(check.clone())).await;
+            ops.note_rollout_check(id, &check).await;
         }
         let Some(why) = &check.last_failure else {
             consecutive += 1;

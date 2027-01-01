@@ -21,10 +21,10 @@ pub(super) enum DeployOp {
         report: Result<crate::bun::probe::ProbeReport, crate::bun::probe::ProbeError>,
     },
     /// How a rollout's wait for its replacement is going, for the instance's
-    /// status; `None` once it's ready (#3375). Nothing waits on it.
+    /// status (#3375). Nothing waits on it.
     NoteRolloutCheck {
         instance_id: InstanceId,
-        check: Option<Box<crate::bun::health::RolloutCheck>>,
+        check: Box<crate::bun::health::RolloutCheck>,
     },
     /// Enforce the image trust policy on one image reference (an app's or an
     /// init container's); returns the digest-pinned image, if any.
@@ -1088,14 +1088,14 @@ impl DeployOps {
     pub(super) async fn note_rollout_check(
         &self,
         instance_id: &InstanceId,
-        check: Option<crate::bun::health::RolloutCheck>,
+        check: &crate::bun::health::RolloutCheck,
     ) {
         // A closed loop is a node shutting down: no status to keep right.
         let _ = self
             .tx
             .send(DeployOp::NoteRolloutCheck {
                 instance_id: instance_id.clone(),
-                check: check.map(Box::new),
+                check: Box::new(check.clone()),
             })
             .await;
     }
@@ -1558,7 +1558,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             DeployOp::NoteRolloutCheck { instance_id, check } => {
                 // One gone since the probe has no status to note it in.
                 if let Some(instance) = self.supervisor.get_instance_mut(&instance_id) {
-                    instance.rollout_check = check.map(|check| *check);
+                    instance.rollout_check = Some(*check);
                 }
             }
             DeployOp::EnforceImageSignature { image, reply } => {

@@ -9270,6 +9270,156 @@ async fn apply_wait_returns_once_the_apps_run_and_names_what_never_does() {
     }
 }
 
+/// Answer HTTP requests on `listener` until the test ends: 200 for `/`, 404
+/// for any other path, noting when the first 404 went out.
+async fn answer_only_the_root(
+    listener: tokio::net::TcpListener,
+    first_miss: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    while let Ok((mut socket, _)) = listener.accept().await {
+        let mut request = [0; 1024];
+        let Ok(read @ 1..) = socket.read(&mut request).await else {
+            continue;
+        };
+        let status = if request[..read].starts_with(b"GET / ") {
+            "200 OK"
+        } else {
+            first_miss.get_or_init(tokio::time::Instant::now);
+            "404 Not Found"
+        };
+        let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = socket.write_all(answer.as_bytes()).await;
+    }
+}
+
+/// #3375: a wrong health path is named, with the node, the answer and the
+/// app's own lines, while `relish apply --wait` still waits: on a first
+/// deploy, and on a replacement while the old version serves. With `[deploy]
+/// max_failed_probes` the rollout ends long before its `health_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "slow multi-node placement acceptance; run with make test-cluster"]
+async fn apply_wait_names_a_wrong_health_path_while_it_waits() {
+    use reliaburger::relish::apply_wait;
+    use reliaburger::relish::failing_checks::FailingCheck;
+
+    let shutdown = CancellationToken::new();
+    let cluster_ports = lease_cluster_ports();
+    let base = cluster_ports.base;
+    let n1 = start_node("h1", base, vec![], &shutdown).await;
+    let n2 = start_node("h2", base + 4, vec![local(base)], &shutdown).await;
+    let n3 = start_node("h3", base + 8, vec![local(base)], &shutdown).await;
+    let nodes = [&n1, &n2, &n3];
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            nodes.iter().any(|n| *n.thinks_leader.borrow())
+        })
+        .await,
+        "no leader elected"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await; // let reports land
+    let follower = nodes
+        .iter()
+        .find(|n| !*n.thinks_leader.borrow())
+        .expect("a follower");
+    let poll = Duration::from_millis(250);
+
+    // The test answers the probes, so the instances only have to run. The
+    // app has no `port`: a host app with one rolls stop-first.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let web = |path: &str, version: u32, deploy: &str| {
+        manifest(&format!(
+            r#"
+            [app.web]
+            script = "echo serving version {version}; exec sleep 600"
+            [app.web.health]
+            port = {port}
+            path = "{path}"
+            interval = 1
+            [app.web.deploy]
+            health_timeout = "40s"
+            {deploy}
+        "#
+        ))
+    };
+    let first_miss = std::sync::Arc::new(std::sync::OnceLock::new());
+    tokio::spawn(answer_only_the_root(
+        listener,
+        std::sync::Arc::clone(&first_miss),
+    ));
+    let named = |check: &FailingCheck, version: u32| {
+        assert_eq!(check.check, format!("http port {port} path /healthz"));
+        assert_eq!(check.reason, "404");
+        let logs = check.logs.as_ref().map(|logs| logs.lines().to_vec());
+        assert_eq!(logs, Some(vec![format!("serving version {version}")]));
+    };
+
+    // A first deploy: timed out, still starting, and named. How soon it was
+    // named is measured beside the wait, on the same view of the cluster.
+    let (_first, source) = web("/healthz", 1, "");
+    let seen_at = async {
+        let targets = apply_wait::targets(
+            &reliaburger::config::Config::parse("[app.web]\nscript = \"true\"").unwrap(),
+        );
+        loop {
+            if let Ok(observation) = apply_wait::observe(&follower.client).await
+                && apply_wait::assess(&targets, &observation)[0].failing_count > 0
+            {
+                return tokio::time::Instant::now();
+            }
+            tokio::time::sleep(poll).await;
+        }
+    };
+    let (data, seen_at) = tokio::join!(
+        apply_and_wait_once_routed(&source, Duration::from_secs(20), poll, &follower.client),
+        async { tokio::time::timeout(Duration::from_secs(60), seen_at).await }
+    );
+    let named_after = seen_at.expect("never named") - *first_miss.get().unwrap();
+    eprintln!("named {named_after:?} after the first failed probe");
+    // Two seconds is the goal; the rest is for a loaded test machine.
+    assert!(named_after < Duration::from_secs(6), "{named_after:?}");
+    assert!(!data.ready && !data.gave_up, "{data:#?}");
+    assert_eq!(data.apps[0].failing_count, 1, "{data:#?}");
+    let check = &data.apps[0].failing[0];
+    assert!(check.current, "{data:#?}");
+    named(check, 1);
+    assert!(!data.apps[0].phase.contains("failed"), "{data:#?}");
+
+    // The right path: ready, and nothing is failing any more.
+    let (_second, source) = web("/", 2, "");
+    let data =
+        apply_and_wait_once_routed(&source, Duration::from_secs(90), poll, &follower.client).await;
+    assert!(data.ready, "{data:#?}");
+    assert_eq!(data.apps[0].failing, []);
+    let serving = running_instances(&nodes, "web").await;
+    assert_eq!(serving.len(), 1);
+
+    // A replacement with the wrong path again: it's named, and the rollout
+    // fails after five probes in a row, not at 40 s. The old one serves on.
+    let (_third, source) = web("/healthz", 3, "max_failed_probes = 5");
+    let started = tokio::time::Instant::now();
+    let data =
+        apply_and_wait_once_routed(&source, Duration::from_secs(90), poll, &follower.client).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(35), "took {took:?}: {data:#?}");
+    assert!(!data.ready && data.gave_up, "{data:#?}");
+    let check = data.apps[0].failing.first().expect("the last check seen");
+    assert!(!check.current, "{data:#?}");
+    named(check, 3);
+    assert_eq!(check.max_failed_probes, Some(5));
+    let reason = data.apps[0].reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("5 times in a row"), "{reason}");
+    assert_eq!(running_instances(&nodes, "web").await, serving);
+
+    shutdown.cancel();
+    for n in nodes {
+        if let Some(c) = &n.handle.council {
+            c.shutdown().await.ok();
+        }
+    }
+}
+
 /// #2570: when `relish apply --wait` says a service is ready, every node
 /// already routes its clients to every replica. Seen on a 0.3.3 quickstart:
 /// a Redis `queue` and a worker connecting to `queue:6379` failed with
