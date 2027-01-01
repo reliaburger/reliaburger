@@ -1065,6 +1065,27 @@ timeouts and unconfirmed cleanup. The server must grant
 `provision_isolated_workloads`. Any failure exits non-zero. `--chaos` runs the
 destructive recovery catalogue instead; see `chaos`.
 
+`relish test` decides how far it may go from the node's `[testing]` policy,
+which it reads before the first case. Partway through an upgrade your
+`relish` is often older than the node it talks to, and the node's policy may
+have a field that `relish` doesn't know. It can't tell what that field
+forbids. So it stops before it asks for a lease, and names the field (the
+one here is made up):
+
+```text
+error: this relish (1.0.0) can't read all of the test policy on node node-1 (1.1.0): it doesn't know test_policy.forbidden_hours, so it stopped before changing anything; upgrade relish to 1.1.0 and run this again
+```
+
+Nothing changed on the cluster. Under `-o json` the error code is `conflict`.
+`relish test --chaos`, `relish bench` and `relish gym run` stop the same way,
+because they also change or break things on the policy's say-so. Only a
+policy field does this. A capability, an operation or an endpoint the older
+`relish` can't name stops nothing: it reads the capability as unknown and the
+operation as not granted, so it can only do less. Commands that just look,
+such as `relish wtf`, use what they can read and don't mention the rest. The
+node enforces its own policy on every request whichever `relish` sent it;
+the stop saves you a suite that dies halfway.
+
 `--profile move` is a conformance profile: it runs the `moves` cases and
 judges them against a versioned manifest (`move/1`) that names every case it
 requires. The report says `conformant` only when each required case ran and
@@ -1107,6 +1128,12 @@ run, stops on a typed placement refusal, and rechecks all counted workloads.
 An API failure, incomplete evidence or deadline expiry is a failed measurement.
 Once a suite has started, a timeout, API error or uncertain cleanup fails the
 run (non-zero exit) instead of becoming a green skip.
+
+Like `relish test`, `bench` stops before its first lease when the node's test
+policy has a field this `relish` doesn't know, and tells you to upgrade
+`relish`. Each suite reads the policy again before it starts, so a node
+upgraded under a running bench fails the suites that follow, not the
+cluster.
 
 For job throughput, select a fixed-window scenario instead of the ordinary
 suite. For example, `relish bench --scenario jobs-shared-containers` runs for

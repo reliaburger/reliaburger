@@ -384,7 +384,11 @@ async fn run_one(
             .any(|capability| capabilities.state(*capability) == CapabilityState::Unknown);
     let refreshed;
     let capabilities = if refresh_capabilities {
-        match tokio::time::timeout(timeout.min(Duration::from_secs(5)), client.capabilities()).await
+        match tokio::time::timeout(
+            timeout.min(Duration::from_secs(5)),
+            client.capabilities_for_change(),
+        )
+        .await
         {
             Ok(Ok(report)) => {
                 refreshed = report;
@@ -1003,6 +1007,48 @@ mod tests {
 
         assert_eq!(report.passed, 2, "{:?}", report.results);
         assert!(CHAOS_BODY_RAN.load(Ordering::SeqCst));
+    }
+
+    /// A chaos case reads the node's evidence and policy again when its
+    /// turn comes. If that policy now has a field this `relish` can't read
+    /// (the node was upgraded while the case queued), the case ends
+    /// `Unknown` before it asks for its lease, and its body never runs.
+    #[tokio::test]
+    async fn a_refreshed_policy_this_relish_cannot_read_stops_the_case_before_its_lease() {
+        use crate::relish::client::newer_node;
+        static BODY_RAN: AtomicBool = AtomicBool::new(false);
+
+        async fn body(_ctx: TestContext) -> Result<(), String> {
+            BODY_RAN.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        BODY_RAN.store(false, Ordering::SeqCst);
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let mut stale = full_capabilities();
+        stale.expires_at_unix_ms = 0;
+        let mut config = config(BunClient::new_with_token(&node.address, None), stale, 1);
+        config.lease_ownership = LeaseOwnership::Required;
+        let report = run(
+            vec![chaos_case(
+                "destructive",
+                &[Capability::Ebpf],
+                testkit_case!(body),
+            )],
+            config,
+        )
+        .await
+        .unwrap();
+
+        match &report.results[0].outcome {
+            TestOutcome::Unknown { reason, .. } => {
+                assert!(reason.contains("test_policy.forbidden_hours"), "{reason}");
+                assert!(reason.contains("upgrade relish"), "{reason}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+        assert!(!BODY_RAN.load(Ordering::SeqCst));
+        assert_eq!(node.requests(), ["GET /v1/capabilities"]);
     }
 
     #[tokio::test]

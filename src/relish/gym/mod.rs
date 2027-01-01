@@ -88,8 +88,8 @@ fn refuse(reason: impl Into<String>) -> RelishError {
     }
 }
 
-/// `relish gym run`.
-pub async fn run(args: RunArgs) -> Result<CommandOutcome, RelishError> {
+/// `relish gym run`, against the cluster `client` talks to.
+pub async fn run(args: RunArgs, client: BunClient) -> Result<CommandOutcome, RelishError> {
     // Every check that needs no cluster comes first, so a typo sends nothing.
     namespace::check_name(&args.namespace).map_err(|error| flag("namespace", error.to_string()))?;
     let scenarios =
@@ -121,11 +121,14 @@ pub async fn run(args: RunArgs) -> Result<CommandOutcome, RelishError> {
         ));
     }
 
-    let cluster = LiveCluster::new(BunClient::default_local());
+    let cluster = LiveCluster::new(client);
     let facts = cluster
-        .facts()
+        .facts_before_changes()
         .await
-        .map_err(|error| refuse(error.to_string()))?;
+        .map_err(|error| match error {
+            unread @ RelishError::UnreadTestPolicy(_) => unread,
+            error => refuse(error.to_string()),
+        })?;
     let found = cluster
         .workloads(&args.namespace)
         .await
@@ -446,3 +449,46 @@ pub async fn baseline() -> Result<(), RelishError> {
 
 /// The default solver budget.
 pub const DEFAULT_TIMEOUT: &str = "10m";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gym breaks apps on purpose. An older `relish` that can't read
+    /// all of the node's test policy stops before it lists, deploys or
+    /// breaks anything, and before it writes its output directory (#3404).
+    #[tokio::test]
+    async fn a_policy_field_this_relish_cannot_read_stops_the_gym_before_any_change() {
+        use crate::relish::client::newer_node;
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let scratch = tempfile::tempdir().unwrap();
+        let out = scratch.path().join("gym-out");
+        let error = run(
+            RunArgs {
+                namespace: "agent-staging".to_string(),
+                solver: "baseline".to_string(),
+                scenarios: Vec::new(),
+                runs: 1,
+                timeout: "60s".to_string(),
+                out: Some(out.clone()),
+                image: None,
+                yes: true,
+                confirm_namespace: None,
+                output: OutputFormat::Human,
+            },
+            BunClient::new(&node.address),
+        )
+        .await
+        .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("test_policy.forbidden_hours"), "{message}");
+        assert!(message.contains("upgrade relish"), "{message}");
+        assert!(
+            matches!(error, RelishError::UnreadTestPolicy(_)),
+            "{error:?}"
+        );
+        assert_eq!(node.requests(), ["GET /v1/capabilities"]);
+        assert!(!out.exists());
+    }
+}

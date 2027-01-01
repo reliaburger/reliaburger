@@ -47,9 +47,14 @@ async fn run_with_client(
         },
     )
     .await
-    .map_err(|error| RelishError::ApiError {
-        status: 0,
-        body: error.to_string(),
+    .map_err(|error| match error {
+        crate::testkit::bench::BenchRunnerError::UnreadTestPolicy(unread) => {
+            RelishError::UnreadTestPolicy(unread)
+        }
+        error => RelishError::ApiError {
+            status: 0,
+            body: error.to_string(),
+        },
     })?;
 
     let comparison = match args.compare {
@@ -310,5 +315,39 @@ mod tests {
             validate_risk_flags(&args),
             Err(RelishError::InvalidFlag { ref flag, .. }) if flag == "capacity"
         ));
+    }
+
+    /// `relish bench` deploys leased workloads, and with `--disruptive` or
+    /// `--capacity` it kills a leader or fills the cluster. An older
+    /// `relish` that can't read all of the node's test policy stops first:
+    /// the node saw one read and nothing else (#3404).
+    #[tokio::test]
+    async fn a_policy_field_this_relish_cannot_read_stops_the_bench_before_any_change() {
+        use crate::relish::client::newer_node;
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let Err(error) = run_with_client(
+            BenchArgs {
+                quick: true,
+                compare: None,
+                capacity: true,
+                disruptive: true,
+                yes: true,
+                output: OutputFormat::Human,
+            },
+            BunClient::new(&node.address),
+        )
+        .await
+        else {
+            panic!("the bench must refuse");
+        };
+
+        let message = error.to_string();
+        assert!(message.contains("test_policy.forbidden_hours"), "{message}");
+        assert!(message.contains("upgrade relish"), "{message}");
+        assert!(
+            matches!(error, RelishError::UnreadTestPolicy(_)),
+            "{error:?}"
+        );
+        assert_eq!(node.requests(), ["GET /v1/capabilities"]);
     }
 }

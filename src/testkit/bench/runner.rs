@@ -40,6 +40,9 @@ pub enum BenchRunnerError {
     /// The bounded cross-node fingerprint collection failed.
     #[error("could not collect cluster capability evidence: {0}")]
     ClusterCapabilities(String),
+    /// The node's test policy has a field this relish doesn't know.
+    #[error("{0}")]
+    UnreadTestPolicy(crate::relish::client::UnreadTestPolicy),
     /// A council-enabled node did not return its voter topology.
     #[error("could not inspect council topology: {0}")]
     Council(String),
@@ -52,10 +55,18 @@ pub async fn run(
 ) -> Result<BenchReport, BenchRunnerError> {
     let started_at = crate::testkit::runner::now_rfc3339();
     let started = Instant::now();
+    // Every suite deploys, and two of them break or fill the cluster on
+    // the policy's say-so, so a policy this relish can't read in full
+    // stops the run before its first lease (#3404).
     let initial = client
-        .capabilities()
+        .capabilities_for_change()
         .await
-        .map_err(|error| BenchRunnerError::LocalCapabilities(error.to_string()))?;
+        .map_err(|error| match error {
+            crate::relish::RelishError::UnreadTestPolicy(unread) => {
+                BenchRunnerError::UnreadTestPolicy(unread)
+            }
+            error => BenchRunnerError::LocalCapabilities(error.to_string()),
+        })?;
     let cluster = client
         .cluster_capabilities()
         .await
@@ -212,7 +223,7 @@ where
 }
 
 async fn refresh_capabilities(client: &BunClient) -> Result<ClusterCapabilities, String> {
-    match tokio::time::timeout(Duration::from_secs(5), client.capabilities()).await {
+    match tokio::time::timeout(Duration::from_secs(5), client.capabilities_for_change()).await {
         Ok(Ok(capabilities)) => Ok(capabilities),
         Ok(Err(error)) => Err(format!("capability refresh failed: {error}")),
         Err(_) => Err("capability refresh timed out".to_string()),
@@ -287,5 +298,23 @@ mod tests {
         .await;
 
         assert_eq!(result, Err("timed out after 1 ms".to_string()));
+    }
+
+    /// Each suite reads the policy again before it takes its lease. If the
+    /// node was upgraded under a running bench, the suite fails there.
+    #[tokio::test]
+    async fn a_refreshed_policy_this_relish_cannot_read_fails_the_suite_before_its_lease() {
+        use crate::relish::client::newer_node;
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let reason = refresh_capabilities(&BunClient::new(&node.address))
+            .await
+            .unwrap_err();
+        assert!(reason.contains("test_policy.forbidden_hours"), "{reason}");
+        assert!(reason.contains("upgrade relish"), "{reason}");
+
+        let node = newer_node::serve(newer_node::report("node-1")).await;
+        refresh_capabilities(&BunClient::new(&node.address))
+            .await
+            .expect("names outside the policy's fields stop nothing");
     }
 }

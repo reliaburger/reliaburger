@@ -1776,6 +1776,17 @@ peer on a later release may name a capability, an operation, an endpoint or a
 policy field the collecting node doesn't know: the collector leaves those out
 of that peer's report and lists them in the entry's `unread` (#3404).
 
+Relish reads both answers the same way, because during a rolling upgrade it
+is the older side: what the node's report names that this `relish` doesn't
+know is set aside, and for the cluster view added to each entry's `unread`.
+Commands that only look (`wtf`, the quickstart's settle check, the bench
+fingerprint) use the rest. `relish test`, `test --chaos`, `bench` and
+`gym run` change the cluster after consulting `test_policy`, so they read
+through `BunClient::capabilities_for_change`: an unread `test_policy` field
+refuses the command before its first change (`RelishError::UnreadTestPolicy`,
+`conflict` under `-o json`), and the per-case and per-suite refresh refuses
+the same way. An unread capability, operation or endpoint refuses nothing.
+
 **`relish test --chaos`**
 
 Runs five serial recovery scenarios: council leader failure, a dead worker

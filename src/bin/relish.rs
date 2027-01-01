@@ -5000,18 +5000,21 @@ async fn main() -> ExitCode {
                         confirm_namespace,
                     } = *options;
                     finish_outcome(
-                        gym::run(gym::RunArgs {
-                            namespace,
-                            solver,
-                            scenarios,
-                            runs,
-                            timeout,
-                            out,
-                            image,
-                            yes,
-                            confirm_namespace,
-                            output: cli.output,
-                        })
+                        gym::run(
+                            gym::RunArgs {
+                                namespace,
+                                solver,
+                                scenarios,
+                                runs,
+                                timeout,
+                                out,
+                                image,
+                                yes,
+                                confirm_namespace,
+                                output: cli.output,
+                            },
+                            reliaburger::relish::client::BunClient::default_local(),
+                        )
                         .await,
                     )
                 }

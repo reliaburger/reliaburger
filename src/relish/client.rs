@@ -1924,15 +1924,61 @@ impl BunClient {
     /// The test runner, `wtf` and `bench` all consult this before deciding
     /// whether a check is meaningful, so that an absent subsystem reports as
     /// skipped rather than as a mysterious failure.
+    ///
+    /// The node may run a later release than this `relish`, which is how
+    /// every rolling upgrade starts. What its report names that this
+    /// binary doesn't know is left out
+    /// ([`read_report`](crate::bun::capabilities::read_report)). That's
+    /// right for a command that only looks. One that changes the cluster
+    /// after consulting the policy calls
+    /// [`capabilities_for_change`](Self::capabilities_for_change).
     pub async fn capabilities(
         &self,
     ) -> Result<crate::bun::capabilities::ClusterCapabilities, RelishError> {
-        let mut report: crate::bun::capabilities::ClusterCapabilities =
-            self.get_typed_json("/v1/capabilities").await?;
+        Ok(self.capabilities_read().await?.report)
+    }
+
+    /// [`capabilities`](Self::capabilities), with what was left out.
+    pub async fn capabilities_read(
+        &self,
+    ) -> Result<crate::bun::capabilities::ReadReport, RelishError> {
+        let mut read = self.node_report().await?;
         if let Some(endpoints) = &self.service_endpoints {
-            report.service_endpoints = endpoints.clone();
+            read.report.service_endpoints = endpoints.clone();
         }
-        Ok(report)
+        Ok(read)
+    }
+
+    /// The node's capabilities, for a command that is about to test, break
+    /// or load the cluster and decides how far to go from `test_policy`.
+    ///
+    /// If that policy has a field this binary doesn't know, the field may
+    /// be a restriction, and a policy read without it looks more
+    /// permissive than the one the node wrote. So this refuses with
+    /// [`RelishError::UnreadTestPolicy`], and the caller must call it
+    /// before its first change. The node enforces its own policy on every
+    /// request regardless; this is the second guard, not the only one.
+    ///
+    /// An unread capability, operation or endpoint doesn't refuse: without
+    /// it the command can only conclude it may do less.
+    pub async fn capabilities_for_change(
+        &self,
+    ) -> Result<crate::bun::capabilities::ClusterCapabilities, RelishError> {
+        let read = self.capabilities_read().await?;
+        let fields = read.unread_policy_fields();
+        if !fields.is_empty() {
+            return Err(RelishError::UnreadTestPolicy(UnreadTestPolicy {
+                node_id: read.report.node_id,
+                node_version: read.report.version,
+                fields,
+            }));
+        }
+        Ok(read.report)
+    }
+
+    async fn node_report(&self) -> Result<crate::bun::capabilities::ReadReport, RelishError> {
+        let document = self.get_typed_json("/v1/capabilities").await?;
+        crate::bun::capabilities::read_report(document).map_err(unparsed_response)
     }
 
     /// The registry origin this managed connection declares (a quickstart
@@ -1946,14 +1992,19 @@ impl BunClient {
     pub async fn capabilities_as_reported(
         &self,
     ) -> Result<crate::bun::capabilities::ClusterCapabilities, RelishError> {
-        self.get_typed_json("/v1/capabilities").await
+        Ok(self.node_report().await?.report)
     }
 
     /// Fetch an authenticated, bounded collection from current cluster peers.
+    ///
+    /// Each entry's report is read as [`capabilities`](Self::capabilities)
+    /// reads one, and what this binary left out is in the entry's `unread`
+    /// ([`read_cluster_report`](crate::bun::capabilities::read_cluster_report)).
     pub async fn cluster_capabilities(
         &self,
     ) -> Result<crate::bun::capabilities::ClusterCapabilityReport, RelishError> {
-        self.get_typed_json("/v1/capabilities/cluster").await
+        let document = self.get_typed_json("/v1/capabilities/cluster").await?;
+        crate::bun::capabilities::read_cluster_report(document).map_err(unparsed_response)
     }
 
     /// Fetch bounded local disk, cgroup and public certificate evidence.
@@ -2351,13 +2402,7 @@ impl BunClient {
             let body = response.text().await.unwrap_or_default();
             return Err(RelishError::ApiError { status, body });
         }
-        response
-            .json()
-            .await
-            .map_err(|error| RelishError::ApiError {
-                status: 0,
-                body: format!("failed to parse response: {error}"),
-            })
+        response.json().await.map_err(unparsed_response)
     }
 
     /// Open a streaming exec session in a running instance of an app
@@ -4785,6 +4830,172 @@ fn api_sentence(body: String) -> String {
         Err(_) => body,
     }
 }
+
+/// An answer arrived and isn't one this binary can read.
+fn unparsed_response(error: impl std::fmt::Display) -> RelishError {
+    RelishError::ApiError {
+        status: 0,
+        body: format!("failed to parse response: {error}"),
+    }
+}
+
+/// Why a command that changes the cluster stopped before its first change:
+/// the node's test policy has fields this `relish` doesn't know, so it
+/// can't tell what the node forbids
+/// ([`BunClient::capabilities_for_change`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadTestPolicy {
+    /// The node that answered.
+    pub node_id: String,
+    /// The version that node runs.
+    pub node_version: String,
+    /// The fields, as `test_policy.<key>`.
+    pub fields: Vec<String>,
+}
+
+impl std::fmt::Display for UnreadTestPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this relish ({relish}) can't read all of the test policy on node {node} ({version}): \
+             it doesn't know {fields}, so it stopped before changing anything; \
+             upgrade relish to {version} and run this again",
+            relish = env!("CARGO_PKG_VERSION"),
+            node = self.node_id,
+            version = self.node_version,
+            fields = self.fields.join(", "),
+        )
+    }
+}
+
+impl std::error::Error for UnreadTestPolicy {}
+
+/// A stand-in for a node one release on, for tests of what this `relish`
+/// does when the node it talks to names things it doesn't know (#3404).
+#[cfg(test)]
+pub(crate) mod newer_node {
+    use std::sync::{Arc, Mutex};
+
+    /// The node's address, and every request it has received.
+    pub(crate) struct NewerNode {
+        pub(crate) address: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl NewerNode {
+        /// Each request so far, as `METHOD path`, in arrival order.
+        pub(crate) fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for NewerNode {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// What a node one release on might answer at `/v1/capabilities`: this
+    /// binary's own report, plus a top-level field, a capability, an
+    /// operation (in both lists) and an endpoint this binary has no name
+    /// for. None of those stops any command.
+    pub(crate) fn report(node_id: &str) -> serde_json::Value {
+        use crate::bun::capabilities::{
+            CAPABILITY_SCHEMA_VERSION, ClusterCapabilities, StaticCapabilities, WiredSubsystems,
+        };
+        let report = ClusterCapabilities::derive(
+            &StaticCapabilities {
+                node_id: node_id.to_string(),
+                container_runtime: "process".to_string(),
+                ..StaticCapabilities::default()
+            },
+            &WiredSubsystems {
+                metrics: true,
+                ..WiredSubsystems::default()
+            },
+        );
+        let mut document = serde_json::to_value(report).unwrap();
+        document["schema_version"] = (CAPABILITY_SCHEMA_VERSION + 1).into();
+        document["version"] = "9.9.9".into();
+        document["added_by_a_later_release"] = true.into();
+        let mut capability = document["capabilities"][0].clone();
+        capability["capability"] = "teleportation".into();
+        document["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(capability);
+        let mut operation = document["operations"][0].clone();
+        operation["operation"] = "bend_time".into();
+        document["operations"]
+            .as_array_mut()
+            .unwrap()
+            .push(operation);
+        document["test_policy"]["allowed_operations"] =
+            serde_json::json!(["provision_isolated_workloads", "bend_time"]);
+        document["service_endpoints"]["dashboard"] = "http://10.0.0.1:7070".into();
+        document
+    }
+
+    /// [`report`] whose policy also has a field this binary doesn't know:
+    /// the one thing that stops a command that changes the cluster.
+    pub(crate) fn report_with_a_new_policy_field(node_id: &str) -> serde_json::Value {
+        let mut document = report(node_id);
+        document["test_policy"]["forbidden_hours"] = serde_json::json!(["09:00-17:00"]);
+        document
+    }
+
+    /// Serve `local` at `/v1/capabilities`, and at
+    /// `/v1/capabilities/cluster` a view that holds it unfiltered (as the
+    /// node asked writes its own report) beside a peer's and a peer that
+    /// didn't answer. Every other request is recorded and answered 404.
+    pub(crate) async fn serve(local: serde_json::Value) -> NewerNode {
+        let cluster = serde_json::json!({
+            "schema_version": local["schema_version"],
+            "collected_by": "node-1",
+            "observed_at_unix_ms": 1,
+            "deadline_at_unix_ms": 2,
+            "added_by_a_later_release": true,
+            "nodes": [
+                { "status": "evidence", "node_id": "node-1", "address": "local",
+                  "report": local },
+                { "status": "evidence", "node_id": "node-2", "address": "10.0.0.2:9117",
+                  "report": report("node-2"), "unread": ["capability warp_drive"] },
+                { "status": "unknown", "node_id": "node-3", "address": "10.0.0.3:9117",
+                  "reason": "timed out" },
+            ],
+        });
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let path = request.uri().path().to_string();
+            seen.lock()
+                .unwrap()
+                .push(format!("{} {path}", request.method()));
+            let answer = match (request.method().as_str(), path.as_str()) {
+                ("GET", "/v1/capabilities") => Some(local.clone()),
+                ("GET", "/v1/capabilities/cluster") => Some(cluster.clone()),
+                _ => None,
+            };
+            async move {
+                use axum::response::IntoResponse;
+                match answer {
+                    Some(document) => axum::Json(document).into_response(),
+                    None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        NewerNode {
+            address,
+            requests,
+            server,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6064,6 +6275,123 @@ mod tests {
             lease_release_budget(),
             crate::cluster::orchestrate::lease_retirement_bound(confirmation)
         );
+    }
+
+    /// Whoever upgrades the cluster first runs this `relish` against nodes
+    /// one release on. Their report names things this binary doesn't know;
+    /// `relish` reads the rest (#3404).
+    #[tokio::test]
+    async fn a_newer_nodes_own_report_is_read_without_the_names_this_relish_lacks() {
+        use crate::bun::capabilities::{Capability, CapabilityState};
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let client = BunClient::new_with_token(&node.address, None);
+
+        let report = client.capabilities().await.unwrap();
+        assert_eq!(report.node_id, "node-1");
+        assert_eq!(report.version, "9.9.9");
+        assert_eq!(
+            report.state(Capability::Metrics),
+            CapabilityState::Available
+        );
+        assert_eq!(
+            client.capabilities_as_reported().await.unwrap().node_id,
+            "node-1"
+        );
+    }
+
+    /// A command that only looks uses what it can read. One about to
+    /// change the cluster stops at a policy field it can't read, and at
+    /// nothing else: not at a capability, an operation or an endpoint.
+    #[tokio::test]
+    async fn only_an_unread_policy_field_refuses_the_read_for_a_change() {
+        let node = newer_node::serve(newer_node::report("node-1")).await;
+        let client = BunClient::new_with_token(&node.address, None);
+        let read = client.capabilities_read().await.unwrap();
+        assert_eq!(
+            read.unread
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "capability teleportation",
+                "operation bend_time",
+                "service_endpoints.dashboard",
+                "test_policy.allowed_operations bend_time",
+            ]
+        );
+        assert_eq!(read.unread_policy_fields(), Vec::<String>::new());
+        assert_eq!(client.capabilities_for_change().await.unwrap(), read.report);
+        // The operation this relish can name is still granted; the one it
+        // can't is simply absent, which grants nothing.
+        assert_eq!(
+            read.report.test_policy.allowed_operations,
+            [crate::testkit::safety::OperationPermission::ProvisionIsolatedWorkloads].into()
+        );
+
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let client = BunClient::new_with_token(&node.address, None);
+        let read = client.capabilities_read().await.unwrap();
+        assert_eq!(read.unread_policy_fields(), ["test_policy.forbidden_hours"]);
+        let error = client.capabilities_for_change().await.unwrap_err();
+        assert!(
+            matches!(&error, RelishError::UnreadTestPolicy(unread)
+                if unread.node_id == "node-1" && unread.node_version == "9.9.9"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "this relish ({}) can't read all of the test policy on node node-1 (9.9.9): \
+                 it doesn't know test_policy.forbidden_hours, so it stopped before changing \
+                 anything; upgrade relish to 9.9.9 and run this again",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    /// The node asked puts its own report into the cluster view unfiltered,
+    /// so the view needs the same reading, entry by entry.
+    #[tokio::test]
+    async fn a_newer_nodes_cluster_view_is_read_without_the_names_this_relish_lacks() {
+        use crate::bun::capabilities::CollectedNodeCapability;
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let client = BunClient::new_with_token(&node.address, None);
+
+        let view = client.cluster_capabilities().await.unwrap();
+        assert_eq!(view.nodes.len(), 3);
+        let unread_of = |index: usize| match &view.nodes[index] {
+            CollectedNodeCapability::Evidence { report, unread, .. } => {
+                assert_eq!(report.version, "9.9.9");
+                unread.clone()
+            }
+            other => panic!("expected evidence, got {other:?}"),
+        };
+        assert_eq!(
+            unread_of(0),
+            [
+                "capability teleportation",
+                "operation bend_time",
+                "service_endpoints.dashboard",
+                "test_policy.allowed_operations bend_time",
+                "test_policy.forbidden_hours",
+            ]
+        );
+        // What the collecting node couldn't read of its peer stays, and
+        // what this relish can't read is added to it.
+        assert_eq!(
+            unread_of(1),
+            [
+                "capability warp_drive",
+                "capability teleportation",
+                "operation bend_time",
+                "service_endpoints.dashboard",
+                "test_policy.allowed_operations bend_time",
+            ]
+        );
+        assert!(matches!(
+            view.nodes[2],
+            CollectedNodeCapability::Unknown { .. }
+        ));
     }
 
     #[tokio::test]

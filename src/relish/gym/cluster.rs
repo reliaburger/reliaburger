@@ -113,8 +113,6 @@ impl From<RelishError> for ClusterError {
 /// methods don't allow.
 #[allow(async_fn_in_trait)]
 pub trait GymCluster {
-    /// The cluster's name, runtime and environment tag.
-    async fn facts(&self) -> Result<ClusterFacts, ClusterError>;
     /// The name of every app and job in `namespace`, desired or running.
     async fn workloads(&self, namespace: &str) -> Result<Vec<String>, ClusterError>;
     /// Apply one app manifest.
@@ -160,9 +158,16 @@ const SOLVER_TOKEN_DAYS: u64 = 1;
 /// Audit records to read per run: far more than a solver makes.
 const AUDIT_LIMIT: usize = 10_000;
 
-impl GymCluster for LiveCluster {
-    async fn facts(&self) -> Result<ClusterFacts, ClusterError> {
-        let capabilities = self.client.capabilities().await?;
+impl LiveCluster {
+    /// The cluster's name, runtime, environment tag and version, read
+    /// before the gym changes anything.
+    ///
+    /// The gym breaks apps on purpose, so it reads the node's report the
+    /// way `relish test` does: a test policy this relish can't read in
+    /// full is [`RelishError::UnreadTestPolicy`], and the gym stops
+    /// (#3404).
+    pub async fn facts_before_changes(&self) -> Result<ClusterFacts, RelishError> {
+        let capabilities = self.client.capabilities_for_change().await?;
         Ok(ClusterFacts {
             cluster_name: capabilities.cluster_name,
             runtime: capabilities.container_runtime,
@@ -170,7 +175,9 @@ impl GymCluster for LiveCluster {
             version: capabilities.version,
         })
     }
+}
 
+impl GymCluster for LiveCluster {
     async fn workloads(&self, namespace: &str) -> Result<Vec<String>, ClusterError> {
         let mut names: Vec<String> = self
             .client

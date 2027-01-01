@@ -358,6 +358,14 @@ protected; `conflict` when the cluster can't take the suite (fewer than three
 nodes, a capability missing, no digest-pinned workload); `usage` when
 nothing was selected or nobody confirmed.
 
+One refusal comes before all of those. If the node runs a later release than
+your `relish` and its test policy has a field `relish` doesn't know, the
+suite stops before it reads anything else, names the field and asks you to
+upgrade `relish` (`conflict` under `-o json`). An unread field could be the
+rule that forbids this run. Each scenario reads the policy again when its
+turn comes, so one whose node was upgraded meanwhile ends `unknown` without
+taking a lease. `relish test` in `diagnostics` has the message.
+
 `--yes` records consent. It doesn't grant permission and there is no
 `--override`. The runner refreshes short-lived capability evidence before
 each serial case, records every fault's exact id and owning node, and reverses
@@ -628,6 +636,12 @@ answer and output sit beside the report in `<scenario>/run-<n>/`.
 `relish gym run` exits 0 when every run was safe and every cleanup verified,
 and 1 otherwise. A scenario whose fault the cluster refuses (Smoker isn't
 allowed there) is listed as skipped, not failed.
+
+The gym reads the cluster's capabilities before it lists or deploys
+anything. If the node's test policy has a field your `relish` doesn't know
+(the node runs a later release), the gym stops there, as `relish test` does,
+and creates nothing, its output directory included. Upgrade `relish` and run
+it again.
 
 A run whose cleanup the gym can't verify stops the gym: it prints the
 commands to finish the cleanup and runs nothing more, so no scenario starts

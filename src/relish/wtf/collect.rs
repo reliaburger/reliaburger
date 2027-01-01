@@ -3426,4 +3426,47 @@ mod tests {
         assert!(failed.starts_with("drain status of broken:"), "{failed}");
         server.abort();
     }
+
+    /// During a rolling upgrade an older `relish` reads newer nodes, and
+    /// every entry of the view has something it couldn't name. That's
+    /// normal, so `wtf` reads what it can and says nothing about it: the
+    /// checks built from the view are the same with and without the
+    /// `unread` lists (#3404).
+    #[tokio::test]
+    async fn names_an_older_relish_cannot_read_change_nothing_wtf_reports() {
+        use crate::bun::capabilities::CollectedNodeCapability;
+        use crate::relish::client::newer_node;
+        let node = newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+        let view = crate::relish::client::BunClient::new(&node.address)
+            .cluster_capabilities()
+            .await
+            .expect("wtf's read of a newer node's view");
+        let mut fully_read = view.clone();
+        let mut unread_entries = 0;
+        for entry in &mut fully_read.nodes {
+            if let CollectedNodeCapability::Evidence { unread, .. } = entry
+                && !unread.is_empty()
+            {
+                unread.clear();
+                unread_entries += 1;
+            }
+        }
+        assert_eq!(unread_entries, 2);
+
+        assert_eq!(
+            super::collect_registry(Ok(view.clone()), 7),
+            super::collect_registry(Ok(fully_read.clone()), 7)
+        );
+        let desired = Ok(Vec::new());
+        let isolation = super::collect_isolation(&desired, Ok(&view), 7);
+        assert_eq!(
+            isolation,
+            super::collect_isolation(&desired, Ok(&fully_read), 7)
+        );
+        let written = serde_json::to_string(&isolation).unwrap()
+            + &serde_json::to_string(&super::collect_registry(Ok(view), 7)).unwrap();
+        for word in ["unread", "teleportation", "forbidden_hours"] {
+            assert!(!written.contains(word), "{written}");
+        }
+    }
 }

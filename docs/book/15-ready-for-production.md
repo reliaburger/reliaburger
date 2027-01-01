@@ -5287,6 +5287,15 @@ field it has no name for is left out of the report and listed beside it, in
 the entry's `unread`. "Numbers of their own" in the upgrades chapter has
 the story.
 
+`relish` is a reader too, and during an upgrade it's usually the older one.
+It reads a node's report and the cluster view through the same set-aside, so
+`relish wtf` keeps working against newer nodes. The harness adds one rule of
+its own. `relish test`, `--chaos`, `relish bench` and `relish gym run` decide
+how far to go from the node's test policy. If that policy has a field this
+`relish` can't read, they stop before the first lease and tell you to upgrade
+`relish`. The same check runs where a chaos case or a bench suite reads the
+policy again. It's a second guard: the node enforces its policy either way.
+
 ## Make the server own the mess
 
 Suppose the test runner creates an app, loses its network connection and gets killed by CI.

@@ -592,6 +592,10 @@ impl From<&RelishError> for AgentError {
                 AgentError::new(code, message)
             }
             RelishError::TestRun(_) => AgentError::new(ErrorCode::Usage, message),
+            // Nothing is wrong with the request or the token: this relish
+            // and that node don't fit, as a cluster too small for chaos
+            // doesn't fit the suite.
+            RelishError::UnreadTestPolicy(_) => AgentError::new(ErrorCode::Conflict, message),
             RelishError::InvalidFlag { .. }
             | RelishError::ComposeFile
             | RelishError::InvalidArgument { .. }
@@ -1014,6 +1018,17 @@ mod tests {
             (
                 RelishError::TestRun(crate::testkit::runner::RunError::InvalidTimeout),
                 ErrorCode::Usage,
+            ),
+            // An older relish that can't read the node's whole test policy
+            // (#3404): nothing to fix in the request, so not `usage`, and
+            // no server refused it, so not `forbidden`.
+            (
+                RelishError::UnreadTestPolicy(crate::relish::client::UnreadTestPolicy {
+                    node_id: "node-1".to_string(),
+                    node_version: "1.1.0".to_string(),
+                    fields: vec!["test_policy.forbidden_hours".to_string()],
+                }),
+                ErrorCode::Conflict,
             ),
             (
                 RelishError::Io(std::io::Error::other("disk on fire")),

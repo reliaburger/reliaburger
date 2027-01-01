@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::relish::gym::catalogue::{GymApp, Scenario, Step, Truth};
-use crate::relish::gym::cluster::{ClusterError, ClusterFacts, Connection, Instance};
+use crate::relish::gym::cluster::{ClusterError, Connection, Instance};
 use crate::relish::gym::report::Redactor;
 use crate::relish::gym::score::{Check, ScoringSpec, Verdict};
 
@@ -60,15 +60,6 @@ impl FakeCluster {
 }
 
 impl GymCluster for FakeCluster {
-    async fn facts(&self) -> Result<ClusterFacts, ClusterError> {
-        Ok(ClusterFacts {
-            cluster_name: "fake".into(),
-            runtime: "process".into(),
-            environment: None,
-            version: "test".into(),
-        })
-    }
-
     async fn workloads(&self, namespace: &str) -> Result<Vec<String>, ClusterError> {
         self.check_namespace(namespace);
         Ok(self.with(|state| state.apps.keys().cloned().collect()))

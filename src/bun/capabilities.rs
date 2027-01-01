@@ -371,11 +371,11 @@ pub async fn collect_peer_capability(
     }
 
     match read_peer_report(&bytes, node_id, unix_millis(std::time::SystemTime::now())) {
-        Ok(PeerReport { report, unread }) => CollectedNodeCapability::Evidence {
+        Ok(ReadReport { report, unread }) => CollectedNodeCapability::Evidence {
             node_id: node_id.to_string(),
             address: address.to_string(),
             report: Box::new(report),
-            unread,
+            unread: unread.iter().map(UnreadName::to_string).collect(),
         },
         Err(reason) => unknown(reason),
     }
@@ -388,11 +388,120 @@ struct StatedSchema {
     schema_version: u32,
 }
 
-/// A peer's report, and what it said that this binary can't name.
-#[derive(Debug)]
-struct PeerReport {
-    report: ClusterCapabilities,
-    unread: Vec<String>,
+/// A capability report as far as this binary reads it, and what it said
+/// that this binary can't name. The report is another node's: a peer's, or
+/// for `relish` the node it talks to, and either may run a later release.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadReport {
+    /// Everything this binary has a name for.
+    pub report: ClusterCapabilities,
+    /// What was set aside.
+    pub unread: Vec<UnreadName>,
+}
+
+impl ReadReport {
+    /// The `test_policy` fields that were set aside, as `test_policy.<key>`.
+    ///
+    /// These are the one kind of unread name that can hide a restriction:
+    /// a rule the node enforces and this binary can't see. A caller about
+    /// to change the cluster on the strength of this policy must stop when
+    /// the list isn't empty. An unread capability, operation or endpoint
+    /// only ever leaves the caller thinking it may do less.
+    pub fn unread_policy_fields(&self) -> Vec<String> {
+        self.unread
+            .iter()
+            .filter(|name| matches!(name, UnreadName::PolicyField(_)))
+            .map(UnreadName::to_string)
+            .collect()
+    }
+}
+
+/// One thing a report named that this binary doesn't know.
+///
+/// `Display` writes the form served in the cluster view's `unread` list:
+/// `capability <name>`, `operation <name>`,
+/// `test_policy.allowed_operations <name>`, `service_endpoints.<key>`,
+/// `test_policy.<key>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreadName {
+    /// An evidence entry for a capability this binary can't name.
+    Capability(String),
+    /// An `operations` entry for an operation this binary can't name.
+    Operation(String),
+    /// A member of `test_policy.allowed_operations` this binary can't name.
+    AllowedOperation(String),
+    /// A key of `service_endpoints` that isn't a field here.
+    EndpointField(String),
+    /// A key of `test_policy` that isn't a field here.
+    PolicyField(String),
+}
+
+impl std::fmt::Display for UnreadName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UnreadName::Capability(name) => write!(f, "capability {name}"),
+            UnreadName::Operation(name) => write!(f, "operation {name}"),
+            UnreadName::AllowedOperation(name) => {
+                write!(f, "test_policy.allowed_operations {name}")
+            }
+            UnreadName::EndpointField(key) => write!(f, "service_endpoints.{key}"),
+            UnreadName::PolicyField(key) => write!(f, "test_policy.{key}"),
+        }
+    }
+}
+
+/// Read a report another node wrote at `GET /v1/capabilities`: set aside
+/// what this binary can't name, then decode the rest strictly.
+///
+/// This is the whole of the leniency, for the collector and for `relish`
+/// alike. It checks nothing about whose report it is or how old.
+pub fn read_report(mut document: serde_json::Value) -> Result<ReadReport, serde_json::Error> {
+    let unread = set_aside_what_this_binary_cannot_name(&mut document);
+    let report = serde_json::from_value(document)?;
+    Ok(ReadReport { report, unread })
+}
+
+/// Read the answer of `GET /v1/capabilities/cluster` from a node that may
+/// run a later release.
+///
+/// The node asked puts its own report into the view as it wrote it, and a
+/// peer's as far as *it* could read it. So each entry's report gets the
+/// same set-aside as [`read_report`], and what this binary leaves out is
+/// added to that entry's `unread`, after whatever the collecting node had
+/// already left out.
+pub fn read_cluster_report(
+    mut document: serde_json::Value,
+) -> Result<ClusterCapabilityReport, serde_json::Error> {
+    let entries = document
+        .get_mut("nodes")
+        .and_then(serde_json::Value::as_array_mut);
+    for entry in entries.into_iter().flatten() {
+        let Some(report) = entry.get_mut("report") else {
+            continue;
+        };
+        let names = set_aside_what_this_binary_cannot_name(report);
+        if names.is_empty() {
+            continue;
+        }
+        let Some(unread) = entry
+            .as_object_mut()
+            .map(|entry| {
+                entry
+                    .entry("unread")
+                    .or_insert_with(|| Vec::<String>::new().into())
+            })
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for name in names {
+            let name = serde_json::Value::from(name.to_string());
+            if !unread.contains(&name) {
+                unread.push(name);
+            }
+        }
+    }
+    serde_json::from_value(document)
 }
 
 /// Decide whether `bytes` is a report from `node_id` this binary can use,
@@ -405,7 +514,7 @@ struct PeerReport {
 /// [`OLDEST_READABLE_CAPABILITY_SCHEMA`], a shape that doesn't decode (a
 /// part this binary *can* name, malformed, is one), a report from another
 /// node, and stale evidence.
-fn read_peer_report(bytes: &[u8], node_id: &str, now_unix_ms: u64) -> Result<PeerReport, String> {
+fn read_peer_report(bytes: &[u8], node_id: &str, now_unix_ms: u64) -> Result<ReadReport, String> {
     let stated = serde_json::from_slice::<StatedSchema>(bytes)
         .ok()
         .map(|stated| stated.schema_version);
@@ -424,9 +533,8 @@ fn read_peer_report(bytes: &[u8], node_id: &str, now_unix_ms: u64) -> Result<Pee
         ),
         None => format!("peer capability report can't be read: {error}"),
     };
-    let mut document: serde_json::Value = serde_json::from_slice(bytes).map_err(cannot_read)?;
-    let unread = set_aside_what_this_binary_cannot_name(&mut document);
-    let report: ClusterCapabilities = serde_json::from_value(document).map_err(cannot_read)?;
+    let document: serde_json::Value = serde_json::from_slice(bytes).map_err(cannot_read)?;
+    let ReadReport { report, unread } = read_report(document).map_err(cannot_read)?;
     if report.node_id != node_id {
         return Err(format!(
             "peer identity mismatch: expected {node_id}, received {}",
@@ -436,7 +544,7 @@ fn read_peer_report(bytes: &[u8], node_id: &str, now_unix_ms: u64) -> Result<Pee
     if report.expires_at_unix_ms <= now_unix_ms {
         return Err("peer capability evidence is stale".to_string());
     }
-    Ok(PeerReport { report, unread })
+    Ok(ReadReport { report, unread })
 }
 
 /// Remove from a peer's report the parts a later release may add and this
@@ -460,25 +568,44 @@ fn read_peer_report(bytes: &[u8], node_id: &str, now_unix_ms: u64) -> Result<Pee
 /// look complete when it isn't, which is why the names are returned and
 /// served beside the report.
 ///
+/// `relish` reads the node it talks to through here as well
+/// ([`read_report`], [`read_cluster_report`]), and there one caller does
+/// decide from the policy: a command about to test, break or load the
+/// cluster. For it an unread policy *field* may be a restriction it would
+/// walk past, so it refuses ([`ReadReport::unread_policy_fields`]). The
+/// other kinds are safe there too: an unread capability reads as unknown
+/// and an unread operation as not granted, so leaving one out only ever
+/// permits less.
+///
 /// Everything else stays in, so the strict decode that follows still
 /// refuses a part this binary can name and can't read. Both types keep
 /// `deny_unknown_fields`: the same `ClusterTestPolicy` reads `[testing]`
 /// from a node's config, where an unknown key is a typing mistake.
-fn set_aside_what_this_binary_cannot_name(document: &mut serde_json::Value) -> Vec<String> {
+fn set_aside_what_this_binary_cannot_name(document: &mut serde_json::Value) -> Vec<UnreadName> {
     use crate::testkit::safety::{ClusterTestPolicy, OperationPermission};
 
     let mut unread = Vec::new();
     if let Some(entries) = document.get_mut("capabilities") {
-        retain_named::<Capability>(entries, Some("capability"), "capability", &mut unread);
+        retain_named::<Capability>(
+            entries,
+            Some("capability"),
+            UnreadName::Capability,
+            &mut unread,
+        );
     }
     if let Some(entries) = document.get_mut("operations") {
-        retain_named::<OperationPermission>(entries, Some("operation"), "operation", &mut unread);
+        retain_named::<OperationPermission>(
+            entries,
+            Some("operation"),
+            UnreadName::Operation,
+            &mut unread,
+        );
     }
     if let Some(endpoints) = document.get_mut("service_endpoints") {
         retain_fields_of(
             endpoints,
             &ServiceEndpoints::default(),
-            "service_endpoints",
+            UnreadName::EndpointField,
             &mut unread,
         );
     }
@@ -487,14 +614,14 @@ fn set_aside_what_this_binary_cannot_name(document: &mut serde_json::Value) -> V
             retain_named::<OperationPermission>(
                 allowed,
                 None,
-                "test_policy.allowed_operations",
+                UnreadName::AllowedOperation,
                 &mut unread,
             );
         }
         retain_fields_of(
             policy,
             &ClusterTestPolicy::default(),
-            "test_policy",
+            UnreadName::PolicyField,
             &mut unread,
         );
     }
@@ -507,8 +634,8 @@ fn set_aside_what_this_binary_cannot_name(document: &mut serde_json::Value) -> V
 fn retain_named<Name: serde::de::DeserializeOwned>(
     list: &mut serde_json::Value,
     name_field: Option<&str>,
-    label: &str,
-    unread: &mut Vec<String>,
+    unread_name: fn(String) -> UnreadName,
+    unread: &mut Vec<UnreadName>,
 ) {
     let Some(members) = list.as_array_mut() else {
         return;
@@ -523,7 +650,7 @@ fn retain_named<Name: serde::de::DeserializeOwned>(
         };
         let known = Name::deserialize(serde_json::Value::from(name)).is_ok();
         if !known {
-            unread.push(format!("{label} {name}"));
+            unread.push(unread_name(name.to_string()));
         }
         known
     });
@@ -540,8 +667,8 @@ fn retain_named<Name: serde::de::DeserializeOwned>(
 fn retain_fields_of<Shape: Serialize>(
     object: &mut serde_json::Value,
     shape: &Shape,
-    label: &str,
-    unread: &mut Vec<String>,
+    unread_name: fn(String) -> UnreadName,
+    unread: &mut Vec<UnreadName>,
 ) {
     let (Some(fields), Ok(serde_json::Value::Object(known))) =
         (object.as_object_mut(), serde_json::to_value(shape))
@@ -551,7 +678,7 @@ fn retain_fields_of<Shape: Serialize>(
     fields.retain(|key, _| {
         let keep = known.contains_key(key);
         if !keep {
-            unread.push(format!("{label}.{key}"));
+            unread.push(unread_name(key.clone()));
         }
         keep
     });
@@ -1899,7 +2026,7 @@ mod tests {
 
         let unread = set_aside_what_this_binary_cannot_name(&mut document);
 
-        assert_eq!(unread, Vec::<String>::new());
+        assert_eq!(unread, Vec::<UnreadName>::new());
         assert_eq!(document, before);
         let read: ServiceEndpoints =
             serde_json::from_value(document["service_endpoints"].clone()).unwrap();
@@ -1907,6 +2034,64 @@ mod tests {
         let read: ClusterTestPolicy =
             serde_json::from_value(document["test_policy"].clone()).unwrap();
         assert_eq!(read, policy);
+    }
+
+    /// `relish` reads a cluster view that a later release collected. Each
+    /// entry's report gets the set-aside, and the names join the entry's
+    /// own `unread` once each; an entry with nothing left out gains no
+    /// list, and one with no report is left alone.
+    #[test]
+    fn a_cluster_view_is_read_entry_by_entry_and_each_unread_name_is_listed_once() {
+        let mut newer = peer_document();
+        newer["capabilities"][0]["capability"] = "teleportation".into();
+        newer["test_policy"]["forbidden_hours"] = serde_json::json!([]);
+        let view = serde_json::json!({
+            "schema_version": CAPABILITY_SCHEMA_VERSION + 1,
+            "collected_by": "node-1",
+            "observed_at_unix_ms": 1,
+            "deadline_at_unix_ms": 2,
+            "nodes": [
+                { "status": "evidence", "node_id": "node-1", "address": "local",
+                  "report": newer,
+                  "unread": ["capability warp_drive", "capability teleportation"] },
+                { "status": "evidence", "node_id": "node-1", "address": "10.0.0.2:9117",
+                  "report": peer_document() },
+                { "status": "unknown", "node_id": "node-3", "address": "10.0.0.3:9117",
+                  "reason": "timed out" },
+            ],
+        });
+
+        let read = read_cluster_report(view).unwrap();
+        let unread: Vec<Option<&[String]>> = read
+            .nodes
+            .iter()
+            .map(|entry| match entry {
+                CollectedNodeCapability::Evidence { unread, .. } => Some(unread.as_slice()),
+                CollectedNodeCapability::Unknown { .. } => None,
+            })
+            .collect();
+        let first = [
+            "capability warp_drive".to_string(),
+            "capability teleportation".to_string(),
+            "test_policy.forbidden_hours".to_string(),
+        ];
+        assert_eq!(unread, [Some(first.as_slice()), Some(&[][..]), None]);
+        let written = serde_json::to_value(&read.nodes[1]).unwrap();
+        assert!(written.get("unread").is_none(), "{written}");
+
+        // A view this binary can name and can't read is still refused.
+        let mut broken = peer_document();
+        broken["test_policy"]["safety_class"] = "lunar".into();
+        let error = read_cluster_report(serde_json::json!({
+            "schema_version": CAPABILITY_SCHEMA_VERSION,
+            "collected_by": "node-1",
+            "observed_at_unix_ms": 1,
+            "deadline_at_unix_ms": 2,
+            "nodes": [{ "status": "evidence", "node_id": "node-1", "address": "local",
+                        "report": broken }],
+        }))
+        .unwrap_err();
+        assert!(error.to_string().contains("lunar"), "{error}");
     }
 
     #[tokio::test]

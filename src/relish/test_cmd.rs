@@ -76,12 +76,20 @@ async fn run_with_client(
 
     // The whole harness keys off capabilities, so a node we can't ask is a
     // hard error, not an empty run that looks like a pass.
+    // Every case changes the cluster, and how far it may go is the node's
+    // test policy: a policy this relish can't read in full stops the run
+    // here, before the first lease (#3404).
     let capabilities = client
-        .capabilities()
+        .capabilities_for_change()
         .await
-        .map_err(|error| RelishError::ApiError {
-            status: 0,
-            body: format!("could not read cluster capabilities (is the agent running?): {error}"),
+        .map_err(|error| match error {
+            unread @ RelishError::UnreadTestPolicy(_) => unread,
+            error => RelishError::ApiError {
+                status: 0,
+                body: format!(
+                    "could not read cluster capabilities (is the agent running?): {error}"
+                ),
+            },
         })?;
 
     let cases = if args.chaos {
@@ -606,6 +614,66 @@ mod tests {
             matches!(
                 error,
                 RelishError::ChaosRefused(testkit::chaos::RefusalReason::TooFewNodes { found: 1 })
+            ),
+            "{error:?}"
+        );
+    }
+
+    fn test_args(chaos: bool) -> TestArgs {
+        TestArgs {
+            filter: None,
+            parallel: 4,
+            timeout: "120s".to_string(),
+            chaos,
+            yes: true,
+            profile: "development".to_string(),
+            namespace: None,
+            output: OutputFormat::Human,
+        }
+    }
+
+    /// An older `relish` meets a node whose test policy has a field it
+    /// doesn't know. It can't tell what that field forbids, so it stops
+    /// before it asks for a lease, deploys or breaks anything: the one
+    /// request the node saw is the read of its capabilities (#3404).
+    #[tokio::test]
+    async fn a_policy_field_this_relish_cannot_read_stops_the_suite_before_any_change() {
+        use crate::relish::client::newer_node;
+        for chaos in [false, true] {
+            let node =
+                newer_node::serve(newer_node::report_with_a_new_policy_field("node-1")).await;
+            let error = run_with_client(test_args(chaos), &BunClient::new(&node.address))
+                .await
+                .unwrap_err();
+
+            let message = error.to_string();
+            assert!(message.contains("test_policy.forbidden_hours"), "{message}");
+            assert!(message.contains("upgrade relish"), "{message}");
+            assert!(message.contains("9.9.9"), "{message}");
+            // The refusal itself, not "API error (status 0): could not
+            // read cluster capabilities": under `-o json` it's `conflict`.
+            assert!(
+                matches!(error, RelishError::UnreadTestPolicy(_)),
+                "{error:?}"
+            );
+            assert_eq!(node.requests(), ["GET /v1/capabilities"], "chaos: {chaos}");
+        }
+    }
+
+    /// A capability, an operation or an endpoint this `relish` can't name
+    /// stops nothing: leaving one out only ever permits less. Chaos gets
+    /// as far as its own preflight, which refuses this one-node cluster.
+    #[tokio::test]
+    async fn names_this_relish_cannot_read_outside_the_policy_fields_stop_nothing() {
+        use crate::relish::client::newer_node;
+        let node = newer_node::serve(newer_node::report("node-1")).await;
+        let error = run_with_client(test_args(true), &BunClient::new(&node.address))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                RelishError::ChaosRefused(testkit::chaos::RefusalReason::TooFewNodes { .. })
             ),
             "{error:?}"
         );

@@ -2862,7 +2862,44 @@ fn retain_named<Name: serde::de::DeserializeOwned>(
 
 That trick has a trap in it. "The keys that come out" is only "the fields of the struct" while every field is always written. Serde lets you leave one out: `#[serde(skip_serializing_if = "Option::is_none")]` on `registry` would drop the key from the default value, where it's `None`. The filter would then stop knowing `registry`. A peer's registry address would be set aside as unread and disappear from the view, on nodes of the *same* release, and nothing would fail. So a test, `every_field_this_binary_knows_survives_the_set_aside`, writes both structs out with a value in every field and sends them through the filter, expecting nothing unread and nothing changed. It names every field and doesn't end in `..Default::default()`, the *struct update syntax* that fills the remaining fields from another value. Without that, a struct literal that misses a field is a compile error, so whoever adds a field has to add it to the test, and the test then tells them if the filter can't see it.
 
-Three things this deliberately doesn't do. The attributes stay on the types: the same `ClusterTestPolicy` reads `[testing]` from a node's config, and there an unknown key is a typing mistake that must stay an error. Only names are set aside: an entry this binary *can* name but can't read (a state it doesn't know, a missing expiry, a `safety_class` that isn't one of ours) still fails the whole report, because that's a statement this binary would act on and has misread. And only the collector is lenient. `relish` decoding the answer of the node it talks to is as strict as before. It skips or refuses work from that answer, so there a half-read policy could matter.
+Three things this deliberately doesn't do. The attributes stay on the types: the same `ClusterTestPolicy` reads `[testing]` from a node's config, and there an unknown key is a typing mistake that must stay an error. Only names are set aside: an entry this binary *can* name but can't read (a state it doesn't know, a missing expiry, a `safety_class` that isn't one of ours) still fails the whole report, because that's a statement this binary would act on and has misread. And the collector wasn't the only reader, which is the next part of the story.
+
+That first cut left `relish` alone. Its decode of the node it talks to stayed strict, on the reasoning that `relish` skips or refuses work from that answer, so a half-read policy could matter there. The reasoning was sound and the conclusion was wrong. Who runs an old `relish` against a new node? Everybody who upgrades a cluster, on day one: the nodes go first, and the laptop still has last month's binary. With a strict decode, `relish test`, `relish bench` and `relish gym run` would all have died with "failed to parse response". So would `relish wtf` and the quickstart's settle check, which read the cluster view: the node you ask puts its *own* report into that view exactly as it wrote it, so the collector's care with its peers never reached the one entry an old `relish` was sure to trip over. The tool you'd reach for to watch the upgrade couldn't read it.
+
+So `relish` now reads both answers through the same set-aside, `read_report` for one node and `read_cluster_report` for the view. That settles the commands that only look. They use what they can read, and `wtf` doesn't warn about the rest: a list of unread names is what a healthy upgrade looks like from an older binary.
+
+The commands that change things are where the old worry was right. `relish test` takes leases and deploys. `--chaos` kills nodes. `bench` can fill the cluster. Each one decides how far to go from `test_policy`, and a field it can't read might be the rule that says "not now". Here the four kinds of unread name stop being equal, so the set-aside returns them typed:
+
+```rust
+pub enum UnreadName {
+    Capability(String),
+    Operation(String),
+    AllowedOperation(String),
+    EndpointField(String),
+    PolicyField(String),
+}
+```
+
+An enum whose variants carry data is Rust's *tagged union*: each value is one variant, holding that variant's payload, and a `match` must deal with all of them. The strings served in `unread` come from its `Display` implementation, so the wire form didn't change. Internally, nobody has to take a string apart to learn what kind of thing went unread.
+
+Work through what leaving each kind out does to a command that's about to break something. A capability it can't name has no evidence entry, and `state()` answers `Unknown`, which blocks a case that needs it. An operation it can't name is missing from `allowed_operations`, and a missing operation isn't granted. An endpoint is an address it would never have dialled. Each omission can only make the command do *less*. A policy field is the odd one out: its absence is the default, and the default might be more permissive than what the node wrote. So that kind, and only that kind, refuses:
+
+```rust
+pub async fn capabilities_for_change(&self) -> Result<ClusterCapabilities, RelishError> {
+    let read = self.capabilities_read().await?;
+    let fields = read.unread_policy_fields();
+    if !fields.is_empty() {
+        return Err(RelishError::UnreadTestPolicy(UnreadTestPolicy { ... }));
+    }
+    Ok(read.report)
+}
+```
+
+There are two methods on purpose. `capabilities()` is for looking and never refuses over an unread name. `capabilities_for_change()` is for a caller about to change something, and the name is the reminder. `relish test` (with and without `--chaos`), `bench` and the gym call it first, before a lease or a deploy. So do the two places that read the policy *again*: a chaos case when its turn comes, and each bench suite. A node upgraded halfway through a run stops the cases that follow.
+
+Does this guard anything the node doesn't? No. The node enforces its own policy on every request, whatever the client believes, and that's the guard that counts. This one is for the person at the keyboard. Without it an old `relish` would set off confidently, get refused by the server somewhere in the middle, and leave you reading a half-finished chaos run. With it you get one line that names the field and says to upgrade `relish`, before anything has moved.
+
+The tests serve a report with one new name of each kind, and a fallback route that records every request. For each command, the whole list of what the node saw is one line: `GET /v1/capabilities`. That's how "stopped before changing anything" gets proved, not claimed.
 
 Two files got the same rule in the same change, because they have the same readers: old binaries reading what new tooling wrote. `os-channel.json` names the newest OS release, and a node checked `schema != 1`. The quickstart's release metadata did the same. Both also had a second lock on the same door. `OsChannel` carried `#[serde(deny_unknown_fields)]`, so a new field was refused whatever the number said. That attribute is the right call for a request body, where a misspelt field should be an error. It's the wrong one for a file that a later release writes and an earlier one must read. The channel's signature is checked before a byte is parsed, so only a release key can add a field anyway. Now both read any schema from 1 up that decodes, and refuse a lower one by name.
 

@@ -380,6 +380,12 @@ pub enum RelishError {
     #[error("{0}")]
     TestRun(crate::testkit::runner::RunError),
 
+    /// `relish test`, `bench` or `gym run` met a node whose test policy
+    /// has a field this relish doesn't know, and stopped before changing
+    /// anything (#3404).
+    #[error("{0}")]
+    UnreadTestPolicy(client::UnreadTestPolicy),
+
     /// The cluster's policies refused the apply, or would (#1117).
     #[error("the cluster's policies refuse this apply:\n  {}", denials.join("\n  "))]
     PolicyDenied {
