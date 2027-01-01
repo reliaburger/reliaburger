@@ -1911,7 +1911,7 @@ class GuestClock(Evidence):
         self.assertIn("- Guest clock steps by Lima's guest agent: rb-a-1 3", record.read_text())
 
 
-class GuestMemory(Evidence):
+class GuestMemoryLow(Evidence):
     """The record shows each node's lowest MemAvailable outside fault
     windows, from the heavy checks' memory reports: recorded, not gated
     (the soak coverage plan's resource budget)."""
@@ -1934,12 +1934,53 @@ class GuestMemory(Evidence):
                                f"rb-a-1 592 MiB at {time.strftime('%H:%M', time.gmtime(NOW + 300))} UTC, "
                                f"rb-a-2 781 MiB at {time.strftime('%H:%M', time.gmtime(NOW))} UTC")
 
+    def test_a_lower_reading_inside_a_fault_window_is_kept_beside_it(self):
+        self.evaluate(self.snapshot(ts=NOW, kind="light", **{"memory-rb-a-1.txt": self.meminfo(606_332)}))
+        checker.main(["window", str(self.evidence), "open", "power-off"])
+        self.evaluate(self.snapshot(ts=NOW + 300, kind="light", **{"memory-rb-a-1.txt": self.meminfo(154_624)}))
+        state = checker.load_state(self.evidence)
+        self.assertEqual(state["guest_memory_low_any"], {"rb-a-1": {"available_kb": 154_624, "ts": NOW + 300}})
+        self.assertEqual(state["guest_memory_low"]["rb-a-1"]["available_kb"], 606_332)
+        self.assertEqual(checker.guest_memory_line(state, faults=True),
+                         "- Lowest guest MemAvailable, fault windows included (recorded, not gated): "
+                         f"rb-a-1 151 MiB at {time.strftime('%H:%M', time.gmtime(NOW + 300))} UTC")
+        Record.write_run(self)
+        record = self.evidence / "record.md"
+        checker.render(self.evidence, record)
+        self.assertIn("fault windows included (recorded, not gated): rb-a-1 151 MiB", record.read_text())
+
     def test_a_low_reading_fails_nothing(self):
         code, verdict = self.evaluate(self.snapshot(kind="light", **{"memory-rb-a-1.txt": self.meminfo(1024)}))
         self.assertEqual((code, self.failures(verdict)), (0, []))
 
     def test_without_reports_the_record_says_not_measured(self):
         self.assertIn("not measured", checker.guest_memory_line({}))
+
+
+class JobFaultRate(unittest.TestCase):
+    """The accepted job rate while a fault window was open, which the whole
+    run's average hides: recorded, not gated."""
+
+    def sample(self, ts, process, shared, fault):
+        return {"heartbeat": ts, "fault_window": fault,
+                "progress": {"process": {"succeeded": process}, "shared-runc": {"succeeded": shared}}}
+
+    def test_only_time_between_two_samples_in_a_window_counts(self):
+        state = {}
+        for sample in (self.sample(0, 0, 0, False), self.sample(100, 900_000, 100_000, True),
+                       self.sample(200, 1_000_000, 200_000, True), self.sample(300, 1_300_000, 300_000, True),
+                       self.sample(400, 9_000_000, 300_000, False)):
+            checker.job_fault_rate(state, sample)
+        self.assertEqual((state["job_fault_rate"]["seconds"], state["job_fault_rate"]["accepted"]), (200, 600_000))
+        self.assertEqual(checker.job_fault_rate_line(state, 1390),
+                         "Accepted while a fault window was open: 3,000.0/s over 200 s, against the 1390/s target "
+                         "(recorded, not gated).")
+
+    def test_the_same_heartbeat_twice_or_a_missing_report_counts_nothing(self):
+        state = {}
+        for sample in (self.sample(100, 1_000, 0, True), self.sample(100, 1_000, 0, True), None, {}):
+            checker.job_fault_rate(state, sample)
+        self.assertEqual(checker.job_fault_rate_line(state, 1390), "Accepted while a fault window was open: not measured.")
 
 
 class Record(Evidence):

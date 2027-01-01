@@ -2934,10 +2934,17 @@ the real `curl … | sh` install against it on every host we advertise.
    range like `4Mi-16Mi` admits the lower number) or a smaller job load.
    The leak checker counts a sidecar's runc
    container (`INSTANCE__sidecar-NAME`) as its live instance's. The record's Data
-   section also gives each node's lowest `MemAvailable` outside fault
-   windows, recorded and not gated; if a fast tier shows less than 384 MiB
-   on any node, cut or merge feature workloads before the final, since the
-   gate tests the VM size users get.
+   section also gives each node's lowest `MemAvailable`, outside fault
+   windows and with them included, recorded and not gated. The aim is 384 MiB
+   on every node, and the soak is under it: 0.4.2's five soaks went down to
+   151 to 226 MiB on a node with about 40 containers, each about 20 MiB, and
+   no node ran out. 0.4.3 runs fewer job executors, which frees about 60 MiB a
+   node by estimate, and its gate accepts the rest: the nodes stay at 2 GiB,
+   since the gate tests the VM size users get, and merging feature workloads
+   to get back above 384 MiB is harness work we don't do just before a gate.
+   A node that runs out of memory in a gate is a finding about the product,
+   never the harness's fault. Don't add a feature app until the lows are back
+   above 384 MiB.
 
    The `kitchen` feature (chunk A1) runs `soak-kitchen` and `soak-pantry`,
    one of each per node, from one template. Each node's `node.toml` allows
