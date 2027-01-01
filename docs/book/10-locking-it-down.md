@@ -1355,6 +1355,27 @@ The structured part filters like everything else: `owned.apps` through `authoriz
 
 The same sync state had two more ways out, and a fix that closed one of three would have been a comment, not a fix. The dashboard's `/ui/gitops` page rendered it for any session, and a scoped token's session is still scoped. The cluster summary behind `relish status` carried the last commit and the last error. Both now go through the same door: the page handler calls `scope_sync_state` and renders a shorter page, and the summary's GitOps section joins capacity, logs and alerts as `Section::not_visible`, which a scoped `relish status` already knows how to print. The page test logs in with a scoped token, takes the cookie and reads the page with it, because a session is the caller that page actually gets.
 
+**ACME.** `GET /v1/acme` listed every host in the cluster with a certificate, and the account's contact email with them. Whose is a host? The state machine keys certificates by host name, with no owner, so the handler works it out from the routes: the hosts of the `tls = "acme"` routes of the apps in the caller's scope.
+
+```rust
+let own = crate::wrapper::routing::acme_hosts(
+    desired
+        .apps
+        .iter()
+        .filter(|(app, _)| {
+            crate::sesame::auth::authorize_scoped(Some(caller), &app.name, &app.namespace).is_ok()
+        })
+        .filter_map(|(_, spec)| spec.ingress.as_ref()),
+);
+status.for_hosts(&own)
+```
+
+`filter_map` filters and maps in one pass: the closure returns an `Option`, and only the `Some` values come out, here each app's `[ingress]` if it has one. A host with a certificate and no route any more belongs to nobody, so only an unscoped caller sees it. The account goes whole (settings, URL, its own failure), and so does the CA's rate-limit pause, whose reason is the CA's own sentence about whichever host tripped it.
+
+That last one costs something. A scoped `relish wtf` can no longer say "the cluster has no ACME account", because it can't see the account. We took that trade knowingly: the per-host failure is still there, and the manual says which token to use when a first certificate doesn't arrive.
+
+Every one of these has a test with the same three callers, in `src/bun/api/scope_tests.rs`: an unscoped reader, whose answer must not change; a reader scoped to `team-a`; and a context shaped like a workload's JWT, scoped to `web` in `team-a`. Each test seeds entries inside and outside those scopes, and the scoped answers are searched as text for the names that mustn't be there. Searching the JSON for `billing` is crude. It also catches the field we forgot to think about.
+
 ### Don't hash under a lock
 
 The last gap is a performance-and-availability one, and it's a nice illustration of how a lock in the wrong place turns a slow function into a denial of service.

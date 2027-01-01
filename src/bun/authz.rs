@@ -301,8 +301,9 @@ pub const ROUTE_MATRIX: &[Route] = &[
     gated(Post, "/v1/os/rollout/resume", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/os/rollout/abort", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/cluster/elect", Admin, Cluster(ADMIN)),
-    // GitOps: anyone may read the status (it never carries credentials);
-    // changing the cluster's configuration is an Admin operation (#693).
+    // ACME (#1667): anyone may read the state (it never carries keys), a
+    // scoped token its own apps' hosts only, without the account (the
+    // handler filters); changing the settings is an Admin operation.
     route(Get, "/v1/acme", AnyToken),
     gated(Post, "/v1/acme/settings", Admin, Cluster(ADMIN)),
     // Failover addresses (#2109): anyone may see who holds each; moving or

@@ -191,7 +191,10 @@ The leader renews in the CA's suggested window or two-thirds of the way
 through a certificate's life, so a certificate a third of its remaining life
 past that point is an `acme-renewal-overdue` warning, and one with seven days
 or less left is a critical `acme-expiring`. `relish acme` shows each
-host's dates and last failure. See [Ingress](03_networking.md#ingress).
+host's dates and last failure. A token scoped to some apps or namespaces
+reads only its own apps' hosts and nothing about the account, so with one
+`acme-no-account` is never raised: run `wtf` with an unscoped token when a
+first certificate doesn't arrive. See [Ingress](03_networking.md#ingress).
 
 `wtf` asks every node what its council backup loop is doing. A node with
 `[cluster.backup]` set whose loop can't run (no master key, or a destination

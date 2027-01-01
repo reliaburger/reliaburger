@@ -1,6 +1,6 @@
 //! What `GET /v1/acme` answers, `relish acme` prints and `relish wtf`
 //! checks (#1667). Read from council state, so any node gives the same
-//! answer. No key material, sealed or not, is in it.
+//! answer to the same caller. No key material, sealed or not, is in it.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,8 @@ use super::state::{AcmeHostStatus, AcmeSettings, AcmeState, CaPause, RenewalWind
 /// The cluster's ACME state, for people and agents.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeStatus {
-    /// The cluster's settings, or `None` before any node seeded them.
+    /// The cluster's settings, or `None` before any node seeded them, and
+    /// for a caller scoped to some apps or namespaces.
     pub settings: Option<AcmeSettingsView>,
     /// The account's URL at the CA, once the leader has made it.
     pub account_url: Option<String>,
@@ -95,6 +96,26 @@ impl AcmeStatus {
                 })
                 .collect(),
         }
+    }
+}
+
+impl AcmeStatus {
+    /// What a caller scoped to some apps reads: the hosts in `own`, the
+    /// ones its apps have `tls = "acme"` routes for, each with its
+    /// certificate dates and its own last failure.
+    ///
+    /// The account is the cluster's, so the settings (the contact email is
+    /// in them), the account URL and the account's failure are left out.
+    /// So is the CA's pause: its reason is the CA's own words, which can
+    /// name another tenant's host. A host no app routes any more belongs
+    /// to no tenant, and only an unscoped caller sees it.
+    pub fn for_hosts(mut self, own: &std::collections::BTreeSet<String>) -> Self {
+        self.settings = None;
+        self.account_url = None;
+        self.account_failing = None;
+        self.ca_paused = None;
+        self.hosts.retain(|host| own.contains(&host.host));
+        self
     }
 }
 

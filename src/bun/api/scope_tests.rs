@@ -1,5 +1,5 @@
 //! What a scoped token reads from the cluster-wide status routes: `GET
-//! /v1/moves`, `/v1/diagnostics` and `/v1/gitops`.
+//! /v1/moves`, `/v1/diagnostics`, `/v1/gitops` and `/v1/acme`.
 //!
 //! Each route is read by three callers, with entries inside and outside
 //! their scope seeded: an unscoped reader, whose answer is the whole one; a
@@ -731,6 +731,115 @@ async fn a_scoped_session_and_summary_show_none_of_the_repositorys_words() {
         gitops.error.as_deref(),
         Some("team-b/billing.toml: unknown field")
     );
+
+    council.raft().shutdown().await.unwrap();
+}
+
+/// `GET /v1/acme` answers a scoped caller with the hosts its own apps
+/// route and their certificates. The account (its contact email and URL)
+/// and the CA's words about the whole cluster are left out. An unscoped
+/// caller reads it whole, as before.
+#[tokio::test]
+async fn a_scoped_token_reads_only_its_own_apps_acme_hosts() {
+    use crate::wrapper::acme::AcmeChange;
+    use crate::wrapper::acme::state::{AcmeHostStatus, AcmeSettings, CaPause};
+    use crate::wrapper::acme::status::AcmeStatus;
+
+    let council = seeded_council("scoped-acme").await;
+    let acme = |change: AcmeChange| RaftRequest::Acme(Box::new(change));
+    write(
+        &council,
+        acme(AcmeChange::Settings {
+            settings: AcmeSettings {
+                directory: "https://acme.example.net/directory".into(),
+                contact: "platform-oncall@example.com".into(),
+                directory_roots_pem: None,
+            },
+            seed: true,
+        }),
+    )
+    .await;
+    for (name, namespace, host) in [
+        ("web", "team-a", "shop.example.com"),
+        ("worker", "team-a", "jobs.example.com"),
+        ("web", "team-b", "billing.example.com"),
+    ] {
+        let spec =
+            format!("image = \"x:1\"\nport = 8080\n[ingress]\nhost = \"{host}\"\ntls = \"acme\"\n");
+        place_app(&council, name, namespace, &spec, "a").await;
+        write(
+            &council,
+            acme(AcmeChange::Certificate {
+                host: host.into(),
+                certificate: crate::wrapper::acme::serving::stored_for_tests(host, 0, 90, &[1; 32]),
+            }),
+        )
+        .await;
+    }
+    // A host no app routes any more belongs to no tenant.
+    write(
+        &council,
+        acme(AcmeChange::Failed {
+            host: "retired.example.com".into(),
+            status: AcmeHostStatus {
+                failures: 1,
+                last_error: "connection refused".into(),
+                last_failure_unix: 5,
+                next_attempt_unix: 65,
+            },
+        }),
+    )
+    .await;
+    write(
+        &council,
+        acme(AcmeChange::PauseCa {
+            pause: Some(CaPause {
+                until_unix: 4_000_000_000,
+                reason: "too many certificates for billing.example.com".into(),
+            }),
+        }),
+    )
+    .await;
+    let app = council_router(&council);
+    let hosts = |status: &AcmeStatus| -> Vec<String> {
+        status.hosts.iter().map(|host| host.host.clone()).collect()
+    };
+
+    let whole: AcmeStatus = get_as(&app, unscoped(), "/v1/acme").await;
+    assert_eq!(
+        hosts(&whole),
+        [
+            "billing.example.com",
+            "jobs.example.com",
+            "retired.example.com",
+            "shop.example.com"
+        ]
+    );
+    assert_eq!(
+        whole.settings.as_ref().map(|view| view.contact.as_str()),
+        Some("platform-oncall@example.com")
+    );
+    assert!(whole.ca_paused.is_some());
+
+    for (caller, own_hosts) in [
+        (team_a(), vec!["jobs.example.com", "shop.example.com"]),
+        (workload(), vec!["shop.example.com"]),
+    ] {
+        let name = caller.token_name.clone();
+        let scoped: AcmeStatus = get_as(&app, caller, "/v1/acme").await;
+        let text = serde_json::to_string(&scoped).unwrap();
+        assert!(!text.contains("platform-oncall"), "{name}: {text}");
+        assert!(!text.contains("billing"), "{name}: {text}");
+        assert!(!text.contains("retired"), "{name}: {text}");
+        assert_eq!(hosts(&scoped), own_hosts, "{name}");
+        assert!(
+            scoped
+                .hosts
+                .iter()
+                .all(|host| host.routed && host.certificate.is_some()),
+            "{name}: {scoped:?}"
+        );
+    }
 
     council.raft().shutdown().await.unwrap();
 }

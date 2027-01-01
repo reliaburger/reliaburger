@@ -274,6 +274,12 @@ share:
   and the failure count, and `relish status` says its GitOps section needs
   an unscoped token.
 
+- `relish acme -o json` gives it the hosts its own apps route with `tls =
+  "acme"`, each with its certificate dates and last failure. The account
+  (its contact email and URL, and why it can't be created), the CA's
+  rate-limit pause and hosts no app routes any more are for unscoped
+  tokens, so `relish wtf` can't raise `acme-no-account` for it.
+
 `create` prints the plaintext token once, on stdout, and the cluster keeps
 only a hash, so `TOKEN="$(relish token create ...)"` captures it. Its expiry
 goes to stderr. `revoke` refuses to remove the only admin token, and the

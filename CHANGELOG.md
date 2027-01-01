@@ -50,6 +50,8 @@ Not released yet: this is what the train carries.
 
 - `relish gitops status` (`GET /v1/gitops`) answers a token scoped to some apps or namespaces with how the sync is going (its phase, times, failure count and change counts) and the apps and namespaces GitOps owns in its scope. The repository and the rest of the configuration, the permission, policy and address names, and the sync's commit messages, errors, per-file errors, warnings and history, which can name any tenant, are left out. The dashboard's GitOps page and the GitOps line of `relish status` follow the same rule: a scoped token's page shows the phase, the coordinator and the failure count, and its status line says the section needs an unscoped token. An unscoped token reads all three whole, as before ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
 
+- `relish acme` (`GET /v1/acme`) answers a token scoped to some apps or namespaces with the hosts its own apps route, and each one's certificate dates and last failure. The account's contact email and URL, the account's own failure, the CA's rate-limit pause and hosts no app routes any more are left out. An unscoped token reads it whole, as before ([#3461](https://github.com/reliaburger/reliaburger/issues/3461)).
+
 ### Known issues
 
 - Nothing yet.
