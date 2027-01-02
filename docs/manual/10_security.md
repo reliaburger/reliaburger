@@ -313,6 +313,7 @@ seats (eight or more by default), a council member that was down for 30 seconds
 or more can come back without its seat. It then keeps accepting tokens, and
 trusting nodes, that were revoked after it lost the seat
 ([#3498](https://github.com/reliaburger/reliaburger/issues/3498)).
+[How to recognise and repair it](12_operations.md#a-node-that-lost-its-seat-while-it-was-down).
 
 A stream that is already open ends too. A followed log (`relish logs -f`), the
 event stream (`/v1/events?follow=true`), their WebSocket versions, the

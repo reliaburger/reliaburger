@@ -2258,3 +2258,113 @@ Otherwise recover the council with `relish council recover`, as above, or
 stop node 2, wipe its Raft state with `relish council re-enrol --data-dir
 /var/lib/reliaburger/data --force` and start it again, so it joins as a
 fresh member.
+
+### A node that lost its seat while it was down
+
+This can only happen in a cluster with more nodes than council seats: eight
+or more by default, or fewer with a smaller `[cluster] council_size`. A
+council member that is down for 30 seconds or more can lose its seat to
+another node. If it comes back and no seat is free, it doesn't know that it
+was replaced. It keeps using the tokens it had when it stopped, so it still
+accepts one that was revoked after it left. Restarting Bun doesn't help.
+
+The steps below delete that node's old council state, so that it starts again
+as a node without a seat. **`--force` doesn't check that the node really lost
+its seat. On a node that is still a voter, it deletes a live voter's log.** So
+do step 1 every time, and do one node at a time.
+
+**On Reliaburger OS** you can't run step 3: a published image has no shell. If
+steps 1 and 2 say the node lost its seat, switch the machine off, so that nobody
+can use an old token on it. The only repair is to reinstall it. We haven't
+tested this yet, so keep a backup of anything you need from that machine.
+Reinstalling also deletes the volumes on it, so move them to another node before
+you switch it off. Boot the installer with [`relish netboot
+--reinstall`](17_appliance.md), then run `relish machines claim` with your
+cluster directory and the machine's MAC address, without `--create`. It comes
+back under its old name, so don't retire that name. **Never do this with the
+cluster's first machine:** it would start a second cluster. Leave that one
+switched off.
+
+`relish council status` gives the first hint. The `MEMBER` column is what each
+node believes about itself, so a node that lost its seat still says `voter`
+there. Look for more nodes marked `voter` than the `Quorum:` line counts, and
+for one whose `APPLIED` number stays still while the others' numbers grow. If
+the node was the leader when it went down, it still calls itself `leader`, and
+`relish status` says `SPLIT`.
+
+If any node's role is `fenced` or `starting`, stop: this isn't that problem.
+
+1. Ask every leader who is on its council, and who follows it:
+
+   ```sh
+   relish council status --output json | jq '.nodes as $all | $all[]
+     | select(.role == "leader") | .node_id as $l
+     | {leader: $l, epoch: .recovery_epoch, term, applied: .last_applied,
+        council: [.members[] | select(.voter) | .name],
+        learners: [.members[] | select(.voter | not) | .name],
+        followed_by: [$all[] | select(.leader == $l) | .node_id]}'
+   ```
+
+   A node that didn't answer isn't in `followed_by`, so it never counts towards
+   a majority. If a healthy cluster fails the checks below, get the silent nodes
+   to answer and ask again.
+
+   **One answer:** if its `followed_by` names more than half of its own
+   `council`, that's the current leader. Go to step 2. If not, it may be a
+   leader that was replaced, so stop here and delete nothing.
+
+   **No answer, or more than two:** stop here and delete nothing. The old state
+   may be what you recover from. Go to "A walk through a recovery" instead.
+
+   **Two answers:** either the suspect node was the leader and doesn't know it
+   was replaced, or you have two councils. Deleting the wrong one loses your
+   cluster's state. The answer with the higher `term` is the current leader, and
+   the other must be the suspect node. Go on only if all of this is true:
+
+   - Both have the same `epoch`, and their `term`s differ.
+   - The current leader's `followed_by` names more than half of its own
+     `council`.
+   - It also names more than half of the **suspect's** `council`. The nodes that
+     used to vote with the suspect have moved on, so it can't have a majority.
+   - The current leader's `applied` is at least the suspect's.
+   - Since the suspect went down, nobody has deleted another node's council
+     state or disk, and nobody has run `relish council recover`.
+
+   If one of these is false, or you don't know, stop here and delete nothing.
+
+2. Go on only if the current leader names the node in neither `council` nor
+   `learners`, and its `applied` is at least the node's `APPLIED`. If the leader
+   names it, the node is a voter, or is on its way back to being one. If the node
+   has applied more than the leader, it may hold state the leader has lost.
+
+3. On that node, stop Bun:
+
+   ```sh
+   sudo systemctl stop reliaburger
+   ```
+
+   Check that `[cluster] join` in its config lists the gossip address (port
+   9443) of a node in the current leader's `council`. **With no `join`, the node
+   starts a new cluster of its own.** The node you ran `relish init` on usually
+   has none, so add it. Then keep a copy of the old council state, delete it
+   and start Bun. Give the copy a name that doesn't exist yet: `cp` would put it
+   inside a folder that does.
+
+   ```sh
+   sudo cp -a /var/lib/reliaburger/data/raft /root/raft-before-re-enrol
+   sudo relish council re-enrol --data-dir /var/lib/reliaburger/data --force
+   sudo systemctl start reliaburger
+   ```
+
+   The copy holds the cluster's old secrets. Delete it once step 4 has worked.
+
+4. Check that it worked. `relish council status` should show the node's role as
+   `worker`, or `learner` if a seat has come free. Then try a token you revoked
+   earlier, on that node:
+
+   ```sh
+   RELIABURGER_TOKEN=<revoked token> relish --endpoint https://<node>:9117 status
+   ```
+
+   It must be refused as invalid. If the node still accepts it, stop Bun on that
+   node and leave it stopped.
