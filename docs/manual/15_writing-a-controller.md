@@ -224,6 +224,10 @@ node. `volume_home_problem` says why it waits:
 Treat `unknown`, and any word you don't know, as "can't tell", never as
 `none`. Ask again in a few seconds: the leader looks every two.
 
+The same goes for the rest of this answer. A later release may add a field, or a
+new word for `reason`, `state` or `status`. Ignore fields you don't know, and
+don't let one app's new word stop you from reading the other apps.
+
 `code` is the reason, for a program to branch on:
 
 | `code` | The node |

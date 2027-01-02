@@ -2105,7 +2105,7 @@ async fn a_rehearsal_restores_an_archive_into_a_scratch_copy_and_removes_it() {
         .and_then(|app| app.last_rehearsal.clone())
         .expect("inspect's evidence names the rehearsal");
     assert_eq!(last.id, record.id);
-    assert_eq!(last.outcome, reliaburger::rehearsal::Outcome::Passed);
+    assert_eq!(last.outcome, reliaburger::rehearsal::LastOutcome::Passed);
 
     // An archive the cluster can't open fails by the reader's code, and
     // its copy is still removed.

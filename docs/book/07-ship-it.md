@@ -1914,6 +1914,18 @@ Two places turned "I don't know" into "it's fine" all by themselves. `relish app
 
 One case needed care: a forced drain stopped the app, and then its node went away. "Bring the node back" is true and doesn't help, because the drain still holds the app stopped. So the suggestion starts with `relish uncordon`. If the app has a standby copy the failover is still there, but second: it's the faster way out, and it gives up whatever was written after the last copy. We don't put the choice that loses data first when there's one that doesn't.
 
+The rest of the row has enums too: why a quota blocks the app, why a replica has no node, where the standby copy stands. Some of them are also stored in the council's state, and stored state has to *refuse* what it doesn't know, because a node that skips an entry it can't read has different state from the others. An answer has to do the opposite. So the same type needs both behaviours, and a small wrapper gives it the second one:
+
+```rust
+#[serde(untagged)]
+pub enum Reported<T> {
+    Known(T),
+    Unknown(serde_json::Value),
+}
+```
+
+The `T` is a *type parameter*, like a template argument in C++ or a type parameter in Go: `Reported<UnplacedReason>` is the enum with `UnplacedReason` in the first arm. `untagged` tells serde to write no arm name, and to try the arms in order when it reads. A reason we know lands in `Known`. Anything else is still valid JSON, so it lands in `Unknown` and the other forty apps' rows read as usual. `Display` then says "a reason this release doesn't know (no_gpu_driver)", which you can at least search for.
+
 `a_waiting_app_says_which_of_the_seven_reasons_applies` goes through a table of seven ways to break a node and checks the code for each, and `a_replica_waiting_beside_a_running_one_says_which_reason_applies` does the same with a healthy replica next to it. `a_pass_that_only_finds_a_wait_is_answered_and_commits_nothing` runs the loop `bun` runs on a real council, waits for two more passes and compares the last Raft log index. It hasn't moved.
 
 One older test had quietly stopped testing. `an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_yet` catches a leader that reads "not heard yet" as "none", and it did so by watching a volume app leave its home. That app no longer leaves for any label, so the test passed with the bug put back. An app without a volume now runs beside it, and with the bug that one moves. When a rule gets stricter, look for the tests that leaned on the old one to fail.

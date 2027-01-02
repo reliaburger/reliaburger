@@ -104,6 +104,10 @@ pub enum StandbyState {
     Stale,
     /// No usable standby.
     Lost,
+    /// A state this release doesn't know, from a leader on a later one:
+    /// nothing says that the copy is good.
+    #[serde(other)]
+    Unknown,
 }
 
 impl StandbyState {
@@ -114,6 +118,7 @@ impl StandbyState {
             StandbyState::Current => "current",
             StandbyState::Stale => "stale",
             StandbyState::Lost => "lost",
+            StandbyState::Unknown => "unknown",
         }
     }
 }

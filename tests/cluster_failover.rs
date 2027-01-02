@@ -2774,7 +2774,7 @@ async fn a_forced_drain_stops_the_replica_no_other_node_can_take_and_moves_the_r
         assert!(web_placed.len() >= 3, "below the budget: {web_placed:?}");
         if let [waiting] = status.waiting.as_slice() {
             assert_eq!((&waiting.app, waiting.ordinal), (&pinned_id, 0));
-            assert_eq!(waiting.reason, UnplacedReason::NoLabelMatch);
+            assert_eq!(waiting.reason, UnplacedReason::NoLabelMatch.into());
             break;
         }
         assert!(

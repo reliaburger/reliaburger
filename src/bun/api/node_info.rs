@@ -604,14 +604,14 @@ pub(crate) fn council_app_evidence(
                 ),
                 service_port: spec.port,
                 volume_held_on: crate::cluster::volume_hold::held_nodes(desired, app_id),
-                blocked: desired.quota_blocked.get(app_id).cloned(),
+                blocked: desired.quota_blocked.get(app_id).cloned().map(Into::into),
                 volume_home_problem: crate::cluster::home_problem::answer(
                     desired,
                     app_id,
                     spec,
                     known.look_at_homes.as_deref(),
                 ),
-                unschedulable: desired.unschedulable.get(app_id).copied(),
+                unschedulable: desired.unschedulable.get(app_id).copied().map(Into::into),
                 volume_homes: crate::cluster::orchestrate::volume_homes(desired, app_id, spec)
                     .into_iter()
                     .map(|node| node.0)

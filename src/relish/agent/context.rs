@@ -3041,7 +3041,7 @@ mod tests {
             pinned.unschedulable = Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: 1,
-                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             });
             replicas.push(pinned);
         }

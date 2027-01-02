@@ -337,18 +337,22 @@ pub fn describe_rehearsal(last: &crate::rehearsal::LastRehearsal) -> String {
         crate::relish::commands::rfc3339(ms / 1000).unwrap_or_else(|| "an unknown time".into())
     };
     let outcome = match &last.outcome {
-        crate::rehearsal::Outcome::Running => "running".to_string(),
-        crate::rehearsal::Outcome::Passed => "passed".to_string(),
-        crate::rehearsal::Outcome::Failed { code, .. } => format!("failed ({code})"),
+        crate::rehearsal::LastOutcome::Running => "running".to_string(),
+        crate::rehearsal::LastOutcome::Passed => "passed".to_string(),
+        crate::rehearsal::LastOutcome::Failed { code, .. } => format!("failed ({code})"),
+        crate::rehearsal::LastOutcome::Unknown => {
+            "ended in a way this `relish` is too old to know".to_string()
+        }
     };
     let point = last
         .recovery_point_unix_ms
         .map(|ms| format!(", recovery point {}", when(ms)))
         .unwrap_or_default();
     let cleanup = match &last.cleanup {
-        crate::rehearsal::Cleanup::Confirmed => "scratch copy removed",
-        crate::rehearsal::Cleanup::Pending => "scratch copy not yet removed",
-        crate::rehearsal::Cleanup::Unconfirmed { .. } => "scratch copy not confirmed removed",
+        crate::rehearsal::LastCleanup::Confirmed => "scratch copy removed",
+        crate::rehearsal::LastCleanup::Pending => "scratch copy not yet removed",
+        crate::rehearsal::LastCleanup::Unconfirmed { .. } => "scratch copy not confirmed removed",
+        crate::rehearsal::LastCleanup::Unknown => "unknown whether its scratch copy is removed",
     };
     format!(
         "{outcome}, started {}{point}; {cleanup} (rehearsal {})",
@@ -1009,7 +1013,7 @@ mod tests {
                 unschedulable: Some(crate::meat::types::Unschedulable {
                     placed: 1,
                     wanted: replicas,
-                    reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                    reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
                 }),
                 ..desired(replicas, &[("node-3", 1)])
             }]),
@@ -1117,12 +1121,15 @@ mod tests {
             unreachable: BTreeMap::new(),
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
-                blocked: Some(crate::meat::quota::QuotaError::CpuExceeded {
-                    namespace: "default".to_string(),
-                    current: 0,
-                    requested: 1600,
-                    limit: 1000,
-                }),
+                blocked: Some(
+                    crate::meat::quota::QuotaError::CpuExceeded {
+                        namespace: "default".to_string(),
+                        current: 0,
+                        requested: 1600,
+                        limit: 1000,
+                    }
+                    .into(),
+                ),
                 scheduled_replicas: 0,
                 ..desired(2, &[])
             }]),
@@ -1156,7 +1163,7 @@ mod tests {
                 unschedulable: Some(crate::meat::types::Unschedulable {
                     placed: 1,
                     wanted: 3,
-                    reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                    reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
                 }),
                 ..desired(3, &[("node-1", 1)])
             }]),
@@ -1533,11 +1540,11 @@ mod tests {
             started_at_unix_ms: 1_766_829_731_000,
             finished_at_unix_ms: None,
             recovery_point_unix_ms: Some(1_766_804_400_000),
-            outcome: crate::rehearsal::Outcome::Failed {
+            outcome: crate::rehearsal::LastOutcome::Failed {
                 code: "wrong_key".into(),
                 reason: "sealed under another key".into(),
             },
-            cleanup: crate::rehearsal::Cleanup::Confirmed,
+            cleanup: crate::rehearsal::LastCleanup::Confirmed,
         });
         assert_eq!(
             line,

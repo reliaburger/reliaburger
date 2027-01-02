@@ -190,11 +190,13 @@ impl StandbyEvidence {
     }
 
     /// Whether `relish apps` and `status` should note it: a copy that's
-    /// late, no standby, a first copy that's slow, or a copy kept of a
-    /// volume the app no longer runs on.
+    /// late, no standby, a first copy that's slow, a copy kept of a volume
+    /// the app no longer runs on, or a state this release doesn't know.
     pub fn needs_attention(&self) -> bool {
-        matches!(self.state, StandbyState::Stale | StandbyState::Lost)
-            || self.seeding_slow()
+        matches!(
+            self.state,
+            StandbyState::Stale | StandbyState::Lost | StandbyState::Unknown
+        ) || self.seeding_slow()
             || self.new_volume.is_some()
     }
 
@@ -281,6 +283,7 @@ impl StandbyEvidence {
                 match state {
                     StandbyState::Stale if self.too_old() => ", too old to fail over by itself",
                     StandbyState::Stale => ", late: soon too old to fail over by itself",
+                    StandbyState::Unknown => ", in a state this release doesn't know",
                     _ => "",
                 },
             ),

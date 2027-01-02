@@ -162,7 +162,7 @@ fn stranded_by<'a>(
         })
         .map(|(node, _)| *node)?;
     let relation = match &app.unschedulable {
-        Some(short) if short.reason == crate::meat::types::UnplacedReason::NoLabelMatch => {
+        Some(short) if short.reason == crate::meat::types::UnplacedReason::NoLabelMatch.into() => {
             CauseRelation::Pinned
         }
         Some(_) => CauseRelation::NoOtherPlacement,

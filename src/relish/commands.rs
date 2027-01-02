@@ -2868,6 +2868,13 @@ fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> Strin
                     rfc3339(wait.granted_at_unix_ms / 1000).unwrap_or_else(|| "-".to_string())
                 );
             }
+            if wait.reason == RolloutWaitReason::Unknown {
+                return format!(
+                    "rollout {} waits on {node}, for a reason this `relish` is too old to know: \
+                     upgrade `relish` to see it, and don't decommission {node} over it\n",
+                    wait.rollout
+                );
+            }
             format!(
                 "rollout {} waits on {node}, which is out of the cluster (step granted {}): \
                  bring it back, or `relish decommission-node {node} --workloads-stopped \

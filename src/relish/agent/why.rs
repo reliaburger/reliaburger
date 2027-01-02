@@ -369,8 +369,8 @@ impl AppPlacement {
             .iter()
             .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
         let reachable = app.scheduled_replicas.saturating_sub(unseen_count);
-        let reason_word = |short: &crate::meat::types::Unschedulable| {
-            serde_json::to_value(short.reason)
+        let reason_word = |short: &crate::bun::diagnostics::ReportedShortfall| {
+            serde_json::to_value(&short.reason)
                 .ok()
                 .and_then(|reason| reason.as_str().map(str::to_string))
         };
@@ -1167,7 +1167,7 @@ mod tests {
             unschedulable: (placed < wanted).then_some(crate::meat::types::Unschedulable {
                 placed,
                 wanted,
-                reason: crate::meat::types::UnplacedReason::NoRoom,
+                reason: crate::meat::types::UnplacedReason::NoRoom.into(),
             }),
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -1320,7 +1320,7 @@ mod tests {
         ledger.unschedulable = Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         });
         let unreachable = BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
         let scheduler = [ledger.clone()];
@@ -1353,7 +1353,7 @@ mod tests {
         ledger.unschedulable = Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 2,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         });
         let scheduler = [ledger];
         let answer = placement(

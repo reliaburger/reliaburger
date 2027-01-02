@@ -1813,7 +1813,7 @@ mod tests {
         short.desired.unschedulable = Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 2,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         });
         let seen = assessed(&[target("web")], &[short], &instances(Vec::new()));
         assert!(!seen[0].ready);
@@ -1878,7 +1878,7 @@ mod tests {
         held.desired.unschedulable = Some(crate::meat::types::Unschedulable {
             placed: 2,
             wanted: 4,
-            reason: crate::meat::types::UnplacedReason::NoRoom,
+            reason: crate::meat::types::UnplacedReason::NoRoom.into(),
         });
         assert!(!assessed(&[scaled], &[held], &rows)[0].ready);
     }

@@ -856,7 +856,7 @@ mod tests {
         status.waiting = vec![crate::cluster::drain::WaitingWorkload {
             app: AppId::new("web", "default"),
             ordinal: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             required: vec!["soak-bluegreen=yes".into()],
         }];
         status

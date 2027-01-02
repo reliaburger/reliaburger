@@ -595,7 +595,6 @@ pub fn clip(text: &str) -> String {
 /// The summary of an app's last rehearsal that `relish inspect` and
 /// `relish wtf` read from the council's desired-apps answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LastRehearsal {
     /// The rehearsal's id.
     pub id: String,
@@ -608,9 +607,66 @@ pub struct LastRehearsal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_point_unix_ms: Option<u64>,
     /// How it went.
-    pub outcome: Outcome,
+    pub outcome: LastOutcome,
     /// Whether its scratch copy is gone.
-    pub cleanup: Cleanup,
+    pub cleanup: LastCleanup,
+}
+
+/// An [`Outcome`] as an answer has it. The council stores `Outcome` and
+/// refuses one it doesn't know; a reader of an answer from a later release
+/// has to read the rest of it (#3485).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LastOutcome {
+    /// It's still running.
+    Running,
+    /// It passed, and its scratch copy is gone.
+    Passed,
+    /// It failed.
+    Failed { code: String, reason: String },
+    /// One this release doesn't know, which isn't a pass.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A [`Cleanup`] as an answer has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LastCleanup {
+    /// Not confirmed yet.
+    Pending,
+    /// The scratch copy is gone.
+    Confirmed,
+    /// Not confirmed in time.
+    Unconfirmed { reason: String },
+    /// One this release doesn't know: the copy may still be there.
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<&Outcome> for LastOutcome {
+    fn from(outcome: &Outcome) -> Self {
+        match outcome {
+            Outcome::Running => Self::Running,
+            Outcome::Passed => Self::Passed,
+            Outcome::Failed { code, reason } => Self::Failed {
+                code: code.clone(),
+                reason: reason.clone(),
+            },
+        }
+    }
+}
+
+impl From<&Cleanup> for LastCleanup {
+    fn from(cleanup: &Cleanup) -> Self {
+        match cleanup {
+            Cleanup::Pending => Self::Pending,
+            Cleanup::Confirmed => Self::Confirmed,
+            Cleanup::Unconfirmed { reason } => Self::Unconfirmed {
+                reason: reason.clone(),
+            },
+        }
+    }
 }
 
 impl From<&RehearsalRecord> for LastRehearsal {
@@ -620,8 +676,8 @@ impl From<&RehearsalRecord> for LastRehearsal {
             started_at_unix_ms: record.started_at_unix_ms,
             finished_at_unix_ms: record.finished_at_unix_ms,
             recovery_point_unix_ms: record.recovery_point_unix_ms(),
-            outcome: record.outcome.clone(),
-            cleanup: record.cleanup.clone(),
+            outcome: (&record.outcome).into(),
+            cleanup: (&record.cleanup).into(),
         }
     }
 }

@@ -336,17 +336,31 @@ impl fmt::Display for UnplacedReason {
 /// An app the scheduler placed only part of (#702). The leader records it in
 /// council state, so `relish apps` and `relish wtf` can say why replicas
 /// are missing, and clears it once every replica is placed.
+///
+/// `R` is the reason's type: the scheduler's own in council state, and one
+/// that can be unknown in an answer from a node on a later release
+/// ([`ReportedShortfall`](crate::bun::diagnostics::ReportedShortfall)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Unschedulable {
+pub struct Unschedulable<R = UnplacedReason> {
     /// Replicas placed.
     pub placed: u32,
     /// Replicas wanted.
     pub wanted: u32,
     /// Why the rest have no node.
-    pub reason: UnplacedReason,
+    pub reason: R,
 }
 
-impl fmt::Display for Unschedulable {
+impl From<Unschedulable> for crate::bun::diagnostics::ReportedShortfall {
+    fn from(short: Unschedulable) -> Self {
+        Self {
+            placed: short.placed,
+            wanted: short.wanted,
+            reason: short.reason.into(),
+        }
+    }
+}
+
+impl<R: fmt::Display> fmt::Display for Unschedulable<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,

@@ -1235,7 +1235,7 @@ fn collect_replicas(
                 volume_home_problem: desired.volume_home_problem.clone(),
                 force_stopped_on: desired.force_stopped_on.clone(),
                 volume_held_on: desired.volume_held_on.clone(),
-                unschedulable: desired.unschedulable,
+                unschedulable: desired.unschedulable.clone(),
                 rollout_failed: desired.rollout_failed.clone(),
                 rollout_waiting_on: desired.rollout_waiting_on.clone(),
                 launch_failures,

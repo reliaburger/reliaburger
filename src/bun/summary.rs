@@ -551,7 +551,7 @@ pub fn unseen_cover_shortfall(desired: u32, accounted: u32, unseen: &[UnseenRepl
 /// labels`.
 pub fn describe_unknown(
     unseen: &[UnseenReplicas],
-    short: Option<&crate::meat::types::Unschedulable>,
+    short: Option<&crate::bun::diagnostics::ReportedShortfall>,
 ) -> String {
     let mut text = unseen
         .iter()
@@ -2423,7 +2423,7 @@ mod tests {
         ledger.unschedulable = Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         });
         if let Ok(view) = &mut inputs.leader {
             view.apps = vec![ledger];
@@ -2484,7 +2484,7 @@ mod tests {
         let short = crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         };
         assert_eq!(
             describe_unknown(&unseen, Some(&short)),

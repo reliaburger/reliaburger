@@ -1411,7 +1411,7 @@ mod tests {
             .push(crate::cluster::drain::WaitingWorkload {
                 app: crate::meat::types::AppId::new("web", "default"),
                 ordinal: 1,
-                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
                 required: vec!["zone=a".to_string()],
             });
         assert_eq!(

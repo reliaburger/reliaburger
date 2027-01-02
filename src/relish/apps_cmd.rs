@@ -935,7 +935,7 @@ mod tests {
         db.unschedulable = Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         });
         instances.unreachable =
             std::collections::BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]);
@@ -964,7 +964,7 @@ mod tests {
             app.unschedulable = Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted,
-                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             });
         };
         pinned(&mut desired[2], 1);
@@ -1206,12 +1206,15 @@ mod tests {
     #[test]
     fn instances_name_an_over_quota_app_and_why() {
         let blocked = DesiredAppEvidence {
-            blocked: Some(crate::meat::quota::QuotaError::CpuExceeded {
-                namespace: "prod".to_string(),
-                current: 0,
-                requested: 1600,
-                limit: 1000,
-            }),
+            blocked: Some(
+                crate::meat::quota::QuotaError::CpuExceeded {
+                    namespace: "prod".to_string(),
+                    current: 0,
+                    requested: 1600,
+                    limit: 1000,
+                }
+                .into(),
+            ),
             ..evidence("greedy", 2)
         };
         let output = render_instances(&[], &[evidence("fine", 1), blocked], &Instances::default());
@@ -1224,12 +1227,15 @@ mod tests {
         let rows = rollup(
             &[evidence("fine", 0), {
                 let mut greedy = evidence("greedy", 2);
-                greedy.blocked = Some(crate::meat::quota::QuotaError::CpuExceeded {
-                    namespace: "prod".to_string(),
-                    current: 0,
-                    requested: 1600,
-                    limit: 1000,
-                });
+                greedy.blocked = Some(
+                    crate::meat::quota::QuotaError::CpuExceeded {
+                        namespace: "prod".to_string(),
+                        current: 0,
+                        requested: 1600,
+                        limit: 1000,
+                    }
+                    .into(),
+                );
                 greedy
             }],
             &Instances::default(),
@@ -1425,7 +1431,7 @@ mod tests {
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 2,
                 wanted: 3,
-                reason: crate::meat::types::UnplacedReason::NoRoom,
+                reason: crate::meat::types::UnplacedReason::NoRoom.into(),
             }),
             ..evidence("web", 3)
         };
@@ -1446,13 +1452,13 @@ mod tests {
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: replicas,
-                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             }),
             drain_waiting: (0..replicas)
                 .map(|ordinal| crate::cluster::drain::WaitingWorkload {
                     app: crate::meat::types::AppId::new(app, "prod"),
                     ordinal,
-                    reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                    reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
                     required: vec!["pin=yes".to_string()],
                 })
                 .collect(),
@@ -1518,7 +1524,7 @@ mod tests {
         short.unschedulable = Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 3,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         });
         let instances = Instances {
             rows: vec![

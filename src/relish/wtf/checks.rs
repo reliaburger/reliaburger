@@ -418,7 +418,7 @@ pub const CHECKS: &[CheckKind] = &[
         ],
         // The app evidence is the replicas check's; this one adds the
         // nodes that upload archives.
-        sources: &["archiving_nodes"],
+        sources: &["archiving_nodes", "standby"],
         tests: "For every app with [standby], reads the leader's record of its copy: late \
                 (too old for an automatic failover inside the app's max_loss, or soon to \
                 be) is a warning, and so is no node holding one, a \
@@ -521,7 +521,7 @@ pub const CHECKS: &[CheckKind] = &[
             "rollout-waiting",
             "rollout-waiting-for-drain",
         ],
-        sources: &[],
+        sources: &["rollout_waiting_on"],
         tests: "Reads whether an app's current spec failed to roll out on a node, which \
                 holds its other nodes on the previous spec, and whether a node out of the \
                 cluster holds a step of an app's rollout. Each one is a warning. \
@@ -533,7 +533,7 @@ pub const CHECKS: &[CheckKind] = &[
         // The rehearsals check is #632.
         id: "rehearsals",
         findings: &["rehearsal-failed"],
-        sources: &[],
+        sources: &["last_rehearsal"],
         tests: "Reads each app's last recovery rehearsal from the council. One that \
                 failed is a warning, with its code and whether its scratch copy is gone. A \
                 pass, one still running, or an app never rehearsed gives no row.",

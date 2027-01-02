@@ -974,6 +974,11 @@ pub enum RolloutWaitReason {
     /// A drain is moving the app's replicas off the node (#3098), so the
     /// rollout gives it no step: they reach the new version by moving.
     Drain,
+    /// A reason this release doesn't know, from a leader on a later one. A
+    /// reader can't say what ends the wait, and never advises retiring the
+    /// node.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RolloutWaitReason {

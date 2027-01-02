@@ -9968,7 +9968,7 @@ fn council_app_evidence_carries_the_quota_block() {
     assert_eq!(evidence[0].app, "fine");
     assert_eq!(evidence[0].blocked, None);
     assert_eq!(evidence[1].app, "greedy");
-    assert_eq!(evidence[1].blocked, Some(reason));
+    assert_eq!(evidence[1].blocked, Some(reason.into()));
 }
 
 /// #3238: an app whose replicas run on a draining node, and whose
@@ -10382,7 +10382,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         unschedulable: Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
         }),
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),
@@ -10514,11 +10514,14 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
     // #326, #423: an app the quota or a missing volume home holds back is
     // `down` in the table, as in `relish apps`; its page says why.
     let mut quota_blocked = desired.clone();
-    quota_blocked[1].blocked = Some(crate::meat::quota::QuotaError::MaxAppsExceeded {
-        namespace: "default".into(),
-        current: 1,
-        limit: 1,
-    });
+    quota_blocked[1].blocked = Some(
+        crate::meat::quota::QuotaError::MaxAppsExceeded {
+            namespace: "default".into(),
+            current: 1,
+            limit: 1,
+        }
+        .into(),
+    );
     let rows = statuses_to_dashboard_apps(&[running.clone()], &quota_blocked, &Default::default());
     assert_eq!(
         rows.iter().find(|row| row.name == "pending").unwrap().state,

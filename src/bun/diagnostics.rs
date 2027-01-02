@@ -521,7 +521,7 @@ pub struct DesiredAppEvidence {
     /// Why the scheduler won't place the app: its namespace quota has no
     /// room. `None` when nothing blocks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked: Option<crate::meat::quota::QuotaError>,
+    pub blocked: Option<Reported<crate::meat::quota::QuotaError>>,
     /// What's wrong with a node that holds this app's managed volume, as the
     /// leader's last scheduling pass found it (#3485). The scheduler waits
     /// for that node rather than start the app elsewhere on an empty volume
@@ -539,7 +539,7 @@ pub struct DesiredAppEvidence {
     /// of how many, and why the rest have no node (#702). `None` when every
     /// replica is placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unschedulable: Option<crate::meat::types::Unschedulable>,
+    pub unschedulable: Option<ReportedShortfall>,
     /// The nodes that hold this app's managed volumes, live or not: where
     /// each replica is placed, or when it isn't (a stopped app, a replica a
     /// forced drain holds stopped), where it last ran. Snapshot requests go there, whichever node receives them
@@ -601,6 +601,62 @@ pub struct DesiredAppEvidence {
     /// it. `None` when it was never rehearsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
+}
+
+/// A value in an answer from another node, which may run a later release than
+/// this one: the value, or, when it's one this release doesn't know, the JSON
+/// it came as.
+///
+/// The council stores the same types and has to refuse what it doesn't know,
+/// so they have no arm of their own for it. An answer is read one value at a
+/// time instead: one app's new reason mustn't make every app's row unreadable
+/// (#3485). A reader treats `Unknown` as "can't tell", never as "nothing is
+/// wrong".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Reported<T> {
+    /// A value this release knows.
+    Known(T),
+    /// One it doesn't, as it came.
+    Unknown(serde_json::Value),
+}
+
+/// [`Unschedulable`](crate::meat::types::Unschedulable) as an answer has it.
+pub type ReportedShortfall =
+    crate::meat::types::Unschedulable<Reported<crate::meat::types::UnplacedReason>>;
+
+impl<T> Reported<T> {
+    /// The value, if this release knows it.
+    pub fn known(self) -> Option<T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+impl<T> From<T> for Reported<T> {
+    fn from(value: T) -> Self {
+        Self::Known(value)
+    }
+}
+
+impl<T: std::fmt::Display> std::fmt::Display for Reported<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = match self {
+            Self::Known(value) => return value.fmt(f),
+            Self::Unknown(value) => value,
+        };
+        // A plain enum value is its name; one with fields is an object with
+        // its name as the only key.
+        let name = value
+            .as_str()
+            .or_else(|| value.as_object()?.keys().next().map(String::as_str));
+        match name {
+            Some(name) => write!(f, "a reason this release doesn't know ({name})"),
+            None => f.write_str("a reason this release doesn't know"),
+        }
+    }
 }
 
 /// An app's CPU autoscaler (#2880): how many replicas it wants now and the
@@ -970,6 +1026,137 @@ fn finish_collection<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row with every part of the answer filled in.
+    fn full_app_row() -> serde_json::Value {
+        serde_json::json!({
+            "app": "db", "namespace": "prod", "desired_replicas": 2, "scheduled_replicas": 1,
+            "placements": {"node-1": 1}, "service_port": 5432,
+            "blocked": {"MaxAppsExceeded": {"namespace": "prod", "current": 3, "limit": 3}},
+            "volume_home_problem": {
+                "status": "problem", "replica": 1, "node": "node-2", "code": "labels_unheard",
+                "message": "it hasn't said yet which labels it has", "for_secs": 4, "more": 1
+            },
+            "unschedulable": {"placed": 1, "wanted": 2, "reason": "no_room"},
+            "volume_homes": ["node-1", "node-2"],
+            "rollout_failed": {
+                "fingerprint": "f", "node": "node-1", "reason": "exited", "at_unix_ms": 1
+            },
+            "rollout_waiting_on": [{
+                "node": "node-2", "rollout": 3, "granted_at_unix_ms": 1, "reason": "drain"
+            }],
+            "drain_waiting": [{
+                "app": serde_json::to_value(crate::meat::types::AppId::new("db", "prod")).unwrap(),
+                "ordinal": 0, "reason": "no_room", "required": []
+            }],
+            "cpu_autoscale": {"replicas": 2, "max": 4},
+            "standby": {
+                "node": "node-3", "state": "stale", "max_loss_secs": 300, "fits": true,
+                "new_volume": {"old_home": "node-1", "now_on": "node-2"},
+                "failover_stuck": {"move_id": "m", "target": "node-3"},
+                "whole_copy": {"node": "node-3", "may_lose_secs": 60}
+            },
+            "last_rehearsal": {
+                "id": "r", "started_at_unix_ms": 1,
+                "outcome": {"status": "failed", "code": "wrong_key", "reason": "no"},
+                "cleanup": {"status": "unconfirmed", "reason": "slow"}
+            }
+        })
+    }
+
+    /// Adds a field to `value` and to every object in it, except the ones
+    /// whose keys are data (`placements`) or the value's own name (`blocked`).
+    fn add_a_field_everywhere(value: &mut serde_json::Value, key: &str) -> u32 {
+        let mut added = 0;
+        match value {
+            serde_json::Value::Object(fields) if key != "placements" => {
+                for (name, field) in fields.iter_mut() {
+                    added += add_a_field_everywhere(field, name);
+                }
+                if key != "blocked" {
+                    fields.insert(
+                        "from_a_later_release".to_string(),
+                        serde_json::json!({"a": 1}),
+                    );
+                    added += 1;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    added += add_a_field_everywhere(item, "");
+                }
+            }
+            _ => {}
+        }
+        added
+    }
+
+    /// #3485: an answer from a later 1.x release may have fields this one
+    /// doesn't know, at any level. It reads the rest as ever.
+    #[test]
+    fn an_app_row_with_a_new_field_at_every_level_still_reads() {
+        let plain: DesiredAppEvidence = serde_json::from_value(full_app_row()).unwrap();
+        let mut later = full_app_row();
+        assert_eq!(add_a_field_everywhere(&mut later, ""), 16);
+        let read: DesiredAppEvidence = serde_json::from_value(later).unwrap();
+        assert_eq!(read, plain);
+        assert!(matches!(plain.blocked, Some(Reported::Known(_))));
+        // And what it read goes out again as it came.
+        let again = serde_json::to_value(&plain).unwrap();
+        for (name, value) in full_app_row().as_object().unwrap() {
+            assert_eq!(&again[name], value, "{name}");
+        }
+    }
+
+    /// A value this release doesn't know reads as unknown, and costs neither
+    /// the rest of its row nor the next app's row (#3485).
+    #[test]
+    fn a_value_from_a_later_release_reads_as_unknown_beside_its_neighbours() {
+        use crate::cluster::home_problem::VolumeHomeProblem;
+        use crate::rehearsal::{LastCleanup, LastOutcome};
+        let mut later = full_app_row();
+        later["blocked"] = serde_json::json!({"DiskExceeded": {"limit": 1}});
+        later["volume_home_problem"] = serde_json::json!({"status": "moving", "to": "node-4"});
+        later["unschedulable"]["reason"] = "no_gpu_driver".into();
+        later["drain_waiting"][0]["reason"] = "no_gpu_driver".into();
+        later["rollout_waiting_on"][0]["reason"] = "window".into();
+        later["standby"]["state"] = "scrubbing".into();
+        later["last_rehearsal"]["outcome"] = serde_json::json!({"status": "skipped", "why": "x"});
+        later["last_rehearsal"]["cleanup"] = serde_json::json!({"status": "kept"});
+        let rows: Vec<DesiredAppEvidence> =
+            serde_json::from_value(serde_json::json!([later, full_app_row()])).unwrap();
+
+        let [row, neighbour] = rows.as_slice() else {
+            panic!("two rows");
+        };
+        assert!(matches!(row.blocked, Some(Reported::Unknown(_))));
+        assert_eq!(
+            row.blocked.as_ref().unwrap().to_string(),
+            "a reason this release doesn't know (DiskExceeded)"
+        );
+        assert_eq!(row.volume_home_problem, VolumeHomeProblem::Unknown);
+        let short = row.unschedulable.as_ref().unwrap();
+        assert_eq!((short.placed, short.wanted), (1, 2));
+        assert_eq!(
+            short.to_string(),
+            "placed 1 of 2 replicas: a reason this release doesn't know (no_gpu_driver)"
+        );
+        assert!(row.drain_waiting[0].why().contains("no_gpu_driver"));
+        assert_eq!(
+            row.rollout_waiting_on[0].reason,
+            crate::cluster::rollout::RolloutWaitReason::Unknown
+        );
+        let standby = row.standby.as_ref().unwrap();
+        assert_eq!(standby.state, crate::standby::StandbyState::Unknown);
+        assert_eq!(standby.max_loss_secs, 300);
+        assert!(standby.needs_attention());
+        let last = row.last_rehearsal.as_ref().unwrap();
+        assert_eq!(last.outcome, LastOutcome::Unknown);
+        assert_eq!(last.cleanup, LastCleanup::Unknown);
+
+        let plain: DesiredAppEvidence = serde_json::from_value(full_app_row()).unwrap();
+        assert_eq!(neighbour, &plain);
+    }
 
     #[cfg(unix)]
     #[test]

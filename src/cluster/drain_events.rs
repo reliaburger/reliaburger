@@ -1246,7 +1246,7 @@ fn waiting_events(status: &DrainStatus, waiting: &[&WaitingWorkload]) -> Vec<Dra
                 .iter()
                 .map(|replica| instance(app, replica.ordinal))
                 .collect();
-            let reason = serde_json::to_value(first.reason).ok()?;
+            let reason = serde_json::to_value(&first.reason).ok()?;
             let mut decision = Decision::new("placement.drain_waiting")
                 .with("draining", node)
                 .with("reason", reason.as_str()?)
@@ -2594,7 +2594,7 @@ mod tests {
         crate::cluster::drain::WaitingWorkload {
             app: AppId::new(app, "default"),
             ordinal,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             required: vec!["x=yes".to_string()],
         }
     }
@@ -2838,7 +2838,7 @@ mod tests {
         assert_eq!(changes(&first), ["started", "placement.drain_waiting"]);
 
         // The scheduler's verdict changes: still the same wait.
-        draining.waiting[0].reason = crate::meat::types::UnplacedReason::NoRoom;
+        draining.waiting[0].reason = crate::meat::types::UnplacedReason::NoRoom.into();
         draining.waiting[0].required.clear();
         assert!(observer.observe(&one(draining.clone()), 1_002).is_empty());
 

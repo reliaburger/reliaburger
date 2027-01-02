@@ -1231,9 +1231,16 @@ fn dead_nodes(inputs: &WtfInputs) -> BTreeSet<String> {
 /// What to do about an app the scheduler couldn't place in full, for its
 /// reason. Only a missing writer-lease fence (#3284) needs something other
 /// than nodes, room, labels or an allowlist.
-fn unschedulable_suggestion(reason: crate::meat::types::UnplacedReason) -> &'static str {
+fn unschedulable_suggestion(
+    reason: &crate::bun::diagnostics::Reported<crate::meat::types::UnplacedReason>,
+) -> &'static str {
+    use crate::bun::diagnostics::Reported;
     match reason {
-        crate::meat::types::UnplacedReason::NoWriterLease => {
+        Reported::Unknown(_) => {
+            "the cluster runs a later release than this `relish`, which doesn't know the reason; \
+             upgrade `relish` and run `relish wtf` again"
+        }
+        Reported::Known(crate::meat::types::UnplacedReason::NoWriterLease) => {
             "run Bun on rootful runc on at least one node (rootless runc can't stop an app \
              whose workload owner died), or remove the app's standby; the scheduler places \
              the rest as soon as a node can take them"
@@ -1551,7 +1558,7 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                     app.app, app.namespace, app.desired_replicas
                 ),
                 details: vec![short.to_string()],
-                suggestion: unschedulable_suggestion(short.reason).to_string(),
+                suggestion: unschedulable_suggestion(&short.reason).to_string(),
                 correlated_events: Vec::new(),
                 affected_resource: app_resource(&app.app, &app.namespace),
                 cause: None,
@@ -1816,13 +1823,32 @@ fn check_rehearsals(inputs: &WtfInputs, report: &mut WtfReport) {
         .iter()
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
     {
-        if let Some(finding) = app
-            .last_rehearsal
-            .as_ref()
-            .and_then(|last| rehearsal_finding(app, last))
-        {
+        let Some(last) = &app.last_rehearsal else {
+            continue;
+        };
+        if last.outcome == crate::rehearsal::LastOutcome::Unknown {
+            report.unknown.push(too_old_to_know(
+                "last_rehearsal",
+                app,
+                "how its last recovery rehearsal ended",
+            ));
+        }
+        if let Some(finding) = rehearsal_finding(app, last) {
             report.warnings.push(finding);
         }
+    }
+}
+
+/// An UNKNOWN row for `what` about an app, which the leader answered with a
+/// word this `relish` doesn't know: the leader runs a later release (#3485).
+fn too_old_to_know(source: &str, app: &ReplicaObservation, what: &str) -> WtfUnknown {
+    WtfUnknown {
+        source: source.to_string(),
+        reason: format!(
+            "the cluster runs a later release than this `relish`, which doesn't know its word \
+             for {what}; upgrade `relish` and run this again"
+        ),
+        affected_resource: app_resource(&app.app, &app.namespace),
     }
 }
 
@@ -1834,16 +1860,19 @@ fn rehearsal_finding(
         crate::relish::commands::rfc3339(ms / 1000).unwrap_or_else(|| "earlier".to_string())
     };
     let cleanup = match &last.cleanup {
-        crate::rehearsal::Cleanup::Confirmed => None,
-        crate::rehearsal::Cleanup::Pending => {
+        crate::rehearsal::LastCleanup::Confirmed => None,
+        crate::rehearsal::LastCleanup::Pending => {
             Some("its scratch copy is still being removed".to_string())
         }
-        crate::rehearsal::Cleanup::Unconfirmed { reason } => {
+        crate::rehearsal::LastCleanup::Unconfirmed { reason } => {
             Some(format!("its scratch copy wasn't confirmed gone: {reason}"))
+        }
+        crate::rehearsal::LastCleanup::Unknown => {
+            Some("this `relish` is too old to know whether its scratch copy is gone".to_string())
         }
     };
     let (title, mut details) = match &last.outcome {
-        crate::rehearsal::Outcome::Failed { code, reason } => (
+        crate::rehearsal::LastOutcome::Failed { code, reason } => (
             format!(
                 "app {}/{}'s last recovery rehearsal failed ({code})",
                 app.app, app.namespace
@@ -1861,7 +1890,11 @@ fn rehearsal_finding(
         ),
         // A pass always has its cleanup confirmed; a running one is
         // nobody's problem yet.
-        crate::rehearsal::Outcome::Running | crate::rehearsal::Outcome::Passed => return None,
+        // `check_rehearsals` reports an unknown one as a check it couldn't
+        // make.
+        crate::rehearsal::LastOutcome::Running
+        | crate::rehearsal::LastOutcome::Passed
+        | crate::rehearsal::LastOutcome::Unknown => return None,
     };
     details.extend(cleanup);
     Some(WtfFinding {
@@ -1891,6 +1924,14 @@ fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
     {
         for wait in &app.rollout_waiting_on {
+            if wait.reason == crate::cluster::rollout::RolloutWaitReason::Unknown {
+                report.unknown.push(too_old_to_know(
+                    "rollout_waiting_on",
+                    app,
+                    &format!("why rollout {} waits on {}", wait.rollout, wait.node),
+                ));
+                continue;
+            }
             report.warnings.push(rollout_waiting_finding(app, wait));
         }
         let Some(failure) = &app.rollout_failed else {
@@ -3467,6 +3508,11 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     ),
                 ));
             }
+            crate::standby::StandbyState::Unknown => report.unknown.push(too_old_to_know(
+                "standby",
+                app,
+                "where its standby copy stands",
+            )),
             crate::standby::StandbyState::Seeding => seeding += 1,
             crate::standby::StandbyState::Current => current += 1,
         }
@@ -10351,7 +10397,7 @@ pub(super) mod tests {
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: desired_replicas,
-                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             }),
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -10460,7 +10506,7 @@ pub(super) mod tests {
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: 1,
-                reason: crate::meat::types::UnplacedReason::NoWriterLease,
+                reason: crate::meat::types::UnplacedReason::NoWriterLease.into(),
             }),
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -10517,7 +10563,7 @@ pub(super) mod tests {
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 1,
                 wanted: 3,
-                reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+                reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             }),
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -10592,7 +10638,7 @@ pub(super) mod tests {
             volume_home_problem: VolumeHomeProblem::None,
             force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
-            unschedulable,
+            unschedulable: unschedulable.map(Into::into),
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             refused_sidecars: Vec::new(),
@@ -11238,11 +11284,11 @@ pub(super) mod tests {
         };
         let mut inputs = healthy_inputs();
         inputs.applications.replicas = available(vec![observation(last(
-            crate::rehearsal::Outcome::Failed {
+            crate::rehearsal::LastOutcome::Failed {
                 code: "wrong_key".to_string(),
                 reason: "sealed under another master key".to_string(),
             },
-            crate::rehearsal::Cleanup::Unconfirmed {
+            crate::rehearsal::LastCleanup::Unconfirmed {
                 reason: "timed out".to_string(),
             },
         ))]);
@@ -11266,13 +11312,13 @@ pub(super) mod tests {
         assert!(finding.suggestion.contains("relish snapshot rehearse db"));
 
         for outcome in [
-            crate::rehearsal::Outcome::Passed,
-            crate::rehearsal::Outcome::Running,
+            crate::rehearsal::LastOutcome::Passed,
+            crate::rehearsal::LastOutcome::Running,
         ] {
             let mut inputs = healthy_inputs();
             inputs.applications.replicas = available(vec![observation(last(
                 outcome,
-                crate::rehearsal::Cleanup::Pending,
+                crate::rehearsal::LastCleanup::Pending,
             ))]);
             let report = diagnose(&inputs);
             assert!(
@@ -11842,6 +11888,57 @@ pub(super) mod tests {
         assert!(!plain.contains("uncordon"), "{plain}");
         let back = plain.find("bring node-3 back").expect(&plain);
         assert!(plain.find(FAILOVER).expect(&plain) < back, "{plain}");
+    }
+
+    /// #3485: a word from a later release than this `relish` is a check `wtf`
+    /// couldn't make, with the way to make it. It's never counted as fine,
+    /// and no advice is given that could lose data.
+    #[test]
+    fn a_word_from_a_later_release_is_an_unknown_row_or_says_to_upgrade() {
+        use crate::cluster::rollout::{RolloutWait, RolloutWaitReason};
+        let report = diagnose(&db_with(|db| {
+            db.standby = Some(standby(crate::standby::StandbyState::Unknown, Some(10)));
+            db.rollout_waiting_on = vec![RolloutWait {
+                node: "node-3".to_string(),
+                rollout: 3,
+                granted_at_unix_ms: 1_000,
+                reason: RolloutWaitReason::Unknown,
+                os_rollout: None,
+            }];
+            db.last_rehearsal = Some(crate::rehearsal::LastRehearsal {
+                id: "r".to_string(),
+                started_at_unix_ms: 1,
+                finished_at_unix_ms: None,
+                recovery_point_unix_ms: None,
+                outcome: crate::rehearsal::LastOutcome::Unknown,
+                cleanup: crate::rehearsal::LastCleanup::Unknown,
+            });
+        }));
+        for source in ["standby", "rollout_waiting_on", "last_rehearsal"] {
+            let row = report
+                .unknown
+                .iter()
+                .find(|row| row.source == source)
+                .unwrap_or_else(|| panic!("no {source} row: {:?}", report.unknown));
+            assert!(row.reason.contains("upgrade `relish`"), "{}", row.reason);
+        }
+        assert!(report.ok.iter().all(|ok| ok.id != "standby"));
+        assert!(
+            suggestions(&report)
+                .values()
+                .all(|suggestion| !suggestion.contains("decommission-node"))
+        );
+
+        let report = diagnose(&db_with(|db| {
+            db.running = BTreeMap::new();
+            db.unschedulable = Some(crate::meat::types::Unschedulable {
+                placed: 0,
+                wanted: 1,
+                reason: crate::bun::diagnostics::Reported::Unknown("no_gpu_driver".into()),
+            });
+        }));
+        let suggestion = suggestions(&report)["unschedulable"].to_string();
+        assert!(suggestion.contains("upgrade `relish`"), "{suggestion}");
     }
 
     /// #423: a volume app waiting for its home node is an outage, so it is
@@ -12969,7 +13066,7 @@ pub(super) mod tests {
         status.waiting = vec![crate::cluster::drain::WaitingWorkload {
             app: AppId::new("web", "default"),
             ordinal: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             required: vec!["soak-bluegreen=yes".to_string()],
         }];
         inputs.cluster.cordons = available(vec![draining_node(status)]);
@@ -13019,7 +13116,7 @@ pub(super) mod tests {
         status.waiting = vec![crate::cluster::drain::WaitingWorkload {
             app: AppId::new("web", "default"),
             ordinal: 1,
-            reason: crate::meat::types::UnplacedReason::NoRoom,
+            reason: crate::meat::types::UnplacedReason::NoRoom.into(),
             required: Vec::new(),
         }];
         inputs.cluster.cordons = available(vec![draining_node(status)]);
@@ -13046,7 +13143,7 @@ pub(super) mod tests {
         status.waiting = vec![crate::cluster::drain::WaitingWorkload {
             app: AppId::new("web", "default"),
             ordinal: 1,
-            reason: crate::meat::types::UnplacedReason::NoRoom,
+            reason: crate::meat::types::UnplacedReason::NoRoom.into(),
             required: Vec::new(),
         }];
         inputs.cluster.cordons = available(vec![draining_node(status)]);
@@ -13276,7 +13373,7 @@ pub(super) mod tests {
             .map(|ordinal| crate::cluster::drain::WaitingWorkload {
                 app: AppId::new("web", "default"),
                 ordinal,
-                reason: crate::meat::types::UnplacedReason::NoRoom,
+                reason: crate::meat::types::UnplacedReason::NoRoom.into(),
                 required: Vec::new(),
             })
             .collect();
@@ -13309,7 +13406,7 @@ pub(super) mod tests {
         status.waiting = vec![crate::cluster::drain::WaitingWorkload {
             app: AppId::new("web", "default"),
             ordinal: 1,
-            reason: crate::meat::types::UnplacedReason::NoLabelMatch,
+            reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
             required: vec!["soak-bluegreen=yes".to_string()],
         }];
         inputs.cluster.cordons = available(vec![rollout_node(status)]);

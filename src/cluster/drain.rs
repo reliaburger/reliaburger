@@ -876,7 +876,7 @@ pub struct WaitingWorkload {
     /// The replica's ordinal.
     pub ordinal: u32,
     /// Why the scheduler found no node for a replacement.
-    pub reason: crate::meat::types::UnplacedReason,
+    pub reason: crate::bun::diagnostics::Reported<crate::meat::types::UnplacedReason>,
     /// The app's `required` placement labels, when the reason is that no
     /// node has them; empty otherwise.
     pub required: Vec<String>,
@@ -957,7 +957,7 @@ pub(crate) fn waiting_for_a_node(
         .map(|ordinal| WaitingWorkload {
             app: app.clone(),
             ordinal,
-            reason: short.reason,
+            reason: short.reason.into(),
             required: required.clone(),
         })
         .collect()
@@ -1683,7 +1683,7 @@ pub fn forced_stops(
                 app: wait.app,
                 ordinal: wait.ordinal,
                 blocker: Blocker::NoNode,
-                reason: Some(wait.reason),
+                reason: wait.reason.known(),
                 replicas_at_stop: replicas_now(app),
             })
             .collect::<Vec<_>>()
