@@ -21,7 +21,8 @@ use std::collections::BTreeMap;
 
 use super::bounded::{Capped, ShortText};
 use super::judge::{
-    Doubt, Evidence, Failure, Judgement, Stage, Verdict, Window, judge, old_version_was_as_bad,
+    Disturbance, Doubt, Evidence, Failure, Judgement, Stage, Verdict, Window, judge,
+    old_version_was_as_bad,
 };
 use super::record::{
     CheckId, CheckRecord, CheckResult, Checks, Findings, Measured, MeasuredRequests, Phase,
@@ -39,7 +40,11 @@ pub const JUDGED_WITHIN_MS: u64 = 60 * 60 * 1000;
 pub const ANSWERED_WITHIN_MS: u64 = 60 * 1000;
 
 /// How long after its planned end a fault ends by itself.
-pub const FAULT_EXPIRES_AFTER_MS: u64 = 30 * 1000;
+///
+/// The shared window begins when the last node has the fault, and the leader
+/// may need [`ANSWERED_WITHIN_MS`] to get it there. So the first node's has to
+/// last that much longer, with room for the order to clear it.
+pub const FAULT_EXPIRES_AFTER_MS: u64 = ANSWERED_WITHIN_MS + 30 * 1000;
 
 /// How far one changed app's rollout is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +94,10 @@ pub struct Seen {
     pub leading_since_unix_ms: u64,
     /// The changed apps' rollouts. One that's missing hasn't been heard of.
     pub rollouts: BTreeMap<AppId, Rollout>,
+    /// What else happened to the changed apps since the change was written;
+    /// `None` when this leader can't tell yet. Looked at only during
+    /// [`Phase::RollingOut`]: afterwards the judge does it, per window.
+    pub rollout_disturbed: Option<Vec<Disturbance>>,
     /// Whether every replica of the measured app is ready; `None` when this
     /// leader hasn't heard from every node that would know.
     pub ready: Option<bool>,
@@ -183,6 +192,10 @@ impl Seen {
     }
 }
 
+/// A rollout that fails by itself is the change's fault. One that fails after
+/// something else happened proves nothing: a node that died may be why it
+/// never got there. That also covers a change that brings nodes down. Nobody
+/// can tell the two apart from here, and the answer says what happened.
 fn rolling_out(check: &CheckRecord, allowed: Allowed, seen: &Seen) -> Step {
     let of = |app: &AppId| seen.rollouts.get(app).copied().unwrap_or(Rollout::NotHeard);
     let apps_that = |rollout: Rollout| {
@@ -192,11 +205,34 @@ fn rolling_out(check: &CheckRecord, allowed: Allowed, seen: &Seen) -> Step {
             .map(|change| &change.app)
             .filter(move |app| of(app) == rollout)
     };
+    // The check's own version can't get there any more.
+    let replaced = seen.rollout_disturbed.as_ref().is_some_and(|disturbed| {
+        disturbed.iter().any(|what| {
+            matches!(
+                what,
+                Disturbance::SpecChanged { .. }
+                    | Disturbance::Stopped { .. }
+                    | Disturbance::Deleted { .. }
+            )
+        })
+    });
+    let deadline = check.started_at_unix_ms + allowed.rollout_ms;
+    let blame = |failures: Vec<Failure>| match &seen.rollout_disturbed {
+        Some(disturbed) if disturbed.is_empty() => {
+            Step::Read(Ending::Settled(Verdict::Failed(failures), Stage::Rollout))
+        }
+        Some(disturbed) => Ending::doubt(Doubt::Disturbed(Capped::of(disturbed)), Stage::Rollout),
+        None if seen.too_late(deadline) => Ending::doubt(Doubt::JudgedTooLate, Stage::Rollout),
+        None => Step::Wait,
+    };
+    if replaced {
+        return blame(Vec::new());
+    }
     let failed: Vec<Failure> = apps_that(Rollout::Failed)
         .map(|app| Failure::RolloutFailed { app: app.clone() })
         .collect();
     if !failed.is_empty() {
-        return Step::Read(Ending::Settled(Verdict::Failed(failed), Stage::Rollout));
+        return blame(failed);
     }
     // Ready counts whenever it's seen: a new leader can't know how long it
     // has been so, and the window hasn't begun.
@@ -213,7 +249,6 @@ fn rolling_out(check: &CheckRecord, allowed: Allowed, seen: &Seen) -> Step {
             },
         };
     }
-    let deadline = check.started_at_unix_ms + allowed.rollout_ms;
     if seen.now_unix_ms < deadline {
         return Step::Wait;
     }
@@ -221,7 +256,7 @@ fn rolling_out(check: &CheckRecord, allowed: Allowed, seen: &Seen) -> Step {
         .map(|app| Failure::RolloutTimedOut { app: app.clone() })
         .collect();
     if !timed_out.is_empty() {
-        return Step::Read(Ending::Settled(Verdict::Failed(timed_out), Stage::Rollout));
+        return blame(timed_out);
     }
     if seen.too_late(deadline) {
         return Ending::doubt(Doubt::JudgedTooLate, Stage::Rollout);
@@ -734,6 +769,7 @@ mod tests {
             now_unix_ms: now,
             leading_since_unix_ms: 0,
             rollouts: BTreeMap::from([(web(), Rollout::Ready)]),
+            rollout_disturbed: Some(Vec::new()),
             ready: Some(true),
             fault: BTreeMap::from([(NodeId::new("n1"), NodeFault::NotThere)]),
             fault_refused: None,
@@ -746,6 +782,7 @@ mod tests {
         Seen {
             leading_since_unix_ms: now,
             rollouts: BTreeMap::new(),
+            rollout_disturbed: None,
             ready: None,
             fault: BTreeMap::from([(NodeId::new("n1"), NodeFault::NotHeard)]),
             ..seen(now)
@@ -1012,6 +1049,67 @@ mod tests {
         assert_eq!(
             at(deadline, Rollout::Running),
             ends_with(Failure::RolloutTimedOut { app: web() })
+        );
+    }
+
+    #[test]
+    fn a_rollout_that_something_else_disturbed_isnt_the_changes_fault() {
+        let check = check(Phase::RollingOut);
+        let at = |now, rollout, disturbed: Option<Disturbance>| {
+            let seen = Seen {
+                rollouts: BTreeMap::from([(web(), rollout)]),
+                rollout_disturbed: Some(disturbed.into_iter().collect()),
+                ..seen(now)
+            };
+            next_step(&check, ALLOWED, &seen)
+        };
+        let deadline = START + ALLOWED.rollout_ms;
+        let moved = Disturbance::Moved { app: web() };
+        let disturbed = |what: &Disturbance| Doubt::Disturbed(Capped::of(&[what.clone()]));
+        // A node died. The app may still get there, and then it counts.
+        for (now, rollout) in [
+            (START + 1_000, Rollout::Failed),
+            (deadline, Rollout::Running),
+        ] {
+            let step = at(now, rollout, Some(moved.clone()));
+            assert_eq!(doubt_of(&step), Some(&disturbed(&moved)), "{rollout:?}");
+        }
+        assert_eq!(
+            at(deadline - 1, Rollout::Running, Some(moved.clone())),
+            Step::Wait
+        );
+        let step = at(START + 9_000, Rollout::Ready, Some(moved));
+        assert!(matches!(
+            step,
+            Step::Advance {
+                to: Phase::Calm,
+                ..
+            }
+        ));
+        // Somebody changed it again, so there's nothing left to wait for.
+        for what in [
+            Disturbance::SpecChanged { app: web() },
+            Disturbance::Stopped { app: web() },
+            Disturbance::Deleted { app: web() },
+        ] {
+            let step = at(START + 1_000, Rollout::Running, Some(what.clone()));
+            assert_eq!(doubt_of(&step), Some(&disturbed(&what)));
+        }
+    }
+
+    #[test]
+    fn a_rollout_isnt_blamed_before_the_leader_knows_what_else_happened() {
+        let check = check(Phase::RollingOut);
+        let at = |now| Seen {
+            rollouts: BTreeMap::from([(web(), Rollout::Failed)]),
+            rollout_disturbed: None,
+            ..seen(now)
+        };
+        assert_eq!(next_step(&check, ALLOWED, &at(START + 1_000)), Step::Wait);
+        let late = START + ALLOWED.rollout_ms + JUDGED_WITHIN_MS + 1;
+        assert_eq!(
+            doubt_of(&next_step(&check, ALLOWED, &at(late))),
+            Some(&Doubt::JudgedTooLate)
         );
     }
 
@@ -1372,6 +1470,10 @@ mod tests {
         Silent(usize, u64),
         /// A node's Bun restarts, which ends its fault.
         Restarts(usize),
+        /// A machine dies, and the rollout takes this many seconds longer.
+        MachineDies(u64),
+        /// Somebody changes the app again.
+        ChangedAgain,
     }
 
     fn trouble() -> impl Strategy<Value = Trouble> {
@@ -1382,6 +1484,8 @@ mod tests {
             1 => (1_u64..90).prop_map(Trouble::NoLeader),
             1 => (0_usize..2, 1_u64..400).prop_map(|(n, s)| Trouble::Silent(n, s)),
             1 => (0_usize..2).prop_map(Trouble::Restarts),
+            1 => (1_u64..900).prop_map(Trouble::MachineDies),
+            1 => Just(Trouble::ChangedAgain),
         ]
     }
 
@@ -1399,6 +1503,9 @@ mod tests {
             checks.checks.insert(id, check(Phase::RollingOut));
             let mut nodes = [Node::default(); 2];
             let mut now = START;
+            let mut ready_after = ready_after;
+            let mut disturbed = Vec::new();
+            let mut revision_now = revision("web:v8").revision;
             let mut leading_since = 0;
             let mut troubles = troubles.into_iter();
             let limit = START + 24 * 60 * 60 * 1000;
@@ -1417,6 +1524,14 @@ mod tests {
                     }
                     Trouble::Silent(node, seconds) => {
                         nodes[node].silent_until = now + seconds * 1_000;
+                    }
+                    Trouble::MachineDies(seconds) => {
+                        ready_after += seconds * 1_000;
+                        disturbed.push(Disturbance::Moved { app: web() });
+                    }
+                    Trouble::ChangedAgain => {
+                        revision_now = revision("web:v9").revision;
+                        disturbed.push(Disturbance::SpecChanged { app: web() });
                     }
                     Trouble::Restarts(node) => {
                         nodes[node].says(now);
@@ -1437,6 +1552,7 @@ mod tests {
                     } else {
                         BTreeMap::new()
                     },
+                    rollout_disturbed: informed.then(|| disturbed.clone()),
                     ready: informed.then_some(true),
                     fault: nodes
                         .iter_mut()
@@ -1508,7 +1624,7 @@ mod tests {
                                         prop_assert!(node.ended.unwrap() >= window.until_unix_ms);
                                     }
                                 }
-                                let current = |_: &AppId| revision("web:v8").revision;
+                                let current = |_: &AppId| revision_now.clone();
                                 checks
                                     .finish(id, record.phase, *findings, undo, now, current)
                                     .unwrap();
