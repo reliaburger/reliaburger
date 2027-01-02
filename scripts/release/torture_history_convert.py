@@ -661,9 +661,9 @@ def sections(text):
     return found
 
 
-def ledger_fields(summary):
+def ledger_fields(summary, ledger=STANDBY_APP):
     """A node_loss.py ledger summary in the format's words."""
-    fields = dict(ledger=STANDBY_APP, lines=summary["lines"], torn=summary["torn"], jumps=summary["gaps"],
+    fields = dict(ledger=ledger, lines=summary["lines"], torn=summary["torn"], jumps=summary["gaps"],
                   repeats=summary["dups"],
                   sessions=[dict(writer=run["run"], boot=run["boot"], first=run["first"], last=run["last"],
                                  lines=run["count"], first_node_s=run["first_t"], last_node_s=run["last_t"])

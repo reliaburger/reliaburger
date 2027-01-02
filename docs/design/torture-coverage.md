@@ -80,9 +80,16 @@ settle that part.
   copy left on the old one, each with its `sessions`; `failover`; `standby`
   with the copy's age; `max_loss_s`; the fault.
 - **Not recorded:** a session's times are its own machine's, to the second. No
-  failover happens under a `clock_jump`, a `freeze` or a `network_split`. Runs
-  before 0.4.2 have no standby. Will be recorded by
-  [#3416](https://github.com/reliaburger/reliaburger/issues/3416).
+  failover happens under a `clock_jump` or a `freeze`. Runs
+  before 0.4.2 have no standby.
+- **By `qualify-failover-recovery.sh --rounds N`**
+  ([#3416](https://github.com/reliaburger/reliaburger/issues/3416)), in a
+  history of its own: every ledger on both machines before and after each
+  fault, every machine's `clock` at both ends, and failovers under a
+  `network_split`, a `control_pause` and a second fault in the middle of one.
+  **It hasn't run with the history yet.** Still missing: PostgreSQL, a full
+  disk on the standby, freezing the app itself, and why a failover that would
+  lose too much was held back.
 
 ### Promise 5: a bad deploy doesn't take down a working app
 

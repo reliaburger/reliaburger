@@ -657,6 +657,7 @@ leader() { echo "$lead"; }
 index_of() { echo "${1#n}"; }
 bun_kill() { :; }
 wait_until() { shift; "$@" >/dev/null; }
+fh_begin() { :; }; fh_active() { :; }; fh_clear() { :; }; fh_end() { :; }
 gsh() { # only a stop costs a node the lead: n1, then n2, then n1 ...
     [[ $2 == *"systemctl stop"* ]] || return 0
     echo "stopped n$1"
@@ -669,6 +670,48 @@ gsh() { # only a stop costs a node the lead: n1, then n2, then n1 ...
         self.assertEqual(done.stdout.split("\n")[:3], ["stopped n1", "stopped n2", "stopped n1"])
         self.assertIn("n3 leads after 3 elections", done.stdout)
         self.assertIn("down 0 0 0 0", done.stdout)
+
+
+class Rounds(unittest.TestCase):
+    def test_every_round_has_every_scenario_in_an_order_the_seed_repeats(self):
+        names = [scenario["name"] for scenario in profile.SCENARIOS]
+        order = profile.rounds_of(names, 3, "7")
+        for start in range(0, len(order), len(names)):
+            self.assertEqual(sorted(order[start:start + len(names)]), sorted(names))
+        self.assertEqual(order, profile.rounds_of(names, 3, "7"))
+        self.assertNotEqual(order, profile.rounds_of(names, 3, "8"))
+        self.assertNotEqual(order[:len(names)], order[len(names):2 * len(names)])
+
+    def test_the_writes_lost_are_counted_on_the_old_homes_clock(self):
+        # The cut was taken 50 s before the fault, and the old home wrote until the fault.
+        self.assertEqual(profile.lost_seconds(record()), CUT_AT - TAKEN)
+        self.assertIsNone(profile.lost_seconds(record(copies={})))
+
+    def test_the_record_says_the_worst_and_what_cant_be_told(self):
+        lines = [record(), record(serving_after=200, copies={}), record("home-returns-waiting", failovers=0)]
+        said = profile.totals("\n".join(json.dumps(line) for line in lines) + "\n")
+        self.assertIn("2 failovers in 2 scenarios", said)
+        self.assertIn("Slowest to serve again: 200 s", said)
+        self.assertIn(f"Most writes lost: {CUT_AT - TAKEN} s, and 1 that can't be told", said)
+        self.assertEqual(profile.totals(""), "No failover happened.")
+
+    def test_bad_rounds_and_seeds_are_refused_before_anything_is_built(self):
+        for wrong in (("--rounds", "0"), ("--rounds", "many"), ("--seed", "x")):
+            with tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(["bash", str(SCRIPT), "--record", f"{directory}/r.md", *wrong],
+                                        capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, wrong)
+
+    def test_a_stop_doesnt_cut_a_wait_short(self):
+        source = SCRIPT.read_text()
+        start = source.index("wait_out() {")
+        function = source[start:source.index("\n}\n", start) + 3]
+        done = subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", function + """
+trap 'echo asked' TERM
+(sleep 1; exit 3) & slow=$!
+(sleep 0.3; kill -TERM $$) &
+if wait_out "$slow"; then echo 0; else echo "$?"; fi"""], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.stdout.split(), ["asked", "3"], done.stderr)
 
 
 if __name__ == "__main__":

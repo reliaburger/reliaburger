@@ -49,10 +49,24 @@
 # through Bun's API under the server's policy, and its node-kill leaves Bun
 # running.
 #
+# With `--rounds N` it runs the chosen scenarios N times on one cluster, each
+# round in another order and each scenario after a random pause of up to a
+# minute, so that faults land at every age of the standby's copy (#3416, the
+# 1.0 torture report's promise 4). `--seed` repeats the order and the pauses.
+# Stop such a run with SIGTERM to this script: it finishes the scenario it's
+# in (up to about 15 minutes), writes the record and deletes the cluster. It
+# also stops after three failures in a row, which are more likely one broken
+# cluster than three findings. As without rounds, a run with any failure keeps
+# its three VMs running for a look, and says how to delete them.
+#
+# Every run writes EVIDENCE/history.jsonl, in the torture history's format
+# (docs/design/torture-history.md). It has no say in the result.
+#
 # Usage:
 #   qualify-failover-recovery.sh --record FILE [--base-url URL [--qualified-digest SHA]]
 #                                [--relish PATH] [--development-binaries DIR]
-#                                [--evidence DIR] [--only NAME[:COUNT][,NAME[:COUNT]...]] [--keep]
+#                                [--evidence DIR] [--only NAME[:COUNT][,NAME[:COUNT]...]]
+#                                [--rounds N] [--seed S] [--keep]
 #                                [-- SETUP-ARGUMENT...]
 #
 #   --base-url URL              a candidate: fetch candidate.json (checked against
@@ -65,6 +79,8 @@
 #   --evidence DIR              transcripts (default: a new directory under TMPDIR)
 #   --only NAMES                run only these scenarios, in the catalogue's order;
 #                               NAME:COUNT runs one COUNT times
+#   --rounds N                  the chosen scenarios N times, shuffled (default 1, in order)
+#   --seed S                    a whole number for the shuffle and the pauses (default random)
 #   --keep                      keep the cluster at the end
 #
 # Every scenario checks that the app's ledger continues the one it had before
@@ -76,7 +92,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 --record FILE [--base-url URL [--qualified-digest SHA]] [--relish PATH] [--development-binaries DIR] [--evidence DIR] [--only NAME[:COUNT][,NAME[:COUNT]...]] [--keep] [-- SETUP-ARGUMENT...]" >&2
+    echo "usage: $0 --record FILE [--base-url URL [--qualified-digest SHA]] [--relish PATH] [--development-binaries DIR] [--evidence DIR] [--only NAME[:COUNT][,NAME[:COUNT]...]] [--rounds N] [--seed S] [--keep] [-- SETUP-ARGUMENT...]" >&2
     exit 2
 }
 refuse() {
@@ -93,6 +109,8 @@ record=
 evidence=
 binaries=
 only=
+rounds=1
+seed=$RANDOM
 keep=no
 setup_args=()
 while [[ $# -gt 0 ]]; do
@@ -104,6 +122,8 @@ while [[ $# -gt 0 ]]; do
         --evidence) [[ $# -ge 2 ]] || usage; evidence=$2; shift 2 ;;
         --development-binaries) [[ $# -ge 2 ]] || usage; binaries=$2; shift 2 ;;
         --only) [[ $# -ge 2 ]] || usage; only=$2; shift 2 ;;
+        --rounds) [[ $# -ge 2 ]] || usage; rounds=$2; shift 2 ;;
+        --seed) [[ $# -ge 2 ]] || usage; seed=$2; shift 2 ;;
         --keep) keep=yes; shift ;;
         --) shift; setup_args=("$@"); break ;;
         -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -111,6 +131,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n $record ]] || usage
+[[ $rounds =~ ^[1-9][0-9]?$ ]] || refuse "--rounds takes a number from 1 to 99"
+[[ $seed =~ ^[0-9]+$ ]] || refuse "--seed takes a whole number"
 # The scenarios to run, in the catalogue's order, each as often as ONLY says
 # (once without a count), or as the catalogue says when ONLY is empty.
 choose_scenarios() { # ONLY
@@ -136,6 +158,12 @@ choose_scenarios() { # ONLY
 }
 scenarios=()
 choose_scenarios "$only"
+# ROUNDS times the chosen scenarios, each round in an order of its own.
+if [[ $rounds -gt 1 ]]; then
+    shuffled=$(helper rounds "$rounds" "$seed" "${scenarios[@]}")
+    scenarios=()
+    while read -r name; do scenarios+=("$name"); done <<<"$shuffled"
+fi
 [[ ! -e $record ]] || refuse "$record already exists; records are never overwritten"
 [[ -d $(dirname "$record") ]] || refuse "no directory $(dirname "$record") for the record"
 case $(uname -s) in
@@ -191,6 +219,13 @@ relish=$(command -v "$relish") || refuse "no relish to run"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 app=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import failover_recovery; print(failover_recovery.APP)' "$here")
 label=failover-recovery
+# The torture history (#3416): notes only, with no say in the result.
+history_tool=$here/torture_history.py
+history_log=$evidence/history.jsonl
+# shellcheck source=scripts/release/sustained/history.sh
+. "$here/sustained/history.sh"
+# shellcheck source=scripts/release/failover_history.sh
+. "$here/failover_history.sh"
 mount_point=/var/lib/reliaburger-btrfs
 volumes=$mount_point/volumes
 
@@ -335,23 +370,56 @@ leader_lost() { # NODE AT TERM
     ) &
     s_watchers+=("$!")
 }
+# `wait PID`, but to the end: a signal that this script traps cuts a wait short.
+wait_out() {
+    local result
+    while true; do
+        result=0
+        wait "$1" || result=$?
+        [[ $result -gt 128 ]] && kill -0 "$1" 2>/dev/null || return "$result"
+    done
+}
 exact_now() { python3 -c 'import time; print(round(time.time(), 1))'; }
 json_field() { python3 -c 'import json, sys; d = json.loads(sys.argv[1]) or {}; print(d.get(sys.argv[2]) or "")' "$@"; }
 boot_of() { gsh "$1" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null; }
-bun_kill() { gsh "$1" 'kill -9 "$(systemctl show -p MainPID --value reliaburger.service)"'; }
-bun_signal() { gsh "$1" "kill -$2 \"\$(systemctl show -p MainPID --value reliaburger.service)\""; }
+# Each of these notes its fault in the history, and answers as the command did.
+bun_kill() {
+    local result=0 noted
+    noted=$(history_fault_start control_kill "$1")
+    gsh "$1" 'kill -9 "$(systemctl show -p MainPID --value reliaburger.service)"' || result=$?
+    history_fault_active "$noted" "$result"
+    return "$result"
+}
+bun_signal() { # INDEX STOP|CONT
+    local result=0
+    if [[ $2 == STOP ]]; then fh_begin control_pause "$1"; else fh_clear control_pause "$1"; fi
+    gsh "$1" "kill -$2 \"\$(systemctl show -p MainPID --value reliaburger.service)\"" || result=$?
+    if [[ $2 == STOP ]]; then fh_active control_pause "$1" "$result"; else fh_end control_pause "$1" "$result"; fi
+    return "$result"
+}
 power_off() {
     down[$1]=1
+    fh_begin power_off "$1"
     with_timeout 120 "$limactl" stop --force "${vm[$1]}" >>"$evidence/power.log" 2>&1 || true
+    fh_active power_off "$1" 0
 }
 power_on() {
     local result=0
+    fh_clear power_off "$1"
     with_timeout 600 "$relish" local start "$1" >>"$evidence/power.log" 2>&1 || result=$?
     down[$1]=0
+    fh_end power_off "$1" "$result"
     return "$result"
 }
 partition_table=failover_recovery_cut
 partition() { # INDEX on|off: drop everything between node INDEX and its two peers
+    local result=0
+    if [[ $2 == on ]]; then fh_begin network_split "$1" "cuts=$(fh_cuts "$1")"; else fh_clear network_split "$1"; fi
+    cut_off "$@" || result=$?
+    if [[ $2 == on ]]; then fh_active network_split "$1" "$result"; else fh_end network_split "$1" "$result"; fi
+    return "$result"
+}
+cut_off() { # the same, without the notes
     local index=$1 peer rules=
     if [[ $2 == on ]]; then
         for peer in 1 2 3; do
@@ -450,6 +518,7 @@ trap cleanup EXIT
 
 finish() {
     local verdict=PASS
+    fh_close
     [[ $failures -eq 0 ]] || verdict=FAIL
     {
         echo "# Failover-recovery profile ($verdict)"
@@ -462,6 +531,10 @@ finish() {
         printf -- '- Node binaries: %s\n' "${binaries:-the release that relish installs}"
         printf -- '- Setup arguments: `%s`\n' "${setup_args[*]:-none}"
         printf -- '- Scenarios: %s\n' "${scenarios[*]}"
+        if [[ $rounds -gt 1 ]]; then
+            printf -- '- Rounds: %s, seed %s\n' "$rounds" "$seed"
+            printf -- '- %s\n' "$(helper totals "$evidence/scenarios.jsonl" 2>/dev/null || echo 'No scenario ended.')"
+        fi
         printf -- '- Evidence: `%s` (`scenarios.jsonl` holds what each scenario saw)\n\n' "$evidence"
         echo "| Check | Result | Detail |"
         echo "|---|---|---|"
@@ -469,7 +542,7 @@ finish() {
         echo
         echo "## What each scenario proves"
         echo
-        printf '%s\n' "${scenarios[@]}" | uniq | while read -r name; do
+        printf '%s\n' "${scenarios[@]}" | awk '!seen[$0]++' | while read -r name; do
             printf -- '- **%s**: %s\n' "$name" "$(helper proves "$name")"
         done
     } >"$record"
@@ -536,6 +609,7 @@ ca=$home/clusters/laptop/security/identity/root-ca.crt
 (umask 077
 python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$home/context.json" >"$private/token"
 printf 'Authorization: Bearer %s\n' "$(cat "$private/token")" >"$private/auth-header")
+fh_open
 row "cluster" PASS "${vm[1]}, ${vm[2]}, ${vm[3]} at ${address[1]}, ${address[2]}, ${address[3]}, in $(($(now) - began)) s"
 
 # Nodes 1 and 3: volumes on Btrfs and the label, one Bun restart each (node
@@ -576,8 +650,10 @@ row "Btrfs volumes" PASS "${vm[1]} and ${vm[3]} keep volumes on Btrfs at $volume
 bash -c '. "$1/sustained/node-loss.sh"; node_loss_standby_manifest' _ "$here" |
     sed -e "s/soak-standby=yes/$label=yes/" -e "s/soak-standby/$app/g" >"$evidence/app.toml"
 grep -q "^\[app.$app.standby\]" "$evidence/app.toml" || die "app" "the manifest has no [standby]"
+applied=$(fh_deploy "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import failover_recovery; print(failover_recovery.MAX_LOSS)' "$here")" ready)
 rel apply --wait --timeout 300s -f "$evidence/app.toml" >"$evidence/apply.txt" 2>&1 ||
     die "app" "relish apply failed: $(tail -3 "$evidence/apply.txt" | tr '\n' ' ')"
+history_answer "$applied" 0
 standby_current() { [[ $(standby_field state) == current ]]; }
 wait_until 600 standby_current || die "app" "the standby never held a current copy: $(standby_json)"
 row "app" PASS "$app serves on $(serving | tr ' ' ',') with a current standby on $(standby_field node)"
@@ -589,7 +665,11 @@ window_is() { [[ $(standby_field max_loss_secs) == $((${1%m} * 60)) ]]; }
 set_window() { # LOSS, in minutes, as "3m"
     [[ $1 != "$app_window" ]] || return 0
     sed -e "s/^max_loss = .*/max_loss = \"$1\"/" "$evidence/app.toml" >"$evidence/app-$1.toml"
-    rel apply -f "$evidence/app-$1.toml" >>"$evidence/apply.txt" 2>&1 || return 1
+    local applied result=0
+    applied=$(fh_deploy "$1" accepted)
+    rel apply -f "$evidence/app-$1.toml" >>"$evidence/apply.txt" 2>&1 || result=$?
+    history_answer "$applied" "$result"
+    [[ $result -eq 0 ]] || return 1
     wait_until 60 window_is "$1" || return 1
     app_window=$1
     say "  max_loss is now $1"
@@ -651,6 +731,8 @@ begin_scenario() {
             "$s_boots" "${vm[index]}" "$(boot_of "$index")")
     done
     read_pre
+    fh_standby
+    fh_clocks
     say "  home $s_home, standby $s_standby, bystander $s_bystander, leader ${s_leader:-unknown}"
 }
 read_pre() { # the home's ledger before the fault: its summary, and its last line
@@ -753,9 +835,12 @@ record_scenario() {
     home_index=$(index_of "$s_home" 2>/dev/null || echo 0)
     standby_index=$(index_of "$s_standby" 2>/dev/null || echo 0)
     avoid=0
-    [[ ${#s_watchers[@]} -eq 0 ]] || wait "${s_watchers[@]}" || true
+    local watcher
+    for watcher in ${s_watchers[@]+"${s_watchers[@]}"}; do wait_out "$watcher" || true; done
     # Let the app settle on one node before reading what serves.
     sleep 10
+    local settled_ms
+    settled_ms=$(fh_now)
     serving_end=$(writing_nodes)
     new_home=${serving_end%% *}
     ledger_text=
@@ -800,6 +885,9 @@ if e["S_ERROR"]:
 with open(sys.argv[1], "a") as handle:
     handle.write(json.dumps(record, sort_keys=True) + "\n")
 PY
+    fh_scenario "$settled_ms"
+    fh_standby
+    fh_clocks
     local verdict
     verdict=$(tail -n 1 "$evidence/scenarios.jsonl" >"$evidence/.last.jsonl"; helper judge "$evidence/.last.jsonl" || true)
     python3 -c '
@@ -856,10 +944,14 @@ make_home_lead() {
         fi
         [[ -n $current ]] || continue
         index=$(index_of "$current")
+        fh_begin control_stop "$index"
         gsh "$index" 'systemctl stop reliaburger.service' || return 1
+        fh_active control_stop "$index" 0
         down[index]=1
         wait_until 120 another_leads "$current" || true
+        fh_clear control_stop "$index"
         gsh "$index" 'systemctl start reliaburger.service' || return 1
+        fh_end control_stop "$index" 0
         down[index]=0
         # All three back before the next election, or there's no quorum.
         sleep 15
@@ -1011,12 +1103,13 @@ scenario_old_home_crash_rejoining() {
     old_home_back_and_crash() {
         local booting deadline move_id
         move_id=$(json_field "$s_move" id)
+        fh_clear power_off "$home_index"
         "$limactl" start "${vm[home_index]}" >>"$evidence/power.log" 2>&1 &
         booting=$!
         deadline=$(($(now) + 300))
         until gsh "$home_index" "ls -d $volumes/default/$app/*.move-tombstone-m$move_id-* >/dev/null 2>&1" 2>/dev/null; do
             if [[ $(now) -ge $deadline ]]; then
-                wait "$booting" || true
+                wait_out "$booting" || true
                 down[home_index]=0
                 return 1
             fi
@@ -1026,8 +1119,9 @@ scenario_old_home_crash_rejoining() {
             "$(standby_json)" "$s_home")
         fault bun-kill "$s_home"
         bun_kill "$home_index"
-        wait "$booting" || true
+        wait_out "$booting" || true
         down[home_index]=0
+        fh_end power_off "$home_index" 0
         wait_until 120 healthy "$home_index"
     }
     finish_failover old_home_back_and_crash
@@ -1054,10 +1148,11 @@ scenario_home_returns_committing() {
     fault power-on "$s_home"
     s_phase=$(python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1]).get("phase")))' "$move")
     # Power on now, and meanwhile watch the app come up on the standby.
+    fh_clear power_off "$home_index"
     with_timeout 600 "$relish" local start "$home_index" >>"$evidence/power.log" 2>&1 &
     powering=$!
     wait_serving_elsewhere 360 || s_error="$app wasn't serving elsewhere 360 s after the power-off"
-    wait "$powering" || s_error="relish local start $home_index failed"
+    if wait_out "$powering"; then fh_end power_off "$home_index" 0; else s_error="relish local start $home_index failed"; fi
     down[home_index]=0
     finish_failover true
 }
@@ -1133,8 +1228,10 @@ scenario_late_grant() {
     leader_index=$(index_of "$leader_name")
     fault freeze "$s_home"
     avoid=$home_index
+    fh_begin control_pause "$home_index" "detail=its requests to the leader take 1.5 s longer until it's thawed, and it may have been frozen for a moment up to 40 times first"
     outcome=$(freeze_in_flight "$home_index" "${address[leader_index]}" 2>"$evidence/$s_run-freeze.err" || true)
     echo "$outcome" >"$evidence/$s_run-freeze.txt"
+    fh_active control_pause "$home_index" "$([[ -n $outcome ]] && echo 0 || echo 1)"
     s_cut_at=$(now)
     s_fault_at=$s_cut_at
     case $outcome in
@@ -1153,16 +1250,31 @@ scenario_late_grant() {
     finish_failover true
 }
 
-previous=
+# In rounds, a signal stops the run after the scenario under way.
+stopping=no
+if [[ $rounds -gt 1 ]]; then
+    trap 'stopping=yes; say "stopping after this scenario"' TERM INT HUP
+fi
+ran=()
+in_a_row=0
 for name in "${scenarios[@]}"; do
-    [[ $name == "$previous" ]] || nth=0
-    nth=$((nth + 1))
-    previous=$name
+    [[ $stopping == no ]] || break
+    if [[ $in_a_row -ge 3 ]]; then
+        row "stopped early" FAIL "three scenarios in a row failed"
+        break
+    fi
+    nth=1
+    for earlier in ${ran[@]+"${ran[@]}"}; do [[ $earlier != "$name" ]] || nth=$((nth + 1)); done
+    ran+=("$name")
+    [[ $rounds -eq 1 ]] || sleep "$(helper pause "$seed" "${#ran[@]}")"
+    failed_before=$failures
     if begin_scenario "$name" "$nth"; then
         "scenario_${name//-/_}" || true
     fi
     record_scenario
+    if [[ $failures -gt $failed_before ]]; then in_a_row=$((in_a_row + 1)); else in_a_row=0; fi
 done
+[[ $stopping == no ]] || row "stopped" INFO "asked to stop after ${#ran[@]} of ${#scenarios[@]} scenarios"
 
 # The cluster after everything: one leader, the app on one node, no wtf
 # finding about it that's an error.

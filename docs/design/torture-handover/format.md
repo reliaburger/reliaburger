@@ -102,7 +102,7 @@ effects of a call whose answer is `unknown` can come even later.
 |---|---|---|
 | `format` | integer | The version of this format: `1` |
 | `run` | string | A name for this run |
-| `harness` | string | The test that ran, such as `v02-soak`. A `clean-restore` is one cluster that's destroyed and restored: it has no tier, no schedule and no seed |
+| `harness` | string | The test that ran, such as `v02-soak`. A `clean-restore` is one cluster that's destroyed and restored: it has no tier, no schedule and no seed. A `failover-recovery` is one cluster with one app that has a standby, whose machine is lost or broken over and over, mostly one fault at a time |
 | `tier` | string | How long a test it was: `fast` (about an hour), `final` (hours), `day`, or `custom` |
 | `schedule` | string | How densely faults were packed |
 | `seed` | integer or string | What the random choices of faults came from |
@@ -273,6 +273,8 @@ It doesn't say the cluster has recovered.
 | `control_kill` | Kills the cluster software on a machine with SIGKILL. The machine and its apps aren't touched, and the software is started again |
 | `power_off` | Cuts a machine's power, with no shutdown. Everything on it stops, and what was only in its memory is gone. What an app had flushed to disk is kept. Between the two, for a write that the machine had passed to its disk with no flush after it, nobody has measured which happens. The recording computer keeps its power, so this never tests a real disk's own cache |
 | `stop_cluster` | Stops every machine in an orderly way, all at once |
+| `control_pause` | Freezes the cluster software on a machine, as SIGSTOP does, and lets it go on later. The machine and its apps go on. `detail` may add something |
+| `control_stop` | Stops the cluster software on a machine in an orderly way, and starts it again later. Its apps go on |
 | `link_delay` | Adds about 200 ms to what a machine sends on one network card |
 | `link_cut` | Drops the traffic between two machines that `cuts` or `detail` names |
 | `disk_full` | Fills a machine's disk to its last 64 MiB |
@@ -324,7 +326,7 @@ start went on from.
 |---|---|
 | `soak-writer` | About ten numbers a second to a file. It flushes each one to disk, then prints it. It lives on one machine |
 | `soak-redis` | A Redis counter, one step a second, by a client in another app. Redis flushes each step to disk before it answers, and the client then prints it |
-| `default/soak-standby` | About a number a second to a file, flushed, by an app with a standby on another machine |
+| `default/soak-standby`, `default/failover-ledger` | About a number a second to a file, flushed, by an app with a standby on another machine |
 
 `acknowledged` is what an app had printed, so what it had been told was on
 disk: `ledger`, and `highest`, the highest number seen in the last lines of its
@@ -335,7 +337,7 @@ output. Higher ones may have been printed that weren't seen.
 | Field | Type, unit | Meaning |
 |---|---|---|
 | `ledger` | string | Which one |
-| `copy` | string | `live`: the copy the app uses. `kept_aside`: the copy left on a machine the app was taken away from, set aside when that machine was back |
+| `copy` | string | `live`: the copy the app uses. `kept_aside`: the copy left on a machine the app was taken away from, set aside when that machine was back. `not_serving`: a copy in its usual place on a machine the app didn't run on |
 | `path` | string | Where the kept copy is |
 | `highest` | integer | The highest number in it |
 | `lines` | integer | How many numbers it holds |

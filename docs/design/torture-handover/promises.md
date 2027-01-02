@@ -5,7 +5,7 @@
 | 1 | An accepted change stays accepted, through crashes and power cuts, while most council nodes keep their disks. |
 | 2 | The cluster never splits in two: the smaller side of a network split can't accept changes. |
 | 3 | What an app has flushed to disk survives crashes, power cuts and upgrades, unless that disk dies. |
-| 4 | An app with a standby never has two writers, and an automatic failover loses no more than its `max_loss`. |
+| 4 | An app with a standby never has two writers. While the nodes' clocks agree within about 3 s, an automatic failover loses no more than its `max_loss`. |
 | 5 | A bad deploy doesn't take down a working app. |
 | 6 | Upgrading Reliaburger doesn't restart your apps, and a node whose new version won't start goes back by itself. |
 | 7 | The cluster recovers by itself once a fault ends and most of the council is back, within a published time. |

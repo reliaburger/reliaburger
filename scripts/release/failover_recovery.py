@@ -53,6 +53,7 @@ for. Run as a script it judges a scenarios.jsonl
 node printed (`copies`).
 """
 import json
+import random
 import re
 import sys
 
@@ -447,6 +448,40 @@ def judge_lines(text):
     return verdicts
 
 
+def rounds_of(names, rounds, seed):
+    """NAMES, ROUNDS times over, each round in an order of its own."""
+    found = []
+    for number in range(rounds):
+        order = list(names)
+        random.Random(f"{seed}-{number}").shuffle(order)
+        found += order
+    return found
+
+
+def lost_seconds(record):
+    """How many seconds of writes the failover lost: from the last line of the
+    old home's run that the new home has to the last one the old home wrote,
+    both by the old home's clock. None when either can't be read."""
+    kept = {run["run"]: run["last_t"] for run in (node_loss.parse_summary(record.get("ledger")) or {}).get("runs", ())}
+    lost = [run["last_t"] - kept[run["run"]] for text in (record.get("copies") or {}).values()
+            for run in (node_loss.parse_summary(text) or {}).get("runs", ()) if run["run"] in kept]
+    return max(lost) if lost else None
+
+
+def totals(text):
+    """One sentence about a run's failovers, for the record."""
+    records = [record for record in map(json.loads, filter(str.strip, text.splitlines())) if record.get("failovers")]
+    if not records:
+        return "No failover happened."
+    failovers = sum(int(record["failovers"]) for record in records)
+    served = [record["serving_after"] for record in records if isinstance(record.get("serving_after"), int)]
+    lost = [lost_seconds(record) for record in records]
+    known = [seconds for seconds in lost if seconds is not None]
+    return (f"{failovers} failovers in {len(records)} scenarios. Slowest to serve again: "
+            f"{f'{max(served)} s' if served else 'unknown'}. Most writes lost: "
+            f"{f'{max(known)} s' if known else 'unknown'}, and {len(lost) - len(known)} that can't be told.")
+
+
 def leader_of(nodes):
     """The leader's name in `relish nodes -o json`, or None."""
     names = [node.get("node_id") for node in nodes if isinstance(node, dict) and node.get("is_leader")]
@@ -520,6 +555,16 @@ def main(arguments):
     if command == "scenarios":
         for scenario in SCENARIOS:
             print(scenario["name"])
+        return 0
+    if command == "rounds" and len(arguments) >= 4 and arguments[1].isdigit():
+        print("\n".join(rounds_of(arguments[3:], int(arguments[1]), arguments[2])))
+        return 0
+    if command == "pause" and len(arguments) == 3:
+        print(random.Random(f"{arguments[1]}-pause-{arguments[2]}").randint(0, 60))
+        return 0
+    if command == "totals" and len(arguments) == 2:
+        with open(arguments[1]) as handle:
+            print(totals(handle.read()))
         return 0
     if command == "times" and len(arguments) == 2 and arguments[1] in BY_NAME:
         print(BY_NAME[arguments[1]].get("times", 1))

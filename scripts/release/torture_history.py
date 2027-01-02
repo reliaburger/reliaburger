@@ -54,7 +54,8 @@ RELISH_FAULTS = {
     "node-pressure": "node_pressure", "node-drain": "node_closed", "node-kill": "node_isolated"}
 FAULTS = tuple(RELISH_FAULTS.values()) + (
     "control_kill", "power_off", "stop_cluster", "link_delay", "link_cut", "disk_full", "slow_disk", "test_program",
-    "network_split", "packet_loss", "clock_jump", "freeze", "destroyed")
+    "network_split", "packet_loss", "clock_jump", "freeze", "destroyed", "control_pause",
+    "control_stop")
 
 # Over as soon as they have happened: what they killed starts again or doesn't.
 KILLS = ("app_kill", "control_kill")
@@ -644,6 +645,7 @@ def main(argv=None):
     opening.add_argument("--node", action="append", required=True)
     opening.add_argument("--missing", action="append", default=[])
     opening.add_argument("--version")
+    opening.add_argument("--seed")
     closing = commands.add_parser("close")
     closing.add_argument("log")
     checking = commands.add_parser("check")
@@ -661,8 +663,8 @@ def main(argv=None):
         fields.update((key, int(value)) for key, _, value in (item.partition("=") for item in args.number or ()))
         record_observation(args.log, args.what, args.began_ms, node=args.node, **fields)
     elif args.command == "open":
-        version = {"version": args.version} if args.version else {}
-        open_history(args.log, args.run, args.harness, args.node, args.missing, **version)
+        fields = {key: value for key, value in (("version", args.version), ("seed", args.seed)) if value}
+        open_history(args.log, args.run, args.harness, args.node, args.missing, **fields)
     elif args.command == "close":
         close_history(args.log)
     elif args.command == "fault":
