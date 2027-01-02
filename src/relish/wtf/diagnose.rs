@@ -23,7 +23,7 @@ use super::findings::{
 };
 use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
-use crate::cluster::home_problem::{HomeProblem, HomeProblemCode};
+use crate::cluster::home_problem::{HomeProblem, HomeProblemCode, VolumeHomeProblem};
 use crate::mayo::load::{self, LoadMinute};
 use crate::os::rollout::RolloutHold;
 use crate::smoker::types::FaultType;
@@ -1505,31 +1505,28 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         }
         // Not a lost replica the scheduler will replace: it holds the app
         // back on purpose, because anywhere else the volume would be empty.
-        if let Some(home) = app.volume_home_away() {
-            report
-                .critical
-                .push(volume_home_away_finding(app, home, running));
-            continue;
-        }
-        // #3454: held back on purpose as well, until the node says whether it
-        // still has the labels the app requires.
-        if let Some(home) = app
-            .volume_home_problem
-            .problem()
-            .filter(|home| home.code == HomeProblemCode::LabelsUnheard)
-        {
-            let finding = volume_home_unheard_finding(app, home, running);
-            if home.for_secs.unwrap_or(0) < UNHEARD_LABELS_SECONDS {
-                report.warnings.push(finding);
-            } else {
+        if let Some(home) = app.volume_home_problem.problem() {
+            let (critical, finding) = home_problem_finding(inputs, app, home, running);
+            if critical {
                 report.critical.push(finding);
+            } else {
+                report.warnings.push(finding);
             }
             continue;
         }
-        // #3457: and so is one whose volume is on a node without the labels
-        // it requires. `check_mislabelled_homes` reports it.
-        if app.placed.is_empty() && !mislabelled_homes(inputs, app).is_empty() {
-            continue;
+        // #3485: the leader can't say whether the app waits for a home.
+        // That's no reason to call it lost replicas, nor to call it fine.
+        let in_doubt = app.volume_home_problem == VolumeHomeProblem::Unknown;
+        if in_doubt {
+            report.unknown.push(WtfUnknown {
+                source: "volume_homes".to_string(),
+                reason: format!(
+                    "{running} of {} replicas run, and the leader can't say yet whether the app \
+                     waits for the node that holds its volume; run this again in a few seconds",
+                    app.desired_replicas
+                ),
+                affected_resource: app_resource(&app.app, &app.namespace),
+            });
         }
         // #2826: replicas on a node gossip calls suspect or dead may still
         // run; nobody can see them. When they make up the shortfall, that's
@@ -1560,6 +1557,9 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
                 cause: None,
                 strands: Vec::new(),
             });
+            continue;
+        }
+        if in_doubt {
             continue;
         }
         let replicas = |count: u32| {
@@ -2046,10 +2046,23 @@ fn volume_held_finding(app: &ReplicaObservation) -> WtfFinding {
 /// for it. That's an outage until someone brings the node back or writes
 /// its data off, so it's critical, and it says which of the two to do. An
 /// app whose standby holds a usable copy has a better way out than either.
-fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) -> WtfFinding {
+///
+/// When a forced drain stopped the app there, the node coming back isn't
+/// enough: the drain holds the app until the uncordon, so that comes first,
+/// and a failover is the second choice.
+fn volume_home_away_finding(
+    app: &ReplicaObservation,
+    problem: &HomeProblem,
+    running: u32,
+) -> WtfFinding {
+    let home = problem.node.as_str();
     let retire = advice::retire_command(home);
     let back = format!(
         "bring {home} back (start bun, or the machine) and the app starts there with its data"
+    );
+    let drained = app.force_stopped_on.iter().any(|node| node == home);
+    let uncordon = format!(
+        "`relish uncordon {home}` ends the forced drain that stopped the app there; then {back}"
     );
     let empty = format!(
         "if {home} is gone for good, {retire} writes its volume off and lets the app start on \
@@ -2060,38 +2073,205 @@ fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) 
         .as_ref()
         .map(|standby| (way_out(standby, app, home), cost_of_retiring(standby)));
     let suggestion = match way {
+        None if drained => format!("{uncordon}; {empty}"),
         None => format!("{back}; {empty}"),
-        Some((WayOut::None(why), None)) => format!("{why}; {back}; {empty}"),
-        Some((WayOut::None(why), Some(cost))) => {
-            format!(
-                "{why}; {back}; if {home} is gone for good, {retire} writes its volume off: {cost}"
-            )
+        Some((WayOut::None(why), cost)) => {
+            let out = match cost {
+                None => empty,
+                Some(cost) => {
+                    format!("if {home} is gone for good, {retire} writes its volume off: {cost}")
+                }
+            };
+            if drained {
+                format!("{uncordon}; {why}; {out}")
+            } else {
+                format!("{why}; {back}; {out}")
+            }
         }
         // The leader is about to act: nothing to choose between.
-        Some((WayOut::ByItself(wait), _)) => {
+        Some((WayOut::ByItself(wait), _)) if !drained => {
             format!("{wait}; don't write {home} off before it has, or the app starts empty")
         }
-        Some((WayOut::ByHand(failover), cost)) => format!(
-            "{failover}; or {back}; only if you want neither, {retire} writes {home}'s volume \
-             off{}",
-            cost.map(|cost| format!(": {cost}")).unwrap_or_default()
-        ),
+        Some((WayOut::ByItself(other) | WayOut::ByHand(other), cost)) => {
+            let (first, second) = if drained {
+                (uncordon.as_str(), other.as_str())
+            } else {
+                (other.as_str(), back.as_str())
+            };
+            format!(
+                "{first}; or {second}; only if you want neither, {retire} writes {home}'s volume \
+                 off{}",
+                cost.map(|cost| format!(": {cost}")).unwrap_or_default()
+            )
+        }
     };
     WtfFinding {
         id: "volume-home-away".to_string(),
-        title: format!(
-            "app {}/{} waits for {home}, which holds its volume ({running} of {} replicas running)",
-            app.app, app.namespace, app.desired_replicas
-        ),
-        details: vec![format!(
-            "{home} is out of the cluster; the scheduler won't start the app on another \
-             node, where its volume would be empty"
-        )],
+        title: waiting_title(app, problem, running),
+        details: vec![STAYS_WITH_ITS_VOLUME.to_string()],
         suggestion,
         correlated_events: Vec::new(),
         affected_resource: app_resource(&app.app, &app.namespace),
         cause: None,
         strands: Vec::new(),
+    }
+}
+
+/// `app db/prod waits for node-2, which holds its volume: it is cordoned (0
+/// of 1 replicas running)`, the title every `volume-home-*` finding has.
+fn waiting_title(app: &ReplicaObservation, problem: &HomeProblem, running: u32) -> String {
+    format!(
+        "app {}/{} {} ({running} of {} replicas running)",
+        app.app,
+        app.namespace,
+        problem.describe(),
+        app.desired_replicas
+    )
+}
+
+/// Why the scheduler waits at all.
+const STAYS_WITH_ITS_VOLUME: &str = "the scheduler won't start the app on another node, where \
+                                     its volume would be empty";
+
+/// The finding for an app that waits for a node holding its volume, and
+/// whether it's critical: nothing runs the waiting replica until somebody
+/// acts, except where the wait normally ends by itself within seconds.
+fn home_problem_finding(
+    inputs: &WtfInputs,
+    app: &ReplicaObservation,
+    problem: &HomeProblem,
+    running: u32,
+) -> (bool, WtfFinding) {
+    let node = problem.node.as_str();
+    let finding = |id: &str, suggestion: String| WtfFinding {
+        id: id.to_string(),
+        title: waiting_title(app, problem, running),
+        details: vec![STAYS_WITH_ITS_VOLUME.to_string()],
+        suggestion,
+        correlated_events: Vec::new(),
+        affected_resource: app_resource(&app.app, &app.namespace),
+        cause: None,
+        strands: Vec::new(),
+    };
+    let keep = format!("don't decommission {node}, which would write the app's volume off");
+    match &problem.code {
+        HomeProblemCode::Away => (true, volume_home_away_finding(app, problem, running)),
+        HomeProblemCode::LabelsUnheard => (
+            problem.for_secs.unwrap_or(0) >= UNHEARD_LABELS_SECONDS,
+            volume_home_unheard_finding(app, problem, running),
+        ),
+        HomeProblemCode::LabelsDiffer => (
+            true,
+            home_mislabelled_finding(
+                app,
+                problem,
+                mislabelled_homes(inputs, app)
+                    .into_iter()
+                    .find(|home| home.node == node),
+                running,
+            ),
+        ),
+        HomeProblemCode::Unreported => (
+            false,
+            finding(
+                "volume-home-unreported",
+                format!(
+                    "wait: every node reports again within seconds of a restart or a new \
+                     leader; if this stays, check that {node} reaches the leader on the \
+                     reporting port (9445 unless `[cluster] reporting_port` says otherwise), and look for lines starting `report worker:` in the Bun log on \
+                     {node}; {keep}"
+                ),
+            ),
+        ),
+        HomeProblemCode::NotReady => (
+            true,
+            finding(
+                "volume-home-not-ready",
+                format!(
+                    "`relish nodes` says why {node} isn't ready; if it is ready, it lacks \
+                     something the app's spec asks of a node (`relish apps {} --spec`); once \
+                     that's mended, the app starts there with its data; {keep}",
+                    app.app
+                ),
+            ),
+        ),
+        HomeProblemCode::Cordoned => (
+            true,
+            finding(
+                "volume-home-cordoned",
+                format!(
+                    "{}; the app starts there with its data once {node} isn't cordoned; {keep}",
+                    end_of_cordon(inputs, node)
+                ),
+            ),
+        ),
+        HomeProblemCode::NoRoom => (
+            true,
+            finding(
+                "volume-home-full",
+                format!(
+                    "make room on {node}: move another app off it (`relish move NAMESPACE/APP \
+                     --to NODE`), or ask for less `cpu` and `memory` in this app's spec and \
+                     apply it; the app starts there with its data on the next pass; {keep}"
+                ),
+            ),
+        ),
+        // The cluster's Bun is newer than this `relish`. Its sentence is in
+        // the title, and guessing at a step could cost the data.
+        HomeProblemCode::Other(_) => (
+            true,
+            finding(
+                "volume-home-problem",
+                format!(
+                    "this `relish` is older than the cluster and doesn't know what ends this \
+                     wait; upgrade `relish` and run `relish wtf` again; {keep}"
+                ),
+            ),
+        ),
+    }
+}
+
+/// How the cordon on `node` ends. An operator's ends with `relish uncordon`;
+/// a bun upgrade, an OS rollout and a fault each end their own, and `relish
+/// uncordon` doesn't touch those.
+fn end_of_cordon(inputs: &WtfInputs, node: &str) -> String {
+    let uncordon = format!("`relish uncordon {node}`");
+    let Some(cordon) = inputs
+        .cluster
+        .cordons
+        .value()
+        .and_then(|cordons| cordons.iter().find(|cordon| cordon.node_id == node))
+    else {
+        return uncordon;
+    };
+    // A rollout's own drain ends with the rollout.
+    let rollouts_drain = cordon
+        .drain
+        .as_ref()
+        .is_some_and(|drain| drain.os_rollout_id().is_some());
+    let mut operators = false;
+    let mut others: Vec<String> = Vec::new();
+    for mark in &cordon.cordoned_by {
+        match mark.reason {
+            CordonReason::Operator => operators = true,
+            CordonReason::Drain if !rollouts_drain => operators = true,
+            CordonReason::Drain => {}
+            CordonReason::Upgrade | CordonReason::OsRollout | CordonReason::Fault => {
+                let (who, command) = mark.reason.describe();
+                others.push(format!("it ends with {who} (`{command}`)"));
+            }
+        }
+    }
+    match (operators, others.is_empty()) {
+        (_, true) => uncordon,
+        (true, false) => format!(
+            "{uncordon} ends one cordon; for the rest, {}",
+            others.join(", and ")
+        ),
+        (false, false) => format!(
+            "`relish uncordon` doesn't end this cordon: {}",
+            others.join(", and ")
+        ),
     }
 }
 
@@ -2107,17 +2287,14 @@ fn volume_home_unheard_finding(
     let for_secs = home.for_secs.unwrap_or(0);
     WtfFinding {
         id: "volume-home-unheard".to_string(),
-        title: format!(
-            "app {}/{} waits for {node}, which holds its volume, to say which labels it has \
-             ({running} of {} replicas running)",
-            app.app, app.namespace, app.desired_replicas
-        ),
-        details: vec![format!(
-            "{node} has been in the cluster for {} s, but the leader hasn't heard from it \
-             directly; the app requires a label, and the scheduler won't start it on another \
-             node, where its volume would be empty",
-            for_secs
-        )],
+        title: waiting_title(app, home, running),
+        details: vec![
+            format!(
+                "{node} is in the cluster, but the leader hasn't heard from it directly, and the \
+                 app requires a label"
+            ),
+            STAYS_WITH_ITS_VOLUME.to_string(),
+        ],
         suggestion: if for_secs < UNHEARD_LABELS_SECONDS {
             "wait: it normally takes a few seconds after a node comes back".to_string()
         } else {
@@ -2150,11 +2327,12 @@ fn mislabelled_homes<'a>(
         .collect()
 }
 
-/// #3457: a volume app whose node lacks a label the app requires. The
-/// scheduler leaves it there, because anywhere else its volume would be
+/// #3457: a volume app that runs on a node without a label the app requires.
+/// The scheduler leaves it there, because anywhere else its volume would be
 /// empty, so somebody has to say which is right: where the data is, or what
-/// the app requires. Running, that's a warning. With no placement the app
-/// waits and is down, so it's critical.
+/// the app requires. A replica that waits for such a node is down, which
+/// `check_replicas` reports from what the leader says (#3485), so only the
+/// homes the app is placed on count here.
 fn check_mislabelled_homes(inputs: &WtfInputs, report: &mut WtfReport) {
     let Some(apps) = inputs.applications.replicas.value() else {
         return;
@@ -2163,13 +2341,9 @@ fn check_mislabelled_homes(inputs: &WtfInputs, report: &mut WtfReport) {
         .iter()
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
     {
-        let homes = mislabelled_homes(inputs, app);
-        if homes.is_empty() {
-            continue;
-        }
-        if app.placed.is_empty() {
-            report.critical.push(home_mislabelled_finding(app, &homes));
-        } else {
+        let mut homes = mislabelled_homes(inputs, app);
+        homes.retain(|home| app.placed.contains_key(&home.node));
+        if !homes.is_empty() {
             report
                 .warnings
                 .push(placement_mismatch_finding(app, &homes));
@@ -2259,29 +2433,32 @@ fn placement_mismatch_finding(
     }
 }
 
-/// The app has no placement and waits. `relish move` needs a placed replica,
-/// so the app has to start at home first.
+/// A replica has no placement and waits for a node without a label the app
+/// requires. `relish move` needs a placed replica, so it has to start at home
+/// first. `seen` is that node's row, with the labels it lacks, when `wtf`
+/// could read them.
 fn home_mislabelled_finding(
     app: &ReplicaObservation,
-    homes: &[&MislabelledHomeObservation],
+    problem: &HomeProblem,
+    seen: Option<&MislabelledHomeObservation>,
+    running: u32,
 ) -> WtfFinding {
-    let nodes = mislabelled_nodes(homes);
+    let node = &problem.node;
+    let mut details = vec![STAYS_WITH_ITS_VOLUME.to_string()];
+    if let Some(home) = seen {
+        details.push(format!("{node} doesn't have {}", home.missing.join(" or ")));
+        details.extend(mislabelled_details(&[home]));
+    }
     WtfFinding {
         id: "volume-home-mislabelled".to_string(),
-        title: format!(
-            "app {}/{} waits for {} (0 of {} replicas running)",
-            app.app,
-            app.namespace,
-            describe_mislabelled(homes),
-            app.desired_replicas
-        ),
-        details: mislabelled_details(homes),
+        title: waiting_title(app, problem, running),
+        details,
         suggestion: format!(
-            "change the app's `placement.required` to match {nodes} and apply it, or put the \
-             label back in `[node] labels` on {nodes} and restart Bun there: the app starts \
+            "change the app's `placement.required` to match {node} and apply it, or put the \
+             label back in `[node] labels` on {node} and restart Bun there: the app starts \
              there with its data; to have it on another node, move it once it runs (`relish \
              move {}/{} --to NODE`), and only then require that node's labels; don't \
-             decommission {nodes}, which would write the app's volume off",
+             decommission {node}, which would write the app's volume off",
             app.namespace, app.app
         ),
         correlated_events: Vec::new(),
@@ -5793,7 +5970,6 @@ pub(super) mod tests {
         );
     }
     use super::*;
-    use crate::cluster::home_problem::VolumeHomeProblem;
     use crate::council::backup::{BackupProgress, BackupStatus};
     use crate::relish::wtf::{
         AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
@@ -5920,6 +6096,7 @@ pub(super) mod tests {
                     unanswered: Vec::new(),
                     blocked: None,
                     volume_home_problem: VolumeHomeProblem::None,
+                    force_stopped_on: Vec::new(),
                     volume_held_on: Vec::new(),
                     unschedulable: None,
                     rollout_failed: None,
@@ -6232,6 +6409,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8975,6 +9153,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9783,6 +9962,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9846,6 +10026,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9901,6 +10082,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9953,6 +10135,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10018,6 +10201,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10061,6 +10245,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10102,6 +10287,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10160,6 +10346,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
@@ -10269,6 +10456,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: 1,
@@ -10324,6 +10512,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 1,
@@ -10401,6 +10590,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable,
             rollout_failed: None,
@@ -10553,6 +10743,7 @@ pub(super) mod tests {
             unanswered: vec!["node-3".to_string()],
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10912,6 +11103,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: Some(reason.to_string()),
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10967,6 +11159,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: Some(crate::meat::deploy_types::RolloutFailure {
@@ -11018,6 +11211,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -11103,6 +11297,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11158,6 +11353,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11210,6 +11406,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: vec!["node-01".to_string()],
             standby: None,
             unprotected_volume: false,
@@ -11297,8 +11494,8 @@ pub(super) mod tests {
         let finding = report.warnings.iter().find(is_it).expect("a warning");
         assert_eq!(
             finding.title,
-            "app db/prod waits for node-2, which holds its volume, to say which labels it has \
-             (0 of 1 replicas running)"
+            "app db/prod waits for node-2, which holds its volume: it hasn't said yet which \
+             labels it has (5 s so far) (0 of 1 replicas running)"
         );
         assert!(
             finding.suggestion.contains("wait"),
@@ -11314,7 +11511,7 @@ pub(super) mod tests {
 
         let report = report_after(60, 0);
         let finding = report.critical.iter().find(is_it).expect("critical");
-        assert!(finding.details[0].contains("60 s"), "{:?}", finding.details);
+        assert!(finding.title.contains("60 s so far"), "{}", finding.title);
         assert!(finding.suggestion.contains("UDP"), "{}", finding.suggestion);
 
         let report = report_after(300, 1);
@@ -11339,6 +11536,9 @@ pub(super) mod tests {
             .into_iter()
             .collect();
         app.running = app.placed.clone();
+        if placed == 0 {
+            app.volume_home_problem = home_problem("node-2", HomeProblemCode::LabelsDiffer);
+        }
         inputs.applications.replicas = available(vec![app]);
         inputs.applications.mislabelled_homes = available(vec![MislabelledHomeObservation {
             node: "node-2".to_string(),
@@ -11393,14 +11593,16 @@ pub(super) mod tests {
             .expect("critical");
         assert_eq!(
             finding.title,
-            "app db/prod waits for node-2, which holds its volume but doesn't have disk=ssd \
-             (0 of 1 replicas running)"
+            "app db/prod waits for node-2, which holds its volume: it doesn't have the labels the \
+             app requires (0 of 1 replicas running)"
         );
-        assert!(
-            finding.details[1].contains("no live node"),
-            "{:?}",
-            finding.details
-        );
+        for detail in ["node-2 doesn't have disk=ssd", "no live node"] {
+            assert!(
+                finding.details.iter().any(|line| line.contains(detail)),
+                "no {detail:?}: {:?}",
+                finding.details
+            );
+        }
         let suggestion = &finding.suggestion;
         let change = suggestion.find("`placement.required`").expect("a change");
         let step = suggestion.find("`relish move prod/db").expect("a move");
@@ -11413,6 +11615,233 @@ pub(super) mod tests {
             "{:?}",
             report.warnings
         );
+    }
+
+    /// `db` with no placement and nothing running, waiting for node-3 because
+    /// of `code`.
+    fn waiting_for_node_3(code: HomeProblemCode) -> WtfInputs {
+        db_with(|db| {
+            db.placed = BTreeMap::new();
+            db.running = BTreeMap::new();
+            db.volume_home_problem = home_problem("node-3", code);
+        })
+    }
+
+    /// The one finding about `db`'s replicas, and whether it's critical.
+    fn finding_about_db(report: &WtfReport) -> (bool, WtfFinding) {
+        let about = |findings: &[WtfFinding]| {
+            findings
+                .iter()
+                .filter(|finding| {
+                    finding.id.starts_with("volume-home-") || finding.id == "under-replicated"
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let (critical, warnings) = (about(&report.critical), about(&report.warnings));
+        assert_eq!(
+            critical.len() + warnings.len(),
+            1,
+            "{critical:?} {warnings:?}"
+        );
+        let is_critical = !critical.is_empty();
+        (
+            is_critical,
+            critical.into_iter().chain(warnings).next().unwrap(),
+        )
+    }
+
+    /// #3485: an app that waits for its volume's node was "under-replicated"
+    /// for five of the seven reasons, with the app's logs as the next step.
+    /// Each reason has its own finding, which says it in the leader's words
+    /// and names what ends the wait. A reason a later release adds isn't
+    /// guessed at.
+    #[test]
+    fn each_reason_an_app_waits_for_its_volumes_node_has_its_own_finding() {
+        for (code, id, critical, step) in [
+            (
+                HomeProblemCode::Away,
+                "volume-home-away",
+                true,
+                "bring node-3 back",
+            ),
+            (
+                HomeProblemCode::LabelsUnheard,
+                "volume-home-unheard",
+                false,
+                "wait",
+            ),
+            (
+                HomeProblemCode::LabelsDiffer,
+                "volume-home-mislabelled",
+                true,
+                "`placement.required`",
+            ),
+            (
+                HomeProblemCode::Unreported,
+                "volume-home-unreported",
+                false,
+                "wait",
+            ),
+            (
+                HomeProblemCode::NotReady,
+                "volume-home-not-ready",
+                true,
+                "`relish nodes`",
+            ),
+            (
+                HomeProblemCode::Cordoned,
+                "volume-home-cordoned",
+                true,
+                "`relish uncordon node-3`",
+            ),
+            (
+                HomeProblemCode::NoRoom,
+                "volume-home-full",
+                true,
+                "make room on node-3",
+            ),
+            (
+                HomeProblemCode::Other("disk_failing".to_string()),
+                "volume-home-problem",
+                true,
+                "upgrade `relish`",
+            ),
+        ] {
+            let words = HomeProblem::new(0, "node-3", code.clone()).describe();
+            let report = diagnose(&waiting_for_node_3(code));
+            let (is_critical, finding) = finding_about_db(&report);
+            assert_eq!((finding.id.as_str(), is_critical), (id, critical));
+            assert_eq!(
+                finding.title,
+                format!("app db/default {words} (0 of 1 replicas running)")
+            );
+            assert!(
+                finding.suggestion.contains(step),
+                "{id}: {}",
+                finding.suggestion
+            );
+            assert!(
+                finding
+                    .details
+                    .iter()
+                    .any(|line| line.contains("its volume would be empty")),
+                "{id}: {:?}",
+                finding.details
+            );
+            assert!(!report.ok.iter().any(|ok| ok.id == "replicas"), "{id}");
+        }
+    }
+
+    /// #3485: when the leader can't say whether the app waits for its
+    /// volume's node, that's a check `wtf` couldn't make: not a healthy app,
+    /// and not replicas the scheduler will replace.
+    #[test]
+    fn a_wait_the_leader_cant_judge_is_unknown_and_never_fine() {
+        let report = diagnose(&db_with(|db| {
+            db.running = BTreeMap::new();
+            db.volume_home_problem = VolumeHomeProblem::Unknown;
+        }));
+        let row = report
+            .unknown
+            .iter()
+            .find(|row| row.source == "volume_homes")
+            .expect("an UNKNOWN row");
+        assert_eq!(row.affected_resource, "app.db/default");
+        assert!(row.reason.contains("0 of 1 replicas run"), "{}", row.reason);
+        assert!(!report.ok.iter().any(|ok| ok.id == "replicas"));
+        assert!(
+            report
+                .critical
+                .iter()
+                .chain(&report.warnings)
+                .all(|finding| finding.id != "under-replicated"),
+            "{:?}",
+            report.warnings
+        );
+
+        // With every replica running, the doubt is about nothing.
+        let report = diagnose(&db_with(|db| {
+            db.volume_home_problem = VolumeHomeProblem::Unknown;
+        }));
+        assert!(
+            report
+                .unknown
+                .iter()
+                .all(|row| row.source != "volume_homes"),
+            "{:?}",
+            report.unknown
+        );
+        assert!(report.ok.iter().any(|ok| ok.id == "replicas"));
+    }
+
+    /// `relish uncordon` ends an operator's cordon and an operator's drain.
+    /// The other three end with what set them, so the advice names that.
+    #[test]
+    fn a_wait_for_a_cordoned_node_names_what_ends_its_cordon() {
+        let advice = |reasons: &[CordonReason]| {
+            let mut inputs = waiting_for_node_3(HomeProblemCode::Cordoned);
+            inputs.cluster.cordons = available(vec![CordonObservation {
+                node_id: "node-3".to_string(),
+                cordoned_by: reasons
+                    .iter()
+                    .map(|reason| mark(*reason, "alice"))
+                    .collect(),
+                drain: None,
+            }]);
+            finding_about_db(&diagnose(&inputs)).1.suggestion
+        };
+        for reason in [CordonReason::Operator, CordonReason::Drain] {
+            let advice = advice(&[reason]);
+            assert!(advice.starts_with("`relish uncordon node-3`;"), "{advice}");
+        }
+        for (reason, command) in [
+            (CordonReason::Upgrade, "`relish upgrade status`"),
+            (CordonReason::OsRollout, "`relish os status`"),
+            (CordonReason::Fault, "`relish fault list`"),
+        ] {
+            let alone = advice(&[reason]);
+            assert!(alone.contains("doesn't end this cordon"), "{alone}");
+            assert!(alone.contains(command), "{alone}");
+            let both = advice(&[CordonReason::Operator, reason]);
+            assert!(both.starts_with("`relish uncordon node-3`"), "{both}");
+            assert!(both.contains(command), "{both}");
+        }
+    }
+
+    /// #3485: an app a forced drain stopped doesn't start when its node
+    /// comes back, because the drain still holds it: the uncordon comes
+    /// first. With a standby the failover is still offered, second, because
+    /// it gives up the newest writes.
+    #[test]
+    fn an_app_a_forced_drain_stopped_is_uncordoned_first_and_failed_over_second() {
+        const UNCORDON: &str = "`relish uncordon node-3`";
+        let advice = |standby, forced: bool| {
+            let mut inputs = a_dead_home(standby);
+            let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+            if forced {
+                db.force_stopped_on = vec!["node-3".to_string()];
+            }
+            inputs.applications.replicas = available(vec![db]);
+            let report = diagnose(&inputs);
+            suggestions(&report)["volume-home-away"].to_string()
+        };
+        let alone = advice(None, true);
+        assert!(alone.starts_with(UNCORDON), "{alone}");
+        assert!(alone.contains("bring node-3 back"), "{alone}");
+
+        let mut copy = standby(crate::standby::StandbyState::Stale, Some(158));
+        copy.withheld = Some("the copy is too old".to_string());
+        let guarded = advice(Some(copy.clone()), true);
+        assert!(guarded.starts_with(UNCORDON), "{guarded}");
+        let second = guarded.find(FAILOVER).expect(&guarded);
+        assert!(second < guarded.find(RETIRE).expect(&guarded), "{guarded}");
+
+        // Without the drain, nothing to uncordon: the failover leads.
+        let plain = advice(Some(copy), false);
+        assert!(!plain.contains("uncordon"), "{plain}");
+        let back = plain.find("bring node-3 back").expect(&plain);
+        assert!(plain.find(FAILOVER).expect(&plain) < back, "{plain}");
     }
 
     /// #423: a volume app waiting for its home node is an outage, so it is
@@ -11429,6 +11858,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: home_problem("node-2", HomeProblemCode::Away),
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11455,7 +11885,8 @@ pub(super) mod tests {
             .expect("a volume app waiting for its home is critical");
         assert_eq!(
             finding.title,
-            "app db/prod waits for node-2, which holds its volume (0 of 1 replicas running)"
+            "app db/prod waits for node-2, which holds its volume: it is out of the cluster (0 of \
+             1 replicas running)"
         );
         assert_eq!(finding.affected_resource, "app.db/prod");
         assert!(
@@ -11485,6 +11916,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11518,6 +11950,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -12241,6 +12674,7 @@ pub(super) mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,

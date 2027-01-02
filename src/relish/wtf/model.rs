@@ -288,6 +288,10 @@ pub struct ReplicaObservation {
     /// What's wrong with a node holding the app's managed volume, or that
     /// nobody can say (#3485).
     pub volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem,
+    /// The draining nodes where `relish drain --force` holds a replica of
+    /// the app stopped on its managed volume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_stopped_on: Vec<String>,
     /// The nodes a council recovery holds the app on, each starting it
     /// only on a volume it already has (#3309).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

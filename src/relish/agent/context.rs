@@ -1040,6 +1040,11 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
             "when it throttled, per instance: if every instance throttles, raise the CPU \
              limit; if the load grew, add replicas",
         ),
+        // #3485: what's wrong is the node's state, which the spec doesn't show.
+        "volume-home-unreported" | "volume-home-not-ready" | "volume-home-cordoned" => (
+            "relish nodes".to_string(),
+            "whether the node with the app's volume is ready, and what cordons it",
+        ),
         "unschedulable"
         | "launch-failed"
         | "sidecar-refused"
@@ -1047,6 +1052,8 @@ pub(crate) fn finding_step(id: &str, resource: &str) -> Option<NextStep> {
         | "volume-home-away"
         | "volume-home-unheard"
         | "volume-home-mislabelled"
+        | "volume-home-full"
+        | "volume-home-problem"
         | "placement-label-mismatch" => (
             format!("relish agent spec {app}{namespace_flag}"),
             "its settings, required labels and resources, secrets left out",
@@ -1232,7 +1239,8 @@ fn rank(id: &str) -> Rank {
         // A fault on an app is why it misbehaves (#2842).
         "crashloop" | "unschedulable" | "launch-failed" | "sidecar-refused" | "quota-blocked"
         | "volume-home-away" | "volume-home-unheard"
-        | "volume-home-mislabelled" | "rollout-failed" | "deploy-stuck" | "fault-on-app" => Rank::AppCause,
+        | "volume-home-mislabelled" | "volume-home-unreported" | "volume-home-not-ready"
+        | "volume-home-cordoned" | "volume-home-full" | "volume-home-problem" | "rollout-failed" | "deploy-stuck" | "fault-on-app" => Rank::AppCause,
         // Throttling is what load looks like from outside, as an alert is
         // (#2880): a warning that an app can be healthy under, so it never
         // hides another finding's step, and a crash loop's step answers it.
@@ -1518,6 +1526,7 @@ mod tests {
             unanswered: Vec::new(),
             blocked: None,
             volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -2990,6 +2999,7 @@ mod tests {
             unanswered: vec!["gym-3".to_string()],
             blocked: None,
             volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
+            force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,

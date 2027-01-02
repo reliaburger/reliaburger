@@ -679,7 +679,7 @@ while its node is out of the cluster: restarting Bun, rebooting or a crash all
 look the same to gossip, and the data is usually still there. While it waits,
 `relish apps` and `relish inspect` say [which node it's waiting for and
 why](#what-a-volume-app-waits-for), and
-`relish wtf` reports it. An app with a
+`relish wtf` reports it with what to do about it. An app with a
 [standby](#standby-copies) fails over onto its copy, by itself
 or with `relish volumes failover`. Do that first: nothing else keeps its data.
 Without one, only decommissioning the node gives the volume up. `relish decommission-node <node> --workloads-stopped --reason <why>`
@@ -777,6 +777,9 @@ it is cordoned, and 1 more of its replicas waits too`.
 Right after a new leader is elected, it hasn't looked yet. An app that isn't
 fully running then `may wait for the node that holds its volume: the leader
 can't say yet`. That isn't an all-clear: ask again in a few seconds.
+
+`relish wtf` has [a finding for each reason](07_diagnostics.md), all critical
+except the two that usually end by themselves.
 
 ### Getting back a volume left on another node
 

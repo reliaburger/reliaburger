@@ -1233,6 +1233,7 @@ fn collect_replicas(
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
                 volume_home_problem: desired.volume_home_problem.clone(),
+                force_stopped_on: desired.force_stopped_on.clone(),
                 volume_held_on: desired.volume_held_on.clone(),
                 unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),

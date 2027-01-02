@@ -441,20 +441,28 @@ pub const CHECKS: &[CheckKind] = &[
             "volume-home-away",
             "volume-home-unheard",
             "volume-home-mislabelled",
+            "volume-home-unreported",
+            "volume-home-not-ready",
+            "volume-home-cordoned",
+            "volume-home-full",
+            "volume-home-problem",
             "placement-label-mismatch",
             "replicas-unknown",
             "unschedulable",
             "under-replicated",
         ],
-        sources: &["replicas", "mislabelled_homes"],
+        sources: &["replicas", "mislabelled_homes", "volume_homes"],
         tests: "Compares each app's desired replicas with the instances every node reports \
                 running. Fewer running is a finding that names why: the runtime refused \
-                the launch or the volume's home node is away (critical), that node hasn't said \
-                which labels it has (a warning, critical after a minute) or lacks one the app \
-                requires (critical), or the namespace \
-                quota, the scheduler or a lost node left replicas unplaced (warning). \
+                the launch (critical), the app waits for the node holding its volume, or the \
+                namespace quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
-                are unknown, not missing: a warning naming the node. A volume app that runs on \
+                are unknown, not missing: a warning naming the node. A wait for a volume's node \
+                is critical and says which of seven reasons applies, in the leader's words: the \
+                node is away, lacks a label the app requires, isn't ready, is cordoned or is \
+                full. Two that usually end within seconds are warnings: the node hasn't said \
+                which labels it has (critical after a minute) or hasn't reported yet. When the \
+                leader can't say whether an app waits, the check is unknown. A volume app that runs on \
                 a node without a label it requires is a warning: it stays with its data until \
                 someone moves it or changes the requirement. A running app whose sidecar the node refused to start again is a warning too, \
                 and so is one whose sidecar keeps crashing (in backoff or restarting after \

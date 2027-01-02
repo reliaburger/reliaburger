@@ -748,7 +748,37 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "volume-home-mislabelled",
         severities: CRITICAL,
-        meaning: "a managed-volume app has no placement and waits, because the node holding its volume doesn't have a label the app requires: someone changed the node's `[node] labels` or the app's `placement.required`, and labels never move an app off its data",
+        meaning: "a replica of a managed-volume app has no placement and waits, because the node holding its volume doesn't have a label the app requires: someone changed the node's `[node] labels` or the app's `placement.required`, and labels never move an app off its data",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-unreported",
+        severities: WARNING,
+        meaning: "a managed-volume app waits because the node holding its volume hasn't reported fresh state to the leader, as happens for a few seconds after a restart or a new leader",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-not-ready",
+        severities: CRITICAL,
+        meaning: "a managed-volume app waits because the node holding its volume isn't ready, or can't run the app as its spec asks",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-cordoned",
+        severities: CRITICAL,
+        meaning: "a managed-volume app waits because the node holding its volume is cordoned",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-full",
+        severities: CRITICAL,
+        meaning: "a managed-volume app waits because the node holding its volume doesn't have room for it",
+        thresholds: &[],
+    },
+    FindingKind {
+        id: "volume-home-problem",
+        severities: CRITICAL,
+        meaning: "a managed-volume app waits for the node holding its volume, for a reason this `relish` is too old to know; the title has the leader's own words",
         thresholds: &[],
     },
     FindingKind {
