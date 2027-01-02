@@ -18,6 +18,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use super::app_metrics::Intercepted;
 use super::rate_limit::{RateLimitResult, ShardedRateLimiter};
 use super::routing::{BackendScope, RouteMiss, RoutingTable};
 use super::types::{WrapperConfig, WrapperError};
@@ -1414,7 +1415,7 @@ async fn do_proxy(
     // served in the clear (ING1). ACME is not implemented, so there is no
     // plaintext challenge-path exception in the v1 contract.
     if tls_required && !over_tls {
-        tally.leave_out();
+        tally.intercept(Intercepted::HttpsRedirect);
         return redirect_to_https_port(&view.host, listener.https_port, req.uri());
     }
 
@@ -1427,7 +1428,7 @@ async fn do_proxy(
             .check(&route_key, remote.ip(), &config)
             .await;
         if let RateLimitResult::Denied { retry_after_secs } = result {
-            tally.leave_out();
+            tally.intercept(Intercepted::RateLimit);
             return Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header("retry-after", retry_after_secs.to_string())
@@ -1887,8 +1888,11 @@ where
     // A bounded pump can observe cancellation even when a slow client stops
     // polling its response body. Buffered bytes carry no backend reference.
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let cut_off = move || {
-        if let Some(app) = &app {
+    // Once per response: a failed chunk doesn't end the loop, so a drain or
+    // an idle timeout can find the same response again.
+    let mut app = app;
+    let mut cut_off = move || {
+        if let Some(app) = app.take() {
             app.record_cut_off();
         }
     };
@@ -4324,6 +4328,42 @@ mod tests {
         drop(body);
     }
 
+    /// A failed chunk doesn't end the pump, so the drain that comes next finds
+    /// the same broken response.
+    #[tokio::test]
+    async fn a_broken_response_that_is_then_drained_is_cut_off_once() {
+        use super::super::app_metrics::{AppIngressMetrics, CUT_OFF_METRIC};
+        use futures_util::StreamExt;
+        let metrics = AppIngressMetrics::new();
+        let mut tally = metrics.tally();
+        tally.begin("default", "web");
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let broken = futures_util::stream::iter([Err(axum::Error::new("reset"))])
+            .chain(futures_util::stream::pending());
+        let drain = CancellationToken::new();
+        let mut body = Box::pin(guarded_body_stream(
+            broken,
+            crate::wrapper::routing::DEFAULT_IDLE_TIMEOUT,
+            permit,
+            None,
+            vec![drain.clone()],
+            tally.app(),
+        ));
+        assert!(body.next().await.unwrap().is_err());
+        drain.cancel();
+        assert!(body.next().await.unwrap().is_err());
+        let samples = metrics.samples(
+            "n1",
+            &std::collections::BTreeSet::new(),
+            std::time::Instant::now(),
+        );
+        let cut_off = samples
+            .iter()
+            .find(|sample| sample.key.name.as_str() == CUT_OFF_METRIC)
+            .unwrap();
+        assert_eq!(cut_off.value, 1.0);
+    }
+
     /// T1.7: a stream served by A must not be owned by B, the unused failover
     /// candidate. Draining B during a rolling deploy used to cancel A's
     /// healthy stream at B's deadline, and B's drain could not finish early
@@ -4920,8 +4960,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_redirect_to_https_is_left_out_of_the_apps_requests() {
-        use super::super::app_metrics::{LEFT_OUT_METRIC, REQUESTS_METRIC};
+    async fn a_redirect_to_https_isnt_one_of_the_apps_requests() {
+        use super::super::app_metrics::{INTERCEPTED_METRIC, REQUESTS_METRIC};
         let port = crate::refused_address::refused_address().port();
         let ingress = crate::config::app::IngressSpec {
             tls: Some("cluster".to_string()),
@@ -4929,7 +4969,7 @@ mod tests {
         };
         let (url, shutdown) = proxy_for_app("counts-redirect", port, false, ingress).await;
         assert_eq!(get(&url, "web.test").await, StatusCode::PERMANENT_REDIRECT);
-        assert_eq!(app_count("counts-redirect", LEFT_OUT_METRIC), 1.0);
+        assert_eq!(app_count("counts-redirect", INTERCEPTED_METRIC), 1.0);
         assert_eq!(app_count("counts-redirect", REQUESTS_METRIC), 0.0);
         shutdown.cancel();
     }

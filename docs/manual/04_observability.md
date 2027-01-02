@@ -247,12 +247,19 @@ by itself. The app needs no metrics of its own:
 | `ingress_app_errors_total` | The 5xx answers among them |
 | `ingress_app_request_duration_seconds` | A histogram of the time until the response starts. An upload under 1 MiB isn't part of it |
 | `ingress_app_abandoned_total` | Requests whose client gave up while the app was still working |
-| `ingress_app_left_out_total` | Redirects to HTTPS, and requests over the route's rate limit. The app never saw them, so they're not in the other counts |
+| `ingress_app_intercepted_total` | Requests the ingress answered before the app saw them, so they're not in the other counts. `reason` says why: `https_redirect`, or `rate_limit` for a client over the route's limit |
 | `ingress_app_cut_off_total` | Responses that broke after they'd started |
+| `ingress_app_counting_start_time_seconds` | When the node began counting this app. A new value means its counts started again from zero |
+
+The histogram's `_count` can be lower than `ingress_app_requests_total`. Only a
+request that was sent to the app is timed, and the ingress answers some without
+it, such as a 503 when no instance is ready. A WebSocket counts as one request
+when it opens, and isn't timed. What happens on it afterwards isn't counted.
 
 Each node stores its own counts, for up to 256 apps. `relish metrics web` asks
-every node for them. If one doesn't answer, it says which, and the total is
-missing that node's requests. Traffic between apps doesn't pass the ingress,
+every node that has `[ingress]` enabled. If one doesn't answer, it says which,
+and the total is missing that node's requests. Turn `[ingress]` off on a node,
+and the requests it served before aren't asked for any more. Traffic between apps doesn't pass the ingress,
 and isn't counted here.
 
 `app_instance_restarts_total` counts each instance's restarts.

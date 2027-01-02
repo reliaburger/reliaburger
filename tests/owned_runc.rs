@@ -2186,6 +2186,7 @@ mod capacity_contract {
                     address: "127.0.0.1:9001".parse().unwrap(),
                     api_advertised: true,
                     jobs: None,
+                    ingress: None,
                 }]))),
                 None,
                 None,

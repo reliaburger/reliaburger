@@ -155,6 +155,9 @@ pub struct ClusterParams {
     /// tick.
     pub job_capabilities_rx:
         Option<watch::Receiver<Option<crate::meat::job_capability::JobCapabilities>>>,
+    /// Whether this node's `[ingress]` is enabled, advertised over gossip so
+    /// a query for per-app request counts knows which nodes to ask.
+    pub ingress: bool,
     /// Process-wide critical-subsystem evidence owned by Bun.
     pub readiness: Option<crate::bun::readiness::ReadinessTracker>,
     /// How long a restarted voter listens for its peers' recovery epochs
@@ -337,6 +340,7 @@ pub async fn start(
     }
     let (directory_tx, directory_rx) = watch::channel(NodeDirectory::default());
     node.set_directory_watch(directory_tx);
+    node.set_ingress(params.ingress);
     let gossip_stats = node.stats();
     // The gossip node is spawned *after* the council is built, so a restarted
     // node can seed gossip from its restored Raft membership (see below).

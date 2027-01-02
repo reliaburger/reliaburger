@@ -780,12 +780,14 @@ async fn builder_failure_retries_on_another_builder() {
                 address: bad_addr,
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
             NodeMembershipInfo {
                 node_id: reliaburger::meat::NodeId("good-builder".to_string()),
                 address: good_addr,
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
         ]),
         registry_port,
@@ -865,6 +867,7 @@ fn member(name: &str, address: std::net::SocketAddr) -> NodeMembershipInfo {
         address,
         api_advertised: true,
         jobs: None,
+        ingress: None,
     }
 }
 
@@ -2415,6 +2418,7 @@ async fn a_build_on_a_follower_is_signed_by_the_leader() {
             address: leader_address,
             api_advertised: true,
             jobs: None,
+            ingress: None,
         }]),
         ..Default::default()
     })

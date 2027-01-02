@@ -332,12 +332,12 @@ Each ingress node also counts per app (`src/wrapper/app_metrics.rs`), labelled `
 | `ingress_app_requests_total` | Requests that got an answer, from the app or from the ingress in its place |
 | `ingress_app_errors_total` | The 5xx answers among them |
 | `ingress_app_abandoned_total` | Requests whose client left while the app was working |
-| `ingress_app_left_out_total` | Redirects to HTTPS and the ingress's own rate limit, not in the requests |
+| `ingress_app_intercepted_total{reason}` | Requests the ingress answered itself before the app saw them, not in the requests: `https_redirect` or `rate_limit` |
 | `ingress_app_cut_off_total` | Responses that failed after their head was sent |
 | `ingress_app_request_duration_seconds_bucket{le}`, `_sum`, `_count` | Time from sending the request to the app until its response head, 5 ms to 10 s plus `+Inf` |
-| `ingress_app_counting_since_ms` | When this node began counting the app, in Unix milliseconds |
+| `ingress_app_counting_start_time_seconds` | When this node began counting the app, in Unix seconds |
 
-A node counts at most 256 apps; the next one replaces the app that's been idle longest. An app is exported while it has a route on the node, or for 15 minutes after its last request. WebSocket upgrades count as requests and aren't timed. An app query for these asks every node, since the one that served a request needn't run the app, and names each node that doesn't answer in `warnings`. A query for anything else asks only the nodes that run the app, or every node when the one asked doesn't know where that is.
+A node counts at most 256 apps; the next one replaces the app that's been idle longest. An app is exported while it has a route on the node, or for 15 minutes after its last request. WebSocket upgrades count as requests and aren't timed. An app query for these asks the nodes that serve ingress, since the one that served a request needn't run the app, and names each one that doesn't answer in `warnings`. Every node says over gossip whether its `[ingress]` is enabled (`DirectoryExtension::ingress`); one nobody has heard it from is asked, and a dead one counts by its last word, for a day. A query asks at most 64 nodes at a time. A query for anything else asks only the nodes that run the app, or every node when the one asked doesn't know where that is.
 
 **Restarts: implemented.** `app_instance_restarts_total`, labelled `app`, `namespace`, `instance` and `node`, is each instance's restart count, the one `relish apps` shows.
 

@@ -255,6 +255,7 @@ pub async fn start_hollow_node(spec: HollowSpec) -> std::io::Result<HollowNode> 
             labels,
             self_disk_pressured_rx: None,
             job_capabilities_rx: None,
+            ingress: true,
             readiness: Some(readiness.clone()),
             recovery_probe_window: None,
             council_size_cap: None,

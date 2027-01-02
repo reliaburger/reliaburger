@@ -16,6 +16,10 @@ use super::rollup::{
 /// (#2451).
 pub const NEXT_START_HEADER: &str = "x-reliaburger-next-start";
 
+/// How many nodes one query asks at the same time. A 1,000-node cluster
+/// shouldn't cost 1,000 open connections per `relish metrics`.
+pub const MAX_ASKED_AT_ONCE: usize = 64;
+
 /// How long a node may go without a rollup reaching the council before a
 /// cluster query names it [`QueryWarning::NodeSilent`] (#2536). A minute's
 /// rollup leaves about a minute after the minute ends, and a worker whose
@@ -268,6 +272,9 @@ pub fn truncation_warning(node_id: &str, rows: usize) -> Option<QueryWarning> {
 }
 
 /// Internal helper: fan out a query to a set of URLs, collect results.
+///
+/// At most [`MAX_ASKED_AT_ONCE`] are asked at a time. `timeout` is each
+/// node's own, and starts when it's asked.
 async fn fan_out_to_urls<T: serde::de::DeserializeOwned + Send + 'static>(
     query: &MetricsQuery,
     urls: &[String],
@@ -277,8 +284,10 @@ async fn fan_out_to_urls<T: serde::de::DeserializeOwned + Send + 'static>(
     service_token: Option<&str>,
 ) -> (Vec<(String, Vec<T>)>, Vec<QueryWarning>) {
     let mut handles = Vec::new();
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_ASKED_AT_ONCE));
 
     for url in urls {
+        let slots = std::sync::Arc::clone(&slots);
         let base = url.clone();
         let endpoint = format!("{base}{path}");
         let metric_name = query.metric_name.clone();
@@ -291,6 +300,8 @@ async fn fan_out_to_urls<T: serde::de::DeserializeOwned + Send + 'static>(
         let token = service_token.map(str::to_string);
 
         handles.push(tokio::spawn(async move {
+            // Held until this node has answered. It's never closed.
+            let _slot = slots.acquire_owned().await;
             let mut params = vec![("end", end.to_string())];
             if let Some(name) = metric_name {
                 params.push(("name", name));
@@ -426,6 +437,48 @@ mod tests {
             labels: labels.to_string(),
             value,
         }
+    }
+
+    #[tokio::test]
+    async fn a_query_asks_a_bounded_number_of_nodes_at_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let seen = Arc::clone(&most);
+        let app = axum::Router::new().fallback(move || {
+            let (now, most) = (Arc::clone(&now), Arc::clone(&most));
+            async move {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                now.fetch_sub(1, Ordering::SeqCst);
+                axum::Json(Vec::<MetricsQueryRow>::new())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let query = MetricsQuery {
+            metric_name: None,
+            start: 0,
+            end: 1,
+            app: None,
+            per_series: None,
+        };
+        let urls: Vec<String> = (0..3 * MAX_ASKED_AT_ONCE)
+            .map(|n| format!("{url}/{n}"))
+            .collect();
+        let result = fan_out_app_query(
+            &query,
+            &urls,
+            &reqwest::Client::new(),
+            Duration::from_secs(10),
+            None,
+        )
+        .await;
+        assert_eq!(result.warnings, vec![]);
+        let most = seen.load(Ordering::SeqCst);
+        assert!((2..=MAX_ASKED_AT_ONCE).contains(&most), "{most} at once");
+        server.abort();
     }
 
     #[test]

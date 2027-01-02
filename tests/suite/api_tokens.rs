@@ -101,6 +101,7 @@ fn router_for_council(
                 address: "127.0.0.1:1".parse().unwrap(),
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
         ])))
     } else {
@@ -452,6 +453,7 @@ async fn follower_batch_submission_preserves_the_callers_credential_for_leader_a
             address,
             api_advertised: true,
             jobs: None,
+            ingress: None,
         },
     ]));
     let router = router_for_council(
@@ -939,12 +941,14 @@ impl TokenCluster {
                 address: leader_address,
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
             reliaburger::bun::api::NodeMembershipInfo {
                 node_id: reliaburger::meat::NodeId::new(follower_name),
                 address: follower_address,
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             },
         ]));
         let (commands, mut incoming) = tokio::sync::mpsc::channel(16);
@@ -2192,12 +2196,14 @@ async fn same_scoped_bearer_has_matching_leader_apply_and_follower_batch_authori
             address: leader_address,
             api_advertised: true,
             jobs: None,
+            ingress: None,
         },
         reliaburger::bun::api::NodeMembershipInfo {
             node_id: reliaburger::meat::NodeId::new(follower_name),
             address: follower_address,
             api_advertised: true,
             jobs: None,
+            ingress: None,
         },
     ]));
     let node = reliaburger::meat::NodeId::new(leader_name);

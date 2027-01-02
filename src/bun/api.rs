@@ -241,6 +241,9 @@ pub struct NodeMembershipInfo {
     /// has said (#788). The leader refuses a job run at submission when
     /// every live member's summary refuses it.
     pub jobs: Option<crate::meat::job_capability::JobCapabilities>,
+    /// Whether the node says its `[ingress]` is enabled, or `None` until it
+    /// has said: then it might be.
+    pub ingress: Option<bool>,
 }
 
 impl NodeMembershipInfo {
@@ -257,6 +260,7 @@ impl NodeMembershipInfo {
             address: directory.api_address(&member.node_id, member.address, gossip_to_api_offset),
             api_advertised: directory.endpoints.contains_key(&member.node_id),
             jobs: directory.jobs.get(&member.node_id).copied(),
+            ingress: directory.ingress.get(&member.node_id).copied(),
         }
     }
 }
@@ -453,6 +457,18 @@ impl KnownMembers {
                 .retired_nodes
                 .contains_key(&node_id.0),
         )
+    }
+
+    /// The members that last said their `[ingress]` is off, live or down.
+    /// Nobody has to ask one of them for the requests it served.
+    pub async fn without_ingress(&self) -> std::collections::BTreeSet<String> {
+        self.0
+            .read()
+            .await
+            .iter()
+            .filter(|known| known.member.info.ingress == Some(false))
+            .map(|known| known.member.info.node_id.0.clone())
+            .collect()
     }
 
     /// The last API address of a member, live or down.

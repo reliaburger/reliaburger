@@ -213,6 +213,7 @@ async fn start_node_with(
             labels,
             self_disk_pressured_rx: None,
             job_capabilities_rx: None,
+            ingress: true,
             readiness: None,
             recovery_probe_window: None,
             council_size_cap: None,
@@ -316,6 +317,7 @@ async fn start_mtls_node(
             labels: std::collections::BTreeMap::new(),
             self_disk_pressured_rx: None,
             job_capabilities_rx: None,
+            ingress: true,
             readiness: None,
             recovery_probe_window: None,
             council_size_cap: None,
@@ -1102,6 +1104,7 @@ async fn node_renewal_retries_directly_after_leader_failure_and_persists_the_new
             address,
             api_advertised: true,
             jobs: None,
+            ingress: None,
         });
     }
     let local_api = members[worker_index].address;
@@ -1531,6 +1534,7 @@ async fn rotating_the_node_ca_moves_every_node_while_mtls_traffic_keeps_flowing(
             address,
             api_advertised: true,
             jobs: None,
+            ingress: None,
         });
     }
     let members_table = Arc::new(tokio::sync::RwLock::new(members.clone()));

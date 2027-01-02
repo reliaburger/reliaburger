@@ -549,40 +549,65 @@ pub(super) enum Reach {
     /// The nodes that run its instances: everything measured on the app
     /// itself.
     AppNodes,
-    /// Every node. The ingress that served a request needn't run the app,
-    /// and a node doesn't tell the others whether it serves ingress.
+    /// The nodes that serve ingress, or might: the one that served a request
+    /// needn't run the app.
+    IngressNodes,
+    /// Both of those.
+    AppAndIngressNodes,
+    /// Every node, when nobody here knows where the app runs.
     EveryNode,
 }
 
 impl Reach {
     /// Where rows named `name` are; every metric when it's `None`.
     pub(super) fn of(name: Option<&str>) -> Self {
-        let ingress = name
-            .is_none_or(|name| name.starts_with(crate::wrapper::app_metrics::APP_METRIC_PREFIX));
-        if ingress {
-            Self::EveryNode
-        } else {
-            Self::AppNodes
+        match name {
+            None => Self::AppAndIngressNodes,
+            Some(name) if name.starts_with(crate::wrapper::app_metrics::APP_METRIC_PREFIX) => {
+                Self::IngressNodes
+            }
+            Some(_) => Self::AppNodes,
+        }
+    }
+
+    /// Whether a node may hold rows, given whether it runs the app and
+    /// whether it says it serves ingress. One that hasn't said might.
+    fn includes(self, runs_app: bool, ingress: Option<bool>) -> bool {
+        let may_serve = ingress != Some(false);
+        match self {
+            Self::AppNodes => runs_app,
+            Self::IngressNodes => may_serve,
+            Self::AppAndIngressNodes => runs_app || may_serve,
+            Self::EveryNode => true,
         }
     }
 }
 
-/// The members to ask for an app's rows, and the nodes that should hold some
-/// but aren't among the live members.
+/// The members to ask for an app's rows, and the nodes that may hold some but
+/// aren't among the live members: those in `down`, and those the app is placed
+/// on. `without_ingress` names the nodes that last said they serve none.
 fn nodes_to_ask(
     reach: Reach,
     placed: &[crate::meat::NodeId],
     members: &[NodeMembershipInfo],
+    down: impl IntoIterator<Item = String>,
+    without_ingress: &std::collections::BTreeSet<String>,
 ) -> (Vec<NodeMembershipInfo>, Vec<String>) {
+    let runs_app = |node: &str| placed.iter().any(|placed| placed.0 == node);
     let asked = members
         .iter()
-        .filter(|member| reach == Reach::EveryNode || placed.contains(&member.node_id))
+        .filter(|member| reach.includes(runs_app(&member.node_id.0), member.ingress))
         .cloned()
         .collect();
     let missing: std::collections::BTreeSet<String> = placed
         .iter()
-        .filter(|node| !members.iter().any(|member| member.node_id == **node))
         .map(|node| node.0.clone())
+        .chain(down)
+        .filter(|node| !members.iter().any(|member| member.node_id.0 == *node))
+        .filter(|node| {
+            let ingress = without_ingress.contains(node).then_some(false);
+            reach.includes(runs_app(node), ingress)
+        })
         .collect();
     (asked, missing.into_iter().collect())
 }
@@ -633,21 +658,25 @@ pub(super) async fn app_metric_rows(
         } else {
             reach
         };
-        let (asked, not_live) = nodes_to_ask(reach, &placed, &membership.read().await);
+        // Gossip drops a dead node from the live members, but requests it
+        // served before it died are still part of the window.
+        let down = if reach == Reach::AppNodes {
+            Default::default()
+        } else {
+            super::ui::unreachable_members(state, known).await
+        };
+        let without_ingress = match known {
+            Some(known) => known.without_ingress().await,
+            None => Default::default(),
+        };
+        let (asked, not_live) = nodes_to_ask(
+            reach,
+            &placed,
+            &membership.read().await,
+            down.into_keys(),
+            &without_ingress,
+        );
         missing = not_live;
-        if reach == Reach::EveryNode {
-            // Gossip drops a dead node from the live members, but requests
-            // it served before it died are still part of the window.
-            for node in super::ui::unreachable_members(state, known)
-                .await
-                .into_keys()
-            {
-                let listed = asked.iter().any(|member| member.node_id.0 == node);
-                if !listed && !missing.contains(&node) {
-                    missing.push(node);
-                }
-            }
-        }
 
         if !asked.is_empty() {
             let names: std::collections::HashMap<String, String> = asked
@@ -973,6 +1002,7 @@ mod tests {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 9117)),
                 api_advertised: true,
                 jobs: None,
+                ingress: None,
             })
             .collect()
     }
@@ -981,38 +1011,61 @@ mod tests {
         members.into_iter().map(|member| member.node_id.0).collect()
     }
 
+    /// Ask with the app on `b`, where `c` and `d` are down and `d` last said
+    /// that it serves no ingress.
+    fn ask(reach: Reach, members: &[NodeMembershipInfo]) -> (Vec<String>, Vec<String>) {
+        let down = ["c", "d"].map(str::to_string);
+        let without_ingress = ["d".to_string()].into();
+        let placed = [NodeId::new("b"), NodeId::new("b")];
+        let (asked, missing) = nodes_to_ask(reach, &placed, members, down, &without_ingress);
+        (names(asked), missing)
+    }
+
     #[test]
-    fn only_ingress_metrics_are_on_every_node() {
+    fn only_ingress_metrics_are_on_the_ingress_nodes() {
         use crate::wrapper::app_metrics::REQUESTS_METRIC;
-        assert_eq!(Reach::of(Some(REQUESTS_METRIC)), Reach::EveryNode);
-        assert_eq!(Reach::of(None), Reach::EveryNode);
+        assert_eq!(Reach::of(Some(REQUESTS_METRIC)), Reach::IngressNodes);
+        assert_eq!(Reach::of(None), Reach::AppAndIngressNodes);
         assert_eq!(Reach::of(Some("process_cpu_percent")), Reach::AppNodes);
         // The node-wide ingress counters have no `app` label.
         assert_eq!(Reach::of(Some("ingress_requests_total")), Reach::AppNodes);
     }
 
     #[test]
-    fn an_apps_own_metrics_are_asked_of_its_nodes() {
-        let placed = [NodeId::new("b"), NodeId::new("b")];
-        let (asked, missing) = nodes_to_ask(Reach::AppNodes, &placed, &members(&["a", "b"]));
-        assert_eq!(names(asked), ["b"]);
-        assert!(missing.is_empty());
+    fn a_node_that_has_not_said_whether_it_serves_ingress_is_asked() {
+        let mut members = members(&["a", "b", "e", "f"]);
+        members[1].ingress = Some(false);
+        members[2].ingress = Some(false);
+        members[3].ingress = Some(true);
+        let asked = |reach| ask(reach, &members).0;
+        assert_eq!(asked(Reach::AppNodes), ["b"]);
+        assert_eq!(asked(Reach::IngressNodes), ["a", "f"]);
+        assert_eq!(asked(Reach::AppAndIngressNodes), ["a", "b", "f"]);
+        assert_eq!(asked(Reach::EveryNode), ["a", "b", "e", "f"]);
     }
 
+    /// `c` may have served requests before it died, so a total without it
+    /// says so. `d` can't have.
     #[test]
-    fn every_live_member_is_asked_for_ingress_counts() {
-        let (asked, missing) =
-            nodes_to_ask(Reach::EveryNode, &[NodeId::new("b")], &members(&["a", "b"]));
-        assert_eq!(names(asked), ["a", "b"]);
-        assert!(missing.is_empty());
+    fn a_dead_node_without_ingress_is_not_missed() {
+        let live = members(&["a", "b"]);
+        let missing = |reach| ask(reach, &live).1;
+        assert_eq!(missing(Reach::IngressNodes), ["c"]);
+        assert_eq!(missing(Reach::AppAndIngressNodes), ["c"]);
+        assert_eq!(missing(Reach::EveryNode), ["c", "d"]);
     }
 
     #[test]
     fn a_node_that_runs_the_app_and_is_not_live_is_missing_once() {
         let placed = [NodeId::new("gone"), NodeId::new("b"), NodeId::new("gone")];
-        for reach in [Reach::AppNodes, Reach::EveryNode] {
-            let (_, missing) = nodes_to_ask(reach, &placed, &members(&["a", "b"]));
-            assert_eq!(missing, ["gone"]);
-        }
+        let without_ingress = ["gone".to_string()].into();
+        let missing = |reach| {
+            let live = members(&["a", "b"]);
+            nodes_to_ask(reach, &placed, &live, [], &without_ingress).1
+        };
+        assert_eq!(missing(Reach::AppNodes), ["gone"]);
+        assert_eq!(missing(Reach::AppAndIngressNodes), ["gone"]);
+        // Its request counts would be elsewhere.
+        assert!(missing(Reach::IngressNodes).is_empty());
     }
 }
