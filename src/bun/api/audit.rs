@@ -131,11 +131,23 @@ pub(crate) const AUDITED_ROUTES: &[AuditedRoute] = &[
     audited(Post, "/v1/upgrade/abort", "upgrade.aborted", Operation),
     audited(
         Post,
+        "/v1/upgrade/marker/set-aside",
+        "upgrade.marker_set_aside",
+        Operation,
+    ),
+    audited(
+        Post,
         "/v1/upgrade/cluster-rollback",
         "upgrade.cluster_rolled_back",
         Operation,
     ),
     audited(Post, "/v1/os/stage", "os.staged", Operation),
+    audited(
+        Post,
+        "/v1/os/state/set-aside",
+        "os.state_set_aside",
+        Operation,
+    ),
     audited(Post, "/v1/os/boot-logs", "os.boot_logs_set", Operation),
     audited(Post, "/v1/os/settings", "os.settings_set", Operation),
     audited(

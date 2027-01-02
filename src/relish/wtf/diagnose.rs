@@ -527,8 +527,12 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
                 "os-update-state-unreadable",
                 format!("{} can't read its saved OS update state", build.node_id),
                 format!("{file}: {reason}"),
-                "look at the file on the node; it takes no OS update until the file is \
-                 removed and bun restarted there, and `relish os resume` then retries it",
+                format!(
+                    "`relish os set-aside --node {}` moves the file aside (nothing is \
+                     deleted), and the node takes OS updates again; `relish os resume` then \
+                     carries on a rollout that paused there",
+                    build.node_id
+                ),
             )),
             OsUpdateState::Unknown => Some((
                 "os-update-state-unknown",
@@ -538,7 +542,8 @@ fn check_os(inputs: &WtfInputs, report: &mut WtfReport) {
                 ),
                 "its /v1/version answer has an os_update this relish can't decode".to_string(),
                 "use the relish of the cluster's own version (`relish nodes` shows what \
-                 each node runs), then re-run `relish wtf`",
+                 each node runs), then re-run `relish wtf`"
+                    .to_string(),
             )),
             _ => None,
         };
@@ -11386,6 +11391,14 @@ pub(super) mod tests {
                 "/var/lib/reliaburger/os-update.json: no schema number (this Bun reads schema 1)"
                     .to_string()
             ]
+        );
+        // The suggestion is a command that exists on an appliance, where
+        // nobody can reach the file.
+        assert_eq!(
+            unreadable.suggestion,
+            "`relish os set-aside --node home-1` moves the file aside (nothing is deleted), \
+             and the node takes OS updates again; `relish os resume` then carries on a rollout \
+             that paused there"
         );
         let unknown = report
             .warnings

@@ -1303,9 +1303,11 @@ fn render_unreadable_record(unreadable: Option<&serde_json::Value>) -> String {
         return "no upgrade in flight\n".to_string();
     };
     match (unreadable["file"].as_str(), unreadable["reason"].as_str()) {
-        (Some(file), Some(reason)) => {
-            format!("in flight: an upgrade record this node can't read: {file}: {reason}\n")
-        }
+        (Some(file), Some(reason)) => format!(
+            "in flight: an upgrade record this node can't read: {file}: {reason}\n  \
+             it takes no upgrade while that file is there; `relish upgrade set-aside --node \
+             NODE`, with its name, moves it aside\n"
+        ),
         _ => "in flight: unknown: this node reports an upgrade record in a form this relish \
               doesn't know\n"
             .to_string(),
@@ -1706,7 +1708,9 @@ mod tests {
             "running: v0.1.0\n\
              in flight: an upgrade record this node can't read: \
              /var/lib/reliaburger/upgrade/marker.json: schema 2 (this Bun reads schema 1): \
-             unknown variant `Draining`\n"
+             unknown variant `Draining`\n  \
+             it takes no upgrade while that file is there; `relish upgrade set-aside --node \
+             NODE`, with its name, moves it aside\n"
         );
     }
 

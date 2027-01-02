@@ -392,7 +392,7 @@ Four cases, and it's worth walking through each.
 
 *A pointer, and I'm not the previous version.* I'm the new binary and I can't read the record of my own upgrade. I can't verify it, so I can't commit it. The only safe move is to go back, at once, without spending the boot budget: flip the symlink to the pointer's `previous_version` and exec. `count_upgrade_boot` does the same before the config is read.
 
-*A pointer, and I am the previous version.* The revert has already happened, and I'm what it reverted to. There's nothing further back to go. So boot, but don't forget: write the `Reverted` history entry from the pointer's `upgrade_id`, once. That entry is what the leader polls, so the rollout pauses exactly as it does for an ordinary revert. The marker and the pointer stay. While the marker is there, `prepare` refuses a new upgrade with an error naming the file, so the node takes no upgrade until someone has looked.
+*A pointer, and I am the previous version.* The revert has already happened, and I'm what it reverted to. There's nothing further back to go. So boot, but don't forget: write the `Reverted` history entry from the pointer's `upgrade_id`, once. That entry is what the leader polls, so the rollout pauses exactly as it does for an ordinary revert. The marker and the pointer stay. While the marker is there, `prepare` refuses a new upgrade with an error naming the file, so the node takes no upgrade until someone has looked (and then set it aside; "The way out", below).
 
 *No pointer.* The pointer is written before the symlink moves, so no pointer means no swap. Whatever the marker said, the binary that's running is the one that ran before. Boot, leave the marker, refuse new upgrades as above.
 
@@ -438,6 +438,45 @@ Today the marker's floor and the pointer's are both `oldest: 1, current: 1`. Fro
 The tests are in `src/upgrade/manager.rs`, one per case: `startup_recovery_refuses_a_marker_it_cannot_decode_and_leaves_it_in_place` (the new binary goes back), `the_previous_binary_records_a_revert_whose_marker_it_cannot_read`, `an_unreadable_marker_with_no_boot_pointer_boots_and_blocks_the_next_upgrade` and `startup_recovery_refuses_when_neither_marker_nor_pointer_can_be_read`. `a_marker_whose_read_fails_is_not_taken_for_no_upgrade` swaps the undecodable marker for one with mode `000`, `a_marker_with_a_higher_schema_that_decodes_is_read_and_keeps_its_number` covers the floor, and `an_error_from_startup_recovery_always_stops_the_boot` pins `startup_step`. One test runs the real binary: `bun_refuses_to_start_when_an_upgrade_record_cannot_be_read` in `tests/suite/bun_startup_exit.rs` gives `bun` a data directory with both files unreadable and expects a non-zero exit naming them.
 
 What we decided not to do: archive the marker and carry on (the old behaviour, and the bug); run "unverified" with a flag in `/v1/version` (a node that can't read the record can't ever commit, so it would stay unverified for good); and pick a previous version from the store's file names when the pointer is gone too.
+
+#### The way out
+
+"Until someone has looked" hid an assumption, and a review found it. Our first texts told the operator to look at the file on the node, remove it and restart Bun. On which machine? A Reliaburger OS appliance (Chapter 15a) from a published image has no login at all: no SSH, no console shell. A node there with an unreadable marker would refuse every upgrade until it was reinstalled, and the message would be promising a fix that doesn't exist. A text must never do that.
+
+So the move that Bun must never make by itself became something an admin can ask it for. Isn't that the old bug with extra steps? Look at what was wrong with `marker.json.stale-1`. It wasn't the rename. It was that nobody decided: Bun archived the record of a swap it hadn't verified, booted, and told no one. Here a person decides, after reading why the file can't be read, and the decision is in the audit log.
+
+The whole mechanism is one function in `src/schema_floor.rs`, shared with the OS update state:
+
+```rust
+pub fn set_aside(path: &Path, now: std::time::SystemTime) -> std::io::Result<PathBuf> {
+    let moved_to = set_aside_name(path, now);
+    if moved_to.symlink_metadata().is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} is there already", moved_to.display()),
+        ));
+    }
+    std::fs::rename(path, &moved_to)?;
+    // ... fsync the directory ...
+    Ok(moved_to)
+}
+```
+
+The new name is the old one plus `.set-aside-` and the UTC time: `marker.json.set-aside-20270102T101500Z`. A rename doesn't read the bytes, so a file Bun can't even open moves like any other, and on the same filesystem it's atomic: the file is under one name or the other, never half of each. `symlink_metadata` is `lstat`: it asks about the name itself without following a symlink, so "is anything there?" can't be fooled by a dangling link. Why refuse a name that's taken? Because POSIX `rename` replaces its target without a word, and the target would be an earlier file someone set aside. No reader ever opens a `.set-aside-` name, so the file can't come back as a marker by accident.
+
+Around it, `UpgradeManager::set_marker_aside` loads the marker first and matches on all three outcomes. `Ok(None)`: nothing to set aside. `Ok(Some(marker))`: refused, with the upgrade's id, because a marker Bun can read is the record of an upgrade it's handling. Only `Err(InvalidMarker)` moves the file, and the answer carries the reason with both paths. Nothing else is touched. The boot pointer may still be there, naming a marker that's gone, and the next start already treats that as "the upgrade ended" and removes it.
+
+The request comes in as `POST /v1/upgrade/marker/set-aside`. It has no body and no parameters: the caller can't name a path, so the route can move one file and no other. It sits behind `authorize_cluster_admin` like the upgrade routes around it, so a token scoped to a namespace is refused, and the audit layer records it as `upgrade.marker_set_aside`. The handler adds the file, its new name and the reason with `audit::annotate`.
+
+Which node runs it? The marker is on one node's disk, so `relish upgrade set-aside --node worker-3` looks the node up and calls its own API address, the way `relish os boot-logs --node` does. We didn't send it through the node relay (`/v1/nodes/{node}/relay/...`). The relay is a closed list of reads plus exec, on purpose, and adding a write that unblocks upgrades to it would widen the one route that only authenticates.
+
+The command asks before it acts, reusing `must_ask` and `confirm` from `relish volumes delete`: on a terminal it prints a `[y/N]` question saying that nothing is deleted and what is given up; with `-o json` or no terminal there's nobody to ask, so it stops and says to pass `--yes`.
+
+One case stays out of reach. If Bun can read neither the marker nor the pointer, it doesn't start, and an API that isn't running can't move anything. On a machine with a shell the refusal's own text is the fix. On a published appliance the honest answer is a reinstall, and the manual says so. We'd rather write that down than hint at a way out that isn't there.
+
+The tests: `an_unreadable_marker_set_aside_keeps_its_bytes_and_lifts_the_refusal` and `a_readable_marker_and_no_marker_are_not_set_aside` in `src/upgrade/manager.rs`; `a_file_set_aside_keeps_its_bytes_under_a_dated_name_beside_it` and `a_name_that_is_taken_is_never_overwritten` in `src/schema_floor.rs`; and through the real router, `setting_an_unreadable_upgrade_marker_aside_is_audited_with_what_moved` in `src/bun/api/audit_tests.rs`, where a deployer is refused and a second request finds nothing to move. The scoped-admin refusal comes from the table test every cluster-wide route shares.
+
+What we decided not to do: delete the file (it's the only evidence of what went wrong); take a path from the caller (an admin API that renames arbitrary files is a much bigger thing than this); set it aside automatically after some number of refusals (that's the bug again, with a delay); and forward it through the relay.
 
 ### Why pure?
 

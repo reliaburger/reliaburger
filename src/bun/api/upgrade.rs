@@ -116,6 +116,64 @@ pub(super) async fn upgrade_status_handler(
     }
 }
 
+/// Add what a set-aside moved to its audit record: the file, its new
+/// name and why Bun couldn't read it, with the move in the message.
+pub(super) fn note_set_aside(moved: &crate::schema_floor::SetAside) {
+    crate::bun::audit::annotate(crate::bun::audit::AuditNote {
+        app: None,
+        namespace: None,
+        details: [
+            ("file".to_string(), moved.file.clone()),
+            ("moved_to".to_string(), moved.moved_to.clone()),
+            ("reason".to_string(), moved.reason.clone()),
+            (
+                crate::bun::audit::SUMMARY_KEY.to_string(),
+                format!("{} moved to {}", moved.file, moved.moved_to),
+            ),
+        ]
+        .into(),
+    });
+}
+
+/// `POST /v1/upgrade/marker/set-aside`: move this node's upgrade marker
+/// to a new name beside it, if its Bun can't read it (cluster admin;
+/// audited). Answers `{"file", "moved_to", "reason"}`. 409 if the marker
+/// can be read or there is none: nothing is moved. The caller never names
+/// a path; the marker's is the only one this touches.
+pub(super) async fn upgrade_marker_set_aside_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+) -> Response {
+    if let Err(resp) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return resp;
+    }
+    use crate::upgrade::error::UpgradeError;
+    let answer = ask_agent(&state.cmd_tx, |response| {
+        AgentCommand::UpgradeMarkerSetAside { response }
+    })
+    .await;
+    let (status, error) = match answer {
+        Ok(Ok(moved)) => {
+            note_set_aside(&moved);
+            return Json(moved).into_response();
+        }
+        Ok(Err(crate::bun::BunError::Upgrade(
+            refusal @ (UpgradeError::NoMarkerToSetAside { .. }
+            | UpgradeError::MarkerReadable { .. }),
+        ))) => (StatusCode::CONFLICT, refusal.to_string()),
+        // No upgrade manager: this node keeps no marker at all.
+        Ok(Err(unavailable @ crate::bun::BunError::UpgradesUnavailable)) => {
+            (StatusCode::CONFLICT, unavailable.to_string())
+        }
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("cannot set the upgrade marker aside: {error}"),
+        ),
+        Err(_) => return agent_unavailable(),
+    };
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
 /// Revert this node to a previous binary version (admin).
 pub(super) async fn upgrade_rollback_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,

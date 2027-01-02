@@ -1362,11 +1362,65 @@ home-2               2026.41.0    can't read its saved update state: /var/lib/re
 ```
 
 A rollout pauses at such a node, before it drains it, and the node refuses
-an update until you've looked: it can't tell an update that worked from one
-that fell back. Read the file on the node, remove it and restart bun there,
-then `relish os resume`. A node whose state your `relish` or the leader
-can't decode (`reports an update state this relish doesn't know`) is never
-counted as idle or as updated either.
+an update: it can't tell an update that worked from one that fell back. The
+reason in the NOTE column (and in `relish os status`, where the rollout
+paused) says what's wrong with the file. A published image gives you no
+shell to read or remove it with, so bun does the moving for you:
+
+```sh
+relish os set-aside --node home-2
+```
+
+```
+Set aside the saved OS update state that home-2 can't read? Bun moves the file to a new name beside it and deletes nothing; home-2 then takes OS updates again, and if an OS update fell back on this node, only that file recorded it. [y/N] y
+home-2: moved /var/lib/reliaburger/os-update.json
+  to /var/lib/reliaburger/os-update.json.set-aside-20270102T101500Z
+  Bun couldn't read it: no schema number (this Bun reads schema 1)
+Nothing was deleted, and the move is in the audit log. home-2 takes OS updates again. `relish os resume` carries on a rollout that paused there.
+```
+
+The node reports idle again at once, with no restart, and `relish os
+resume` carries on. It needs an admin token that isn't scoped to apps or
+namespaces, and it's audited as `os.state_set_aside`, with both paths and
+the reason. The node moves only that one file, and only if it couldn't read
+it: a state it can read is refused, whatever it says, since that's the
+record of its last update. Nothing reads the file under its new name; it
+stays on the node's data partition for whoever looks into it later, on a lab
+image or from a support request. `--yes` skips the question.
+
+A node whose state your `relish` or the leader can't decode (`reports an
+update state this relish doesn't know`) is never counted as idle or as
+updated either. That one isn't the node's trouble: use the `relish` of the
+cluster's version.
+
+The same goes for a bun upgrade's marker (`upgrade/marker.json`): a node
+whose bun can't read it takes no bun upgrade, and `relish upgrade set-aside
+--node home-2` moves it aside the same way (["Operations"](12_operations.md)
+has the details).
+
+Both commands ask the node's bun, so neither helps when bun doesn't start.
+That happens in one case: a bun upgrade is in flight and bun can read
+neither of its two records, the marker and the boot pointer
+(`/var/lib/reliaburger/bin/.bun.upgrade-pending`). It then refuses to start,
+and says so on every try:
+
+```
+upgrade startup recovery failed: an upgrade is in flight on this node, and neither of its two records can be read: ...
+```
+
+The message tells you to point the `bun` symlink at a version and move both
+files away. On a lab image you can, over SSH. On a published image you
+can't: there's no login, and nothing in this release repairs it from
+outside. What's left is to reinstall the machine. Take the node out of the
+cluster with `relish decommission-node`, network-boot the machine again
+with `relish netboot` and its `--reinstall` (answer `y` when it says the
+disk holds a node's data) and claim it again, as in "Serve them", "Install"
+and "Claim them" above. That erases the node's disk, so its volumes go with it: an app
+with replicas elsewhere, or a standby, carries on, and anything that lived
+only there is lost. Workloads on the node keep running until then, with
+nothing supervising them. It takes both files being unreadable at once,
+which so far has only happened in tests that damage them on purpose. If it
+happens to you, please report the message before you reinstall.
 
 `relish wtf` warns about a node whose update failed, about one that can't
 read its saved update state, and about nodes left on different versions.

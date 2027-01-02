@@ -740,8 +740,13 @@ directions, as the update's own mechanism. A file that is there and that
 bun can't read (a read error, no number or one below the floor, a shape or
 a state name it doesn't know) is never overwritten and never read as
 Idle (#3492): the slot reports `{"state":"unreadable","file":…,"reason":…}`
-and refuses `POST /v1/os/stage` until the file is removed and bun
-restarted. No file is Idle. A reader of `os_update` (the leader, `relish`)
+and refuses `POST /v1/os/stage` while the file is there. No file is Idle.
+`POST /v1/os/state/set-aside` (unscoped admin, audited as
+`os.state_set_aside`; `relish os set-aside --node <node>`) is the way out
+on an appliance, where nobody can reach the file: the node moves it to
+`os-update.json.set-aside-<UTC time>` beside it, answers `{"file",
+"moved_to", "reason"}` and reports Idle at once. It takes no path, moves
+nothing it can read, and is never done by bun itself. A reader of `os_update` (the leader, `relish`)
 takes a value it can't decode for `unknown`, never for Idle. The rollout
 pauses at a pending node in either state before draining it, fails an
 updating node that reports `unreadable` at once, and never counts an

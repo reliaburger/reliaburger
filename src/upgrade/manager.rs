@@ -32,7 +32,7 @@ use super::types::{
     UpgradeOutcome,
 };
 use super::version::BinaryVersion;
-use crate::schema_floor::SchemaFloor;
+use crate::schema_floor::{SchemaFloor, SetAside};
 
 /// How many history entries `status()` returns.
 const STATUS_HISTORY_LIMIT: usize = 20;
@@ -161,6 +161,12 @@ const POINTER_SCHEMA: SchemaFloor = SchemaFloor {
     oldest: 1,
     current: 1,
 };
+
+/// How an unreadable marker's log lines and refusals end: what it costs
+/// the node, and the command that ends it. Bun doesn't know its node's
+/// name here, so the text asks for it.
+const NO_UPGRADE_UNTIL_SET_ASIDE: &str = "this node takes no upgrade while that file is there; \
+     `relish upgrade set-aside --node NODE`, with this node's name, moves it aside";
 
 /// What reading the boot pointer found.
 #[derive(Debug)]
@@ -675,6 +681,25 @@ impl UpgradeManager {
         )
     }
 
+    /// Move the marker aside, at an admin's explicit request, if this Bun
+    /// can't read it: `POST /v1/upgrade/marker/set-aside`. The marker goes
+    /// to a new name beside it, with its bytes as they were, and this node
+    /// takes upgrades again. Nothing else is touched: a boot pointer left
+    /// behind names a marker that is gone, and the next start removes it.
+    ///
+    /// A marker this Bun can read is refused
+    /// ([`UpgradeError::MarkerReadable`]), and so is a node with none
+    /// ([`UpgradeError::NoMarkerToSetAside`]). Bun never calls this by
+    /// itself (#3491).
+    pub async fn set_marker_aside(&self) -> Result<SetAside, UpgradeError> {
+        let path = self.marker_path.clone();
+        tokio::task::spawn_blocking(move || {
+            set_unreadable_marker_aside(&path, std::time::SystemTime::now())
+        })
+        .await
+        .map_err(|error| UpgradeError::Io(std::io::Error::other(error)))?
+    }
+
     /// The in-flight marker, read on a blocking thread: it is a file in the
     /// data directory, and `prepare` runs on the async runtime (#1860).
     async fn load_marker(&self) -> Result<Option<UpgradeMarker>, UpgradeError> {
@@ -700,7 +725,16 @@ impl UpgradeManager {
         pre_upgrade_instances: Vec<InstanceInventory>,
         membership_at_start: MembershipAtStart,
     ) -> Result<Option<PreparedUpgrade>, UpgradeError> {
-        if let Some(existing) = self.load_marker().await? {
+        let in_flight = self.load_marker().await.map_err(|error| match error {
+            // The refusal is what the rollout pauses on, so it says the
+            // way out: on an appliance nobody can reach the file.
+            UpgradeError::InvalidMarker { path, reason } => UpgradeError::InvalidMarker {
+                path,
+                reason: format!("{reason}; {NO_UPGRADE_UNTIL_SET_ASIDE}"),
+            },
+            other => other,
+        })?;
+        if let Some(existing) = in_flight {
             if existing.upgrade_id == directive.upgrade_id {
                 return Ok(None);
             }
@@ -1117,7 +1151,7 @@ impl UpgradeManager {
                 crate::diag!(
                     "bun: warning: {unreadable}; no boot pointer is beside {}, so no swap \
                      happened and {} is the version that ran before; the marker is left as \
-                     it is, and this node takes no upgrade until it is removed",
+                     it is, and {NO_UPGRADE_UNTIL_SET_ASIDE}",
                     self.store.symlink_path().display(),
                     self.running_version
                 );
@@ -1153,7 +1187,7 @@ impl UpgradeManager {
                 .is_ok();
         crate::diag!(
             "bun: warning: upgrade {} to {} failed: {} is running again{}; {unreadable}; \
-             the marker is left as it is, and this node takes no upgrade until it is removed",
+             the marker is left as it is, and {NO_UPGRADE_UNTIL_SET_ASIDE}",
             pointer.upgrade_id,
             pointer.target_version,
             pointer.previous_version,
@@ -1564,6 +1598,40 @@ fn adoption_source(adopt_from: Option<&Path>) -> std::io::Result<PathBuf> {
         Some(path) => std::fs::canonicalize(path),
         None => std::fs::canonicalize(std::env::current_exe()?),
     }
+}
+
+/// [`UpgradeManager::set_marker_aside`], on the calling thread.
+fn set_unreadable_marker_aside(
+    path: &Path,
+    now: std::time::SystemTime,
+) -> Result<SetAside, UpgradeError> {
+    let reason = match UpgradeMarker::load(path) {
+        Ok(None) => {
+            return Err(UpgradeError::NoMarkerToSetAside {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(Some(marker)) => {
+            return Err(UpgradeError::MarkerReadable {
+                path: path.to_path_buf(),
+                upgrade_id: marker.upgrade_id,
+            });
+        }
+        Err(UpgradeError::InvalidMarker { reason, .. }) => reason,
+        Err(other) => return Err(other),
+    };
+    let moved_to = crate::schema_floor::set_aside(path, now)?;
+    crate::diag!(
+        "bun: an admin set the upgrade marker aside: {} is now {} (it couldn't be read: \
+         {reason}); this node takes upgrades again",
+        path.display(),
+        moved_to.display()
+    );
+    Ok(SetAside {
+        file: path.display().to_string(),
+        moved_to: moved_to.display().to_string(),
+        reason,
+    })
 }
 
 /// The last [`STATUS_HISTORY_LIMIT`] entries of the history file at `path`,
@@ -4114,6 +4182,113 @@ mod tests {
              bun symlink at the version you want to run, move both files somewhere safe, and \
              start Bun again"
         );
+    }
+
+    // -- Setting an unreadable marker aside, on request (#3491) -------------
+
+    /// The way out that needs no shell on the node. The previous binary
+    /// runs, can't read the marker and refuses every upgrade by name. An
+    /// admin's set-aside moves the marker to a dated name beside it, with
+    /// its bytes as they were, and the next upgrade is prepared.
+    #[tokio::test]
+    async fn an_unreadable_marker_set_aside_keeps_its_bytes_and_lifts_the_refusal() {
+        let fixture = fixture();
+        swap_without_exec(&fixture).await;
+        let marker_path = fixture.manager.marker_path.clone();
+        let bytes = write_marker_from_a_later_release(&fixture);
+        fixture.manager.store().activate(&v("0.1.0")).unwrap();
+        fixture
+            .manager
+            .startup_action(&EarlyBoot::Uncounted)
+            .unwrap();
+        // The same binary again, under a new id, as a resumed run sends.
+        let next = directive_for(&fixture, b"new binary", "up-next");
+        let refused = fixture
+            .manager
+            .prepare(&next, inventory(), MembershipAtStart::HadPeers)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().ends_with(
+                "; this node takes no upgrade while that file is there; `relish upgrade \
+                 set-aside --node NODE`, with this node's name, moves it aside"
+            ),
+            "{refused}"
+        );
+
+        let moved = fixture.manager.set_marker_aside().await.unwrap();
+
+        assert_eq!(moved.file, marker_path.display().to_string());
+        let moved_to = PathBuf::from(&moved.moved_to);
+        assert_eq!(moved_to.parent(), marker_path.parent());
+        let name = moved_to.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("marker.json.set-aside-2"), "{name}");
+        assert!(
+            moved
+                .reason
+                .starts_with("schema 2 (this Bun reads schema 1): unknown variant `Draining`"),
+            "{}",
+            moved.reason
+        );
+        assert_eq!(std::fs::read(&moved_to).unwrap(), bytes);
+        assert!(!marker_path.exists());
+        assert!(!fixture.manager.upgrade_in_flight());
+        let status = fixture.manager.status().await.unwrap();
+        assert_eq!(
+            (status.in_flight, status.in_flight_unreadable),
+            (None, None)
+        );
+        // No reader picks the file up again under its new name.
+        assert_eq!(
+            fixture
+                .manager
+                .startup_action(&EarlyBoot::Uncounted)
+                .unwrap(),
+            StartupAction::Continue { verify: None }
+        );
+        let prepared = fixture
+            .manager
+            .prepare(&next, inventory(), MembershipAtStart::HadPeers)
+            .await
+            .unwrap();
+        assert!(prepared.is_some(), "the node still refuses an upgrade");
+        assert_eq!(std::fs::read(&moved_to).unwrap(), bytes);
+    }
+
+    /// Only a marker Bun can't read is set aside. One it can read is the
+    /// record of an upgrade being handled, and no marker is nothing to
+    /// move: both are refused by name, and nothing changes on disk.
+    #[tokio::test]
+    async fn a_readable_marker_and_no_marker_are_not_set_aside() {
+        let fixture = fixture();
+        let marker_path = fixture.manager.marker_path.clone();
+        let none = fixture.manager.set_marker_aside().await.unwrap_err();
+        assert_eq!(
+            none.to_string(),
+            format!(
+                "there is no upgrade marker at {}, so there is nothing to set aside",
+                marker_path.display()
+            )
+        );
+
+        swap_without_exec(&fixture).await;
+        let bytes = std::fs::read(&marker_path).unwrap();
+        let readable = fixture.manager.set_marker_aside().await.unwrap_err();
+        assert_eq!(
+            readable.to_string(),
+            format!(
+                "the upgrade marker {} can be read (upgrade up-early is in flight), so it \
+                 stays where it is: only a marker Bun can't read is set aside",
+                marker_path.display()
+            )
+        );
+        assert_eq!(std::fs::read(&marker_path).unwrap(), bytes);
+        let beside: Vec<String> = std::fs::read_dir(marker_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("set-aside"))
+            .collect();
+        assert!(beside.is_empty(), "{beside:?}");
     }
 
     /// A fixture whose upgrade crash-looped and was pointed back at 0.1.0:

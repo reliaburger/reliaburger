@@ -27,7 +27,7 @@ use super::rollout::{OsDirective, OsUpdateState};
 use super::{
     OsError, SumsEntry, check_asset, format_refusal, formats_file, image_formats, signed_sums,
 };
-use crate::schema_floor::SchemaFloor;
+use crate::schema_floor::{SchemaFloor, SetAside};
 use crate::upgrade::signing::{PublicKey, sha256_hex};
 
 /// Where the appliance's sysupdate definitions live: only an appliance has
@@ -357,6 +357,51 @@ pub fn after_boot(saved: OsUpdateState, running: Option<&str>, count: BootCount)
     }
 }
 
+/// Why [`OsSlot::set_unreadable_state_aside`] moved nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetAsideError {
+    /// The slot read its saved state when Bun started, or there was none.
+    #[error(
+        "this node's saved OS update state can be read (it is {state}), so there is nothing \
+         to set aside"
+    )]
+    Readable { state: &'static str },
+    /// The read failed when Bun started, and works now. The file is the
+    /// record of the last update, so it stays.
+    #[error(
+        "the saved OS update state {file} can be read now, so it stays where it is; Bun \
+         judges it when it next starts (on an appliance, when the node reboots)"
+    )]
+    ReadableNow { file: String },
+    /// The file has gone since Bun started. No file is idle.
+    #[error(
+        "there is no saved OS update state at {file} any more, so there is nothing to set \
+         aside; this node reports idle again"
+    )]
+    Gone { file: String },
+    /// The move itself failed. The file is where it was.
+    #[error("cannot move {file} aside: {error}")]
+    Move { file: String, error: String },
+}
+
+/// A state's name, as `os-update.json` and `/v1/version` spell it.
+fn state_name(state: &OsUpdateState) -> &'static str {
+    match state {
+        OsUpdateState::Idle => "idle",
+        OsUpdateState::Staging { .. } => "staging",
+        OsUpdateState::Rebooting { .. } => "rebooting",
+        OsUpdateState::Failed { .. } => "failed",
+        OsUpdateState::Unreadable { .. } => "unreadable",
+        OsUpdateState::Unknown => "unknown",
+    }
+}
+
+/// How the slot's log line and its refusal of an update end, for a saved
+/// state it can't read: the command that ends it. Bun doesn't know its
+/// node's name here, so the text asks for it.
+const SET_ASIDE_HINT: &str =
+    "`relish os set-aside --node NODE`, with this node's name, moves the file aside";
+
 /// What [`OsSlot::begin`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Begun {
@@ -505,7 +550,8 @@ impl OsSlot {
                 let file = paths.state_file.display().to_string();
                 crate::diag!(
                     "bun: os update: cannot read the saved state {file}: {reason}; it is \
-                     left as it is, and this node takes no OS update until it is removed"
+                     left as it is, and this node takes no OS update while it is there; \
+                     {SET_ASIDE_HINT}"
                 );
                 return Arc::new(Self {
                     paths,
@@ -605,7 +651,7 @@ impl OsSlot {
             OsUpdateState::Unreadable { file, reason } => {
                 return Err(format!(
                     "this node can't read its saved OS update state ({file}: {reason}), so \
-                     it takes no update; look at the file, remove it and restart bun"
+                     it takes no update; {SET_ASIDE_HINT}"
                 ));
             }
             // Only a reader of another node's answer holds this.
@@ -625,6 +671,68 @@ impl OsSlot {
         let directive = directive.clone();
         tokio::spawn(async move { slot.update(directive).await });
         Ok(Begun::Started)
+    }
+
+    /// Move the saved state aside, at an admin's explicit request, if this
+    /// Bun couldn't read it: `POST /v1/os/state/set-aside`. The file goes
+    /// to a new name beside it with its bytes as they were, the slot
+    /// reports idle (no file is idle), and the node takes updates again,
+    /// with no restart. Bun never calls this by itself (#3492).
+    ///
+    /// It is refused when there is nothing unreadable: the state was read
+    /// at start-up, or the file reads now, or it has gone.
+    pub async fn set_unreadable_state_aside(&self) -> Result<SetAside, SetAsideError> {
+        // Held across the move, so no update begins between the check
+        // and the rename.
+        let mut state = self.state.lock().await;
+        let OsUpdateState::Unreadable { file, .. } = &*state else {
+            return Err(SetAsideError::Readable {
+                state: state_name(&state),
+            });
+        };
+        let file = file.clone();
+        let path = self.paths.state_file.clone();
+        let named = file.clone();
+        let moved = tokio::task::spawn_blocking(move || {
+            let reason = match load(&path) {
+                Ok(Some(_)) => return Err(SetAsideError::ReadableNow { file: named }),
+                Ok(None) => return Err(SetAsideError::Gone { file: named }),
+                Err(reason) => reason,
+            };
+            match crate::schema_floor::set_aside(&path, std::time::SystemTime::now()) {
+                Ok(moved_to) => Ok(SetAside {
+                    file: named,
+                    moved_to: moved_to.display().to_string(),
+                    reason,
+                }),
+                Err(error) => Err(SetAsideError::Move {
+                    file: named,
+                    error: error.to_string(),
+                }),
+            }
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(SetAsideError::Move {
+                file,
+                error: error.to_string(),
+            })
+        });
+        match &moved {
+            Ok(moved) => {
+                crate::diag!(
+                    "bun: os update: an admin set the saved state aside: {} is now {} (it \
+                     couldn't be read: {}); this node takes OS updates again",
+                    moved.file,
+                    moved.moved_to,
+                    moved.reason
+                );
+                *state = OsUpdateState::Idle;
+            }
+            Err(SetAsideError::Gone { .. }) => *state = OsUpdateState::Idle,
+            Err(_) => {}
+        }
+        moved
     }
 
     async fn update(&self, directive: OsDirective) {
@@ -1606,7 +1714,10 @@ mod tests {
             refused.starts_with(&format!(
                 "this node can't read its saved OS update state ({}: no schema number",
                 state_file.display()
-            )) && refused.ends_with("look at the file, remove it and restart bun"),
+            )) && refused.ends_with(
+                "so it takes no update; `relish os set-aside --node NODE`, with this node's \
+                 name, moves the file aside"
+            ),
             "{refused}"
         );
         assert_eq!(std::fs::read(&state_file).unwrap(), bytes);
@@ -1675,6 +1786,142 @@ mod tests {
             String::from_utf8_lossy(&rebooting),
             "starting the slot rewrote a state file it couldn't read"
         );
+    }
+
+    // -- Setting an unreadable state aside, on request (#3492) ------------
+
+    /// The way out that needs no shell on the node: an admin's set-aside
+    /// moves the file to a dated name beside it with its bytes as they
+    /// were, and the slot is idle and stages an update, with no restart.
+    #[tokio::test]
+    async fn an_unreadable_state_set_aside_keeps_its_bytes_and_the_slot_takes_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = br#"{"schema":2,"state":"verifying","target":"2026.42.0"}"#;
+        std::fs::write(dir.path().join("os-update.json"), bytes).unwrap();
+        let paths = recording_paths(dir.path());
+        let state_file = paths.state_file.clone();
+        let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
+        let update = directive(
+            "2026.42.0",
+            "http://127.0.0.1:1/os-channel/os-channel.json".into(),
+        );
+        assert!(slot.begin(&update).await.is_err());
+
+        let moved = slot.set_unreadable_state_aside().await.unwrap();
+
+        assert_eq!(moved.file, state_file.display().to_string());
+        let moved_to = PathBuf::from(&moved.moved_to);
+        assert_eq!(moved_to.parent(), state_file.parent());
+        let name = moved_to.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("os-update.json.set-aside-2"), "{name}");
+        assert_eq!(
+            moved.reason,
+            "schema 2 (this Bun reads schema 1): unknown state \"verifying\""
+        );
+        assert_eq!(std::fs::read(&moved_to).unwrap(), bytes);
+        assert!(!state_file.exists(), "no file is idle");
+        assert_eq!(slot.state().await, OsUpdateState::Idle);
+
+        assert_eq!(slot.begin(&update).await.unwrap(), Begun::Started);
+        // What it saves from here is its own, and the file set aside is
+        // never read or written again.
+        let saved: OsUpdateState =
+            serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+        assert!(
+            matches!(
+                saved,
+                OsUpdateState::Staging { .. } | OsUpdateState::Failed { .. }
+            ),
+            "{saved:?}"
+        );
+        assert_eq!(std::fs::read(&moved_to).unwrap(), bytes);
+        // A slot started afterwards reads the new file, not the old one.
+        settled(&slot, &dir.path().join("commands.log")).await;
+        let again = OsSlot::new(
+            recording_paths(dir.path()),
+            "x86_64",
+            Vec::new(),
+            Some("2026.41.0".into()),
+        );
+        assert!(
+            !matches!(again.state().await, OsUpdateState::Unreadable { .. }),
+            "{:?}",
+            again.state().await
+        );
+    }
+
+    /// A state the slot read is the record of the last update: it is never
+    /// set aside, whatever it says, and neither is "no file".
+    #[tokio::test]
+    async fn a_readable_state_is_not_set_aside() {
+        let failed = OsUpdateState::Failed {
+            target: "2026.42.0".into(),
+            reason: "booted 2026.41.0 instead".into(),
+        };
+        for (saved, name) in [(None, "idle"), (Some(failed), "failed")] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_file = dir.path().join("os-update.json");
+            if let Some(saved) = &saved {
+                std::fs::write(&state_file, encode(saved).unwrap()).unwrap();
+            }
+            let paths = SlotPaths {
+                state_file: state_file.clone(),
+                boot_count: dir.path().join("LoaderBootCountPath"),
+                ..SlotPaths::default()
+            };
+            let slot = OsSlot::new(paths, "x86_64", Vec::new(), Some("2026.41.0".into()));
+            let before = std::fs::read(&state_file).unwrap();
+
+            let refused = slot.set_unreadable_state_aside().await.unwrap_err();
+
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "this node's saved OS update state can be read (it is {name}), so there is \
+                     nothing to set aside"
+                )
+            );
+            assert_eq!(std::fs::read(&state_file).unwrap(), before);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    /// The read failed when Bun started and works now (a passing I/O
+    /// error): the file is sound, so it stays, and the refusal says when
+    /// it is judged. A file that has gone is idle again, as no file is.
+    #[tokio::test]
+    async fn a_state_that_reads_now_stays_and_one_that_has_gone_is_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, state_file, _) = slot_over_a_state_it_cannot_decode(dir.path());
+        let rebooting = encode(&OsUpdateState::Rebooting {
+            target: "2026.42.0".into(),
+        })
+        .unwrap();
+        std::fs::write(&state_file, &rebooting).unwrap();
+        let refused = slot.set_unreadable_state_aside().await.unwrap_err();
+        assert_eq!(
+            refused,
+            SetAsideError::ReadableNow {
+                file: state_file.display().to_string()
+            }
+        );
+        assert_eq!(std::fs::read(&state_file).unwrap(), rebooting);
+        assert!(matches!(
+            slot.state().await,
+            OsUpdateState::Unreadable { .. }
+        ));
+
+        std::fs::remove_file(&state_file).unwrap();
+        let gone = slot.set_unreadable_state_aside().await.unwrap_err();
+        assert_eq!(
+            gone.to_string(),
+            format!(
+                "there is no saved OS update state at {} any more, so there is nothing to set \
+                 aside; this node reports idle again",
+                state_file.display()
+            )
+        );
+        assert_eq!(slot.state().await, OsUpdateState::Idle);
     }
 
     /// Once `boot-complete.target` is reached, the trial is over in this

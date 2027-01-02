@@ -173,7 +173,7 @@ use nodes::{
 use os::{
     os_boot_logs_handler, os_boot_logs_set_handler, os_rollout_abort_handler, os_rollout_handler,
     os_rollout_resume_handler, os_rollout_start_handler, os_settings_handler,
-    os_settings_set_handler, os_stage_handler,
+    os_settings_set_handler, os_stage_handler, os_state_set_aside_handler,
 };
 use policies::{policies_handler, policy_audit_handler, policy_delete_handler};
 use port_forward::{port_forward_target_handler, ws_port_forward_handler};
@@ -216,8 +216,8 @@ use ui_proposals::{
 };
 use upgrade::{
     upgrade_abort_handler, upgrade_apply_handler, upgrade_cluster_handler,
-    upgrade_cluster_rollback_handler, upgrade_resume_handler, upgrade_rollback_handler,
-    upgrade_start_handler, upgrade_status_handler,
+    upgrade_cluster_rollback_handler, upgrade_marker_set_aside_handler, upgrade_resume_handler,
+    upgrade_rollback_handler, upgrade_start_handler, upgrade_status_handler,
 };
 use volumes::{volume_delete_handler, volumes_handler};
 
@@ -1002,10 +1002,15 @@ pub fn router_with_upgrade(
         .route("/v1/upgrade/resume", post(upgrade_resume_handler))
         .route("/v1/upgrade/abort", post(upgrade_abort_handler))
         .route(
+            "/v1/upgrade/marker/set-aside",
+            post(upgrade_marker_set_aside_handler),
+        )
+        .route(
             "/v1/upgrade/cluster-rollback",
             post(upgrade_cluster_rollback_handler),
         )
         .route("/v1/os/stage", post(os_stage_handler))
+        .route("/v1/os/state/set-aside", post(os_state_set_aside_handler))
         .route(
             "/v1/os/boot-logs",
             get(os_boot_logs_handler).post(os_boot_logs_set_handler),

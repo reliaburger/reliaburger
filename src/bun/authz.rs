@@ -284,10 +284,15 @@ pub const ROUTE_MATRIX: &[Route] = &[
     route(Get, "/v1/upgrade/cluster", AnyToken),
     gated(Post, "/v1/upgrade/resume", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/upgrade/abort", Admin, Cluster(ADMIN)),
+    // Setting a record a node can't read aside (#3491, #3492) lifts that
+    // node's refusal of every upgrade or OS update: the whole cluster's
+    // admin decides it, never a tenant's.
+    gated(Post, "/v1/upgrade/marker/set-aside", Admin, Cluster(ADMIN)),
     gated(Post, "/v1/upgrade/cluster-rollback", Admin, Cluster(ADMIN)),
     // Appliance OS updates: the leader stages on each node as the system
     // principal; operators start and steer the rollout.
     gated(Post, "/v1/os/stage", Admin, Cluster(ADMIN)),
+    gated(Post, "/v1/os/state/set-aside", Admin, Cluster(ADMIN)),
     // Boot logs (#2149): where a node sends them is no secret; changing it
     // sends the node's whole kernel log somewhere, so it acts on the cluster.
     route(Get, "/v1/os/boot-logs", AnyToken),
@@ -1350,9 +1355,11 @@ mod tests {
             "upgrade_start_handler",
             "upgrade_resume_handler",
             "upgrade_abort_handler",
+            "upgrade_marker_set_aside_handler",
             "upgrade_cluster_rollback_handler",
             "cluster_elect_handler",
             "os_stage_handler",
+            "os_state_set_aside_handler",
             "os_rollout_start_handler",
             "os_rollout_resume_handler",
             "os_rollout_abort_handler",

@@ -6272,8 +6272,10 @@ async fn a_scoped_token_reads_only_its_own_namespaces_events() {
 }
 
 /// Every route that upgrades, rolls back or re-elects the cluster.
-const CLUSTER_ADMIN_ROUTES: [&str; 13] = [
+const CLUSTER_ADMIN_ROUTES: [&str; 15] = [
     "/v1/os/stage",
+    "/v1/os/state/set-aside",
+    "/v1/upgrade/marker/set-aside",
     "/v1/os/boot-logs",
     "/v1/os/settings",
     "/v1/os/rollout/start",

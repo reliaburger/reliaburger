@@ -21,7 +21,10 @@
 //! was; if it can't, it raises the floor's `oldest`, and older files are
 //! refused by number.
 
+use std::path::{Path, PathBuf};
+
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// The schema numbers a reader accepts for one file: its own (`current`,
 /// which it also writes) back to the `oldest` it still reads.
@@ -65,6 +68,59 @@ impl SchemaFloor {
         serde_json::from_slice(bytes)
             .map_err(|e| format!("schema {found} (this Bun reads {self}): {e}"))
     }
+}
+
+/// What setting a file aside did: the answer of `POST
+/// /v1/upgrade/marker/set-aside` and `POST /v1/os/state/set-aside`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAside {
+    /// The file this Bun couldn't read, under the name it had.
+    pub file: String,
+    /// Where it is now: the same directory, under a new name.
+    pub moved_to: String,
+    /// Why this Bun couldn't read it.
+    pub reason: String,
+}
+
+/// The name [`set_aside`] gives `path` at `now`: the same name with
+/// `.set-aside-<UTC time>` after it, as in
+/// `marker.json.set-aside-20270102T101500Z`.
+fn set_aside_name(path: &Path, now: std::time::SystemTime) -> PathBuf {
+    let stamp = jiff::Timestamp::try_from(now)
+        .map(|at| at.strftime("%Y%m%dT%H%M%SZ").to_string())
+        .unwrap_or_else(|_| "unknown-time".to_string());
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".set-aside-{stamp}"));
+    path.with_file_name(name)
+}
+
+/// Move `path`, a file this Bun can't read, to a new name beside it, and
+/// answer that name. The bytes aren't read, rewritten or deleted.
+///
+/// Only an admin's explicit request gets here (`relish upgrade set-aside`,
+/// `relish os set-aside`). Bun never does this by itself: moving a record
+/// it can't read aside and carrying on is what #3491 and #3492 were. No
+/// reader opens the new name, so the file stays out of the way until a
+/// person moves it back. A name that is taken (a second request within the
+/// same second) is refused, never overwritten. Blocking: run it off the
+/// runtime.
+pub fn set_aside(path: &Path, now: std::time::SystemTime) -> std::io::Result<PathBuf> {
+    let moved_to = set_aside_name(path, now);
+    if moved_to.symlink_metadata().is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} is there already", moved_to.display()),
+        ));
+    }
+    std::fs::rename(path, &moved_to)?;
+    // The rename is the whole change: make it durable like one. A sync
+    // that fails leaves the move done, so it isn't an error.
+    if let Some(directory) = path.parent()
+        && let Ok(directory) = std::fs::File::open(directory)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(moved_to)
 }
 
 #[cfg(test)]
@@ -136,5 +192,43 @@ mod tests {
                 .unwrap_err()
                 .starts_with("not JSON: ")
         );
+    }
+
+    /// 2 January 2027, 10:15:00 UTC.
+    fn at() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_884_900)
+    }
+
+    #[test]
+    fn a_file_set_aside_keeps_its_bytes_under_a_dated_name_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker.json");
+        std::fs::write(&path, b"\0not ours to judge").unwrap();
+
+        let moved_to = set_aside(&path, at()).unwrap();
+
+        assert_eq!(
+            moved_to,
+            dir.path().join("marker.json.set-aside-20270102T101500Z")
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&moved_to).unwrap(), b"\0not ours to judge");
+    }
+
+    /// A second move to a name that is taken would overwrite the first
+    /// file set aside: it is refused, and both files stay.
+    #[test]
+    fn a_name_that_is_taken_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("os-update.json");
+        std::fs::write(&path, b"first").unwrap();
+        let first = set_aside(&path, at()).unwrap();
+        std::fs::write(&path, b"second").unwrap();
+
+        let error = set_aside(&path, at()).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
     }
 }

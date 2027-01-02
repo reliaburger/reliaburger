@@ -660,6 +660,7 @@ See [getting started](00_getting-started.md) and [cluster basics](02_cluster-bas
   - `relish os resume`: Carry on with a paused rollout, retrying the node that stopped it
   - `relish os abort`: Stop the rollout; nodes keep the version they're on
   - `relish os boot-logs`: Where each appliance sends its kernel and boot logs over UDP, or change it: with --to, to that machine from now on, where `relish machines logs` or `relish netboot --stream-logs` shows them; with --off, nowhere. The lines cross the LAN in cleartext. Each node keeps the setting on its ESP, so it holds across reboots and OS updates
+  - `relish os set-aside --node <NODE>`: Move a saved OS update state a node can't read to a new name beside it, so the node takes OS updates again. Nothing is deleted; the node refuses if it can read its state. Admin only; audited *(0.4.3, not in 0.4.2)*
 - `relish join --node-id <NODE_ID> <ADDR>`: Join an existing cluster
 - `relish join-token`: Manage short-lived node-enrolment tokens
   - `relish join-token create --node-id <NODE_ID>`: Create a single-use token for enrolling one node
@@ -905,6 +906,7 @@ See [operations](12_operations.md).
   - `relish upgrade rollback [VERSION]`: Roll back to a previous version (cluster: version required)
   - `relish upgrade resume`: Resume a paused upgrade
   - `relish upgrade abort`: End a paused upgrade in which no node has moved. When some nodes already swapped, use `rollback <version>` instead
+  - `relish upgrade set-aside --node <NODE>`: Move an upgrade marker a node can't read to a new name beside it, so the node takes upgrades again. Nothing is deleted; the node refuses if it can read its marker. Admin only; audited *(0.4.3, not in 0.4.2)*
 - `relish verify`: Check the cluster runs exactly the published release: each node's bun and this relish, by SHA-256 and release signature
 - `relish gitops`: Show or change the cluster's GitOps configuration
   - `relish gitops status`: Show the cluster's GitOps configuration, sync status and what GitOps owns. Credentials are never shown

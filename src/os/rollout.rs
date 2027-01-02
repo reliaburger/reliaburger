@@ -369,15 +369,15 @@ pub enum OsUpdateState {
 }
 
 impl OsUpdateState {
-    /// Why a node in this state can't be counted as idle or as updated,
+    /// Why `node` in this state can't be counted as idle or as updated,
     /// in words that follow the node's name; `None` for the states a
     /// rollout knows how to read.
-    pub fn needs_attention(&self) -> Option<String> {
+    pub fn needs_attention(&self, node: &str) -> Option<String> {
         match self {
             OsUpdateState::Unreadable { file, reason } => Some(format!(
                 "can't read its saved OS update state ({file}: {reason}), so it can't tell \
-                 an update from a fallback; look at the file on the node, remove it and \
-                 restart bun there, then relish os resume"
+                 an update from a fallback; `relish os set-aside --node {node}` moves the \
+                 file aside, then `relish os resume`"
             )),
             OsUpdateState::Unknown => Some(
                 "reports an OS update state this version doesn't know, so it isn't counted \
@@ -497,7 +497,7 @@ pub async fn step<C: OsControl>(
             } else if let Some(reason) = control
                 .probe(&node.address)
                 .await
-                .and_then(|probe| probe.update.needs_attention())
+                .and_then(|probe| probe.update.needs_attention(&node.node_id))
             {
                 // Asked before the drain: a node that can't say where its
                 // last update stands isn't drained for one it would refuse.
@@ -798,7 +798,7 @@ async fn watch<C: OsControl>(
     // has looked: it fails now, whatever version it runs (#3492).
     if matches!(&probe.update, OsUpdateState::Unreadable { .. }) {
         return Watched {
-            failure: probe.update.needs_attention(),
+            failure: probe.update.needs_attention(&node.node_id),
             rebooting: None,
         };
     }
@@ -2310,15 +2310,21 @@ mod tests {
         ] {
             let probe = probe_from_version(&version(answer.clone()), true);
             assert_eq!(probe.update, OsUpdateState::Unknown, "{answer}");
-            assert!(probe.update.needs_attention().is_some());
+            assert!(probe.update.needs_attention("w1").is_some());
         }
         let read = probe_from_version(&version(serde_json::to_value(unreadable()).unwrap()), true);
         assert_eq!(read.update, unreadable());
-        assert!(read.update.needs_attention().is_some());
+        assert_eq!(
+            read.update.needs_attention("w1").unwrap(),
+            "can't read its saved OS update state (/var/lib/reliaburger/os-update.json: schema \
+             2 (this Bun reads schema 1): unknown state \"verifying\"), so it can't tell an \
+             update from a fallback; `relish os set-aside --node w1` moves the file aside, then \
+             `relish os resume`"
+        );
         // A node that isn't an appliance says nothing, and that is idle.
         let plain = probe_from_version(&serde_json::json!({"version": "v0.4.3"}), true);
         assert_eq!(plain.update, OsUpdateState::Idle);
-        assert_eq!(OsUpdateState::Idle.needs_attention(), None);
+        assert_eq!(OsUpdateState::Idle.needs_attention("w1"), None);
     }
 
     /// `relish` reads the same field into its own type. A state it can't

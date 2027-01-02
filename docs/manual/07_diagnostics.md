@@ -766,7 +766,7 @@ means, the numbers that decide it and the line of code that does (see
 | `node-dead` | critical | Gossip marks a node dead or suspect |
 | `version-skew` | warning | Nodes run different `bun` builds |
 | `os-update-failed` | warning | An appliance couldn't update its OS; the rollout stopped there |
-| `os-update-state-unreadable` | warning | An appliance can't read its saved OS update state; it takes no update until the file is removed |
+| `os-update-state-unreadable` | warning | An appliance can't read its saved OS update state; it takes no update until `relish os set-aside --node <node>` moves the file aside |
 | `os-update-state-unknown` | warning | An appliance reports an OS update state this `relish` can't decode |
 | `os-skew` | warning | Appliances run different OS versions |
 | `council-recovery-split` | critical | Two recoveries claimed one epoch; both councils fenced themselves |

@@ -77,6 +77,7 @@ pub mod readiness;
 pub mod recover_guard;
 pub mod rehearse;
 pub mod released_cli;
+pub mod set_aside;
 pub mod setup;
 pub mod source;
 pub mod source_bundle;

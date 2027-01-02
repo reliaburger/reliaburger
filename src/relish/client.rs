@@ -4257,6 +4257,20 @@ impl BunClient {
         .await
     }
 
+    /// Ask this node to move a saved OS update state it can't read aside
+    /// (cluster admin). Answers `{"file", "moved_to", "reason"}`.
+    pub async fn os_state_set_aside(&self) -> Result<serde_json::Value, RelishError> {
+        self.post_json("/v1/os/state/set-aside", String::new())
+            .await
+    }
+
+    /// Ask this node to move an upgrade marker it can't read aside
+    /// (cluster admin). Answers `{"file", "moved_to", "reason"}`.
+    pub async fn upgrade_marker_set_aside(&self) -> Result<serde_json::Value, RelishError> {
+        self.post_json("/v1/upgrade/marker/set-aside", String::new())
+            .await
+    }
+
     /// The cluster's `[appliance]` settings (#2151).
     pub async fn os_settings(
         &self,

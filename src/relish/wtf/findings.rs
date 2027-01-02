@@ -185,7 +185,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "os-update-state-unreadable",
         severities: WARNING,
-        meaning: "an appliance can't read its saved OS update state (`os-update.json`), so it can't tell an update that worked from a fallback; it leaves the file as it is and takes no OS update until the file is removed",
+        meaning: "an appliance can't read its saved OS update state (`os-update.json`), so it can't tell an update that worked from a fallback; it leaves the file as it is and takes no OS update until `relish os set-aside` moves the file aside",
         thresholds: &[],
     },
     FindingKind {

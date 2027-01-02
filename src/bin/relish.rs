@@ -1782,6 +1782,17 @@ enum UpgradeAction {
     /// End a paused upgrade in which no node has moved. When some nodes
     /// already swapped, use `rollback <version>` instead.
     Abort,
+    /// Move an upgrade marker a node can't read to a new name beside it,
+    /// so the node takes upgrades again. Nothing is deleted; the node
+    /// refuses if it can read its marker. Admin only; audited.
+    SetAside {
+        /// The node whose marker to set aside.
+        #[arg(long, value_name = "NODE")]
+        node: String,
+        /// Don't ask first.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2056,6 +2067,17 @@ enum OsAction {
         /// Only this node (repeatable). Default: every node.
         #[arg(long = "node", value_name = "NODE")]
         nodes: Vec<String>,
+    },
+    /// Move a saved OS update state a node can't read to a new name
+    /// beside it, so the node takes OS updates again. Nothing is deleted;
+    /// the node refuses if it can read its state. Admin only; audited.
+    SetAside {
+        /// The node whose saved state to set aside.
+        #[arg(long, value_name = "NODE")]
+        node: String,
+        /// Don't ask first.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -4727,6 +4749,15 @@ async fn main() -> ExitCode {
                 )
                 .await
             }
+            OsAction::SetAside { node, yes } => {
+                reliaburger::relish::set_aside::set_aside(
+                    reliaburger::relish::set_aside::Record::OsUpdateState,
+                    &node,
+                    yes,
+                    cli.output,
+                )
+                .await
+            }
         },
         Command::JoinToken { action } => match &action {
             JoinTokenAction::List => commands::join_token_list(cli.output).await,
@@ -4879,6 +4910,15 @@ async fn main() -> ExitCode {
                 }
                 UpgradeAction::Abort => {
                     reliaburger::relish::upgrade::abort(&client, cli.output).await
+                }
+                UpgradeAction::SetAside { node, yes } => {
+                    reliaburger::relish::set_aside::set_aside(
+                        reliaburger::relish::set_aside::Record::UpgradeMarker,
+                        &node,
+                        yes,
+                        cli.output,
+                    )
+                    .await
                 }
             }
         }
@@ -6188,6 +6228,46 @@ mod tests {
             list(&["relish", "os", "list", "--key", "lab.pem"]),
             Some(PathBuf::from("lab.pem"))
         );
+    }
+
+    /// Both set-asides name their node, and neither takes a path: the
+    /// node moves only its own marker or saved state.
+    #[test]
+    fn set_aside_names_a_node_and_takes_no_path() {
+        match parse(&["relish", "upgrade", "set-aside", "--node", "w1"])
+            .unwrap()
+            .command
+        {
+            Command::Upgrade {
+                action: UpgradeAction::SetAside { node, yes },
+            } => assert_eq!((node.as_str(), yes), ("w1", false)),
+            _ => panic!("not upgrade set-aside"),
+        }
+        match parse(&["relish", "os", "set-aside", "--node", "home-2", "--yes"])
+            .unwrap()
+            .command
+        {
+            Command::Os {
+                action: OsAction::SetAside { node, yes },
+            } => assert_eq!((node.as_str(), yes), ("home-2", true)),
+            _ => panic!("not os set-aside"),
+        }
+        for refused in [
+            &["relish", "upgrade", "set-aside"][..],
+            &["relish", "os", "set-aside"],
+            &["relish", "os", "set-aside", "--node", "w1", "/etc/passwd"],
+            &[
+                "relish",
+                "upgrade",
+                "set-aside",
+                "--node",
+                "w1",
+                "--file",
+                "x",
+            ],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

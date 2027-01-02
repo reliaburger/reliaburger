@@ -169,6 +169,18 @@ pub enum UpgradeError {
         pointer_reason: String,
     },
 
+    /// An admin asked to set the marker aside, and there is none.
+    #[error("there is no upgrade marker at {path}, so there is nothing to set aside")]
+    NoMarkerToSetAside { path: PathBuf },
+
+    /// An admin asked to set the marker aside, and this Bun can read it:
+    /// it is the record of an upgrade that is being handled.
+    #[error(
+        "the upgrade marker {path} can be read (upgrade {upgrade_id} is in flight), so it \
+         stays where it is: only a marker Bun can't read is set aside"
+    )]
+    MarkerReadable { path: PathBuf, upgrade_id: String },
+
     /// The requested version has no binary in the store.
     #[error("version {version} is not installed in the binary store")]
     UnknownVersion {

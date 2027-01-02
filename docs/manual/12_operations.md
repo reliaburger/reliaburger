@@ -174,24 +174,53 @@ rewrites either because it can't read it, and never takes an unreadable one
 for "no upgrade". A new version that can't read the marker goes back to the
 previous version at once. The previous version, if it can't read the marker
 either, records the upgrade as reverted (so the rollout pauses, as for any
-revert) and runs, but it takes no new upgrade until you've removed the
-marker: the refusal starts `invalid upgrade marker` and names the file.
-Asked directly, such a node's `relish upgrade status` says `in flight: an
-upgrade record this node can't read`, with the file and the reason, and
-never `no upgrade in flight`; in `-o json` that is `in_flight_unreadable`,
-beside an `in_flight` of `null`. A marker Bun can read but can't update, as
-on a full disk, doesn't stop the node either: the new version can't count
-its boot, so it goes back to the previous one. If Bun can read neither
-file, it refuses to start:
+revert) and runs, but it takes no new upgrade while the marker is there.
+The refusal starts `invalid upgrade marker`, names the file and the reason,
+and ends with the command that lifts it. Asked directly, such a node's
+`relish upgrade status` says `in flight: an upgrade record this node can't
+read`, with the file and the reason, and never `no upgrade in flight`; in
+`-o json` that is `in_flight_unreadable`, beside an `in_flight` of `null`.
+
+Once you know why the marker can't be read, set it aside:
+
+```sh
+relish upgrade set-aside --node worker-3
+```
+
+```
+Set aside the upgrade marker that worker-3 can't read? Bun moves the file to a new name beside it and deletes nothing; worker-3 then takes upgrades again, and Bun stops acting on whatever upgrade the file recorded. [y/N] y
+worker-3: moved /var/lib/reliaburger/upgrade/marker.json
+  to /var/lib/reliaburger/upgrade/marker.json.set-aside-20270102T101500Z
+  Bun couldn't read it: schema 2 (this Bun reads schema 1): unknown variant `Draining`, ...
+Nothing was deleted, and the move is in the audit log. worker-3 takes upgrades again.
+```
+
+It needs an admin token that isn't scoped to apps or namespaces, and it's
+audited as `upgrade.marker_set_aside`, with both paths and the reason.
+`relish` asks the node itself, at the API address it advertises, so that
+address has to be reachable from where you run it. The node moves only its
+own marker, and only if it can't read it: a marker it can read is the
+record of an upgrade it's handling, and the command is refused. Nothing
+reads the file under its new name. `--yes` skips the question; `-o json`
+and a run with no terminal need it.
+
+A marker Bun can read but can't update, as on a full disk, doesn't stop the
+node either: the new version can't count its boot, so it goes back to the
+previous one. If Bun can read neither file, it refuses to start:
 
 ```
 upgrade startup recovery failed: an upgrade is in flight on this node, and neither of its two records can be read: invalid upgrade marker /var/lib/reliaburger/upgrade/marker.json: schema 2 (this Bun reads schema 1): unknown variant `Draining`, ...; boot pointer /usr/local/bin/.bun.upgrade-pending: cannot read it: Permission denied (os error 13). Bun won't start, because it can't check the upgrade or tell which version to go back to. Nothing was changed. Point the bun symlink at the version you want to run, move both files somewhere safe, and start Bun again
 ```
 
-Nothing ends that by itself unless the read starts working again. Look at
-both files, point the `bun` symlink at the version you want to run, move the
-two files somewhere safe and start Bun. Workloads that were running keep
-running while Bun is down, with nothing supervising them.
+Nothing ends that by itself unless the read starts working again, and
+`relish upgrade set-aside` can't help: it asks Bun, and Bun isn't running.
+On a machine you can log in to, do what the message says. Look at both
+files, point the `bun` symlink at the version you want to run (the versions
+are the `bun-v…` files beside it), move the two files somewhere safe and
+start Bun. On a Reliaburger OS appliance from a published image there is no
+shell to do that from; [its chapter](17_appliance.md#updating-the-os) says
+what's left. Workloads that were running keep running while Bun is down,
+with nothing supervising them.
 
 The candidate gets 60 seconds to answer. It normally takes milliseconds, but
 on macOS the first run of a new executable waits while the system assesses

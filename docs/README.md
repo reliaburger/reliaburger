@@ -220,7 +220,11 @@ Bun using more memory; the gap is under investigation
 **Self-upgrade.** `relish upgrade start` rolls a new `bun` across the cluster:
 workers first, then council members one at a time, leader last. The new binary
 adopts running workloads without restarting them, and a crash-looping upgrade
-reverts itself. Network upgrades need two Ed25519 signatures: the release's
+reverts itself. A node whose upgrade record Bun can't read never guesses: it
+goes back to the previous version, and takes no upgrade until an admin runs
+`relish upgrade set-aside --node <node>`, which moves the file aside without
+deleting it (`relish os set-aside` does the same for an appliance's saved OS
+update state). Network upgrades need two Ed25519 signatures: the release's
 and your own, which `--external-key` adds as relish downloads the build for
 each node's platform. Until 1.0 it works only between builds with the same
 cluster formats. 0.2.3 kept 0.2.2's, and a 0.2.2 cluster rolled onto it in

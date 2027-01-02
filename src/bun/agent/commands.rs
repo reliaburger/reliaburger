@@ -446,6 +446,11 @@ pub enum AgentCommand {
     UpgradeStatus {
         response: oneshot::Sender<Result<crate::upgrade::types::NodeUpgradeStatus, BunError>>,
     },
+    /// Move an upgrade marker this Bun can't read aside, at an admin's
+    /// request (#3491).
+    UpgradeMarkerSetAside {
+        response: oneshot::Sender<Result<crate::schema_floor::SetAside, BunError>>,
+    },
     /// Revert this node to a previous binary version.
     UpgradeRollback {
         version: Option<crate::upgrade::BinaryVersion>,
@@ -517,6 +522,7 @@ impl AgentCommand {
             AgentCommand::AppConfig { .. } => "app_config",
             AgentCommand::UpgradeApply { .. } => "upgrade_apply",
             AgentCommand::UpgradeStatus { .. } => "upgrade_status",
+            AgentCommand::UpgradeMarkerSetAside { .. } => "upgrade_marker_set_aside",
             AgentCommand::UpgradeRollback { .. } => "upgrade_rollback",
             AgentCommand::UpgradeVerify { .. } => "upgrade_verify",
         }
@@ -1437,6 +1443,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 // directory: answer from a task, off the loop (#2915).
                 tokio::spawn(async move {
                     let result = manager.status().await.map_err(BunError::Upgrade);
+                    let _ = response.send(result);
+                });
+            }
+            AgentCommand::UpgradeMarkerSetAside { response } => {
+                let Some(manager) = self.upgrade.clone() else {
+                    let _ = response.send(Err(BunError::UpgradesUnavailable));
+                    return;
+                };
+                // A read and a rename in the data directory: off the loop,
+                // like the status (#2915).
+                tokio::spawn(async move {
+                    let result = manager.set_marker_aside().await.map_err(BunError::Upgrade);
                     let _ = response.send(result);
                 });
             }

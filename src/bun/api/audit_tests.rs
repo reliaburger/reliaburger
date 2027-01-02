@@ -1318,6 +1318,186 @@ async fn a_boot_log_change_is_audited_with_its_target() {
     shutdown.cancel();
 }
 
+/// A standalone router whose agent sets `manager`'s upgrade marker aside
+/// when asked, as the real loop does.
+async fn marker_router(
+    tokens: Vec<crate::sesame::types::ApiToken>,
+    events: Arc<RwLock<EventStore>>,
+    manager: crate::upgrade::manager::UpgradeManager,
+) -> Router {
+    let (commands, mut receiver) = mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(command) = receiver.recv().await {
+            if let AgentCommand::UpgradeMarkerSetAside { response } = command {
+                let moved = manager.set_marker_aside().await;
+                let _ = response.send(moved.map_err(crate::bun::BunError::Upgrade));
+            }
+        }
+    });
+    let store = crate::sesame::auth::new_token_store();
+    *store.write().await = tokens;
+    router(
+        commands,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(store),
+        None,
+        None,
+        None,
+        None,
+        9117,
+        Some(events),
+    )
+}
+
+/// #3491: an admin sets a marker Bun can't read aside through the API, the
+/// only way there is on an appliance. The answer and the audit record say
+/// what moved, where to and why; a deployer is refused and moves nothing;
+/// and once the marker is gone there is nothing to set aside.
+#[tokio::test]
+async fn setting_an_unreadable_upgrade_marker_aside_is_audited_with_what_moved() {
+    let (admin, admin_key) = named_user_token("operator", ApiRole::Admin);
+    let (deployer, deployer_key) = named_user_token("ci", ApiRole::Deployer);
+    let audit = audited();
+    let data = tempfile::tempdir().unwrap();
+    let binaries = tempfile::tempdir().unwrap();
+    let manager = crate::upgrade::manager::UpgradeManager::new(
+        &crate::config::node::UpgradeSection {
+            binary_dir: Some(binaries.path().to_path_buf()),
+            ..Default::default()
+        },
+        data.path(),
+        &binaries.path().join("bun"),
+        "0.1.0".parse().unwrap(),
+        vec!["bun".to_string()],
+    )
+    .unwrap();
+    let marker = crate::upgrade::marker::UpgradeMarker::path_in(data.path());
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    let bytes = br#"{"schema":2,"phase":"Draining"}"#;
+    std::fs::write(&marker, bytes).unwrap();
+    let app = marker_router(vec![admin, deployer], Arc::clone(&audit.events), manager).await;
+    let route = "/v1/upgrade/marker/set-aside";
+
+    let (status, _) = call(&app, "POST", route, &deployer_key, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read(&marker).unwrap(), bytes);
+    assert!(audit.records("upgrade.marker_set_aside").await.is_empty());
+
+    let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let moved: crate::schema_floor::SetAside = serde_json::from_str(&reply).unwrap();
+    assert_eq!(moved.file, marker.display().to_string());
+    assert!(
+        moved
+            .reason
+            .starts_with("schema 2 (this Bun reads schema 1): "),
+        "{}",
+        moved.reason
+    );
+    assert!(!marker.exists());
+    assert_eq!(std::fs::read(&moved.moved_to).unwrap(), bytes);
+
+    let records = audit.records("upgrade.marker_set_aside").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    for (key, value) in [
+        ("file", moved.file.as_str()),
+        ("moved_to", moved.moved_to.as_str()),
+        ("reason", moved.reason.as_str()),
+        ("token_name", "operator"),
+    ] {
+        assert_eq!(detail(&records[0], key), Some(value), "{key}: {records:?}");
+    }
+    assert_eq!(
+        records[0].message,
+        format!(
+            "upgrade.marker_set_aside by operator ({} moved to {})",
+            moved.file, moved.moved_to
+        )
+    );
+
+    // Nothing left to set aside: refused, and not recorded as done.
+    let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(reply.contains("there is no upgrade marker at "), "{reply}");
+    assert_eq!(audit.records("upgrade.marker_set_aside").await.len(), 1);
+}
+
+/// #3492: the same for an appliance's saved OS update state. Afterwards
+/// the node reports idle, and a second request finds nothing to move.
+#[tokio::test]
+async fn setting_an_unreadable_os_update_state_aside_is_audited_with_what_moved() {
+    let (admin, admin_key) = named_user_token("operator", ApiRole::Admin);
+    let (reader, reader_key) = named_user_token("viewer", ApiRole::ReadOnly);
+    let audit = audited();
+    let (app, shutdown) = refusing_router(vec![admin, reader], &audit).await;
+    let route = "/v1/os/state/set-aside";
+
+    // Not an appliance: there is no slot, and nothing to move.
+    let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(reply.contains("isn't an appliance"), "{reply}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("os-update.json");
+    let bytes = br#"{"state":"rebooting","target":"2026.42.0"}"#;
+    std::fs::write(&state_file, bytes).unwrap();
+    let slot = crate::os::slot::OsSlot::new(
+        crate::os::slot::SlotPaths {
+            state_file: state_file.clone(),
+            boot_count: dir.path().join("LoaderBootCountPath"),
+            ..Default::default()
+        },
+        "x86_64",
+        Vec::new(),
+        Some("2026.41.0".into()),
+    );
+    let app = app.layer(axum::Extension(Arc::clone(&slot)));
+
+    let (status, _) = call(&app, "POST", route, &reader_key, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read(&state_file).unwrap(), bytes);
+
+    let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let moved: crate::schema_floor::SetAside = serde_json::from_str(&reply).unwrap();
+    assert_eq!(moved.file, state_file.display().to_string());
+    assert_eq!(moved.reason, "no schema number (this Bun reads schema 1)");
+    assert!(!state_file.exists());
+    assert_eq!(std::fs::read(&moved.moved_to).unwrap(), bytes);
+    assert_eq!(slot.state().await, crate::os::rollout::OsUpdateState::Idle);
+
+    let records = audit.records("os.state_set_aside").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    for (key, value) in [
+        ("file", moved.file.as_str()),
+        ("moved_to", moved.moved_to.as_str()),
+        ("reason", moved.reason.as_str()),
+    ] {
+        assert_eq!(detail(&records[0], key), Some(value), "{key}: {records:?}");
+    }
+    assert_eq!(
+        records[0].message,
+        format!(
+            "os.state_set_aside by operator ({} moved to {})",
+            moved.file, moved.moved_to
+        )
+    );
+
+    let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply.contains("can be read (it is idle), so there is nothing to set aside"),
+        "{reply}"
+    );
+    assert_eq!(audit.records("os.state_set_aside").await.len(), 1);
+    shutdown.cancel();
+}
+
 /// A standalone router whose agent says no app is deployed and removes any
 /// volume it's asked to, reporting 4,096 bytes freed.
 async fn volume_removing_router(

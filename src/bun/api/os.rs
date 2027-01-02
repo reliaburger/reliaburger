@@ -49,6 +49,42 @@ pub(super) async fn os_stage_handler(
     }
 }
 
+/// `POST /v1/os/state/set-aside`: move this node's saved OS update state
+/// (`os-update.json`) to a new name beside it, if its Bun can't read it
+/// (cluster admin; audited). Answers `{"file", "moved_to", "reason"}`, and
+/// the node reports idle and takes OS updates again. 409 if the state can
+/// be read, or the node isn't an appliance: nothing is moved. The caller
+/// never names a path. Tests mount the router with an
+/// `Extension<Arc<OsSlot>>`; bun itself never adds one.
+pub(super) async fn os_state_set_aside_handler(
+    auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
+    State(state): State<ApiState>,
+    slot: Option<axum::Extension<std::sync::Arc<crate::os::slot::OsSlot>>>,
+) -> Response {
+    if let Err(resp) = authorize_cluster_admin(&state, auth.as_deref()).await {
+        return resp;
+    }
+    let slot = slot
+        .map(|axum::Extension(slot)| slot)
+        .or_else(crate::os::slot::installed);
+    let Some(slot) = slot else {
+        return refuse(
+            StatusCode::CONFLICT,
+            "this node isn't an appliance, so it has no saved OS update state",
+        );
+    };
+    match slot.set_unreadable_state_aside().await {
+        Ok(moved) => {
+            super::upgrade::note_set_aside(&moved);
+            Json(moved).into_response()
+        }
+        Err(error @ crate::os::slot::SetAsideError::Move { .. }) => {
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+        Err(refusal) => refuse(StatusCode::CONFLICT, refusal.to_string()),
+    }
+}
+
 /// Where this node's `netlog.conf` lives: the ESP on an appliance, `None`
 /// on any other node. Tests mount the router with an
 /// `Extension<NetlogPaths>` naming a temporary directory instead; bun
