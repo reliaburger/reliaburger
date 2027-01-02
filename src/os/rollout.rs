@@ -501,6 +501,11 @@ pub async fn step<C: OsControl>(
             {
                 // Asked before the drain: a node that can't say where its
                 // last update stands isn't drained for one it would refuse.
+                // An unknown state pauses here at once, while an updating
+                // node in one is given the whole update time (see
+                // `watch`). Nothing has happened to a pending node
+                // yet, so pausing costs a `relish os resume`; an updating
+                // one has been drained and told to stage already.
                 Some(reason)
             } else {
                 enter(node, OsNodePhase::Draining, context.now);
@@ -798,7 +803,11 @@ async fn watch<C: OsControl>(
         };
     }
     // A state this leader doesn't know may be a later release's step on
-    // the way: not a failure yet, and never done.
+    // the way: not a failure yet, and never done. The node was told to
+    // update and is most likely doing it, under a Bun newer than this
+    // leader's. Failing at once would pause every rollout an older leader
+    // runs, at its first node, for a step that is going well; so it gets
+    // the update's time, and fails with the others when that runs out.
     let unknown = probe.update == OsUpdateState::Unknown;
     let rebooting =
         matches!(&probe.update, OsUpdateState::Rebooting { target: into } if into == target)
@@ -847,6 +856,11 @@ pub fn plan(
     let mut nodes: Vec<OsNodeRecord> = nodes
         .into_iter()
         .map(|(node_id, address, council, from_version)| OsNodeRecord {
+            // Skipped here, and never probed after: a node on the target
+            // needs no update, so what its saved state says changes
+            // nothing for this rollout, even if it can't be read. That is
+            // fine for 1.0: `relish wtf` and `relish os list` show an
+            // unreadable state on any node, skipped or not.
             phase: if from_version == target {
                 OsNodePhase::Skipped
             } else {
