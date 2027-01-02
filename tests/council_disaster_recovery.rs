@@ -603,10 +603,10 @@ const FENCE_PORTS_PER_NODE: u16 = 4;
 
 /// Node slots across the fence tests: 0 to 2 for the split-brain test, 3
 /// to 5 for the regrowth test, 6 to 8 for the two-survivor test, 9 to 11
-/// for the slow-gossip test and 12 to 14 for the wiped-voter probe, so
-/// their data directories stay apart when `cargo test` runs them in one
-/// process.
-const FENCE_SLOTS: u16 = 15;
+/// for the slow-gossip test, and 12 to 14, 15 to 17, 18 to 20 and 21 to 24
+/// for the four wiped-voter tests, so their data directories stay apart
+/// when `cargo test` runs them in one process.
+const FENCE_SLOTS: u16 = 25;
 
 /// A fence test's leased ports, one four-port block per node slot. The test
 /// holds it until it ends, so no other fixture on the host binds a stopped
@@ -645,13 +645,25 @@ impl FenceNode {
     /// may find its previous incarnation's redb files still locked for a
     /// moment while the old tasks wind down, so retry for a few seconds.
     async fn start(ports: &FencePorts, index: usize, seeds: Vec<std::net::SocketAddr>) -> Self {
+        Self::start_as(ports, index, format!("fence{index}"), seeds).await
+    }
+
+    /// Start the machine in slot `index` (its address and its data
+    /// directory) as the node `name`: a machine keeps its address when it
+    /// is enrolled again under another name.
+    async fn start_as(
+        ports: &FencePorts,
+        index: usize,
+        name: String,
+        seeds: Vec<std::net::SocketAddr>,
+    ) -> Self {
         use reliaburger::cluster::runtime::{ClusterParams, start};
         let gossip = ports.gossip(index);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let shutdown = CancellationToken::new();
             let params = ClusterParams {
-                node_name: format!("fence{index}"),
+                node_name: name.clone(),
                 gossip_addr: gossip,
                 raft_port: gossip.port() + 1,
                 reporting_port: gossip.port() + 2,
@@ -707,6 +719,19 @@ impl FenceNode {
             .membership_config
             .membership()
             .voter_ids()
+            .collect()
+    }
+
+    /// Every member of the council as this node sees it, voters and
+    /// learners.
+    fn members(&self) -> BTreeSet<u64> {
+        self.council
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .nodes()
+            .map(|(id, _)| *id)
             .collect()
     }
 
@@ -1479,16 +1504,57 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
     );
 
     // 7. L comes back with the change still in its log. What does the
-    //    cluster make of it? Reported, not asserted: step 6 is the claim.
+    //    cluster make of it: does L give the change up, do the nodes stay
+    //    split, or does something stop? Reported every ten seconds for two
+    //    minutes, not asserted: step 6 is the claim.
     let l = FenceNode::start(&ports, l_slot, vec![ports.gossip(d_slot)]).await;
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    let describe = |label: &str, node: &FenceNode, accepted: Option<String>| {
+        let metrics = node.council.metrics().borrow().clone();
+        format!(
+            "{label}: state {:?}, leader {:?}, term {}, last log {:?}, applied {:?}, raft \
+             running {}, accepted change {accepted:?}",
+            metrics.state,
+            metrics.current_leader,
+            metrics.current_term,
+            metrics.last_log_index,
+            metrics.last_applied.map(|id| id.index),
+            match &metrics.running_state {
+                Ok(()) => "yes".to_string(),
+                Err(fatal) => format!("NO ({fatal})"),
+            },
+        )
+    };
     eprintln!(
-        "probe: ten seconds after L came back, the accepted change on L: {:?}; on D: {:?}; on \
-         W: {:?}; L's leader: {:?}",
-        accepted_by(&l.council.desired_state().await),
-        accepted_by(&d.council.desired_state().await),
-        accepted_by(&w.council.desired_state().await),
-        l.council.metrics().borrow().current_leader,
+        "probe: ids L = {}, W = {}, D = {}",
+        id(l_slot),
+        id(w_slot),
+        id(d_slot)
+    );
+    for seconds in [10, 20, 30, 60, 90, 120] {
+        let waited = if seconds <= 30 { 10 } else { 30 };
+        tokio::time::sleep(Duration::from_secs(waited)).await;
+        eprintln!(
+            "probe: {seconds} s after L came back:\n  {}\n  {}\n  {}",
+            describe("L", &l, accepted_by(&l.council.desired_state().await)),
+            describe("W", &w, accepted_by(&w.council.desired_state().await)),
+            describe("D", &d, accepted_by(&d.council.desired_state().await)),
+        );
+    }
+    let healed_write = commit_on_any(&[&d, &w, &l], "after-l", Duration::from_secs(20)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut has_late_write = Vec::new();
+    for (label, node) in [("L", &l), ("W", &w), ("D", &d)] {
+        let state = node.council.desired_state().await;
+        has_late_write.push(format!(
+            "{label} has the write made after L returned: {}",
+            state.config.contains_key("after-l")
+        ));
+    }
+    eprintln!(
+        "probe: a write two minutes after L came back committed: {} (through node index \
+         {healed_write:?} of [D, W, L]); {}",
+        healed_write.is_some(),
+        has_late_write.join("; ")
     );
 
     d.stop().await;
@@ -1526,9 +1592,7 @@ async fn a_leader_keeps_serving_when_a_voter_returns_with_an_empty_data_director
         cluster_tests_enabled(),
         "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
     );
-    // The slots of the probe above: nextest runs each test in its own
-    // process, and a data directory is named after the process.
-    const SLOTS: [usize; 3] = [12, 13, 14];
+    const SLOTS: [usize; 3] = [15, 16, 17];
     let id =
         |slot: usize| reliaburger::cluster::identity::raft_id_from_name(&format!("fence{slot}"));
     let ports = FencePorts::lease();
@@ -1635,4 +1699,208 @@ async fn a_leader_keeps_serving_when_a_voter_returns_with_an_empty_data_director
         caught_up,
         "the voter that came back empty never got back what the council had accepted"
     );
+}
+
+/// The way to bring back a machine whose node held a council seat and lost
+/// its data directory: under a NEW name. A new name is a new Raft id, so
+/// the machine is a newcomer and not the voter it was. With the other two
+/// voters up, it joins as a learner, catches up, and the leader swaps it
+/// in for the dead voter; the old name is then no member at all, and
+/// nothing the council accepted is lost.
+///
+/// As in the probes above, the fixture replaces the enrolment: there is no
+/// join token and no certificate, and the machine starts on an empty data
+/// directory, at its old address, with a seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "probe for a machine that keeps its address, which may fail; left out of make test-cluster by name, run by hand like the probes above"]
+async fn a_wiped_voter_enrolled_under_a_new_name_takes_the_dead_seat_and_nothing_is_lost() {
+    a_wiped_voter_returns_under_a_new_name([18, 19, 20], None).await;
+}
+
+/// The same, with a new address as well as a new name: the newcomer
+/// listens where the old voter never did, so nothing the leader sends to
+/// the old voter's address can reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_wiped_voter_enrolled_under_a_new_name_and_address_takes_the_dead_seat_and_nothing_is_lost()
+ {
+    a_wiped_voter_returns_under_a_new_name([21, 22, 23], Some(24)).await;
+}
+
+/// The body of the two tests above. `new_address` is the slot whose
+/// address and data directory the newcomer uses; `None` is the wiped
+/// voter's own.
+#[allow(non_snake_case)]
+async fn a_wiped_voter_returns_under_a_new_name(SLOTS: [usize; 3], new_address: Option<usize>) {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let id =
+        |slot: usize| reliaburger::cluster::identity::raft_id_from_name(&format!("fence{slot}"));
+    let ports = FencePorts::lease();
+    for slot in SLOTS {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+        reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(slot)).unwrap();
+    }
+    let mut nodes = vec![
+        FenceNode::start(&ports, SLOTS[0], Vec::new()).await,
+        FenceNode::start(&ports, SLOTS[1], vec![ports.gossip(SLOTS[0])]).await,
+        FenceNode::start(&ports, SLOTS[2], vec![ports.gossip(SLOTS[0])]).await,
+    ];
+    let all_ids: BTreeSet<u64> = SLOTS.iter().map(|slot| id(*slot)).collect();
+    let formed = wait_until(Duration::from_secs(60), || {
+        nodes.iter().all(|n| n.voters() == all_ids)
+    })
+    .await;
+    assert!(formed, "the council never grew to three voters");
+    let refs: Vec<&FenceNode> = nodes.iter().collect();
+    assert!(
+        commit_on_any(&refs, "before", Duration::from_secs(20))
+            .await
+            .is_some(),
+        "the healthy council never committed a write"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let leader_id = nodes[0]
+        .council
+        .metrics()
+        .borrow()
+        .current_leader
+        .expect("a council that commits has a leader");
+    let leader_at = SLOTS
+        .iter()
+        .position(|slot| id(*slot) == leader_id)
+        .expect("the leader is one of the three");
+    let l_slot = SLOTS[leader_at];
+    let l = nodes.remove(leader_at);
+    let w = nodes.pop().unwrap();
+    let other = nodes.pop().unwrap();
+    let w_slot = SLOTS
+        .iter()
+        .copied()
+        .find(|slot| fence_data_dir(*slot) == w.data_dir)
+        .unwrap();
+    let old_id = id(w_slot);
+
+    // The voter stops and loses its data directory. The other two accept a
+    // change while it is away.
+    w.stop().await;
+    std::fs::remove_dir_all(fence_data_dir(w_slot)).unwrap();
+    reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(w_slot)).unwrap();
+    assert!(
+        commit_on_any(&[&l, &other], "while-away", Duration::from_secs(20))
+            .await
+            .is_some(),
+        "two of three voters never committed a write"
+    );
+
+    // The same machine comes back under a new name: a new Raft id.
+    let new_name = format!("fence{w_slot}-again");
+    let new_id = reliaburger::cluster::identity::raft_id_from_name(&new_name);
+    assert_ne!(new_id, old_id);
+    let newcomer_slot = new_address.unwrap_or(w_slot);
+    if new_address.is_some() {
+        let _ = std::fs::remove_dir_all(fence_data_dir(newcomer_slot));
+        reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(newcomer_slot))
+            .unwrap();
+    }
+    let renamed =
+        FenceNode::start_as(&ports, newcomer_slot, new_name, vec![ports.gossip(l_slot)]).await;
+
+    // The leader's view of the voters, whenever it changes, until the
+    // newcomer has the dead voter's seat.
+    let kept: BTreeSet<u64> = all_ids
+        .iter()
+        .copied()
+        .filter(|voter| *voter != old_id)
+        .collect();
+    let mut wanted = kept.clone();
+    wanted.insert(new_id);
+    let mut seen: Vec<BTreeSet<u64>> = Vec::new();
+    // Seventy seconds: the dead window is thirty, and nextest stops a test
+    // at two minutes, before its assertions could say what went wrong.
+    let deadline = Instant::now() + Duration::from_secs(70);
+    while Instant::now() < deadline {
+        let voters = l.voters();
+        if seen.last() != Some(&voters) {
+            seen.push(voters.clone());
+        }
+        if voters == wanted && !l.members().contains(&old_id) {
+            break;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    eprintln!(
+        "new name: old id {old_id}, new id {new_id}; the leader's voter sets in order: {seen:?}; \
+         its members now: {:?}",
+        l.members()
+    );
+    let swapped = l.voters() == wanted && !l.members().contains(&old_id);
+
+    // Nothing accepted is lost, and the council of three still commits.
+    let after = commit_on_any(&[&l, &other], "after", Duration::from_secs(10)).await;
+    let leader_metrics = l.council.metrics().borrow().clone();
+    eprintln!(
+        "new name: the old leader's Raft: state {:?}, leader {:?}, term {}, running {:?}; the \
+         other voter's leader {:?}; the newcomer's leader {:?}, its applied {:?}, its members \
+         {:?}",
+        leader_metrics.state,
+        leader_metrics.current_leader,
+        leader_metrics.current_term,
+        leader_metrics.running_state,
+        other.council.metrics().borrow().current_leader,
+        renamed.council.metrics().borrow().current_leader,
+        renamed.council.metrics().borrow().last_applied,
+        renamed.members(),
+    );
+    let mut has_all = false;
+    for _ in 0..100 {
+        let state = renamed.council.desired_state().await;
+        has_all = ["before", "while-away", "after"]
+            .iter()
+            .all(|key| state.config.contains_key(*key));
+        if has_all {
+            break;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    let renamed_voters = renamed.voters();
+    let leader_still = l.council.metrics().borrow().current_leader;
+
+    renamed.stop().await;
+    other.stop().await;
+    l.stop().await;
+    for slot in SLOTS.into_iter().chain(new_address) {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+    }
+
+    assert!(
+        swapped,
+        "the newcomer never took the dead voter's seat: the leader's voter sets were {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|voters| kept.is_subset(voters)),
+        "a live voter lost its seat on the way: {seen:?}"
+    );
+    assert!(
+        after.is_some(),
+        "the council stopped committing after the swap"
+    );
+    assert!(
+        has_all,
+        "the newcomer doesn't have everything the council accepted"
+    );
+    assert_eq!(
+        renamed_voters, wanted,
+        "the newcomer's own view of the council"
+    );
+    // The leader never saw fewer than three voters: the dead seat was not
+    // dropped before the newcomer had it. (While the change is in its
+    // joint step the leader may report both, four in all.)
+    assert!(
+        seen.iter().all(|voters| voters.len() >= 3),
+        "the council ran on two voters on the way: {seen:?}"
+    );
+    eprintln!("new name: the leader after the swap: {leader_still:?} (was {leader_id})");
 }
