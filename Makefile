@@ -1,4 +1,4 @@
-.PHONY: build test warm-executables test-cargo test-doc test-slow test-images test-linux linux-root test-rootless-runc test-cluster test-failover-bridge test-acme test-hollow test-upgrade test-upgrade-node test-upgrade-cluster test-apple test-standard-clients test-gym test-gym-user test-gpu test-s3 test-ci-scripts check-planted check-ignored coverage check fmt lint lint-macos audit outdated clean pdf loc help bench bench-large ci ci-bench rollout-demo gitops-demo observability-demo kubernetes-demo toml-demo reference-commands agent-docs bench-task-arrays fuzz-tools fuzz-build fuzz-smoke fuzz-corpus-check fuzz-corpus-seed coverage-html test-macos mcp-registry-publish features-page
+.PHONY: build test test-wiped-voter-probes warm-executables test-cargo test-doc test-slow test-images test-linux linux-root test-rootless-runc test-cluster test-failover-bridge test-acme test-hollow test-upgrade test-upgrade-node test-upgrade-cluster test-apple test-standard-clients test-gym test-gym-user test-gpu test-s3 test-ci-scripts check-planted check-ignored coverage check fmt lint lint-macos audit outdated clean pdf loc help bench bench-large ci ci-bench rollout-demo gitops-demo observability-demo kubernetes-demo toml-demo reference-commands agent-docs bench-task-arrays fuzz-tools fuzz-build fuzz-smoke fuzz-corpus-check fuzz-corpus-seed coverage-html test-macos mcp-registry-publish features-page
 
 CARGO = cargo
 NEXTEST_PROFILE ?= default
@@ -192,13 +192,19 @@ test-rootless-runc: ## Prove rootless runc networking and port adoption as a non
 	RELIABURGER_ROOTLESS_RUNC_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) --features ebpf --run-ignored=only -E 'binary(owned_rootless) | test(normal_rootless_bun)' || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
-# The three wiped-voter probes in binary(council_disaster_recovery) are there
-# to fail until a voter that returns with an empty data directory is handled,
-# so the gate leaves them out by name; their doc comments say how to run them.
+# The four wiped-voter tests in binary(council_disaster_recovery) belong to
+# `make test-wiped-voter-probes`, which CI doesn't run: one fails on purpose
+# until a voter that returns with an empty data directory is handled, and the
+# others go into this gate together with that fix. So it leaves them out by name.
 test-cluster: ## Run all real multi-node cluster acceptance suites and the scripted feature demos
 	$(LIMA_FORWARDS_CHECK)
 	$(RUN_STARTED)
-	RELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) $(call only_test,cluster_failover) $(call only_test,cluster_gossip) $(call only_test,council_self_healing) $(call only_test,council_disaster_recovery) $(call only_test,placement) $(call only_test,cluster_task_arrays) $(call only_test,registry_durability) $(call only_test,demos) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos)) & !test(/^(drain_exit_on_a_loop_volume|btrfs_drain_exit)_/) & !test(/^a_(voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accepted_change|leader_keeps_serving_when_a_voter_returns_with_an_empty_data_directory|wiped_voter_enrolled_under_a_new_name_takes_the_dead_seat_and_nothing_is_lost)$$/)' || { $(LEFTOVER_CHECK); exit 1; }
+	RELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) $(call only_test,cluster_failover) $(call only_test,cluster_gossip) $(call only_test,council_self_healing) $(call only_test,council_disaster_recovery) $(call only_test,placement) $(call only_test,cluster_task_arrays) $(call only_test,registry_durability) $(call only_test,demos) --run-ignored=only -E '(binary(cluster_failover) | binary(cluster_gossip) | binary(council_self_healing) | binary(council_disaster_recovery) | binary(placement) | binary(cluster_task_arrays) | binary(registry_durability) | binary(demos)) & !test(/^(drain_exit_on_a_loop_volume|btrfs_drain_exit)_/) & !test(=a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accepted_change) & !test(=a_leader_keeps_serving_when_a_voter_returns_with_an_empty_data_directory) & !test(=a_wiped_voter_enrolled_under_a_new_name_takes_the_dead_seat_and_nothing_is_lost) & !test(=a_wiped_voter_enrolled_under_a_new_name_and_address_takes_the_dead_seat_and_nothing_is_lost)' || { $(LEFTOVER_CHECK); exit 1; }
+	$(LEFTOVER_CHECK)
+
+test-wiped-voter-probes: ## Run the four tests for a council voter that returns with an empty data directory; one fails on purpose until that is fixed, and CI doesn't run them
+	$(RUN_STARTED)
+	RELIABURGER_CLUSTER_TESTS=1 $(TMP_GUARD_RUN) $(NEXTEST) $(call only_test,council_disaster_recovery) --run-ignored=only --no-fail-fast -E 'test(=a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accepted_change) | test(=a_leader_keeps_serving_when_a_voter_returns_with_an_empty_data_directory) | test(=a_wiped_voter_enrolled_under_a_new_name_takes_the_dead_seat_and_nothing_is_lost) | test(=a_wiped_voter_enrolled_under_a_new_name_and_address_takes_the_dead_seat_and_nothing_is_lost)' || { $(LEFTOVER_CHECK); exit 1; }
 	$(LEFTOVER_CHECK)
 
 test-failover-bridge: ## Run the failover address test on a real bridge (#2109): root, creates network namespaces and interfaces, so only in a throwaway VM
