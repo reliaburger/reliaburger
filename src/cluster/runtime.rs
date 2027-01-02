@@ -492,38 +492,21 @@ pub async fn start(
     let council_stop =
         spawn_council_stop(Arc::clone(&council), committed_flusher, shutdown.clone());
 
-    // On restart (no configured seeds, but a populated durable store), seed
-    // gossip from the RESTORED Raft membership. A restarted seeds-empty node
-    // otherwise comes up knowing no peers, so its perimeter firewall keeps the
-    // cluster ports closed and it never reconverges. Re-probing the restored
-    // peers (gossip is UDP, unfirewalled) reopens the firewall and lets Raft
-    // reconnect. Enabled by C3's durable membership.
-    if params.seeds.is_empty() && !store_fresh {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut seeds: Vec<SocketAddr> = Vec::new();
-        loop {
-            seeds.clear();
-            for (id, info) in council
-                .metrics()
-                .borrow()
-                .membership_config
-                .membership()
-                .nodes()
-            {
-                if *id != raft_id {
-                    let gossip_port = (info.addr.port() as i32 - port_offset) as u16;
-                    seeds.push(SocketAddr::new(info.addr.ip(), gossip_port));
-                }
-            }
-            // Wait briefly for openraft to finish loading the restored membership.
-            if !seeds.is_empty() || tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        if !seeds.is_empty() {
-            node.set_seeds(seeds);
-        }
+    // On a restart (a populated durable store), add the members of the
+    // RESTORED Raft membership to the configured seeds. A restarted node with
+    // no reachable seed otherwise comes up knowing no peers, so its perimeter
+    // firewall keeps the cluster ports closed and it never reconverges: the
+    // bootstrap node has no seeds (C3), and the others usually list only that
+    // node, which may be dead (#3509). Probing the restored peers (gossip is
+    // UDP, unfirewalled) reopens the firewall and lets Raft reconnect.
+    // Only gossip sees these: `params.seeds` still decides who bootstraps.
+    if !store_fresh {
+        node.set_seeds(with_restored_peers(
+            params.seeds.clone(),
+            restored_members(council.raft()).await,
+            raft_id,
+            port_offset,
+        ));
     }
     // A node with nobody to sync with (a single-voter council restarting
     // with no seeds) has had all the gossip it can get: its startup probe
@@ -1160,10 +1143,56 @@ fn spawn_leader_target_maintainer(
 /// the [`crate::council::node::WRITE_TIMEOUT`] other writes get.
 const BOOTSTRAP_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How long a restarting node waits for openraft to hand over the council
+/// membership it restored.
+const RESTORED_MEMBERS_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long the whole bootstrap may take: initialisation, then up to two
 /// writes.
 const BOOTSTRAP_TIMEOUT: Duration =
     Duration::from_secs(10).saturating_add(BOOTSTRAP_WRITE_TIMEOUT.saturating_mul(2));
+
+/// The members of the membership this node's Raft store held at start, or
+/// none when it holds none (a node that never had a seat).
+async fn restored_members(
+    raft: &openraft::Raft<crate::council::types::TypeConfig>,
+) -> Vec<(u64, CouncilNodeInfo)> {
+    let read = raft.with_raft_state(|state| {
+        let membership = state.membership_state.effective().membership();
+        membership
+            .nodes()
+            .map(|(id, info)| (*id, info.clone()))
+            .collect()
+    });
+    match tokio::time::timeout(RESTORED_MEMBERS_TIMEOUT, read).await {
+        Ok(Ok(members)) => members,
+        Ok(Err(_)) | Err(_) => {
+            crate::diag!(
+                "cluster: couldn't read the saved council membership; joining through the \
+                 configured addresses only"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// The configured seeds, then the gossip address of every restored council
+/// member other than this node, each address once.
+fn with_restored_peers(
+    mut seeds: Vec<SocketAddr>,
+    members: Vec<(u64, CouncilNodeInfo)>,
+    own_raft_id: u64,
+    port_offset: i32,
+) -> Vec<SocketAddr> {
+    for (id, info) in members {
+        let gossip_port = (i32::from(info.addr.port()) - port_offset) as u16;
+        let address = SocketAddr::new(info.addr.ip(), gossip_port);
+        if id != own_raft_id && !seeds.contains(&address) {
+            seeds.push(address);
+        }
+    }
+    seeds
+}
 
 async fn initialise_bootstrap(
     council: &CouncilNode,
@@ -2225,6 +2254,49 @@ mod tests {
         // names the log's last entry, at or past the write that was applied.
         assert!(on_disk >= applied, "{on_disk:?} is behind {applied:?}");
         assert_eq!(on_disk, last, "the newest committed pointer is on disk");
+    }
+
+    #[test]
+    fn restored_peers_join_the_configured_seeds_once_each_without_this_node() {
+        let configured: Vec<SocketAddr> = vec!["10.0.0.1:9443".parse().unwrap()];
+        let member = |id: u64| {
+            let addr = format!("10.0.0.{id}:9444").parse().unwrap();
+            let name = format!("node-{id}");
+            (id, CouncilNodeInfo { addr, name })
+        };
+
+        let seeds = with_restored_peers(configured.clone(), (1..=3).map(member).collect(), 2, 1);
+
+        let expected: Vec<SocketAddr> = vec![
+            "10.0.0.1:9443".parse().unwrap(),
+            "10.0.0.3:9443".parse().unwrap(),
+        ];
+        assert_eq!(seeds, expected);
+        assert_eq!(
+            with_restored_peers(configured.clone(), Vec::new(), 2, 1),
+            configured
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_without_a_membership_restores_no_members_and_does_not_wait() {
+        // A node without a council seat: its store exists, and every restart
+        // would pay for a wait here.
+        use crate::council::network::{InMemoryRaftNetworkFactory, InMemoryRaftRouter};
+        let council = CouncilNode::new(
+            1,
+            CouncilConfig::default(),
+            InMemoryRaftNetworkFactory::new(1, InMemoryRaftRouter::new()),
+            crate::council::log_store::MemLogStore::new(),
+            CouncilStateMachine::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(restored_members(council.raft()).await.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        council.shutdown().await.unwrap();
     }
 
     async fn bootstrapped_council(
