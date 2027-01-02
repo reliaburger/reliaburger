@@ -602,10 +602,11 @@ async fn full_council_loss_recovers_from_backup() {
 const FENCE_PORTS_PER_NODE: u16 = 4;
 
 /// Node slots across the fence tests: 0 to 2 for the split-brain test, 3
-/// to 5 for the regrowth test, 6 to 8 for the two-survivor test and 9 to
-/// 11 for the slow-gossip test, so their data directories stay apart when
-/// `cargo test` runs them in one process.
-const FENCE_SLOTS: u16 = 12;
+/// to 5 for the regrowth test, 6 to 8 for the two-survivor test, 9 to 11
+/// for the slow-gossip test and 12 to 17 for the dead-first-node tests, so
+/// their data directories stay apart when `cargo test` runs them in one
+/// process.
+const FENCE_SLOTS: u16 = 18;
 
 /// A fence test's leased ports, one four-port block per node slot. The test
 /// holds it until it ends, so no other fixture on the host binds a stopped
@@ -1276,4 +1277,73 @@ async fn slow_gossip_restart_never_acknowledges_on_the_old_epoch() {
     for index in 9..12 {
         let _ = std::fs::remove_dir_all(fence_data_dir(index));
     }
+}
+
+/// #3509: every node but the first lists only the first in `join`, as
+/// `relish setup` writes it. With the first node dead, the two others
+/// restart together (a power cut), and they are still a majority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn voters_restarted_while_the_first_node_is_dead_find_each_other() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let ports = FencePorts::lease();
+    form_and_stop_council(&ports, [12, 13, 14]).await;
+
+    let dead_first_node = vec![ports.gossip(12)];
+    let second = FenceNode::start(&ports, 13, dead_first_node.clone()).await;
+    let third = FenceNode::start(&ports, 14, dead_first_node).await;
+    let committed = commit_on_any(&[&second, &third], "after", Duration::from_secs(40)).await;
+
+    second.stop().await;
+    third.stop().await;
+    for index in 12..15 {
+        let _ = std::fs::remove_dir_all(fence_data_dir(index));
+    }
+    assert!(
+        committed.is_some(),
+        "two of three voters never formed a quorum without the first node"
+    );
+}
+
+/// #3509, one node at a time: the node that stays up saw the other leave,
+/// and the returning one knows only the dead first node's address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1 and a multi-core host; run with make test-cluster"]
+async fn a_voter_restarted_while_the_first_node_is_dead_finds_the_running_one() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    let ports = FencePorts::lease();
+    form_and_stop_council(&ports, [15, 16, 17]).await;
+
+    // All three are back, then the first dies.
+    let dead_first_node = vec![ports.gossip(15)];
+    let first = FenceNode::start(&ports, 15, Vec::new()).await;
+    let second = FenceNode::start(&ports, 16, dead_first_node.clone()).await;
+    let third = FenceNode::start(&ports, 17, dead_first_node.clone()).await;
+    let healthy = commit_on_any(
+        &[&first, &second, &third],
+        "healthy",
+        Duration::from_secs(40),
+    )
+    .await;
+    first.stop().await;
+    third.stop().await;
+    let third = FenceNode::start(&ports, 17, dead_first_node).await;
+    let committed = commit_on_any(&[&second, &third], "after", Duration::from_secs(40)).await;
+
+    second.stop().await;
+    third.stop().await;
+    for index in 15..18 {
+        let _ = std::fs::remove_dir_all(fence_data_dir(index));
+    }
+    assert!(healthy.is_some(), "the restarted council never committed");
+    assert!(
+        committed.is_some(),
+        "the restarted voter never found the one still running"
+    );
 }

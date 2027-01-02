@@ -829,6 +829,25 @@ Reaping has a nasty corner. The first node in a cluster starts with no seeds; th
 
 So Mustard remembers up to sixteen peers it has talked to directly, separately from live membership, and each cycle probes one of them if it's missing or not alive. A graceful `Left` removes the contact. On the far side, the peer may still hold the returning node as `Dead` long after the piggyback queue stopped repeating that claim, so a direct ping or ack now carries any non-alive claim about its recipient. The recipient refutes it with a higher incarnation, the normal way; we never flip `Dead` back to `Alive` just because a datagram arrived.
 
+Those contacts live in memory, so a restart forgets them. For the first node we'd covered that: with no seeds in its config, it reads the addresses of the council members from its own Raft store. Every other node had a seed, so we left it alone. But that seed is usually the first node, because that's the one address `relish setup` knows when it writes the config. In a four-node test cluster for 0.4.3 we left the first node off and killed Bun on the other three, as a power cut would. Each came back, kept probing a machine that wasn't there, and reported a lost quorum. Three healthy nodes were waiting for one dead one (#3509).
+
+The condition was the bug: `if params.seeds.is_empty()` chose *either* the config *or* the saved members. Now a restarted node uses both:
+
+```rust
+if !store_fresh {
+    node.set_seeds(with_restored_peers(
+        params.seeds.clone(),
+        restored_members(council.raft()).await,
+        raft_id,
+        port_offset,
+    ));
+}
+```
+
+`restored_members` asks openraft for the membership it has just loaded from disk. `with_raft_state` takes a closure, runs it inside the Raft task and sends the result back, so we clone the few addresses we need and never hold a reference into state that another task owns. The older code polled a metrics channel every 100 ms for up to three seconds, because an empty answer there could also mean "not loaded yet". Asking the task itself has no such doubt, which matters now that every node takes this path: a node that never had a seat has nothing saved, and would have waited the three seconds at each start.
+
+`params.seeds` itself stays as it was. An empty list there also means "you're the first node, start a cluster", and a node that mixed up the two questions could start a second one. That's why only gossip gets the longer list. And a node without a council seat still has only its configured addresses, so list more than one.
+
 ### Testing convergence
 
 The most satisfying test: five nodes arranged in a ring, where each only knows its immediate neighbour. Can gossip propagate membership information to every node?

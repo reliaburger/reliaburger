@@ -114,6 +114,12 @@ current by itself. Keep the directory whole when you move it. Then give the node
 config with `[cluster] name` matching the cluster and `join` listing an
 existing member's gossip address (port 9443), and start `bun --cluster`.
 
+List more than one member in `join` if you can. After a restart a node looks for
+the cluster through these addresses and through the council members it had
+saved. A node without a council seat has saved none, so if the only address it
+lists is down, it stays out until that node is back. `relish setup` lists just
+the first node.
+
 On Linux as root, Bun runs its own nftables perimeter: only cluster members
 reach the API (9117) and the cluster ports. List a joining node's address in
 the members' `[security] bootstrap_peers` so it can enrol before gossip knows
