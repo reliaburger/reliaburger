@@ -1562,6 +1562,55 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
     d.stop().await;
     w.stop().await;
     l.stop().await;
+
+    // What each node's Raft log holds now, read from its store: the index
+    // and the leader (term and node) that wrote each entry. Two nodes that
+    // hold different entries at one index disagree about the log itself,
+    // not only about what they applied.
+    let mut logs: Vec<(&str, BTreeMap<u64, String>)> = Vec::new();
+    for (label, slot) in [("L", l_slot), ("W", w_slot), ("D", d_slot)] {
+        use openraft::storage::RaftLogReader as _;
+        let path = fence_data_dir(slot).join("raft").join("log.redb");
+        let mut store = reliaburger::council::durable_log::DurableLogStore::open(&path).unwrap();
+        let entries = store.try_get_log_entries(0..).await.unwrap();
+        let ids: BTreeMap<u64, String> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.log_id.index,
+                    format!(
+                        "T{}-N{}",
+                        entry.log_id.leader_id.term, entry.log_id.leader_id.node_id
+                    ),
+                )
+            })
+            .collect();
+        use openraft::storage::RaftLogStorage as _;
+        let committed = store.read_committed().await.unwrap();
+        let vote = store.read_vote().await.unwrap();
+        eprintln!(
+            "probe: {label}'s store: committed {committed:?}, vote {vote:?}; its log (index: \
+             written by): {ids:?}"
+        );
+        logs.push((label, ids));
+    }
+    let differing: Vec<String> = logs[0]
+        .1
+        .iter()
+        .filter_map(|(index, by_l)| {
+            let by_d = logs[2].1.get(index)?;
+            (by_l != by_d).then(|| format!("index {index}: L holds {by_l}, D holds {by_d}"))
+        })
+        .collect();
+    eprintln!(
+        "probe: indexes at which L's log and D's hold entries from different leaders: {}",
+        if differing.is_empty() {
+            "none".to_string()
+        } else {
+            differing.join("; ")
+        }
+    );
+
     for slot in SLOTS {
         let _ = std::fs::remove_dir_all(fence_data_dir(slot));
     }
