@@ -849,8 +849,10 @@ pub fn resolve_job_source_rules(
                 continue;
             }
             rules.push(ResolvedFirewallRule {
-                src_cgroup_id: job_source_key(namespace, job),
-                dst_app_id: destination.app_id,
+                key: FirewallKey::from_source(
+                    KernelIdentity::of_source(namespace, job),
+                    destination.identity,
+                ),
                 action: FIREWALL_ALLOW,
             });
         }
@@ -863,14 +865,15 @@ pub fn resolve_job_source_rules(
 
 The grant doesn't care whether any task of the job exists. It's sitting in the map before the first one starts, and a task only has to be bound to match it. Nobody waits for a tick.
 
-The key needs care, because the identity and real cgroup ids share one `u64` field. Kernel cgroup ids never reach bit 63, so `job_source_key` sets it: `1 << 63 | identity`. In the hook, the change is one extra lookup, taken only when the exact grant misses:
+The key has a field for each sort of source, a cgroup or a job's identity, and only one is ever filled in. (At first they shared one `u64`, and the identity had 32 bits. [Chapter 3](03-talking-to-each-other.md#thirty-two-bits-arent-a-name) tells how that went.) In the hook, the change is one extra lookup, taken only when the exact grant misses:
 
 ```c
 struct firewall_value *fw = bpf_map_lookup_elem(&firewall_map, &fw_key);
 if (!fw) {
-    __u32 *identity = bpf_map_lookup_elem(&cgroup_source_map, &cg);
-    if (identity) {
-        fw_key.src_cgroup_id = SOURCE_IDENTITY_TAG | (__u64)*identity;
+    struct identity *source = bpf_map_lookup_elem(&cgroup_source_map, &cg);
+    if (source) {
+        fw_key.src_cgroup_id = 0;
+        fw_key.src = *source;
         fw = bpf_map_lookup_elem(&firewall_map, &fw_key);
     }
 }

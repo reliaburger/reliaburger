@@ -417,11 +417,11 @@ The eBPF programs don't call back to Bun. They read from kernel-resident hash ma
 
 **`backend_map`**: Maps `(VIP, port)` pairs to backend arrays. Each entry holds up to 32 backends with their real IPs, ports, and health flags, plus a round-robin counter. When the connect hook intercepts a VIP connection, it looks up this map and picks a healthy backend. The userspace catalogue keeps every replica, including a thirty-third backend; DNS, ingress and unrelated services can still install the complete snapshot. For a service above the kernel array's capacity, each consumer chooses a deterministic pool of at most 32. Healthy local backends come first, then healthy remote backends, with a stable score from the consumer's node ID distributing remote choices across nodes. A client on one node reaches that node's selected pool; it is not promised access to all replicas through that one kernel array. Reordering the catalogue cannot change the selected pool.
 
-**`firewall_map`**: Maps `(source_cgroup_id, destination_app_id)` to allow/deny. This is how we enforce namespace isolation and per-app firewall rules at the connection level.
+**`firewall_map`**: Maps `(source, destination)` to allow/deny. This is how we enforce namespace isolation and per-app firewall rules at the connection level.
 
-**`cgroup_namespace_map`**: The supplementary map — `cgroup_id → namespace_id`. It's the quiet load-bearing one. The connect hook only runs the isolation check when it can find the *source's* namespace here; if the lookup misses, it lets the connection through. So an empty `cgroup_namespace_map` doesn't fail safe, it fails *open* — every cross-namespace connection is allowed. Populating it is what turns isolation on, and `firewall_map` then carries the explicit exceptions. We learned this the hard way: for a while the resolver that computed these entries had no production caller at all (the same "parsed but never wired" trap we hit with port mappings in Chapter 1). Both maps were empty in every running cluster, so namespace isolation was advertised but inert. The fix is a reconcile in Bun that, on every deploy, redeploy and stop, rebuilds both maps from the live service map and the running instances' cgroup ids — writing what should exist and deleting what shouldn't, so a departed workload's isolation identity can't linger on a cgroup id the kernel later reuses.
+**`cgroup_namespace_map`**: The supplementary map — `cgroup_id → namespace`. It's the quiet load-bearing one. The connect hook only runs the isolation check when it can find the *source's* namespace here; if the lookup misses, it lets the connection through. So an empty `cgroup_namespace_map` doesn't fail safe, it fails *open* — every cross-namespace connection is allowed. Populating it is what turns isolation on, and `firewall_map` then carries the explicit exceptions. We learned this the hard way: for a while the resolver that computed these entries had no production caller at all (the same "parsed but never wired" trap we hit with port mappings in Chapter 1). Both maps were empty in every running cluster, so namespace isolation was advertised but inert. The fix is a reconcile in Bun that, on every deploy, redeploy and stop, rebuilds both maps from the live service map and the running instances' cgroup ids — writing what should exist and deleting what shouldn't, so a departed workload's isolation identity can't linger on a cgroup id the kernel later reuses.
 
-**`destination_map`**: The second supplementary map, `(ip, port) → (app_id, namespace_id)`. It names who owns a *real* destination, so the isolation check runs on the addresses behind a VIP too. "Isolation on real addresses" below explains why it had to exist.
+**`destination_map`**: The second supplementary map, `(ip, port) → (app, namespace)`. It names who owns a *real* destination, so the isolation check runs on the addresses behind a VIP too. "Isolation on real addresses" below explains why it had to exist.
 
 All five are `BPF_MAP_TYPE_HASH` — kernel hash tables with O(1) lookup. The structs use `#[repr(C)]` so their memory layout matches exactly between the Rust code that writes the maps and the C eBPF code that reads them:
 
@@ -1003,16 +1003,16 @@ The fix (decision D3-B in the 0.2.0 audit) is a map from real destination to own
 
 The hook now looks up a non-VIP destination, exact port first, then port 0, and runs the same namespace check the VIP path runs. We pulled that check out into two small `static __always_inline` helpers, `source_namespace` and `isolation_denies`, so the VIP path and the real-address path can't drift apart. The same helper runs in `sendmsg4`, and in `connect6` and `sendmsg6` for v4-mapped addresses, because otherwise UDP and dual-stack sockets would each be a new door. (We've learned to count the doors.)
 
-A service's real addresses carry the service's own `app_id`, the same identity its VIP carries. That keeps `allow_from` simple: one grant covers both paths. A job publishes no service, so it gets an identity of its own, `0x8000_0000 | hash(namespace/name)`. VIP identities are `127.128.x.x` read as a `u32`, which is always below `0x8000_0000`, so the two ranges can't collide.
+A service's real addresses carry the service's own identity, the same one its VIP carries. That keeps `allow_from` simple: one grant covers both paths. A job publishes no service, so it gets an identity of its own, made from its namespace and name.
 
-What if two owners claim one address? It can happen for a moment: a catalogue entry naming a host port on another node that the node has since reused. Guessing would be a security decision made by accident. Instead, the reconcile marks the address *contested*, with a namespace id of `0xFFFFFFFF`. No source has that namespace, so every namespaced caller is refused until the owners agree. In Rust that's one call to the entry API:
+What if two owners claim one address? It can happen for a moment: a catalogue entry naming a host port on another node that the node has since reused. Guessing would be a security decision made by accident. Instead, the reconcile marks the address *contested*, and every namespaced caller is refused until the owners agree. In Rust that's one call to the entry API:
 
 ```rust
 entries
     .entry(key)
     .and_modify(|current: &mut DestinationValue| {
         if *current != value {
-            *current = DestinationValue { app_id: 0, namespace_id: NAMESPACE_CONTESTED };
+            *current = current.contested();
         }
     })
     .or_insert(value);
@@ -1025,6 +1025,39 @@ Socket hooks only see sockets, though. A raw socket hand-crafts packets that no 
 Host `exec` and `script` workloads needed one more piece. They never ran in a cgroup of their own, so the hook couldn't tell which namespace they belonged to, and they bypassed isolation entirely. Now the owned process runtime's execution gate writes `0` to `cgroup.procs` of the workload's cgroup just before it `exec`s the command (writing `0` moves the writer), and the agent binds that cgroup before start, exactly as it does for a container. Be clear about what this buys: a host command running as root can write itself into another cgroup. Isolation keeps honest host commands in bounds; it doesn't contain hostile root code. Processes outside Reliaburger's cgroups (sshd, cron, Bun itself) were never inside the policy and still aren't.
 
 The Lima tests prove each path with a listener on a loopback address of its own, so a test's map entries can't touch another test's traffic: `cross_namespace_connect_to_container_ip_is_denied`, `cross_namespace_connect_to_node_host_port_is_denied`, `allow_from_opens_the_real_address_path_too` and `exec_workload_is_held_to_its_namespace`. One kernel can't host two Buns (only one may own the root cgroup's hooks), so the cross-node case is a catalogue entry naming a "remote" node at its own loopback address.
+
+### Thirty-two bits aren't a name
+
+What goes into those maps to say "namespace `shop`"? A map key has a fixed size and a name doesn't, so we hash the name. For a long time the hash was 32 bits wide, and it had been there since the first release. Is that enough?
+
+It depends on what you're afraid of. With 100 namespaces, the chance that two of them share a number by accident is about one in a million. We could live with that. But nobody has to wait for an accident. The hash is public, and so is everything that goes into it. Somebody who wants the number of `reports/nightly` can try names until one fits. It took one core of a Mac under three minutes to find `guest/ja05bd40a`.
+
+And a job's number was all that a grant held. If the secrets service says `allow_from = ["reports/nightly"]`, then a job called `ja05bd40a` in the `guest` namespace got in too. Your token only lets you deploy to `guest`? That's plenty. You pick the name.
+
+We first thought of refusing a name whose number is taken. Then we did the sums. With 100,000 job names, an honest cluster has two that clash about two times out of three. That rule would annoy people who did nothing wrong, so we widened the hash instead:
+
+```rust
+fn of(kind: Kind, parts: &[&str]) -> Self {
+    let mut hash = Sha256::new();
+    hash.update([kind as u8]);
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    let digest = hash.finalize();
+    let mut bytes = [0; IDENTITY_BYTES];
+    bytes.copy_from_slice(&digest[..IDENTITY_BYTES]);
+    Self(bytes)
+}
+```
+
+`&[&str]` is a slice of string slices: the function borrows a list of names and owns none of them. `kind as u8` turns a fieldless enum into its number. `copy_from_slice` panics when the lengths differ, which looks dangerous in production code, but both are `IDENTITY_BYTES` here.
+
+Why the length in front of each part? Because `a/b` + `c` and `a` + `b/c` are the same text once you join them with a slash, and then no hash in the world can tell them apart. The kind in front does the same job for a namespace and a job with the same name.
+
+The result is a type, `KernelIdentity`, not a number. That helped more than we expected. The old code had three sorts of `u32` (a namespace, an app and a job), and one of them was also "contested" if it was `0xFFFFFFFF`. Two more cases were told apart by setting the top bit. A `u32` lets you do that. The new type has no spare values to borrow, so "contested" had to become a field, and the code got easier to read.
+
+`a_job_cant_use_a_grant_that_names_another_job_with_the_same_32_bit_number` runs the attack against the real kernel hook, with exactly those two names. We wrote it while the hole was still there, and it passed by getting in. Now it passes by being refused.
 
 ### Running Linux tests from a MacBook
 

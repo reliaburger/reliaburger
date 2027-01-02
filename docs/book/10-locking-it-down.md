@@ -2635,10 +2635,10 @@ Addresses follow the same rule. With the backend map frozen, Retire used to stop
 ```rust
 pub fn delete_destination_firewall_state(
     bpf: &mut aya::Ebpf,
-    destination_app_id: u32,
+    destination: KernelIdentity,
 ) -> Result<(), FirewallMapError> {
     for key in list_firewall_keys(bpf)? {
-        if key.dst_app_id == destination_app_id {
+        if key.dst == destination {
             delete_firewall_entry(bpf, key)?;
         }
     }
@@ -2652,7 +2652,7 @@ It reads the keys from the kernel rather than from the agent's cached set. A cac
 
 A firewall rule says "this source may reach that destination", and we had both halves subtly wrong.
 
-The destination id used to be a hash of the service name. So `permitted/database` and `private/database` shared an id, and a rule allowing one allowed both; the physical test connected to both happily. The id is now the service's allocated VIP as an integer, `u32::from(vip.0)` (Rust's standard `From` conversion from an IPv4 address). VIP allocation already resolves collisions between namespaced services, so the firewall inherits that decision instead of inventing another hash.
+The destination id used to be a hash of the service name. So `permitted/database` and `private/database` shared an id, and a rule allowing one allowed both; the physical test connected to both happily. The id now comes from the service's allocated VIP. VIP allocation already resolves collisions between namespaced services, so the firewall inherits that decision instead of inventing another hash.
 
 The source side had three holes. First, under Runc there's a launcher process on the host that watches the container, and we were looking up *its* cgroup, while traffic comes from the container's. `Grill::workload_cgroup` now asks the runtime for the container's own init process and checks it's in the cgroup we requested. Second, sources were taken from the service catalogue, so a worker that only makes outgoing calls, and advertises no port, never got a namespace identity. Sources now come from verified workload cgroups, and the agent publishes a workload's source policy before it lets the workload (or a job) start: the same create, program, start ordering as egress. Third, init containers. When the first of two init containers exited, Runc removed the shared cgroup; recreating the same path gave it a new kernel id, and the old entries no longer applied to anything. The agent now reruns the pre-start policy step after every init container. Each init container also gets its own instance id (`default__web-0__init-0`) and stays owned until its exit is observed, so a failed init can't be retired while it's still running.
 

@@ -195,8 +195,8 @@ struct backend_endpoint {
 struct backend_value {
     __u32 count;                              // total number of backends (healthy + unhealthy)
     __u32 rr_index;                           // round-robin counter (atomically incremented)
-    __u32 app_id;                             // app identifier for firewall lookups
-    __u32 namespace_id;                       // namespace identifier for isolation checks
+    struct identity app;                      // the service, as grants name it
+    struct identity namespace;                // the namespace that owns it
     struct backend_endpoint backends[MAX_BACKENDS];  // backend array
 };
 ```
@@ -228,24 +228,38 @@ pub struct BackendEndpoint {
 pub struct BackendValue {
     pub count: u32,
     pub rr_index: u32,
-    pub app_id: u32,
-    pub namespace_id: u32,
+    pub app: KernelIdentity,
+    pub namespace: KernelIdentity,
     pub backends: [BackendEndpoint; MAX_BACKENDS],
 }
 ```
 
+### Identities
+
+The kernel can't compare names of any length, so its maps hold a `KernelIdentity` instead (`src/onion/identity.rs`, `struct identity` in C): the first 128 bits of a SHA-256 over a byte for the kind and then each part of the name, with its length in front.
+
+| Kind | Byte | Made from |
+|---|---|---|
+| Namespace | 1 | its name |
+| Source of a grant | 2 | namespace and name, as `allow_from` has them |
+| Destination without a service, such as a job | 3 | namespace and name |
+| Service | 4 | its virtual address |
+
+The kinds and lengths mean that two different names never give the same bytes to hash. 128 bits means that nobody can search for a second name with the same identity. Until 0.4.3 these were 32-bit numbers, and a job could be given a name that matched another namespace's grant. No identity is reserved: where a map needs "contested" or "no name", that's a field of its own.
+
+Nodes store identities, in pinned maps and in `egress-owners.checkpoint`, so the hash, its width and its encoding are part of the node's format. Bun refuses maps that another format left behind, by version and by layout. The old hooks keep enforcing until the machine reboots.
+
 ### BPF Map: `firewall_map`
 
-Maps `(source_cgroup_id, destination_app_id)` to an allow/deny decision. The
-implemented destination ID is the allocated service VIP represented as a
-host-order `u32`, including collision resolution, rather than a hash of the bare
-application name. This keeps same-named destinations in different namespaces
-from sharing a grant. Used for both namespace isolation (default) and per-app `firewall.allow_from` rules.
+Maps a source and a destination to an allow/deny decision. The source is one
+cgroup, or every task of one job (see `cgroup_source_map`). A service is
+identified by its allocated VIP, so same-named destinations in different
+namespaces never share a grant. Used for both namespace isolation (default) and per-app `firewall.allow_from` rules.
 
 ```
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 262144 (supports up to ~500 apps/node * 512 destination apps)
-Key size:    16 bytes
+Key size:    40 bytes
 Value size:  4 bytes
 Flags:       BPF_F_NO_PREALLOC
 ```
@@ -254,9 +268,9 @@ Flags:       BPF_F_NO_PREALLOC
 
 ```c
 struct firewall_key {
-    __u64 src_cgroup_id;   // cgroup ID of the calling process (stable across restarts)
-    __u32 dst_app_id;      // app identifier of the destination service
-    __u32 _pad;
+    __u64 src_cgroup_id;   // cgroup ID of the calling process, or 0 when src names it
+    struct identity src;   // all zeroes when the source is one cgroup
+    struct identity dst;   // the destination
 };
 ```
 
@@ -275,8 +289,8 @@ struct firewall_value {
 #[derive(Copy, Clone, Debug)]
 pub struct FirewallKey {
     pub src_cgroup_id: u64,
-    pub dst_app_id: u32,
-    pub _pad: u32,
+    pub src: [u64; 2],
+    pub dst: KernelIdentity,
 }
 
 #[repr(C)]
@@ -302,7 +316,7 @@ A clustered consumer sets `enforced` when it recovers its consumer ownership (ex
 
 ### Supplementary BPF Map: `cgroup_namespace_map`
 
-Maps a cgroup ID to its namespace ID, used by the eBPF program to enforce default namespace isolation without requiring an explicit firewall_map entry for every possible pair.
+Maps a cgroup ID to its namespace's identity, used by the eBPF program to enforce default namespace isolation without requiring an explicit firewall_map entry for every possible pair.
 
 Bun binds every running instance's cgroup here, and each running sidecar's cgroup (`<instance cgroup>-sidecar-<name>`, a sibling of its app's) under its app's identity, so a sidecar gets its app's namespace and the same `firewall_map` grants (#1426). A cgroup with no entry falls back to its `/reliaburger/<namespace>` ancestor, which is bound only while a delegated job of that namespace runs on the node; a caller with neither is treated as a host process and isn't held to namespace policy, which is why every workload cgroup must be bound. A sidecar whose cgroup the runtime can't name yet (still being created, or just restarted) leaves the sync stale, so the next tick retries it.
 
@@ -310,7 +324,7 @@ Bun binds every running instance's cgroup here, and each running sidecar's cgrou
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 65536
 Key size:    8 bytes
-Value size:  4 bytes
+Value size:  16 bytes
 Flags:       BPF_F_NO_PREALLOC
 ```
 
@@ -320,19 +334,19 @@ struct cgroup_ns_key {
 };
 
 struct cgroup_ns_value {
-    __u32 namespace_id;
+    struct identity namespace;
 };
 ```
 
 ### Supplementary BPF Map: `cgroup_source_map`
 
-Maps a delegated task's cgroup ID to its run identity, `hash(namespace/job)` (#737). A task inherits its namespace from the `/reliaburger/<namespace>` ancestor binding, so it has no `firewall_map` grant of its own cgroup. When the exact `(source cgroup, destination)` grant misses, the hook looks the source cgroup up here and tries again with the key's source set to `SOURCE_IDENTITY_TAG | identity` (`1 << 63`; kernel cgroup ids never reach that bit). Bun writes one such grant for every cross-namespace `namespace/name` an `allow_from` names, whether or not a job of that name is running, so the grant is in place before the first task starts. Only the delegated task runtime binds a cgroup here, before the task runs: owned runc makes a container's cgroup only when `start` runs it, so the runtime creates the task's cgroup directory first and binds that (#1021); it unbinds it when the task retires, and startup clears whatever the previous Bun left. An app's cgroup is never bound here; apps keep their per-cgroup grants, so the run-identity grant widens nothing an app could already reach.
+Maps a delegated task's cgroup ID to its run identity, which covers its namespace and job (#737). A task inherits its namespace from the `/reliaburger/<namespace>` ancestor binding, so it has no `firewall_map` grant of its own cgroup. When the exact `(source cgroup, destination)` grant misses, the hook looks the source cgroup up here and tries again with that identity as the source and cgroup 0 (real cgroup ids start at 1). Bun writes one such grant for every cross-namespace `namespace/name` an `allow_from` names, whether or not a job of that name is running, so the grant is in place before the first task starts. Only the delegated task runtime binds a cgroup here, before the task runs: owned runc makes a container's cgroup only when `start` runs it, so the runtime creates the task's cgroup directory first and binds that (#1021); it unbinds it when the task retires, and startup clears whatever the previous Bun left. An app's cgroup is never bound here; apps keep their per-cgroup grants, so the run-identity grant widens nothing an app could already reach.
 
 ```
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 65536
 Key size:    8 bytes (cgroup ID)
-Value size:  4 bytes (run identity)
+Value size:  16 bytes (run identity)
 Flags:       BPF_F_NO_PREALLOC
 ```
 
@@ -344,7 +358,7 @@ Maps a real IPv4 destination to the namespace and destination identity that own 
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 131072
 Key size:    8 bytes
-Value size:  8 bytes
+Value size:  40 bytes
 Flags:       BPF_F_NO_PREALLOC
 ```
 
@@ -356,8 +370,10 @@ struct destination_key {
 };
 
 struct destination_value {
-    __u32 app_id;        /* the firewall_map destination identity */
-    __u32 namespace_id;  /* owner, or 0xFFFFFFFF when contested */
+    struct identity app;        /* the firewall_map destination */
+    struct identity namespace;  /* owning namespace */
+    __u32 contested;            /* 1 = two owners claim it: deny all */
+    __u32 _pad;
 };
 ```
 
@@ -367,7 +383,7 @@ Bun rebuilds it from scratch with the namespace and firewall maps (`sync_firewal
 - every backend in the replicated catalogue on any node, this one included, at its node address and published host port, which is the DNAT target another node's workload dials;
 - port 0 (every port) of each local workload's container address, including jobs and delegated task containers.
 
-An address two owners claim at once (a stale catalogue meeting a reused host port) becomes contested: its namespace is `0xFFFFFFFF`, which no source has, so every namespaced caller is refused until the owners agree. The hooks look up the exact `(ip, port)` first, then `(ip, 0)`. A service's real addresses carry the service's `app_id`, so one `allow_from` grant covers its VIP and its real addresses. A job's identity is `0x8000_0000 | hash(namespace/name)`, which no VIP-derived id can equal.
+An address two owners claim at once (a stale catalogue meeting a reused host port) becomes contested, and every namespaced caller is refused until the owners agree. The hooks look up the exact `(ip, port)` first, then `(ip, 0)`. A service's real addresses carry the service's identity, so one `allow_from` grant covers its VIP and its real addresses. A job's identity is of another kind, so it never equals a service's.
 
 Traffic that never meets a socket hook (raw sockets, or a container dialling this node's address at a published host port, which the portmap DNAT forwards; the DNAT rule matches only destinations local to the node, so the same port on another node or an outside service is left alone) is checked again on the forward path by the `reliaburger_isolation` nftables table (`src/firewall/isolation.rs`). It holds each local workload address in a per-namespace set and drops a packet from one host veth to another workload's address unless the namespaces match, `allow_from` granted the pair, or the packet answers an allowed connection.
 
