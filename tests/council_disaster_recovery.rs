@@ -1308,11 +1308,19 @@ async fn slow_gossip_restart_never_acknowledges_on_the_old_epoch() {
 // Probe: a voter that comes back under its name with an empty data directory.
 // ---------------------------------------------------------------------------
 
-/// PROBE, written to fail while the bug it describes is real. It is left out
-/// of `make test-cluster` by name, and `make test-wiped-voter-probes` runs it
-/// with the tests below. It watches the returning leader for thirty
-/// seconds; for the two-minute watch, which is longer than nextest allows
-/// one test:
+/// PROBE, written to fail while the bug it describes is real (#3518). That
+/// issue owns it and the three tests below: no gate runs them, and
+/// `make test-cluster` leaves them out by name until the fix moves them
+/// into it. To run the four by hand, on a multi-core host:
+///
+/// ```text
+/// RELIABURGER_CLUSTER_TESTS=1 cargo nextest run --test council_disaster_recovery \
+///     --run-ignored=only --no-fail-fast \
+///     -E 'test(/empty_data_directory|^a_wiped_voter_enrolled_under_a_new_name/)'
+/// ```
+///
+/// This one watches the returning leader for thirty seconds; for the
+/// two-minute watch, which is longer than nextest allows one test:
 ///
 /// ```text
 /// RELIABURGER_CLUSTER_TESTS=1 RELIABURGER_PROBE_LONG_WATCH=1 \
@@ -1342,7 +1350,7 @@ async fn slow_gossip_restart_never_acknowledges_on_the_old_epoch() {
 /// again" by starting on an empty data directory with a seed, which is
 /// what a node does once it is enrolled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "probe that fails on purpose until a wiped voter is handled; run with make test-wiped-voter-probes"]
+#[ignore = "probe that fails on purpose until a wiped voter is handled (#3518)"]
 async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accepted_change() {
     assert!(
         cluster_tests_enabled(),
@@ -1637,8 +1645,8 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
 }
 
 /// PROBE, the other half: the leader stays up while a voter loses its data
-/// directory and comes back under its name. `make test-wiped-voter-probes`
-/// runs it (it is left out of `make test-cluster` by name too).
+/// directory and comes back under its name. #3518 owns it, and the comment
+/// on the probe above says how to run it by hand.
 ///
 /// The leader has recorded how far that voter's log matched. The voter now
 /// answers with an empty log, which Raft never expects of a voter.
@@ -1648,7 +1656,7 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
 /// writes, and the returned voter ends up with everything the council
 /// accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "probe for the leader's side of a wiped voter; run with make test-wiped-voter-probes"]
+#[ignore = "probe for the leader's side of a wiped voter (#3518)"]
 async fn a_leader_keeps_serving_when_a_voter_returns_with_an_empty_data_directory() {
     assert!(
         cluster_tests_enabled(),
@@ -1774,7 +1782,7 @@ async fn a_leader_keeps_serving_when_a_voter_returns_with_an_empty_data_director
 /// join token and no certificate, and the machine starts on an empty data
 /// directory, at its old address, with a seed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "probe: plaintext at the old address, a debug build's leader panics; run with make test-wiped-voter-probes"]
+#[ignore = "probe: plaintext at the old address, a debug build's leader panics (#3518)"]
 async fn a_wiped_voter_enrolled_under_a_new_name_takes_the_dead_seat_and_nothing_is_lost() {
     a_wiped_voter_returns_under_a_new_name([18, 19, 20], None).await;
 }
@@ -1783,7 +1791,7 @@ async fn a_wiped_voter_enrolled_under_a_new_name_takes_the_dead_seat_and_nothing
 /// listens where the old voter never did, so nothing the leader sends to
 /// the old voter's address can reach it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires RELIABURGER_CLUSTER_TESTS=1; run with make test-wiped-voter-probes until the fix moves it into the cluster gate"]
+#[ignore = "probe: a wiped voter back under a new name and address; #3518 moves it into the cluster gate"]
 async fn a_wiped_voter_enrolled_under_a_new_name_and_address_takes_the_dead_seat_and_nothing_is_lost()
  {
     a_wiped_voter_returns_under_a_new_name([21, 22, 23], Some(24)).await;
