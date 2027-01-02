@@ -339,7 +339,7 @@ impl fmt::Display for UnplacedReason {
 ///
 /// `R` is the reason's type: the scheduler's own in council state, and one
 /// that can be unknown in an answer from a node on a later release
-/// ([`ReportedShortfall`](crate::bun::diagnostics::ReportedShortfall)).
+/// ([`ReportedShortfall`](crate::reported::ReportedShortfall)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unschedulable<R = UnplacedReason> {
     /// Replicas placed.
@@ -350,7 +350,7 @@ pub struct Unschedulable<R = UnplacedReason> {
     pub reason: R,
 }
 
-impl From<Unschedulable> for crate::bun::diagnostics::ReportedShortfall {
+impl From<Unschedulable> for crate::reported::ReportedShortfall {
     fn from(short: Unschedulable) -> Self {
         Self {
             placed: short.placed,

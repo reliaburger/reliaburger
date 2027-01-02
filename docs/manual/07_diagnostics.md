@@ -847,7 +847,7 @@ means, the numbers that decide it and the line of code that does (see
 | `volume-home-not-ready` | warning, critical after a minute | An app waits because the node holding its volume isn't ready, or can't run the app as its spec asks |
 | `volume-home-cordoned` | critical, a warning when only a bun upgrade, an OS rollout or a fault holds the cordon | An app waits because the node holding its volume is cordoned. The suggestion is `relish uncordon` for an operator's cordon or drain. The others end their own cordon, and the suggestion names the command that follows them |
 | `volume-home-full` | critical | An app waits because the node holding its volume doesn't have room for it. Move another app off the node, or ask for less |
-| `volume-home-problem` | critical | An app waits for the node holding its volume for a reason this `relish` is too old to know. The title has the leader's words; upgrade `relish` |
+| `volume-home-problem` | critical | An app waits for the node holding its volume for a reason this `relish` doesn't know. The title has the leader's words. If the cluster runs a later release, upgrade `relish` |
 | `placement-label-mismatch` | warning | An app with a managed volume runs on a node that doesn't have a label it requires. It stays with its data until you `relish move` it to a node that matches, or change the requirement |
 | `replicas-unknown` | warning | An app's replicas are on a suspect or dead node: they may still run |
 | `unschedulable` | warning | Some of an app's replicas have no node |

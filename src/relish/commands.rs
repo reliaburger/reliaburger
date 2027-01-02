@@ -2870,8 +2870,9 @@ fn render_rollout_waits(waits: &[crate::cluster::rollout::RolloutWait]) -> Strin
             }
             if wait.reason == RolloutWaitReason::Unknown {
                 return format!(
-                    "rollout {} waits on {node}, for a reason this `relish` is too old to know: \
-                     upgrade `relish` to see it, and don't decommission {node} over it\n",
+                    "rollout {} waits on {node}, for a reason this `relish` can't read; if \
+                     the cluster runs a later release, upgrade `relish` to see it, and don't \
+                     decommission {node} over it\n",
                     wait.rollout
                 );
             }

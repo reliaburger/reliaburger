@@ -1928,7 +1928,11 @@ pub enum Reported<T> {
 }
 ```
 
-The `T` is a *type parameter*, like a template argument in C++ or a type parameter in Go: `Reported<UnplacedReason>` is the enum with `UnplacedReason` in the first arm. `untagged` tells serde to write no arm name, and to try the arms in order when it reads. A reason we know lands in `Known`. Anything else is still valid JSON, so it lands in `Unknown` and the other forty apps' rows read as usual. `Display` then says "a reason this release doesn't know (no_gpu_driver)", which you can at least search for.
+The `T` is a *type parameter*, like a template argument in C++ or a type parameter in Go: `Reported<UnplacedReason>` is the enum with `UnplacedReason` in the first arm. `untagged` tells serde to write no arm name, and to try the arms in order when it reads. A reason we know lands in `Known`. Anything else is still valid JSON, so it lands in `Unknown` and the other forty apps' rows read as usual. `Display` then says "a value this release can't read (no_gpu_driver)", which you can at least search for.
+
+Notice what it doesn't say: that the other side is newer. `untagged` tries `T`, and when that fails it throws the error away and tries the next arm, so a value of ours with a typo in it lands in `Unknown` too. `why_unreadable` decodes the JSON as a `T` once more, only to get the error back.
+
+The wrapper has a trap as well. It turns an answer that fails into an answer with a hole in it, and somebody has to look at the hole. Write `.known().unwrap_or_default()` on a list of volumes and a list nobody could read becomes an empty one: "nothing there, go ahead and delete". So `Reported` belongs only around values whose reader checks for `Unknown`.
 
 `a_waiting_app_says_which_of_the_seven_reasons_applies` goes through a table of seven ways to break a node and checks the code for each, and `a_replica_waiting_beside_a_running_one_says_which_reason_applies` does the same with a healthy replica next to it. `a_pass_that_only_finds_a_wait_is_answered_and_commits_nothing` runs the loop `bun` runs on a real council, waits for two more passes and compares the last Raft log index. It hasn't moved.
 

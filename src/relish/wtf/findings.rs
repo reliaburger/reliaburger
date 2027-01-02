@@ -790,7 +790,7 @@ pub const FINDINGS: &[FindingKind] = &[
     FindingKind {
         id: "volume-home-problem",
         severities: CRITICAL,
-        meaning: "a managed-volume app waits for the node holding its volume, for a reason this `relish` is too old to know; the title has the leader's own words",
+        meaning: "a managed-volume app waits for the node holding its volume, for a reason this `relish` doesn't know; the title has the leader's own words",
         thresholds: &[],
     },
     FindingKind {

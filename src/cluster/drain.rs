@@ -876,7 +876,7 @@ pub struct WaitingWorkload {
     /// The replica's ordinal.
     pub ordinal: u32,
     /// Why the scheduler found no node for a replacement.
-    pub reason: crate::bun::diagnostics::Reported<crate::meat::types::UnplacedReason>,
+    pub reason: crate::reported::Reported<crate::meat::types::UnplacedReason>,
     /// The app's `required` placement labels, when the reason is that no
     /// node has them; empty otherwise.
     pub required: Vec<String>,

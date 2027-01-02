@@ -369,7 +369,7 @@ impl AppPlacement {
             .iter()
             .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
         let reachable = app.scheduled_replicas.saturating_sub(unseen_count);
-        let reason_word = |short: &crate::bun::diagnostics::ReportedShortfall| {
+        let reason_word = |short: &crate::reported::ReportedShortfall| {
             serde_json::to_value(&short.reason)
                 .ok()
                 .and_then(|reason| reason.as_str().map(str::to_string))

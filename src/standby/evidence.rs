@@ -283,7 +283,7 @@ impl StandbyEvidence {
                 match state {
                     StandbyState::Stale if self.too_old() => ", too old to fail over by itself",
                     StandbyState::Stale => ", late: soon too old to fail over by itself",
-                    StandbyState::Unknown => ", in a state this release doesn't know",
+                    StandbyState::Unknown => ", in a state this release can't read",
                     _ => "",
                 },
             ),

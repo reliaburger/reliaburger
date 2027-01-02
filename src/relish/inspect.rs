@@ -341,7 +341,7 @@ pub fn describe_rehearsal(last: &crate::rehearsal::LastRehearsal) -> String {
         crate::rehearsal::LastOutcome::Passed => "passed".to_string(),
         crate::rehearsal::LastOutcome::Failed { code, .. } => format!("failed ({code})"),
         crate::rehearsal::LastOutcome::Unknown => {
-            "ended in a way this `relish` is too old to know".to_string()
+            "ended in a way this `relish` can't read".to_string()
         }
     };
     let point = last

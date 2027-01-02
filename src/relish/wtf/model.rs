@@ -300,7 +300,7 @@ pub struct ReplicaObservation {
     /// node (#702). It's the scheduler's own value, so a dead node an app
     /// is pinned to can be told from a lack of room (#2809).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unschedulable: Option<crate::bun::diagnostics::ReportedShortfall>,
+    pub unschedulable: Option<crate::reported::ReportedShortfall>,
     /// The app's current spec failed to roll out on a node, so the leader
     /// holds the other nodes on the previous spec (#692).
     #[serde(default, skip_serializing_if = "Option::is_none")]

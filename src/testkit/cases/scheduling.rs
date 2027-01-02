@@ -199,7 +199,7 @@ async fn schedule_rejects_app_exceeding_namespace_quota(
             .find(|e| e.app == "quota-b" && e.namespace == ctx.namespace)
             .and_then(|e| e.blocked.clone());
         match blocked {
-            Some(crate::bun::diagnostics::Reported::Known(
+            Some(crate::reported::Reported::Known(
                 crate::meat::quota::QuotaError::MaxAppsExceeded { .. },
             )) => break,
             Some(other) => {

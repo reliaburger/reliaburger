@@ -1267,13 +1267,13 @@ fn dead_nodes(inputs: &WtfInputs) -> BTreeSet<String> {
 /// reason. Only a missing writer-lease fence (#3284) needs something other
 /// than nodes, room, labels or an allowlist.
 fn unschedulable_suggestion(
-    reason: &crate::bun::diagnostics::Reported<crate::meat::types::UnplacedReason>,
+    reason: &crate::reported::Reported<crate::meat::types::UnplacedReason>,
 ) -> &'static str {
-    use crate::bun::diagnostics::Reported;
+    use crate::reported::Reported;
     match reason {
         Reported::Unknown(_) => {
-            "the cluster runs a later release than this `relish`, which doesn't know the reason; \
-             upgrade `relish` and run `relish wtf` again"
+            "this `relish` can't read the reason the leader gave; if the cluster runs a later \
+             release, upgrade `relish` and run `relish wtf` again"
         }
         Reported::Known(crate::meat::types::UnplacedReason::NoWriterLease) => {
             "run Bun on rootful runc on at least one node (rootless runc can't stop an app \
@@ -1865,7 +1865,7 @@ fn check_rehearsals(inputs: &WtfInputs, report: &mut WtfReport) {
             continue;
         };
         if last.outcome == crate::rehearsal::LastOutcome::Unknown {
-            report.unknown.push(too_old_to_know(
+            report.unknown.push(cant_read(
                 "last_rehearsal",
                 app,
                 "how its last recovery rehearsal ended",
@@ -1878,13 +1878,13 @@ fn check_rehearsals(inputs: &WtfInputs, report: &mut WtfReport) {
 }
 
 /// An UNKNOWN row for `what` about an app, which the leader answered with a
-/// word this `relish` doesn't know: the leader runs a later release (#3485).
-fn too_old_to_know(source: &str, app: &ReplicaObservation, what: &str) -> WtfUnknown {
+/// word this `relish` can't read (#3485).
+fn cant_read(source: &str, app: &ReplicaObservation, what: &str) -> WtfUnknown {
     WtfUnknown {
         source: source.to_string(),
         reason: format!(
-            "the cluster runs a later release than this `relish`, which doesn't know its word \
-             for {what}; upgrade `relish` and run this again"
+            "this `relish` can't read what the leader says about {what}; if the cluster runs a \
+             later release, upgrade `relish` and run `relish wtf` again"
         ),
         affected_resource: app_resource(&app.app, &app.namespace),
     }
@@ -1906,7 +1906,7 @@ fn rehearsal_finding(
             Some(format!("its scratch copy wasn't confirmed gone: {reason}"))
         }
         crate::rehearsal::LastCleanup::Unknown => {
-            Some("this `relish` is too old to know whether its scratch copy is gone".to_string())
+            Some("this `relish` can't read whether its scratch copy is gone".to_string())
         }
     };
     let (title, mut details) = match &last.outcome {
@@ -1963,7 +1963,7 @@ fn check_rollouts(inputs: &WtfInputs, report: &mut WtfReport) {
     {
         for wait in &app.rollout_waiting_on {
             if wait.reason == crate::cluster::rollout::RolloutWaitReason::Unknown {
-                report.unknown.push(too_old_to_know(
+                report.unknown.push(cant_read(
                     "rollout_waiting_on",
                     app,
                     &format!("why rollout {} waits on {}", wait.rollout, wait.node),
@@ -2315,8 +2315,8 @@ fn home_problem_finding(
             finding(
                 "volume-home-problem",
                 format!(
-                    "this `relish` is older than the cluster and doesn't know what ends this \
-                     wait; upgrade `relish` and run `relish wtf` again; {keep}"
+                    "this `relish` doesn't know what ends this wait; if the cluster runs a later \
+                     release, upgrade `relish` and run `relish wtf` again; {keep}"
                 ),
             ),
         ),
@@ -3575,11 +3575,11 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     ),
                 ));
             }
-            crate::standby::StandbyState::Unknown => report.unknown.push(too_old_to_know(
-                "standby",
-                app,
-                "where its standby copy stands",
-            )),
+            crate::standby::StandbyState::Unknown => {
+                report
+                    .unknown
+                    .push(cant_read("standby", app, "where its standby copy stands"))
+            }
             crate::standby::StandbyState::Seeding => seeding += 1,
             crate::standby::StandbyState::Current => current += 1,
         }
@@ -12139,7 +12139,11 @@ pub(super) mod tests {
                 .iter()
                 .find(|row| row.source == source)
                 .unwrap_or_else(|| panic!("no {source} row: {:?}", report.unknown));
-            assert!(row.reason.contains("upgrade `relish`"), "{}", row.reason);
+            assert!(
+                row.reason.contains("if the cluster runs a later release"),
+                "{}",
+                row.reason
+            );
         }
         assert!(report.ok.iter().all(|ok| ok.id != "standby"));
         assert!(
@@ -12153,11 +12157,14 @@ pub(super) mod tests {
             db.unschedulable = Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: 1,
-                reason: crate::bun::diagnostics::Reported::Unknown("no_gpu_driver".into()),
+                reason: crate::reported::Reported::Unknown("no_gpu_driver".into()),
             });
         }));
         let suggestion = suggestions(&report)["unschedulable"].to_string();
-        assert!(suggestion.contains("upgrade `relish`"), "{suggestion}");
+        assert!(
+            suggestion.contains("if the cluster runs a later release"),
+            "{suggestion}"
+        );
     }
 
     /// #423: a volume app waiting for its home node is an outage, so it is

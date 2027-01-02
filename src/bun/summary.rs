@@ -551,7 +551,7 @@ pub fn unseen_cover_shortfall(desired: u32, accounted: u32, unseen: &[UnseenRepl
 /// labels`.
 pub fn describe_unknown(
     unseen: &[UnseenReplicas],
-    short: Option<&crate::bun::diagnostics::ReportedShortfall>,
+    short: Option<&crate::reported::ReportedShortfall>,
 ) -> String {
     let mut text = unseen
         .iter()

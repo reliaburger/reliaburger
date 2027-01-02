@@ -521,7 +521,7 @@ pub struct DesiredAppEvidence {
     /// Why the scheduler won't place the app: its namespace quota has no
     /// room. `None` when nothing blocks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked: Option<Reported<crate::meat::quota::QuotaError>>,
+    pub blocked: Option<crate::reported::Reported<crate::meat::quota::QuotaError>>,
     /// What's wrong with a node that holds this app's managed volume, as the
     /// leader's last scheduling pass found it (#3485). The scheduler waits
     /// for that node rather than start the app elsewhere on an empty volume
@@ -539,7 +539,7 @@ pub struct DesiredAppEvidence {
     /// of how many, and why the rest have no node (#702). `None` when every
     /// replica is placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unschedulable: Option<ReportedShortfall>,
+    pub unschedulable: Option<crate::reported::ReportedShortfall>,
     /// The nodes that hold this app's managed volumes, live or not: where
     /// each replica is placed, or when it isn't (a stopped app, a replica a
     /// forced drain holds stopped), where it last ran. Snapshot requests go there, whichever node receives them
@@ -601,62 +601,6 @@ pub struct DesiredAppEvidence {
     /// it. `None` when it was never rehearsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
-}
-
-/// A value in an answer from another node, which may run a later release than
-/// this one: the value, or, when it's one this release doesn't know, the JSON
-/// it came as.
-///
-/// The council stores the same types and has to refuse what it doesn't know,
-/// so they have no arm of their own for it. An answer is read one value at a
-/// time instead: one app's new reason mustn't make every app's row unreadable
-/// (#3485). A reader treats `Unknown` as "can't tell", never as "nothing is
-/// wrong".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Reported<T> {
-    /// A value this release knows.
-    Known(T),
-    /// One it doesn't, as it came.
-    Unknown(serde_json::Value),
-}
-
-/// [`Unschedulable`](crate::meat::types::Unschedulable) as an answer has it.
-pub type ReportedShortfall =
-    crate::meat::types::Unschedulable<Reported<crate::meat::types::UnplacedReason>>;
-
-impl<T> Reported<T> {
-    /// The value, if this release knows it.
-    pub fn known(self) -> Option<T> {
-        match self {
-            Self::Known(value) => Some(value),
-            Self::Unknown(_) => None,
-        }
-    }
-}
-
-impl<T> From<T> for Reported<T> {
-    fn from(value: T) -> Self {
-        Self::Known(value)
-    }
-}
-
-impl<T: std::fmt::Display> std::fmt::Display for Reported<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let value = match self {
-            Self::Known(value) => return value.fmt(f),
-            Self::Unknown(value) => value,
-        };
-        // A plain enum value is its name; one with fields is an object with
-        // its name as the only key.
-        let name = value
-            .as_str()
-            .or_else(|| value.as_object()?.keys().next().map(String::as_str));
-        match name {
-            Some(name) => write!(f, "a reason this release doesn't know ({name})"),
-            None => f.write_str("a reason this release doesn't know"),
-        }
-    }
 }
 
 /// An app's CPU autoscaler (#2880): how many replicas it wants now and the
@@ -1026,6 +970,7 @@ fn finish_collection<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reported::Reported;
 
     /// A row with every part of the answer filled in.
     fn full_app_row() -> serde_json::Value {
@@ -1132,14 +1077,14 @@ mod tests {
         assert!(matches!(row.blocked, Some(Reported::Unknown(_))));
         assert_eq!(
             row.blocked.as_ref().unwrap().to_string(),
-            "a reason this release doesn't know (DiskExceeded)"
+            "a value this release can't read (DiskExceeded)"
         );
         assert_eq!(row.volume_home_problem, VolumeHomeProblem::Unknown);
         let short = row.unschedulable.as_ref().unwrap();
         assert_eq!((short.placed, short.wanted), (1, 2));
         assert_eq!(
             short.to_string(),
-            "placed 1 of 2 replicas: a reason this release doesn't know (no_gpu_driver)"
+            "placed 1 of 2 replicas: a value this release can't read (no_gpu_driver)"
         );
         assert!(row.drain_waiting[0].why().contains("no_gpu_driver"));
         assert_eq!(
