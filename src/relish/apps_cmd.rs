@@ -359,11 +359,8 @@ pub(crate) fn reason(
             failure.node, failure.reason
         ));
     }
-    if let Some(home) = &app.volume_home_away {
-        return Some(format!("waits for {home}, which holds its volume"));
-    }
-    if let Some(home) = &app.volume_home_unheard {
-        return Some(format!("waits for {}", home.describe()));
+    if let Some(home) = app.volume_home_problem.problem() {
+        return Some(home.describe());
     }
     if let Some(short) = &app.unschedulable {
         let running = instances
@@ -616,11 +613,7 @@ pub fn render_instances(
         .collect();
     let waiting: Vec<_> = desired
         .iter()
-        .filter_map(|app| app.volume_home_away.as_ref().map(|home| (app, home)))
-        .collect();
-    let unheard: Vec<_> = desired
-        .iter()
-        .filter_map(|app| app.volume_home_unheard.as_ref().map(|home| (app, home)))
+        .filter_map(|app| app.volume_home_problem.problem().map(|home| (app, home)))
         .collect();
     let failed: Vec<_> = desired
         .iter()
@@ -650,7 +643,6 @@ pub fn render_instances(
     if !standbys.is_empty()
         || !blocked.is_empty()
         || !waiting.is_empty()
-        || !unheard.is_empty()
         || !failed.is_empty()
         || !short.is_empty()
         || !unknown.is_empty()
@@ -677,15 +669,7 @@ pub fn render_instances(
     for (app, home) in waiting {
         let _ = writeln!(
             output,
-            "{} (namespace {}) waits for {home}, which holds its volume and is out of the cluster",
-            app.app, app.namespace
-        );
-    }
-    // #3454: the node is back, but hasn't told the leader its labels.
-    for (app, home) in unheard {
-        let _ = writeln!(
-            output,
-            "{} (namespace {}) waits for {}",
+            "{} (namespace {}) {}",
             app.app,
             app.namespace,
             home.describe()
@@ -763,6 +747,7 @@ fn ready_replicas(app: &DesiredAppEvidence, cluster: &Instances) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::home_problem::{HomeProblem, HomeProblemCode, VolumeHomeProblem};
 
     fn leaky_view() -> AppSpecView {
         let config = crate::config::Config::parse(
@@ -827,8 +812,7 @@ mod tests {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -1269,15 +1253,18 @@ mod tests {
     #[test]
     fn instances_name_a_volume_app_waiting_for_its_home_node() {
         let waiting = DesiredAppEvidence {
-            volume_home_away: Some("node-2".to_string()),
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::Problem(HomeProblem::new(
+                0,
+                "node-2",
+                HomeProblemCode::Away,
+            )),
             ..evidence("db", 1)
         };
         let output = render_instances(&[], &[evidence("fine", 1), waiting], &Instances::default());
         assert_eq!(
             output,
             "no instances\n\n\
-             db (namespace prod) waits for node-2, which holds its volume and is out of the \
+             db (namespace prod) waits for node-2, which holds its volume: it is out of the \
              cluster\n"
         );
     }
@@ -1286,16 +1273,15 @@ mod tests {
     #[test]
     fn instances_name_a_volume_app_waiting_for_its_homes_labels() {
         let waiting = DesiredAppEvidence {
-            volume_home_unheard: Some(crate::bun::diagnostics::UnheardVolumeHome {
-                node: "node-2".to_string(),
-                for_secs: 4,
+            volume_home_problem: VolumeHomeProblem::Problem(HomeProblem {
+                for_secs: Some(4),
+                ..HomeProblem::new(0, "node-2", HomeProblemCode::LabelsUnheard)
             }),
             ..evidence("db", 1)
         };
         let waiting = std::slice::from_ref(&waiting);
         let output = render_instances(&[], waiting, &Instances::default());
-        let why =
-            "waits for node-2, which holds its volume, to say which labels it has (4 s so far)";
+        let why = "waits for node-2, which holds its volume: it hasn't said yet which labels it has (4 s so far)";
         assert_eq!(
             output,
             format!("no instances\n\ndb (namespace prod) {why}\n")

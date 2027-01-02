@@ -112,6 +112,10 @@ pub struct CouncilNode {
     pending_failovers: tokio::sync::Mutex<
         crate::moves::writer_lease::PendingFailovers<crate::standby::failover::FailoverChange>,
     >,
+    /// What the last scheduling pass as leader found wrong with the nodes
+    /// that hold apps' volumes (#3485). Never replicated.
+    last_look_at_homes:
+        watch::Sender<Option<std::sync::Arc<crate::cluster::home_problem::LastLook>>>,
     /// What nodes have told this node, as leader, about their moves (#657).
     move_reports: tokio::sync::Mutex<std::collections::BTreeSet<crate::moves::node::MoveReport>>,
     /// Master secret for unwrapping CA private keys (in-memory only).
@@ -276,6 +280,7 @@ impl CouncilNode {
                 crate::moves::writer_lease::WriterContacts::new(),
             ),
             pending_failovers: tokio::sync::Mutex::new(Default::default()),
+            last_look_at_homes: watch::Sender::new(None),
             wrapping_ikm,
             fence: None,
             #[cfg(test)]
@@ -696,6 +701,23 @@ impl CouncilNode {
         &self,
     ) -> &tokio::sync::Mutex<std::collections::BTreeSet<crate::moves::node::MoveReport>> {
         &self.move_reports
+    }
+
+    /// What this node's last scheduling pass as leader found wrong with the
+    /// nodes that hold apps' volumes (#3485), or `None` before its first. It
+    /// may be another term's, or old: ask
+    /// [`LastLook::holds`](crate::cluster::home_problem::LastLook::holds).
+    pub(crate) fn last_look_at_homes(
+        &self,
+    ) -> Option<std::sync::Arc<crate::cluster::home_problem::LastLook>> {
+        // The `Arc` is copied out, so the borrow ends here.
+        self.last_look_at_homes.borrow().clone()
+    }
+
+    /// Keep what the scheduling pass just found, in memory only.
+    pub(crate) fn keep_look_at_homes(&self, look: crate::cluster::home_problem::LastLook) {
+        self.last_look_at_homes
+            .send_replace(Some(std::sync::Arc::new(look)));
     }
 
     /// The Raft term this node currently knows.

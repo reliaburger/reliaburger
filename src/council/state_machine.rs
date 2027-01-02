@@ -19651,10 +19651,9 @@ mod tests {
             probe
         }
 
-        /// One pass of the leader's scheduler over every node, all alive
-        /// and freshly reported, committed as the leader commits it: one
-        /// guarded entry. Answers the decisions it committed.
-        fn pass(&mut self) -> Vec<SchedulingDecision> {
+        /// What one pass of the leader's scheduler over every node, all alive
+        /// and freshly reported, comes to. It commits nothing.
+        fn plan(&self) -> crate::cluster::orchestrate::PassPlan {
             let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
             // A node gossip has lost isn't in the leader's cache.
             let in_cluster = |name: &str| self.away != Some(name);
@@ -19691,13 +19690,19 @@ mod tests {
                     .collect(),
                 ..Default::default()
             };
-            let plan = crate::cluster::orchestrate::plan_pass(
+            crate::cluster::orchestrate::plan_pass(
                 &mut cache,
                 &self.inner.state,
                 &members,
                 &mut crate::meat::quota::QuotaLedger::default(),
                 false,
-            );
+            )
+        }
+
+        /// One pass, committed as the leader commits it: one guarded entry.
+        /// Answers the decisions it committed.
+        fn pass(&mut self) -> Vec<SchedulingDecision> {
+            let plan = self.plan();
             if !plan.decisions.is_empty() {
                 let refused = self.inner.apply_request(&RaftRequest::SchedulingDecisions {
                     expected_log_id: self.inner.state.last_applied_log,
@@ -19985,7 +19990,8 @@ mod tests {
             self.settle();
         }
 
-        /// The leader's row for `db`, with every node but `away` live.
+        /// The leader's row for `db`, with every node but `away` live, after
+        /// one more pass.
         fn row(&self) -> crate::bun::diagnostics::DesiredAppEvidence {
             let live = self
                 .nodes
@@ -19993,12 +19999,27 @@ mod tests {
                 .filter(|(name, _)| self.away != Some(*name))
                 .map(|(name, _)| (*name).to_string())
                 .collect();
-            crate::bun::api::council_app_evidence(
-                &self.inner.state,
-                Some(&live),
-                &Default::default(),
-            )
-            .remove(0)
+            let look = crate::cluster::home_problem::LastLook::new(
+                1,
+                std::time::Instant::now(),
+                self.plan().home_problems,
+            );
+            let mut known = crate::bun::api::LeaderKnowledge::default();
+            known.look_at_homes = Some(std::sync::Arc::new(look));
+            crate::bun::api::council_app_evidence(&self.inner.state, Some(&live), &known).remove(0)
+        }
+
+        /// The node out of the cluster that `db`'s row says it waits for;
+        /// `None` when it says nothing is wrong.
+        fn home_gone(&self) -> Option<String> {
+            use crate::cluster::home_problem::{HomeProblemCode, VolumeHomeProblem};
+            match self.row().volume_home_problem {
+                VolumeHomeProblem::None => None,
+                VolumeHomeProblem::Problem(problem) if problem.code == HomeProblemCode::Away => {
+                    Some(problem.node)
+                }
+                other => panic!("neither away nor fine: {other:?}"),
+            }
         }
 
         /// Who has a claim on the copy of `db`'s volume that `node` holds.
@@ -20063,13 +20084,13 @@ mod tests {
         probe.force_drain("a");
         probe.away = Some("a");
         assert_eq!(
-            probe.row().volume_home_away,
+            probe.home_gone(),
             None,
             "the drain holds the replica, not the node's absence"
         );
         probe.uncordon("a");
         assert_eq!(probe.view(), home_view(&[("b", 1)], &["a", "b"]));
-        assert_eq!(probe.row().volume_home_away.as_deref(), Some("a"));
+        assert_eq!(probe.home_gone().as_deref(), Some("a"));
 
         let mut moved = probe.inner.state.scheduling[&probe.db].clone();
         moved[0].node_id = NodeId::new("c");
@@ -20152,7 +20173,7 @@ mod tests {
         probe.nodes[2].1 = 4000;
         probe.settle();
         assert_eq!(probe.view(), stranded);
-        assert_eq!(probe.row().volume_home_away.as_deref(), Some("b"));
+        assert_eq!(probe.home_gone().as_deref(), Some("b"));
         probe.scale(3);
         assert_eq!(
             probe.view(),
@@ -20186,7 +20207,7 @@ mod tests {
         probe.set_volume(true);
         assert_eq!(probe.row().volume_homes, ["b"]);
         probe.uncordon("a");
-        assert_eq!(probe.row().volume_home_away, None);
+        assert_eq!(probe.home_gone(), None);
         probe.nodes[2].1 = 4000;
         probe.settle();
         assert_eq!(probe.view(), home_view(&[("c", 0), ("b", 1)], &["c", "b"]));

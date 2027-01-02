@@ -81,6 +81,7 @@ async fn stub(requests: Arc<Mutex<Vec<String>>>) -> String {
                 "/v1/diagnostics/apps" => serde_json::json!([{
                     "app": "checkout", "namespace": "staging",
                     "desired_replicas": 1, "scheduled_replicas": 1, "service_port": null,
+                    "volume_home_problem": { "status": "none" },
                 }]),
                 "/v1/status" => serde_json::json!([]),
                 "/v1/jobs" => serde_json::json!({"jobs": [], "warnings": []}),

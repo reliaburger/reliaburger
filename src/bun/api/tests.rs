@@ -64,8 +64,7 @@ fn desired_app_diagnostics_filter_to_the_token_scope() {
         service_port: Some(8080),
         volume_held_on: Vec::new(),
         blocked: None,
-        volume_home_away: None,
-        volume_home_unheard: None,
+        volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
         unschedulable: None,
         rollout_failed: None,
         rollout_waiting_on: Vec::new(),
@@ -9647,7 +9646,8 @@ async fn setup_two_tenant_dashboard(
     let desired = |app: &str, namespace: &str| -> crate::bun::diagnostics::DesiredAppEvidence {
         serde_json::from_value(serde_json::json!({
             "app": app, "namespace": namespace, "desired_replicas": 2,
-            "scheduled_replicas": 2, "service_port": null
+            "scheduled_replicas": 2, "service_port": null,
+            "volume_home_problem": { "status": "none" }
         }))
         .unwrap()
     };
@@ -10121,77 +10121,68 @@ fn council_app_evidence_desires_the_files_count_for_a_stopped_autoscaled_app() {
     );
 }
 
-/// #3454: a volume app that waits for its home's labels carries the home and
-/// how long they've been missing.
+/// The leader's row for a volume app carries what the last scheduling pass
+/// found about its home (#423, #3454, #3485), in every code there is. With
+/// no look to answer from, nobody can say, and that isn't "nothing is
+/// wrong". A stopped app, or one whose home was decommissioned, waits for
+/// nothing.
 #[test]
-fn council_app_evidence_names_the_volume_home_whose_labels_are_unheard() {
-    let mut desired = crate::council::types::DesiredState::default();
-    let db = crate::meat::types::AppId::new("db", "prod");
-    let spec: crate::config::app::AppSpec = toml::from_str(
-        "image = \"x:1\"\nplacement = { required = [\"disk=ssd\"] }\n[[volumes]]\npath = \"/data\"\n",
-    )
-    .unwrap();
-    desired.apps.insert(db.clone(), spec);
-    desired
-        .last_placed_nodes
-        .insert(db, [(0, crate::meat::NodeId::new("node-2"))].into());
-    let live: std::collections::HashSet<String> = ["node-1", "node-2"].map(String::from).into();
-    let mut known = super::node_info::LeaderKnowledge::default();
-    known
-        .labels_unheard_secs
-        .insert(crate::meat::NodeId::new("node-2"), 75);
-    let evidence = council_app_evidence(&desired, Some(&live), &known);
-    assert_eq!(
-        evidence[0].volume_home_unheard,
-        Some(crate::bun::diagnostics::UnheardVolumeHome {
-            node: "node-2".to_string(),
-            for_secs: 75
-        })
-    );
-    assert_eq!(evidence[0].volume_home_away, None);
-}
-
-/// #423: a volume app whose home node is out of the cluster carries that
-/// node, so status, inspect, the dashboard and wtf can say what it waits
-/// for. A decommissioned home, a live one, or a stopped app carries none.
-#[test]
-fn council_app_evidence_names_the_volume_home_an_app_waits_for() {
+fn council_app_evidence_carries_what_the_last_pass_found_about_a_volume_home() {
+    use crate::cluster::home_problem::{HomeProblem, HomeProblemCode, LastLook, VolumeHomeProblem};
     let mut desired = crate::council::types::DesiredState::default();
     let db = crate::meat::types::AppId::new("db", "prod");
     let spec: crate::config::app::AppSpec =
         toml::from_str("image = \"x:1\"\n[[volumes]]\npath = \"/data\"\n").unwrap();
     desired.apps.insert(db.clone(), spec);
-    desired.scheduling.insert(
-        db.clone(),
-        vec![crate::meat::types::Placement {
-            node_id: crate::meat::NodeId::new("node-2"),
-            resources: crate::meat::Resources::new(100, 0, 0),
-            ordinal: 0,
-        }],
-    );
-    let live: std::collections::HashSet<String> = ["node-1".to_string()].into();
+    desired
+        .last_placed_nodes
+        .insert(db.clone(), [(0, crate::meat::NodeId::new("node-2"))].into());
 
-    let away = |desired: &crate::council::types::DesiredState| {
-        council_app_evidence(desired, Some(&live), &Default::default())[0]
-            .volume_home_away
+    let row = |desired: &crate::council::types::DesiredState,
+               found: Option<Option<HomeProblem>>| {
+        let mut known = super::node_info::LeaderKnowledge::default();
+        known.look_at_homes = Some(Arc::new(LastLook::new(
+            1,
+            std::time::Instant::now(),
+            found.into_iter().map(|found| (db.clone(), found)).collect(),
+        )));
+        council_app_evidence(desired, None, &known)[0]
+            .volume_home_problem
             .clone()
     };
-    assert_eq!(away(&desired), Some("node-2".to_string()));
+    for code in [
+        HomeProblemCode::Away,
+        HomeProblemCode::LabelsUnheard,
+        HomeProblemCode::LabelsDiffer,
+        HomeProblemCode::Unreported,
+        HomeProblemCode::NotReady,
+        HomeProblemCode::Cordoned,
+        HomeProblemCode::NoRoom,
+    ] {
+        let problem = HomeProblem::new(0, "node-2", code);
+        assert_eq!(
+            row(&desired, Some(Some(problem.clone()))),
+            VolumeHomeProblem::Problem(problem)
+        );
+    }
+    assert_eq!(row(&desired, Some(None)), VolumeHomeProblem::None);
+    // The pass put this app off, or never ran.
+    assert_eq!(row(&desired, None), VolumeHomeProblem::Unknown);
     assert_eq!(
-        council_app_evidence(&desired, None, &Default::default())[0].volume_home_away,
-        None
+        council_app_evidence(&desired, None, &Default::default())[0].volume_home_problem,
+        VolumeHomeProblem::Unknown
+    );
+    // The replica's home has changed since the pass.
+    let elsewhere = HomeProblem::new(0, "node-3", HomeProblemCode::Away);
+    assert_eq!(
+        row(&desired, Some(Some(elsewhere))),
+        VolumeHomeProblem::Unknown
     );
 
-    let mut back = live.clone();
-    back.insert("node-2".to_string());
-    assert_eq!(
-        council_app_evidence(&desired, Some(&back), &Default::default())[0].volume_home_away,
-        None
-    );
-
+    let away = || Some(Some(HomeProblem::new(0, "node-2", HomeProblemCode::Away)));
     let mut stopped = desired.clone();
     stopped.stopped_apps.insert(db.clone());
-    assert_eq!(away(&stopped), None);
+    assert_eq!(row(&stopped, away()), VolumeHomeProblem::None);
 
     let mut retired = desired.clone();
     retired.security_state.crl.retired_nodes.insert(
@@ -10208,7 +10199,7 @@ fn council_app_evidence_names_the_volume_home_an_app_waits_for() {
             held_copies_lost: Vec::new(),
         },
     );
-    assert_eq!(away(&retired), None);
+    assert_eq!(row(&retired, away()), VolumeHomeProblem::None);
 }
 
 /// #482: desired-app evidence names every node holding an app's managed
@@ -10387,8 +10378,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         service_port: None,
         volume_held_on: Vec::new(),
         blocked: None,
-        volume_home_away: None,
-        volume_home_unheard: None,
+        volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
         unschedulable: Some(crate::meat::types::Unschedulable {
             placed: 0,
             wanted: 1,
@@ -10446,8 +10436,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -10471,8 +10460,7 @@ fn dashboard_states_come_from_the_shared_app_rollup() {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -16206,8 +16194,7 @@ async fn a_stopped_apps_volume_is_removed_and_the_answer_says_it_starts_empty() 
                         service_port: None,
                         volume_held_on: Vec::new(),
                         blocked: None,
-                        volume_home_away: None,
-                        volume_home_unheard: None,
+                        volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
                         unschedulable: None,
                         volume_homes: vec!["local".into()],
                         managed_volumes: vec!["/data".into()],
@@ -16274,8 +16261,7 @@ async fn a_volume_an_app_still_claims_is_refused_naming_the_app_and_node() {
                         service_port: None,
                         volume_held_on: Vec::new(),
                         blocked: None,
-                        volume_home_away: None,
-                        volume_home_unheard: None,
+                        volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
                         unschedulable: None,
                         volume_homes: vec!["local".into()],
                         managed_volumes: vec!["/data".into()],

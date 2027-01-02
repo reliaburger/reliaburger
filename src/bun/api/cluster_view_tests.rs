@@ -984,15 +984,13 @@ impl Gossip {
     }
 }
 
-/// #3454: the leader's answer about its apps knows which members' labels
-/// gossip hasn't heard, so an app waiting for its volume's home says why.
-#[tokio::test]
-async fn the_leader_says_an_app_waits_for_its_volume_homes_labels() {
+/// A council on which `db`, a volume app that requires `disk=ssd`, was placed
+/// on `peer` once and isn't now, as after a stop: only its last home is known.
+async fn council_with_a_waiting_volume_app(tag: &str) -> Arc<crate::council::CouncilNode> {
     use crate::council::RaftRequest;
     use crate::meat::types::{Placement, Resources, SchedulingDecision};
-    use crate::mustard::state::NodeState::Alive;
 
-    let council = super::tests::seeded_council("unheard-home").await;
+    let council = super::tests::seeded_council(tag).await;
     let app_id = AppId::new("db", "default");
     let spec: Box<crate::config::app::AppSpec> = Box::new(
         toml::from_str(
@@ -1016,7 +1014,6 @@ async fn the_leader_says_an_app_waits_for_its_volume_homes_labels() {
         resources: Resources::new(100, 64 * 1024 * 1024, 0),
         ordinal: 0,
     };
-    // Placed once, then not, as after a stop: only its last home is known.
     for request in [apply, decision(vec![placement]), decision(Vec::new())] {
         let written = super::tests::write_admission_fixture(&council, request)
             .await
@@ -1026,32 +1023,175 @@ async fn the_leader_says_an_app_waits_for_its_volume_homes_labels() {
             "{written:?}"
         );
     }
+    council
+}
 
-    let gossip = Gossip::new();
-    let address = SocketAddr::from(([127, 0, 0, 1], 1));
-    gossip.set(&[("peer", address, Alive)]).await;
+/// What `GET /v1/diagnostics/apps` says about the first app's volume home.
+async fn volume_home_problem(app: Router) -> crate::cluster::home_problem::VolumeHomeProblem {
+    let (status, body) = get(app, "/v1/diagnostics/apps", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let apps: Vec<crate::bun::diagnostics::DesiredAppEvidence> =
+        serde_json::from_slice(&body).unwrap();
+    apps[0].volume_home_problem.clone()
+}
+
+/// #3485: the leader answers from its own last pass. Before the first pass of
+/// its term, with one from another term, or with one too old, it says that
+/// nobody knows, never that nothing is wrong.
+#[tokio::test]
+async fn the_leader_answers_about_volume_homes_from_a_recent_pass_of_its_own_term() {
+    use crate::cluster::home_problem::{
+        HomeProblem, HomeProblemCode, LastLook, MAX_AGE, VolumeHomeProblem,
+    };
+
+    let council = council_with_a_waiting_volume_app("home-look").await;
     let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
-    setup.council = Some(council);
-    setup.members = Some(Arc::clone(&gossip.live));
-    setup.known = Some(gossip.known.clone());
+    setup.council = Some(Arc::clone(&council));
     setup.node_name = Some("local".to_string());
     let app = setup.router().await;
-    let waits_for = || async {
-        let (status, body) = get(app.clone(), "/v1/diagnostics/apps", None).await;
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-        let apps: Vec<crate::bun::diagnostics::DesiredAppEvidence> =
-            serde_json::from_slice(&body).unwrap();
-        apps[0].volume_home_unheard.clone().map(|home| home.node)
+    let problem = HomeProblem::new(0, "peer", HomeProblemCode::Cordoned);
+    let look = |term, at| {
+        let found = [(AppId::new("db", "default"), Some(problem.clone()))];
+        council.keep_look_at_homes(LastLook::new(term, at, found.into()));
     };
-    assert_eq!(waits_for().await, None);
+    let term = council.current_term();
+    let now = std::time::Instant::now();
 
-    let mut peer = gossip.known.roster().await;
-    peer[0].labels = crate::meat::NodeLabels::Unheard;
+    let before_any = volume_home_problem(app.clone()).await;
+    assert_eq!(before_any, VolumeHomeProblem::Unknown);
+    look(term, now);
+    let fresh = volume_home_problem(app.clone()).await;
+    assert_eq!(fresh, VolumeHomeProblem::Problem(problem.clone()));
+    look(term - 1, now);
+    let another_terms = volume_home_problem(app.clone()).await;
+    assert_eq!(another_terms, VolumeHomeProblem::Unknown);
+    let old = now - MAX_AGE - Duration::from_secs(1);
+    look(term, old);
+    assert_eq!(volume_home_problem(app).await, VolumeHomeProblem::Unknown);
+}
+
+/// #3454, #3485: the loop `bun` runs leaves what its pass found where the
+/// answer reads it, with how long the home's labels have been missing. An app
+/// that only waits makes the leader commit nothing, pass after pass, and the
+/// answer stays known all the while.
+#[tokio::test]
+async fn a_pass_that_only_finds_a_wait_is_answered_and_commits_nothing() {
+    use crate::cluster::home_problem::{HomeProblemCode, VolumeHomeProblem};
+    use crate::mustard::state::NodeState::Alive;
+
+    let council = council_with_a_waiting_volume_app("home-loop").await;
+    let peer = crate::meat::NodeId::new("peer");
+    let address = SocketAddr::from(([127, 0, 0, 1], 1));
+    let gossip = Gossip::new();
+    gossip.set(&[("peer", address, Alive)]).await;
+    let mut roster = gossip.known.roster().await;
+    roster[0].labels = crate::meat::NodeLabels::Unheard;
     gossip
         .known
-        .refresh(peer, &Default::default(), std::time::Instant::now())
+        .refresh(roster, &Default::default(), std::time::Instant::now())
         .await;
-    assert_eq!(waits_for().await, Some("peer".to_string()));
+    let (_members, members) =
+        tokio::sync::watch::channel(vec![crate::mustard::membership::MembershipSnapshot {
+            node_id: peer.clone(),
+            address,
+            state: Alive,
+            incarnation: 1,
+            is_council: false,
+            is_leader: false,
+            labels: crate::meat::NodeLabels::Unheard,
+            first_seen: std::time::Instant::now(),
+            resources: None,
+        }]);
+    let report = crate::reporting::types::StateReport {
+        has_buildah: false,
+        node_id: peer.clone(),
+        timestamp: SystemTime::now(),
+        running_apps: Vec::new(),
+        cached_specs: Vec::new(),
+        rollouts: Vec::new(),
+        resource_usage: crate::reporting::types::ResourceUsage {
+            cpu_used_millicores: 0,
+            memory_used_mb: 256,
+            disk_used_mb: 0,
+            gpu_used: 0,
+            gpu_total: 0,
+            allocated_ports: Vec::new(),
+            cpu_total_millicores: 4000,
+            memory_total_mb: 8192,
+        },
+        event_log: Vec::new(),
+        job_reservations: Default::default(),
+        capacity_refusals: Vec::new(),
+    };
+    let (_reports, reports) =
+        tokio::sync::watch::channel(crate::reporting::aggregator::AggregatedState {
+            leadership_epoch: Some(council.current_term()),
+            // Fresh for as long as the test may take.
+            receive_deadlines: [(
+                peer.clone(),
+                tokio::time::Instant::now() + Duration::from_secs(600),
+            )]
+            .into(),
+            reports: [(peer, report)].into(),
+            ..Default::default()
+        });
+    let drain_view = crate::cluster::orchestrate::DrainView::default();
+    drain_view.set(gossip.known.clone(), None);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let _admission = crate::cluster::orchestrate::spawn_leader_scheduler(
+        Arc::clone(&council),
+        members,
+        reports,
+        crate::cluster::orchestrate::LeaderSchedulerSettings {
+            dns_required: false,
+            reconstruction: Default::default(),
+            stale_node_grace: Duration::from_secs(300),
+            report_interval: Duration::from_secs(5),
+            drain_view,
+            volume_transport: crate::moves::VolumeTransport::InsecureOptIn,
+        },
+        None,
+        None,
+        shutdown.clone(),
+    );
+
+    let mut setup = Setup::new(spawn_agent(Vec::new(), Vec::new()));
+    setup.council = Some(Arc::clone(&council));
+    setup.node_name = Some("local".to_string());
+    let app = setup.router().await;
+    let waits = |answer: &VolumeHomeProblem| {
+        answer.problem().is_some_and(|problem| {
+            problem.node == "peer"
+                && problem.code == HomeProblemCode::LabelsUnheard
+                && problem.for_secs.is_some()
+        })
+    };
+    // A hang guard only: the loop looks within a tick or two.
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while !waits(&volume_home_problem(app.clone()).await) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the leader's loop never said what db waits for");
+
+    let committed = council.metrics().borrow().last_log_index;
+    let first = council.last_look_at_homes().unwrap();
+    // Two looks later, so a whole pass ran in between.
+    for _ in 0..2 {
+        let seen = council.last_look_at_homes().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while Arc::ptr_eq(&seen, &council.last_look_at_homes().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the loop stopped looking once nothing changed");
+    }
+    assert!(!Arc::ptr_eq(&first, &council.last_look_at_homes().unwrap()));
+    assert!(waits(&volume_home_problem(app).await));
+    assert_eq!(council.metrics().borrow().last_log_index, committed);
+    shutdown.cancel();
 }
 
 /// A router for node `local` whose council places `web` on node `peer`.

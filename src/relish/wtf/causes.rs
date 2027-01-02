@@ -138,7 +138,7 @@ fn stranded_by<'a>(
     dead: &BTreeMap<&'a str, &str>,
 ) -> Option<(&'a str, CauseRelation)> {
     let dead_node = |name: &str| dead.get_key_value(name).map(|(node, _)| *node);
-    if let Some(home) = app.volume_home_away.as_deref()
+    if let Some(home) = app.volume_home_away()
         && let Some(node) = dead_node(home)
     {
         return Some((node, CauseRelation::VolumeHome));

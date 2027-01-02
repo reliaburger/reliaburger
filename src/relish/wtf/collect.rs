@@ -1232,8 +1232,7 @@ fn collect_replicas(
                 running,
                 unanswered: unanswered.clone(),
                 blocked: desired.blocked.as_ref().map(ToString::to_string),
-                volume_home_away: desired.volume_home_away.clone(),
-                volume_home_unheard: desired.volume_home_unheard.clone(),
+                volume_home_problem: desired.volume_home_problem.clone(),
                 volume_held_on: desired.volume_held_on.clone(),
                 unschedulable: desired.unschedulable,
                 rollout_failed: desired.rollout_failed.clone(),
@@ -1570,7 +1569,7 @@ const SPEC_READS_AT_ONCE: usize = 8;
 /// leader names each app's homes, `members` carry their labels, and the
 /// app's spec has what it requires. A home that's suspect or dead is left
 /// out, since its node is the problem then, and so is one whose labels
-/// haven't been heard, which `volume_home_unheard` covers.
+/// haven't been heard, which `volume_home_problem` covers.
 async fn read_mislabelled_homes(
     client: &BunClient,
     desired: &Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String>,
@@ -2444,8 +2443,7 @@ mod tests {
                 service_port: Some(8080),
                 volume_held_on: Vec::new(),
                 blocked: None,
-                volume_home_away: None,
-                volume_home_unheard: None,
+                volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
                 unschedulable: None,
                 volume_homes: Vec::new(),
                 managed_volumes: Vec::new(),
@@ -3103,8 +3101,7 @@ mod tests {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
             unschedulable: None,
             volume_homes: vec!["node-1".into()],
             managed_volumes: vec!["/data".into()],
@@ -3514,8 +3511,7 @@ mod tests {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -3557,7 +3553,8 @@ mod tests {
         let name = node.node_id.clone();
         let desired = Ok(serde_json::from_value(serde_json::json!([{
             "app": "web", "namespace": "default", "desired_replicas": 1,
-            "scheduled_replicas": 1, "placements": { name.clone(): 1 }
+            "scheduled_replicas": 1, "placements": { name.clone(): 1 },
+            "volume_home_problem": { "status": "none" }
         }]))
         .unwrap());
         let mut inputs = healthy_inputs();

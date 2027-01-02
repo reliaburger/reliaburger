@@ -193,7 +193,7 @@ pub(super) async fn gather_dashboard_apps(
 ) -> Result<Vec<DashboardApp>, String> {
     let (statuses, mut desired, unreachable) = tokio::try_join!(
         cluster_statuses(state),
-        gather_desired_apps(state, DesiredAppsSource::Caller(directory), known),
+        gather_desired_apps(state, DesiredAppsSource::Caller(directory)),
         async { Ok::<_, String>(unreachable_members(state, known).await) },
     )?;
     let visible = |app: &str, namespace: &str| {
@@ -406,11 +406,7 @@ pub(super) async fn app_detail_handler(
     }
     let (rows, desired, unreachable) = match tokio::try_join!(
         cluster_statuses(&state),
-        gather_desired_apps(
-            &state,
-            DesiredAppsSource::Caller(directory.as_deref()),
-            known.as_deref(),
-        ),
+        gather_desired_apps(&state, DesiredAppsSource::Caller(directory.as_deref())),
         async { Ok::<_, String>(unreachable_members(&state, known.as_deref()).await) },
     ) {
         Ok(result) => result,
@@ -427,25 +423,19 @@ pub(super) async fn app_detail_handler(
     let (overall_state, desired_instances, unseen) = summary
         .map(|row| (row.state, row.instances_desired, row.unseen))
         .unwrap_or_else(|| ("unknown".to_string(), 0, Vec::new()));
-    let blocked =
-        desired
-            .iter()
-            .find(|evidence| evidence.app == app && evidence.namespace == namespace)
-            .and_then(|evidence| {
-                evidence
-                    .blocked
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .or_else(|| {
-                        evidence.volume_home_away.as_ref().map(|home| {
-                    format!("waiting for {home}, which holds its volume and is out of the cluster")
+    let blocked = desired
+        .iter()
+        .find(|evidence| evidence.app == app && evidence.namespace == namespace)
+        .and_then(|evidence| {
+            evidence
+                .blocked
+                .as_ref()
+                .map(ToString::to_string)
+                .or_else(|| {
+                    let home = evidence.volume_home_problem.problem()?;
+                    Some(home.describe())
                 })
-                    })
-                    .or_else(|| {
-                        let home = evidence.volume_home_unheard.as_ref()?;
-                        Some(format!("waiting for {}", home.describe()))
-                    })
-            });
+        });
 
     let env = if let Some(council) = &state.council {
         let desired = council.desired_state().await;

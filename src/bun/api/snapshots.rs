@@ -53,7 +53,7 @@ async fn route_or_answer(
         return None;
     }
     let source = super::node_info::DesiredAppsSource::Caller(directory);
-    let apps = match super::node_info::gather_desired_apps(state, source, None).await {
+    let apps = match super::node_info::gather_desired_apps(state, source).await {
         Ok(apps) => apps,
         Err(error) => {
             return Some(snapshot_refusal(

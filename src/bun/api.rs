@@ -158,6 +158,8 @@ use moves::{
     move_volume_chunk_handler, move_volumes_handler, moves_handler, restore_request_handler,
     volumes_failover_handler, writer_lease_renew_handler,
 };
+#[cfg(test)]
+pub(crate) use node_info::LeaderKnowledge;
 /// The leader's row for each app, for tests of what a node makes of it.
 #[cfg(test)]
 pub(crate) use node_info::council_app_evidence;

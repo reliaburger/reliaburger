@@ -445,14 +445,8 @@ pub fn render(inspection: &Inspection) -> String {
                 if let Some(reason) = &app.blocked {
                     let _ = writeln!(out, "  Blocked:   {reason}");
                 }
-                if let Some(home) = &app.volume_home_away {
-                    let _ = writeln!(
-                        out,
-                        "  Waiting:   for {home}, which holds its volume and is out of the cluster"
-                    );
-                }
-                if let Some(home) = &app.volume_home_unheard {
-                    let _ = writeln!(out, "  Waiting:   for {}", home.describe());
+                if let Some(home) = app.volume_home_problem.problem() {
+                    let _ = writeln!(out, "  Waiting:   {}", home.describe());
                 }
                 if let Some(standby) = &app.standby {
                     let _ = writeln!(out, "  Standby:   {}", standby.describe());
@@ -665,6 +659,7 @@ mod tests {
     use axum::{Json, Router};
 
     use super::*;
+    use crate::cluster::home_problem::{HomeProblem, HomeProblemCode, VolumeHomeProblem};
 
     fn instance(id: &str, namespace: &str) -> InstanceStatus {
         InstanceStatus {
@@ -720,8 +715,7 @@ mod tests {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -1186,8 +1180,11 @@ mod tests {
             unreachable: BTreeMap::new(),
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
-                volume_home_away: Some("node-2".to_string()),
-                volume_home_unheard: None,
+                volume_home_problem: VolumeHomeProblem::Problem(HomeProblem::new(
+                    0,
+                    "node-2",
+                    HomeProblemCode::Away,
+                )),
                 ..desired(1, &[("node-2", 1)])
             }]),
             nodes: vec![NodeReport {
@@ -1199,7 +1196,7 @@ mod tests {
         let output = render(&inspection);
         assert!(
             output.contains(
-                "  Waiting:   for node-2, which holds its volume and is out of the cluster\n"
+                "  Waiting:   waits for node-2, which holds its volume: it is out of the cluster\n"
             ),
             "{output}"
         );
@@ -1213,9 +1210,9 @@ mod tests {
             unreachable: BTreeMap::new(),
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
-                volume_home_unheard: Some(crate::bun::diagnostics::UnheardVolumeHome {
-                    node: "node-2".to_string(),
-                    for_secs: 4,
+                volume_home_problem: VolumeHomeProblem::Problem(HomeProblem {
+                    for_secs: Some(4),
+                    ..HomeProblem::new(0, "node-2", HomeProblemCode::LabelsUnheard)
                 }),
                 ..desired(1, &[])
             }]),
@@ -1227,8 +1224,8 @@ mod tests {
         let output = render(&inspection);
         assert!(
             output.contains(
-                "  Waiting:   for node-2, which holds its volume, to say which labels it has \
-                 (4 s so far)\n"
+                "  Waiting:   waits for node-2, which holds its volume: it hasn't said yet which labels \
+                 it has (4 s so far)\n"
             ),
             "{output}"
         );

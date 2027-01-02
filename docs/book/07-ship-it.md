@@ -1790,7 +1790,7 @@ fn keeps_volume_home(
 
 `retired` is built once per pass from the council's decommission records, with `.keys().map(NodeId::new).collect()`. `collect` builds whatever collection the left-hand side asks for, here a `HashSet<NodeId>`, so the same iterator chain could fill a `Vec` or a `BTreeSet` instead. A stopped app coming back gets the same treatment: `reserve` now answers `Wait { reason: HomeWait::Away }` for a home that is out of the cluster, and lets go only of one that was decommissioned.
 
-Keeping the app back is only half of it. An app that silently doesn't run is barely better than one that silently runs empty, which is why the tester's `wtf` saying "all OK" mattered as much as the move. The council's per-app evidence (`/v1/diagnostics/apps`) now carries `volume_home_away`: the home node, when that node isn't a live member. `relish status` and `relish inspect` print "waits for node-2, which holds its volume and is out of the cluster", the dashboard shows the app as blocked, and `wtf` raises a critical finding that names both ways out: bring the node back, or run `relish decommission-node` and accept an empty volume.
+Keeping the app back is only half of it. An app that silently doesn't run is barely better than one that silently runs empty, which is why the tester's `wtf` saying "all OK" mattered as much as the move. The council's per-app evidence (`/v1/diagnostics/apps`) now carries the home node when that node isn't a live member (the field was `volume_home_away` then; "Seven reasons to wait", below, replaces it). `relish status` and `relish inspect` print "waits for node-2, which holds its volume and is out of the cluster", the dashboard shows the app as blocked, and `wtf` raises a critical finding that names both ways out: bring the node back, or run `relish decommission-node` and accept an empty volume.
 
 The cost is availability. A three-replica volume app that loses a node runs two replicas until the node returns or is decommissioned, where it used to get a fresh, empty third straight away. We think that's the right trade for local storage, and it's the one Kubernetes makes for local persistent volumes. If you want the app to survive losing a node without anyone stepping in, its data has to live somewhere other than that node.
 
@@ -1824,7 +1824,7 @@ match node.labels.compare(&required) {
 }
 ```
 
-`Differs` used to be `continue`, which skips to the next home. `wait` isn't a keyword: it's a closure a few lines up that wraps a reason in `HomeOutcome::Wait` with the node's name. And `HomeWait` gaining a variant meant its `Display` didn't compile until we'd written the words for it, which is the compiler doing our proofreading.
+`Differs` used to be `continue`, which skips to the next home. `wait` isn't a keyword: it's a closure a few lines up that wraps a reason in `HomeOutcome::Wait` with the node's name. And `HomeWait` gaining a variant meant its `Display` didn't compile until we'd written the words for it, which is the compiler doing our proofreading. (Both have changed shape since: see "Seven reasons to wait", below.)
 
 One home that doesn't match holds back the whole app, even if the other replicas' homes do. Can't we start the ones that match? We'd like to, but the state machine records the nodes of each non-empty decision as *the* homes. Placing replica 0 alone would forget where replica 1's data is, and the next pass would start replica 1 somewhere empty.
 
@@ -1848,6 +1848,65 @@ let specs: Vec<_> = futures_util::stream::iter(volume_apps)
 Two tests promised the old rule, and both now promise the new one. `a_volume_app_keeps_a_home_that_restarted_without_its_label` uses a real gossip node that restarts and says it has no labels. `a_failover_moves_a_volume_app_and_labels_dont_move_it_on` checks the other side: a failover still changes the home, even onto a standby that has since lost the label. `changed_required_labels_must_move_a_placement`, for an app without a volume, didn't change. That app has nothing to leave behind, so it still moves.
 
 The new rule also changed who meets a drain. A volume app on a node without its label used to be gone before a drain could see it. Now it's there, and the drain treats it like any other volume app: it blocks by name, or moves cold with `--move-volumes`, to a node that has the label. Checking that turned up two gaps in what `relish drain` says. Its last line offered `--force` and `uncordon` for a blocked volume app and never `--move-volumes`, the one way on that takes the app along with its data. And when no node had the label, the status said "the leader is finding a node to move it to" for as long as you cared to watch. It now adds "which has to have disk=ssd".
+
+### Seven reasons to wait
+
+By now `HomeWait` had seven variants, and every one of them had a good sentence. Guess where the sentences went? Into the leader's log, every two seconds, on a node you'd have to find first. The API knew two of the seven. Cordon the node that holds your database, restart the app, and `relish apps` said `0/1` and left you to it (#3485).
+
+The reason the API knew only two is that it never asked the scheduler. It worked them out again from the council's state and the member table, and the other five need what only the scheduling pass has: the nodes' reports and the room that's left. We could have recomputed those too, in the handler. Then we'd have two copies of the scheduler's judgement, and they'd drift apart.
+
+So the pass keeps what it finds. `HomeWait` became a type that can go over the wire:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeProblemCode {
+    Away,
+    LabelsUnheard,
+    LabelsDiffer,
+    Unreported,
+    NotReady,
+    Cordoned,
+    NoRoom,
+    #[serde(untagged)]
+    Other(String),
+}
+```
+
+The first seven are written as plain strings, `"away"` to `"no_room"`. `#[serde(untagged)]` on the last variant tells serde to try it when none of the names fits, and to read the value as what's inside, here any string. So when a later release adds `"disk_failing"`, today's `relish` reads `Other("disk_failing")` instead of refusing the whole answer. And since the answer also carries the sentence, it can still tell you what's wrong.
+
+Around it sits the status:
+
+```rust
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum VolumeHomeProblem {
+    None,
+    Problem(HomeProblem),
+    #[serde(other)]
+    Unknown,
+}
+```
+
+`tag = "status"` puts the variant's name in a field of that name, next to the variant's own fields, so a program can branch on `.status` without knowing how Rust lays out an enum. `#[serde(other)]` is the stricter cousin of `untagged`: a unit variant that catches every name serde doesn't know, and forgets what it was.
+
+Why isn't it an `Option<HomeProblem>`? Because `None` would mean two things: "I looked, and it's fine" and "I haven't looked". A leader elected a second ago hasn't looked. If it answers "fine", a script waiting for the database to be fine believes it. For the same reason the field has no `#[serde(default)]`: an answer without it is an error, not good news.
+
+Where does the leader keep it? We write desired state to Raft, but this isn't desired state. It's what one leader saw at one moment, and the next leader sees it again within seconds. An app can wait for days, and it shouldn't cost a log entry. So it lives in memory, in a `tokio::sync::watch` channel on the council node:
+
+```rust
+self.last_look_at_homes
+    .send_replace(Some(std::sync::Arc::new(look)));
+```
+
+A `watch` channel holds just one value, the latest. Unlike `send`, `send_replace` works when nobody is listening. The API handler takes a copy with `.borrow().clone()`, and as the value is an `Arc` (a pointer with a shared reference count), that copies the pointer, not the map.
+
+Memory has a catch: it can be stale without looking it. So the look carries the Raft term it was made in and the time, and the handler checks both. Another term's look doesn't count, and neither does one older than 30 seconds. Why 30? The pass runs every two seconds, even when nothing changes, so a healthy leader would have to miss fifteen in a row. A busy pass that waits for a few slow council writes stays under it.
+
+One thing is easy to miss when you move a check from the handler to the pass. The pass skips an app that has all its placements, as there's nothing to decide. But a volume app on a node that died has all its placements, and it's down. So the pass now looks at placed homes too, just for `Away`, before it skips.
+
+`reserve` also used to stop at the first home that had to wait. Now it judges them all, because an app with two problems shouldn't hide one of them: you fix the first, and the app still doesn't start. The answer names the home with the lowest replica number and counts the rest. We thought about listing them all, and decided the count was enough until someone asks.
+
+`a_waiting_app_says_which_of_the_seven_reasons_applies` goes through a table of seven ways to break a node and checks the code for each, and `a_replica_waiting_beside_a_running_one_says_which_reason_applies` does the same with a healthy replica next to it. `a_pass_that_only_finds_a_wait_is_answered_and_commits_nothing` runs the loop `bun` runs on a real council, waits for two more passes and compares the last Raft log index. It hasn't moved.
 
 One older test had quietly stopped testing. `an_early_pass_leaves_a_volume_app_on_a_node_whose_labels_are_not_known_yet` catches a leader that reads "not heard yet" as "none", and it did so by watching a volume app leave its home. That app no longer leaves for any label, so the test passed with the bug put back. An app without a volume now runs beside it, and with the bug that one moves. When a rule gets stricter, look for the tests that leaned on the old one to fail.
 

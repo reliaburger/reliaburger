@@ -285,14 +285,9 @@ pub struct ReplicaObservation {
     /// no room for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
-    /// The node holding the app's managed volume, when that node is out of
-    /// the cluster and the app waits for it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_home_away: Option<String>,
-    /// The node holding the app's managed volume, when the leader hasn't
-    /// heard that node's labels yet and the app waits for them (#3454).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_home_unheard: Option<crate::bun::diagnostics::UnheardVolumeHome>,
+    /// What's wrong with a node holding the app's managed volume, or that
+    /// nobody can say (#3485).
+    pub volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem,
     /// The nodes a council recovery holds the app on, each starting it
     /// only on a volume it already has (#3309).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -357,6 +352,17 @@ pub struct ReplicaObservation {
     /// rehearsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
+}
+
+impl ReplicaObservation {
+    /// The node holding the app's managed volume, when it's out of the
+    /// cluster.
+    pub(super) fn volume_home_away(&self) -> Option<&str> {
+        self.volume_home_problem
+            .problem()
+            .filter(|problem| problem.code == crate::cluster::home_problem::HomeProblemCode::Away)
+            .map(|problem| problem.node.as_str())
+    }
 }
 
 /// One sidecar as its node reports it (#1315).

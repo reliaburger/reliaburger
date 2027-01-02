@@ -3941,7 +3941,12 @@ async fn restarting_bun_on_a_volume_apps_node_never_moves_the_app() {
     // app waits for.
     let desired = observer.client.desired_apps().await.unwrap();
     let db = desired.iter().find(|app| app.app == "db").unwrap();
-    assert_eq!(db.volume_home_away.as_deref(), Some(home_name));
+    let problem = db.volume_home_problem.problem().unwrap();
+    assert_eq!(problem.node, home_name);
+    assert_eq!(
+        problem.code,
+        reliaburger::cluster::home_problem::HomeProblemCode::Away
+    );
 
     let restart_token = root.child_token();
     nodes[home_index] = Some(

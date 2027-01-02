@@ -20,6 +20,7 @@ pub mod deploy_backoff;
 pub mod directory;
 pub mod drain;
 pub mod drain_events;
+pub mod home_problem;
 pub mod http;
 pub mod identity;
 mod leader_wake;

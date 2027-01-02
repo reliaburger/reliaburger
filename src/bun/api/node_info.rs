@@ -526,7 +526,6 @@ pub(super) async fn desired_apps_handler(
     State(state): State<ApiState>,
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
     directory: Option<axum::Extension<LeaderDirectory>>,
-    known: Option<axum::Extension<KnownMembers>>,
     headers: HeaderMap,
 ) -> Response {
     // Either marker means another node forwarded this read here; it is
@@ -538,7 +537,7 @@ pub(super) async fn desired_apps_handler(
     } else {
         DesiredAppsSource::Caller(directory.as_deref())
     };
-    match gather_desired_apps(&state, source, known.as_deref()).await {
+    match gather_desired_apps(&state, source).await {
         Ok(apps) => Json(filter_desired_apps_for_scope(apps, auth.as_deref())).into_response(),
         Err(error) => unavailable_response(error),
     }
@@ -549,7 +548,8 @@ pub(super) async fn desired_apps_handler(
 /// app the council knows, sorted by namespace and name.
 ///
 /// `live` names the cluster's live members; `None` when this node can't
-/// tell, and then no app is reported as waiting for its volume home.
+/// tell. `known` is what only the leader knows; without its last look at the
+/// nodes that hold volumes, every app with one answers that nobody can say.
 pub(crate) fn council_app_evidence(
     desired: &crate::council::types::DesiredState,
     live: Option<&HashSet<String>>,
@@ -605,15 +605,11 @@ pub(crate) fn council_app_evidence(
                 service_port: spec.port,
                 volume_held_on: crate::cluster::volume_hold::held_nodes(desired, app_id),
                 blocked: desired.quota_blocked.get(app_id).cloned(),
-                volume_home_away: live.and_then(|live| {
-                    crate::cluster::orchestrate::volume_home_away(desired, app_id, spec, live)
-                        .map(|node| node.0)
-                }),
-                volume_home_unheard: crate::cluster::orchestrate::volume_home_unheard(
+                volume_home_problem: crate::cluster::home_problem::answer(
                     desired,
                     app_id,
                     spec,
-                    &known.labels_unheard_secs,
+                    known.look_at_homes.as_deref(),
                 ),
                 unschedulable: desired.unschedulable.get(app_id).copied(),
                 volume_homes: crate::cluster::orchestrate::volume_homes(desired, app_id, spec)
@@ -705,7 +701,6 @@ pub(super) enum DesiredAppsSource<'a> {
 pub(super) async fn gather_desired_apps(
     state: &ApiState,
     source: DesiredAppsSource<'_>,
-    members: Option<&KnownMembers>,
 ) -> Result<Vec<crate::bun::diagnostics::DesiredAppEvidence>, String> {
     let apps = if let Some(council) = &state.council {
         if !confirmed_lease_leader(council).await {
@@ -737,7 +732,7 @@ pub(super) async fn gather_desired_apps(
             }
             None => None,
         };
-        let known = leader_knowledge(state, council, &desired, members).await;
+        let known = leader_knowledge(state, council, &desired).await;
         council_app_evidence(&desired, live.as_ref(), &known)
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -767,9 +762,10 @@ pub(crate) struct LeaderKnowledge {
     /// clock: its home's last lease renewal, or this leader's takeover. An
     /// app that isn't here is judged as heard from now.
     home_heard_unix_ms: HashMap<crate::meat::types::AppId, u64>,
-    /// The live nodes whose labels this node hasn't heard, each with how many
-    /// seconds ago it learned they're in the cluster.
-    pub(crate) labels_unheard_secs: HashMap<crate::meat::NodeId, u64>,
+    /// What its last scheduling pass found wrong with the nodes that hold
+    /// apps' volumes (#3485). `None` when there's none it may answer from:
+    /// the pass hasn't run in this term, or not for too long.
+    pub(crate) look_at_homes: Option<Arc<crate::cluster::home_problem::LastLook>>,
 }
 
 /// [`LeaderKnowledge`] now. Only a node that has just confirmed it leads may
@@ -781,16 +777,14 @@ pub(super) async fn leader_knowledge(
     state: &ApiState,
     council: &crate::council::CouncilNode,
     desired: &crate::council::types::DesiredState,
-    members: Option<&KnownMembers>,
 ) -> LeaderKnowledge {
     let fencing = fencing_now(state);
-    let labels_unheard_secs = match members {
-        Some(members) => members.labels_unheard_secs(std::time::Instant::now()).await,
-        None => HashMap::new(),
-    };
     let contacts = council.writer_contacts().lock().await;
     let term = council.current_term();
     let now = std::time::Instant::now();
+    let look_at_homes = council
+        .last_look_at_homes()
+        .filter(|look| look.holds(term, now));
     let now_ms = crate::mustard::stats::now_unix_ms();
     let home_heard_unix_ms = crate::standby::failover::candidates(desired, false)
         .into_iter()
@@ -805,7 +799,7 @@ pub(super) async fn leader_knowledge(
     LeaderKnowledge {
         fencing,
         home_heard_unix_ms,
-        labels_unheard_secs,
+        look_at_homes,
     }
 }
 

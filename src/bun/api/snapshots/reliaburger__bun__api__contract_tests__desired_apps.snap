@@ -12,6 +12,29 @@ expression: rows
       "node-2": 1
     },
     "service_port": 5432,
+    "volume_home_problem": {
+      "status": "none"
+    },
+    "owner": "db-failover"
+  },
+  {
+    "app": "db-a",
+    "namespace": "pg",
+    "desired_replicas": 1,
+    "scheduled_replicas": 0,
+    "placements": {},
+    "service_port": 5432,
+    "volume_home_problem": {
+      "status": "problem",
+      "replica": 0,
+      "node": "node-2",
+      "code": "cordoned",
+      "message": "it is cordoned",
+      "more": 0
+    },
+    "volume_homes": [
+      "node-2"
+    ],
     "owner": "db-failover"
   }
 ]

@@ -40,11 +40,17 @@ from pathlib import Path
 import sys
 
 
+def home_trouble(entry):
+    """Whether a node holding this app's volume has a problem, or may have
+    one: only a plain "none" says it hasn't."""
+    return (entry.get("volume_home_problem") or {}).get("status") != "none"
+
+
 def busy(entry):
     """Whether the scheduler is in the middle of something with this app."""
     return bool(entry.get("stopped") or entry.get("blocked") or entry.get("unschedulable")
                 or entry.get("rollout_failed") or entry.get("rollout_waiting_on") or entry.get("moving_copies")
-                or entry.get("volume_home_away")
+                or home_trouble(entry)
                 or entry.get("desired_replicas") != entry.get("scheduled_replicas"))
 
 

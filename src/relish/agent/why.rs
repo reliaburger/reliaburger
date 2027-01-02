@@ -1160,8 +1160,7 @@ mod tests {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
             unschedulable: (placed < wanted).then_some(crate::meat::types::Unschedulable {
                 placed,
                 wanted,

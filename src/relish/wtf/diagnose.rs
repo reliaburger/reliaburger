@@ -23,6 +23,7 @@ use super::findings::{
 };
 use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
+use crate::cluster::home_problem::{HomeProblem, HomeProblemCode};
 use crate::mayo::load::{self, LoadMinute};
 use crate::os::rollout::RolloutHold;
 use crate::smoker::types::FaultType;
@@ -346,7 +347,7 @@ fn dead_node_suggestion(inputs: &WtfInputs, node: &super::model::NodeObservation
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
         .filter(|app| {
             app.desired_replicas > 0
-                && (app.placed.contains_key(id) || app.volume_home_away.as_deref() == Some(id))
+                && (app.placed.contains_key(id) || app.volume_home_away() == Some(id))
         })
         .filter_map(|app| {
             let standby = app.standby.as_ref()?;
@@ -1504,7 +1505,7 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         }
         // Not a lost replica the scheduler will replace: it holds the app
         // back on purpose, because anywhere else the volume would be empty.
-        if let Some(home) = &app.volume_home_away {
+        if let Some(home) = app.volume_home_away() {
             report
                 .critical
                 .push(volume_home_away_finding(app, home, running));
@@ -1512,9 +1513,13 @@ fn check_replicas(inputs: &WtfInputs, report: &mut WtfReport) {
         }
         // #3454: held back on purpose as well, until the node says whether it
         // still has the labels the app requires.
-        if let Some(home) = &app.volume_home_unheard {
+        if let Some(home) = app
+            .volume_home_problem
+            .problem()
+            .filter(|home| home.code == HomeProblemCode::LabelsUnheard)
+        {
             let finding = volume_home_unheard_finding(app, home, running);
-            if home.for_secs < UNHEARD_LABELS_SECONDS {
+            if home.for_secs.unwrap_or(0) < UNHEARD_LABELS_SECONDS {
                 report.warnings.push(finding);
             } else {
                 report.critical.push(finding);
@@ -2095,10 +2100,11 @@ fn volume_home_away_finding(app: &ReplicaObservation, home: &str, running: u32) 
 /// node's own gossip doesn't get through, which only the operator can mend.
 fn volume_home_unheard_finding(
     app: &ReplicaObservation,
-    home: &crate::bun::diagnostics::UnheardVolumeHome,
+    home: &HomeProblem,
     running: u32,
 ) -> WtfFinding {
     let node = &home.node;
+    let for_secs = home.for_secs.unwrap_or(0);
     WtfFinding {
         id: "volume-home-unheard".to_string(),
         title: format!(
@@ -2110,9 +2116,9 @@ fn volume_home_unheard_finding(
             "{node} has been in the cluster for {} s, but the leader hasn't heard from it \
              directly; the app requires a label, and the scheduler won't start it on another \
              node, where its volume would be empty",
-            home.for_secs
+            for_secs
         )],
-        suggestion: if home.for_secs < UNHEARD_LABELS_SECONDS {
+        suggestion: if for_secs < UNHEARD_LABELS_SECONDS {
             "wait: it normally takes a few seconds after a node comes back".to_string()
         } else {
             format!(
@@ -5787,6 +5793,7 @@ pub(super) mod tests {
         );
     }
     use super::*;
+    use crate::cluster::home_problem::VolumeHomeProblem;
     use crate::council::backup::{BackupProgress, BackupStatus};
     use crate::relish::wtf::{
         AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
@@ -5912,8 +5919,7 @@ pub(super) mod tests {
                     running: BTreeMap::from([("node-1".to_string(), 1)]),
                     unanswered: Vec::new(),
                     blocked: None,
-                    volume_home_away: None,
-                    volume_home_unheard: None,
+                    volume_home_problem: VolumeHomeProblem::None,
                     volume_held_on: Vec::new(),
                     unschedulable: None,
                     rollout_failed: None,
@@ -6225,8 +6231,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), replicas)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -8969,8 +8974,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9024,6 +9028,11 @@ pub(super) mod tests {
         }
     }
 
+    /// An app waiting for `node`, which holds its volume, because of `code`.
+    fn home_problem(node: &str, code: HomeProblemCode) -> VolumeHomeProblem {
+        VolumeHomeProblem::Problem(HomeProblem::new(0, node, code))
+    }
+
     /// `db` on node-3, which is dead, and two nodes that are up, node-2 its
     /// standby. Everything of the app's that could advise retiring node-3
     /// does: it waits for its volume and holds a rollout up.
@@ -9032,7 +9041,7 @@ pub(super) mod tests {
             db.placed = BTreeMap::from([("node-3".to_string(), 1)]);
             db.running = BTreeMap::new();
             db.unanswered = vec!["node-3".to_string()];
-            db.volume_home_away = Some("node-3".to_string());
+            db.volume_home_problem = home_problem("node-3", HomeProblemCode::Away);
             db.rollout_waiting_on = vec![crate::cluster::rollout::RolloutWait {
                 node: "node-3".to_string(),
                 rollout: 3,
@@ -9126,7 +9135,7 @@ pub(super) mod tests {
 
         // A node gossip only suspects: the app's replica may still run.
         let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
-        db.volume_home_away = None;
+        db.volume_home_problem = VolumeHomeProblem::None;
         inputs.applications.replicas = available(vec![db]);
         let report = diagnose(&inputs);
         let suggestion = suggestions(&report)["replicas-unknown"];
@@ -9773,8 +9782,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9837,8 +9845,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9893,8 +9900,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -9946,8 +9952,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10012,8 +10017,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1), ("node-2".to_string(), 1)]),
             unanswered: vec!["node-3".to_string()],
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10056,8 +10060,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10098,8 +10101,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10157,8 +10159,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
@@ -10267,8 +10268,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 0,
                 wanted: 1,
@@ -10323,8 +10323,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: Some(crate::meat::types::Unschedulable {
                 placed: 1,
@@ -10401,8 +10400,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: vec!["node-3".to_string()],
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable,
             rollout_failed: None,
@@ -10554,8 +10552,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: vec!["node-3".to_string()],
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10914,8 +10911,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: Some(reason.to_string()),
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -10970,8 +10966,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: Some(crate::meat::deploy_types::RolloutFailure {
@@ -11022,8 +11017,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -11108,8 +11102,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11164,8 +11157,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11217,8 +11209,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: vec!["node-01".to_string()],
             standby: None,
             unprotected_volume: false,
@@ -11293,9 +11284,9 @@ pub(super) mod tests {
             app.desired_replicas = 1;
             app.placed = BTreeMap::new();
             app.running = BTreeMap::from([("node-2".to_string(), running)]);
-            app.volume_home_unheard = Some(crate::bun::diagnostics::UnheardVolumeHome {
-                node: "node-2".to_string(),
-                for_secs,
+            app.volume_home_problem = VolumeHomeProblem::Problem(HomeProblem {
+                for_secs: Some(for_secs),
+                ..HomeProblem::new(0, "node-2", HomeProblemCode::LabelsUnheard)
             });
             inputs.applications.replicas = available(vec![app]);
             diagnose(&inputs)
@@ -11437,8 +11428,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: Some("node-2".to_string()),
-            volume_home_unheard: None,
+            volume_home_problem: home_problem("node-2", HomeProblemCode::Away),
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11494,8 +11484,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-2".to_string(), 1)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -11528,8 +11517,7 @@ pub(super) mod tests {
             running: BTreeMap::from([("node-1".to_string(), 2)]),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,
@@ -12252,8 +12240,7 @@ pub(super) mod tests {
             running: BTreeMap::new(),
             unanswered: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: VolumeHomeProblem::None,
             volume_held_on: Vec::new(),
             unschedulable: None,
             rollout_failed: None,

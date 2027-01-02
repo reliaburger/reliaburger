@@ -81,7 +81,9 @@ fn owner_refusal_body() {
 /// `GET /v1/diagnostics/apps`: one row per app the token can see.
 #[test]
 fn desired_apps() {
-    let rows = vec![DesiredAppEvidence {
+    use crate::cluster::home_problem::{HomeProblem, HomeProblemCode, VolumeHomeProblem};
+
+    let settled = DesiredAppEvidence {
         drain_waiting: Vec::new(),
         force_stopped_on: Vec::new(),
         moving_copies: Vec::new(),
@@ -93,8 +95,7 @@ fn desired_apps() {
         service_port: Some(5432),
         volume_held_on: Vec::new(),
         blocked: None,
-        volume_home_away: None,
-        volume_home_unheard: None,
+        volume_home_problem: VolumeHomeProblem::None,
         unschedulable: None,
         volume_homes: Vec::new(),
         managed_volumes: Vec::new(),
@@ -105,7 +106,20 @@ fn desired_apps() {
         cpu_autoscale: None,
         standby: None,
         last_rehearsal: None,
-    }];
+    };
+    // #3485: the same app waiting for the node that holds its volume.
+    let waiting = DesiredAppEvidence {
+        scheduled_replicas: 0,
+        placements: Default::default(),
+        volume_home_problem: VolumeHomeProblem::Problem(HomeProblem::new(
+            0,
+            "node-2",
+            HomeProblemCode::Cordoned,
+        )),
+        volume_homes: vec!["node-2".into()],
+        ..settled.clone()
+    };
+    let rows = [settled, waiting];
     insta::assert_json_snapshot!(rows);
 }
 

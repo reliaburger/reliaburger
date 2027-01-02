@@ -17,7 +17,8 @@ def app(name, placements, namespace="default", **extra):
     """One entry of /v1/diagnostics/apps."""
     replicas = sum(placements.values())
     entry = dict(app=name, namespace=namespace, desired_replicas=replicas, scheduled_replicas=replicas,
-                 placements=dict(placements), service_port=None)
+                 placements=dict(placements), service_port=None,
+                 volume_home_problem=dict(status="none"))
     entry.update(extra)
     return entry
 
@@ -102,6 +103,12 @@ class Plan(unittest.TestCase):
         self.assertEqual({move["app"] for move in plan["moves"]}, {f"app-{index}" for index in range(4)})
         self.assertEqual(plan["cap"]["rb-a-1"], 22)
         self.assertEqual(plan["after"], {"rb-a-1": 22, "rb-a-2": 2, "rb-a-3": 2})
+
+    def test_an_app_whose_volume_home_may_have_a_problem_is_busy(self):
+        self.assertFalse(soak_rebalance.busy(app("db", {"rb-a-1": 1})))
+        for answer in (dict(status="problem", node="rb-a-1", code="away"), dict(status="unknown"),
+                       dict(status="a-later-word"), None):
+            self.assertTrue(soak_rebalance.busy(app("db", {"rb-a-1": 1}, volume_home_problem=answer)), answer)
 
     def test_daemon_and_per_node_apps_are_never_moved(self):
         # A daemon has a replica on every node, so no node lacks one.
@@ -269,7 +276,7 @@ elif args == ["diagnostics"]:
     apps = {}
     for replica in replicas:
         entry = apps.setdefault((replica["namespace"], replica["app"]), dict(
-            app=replica["app"], namespace=replica["namespace"], desired_replicas=0, scheduled_replicas=0,
+            app=replica["app"], namespace=replica["namespace"], desired_replicas=0, scheduled_replicas=0, volume_home_problem=dict(status="none"),
             placements={}, managed_volumes=["/data"] if replica.get("volume") else []))
         entry["desired_replicas"] += 1
         entry["scheduled_replicas"] += 1

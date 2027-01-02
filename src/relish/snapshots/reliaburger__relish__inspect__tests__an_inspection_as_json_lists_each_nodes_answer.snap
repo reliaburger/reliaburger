@@ -14,7 +14,10 @@ expression: "crate::relish::output::format_output(&inspection,\ncrate::relish::O
         "node-1": 2,
         "node-2": 1
       },
-      "service_port": null
+      "service_port": null,
+      "volume_home_problem": {
+        "status": "none"
+      }
     }
   ],
   "desired_error": null,

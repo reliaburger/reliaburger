@@ -1707,6 +1707,7 @@ pub(crate) mod tests {
             "desired_replicas": 0,
             "scheduled_replicas": 0,
             "stopped": true,
+            "volume_home_problem": { "status": "none" },
             "volume_homes": [home],
         }))
         .unwrap()

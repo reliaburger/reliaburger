@@ -280,7 +280,7 @@ be new work.
 A **volume app** started again (after `relish stop`, say) wants its old node,
 because its data is there. If that node is cordoned, starting the app there
 is new work, and starting it anywhere else starts it on an empty volume. It
-waits, and says why: `HomeWait::Cordoned`, "it is cordoned".
+waits, and says why: `HomeProblemCode::Cordoned`, "it is cordoned".
 
 `a_cordon_keeps_what_the_node_runs_unless_its_reason_moves_work` in
 `src/cluster/orchestrate.rs` runs a pass for every reason: the replica stays

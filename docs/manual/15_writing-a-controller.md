@@ -192,11 +192,61 @@ token can see, sorted by namespace and name:
 | `owner` | The token that owns it; absent when nobody does |
 | `blocked` | Present when the namespace quota has no room |
 | `unschedulable` | Present when only some replicas found a node |
-| `volume_home_away` | Present when the node holding its volume is out of the cluster |
-| `volume_home_unheard` | Present while the app waits for the node holding its volume to say which labels it has: the `node`, and `for_secs` |
+| `volume_home_problem` | What's wrong with a node holding its volume; see [below](#when-an-apps-volume-is-on-a-node-that-cant-take-it) |
 | `volume_homes` | The nodes holding its managed volumes; absent when it has none |
 | `force_stopped_on` | The draining nodes where `relish drain --force` holds a replica stopped on its managed volumes; absent when there are none |
 | `rollout_failed` | Present when the current spec failed to roll out |
+
+#### When an app's volume is on a node that can't take it
+
+An app with a managed volume runs on the node that holds it, or waits for that
+node. `volume_home_problem` says why it waits:
+
+```json
+{
+  "status": "problem",
+  "replica": 0,
+  "node": "node-2",
+  "code": "cordoned",
+  "message": "it is cordoned",
+  "more": 0
+}
+```
+
+`status` is always there:
+
+| `status` | Means |
+|----------|-------|
+| `none` | The leader looked and found nothing wrong, or the app has no managed volume, or is stopped |
+| `problem` | Something is wrong; the other fields say what |
+| `unknown` | The leader can't say. It has just been elected and hasn't looked yet, its last look is more than 30 seconds old, or that look didn't get as far as this app |
+
+Treat `unknown`, and any word you don't know, as "can't tell", never as
+`none`. Ask again in a few seconds: the leader looks every two.
+
+`code` is the reason, for a program to branch on:
+
+| `code` | The node |
+|--------|----------|
+| `away` | is out of the cluster: down, restarting or unreachable |
+| `labels_unheard` | is back, but hasn't said yet which labels it has, and the app requires one; `for_secs` says for how long |
+| `labels_differ` | doesn't have a label the app requires |
+| `unreported` | hasn't sent this leader a fresh report |
+| `not_ready` | says it isn't ready, or can't run the app |
+| `cordoned` | is cordoned, so it takes no new work |
+| `no_room` | doesn't have room for the app |
+
+A later release may add a code. Print `message` for one you don't know: it's
+always Reliaburger's own words, never an app's, and it follows "waits for
+NODE, which holds its volume:".
+
+`replica` is the number of the replica whose volume it is. When several of an
+app's homes have a problem, you get the one with the lowest number, and `more`
+counts the others.
+
+A problem doesn't mean that no replica runs: compare `scheduled_replicas` with
+`desired_replicas`. With `away`, they can even be equal, because the app stays
+placed on the node that left.
 
 ### An app's spec
 

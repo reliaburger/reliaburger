@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bun::agent::{AgentCommand, ApplyEvent};
 use crate::cluster::applied::{AppliedMap, AssignmentState};
+use crate::cluster::home_problem::{self, HomeProblem, HomeProblemCode, HomeProblems};
 use crate::config::app::AppSpec;
 use crate::config::{Config, Replicas};
 use crate::council::node::CouncilNode;
@@ -719,6 +720,7 @@ pub fn spawn_leader_scheduler(
             let mut plans = 0;
             let (quota_blocked, unschedulable, cordoned_out) = loop {
                 plans += 1;
+                let looked_at = std::time::Instant::now();
                 // Build the cache ONCE per pass, mark the cordoned nodes, and
                 // plan every app against a single mutable reservation view so
                 // apps planned in the same pass reserve against each other. The
@@ -810,6 +812,7 @@ pub fn spawn_leader_scheduler(
                     drain_moves,
                     cordoned_out,
                     deferred,
+                    mut home_problems,
                 } = plan_pass(
                     &mut cache,
                     &desired,
@@ -868,6 +871,24 @@ pub fn spawn_leader_scheduler(
                     crate::diag!(
                         "scheduler: placement pass is full; {deferred} apps wait for the next pass"
                     );
+                }
+
+                // What the pass found wrong with volume homes stays in this
+                // leader's memory, for `GET /v1/diagnostics/apps` (#3485). It
+                // writes nothing: a pass that only waits commits no entry.
+                let unheard_secs = drain_view.labels_unheard_secs().await;
+                home_problem::fill_unheard_secs(&mut home_problems, &unheard_secs);
+                let previous = council.last_look_at_homes();
+                for line in home_problem::news(previous.as_deref(), &home_problems) {
+                    crate::diag!("scheduler: {line}");
+                }
+                // `reports` was checked against the current term above.
+                if let Some(term) = reports.leadership_epoch {
+                    council.keep_look_at_homes(home_problem::LastLook::new(
+                        term,
+                        looked_at,
+                        home_problems,
+                    ));
                 }
 
                 // A pass owns one original revision, even if unrelated entries
@@ -1226,6 +1247,10 @@ pub struct PassPlan {
     /// [`crate::meat::types::MAX_PASS_PLACEMENTS`]. The next pass plans them
     /// (#2366).
     pub deferred: usize,
+    /// For each app with a managed volume the pass judged, what's wrong with
+    /// a node that holds one (#3485). An app it put off to the next pass
+    /// isn't here. The leader keeps this in memory and never commits it.
+    pub(crate) home_problems: super::home_problem::Judged,
 }
 
 /// The `QuotaBlocked` write that brings the recorded reasons in line with
@@ -1906,6 +1931,20 @@ impl DrainView {
         let _ = self.0.set(DrainViewParts { known, task_arrays });
     }
 
+    /// The live members whose labels this node hasn't heard, each with how
+    /// many seconds ago it learned they're in the cluster
+    /// ([`KnownMembers::labels_unheard_secs`](crate::bun::api::KnownMembers::labels_unheard_secs)).
+    /// Empty until the view is set.
+    async fn labels_unheard_secs(&self) -> HashMap<NodeId, u64> {
+        match self.0.get() {
+            Some(parts) => {
+                let now = std::time::Instant::now();
+                parts.known.labels_unheard_secs(now).await
+            }
+            None => HashMap::new(),
+        }
+    }
+
     /// What `node` itself last said it runs, built by the same
     /// [`crate::cluster::drain::node_activity`] the drain's API route uses,
     /// so the timeline and `relish drain status` can't disagree about when
@@ -2225,6 +2264,7 @@ pub fn plan_pass(
     let mut provenance = BTreeMap::new();
     let mut drain_moves = BTreeMap::new();
     let mut cordoned_out = BTreeMap::new();
+    let mut home_problems = super::home_problem::Judged::new();
     // What this pass will commit, held under the council's admission limits
     // (#2366). The pass is one Raft entry, refused whole when it's over
     // either; since every pass plans from committed state, the same
@@ -2331,7 +2371,18 @@ pub fn plan_pass(
         held_daemons,
     } in planned
     {
+        // A stopped app starts nowhere, so its homes aren't judged; an app
+        // without a volume has none.
+        let judged = has_managed_volume(spec) && !desired.stopped_apps.contains(app_id);
+        let gone = if judged {
+            homes_gone(desired, app_id, spec, alive, suspect)
+        } else {
+            HomeProblems::new()
+        };
         if converged {
+            if judged {
+                home_problems.insert(app_id.clone(), HomeProblem::first_of(&gone));
+            }
             continue;
         }
 
@@ -2373,6 +2424,28 @@ pub fn plan_pass(
                 crate::diag!("scheduler: quota rejects {app_id}: {e}");
             }
             quota_blocked.insert(app_id.clone(), e);
+            // Nothing starts, but what's wrong with its homes is still true,
+            // and it waits for them once the quota has room.
+            if judged && !matches!(spec.replicas, Replicas::DaemonSet) {
+                let placed = committed.map_or(0, Vec::len);
+                let home = VolumeHome {
+                    cache,
+                    alive,
+                    suspect,
+                    unheard,
+                    dns_required,
+                };
+                let homes = awaited_homes(desired, app_id, spec);
+                let mut problems = gone;
+                if let HomeOutcome::Wait(waits) =
+                    home.judge(spec, &homes, want.saturating_sub(placed))
+                {
+                    problems.extend(waits);
+                }
+                home_problems.insert(app_id.clone(), HomeProblem::first_of(&problems));
+            } else if judged {
+                home_problems.insert(app_id.clone(), HomeProblem::first_of(&gone));
+            }
             continue;
         }
 
@@ -2463,6 +2536,9 @@ pub fn plan_pass(
                 placement.resources = per_replica;
             }
         }
+        if judged {
+            home_problems.insert(app_id.clone(), HomeProblem::first_of(&gone));
+        }
         let mut from_home: Vec<crate::meat::types::Placement> = Vec::new();
         if let Replicas::Fixed(_) = effective_spec.replicas {
             // A replica with no placement left (the app was stopped, or a
@@ -2479,17 +2555,17 @@ pub fn plan_pass(
                 match home.reserve(
                     app_id,
                     spec,
-                    awaited_homes(desired, app_id, spec),
+                    &awaited_homes(desired, app_id, spec),
                     want - kept.len(),
                 ) {
                     HomeOutcome::Placed(placements) => {
                         from_home = placements.clone();
                         kept.extend(placements);
                     }
-                    HomeOutcome::Wait { node, reason } => {
-                        crate::diag!(
-                            "scheduler: {app_id} waits for {node}, which holds its volumes: {reason}"
-                        );
+                    HomeOutcome::Wait(waits) => {
+                        let mut problems = gone;
+                        problems.extend(waits);
+                        home_problems.insert(app_id.clone(), HomeProblem::first_of(&problems));
                         continue;
                     }
                 }
@@ -2637,6 +2713,7 @@ pub fn plan_pass(
         drain_moves,
         cordoned_out,
         deferred,
+        home_problems,
     }
 }
 
@@ -3011,52 +3088,8 @@ enum HomeOutcome {
     Placed(Vec<crate::meat::types::Placement>),
     /// A node holding the app's volumes is still in the cluster but can't
     /// take it right now. Placing it elsewhere would start it on an empty
-    /// volume, so it waits.
-    Wait { node: NodeId, reason: HomeWait },
-}
-
-/// Why an app waits for the node that holds its volumes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HomeWait {
-    /// The node is out of the cluster: suspected, Left, Dead or forgotten by
-    /// gossip. That's usually a restart or a reboot, with the data still on
-    /// its disk (#423). Only decommissioning it says the data is gone.
-    Away,
-    /// The node is back in the cluster but hasn't said what its labels are,
-    /// and the app requires one. Gossip relays that a node is alive before
-    /// the node's own first datagram brings its labels (#3454).
-    LabelsUnheard,
-    /// The node has said what its labels are, and lacks one the app
-    /// requires: someone changed its `[node] labels` or the app's
-    /// `placement.required`. Neither says where the data should be (#3457).
-    LabelsDiffer,
-    /// The node is alive but this leader has no fresh report from it: a new
-    /// leader, or a report worker that stalled long enough to go stale.
-    Unreported,
-    /// The node reported it isn't ready, or lacks a capability the app
-    /// needs.
-    NotReady,
-    /// The cordon record holds the node (#2106): it takes no new work, and
-    /// starting the app again there is new work.
-    Cordoned,
-    /// The node is ready but short of room.
-    NoRoom,
-}
-
-impl std::fmt::Display for HomeWait {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            HomeWait::Away => "it is out of the cluster; decommission it to move the app",
-            HomeWait::LabelsUnheard => {
-                "it is back, but hasn't said yet whether it has the labels the app requires"
-            }
-            HomeWait::LabelsDiffer => "it doesn't have the labels the app requires",
-            HomeWait::Unreported => "it hasn't reported fresh state",
-            HomeWait::NotReady => "it isn't ready",
-            HomeWait::Cordoned => "it is cordoned",
-            HomeWait::NoRoom => "it has no room yet",
-        })
-    }
+    /// volume, so it waits. Every home that can't, and why.
+    Wait(HomeProblems),
 }
 
 /// The leader's view of the nodes a returning app's volumes live on.
@@ -3087,9 +3120,25 @@ impl VolumeHome<'_> {
         self,
         app_id: &crate::meat::types::AppId,
         spec: &AppSpec,
-        homes: BTreeMap<u32, NodeId>,
+        homes: &BTreeMap<u32, NodeId>,
         missing: usize,
     ) -> HomeOutcome {
+        let outcome = self.judge(spec, homes, missing);
+        // Reserve only once every home is known to fit, so a wait leaves
+        // no phantom reservation behind for the rest of the pass.
+        if let HomeOutcome::Placed(placed) = &outcome {
+            for placement in placed {
+                self.cache
+                    .reserve(&placement.node_id, app_id, &placement.resources);
+            }
+        }
+        outcome
+    }
+
+    /// What [`reserve`](Self::reserve) would come to, reserving nothing. It
+    /// judges every home, past the first that has to wait, so a reader can be
+    /// told how many there are.
+    fn judge(&self, spec: &AppSpec, homes: &BTreeMap<u32, NodeId>, missing: usize) -> HomeOutcome {
         let resources = scheduler_resources(spec);
         let required = spec
             .placement
@@ -3097,52 +3146,64 @@ impl VolumeHome<'_> {
             .map(|p| crate::meat::scheduler::parse_label_list(&p.required))
             .unwrap_or_default();
         let mut placed = Vec::new();
+        let mut waits = HomeProblems::new();
         // What this app already asks of each home: two replicas can share a
         // node, and each fitting alone doesn't mean both fit (#2052).
         let mut demand: HashMap<&NodeId, Resources> = HashMap::new();
         // Each home gets back the ordinal its replica had (#398).
         for (&ordinal, node_id) in homes.iter().take(missing) {
-            let wait = |reason| HomeOutcome::Wait {
-                node: node_id.clone(),
-                reason,
-            };
-            if self.suspect.contains(node_id) || !self.alive.contains(node_id) {
-                return wait(HomeWait::Away);
-            }
-            let Some(node) = self.cache.get_node(node_id) else {
-                return wait(HomeWait::Unreported);
-            };
-            match node.labels.compare(&required) {
-                LabelMatch::Matches => {}
-                LabelMatch::Differs => return wait(HomeWait::LabelsDiffer),
-                LabelMatch::Unknown => return wait(HomeWait::LabelsUnheard),
-            }
-            if self.unheard.contains(node_id) {
-                return wait(HomeWait::Unreported);
-            }
-            if !node_can_run(node, spec, self.dns_required) {
-                return wait(HomeWait::NotReady);
-            }
-            if node.cordoned {
-                return wait(HomeWait::Cordoned);
-            }
             let asked = demand.entry(node_id).or_default();
-            *asked = asked.saturating_add(&resources);
-            if !node.can_fit(asked) {
-                return wait(HomeWait::NoRoom);
+            match self.wait_for(node_id, spec, &required, asked.saturating_add(&resources)) {
+                Some(code) => {
+                    waits.insert(ordinal, (node_id.clone(), code));
+                }
+                None => {
+                    *asked = asked.saturating_add(&resources);
+                    placed.push(crate::meat::types::Placement {
+                        node_id: node_id.clone(),
+                        resources,
+                        ordinal,
+                    });
+                }
             }
-            placed.push(crate::meat::types::Placement {
-                node_id: node_id.clone(),
-                resources,
-                ordinal,
-            });
         }
-        // Reserve only once every home is known to fit, so a wait leaves
-        // no phantom reservation behind for the rest of the pass.
-        for placement in &placed {
-            self.cache.reserve(&placement.node_id, app_id, &resources);
+        if waits.is_empty() {
+            HomeOutcome::Placed(placed)
+        } else {
+            HomeOutcome::Wait(waits)
         }
-        HomeOutcome::Placed(placed)
+    }
+
+    /// Why `node_id` can't take a replica of `spec` now, with `asked` the
+    /// room the app would need there in all; `None` when it can.
+    fn wait_for(
+        &self,
+        node_id: &NodeId,
+        spec: &AppSpec,
+        required: &BTreeMap<String, String>,
+        asked: Resources,
+    ) -> Option<HomeProblemCode> {
+        if self.suspect.contains(node_id) || !self.alive.contains(node_id) {
+            return Some(HomeProblemCode::Away);
+        }
+        let Some(node) = self.cache.get_node(node_id) else {
+            return Some(HomeProblemCode::Unreported);
+        };
+        match node.labels.compare(required) {
+            LabelMatch::Matches => {}
+            LabelMatch::Differs => return Some(HomeProblemCode::LabelsDiffer),
+            LabelMatch::Unknown => return Some(HomeProblemCode::LabelsUnheard),
+        }
+        if self.unheard.contains(node_id) {
+            return Some(HomeProblemCode::Unreported);
+        }
+        if !node_can_run(node, spec, self.dns_required) {
+            return Some(HomeProblemCode::NotReady);
+        }
+        if node.cordoned {
+            return Some(HomeProblemCode::Cordoned);
+        }
+        (!node.can_fit(&asked)).then_some(HomeProblemCode::NoRoom)
     }
 }
 
@@ -3326,57 +3387,29 @@ fn keeps_volume_home(
     has_managed_volume(spec) && !retired.contains(&placement.node_id)
 }
 
-/// The node holding `app_id`'s managed volume while that node is out of the
-/// cluster, so the app waits for it: the first of its homes
-/// ([`homes_by_ordinal`]) that isn't in `live`. A home whose replica a
-/// forced drain holds stopped doesn't count while another replica runs: the
-/// replica waits for the uncordon, whatever its node is doing. `None` for
-/// an app without a managed volume, a stopped app, or one whose homes are
-/// all live.
-pub(crate) fn volume_home_away(
+/// The homes of `app_id`'s replicas that are out of the cluster, among those
+/// the pass doesn't try to start a replica on: a placed replica stays with
+/// its data whatever its node is doing (#423), so nothing else would say that
+/// the node has gone. A node gossip only suspects hasn't.
+///
+/// A home whose replica a forced drain holds stopped doesn't count while
+/// another replica runs: that one waits for the uncordon, whatever its node is
+/// doing. The homes the pass does try are [`VolumeHome::judge`]'s.
+fn homes_gone(
     desired: &crate::council::types::DesiredState,
     app_id: &crate::meat::types::AppId,
     spec: &AppSpec,
-    live: &HashSet<String>,
-) -> Option<NodeId> {
-    if desired.stopped_apps.contains(app_id) {
-        return None;
-    }
+    alive: &HashSet<NodeId>,
+    suspect: &HashSet<NodeId>,
+) -> HomeProblems {
+    let awaited = awaited_homes(desired, app_id, spec);
     homes_by_ordinal(desired, app_id, spec)
         .into_iter()
+        .filter(|(ordinal, _)| !awaited.contains_key(ordinal))
         .filter(|(ordinal, _)| !held_beside_others(desired, app_id, *ordinal))
-        .map(|(_, node)| node)
-        .find(|node| !live.contains(&node.0))
-}
-
-/// The node holding `app_id`'s managed volume while the leader waits to hear
-/// that node's labels, because the app requires some (#3454): the first home
-/// of a replica with no placement that is in `unheard`, which maps a live
-/// node to how many seconds its labels have been missing. `None` while every
-/// replica has its placement, which stays where it is, and for a stopped app.
-pub(crate) fn volume_home_unheard(
-    desired: &crate::council::types::DesiredState,
-    app_id: &crate::meat::types::AppId,
-    spec: &AppSpec,
-    unheard: &HashMap<NodeId, u64>,
-) -> Option<crate::bun::diagnostics::UnheardVolumeHome> {
-    let requires_a_label = spec.placement.as_ref().is_some_and(|placement| {
-        !crate::meat::scheduler::parse_label_list(&placement.required).is_empty()
-    });
-    if !requires_a_label || desired.stopped_apps.contains(app_id) {
-        return None;
-    }
-    let placed = placed_nodes(desired, app_id);
-    homes_by_ordinal(desired, app_id, spec)
-        .into_iter()
-        .filter(|(ordinal, _)| !placed.contains_key(ordinal))
-        .filter(|(ordinal, _)| !held_beside_others(desired, app_id, *ordinal))
-        .find_map(|(_, node)| {
-            Some(crate::bun::diagnostics::UnheardVolumeHome {
-                for_secs: *unheard.get(&node)?,
-                node: node.0,
-            })
-        })
+        .filter(|(_, node)| !alive.contains(node) && !suspect.contains(node))
+        .map(|(ordinal, node)| (ordinal, (node, HomeProblemCode::Away)))
+        .collect()
 }
 
 /// Every node that holds `app_id`'s managed volumes, live or not, in ordinal
@@ -12606,8 +12639,7 @@ image = "web:v1"
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_away: None,
-            volume_home_unheard: None,
+            volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
             unschedulable: None,
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
@@ -14161,30 +14193,184 @@ image = "web:v1"
         assert!(decisions.is_empty(), "{decisions:?}");
     }
 
-    /// The reason an app that waits for its home's labels gives (#3454): only
-    /// while it has no placement, requires a label and isn't stopped.
-    #[test]
-    fn an_app_waiting_for_its_homes_labels_names_the_home() {
-        let (mut desired, _) = stopped_and_applied_again(requiring_ssd(app_with_volume(100)));
-        let db = AppId::new("db", "default");
-        let unheard = HashMap::from([(NodeId::new("home"), 75), (NodeId::new("other"), 3)]);
-        let waits = |desired: &DesiredState, spec: &AppSpec| {
-            volume_home_unheard(desired, &db, spec, &unheard).map(|home| (home.node, home.for_secs))
-        };
-        let spec = desired.apps[&db].clone();
-        assert_eq!(waits(&desired, &spec), Some(("home".to_string(), 75)));
-        assert_eq!(
-            volume_home_unheard(&desired, &db, &spec, &HashMap::new()),
-            None
-        );
-        assert_eq!(waits(&desired, &app_with_volume(100)), None);
-        assert_eq!(waits(&desired, &requiring_ssd(app_spec(100, 1))), None);
+    /// What a pass finds wrong with the homes of `db`, or `None` when it
+    /// judged them and nothing was.
+    fn problem_in(plan: &PassPlan) -> Option<HomeProblem> {
+        plan.home_problems[&AppId::new("db", "default")].clone()
+    }
 
-        let mut stopped = desired.clone();
-        stopped.stopped_apps.insert(db.clone());
-        assert_eq!(waits(&stopped, &spec), None);
-        desired.scheduling.insert(db.clone(), placed_on(&["home"]));
-        assert_eq!(waits(&desired, &spec), None);
+    /// A pass over `db`, whose homes are `homes` by ordinal and whose first
+    /// `placed` replicas still have their placement, after `change` to the
+    /// node `home`. `other` and `busy` are well.
+    fn pass_with_home(
+        homes: &[&str],
+        placed: usize,
+        change: impl FnOnce(&mut SchedulerNodeState, &mut PassMembers),
+    ) -> PassPlan {
+        let db = AppId::new("db", "default");
+        let mut spec = requiring_ssd(app_with_volume(100));
+        spec.replicas = Replicas::Fixed(homes.len() as u32);
+        let mut desired = DesiredState::default();
+        desired.apps.insert(db.clone(), spec);
+        let nodes = homes.iter().map(|name| NodeId::new(*name));
+        desired
+            .last_placed_nodes
+            .insert(db.clone(), (0..).zip(nodes).collect());
+        desired.scheduling.insert(db, placed_on(&homes[..placed]));
+        let mut members = PassMembers {
+            alive: ["home", "other", "busy"].map(NodeId::new).into(),
+            ..PassMembers::default()
+        };
+        let mut home = disk_node("home", "ssd");
+        change(&mut home, &mut members);
+        let mut cache = ClusterStateCache::new();
+        for node in [home, disk_node("other", "ssd"), disk_node("busy", "ssd")] {
+            cache.set_node(node);
+        }
+        plan_pass(
+            &mut cache,
+            &desired,
+            &members,
+            &mut QuotaLedger::default(),
+            false,
+        )
+    }
+
+    type HomeChange = fn(&mut SchedulerNodeState, &mut PassMembers);
+
+    /// One way to make the node `home` unable to take its replica back, for
+    /// each of the seven reasons.
+    const SEVEN: [(HomeProblemCode, HomeChange); 7] = [
+        (HomeProblemCode::Away, |home, members| {
+            members.alive.remove(&home.node_id);
+        }),
+        (HomeProblemCode::LabelsUnheard, |home, _| {
+            home.labels = crate::meat::NodeLabels::Unheard;
+        }),
+        (HomeProblemCode::LabelsDiffer, |home, _| {
+            home.labels = BTreeMap::new().into();
+        }),
+        (HomeProblemCode::Unreported, |home, members| {
+            members.unheard.insert(home.node_id.clone());
+        }),
+        (HomeProblemCode::NotReady, |home, _| home.ready = false),
+        (HomeProblemCode::Cordoned, |home, _| home.cordoned = true),
+        (HomeProblemCode::NoRoom, |home, _| {
+            home.allocated = home.allocatable;
+        }),
+    ];
+
+    /// #3485: the pass keeps which of the seven reasons an app waits for, not
+    /// only a line in the leader's log. It decides nothing, so there is
+    /// nothing for it to commit.
+    #[test]
+    fn a_waiting_app_says_which_of_the_seven_reasons_applies() {
+        for (code, change) in SEVEN {
+            let plan = pass_with_home(&["home"], 0, change);
+            let expected = HomeProblem::new(0, "home", code);
+            assert_eq!(problem_in(&plan), Some(expected));
+            assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+            let nothing = HashMap::new();
+            assert!(quota_blocked_update(&nothing, &plan.quota_blocked).is_none());
+            assert!(unschedulable_update(&HashMap::new(), &plan.unschedulable).is_none());
+        }
+        let well = pass_with_home(&["home"], 0, |_, _| {});
+        assert_eq!(problem_in(&well), None);
+        assert_eq!(well.decisions.len(), 1);
+    }
+
+    /// The same when another replica of the app keeps running (#3488).
+    #[test]
+    fn a_replica_waiting_beside_a_running_one_says_which_reason_applies() {
+        for (code, change) in SEVEN {
+            let plan = pass_with_home(&["other", "home"], 1, change);
+            let expected = HomeProblem::new(1, "home", code);
+            assert_eq!(problem_in(&plan), Some(expected));
+            assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
+        }
+    }
+
+    /// An app stays placed on a node that left the cluster, and the pass
+    /// would skip it as settled; the node is still named. The other six
+    /// don't stop a replica that's already there.
+    #[test]
+    fn a_placed_apps_home_is_a_problem_only_when_it_is_away() {
+        for (code, change) in SEVEN {
+            let found = problem_in(&pass_with_home(&["home"], 1, change));
+            let expected =
+                (code == HomeProblemCode::Away).then(|| HomeProblem::new(0, "home", code));
+            assert_eq!(found, expected);
+        }
+        let suspected = pass_with_home(&["home"], 1, |home, members| {
+            members.alive.remove(&home.node_id);
+            members.suspect.insert(home.node_id.clone());
+        });
+        assert_eq!(problem_in(&suspected), None, "a suspicion may still clear");
+    }
+
+    /// With several homes in trouble the lowest ordinal is the one named,
+    /// whether its replica is placed or waits, and the rest are counted, so
+    /// every leader gives the same answer.
+    #[test]
+    fn the_lowest_ordinals_home_is_named_and_the_others_are_counted() {
+        let both_wait = || pass_with_home(&["home", "gone"], 0, |home, _| home.cordoned = true);
+        let expected = HomeProblem {
+            more: 1,
+            ..HomeProblem::new(0, "home", HomeProblemCode::Cordoned)
+        };
+        assert_eq!(problem_in(&both_wait()), Some(expected.clone()));
+        assert_eq!(problem_in(&both_wait()), Some(expected), "a second leader");
+
+        let placed_and_waiting = pass_with_home(&["gone", "home"], 1, |home, _| {
+            home.ready = false;
+        });
+        assert_eq!(
+            problem_in(&placed_and_waiting),
+            Some(HomeProblem {
+                more: 1,
+                ..HomeProblem::new(0, "gone", HomeProblemCode::Away)
+            })
+        );
+    }
+
+    /// Judging the homes past the first that waits reserves nothing: the next
+    /// app finds their room free.
+    #[test]
+    fn a_wait_leaves_no_room_reserved_on_the_apps_other_homes() {
+        let mut cache = ClusterStateCache::new();
+        cache.set_node(disk_node("home", "ssd"));
+        let before = cache.get_node(&NodeId::new("home")).unwrap().allocated;
+        let db = AppId::new("db", "default");
+        let mut desired = DesiredState::default();
+        let mut spec = app_with_volume(100);
+        spec.replicas = Replicas::Fixed(2);
+        desired.apps.insert(db.clone(), spec);
+        desired.last_placed_nodes.insert(
+            db,
+            [(0, NodeId::new("home")), (1, NodeId::new("gone"))].into(),
+        );
+        let plan = provenance_of(&mut cache, &desired, [NodeId::new("home")].into());
+        assert_eq!(problem_in(&plan).unwrap().node, "gone");
+        let after = cache.get_node(&NodeId::new("home")).unwrap().allocated;
+        assert_eq!(after, before);
+    }
+
+    /// An app its namespace's quota holds back is judged too, and a stopped
+    /// one or one without a volume has nothing to judge.
+    #[test]
+    fn only_an_app_that_should_run_on_a_volume_is_judged() {
+        let (mut desired, mut cache) = stopped_and_applied_again(app_with_volume(100));
+        let db = AppId::new("db", "default");
+        desired
+            .apps
+            .insert(AppId::new("web", "default"), app_spec(100, 1));
+        let alive = || HashSet::from([NodeId::new("busy")]);
+        let plan = provenance_of(&mut cache, &desired, alive());
+        assert_eq!(plan.home_problems.keys().collect::<Vec<_>>(), [&db]);
+
+        desired.stopped_apps.insert(db);
+        let plan = provenance_of(&mut cache, &desired, alive());
+        assert!(plan.home_problems.is_empty(), "{:?}", plan.home_problems);
     }
 
     /// A new replica isn't placed on a node whose labels are unheard when

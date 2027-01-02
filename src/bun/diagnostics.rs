@@ -495,30 +495,14 @@ pub struct LocalDiagnosticSnapshot {
     pub archives_volumes: bool,
 }
 
-/// A volume app's home whose labels the leader hasn't heard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UnheardVolumeHome {
-    /// The node.
-    pub node: String,
-    /// Seconds since the leader learned that the node is in the cluster.
-    pub for_secs: u64,
-}
-
-impl UnheardVolumeHome {
-    /// What the app waits for, to follow "waits for" or "waiting for".
-    pub fn describe(&self) -> String {
-        format!(
-            "{}, which holds its volume, to say which labels it has ({} s so far)",
-            self.node, self.for_secs
-        )
-    }
-}
-
 /// Desired service state used to distinguish an intentionally empty service
 /// from a service which lost all of its backends.
+///
+/// A node of a later release may answer with fields this one doesn't know,
+/// and `relish` and the other nodes still have to read the rest: nothing here
+/// or beneath may refuse an unknown field. A field never changes its meaning
+/// under the same name; a new one only adds to what's here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DesiredAppEvidence {
     /// Application name.
     pub app: String,
@@ -538,17 +522,12 @@ pub struct DesiredAppEvidence {
     /// room. `None` when nothing blocks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<crate::meat::quota::QuotaError>,
-    /// The node holding this app's managed volume when that node is out of
-    /// the cluster. The scheduler keeps the app there and waits rather than
-    /// start it elsewhere on an empty volume (#423). `None` otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_home_away: Option<String>,
-    /// The node holding this app's managed volume when that node is back in
-    /// the cluster, but hasn't told the leader which labels it has, and the
-    /// app requires one. The scheduler waits for the answer rather than take
-    /// the home for one without the label (#3454). `None` otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_home_unheard: Option<UnheardVolumeHome>,
+    /// What's wrong with a node that holds this app's managed volume, as the
+    /// leader's last scheduling pass found it (#3485). The scheduler waits
+    /// for that node rather than start the app elsewhere on an empty volume
+    /// (#423). It has no default: an answer without it must not read as
+    /// "nothing is wrong".
+    pub volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem,
     /// The nodes a council recovery holds the app on (#3309): each starts
     /// it only on a volume it already has, so a home that came back on an
     /// empty disk leaves it unstarted until the operator restores it, or
@@ -628,7 +607,6 @@ pub struct DesiredAppEvidence {
 /// most it may add. Below `max`, the autoscaler answers CPU pressure by
 /// adding replicas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CpuAutoscaleEvidence {
     /// Replicas it wants now: its override, or the spec's count before it
     /// has scaled.
