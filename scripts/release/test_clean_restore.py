@@ -238,6 +238,43 @@ listen = "192.168.104.4:53"
 """
 
 
+class TreeDigestTests(unittest.TestCase):
+    """The digest has to agree with compare_trees, or the history would say
+    that a tree changed when the lane says it didn't."""
+
+    def same(self, before, after):
+        equal = clean_restore.tree_digest(before)[0] == clean_restore.tree_digest(after)[0]
+        self.assertEqual(equal, not clean_restore.compare_trees(before, after))
+        return equal
+
+    def test_what_belongs_to_the_filesystem_is_left_out(self):
+        self.assertTrue(self.same(tree(line("./a", FILE, "sha256:1", size=4096, inode=7, blocks=8)),
+                                  tree(line("./a", FILE, "sha256:1", size=4096, inode=9, blocks=16))))
+
+    def test_everything_compared_changes_it(self):
+        old = dict(extra="sha256:1", uid=0, gid=0, size=4096, blocks=8, mtime=1700000000)
+        for change in (dict(extra="sha256:2"), dict(uid=1), dict(gid=1), dict(size=4095), dict(blocks=0), dict(mtime=1)):
+            with self.subTest(change):
+                self.assertFalse(self.same(tree(line("./a", FILE, **old)), tree(line("./a", FILE, **dict(old, **change)))))
+        self.assertFalse(self.same(tree(line("./a", FILE, "sha256:1")), tree(line("./a", 0o100600, "sha256:1"))))
+        self.assertFalse(self.same(tree(line("./a", FILE, "sha256:1")), tree(line("./b", FILE, "sha256:1"))))
+
+    def test_hardlinks_count(self):
+        linked = tree(line("./a", FILE, "sha256:1", links=2, inode=5), line("./b", FILE, "sha256:1", links=2, inode=5))
+        apart = tree(line("./a", FILE, "sha256:1", links=2, inode=5), line("./b", FILE, "sha256:1", links=2, inode=6))
+        self.assertFalse(self.same(linked, apart))
+
+    def test_the_late_file_is_noted_apart(self):
+        plain = tree(line("./a", FILE, "sha256:1"))
+        late = tree(line("./a", FILE, "sha256:1"), line("./late.txt", FILE, "sha256:2"))
+        self.assertEqual(clean_restore.tree_digest(plain), clean_restore.tree_digest(late))
+
+    def test_the_apps_are_in_the_histories_words(self):
+        rows = [{"namespace": "default", "app": "web", "state": "running", "desired": 2, "running": 1}]
+        for listing in (rows, {"ok": True, "data": rows}):
+            self.assertEqual(clean_restore.app_entries(listing), [{"namespace": "default", "app": "web", "wanted": 2}])
+
+
 class NodeTomlTests(unittest.TestCase):
     def test_a_replacement_keeps_everything_but_its_name_and_addresses(self):
         text = clean_restore.replacement_node_toml(

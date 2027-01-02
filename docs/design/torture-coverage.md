@@ -150,8 +150,16 @@ settle that part.
 
 *You lose only what came after it.*
 
-- **Recorded:** nothing.
-- **Not recorded:** `backup`, `restore` and `contents`. Will be recorded by
+- **Recorded:** by `qualify-clean-restore.sh`, in a history of its own for each
+  restore ([#3421](https://github.com/reliaburger/reliaburger/issues/3421)):
+  every `backup` there was, the `restore` of the settings and of each app, the
+  `contents` of a file tree, PostgreSQL, Redis and a marker before and after,
+  and the apps the restored cluster knows. `torture-restores.sh` does it over
+  and over. **Neither has run with the history yet.**
+- **Not recorded:** schedules, namespaces, quotas, tokens, secrets, policies,
+  alerts and proposals after a restore; a damaged, cut-short or foreign backup;
+  which backup of the settings was used, since `relish council recover` doesn't
+  say. The first two will be recorded by
   [#3421](https://github.com/reliaburger/reliaburger/issues/3421).
 
 ### Promise 11: when it says it worked, it worked

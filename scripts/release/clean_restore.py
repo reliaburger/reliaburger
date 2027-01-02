@@ -9,6 +9,11 @@
     clean_restore.py tree-compare BEFORE AFTER
         two listings: exits 1 naming every difference, 0 when the restored
         tree is the one archived, byte for byte
+    clean_restore.py tree-digest LISTING
+        `DIGEST ENTRIES` of a listing, the same for two trees exactly when
+        tree-compare finds them identical. late.txt is left out
+    clean_restore.py app-entries APPS_JSON
+        `relish apps -o json` as the torture history's `apps` list
     clean_restore.py newest LISTING_JSON VOLUME
         `relish snapshot list APP --from URL -o json`: prints
         `EPOCH MANIFEST NODE BYTES` for the newest readable archive of
@@ -28,6 +33,7 @@ Stdlib only, Python 3.11 or later.
 """
 import argparse
 import datetime
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -156,6 +162,27 @@ def compare_trees(before, after):
     return problems
 
 
+def tree_digest(entries, without=("./late.txt",)):
+    """A hash of everything compare_trees compares, and nothing else."""
+    entries = {path: entry for path, entry in entries.items() if path not in without}
+    facts = []
+    for path in sorted(entries):
+        entry = entries[path]
+        fact = [path, kind(entry), entry["mode"] & 0o7777, entry["uid"], entry["gid"], entry["extra"]]
+        if kind(entry) == "file":
+            fact += [entry["size"], entry["links"], sparse(entry)]
+        if path != "." and kind(entry) != "symlink":
+            fact.append(entry["mtime"])
+        facts.append(fact)
+    groups = sorted(sorted(group) for group in hardlink_groups(entries))
+    return hashlib.sha256(json.dumps([facts, groups]).encode()).hexdigest()[:16], len(entries)
+
+
+def app_entries(listing):
+    """`relish apps -o json` in the words of docs/design/torture-history.md."""
+    return [{"namespace": row["namespace"], "app": row["app"], "wanted": row["desired"]} for row in rows_of(listing)]
+
+
 def text_of(value):
     """The text of a plain string or of an `untrusted` wrapper."""
     if isinstance(value, dict) and "untrusted" in value:
@@ -254,6 +281,10 @@ def main(argv=None):
     compare = commands.add_parser("tree-compare")
     compare.add_argument("before")
     compare.add_argument("after")
+    digest = commands.add_parser("tree-digest")
+    digest.add_argument("listing")
+    apps = commands.add_parser("app-entries")
+    apps.add_argument("apps_json")
     newest = commands.add_parser("newest")
     newest.add_argument("listing")
     newest.add_argument("volume")
@@ -286,6 +317,12 @@ def main(argv=None):
         files = sum(1 for entry in before.values() if kind(entry) == "file")
         size = sum(entry["size"] for entry in before.values() if kind(entry) == "file")
         print(f"identical: {len(before)} entries, {files} files, {size} bytes")
+        return 0
+    if args.command == "tree-digest":
+        print(*tree_digest(parse_tree(Path(args.listing).read_text())))
+        return 0
+    if args.command == "app-entries":
+        print(json.dumps(app_entries(json.loads(Path(args.apps_json).read_text()))))
         return 0
     if args.command == "newest":
         found = newest_archive(json.loads(Path(args.listing).read_text()), args.volume)

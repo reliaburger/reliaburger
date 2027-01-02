@@ -54,7 +54,7 @@ RELISH_FAULTS = {
     "node-pressure": "node_pressure", "node-drain": "node_closed", "node-kill": "node_isolated"}
 FAULTS = tuple(RELISH_FAULTS.values()) + (
     "control_kill", "power_off", "stop_cluster", "link_delay", "link_cut", "disk_full", "slow_disk", "test_program",
-    "network_split", "packet_loss", "clock_jump", "freeze")
+    "network_split", "packet_loss", "clock_jump", "freeze", "destroyed")
 
 # Over as soon as they have happened: what they killed starts again or doesn't.
 KILLS = ("app_kill", "control_kill")
@@ -63,7 +63,7 @@ OBSERVATIONS = (
     "members", "apps", "instances", "app_version", "config", "ledger", "acknowledged", "standby", "failover",
     "node_process", "clock", "requests_failed", "requests_total", "request", "connection", "served_version",
     "job_run", "job_effects", "contents", "answer_shape",
-    "desired_app", "node_instances")
+    "desired_app", "node_instances", "backup")
 
 # The fields of every line, then of each event.
 COMMON = ("event", "source", "wall_ms", "mono", "resolution_ms")
@@ -102,7 +102,8 @@ OBSERVATION_FIELDS = {
     "job_run": ("run", "tasks", "succeeded", "failed", "not_run", "retried", "waiting", "finished"),
     "job_effects": ("run", "starts"),
     "contents": ("name", "digest", "entries"), "answer_shape": ("name", "surface", "version", "fields"),
-    "desired_app": ("namespace", "app", "image", "replicas", "version", "known"), "node_instances": ("instances",)}
+    "desired_app": ("namespace", "app", "image", "replicas", "version", "known"), "node_instances": ("instances",),
+    "backup": ("backup", "holds", "taken_node_ms")}
 RUN = ("format", "run", "harness", "tier", "schedule", "seed", "nodes", "version", "started_ms", "finished_ms",
        "live", "missing")
 # The fields inside `apps`, `members`, `instances` and `sessions` entries.
@@ -181,6 +182,26 @@ def record_fault(path, step, identity=None, **fields):
     if step == "active" and fields.get("outcome") == "ok" and identity.startswith(KILLS):
         write(path, stamp(dict(event="fault_end", id=identity)))
     return identity
+
+
+def record_observation(path, what, began_ms, source="soak", **fields):
+    """Write an `observe`: WHAT was read between BEGAN_MS and now."""
+    write(path, stamp(dict(fields, event="observe", what=what, began_wall_ms=began_ms), source))
+
+
+def open_history(path, run, harness, nodes, missing, **fields):
+    """Start a history that is complete as it's written, with its first line."""
+    if Path(path).exists():
+        raise FileExistsError(f"{path} already exists")
+    write(path, dict(fields, event="run", source="soak", format=FORMAT, run=run, harness=harness, nodes=nodes,
+                     live=True, missing=missing, started_ms=int(time.time() * 1000)))
+
+
+def close_history(path):
+    """Write the last line, which counts them all. A run that was cut off has none."""
+    with open(path) as file:
+        lines = sum(1 for _ in file)
+    write(path, {"event": "end", "source": "soak", "lines": lines + 1})
 
 
 def read_log(path):
@@ -609,6 +630,22 @@ def main(argv=None):
     fault.add_argument("--node", action="append")
     fault.add_argument("--outcome", choices=("ok", "unknown"))
     fault.add_argument("--field", action="append")
+    observing = commands.add_parser("observe")
+    observing.add_argument("log")
+    observing.add_argument("--what", required=True, choices=OBSERVATIONS)
+    observing.add_argument("--began-ms", type=int, required=True)
+    observing.add_argument("--node")
+    observing.add_argument("--field", action="append")
+    observing.add_argument("--number", action="append", help="K=V with a whole number")
+    opening = commands.add_parser("open")
+    opening.add_argument("log")
+    opening.add_argument("--run", required=True)
+    opening.add_argument("--harness", required=True)
+    opening.add_argument("--node", action="append", required=True)
+    opening.add_argument("--missing", action="append", default=[])
+    opening.add_argument("--version")
+    closing = commands.add_parser("close")
+    closing.add_argument("log")
     checking = commands.add_parser("check")
     checking.add_argument("history")
     args = parser.parse_args(argv)
@@ -619,6 +656,15 @@ def main(argv=None):
         answer(args.log, args.token, args.status, args.at_ms)
     elif args.command == "call":
         print(f"call:{args.claim}:" + record_call(args.log, args.op, node=args.node, **fields_of(args.field)))
+    elif args.command == "observe":
+        fields = fields_of(args.field)
+        fields.update((key, int(value)) for key, _, value in (item.partition("=") for item in args.number or ()))
+        record_observation(args.log, args.what, args.began_ms, node=args.node, **fields)
+    elif args.command == "open":
+        version = {"version": args.version} if args.version else {}
+        open_history(args.log, args.run, args.harness, args.node, args.missing, **version)
+    elif args.command == "close":
+        close_history(args.log)
     elif args.command == "fault":
         fields = fields_of(args.field)
         if args.step == "start":

@@ -153,6 +153,13 @@ relish=$(command -v "$relish") || refuse "no relish to run"
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 run_id=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
 bucket=clean-restore
+# The torture history (#3421): notes only, with no say in the result.
+history_tool=$here/torture_history.py
+history_log=$evidence/history.jsonl
+# shellcheck source=scripts/release/sustained/history.sh
+. "$here/sustained/history.sh"
+# shellcheck source=scripts/release/restore_history.sh
+. "$here/restore_history.sh"
 volumes_url=s3://$bucket/volumes
 council_url=s3://$bucket/council
 
@@ -265,9 +272,15 @@ cleanup() {
         echo "  LIMA_HOME=$home/lima $limactl delete --force ${vm[*]:1} ${new_vms[*]-}; python3 $here/soak_host_service.py stop --dir $private/s3; rm -rf $private" >&2
         return
     fi
+    # A run that's stopped may have a setup or a VM start under way. Each is
+    # this shell's own child, and with_timeout takes its whole group down.
+    pkill -TERM -P "$$" 2>/dev/null || true
+    [[ -n $limactl ]] || limactl=$(ls "$home"/tools/lima-*/bin/limactl 2>/dev/null | head -1) || true
     if [[ -n $limactl ]]; then
+        # Every VM in this run's own LIMA_HOME, also one whose name it hasn't read yet.
+        export LIMA_HOME=$home/lima
         local name
-        for name in "${vm[@]:1}" ${new_vms[@]+"${new_vms[@]}"}; do
+        for name in $("$limactl" list --format '{{.Name}}' 2>/dev/null || true); do
             "$limactl" delete --force "$name" >/dev/null 2>&1 || true
         done
     fi
@@ -275,9 +288,12 @@ cleanup() {
     rm -rf "$private"
 }
 trap cleanup EXIT
+trap 'exit 143' TERM HUP
+trap 'exit 130' INT
 
 finish() {
     local verdict=PASS
+    rh_close
     [[ $failures -eq 0 ]] || verdict=FAIL
     {
         echo "# Clean-machine restore ($verdict)"
@@ -355,6 +371,7 @@ import json, sys
 for index, node in enumerate(json.load(open(sys.argv[1]))["nodes"], 1):
     print(index, node["name"], node.get("address") or "-")' "$state")
 [[ ${#vm[@]} -eq 4 ]] || die "first cluster" "expected three nodes in $state"
+rh_open "rb-cr$run_id-2" "rb-cr$run_id-3"
 row "first cluster" PASS "${node[1]}, ${node[2]}, ${node[3]} at ${address[1]}, ${address[2]}, ${address[3]}"
 
 # The drop-in gives Bun the bucket's address and keys; node.toml gets backups,
@@ -525,12 +542,14 @@ sys.exit(1)' "$@"
 x() { r exec "$@" 2>>"$evidence/exec.stderr"; }
 
 began=$(now)
+deployed=$(rh_call deploy 'apps=[{"namespace":"default","app":"cr-files"},{"namespace":"default","app":"cr-redis"},{"namespace":"default","app":"cr-pg"},{"namespace":"default","app":"cr-one"}]')
 r apply "$evidence/apps.toml" >"$evidence/apply-a.txt" 2>&1 && r apply "$evidence/one.toml" >>"$evidence/apply-a.txt" 2>&1 ||
     die "apps" "relish apply failed: $(tail -3 "$evidence/apply-a.txt" | tr '\n' ' ')"
 for app in "${all_apps[@]}"; do
     wait_until 600 app_running "$app" || die "apps" "$app never ran: $(r apps 2>&1 | tail -5 | tr '\n' ' ')"
 done
 timing "apps running (image pulls included)" $(($(now) - began))
+rh_done "$deployed" 0
 r inspect cr-files -o json >"$evidence/inspect-a-files.json" 2>&1 || true
 row "apps" PASS "cr-one on ${node[1]}, cr-files and cr-redis on ${node[2]}, cr-pg on ${node[3]}"
 
@@ -556,6 +575,7 @@ pg_write() {
 wait_until 180 pg_write || die "write data" "PostgreSQL: $(tail -2 "$evidence/pg-write.txt" | tr '\n' ' ')"
 x cr-redis -- sh -c 'seq 1 2000 | sed "s/.*/SET k& v&-$(date +%s)/" | redis-cli >/dev/null && redis-cli SAVE' \
     >"$evidence/redis-write.txt" 2>&1 || die "write data" "Redis: $(tail -2 "$evidence/redis-write.txt" | tr '\n' ' ')"
+data_read_ms=$(now_ms)
 wait_until 60 files_listing "$evidence/files-before.tsv" || die "write data" "couldn't list cr-files' volume: $(tail -2 "$evidence/files-before.tsv.err")"
 grep -q $'^./.written\t' "$evidence/files-before.tsv" || die "write data" "cr-files never finished writing its tree"
 pg_sum >"$evidence/pg-before.txt" || die "write data" "PostgreSQL's checksum failed"
@@ -563,6 +583,7 @@ redis_sum >"$evidence/redis-before.txt" || die "write data" "Redis's checksum fa
 one_marker() { x cr-one -- cat /data/marker 2>/dev/null; }
 wait_until 60 one_marker || die "write data" "cr-one never wrote its marker"
 one_marker >"$evidence/one-before.txt"
+rh_data "$data_read_ms" before
 sleep 2
 written=$(now)
 timing "write the known data" $((written - began))
@@ -588,10 +609,20 @@ for app in "${all_apps[@]}"; do
 done
 wait_until $((interval * 3)) new_backup || die "a council backup after the writes" "none after $(($(now) - began)) s"
 timing "wait for archives and a council backup after the writes" $(($(now) - began))
+rh_archives() { # BEGAN-MS: the newest archive of each app, and every council backup
+    local app taken manifest name
+    for app in "${all_apps[@]}"; do
+        read -r taken manifest _ < <(newest_archive "$app") && rh_archive "$1" "$app" "$taken" "$manifest"
+    done
+    for name in $(backups); do rh_council_backup "$1" "$name"; done
+    return 0
+}
+rh_archives "$(now_ms)"
 row "archives and a backup after the writes" PASS "$(backups | wc -l | tr -d ' ') council backups; newest archives listed in list-a-*.json"
 
 # The late writes: each must be lost, as nothing archives or backs them up
 # before the power goes.
+late_ms=$(now_ms)
 pg "CREATE TABLE late AS SELECT 1 AS id" >/dev/null 2>&1 || die "late writes" "PostgreSQL"
 x cr-redis -- redis-cli SET late 1 >/dev/null 2>&1 || die "late writes" "Redis"
 x cr-files -- sh -c 'echo late > /data/late.txt && sync' >/dev/null 2>&1 || die "late writes" "cr-files"
@@ -601,7 +632,10 @@ image = "public.ecr.aws/docker/library/busybox:1.37"
 memory = "16Mi"
 command = ["sleep", "2147483647"]
 TOML
+for app in "${apps[@]}"; do rh_late "$app" "$late_ms" 1; done
+deployed=$(rh_call deploy 'apps=[{"namespace":"default","app":"cr-late"}]')
 r apply "$evidence/late.toml" >"$evidence/apply-late.txt" 2>&1 || die "late writes" "relish apply cr-late"
+rh_done "$deployed" 0
 late=$(now)
 row "late writes" PASS "a table, a key, a file and an app, $((late - written)) s after the known data"
 
@@ -624,6 +658,7 @@ old_address=("${address[@]}")
 
 # Pull the power, then delete the machines, disks and all.
 say "destroying ${vm[1]} ${vm[2]} ${vm[3]}"
+lost=$(rh_destroy)
 destroyed=$(now)
 # `wait` names its jobs: the object store's supervisor is a job of this shell too.
 jobs_started=()
@@ -636,10 +671,13 @@ for index in 1 2 3; do with_timeout 120 "$limactl" delete --force "${vm[index]}"
 for index in 1 2 3; do
     [[ ! -e $LIMA_HOME/${vm[index]} ]] || die "destroy" "${vm[index]}'s disk is still there"
 done
+rh_destroyed "$lost"
 timing "destroy: power off and delete three VMs" $(($(now) - destroyed))
 row "destroy" PASS "three VMs powered off and deleted $((destroyed - late)) s after the late writes"
 s3 "$relish" council backups --from "$council_url" >"$evidence/backups-at-loss.txt" 2>&1 || true
 for app in "${all_apps[@]}"; do newest_archive "$app" >"$evidence/newest-at-loss-$app.txt" || true; done
+# Nothing makes another one from here on: these are all there is to restore from.
+rh_archives "$(now_ms)"
 
 # --- 5. new machines -------------------------------------------------------------
 say "building new machines"
@@ -739,6 +777,8 @@ gsh 1 "$aws_env; relish council backups --from $council_url" >"$evidence/council
     die "council backups" "$(tail -3 "$evidence/council-backups.txt" | tr '\n' ' ')"
 timing "list the council backups (on the new node 1)" $(($(now) - began))
 began=$(now)
+# No backup is named: relish takes the newest it can read, and doesn't say which.
+recovered=$(rh_call restore)
 if ! gsh 1 "$aws_env; relish council recover --data-dir /var/lib/reliaburger/data --from $council_url \
     --master-key /etc/reliaburger/master.key --recovery-identity /etc/reliaburger/recovery-identity.pem \
     --identity-dir /etc/reliaburger/identity; status=\$?; rm -f /etc/reliaburger/recovery-identity.pem; exit \$status" \
@@ -752,6 +792,7 @@ gsh 1 'systemctl daemon-reload && systemctl enable --now reliaburger.service' >/
     die "start node 1" "systemctl"
 leader_up() { r council status -o json >"$evidence/council-b1.json" 2>&1 && python3 "$here/operations.py" council "$evidence/council-b1.json" --voters 1 --epoch-at-least 1 >/dev/null; }
 wait_until 300 leader_up || die "start node 1" "no one-voter council on a new epoch: $(python3 "$here/operations.py" council "$evidence/council-b1.json" --voters 1 --epoch-at-least 1 2>&1 | tr '\n' ' ')"
+rh_done "$recovered" 0
 timing "start the recovered node 1 until it leads" $(($(now) - began))
 row "council recover" PASS "${node[1]} leads the recovered council: $(python3 "$here/operations.py" council "$evidence/council-b1.json" --voters 1 --epoch-at-least 1)"
 r audit -o json >"$evidence/audit-b1.json" 2>&1 || true
@@ -785,7 +826,9 @@ timing "enrol and start the two new nodes" $(($(now) - began))
 r nodes -o json >"$evidence/nodes-after-enrol.json" 2>&1 || true
 r council status >"$evidence/council-after-enrol.txt" 2>&1 || true
 row "enrol" PASS "${node[2]} and ${node[3]} joined with single-use tokens"
+apps_read_ms=$(now_ms)
 r apps >"$evidence/apps-recovered.txt" 2>&1 || true
+rh_apps "$apps_read_ms"
 if grep -q cr-late "$evidence/apps-recovered.txt"; then
     row "the late app is gone" FAIL "cr-late is in the recovered council: a backup taken after it was restored"
 else
@@ -824,6 +867,8 @@ restore_app() { # APP [OLD-HOME]: restore APP onto the new node holding its labe
     read -r got took <"$evidence/download-$app.txt" || true
     row "$app: download probe" INFO "$got bytes in $took s by ${node[index]} (the manifest says $bytes)"
 
+    local restored
+    restored=$(rh_call restore "backup=$manifest")
     began_ms=$(now_ms)
     local command=(snapshot restore "$app" --from "$volumes_url" --to "${node[index]}")
     [[ -z $off ]] || command+=(--node-is-off "$off")
@@ -834,6 +879,7 @@ restore_app() { # APP [OLD-HOME]: restore APP onto the new node holding its labe
     wait_until 900 restore_ended "$app" || die "restore $app" "still $(helper phases "$evidence/move-status.log" "$app" 2>&1 | tr '\n' ' ') after 900 s"
     helper phases "$evidence/move-status.log" "$app" >"$evidence/phases-$app.json"
     grep -q '"phase": "completed"' "$evidence/phases-$app.json" || die "restore $app" "ended without completing: $(cat "$evidence/phases-$app.json")"
+    rh_done "$restored" 0
     completed_ms=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["seen"]["completed"])' "$evidence/phases-$app.json")
     timing "$app: restore, requested to completed (download, check, unpack, activate)" \
         "$(python3 -c 'import sys; print(round((int(sys.argv[2]) - int(sys.argv[1])) / 1000, 1))' "$began_ms" "$completed_ms")"
@@ -872,6 +918,11 @@ wait_until 120 one_stopped || die "cr-one: stop" "still running 120 s after reli
 restore_app cr-one
 r apply "$evidence/one.toml" >"$evidence/apply-one.txt" 2>&1 || die "cr-one: apply" "$(tail -2 "$evidence/apply-one.txt" | tr '\n' ' ')"
 started_on_target cr-one
+marker_read_ms=$(now_ms)
+if wait_until 60 one_marker; then
+    one_marker >"$evidence/one-after.txt" || true
+    rh_contents default/cr-one/marker "$marker_read_ms" "$(cat "$evidence/one-after.txt")" 1
+fi
 if wait_until 60 one_marker && cmp -s "$evidence/one-before.txt" <(one_marker); then
     row "cr-one: marker" PASS "$(cat "$evidence/one-before.txt"), as written"
 else
@@ -889,6 +940,7 @@ check_files() {
     files_listing "$evidence/files-after.tsv" || return 2
     helper tree-compare "$evidence/files-before.tsv" "$evidence/files-after.tsv" >"$evidence/files-compare.txt"
 }
+data_read_ms=$(now_ms)
 began=$(now)
 until check_files; do
     status=$?
@@ -926,6 +978,16 @@ if [[ $(x cr-redis -- redis-cli EXISTS late) == 0 ]]; then
 else
     row "cr-redis: the late key is gone" FAIL "the key written after the newest archive is there"
 fi
+rh_data "$data_read_ms" after
+for app in "${apps[@]}"; do
+    case $app in
+        cr-files) [[ -s $evidence/files-after.tsv ]] || continue
+            there=$(grep -c $'^./late.txt\t' "$evidence/files-after.tsv" || true) ;;
+        cr-pg) there=$(pg "SELECT count(*) FROM pg_tables WHERE tablename = 'late'" || true) ;;
+        cr-redis) there=$(x cr-redis -- redis-cli EXISTS late || true) ;;
+    esac
+    [[ $there != 0 && $there != 1 ]] || rh_late "$app" "$data_read_ms" "$there"
+done
 timing "from the power cut to the last app's data checked" $(($(now) - destroyed))
 
 # --- 9. retire the dead nodes ---------------------------------------------------------

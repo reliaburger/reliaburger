@@ -106,11 +106,11 @@ effects of a call whose answer is `unknown` can come even later.
 |---|---|---|
 | `format` | integer | The version of this format: `1` |
 | `run` | string | A name for this run |
-| `harness` | string | The test that ran, such as `v02-soak` |
+| `harness` | string | The test that ran, such as `v02-soak`. A `clean-restore` is one cluster that's destroyed and restored: it has no tier, no schedule and no seed |
 | `tier` | string | How long a test it was: `fast` (about an hour), `final` (hours), `day`, or `custom` |
 | `schedule` | string | How densely faults were packed |
 | `seed` | integer or string | What the random choices of faults came from |
-| `nodes` | list of strings | The names of the cluster's machines, as used in every other line |
+| `nodes` | list of strings | The names of the cluster's machines, as used in every other line. In a `clean-restore` the machines that replace lost ones are in the list too |
 | `version` | string | The version each machine ran at the start |
 | `started_ms`, `finished_ms` | integer, milliseconds | When the test started and stopped. Setup comes before `started_ms`, so earlier lines are normal. Without `finished_ms` the run was cut off |
 | `live` | true or false | `true` when changes and faults were noted as they happened. `false` when they were worked out afterwards, from what the run kept |
@@ -200,7 +200,7 @@ even a plain refusal: `exit` isn't `0`, and nothing says more.
 | `propose` | An agent proposes a change. Nothing writes this yet | `proposal`, its id; `apps`; `credential` |
 | `approve` | Someone approves it. Nothing writes this yet | `proposal`, `credential` |
 | `backup` | Take a backup. Nothing writes this yet | `backup`, its name |
-| `restore` | Restore one onto new machines. Nothing writes this yet | `backup` |
+| `restore` | Restore one onto new machines. An `ok` comes when the cluster leads again, for its settings, or when it says that an app's data is back | `backup`, the name of an app's backup. Not there for the cluster's settings: it was left to pick the newest it could read |
 | `compat` | Use something made for an older version. Nothing writes this yet | `name`; `surface`: `config`, `api`, `json` or `cluster`; `made_on` and `version`, the older and the running version |
 
 A `replay` or `cancel` can name a run that no `job` call started: some jobs
@@ -222,9 +222,9 @@ or `policy`. The soak uses `read_only` and `other_namespace`.
 A lock's `return` also has `lease`, the lock's id; `expires_at_unix_ms`, when
 the cluster says it expires; and `cleaning`, true once the cluster has begun to
 clean up after it. A lock isn't renewed by anyone but its holder, and the
-cluster may take back one that has expired. A `restore` will return `backup`
+cluster may take back one that has expired. A `restore` can return `backup`
 and `backup_age_ms`, the age of the newest thing in the backup, in
-milliseconds. A `propose` will return its `proposal`.
+milliseconds. Nothing writes those two yet. A `propose` will return its `proposal`.
 
 ### App entries
 
@@ -295,6 +295,7 @@ It doesn't say the cluster has recovered.
 | `test_program` | The product's own fault test, which breaks and repairs things by itself. `detail` names it; what it broke isn't listed |
 | `network_split` | Cuts the machines into groups that can't reach each other, or one way only. `cuts` says which connections. `nodes` names the one machine that the cuts are made on |
 | `packet_loss` | Drops part of what a machine sends to the others and hears from them, at random. `detail` says how much |
+| `destroyed` | Cuts the power of these machines and deletes them with their disks, while the recording computer keeps the backups. It never ends. New machines take their place, and the first has the name of the first one lost |
 | `clock_jump` | Steps a machine's clock. Nothing writes this yet |
 | `freeze` | Stops a whole machine for a while, clock included. Nothing writes this yet |
 
@@ -454,8 +455,19 @@ A `digest` can be compared with other observations, not with a call's. What a
 machine says of `policies` is its own copy, which can be behind the others'.
 
 `contents` is a digest of stored data, by `name`, with `entries`, how many
-things it holds, for comparing a backup with what was restored. Nothing writes
-it yet. `answer_shape` is the `fields` that an answer had, by `name` and
+things it holds. The same `name` and `digest` in two readings mean the same
+data. A name is an app and a part of its data: `known` for rows or keys, `tree`
+for a tree of files with their owners, modes, times and links, and `marker` for
+a small file. `late` is something added once, after the rest, with `entries`
+`1` when it's there and `0` when it isn't. A `tree` doesn't include it.
+
+`backup` is a backup that existed: `backup`, its name; `holds`, the app as
+`namespace/app`, or `settings` for what the cluster is meant to run and who may
+change it; and `taken_node_ms`, when it was taken. For an app that's a whole
+second, rounded down. Apps' data and the settings are backed up separately, so
+their times differ. Backups are taken on a timetable, and nobody asks for one.
+
+`answer_shape` is the `fields` that an answer had, by `name` and
 `surface`, at a `version`. Nothing writes it yet.
 
 ### Requests from outside
