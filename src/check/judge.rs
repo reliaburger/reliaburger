@@ -508,31 +508,47 @@ fn compare_rates(before: Option<&Window>, window: &Window) -> Rate {
     }
 }
 
-/// Whether the old version was already at least as bad, in every way the new
-/// one failed. Putting it back would then swap one broken version for
-/// another.
-///
-/// `false` when that isn't known: for a new app, when something else touched
-/// the app before the change, or when the window before has fewer requests
-/// than a verdict needs. Also for any verdict but `failed`.
-pub fn old_version_was_as_bad(evidence: &Evidence, judgement: &Judgement) -> bool {
+/// How the version before the change compares with one that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OldVersion {
+    /// It did better in some way the new one failed.
+    Better,
+    /// It was at least as bad in every way the new one failed. Putting it
+    /// back would swap one broken version for another.
+    AsBad,
+    /// There's nothing to go by: a new app, a window before that something
+    /// else touched or that had too few requests, or a leader that can't tell
+    /// where that window was.
+    NotKnown,
+}
+
+/// Compare the old version with the new one, in the ways the new one failed.
+pub fn compare_old_version(evidence: &Evidence, judgement: &Judgement) -> OldVersion {
     let Verdict::Failed(failures) = &judgement.verdict else {
-        return false;
+        return OldVersion::NotKnown;
     };
     let Some(before) = evidence
         .before
         .as_ref()
         .filter(|before| undisturbed(before))
     else {
-        return false;
+        return OldVersion::NotKnown;
     };
     let after = match (&evidence.fault, judgement.stage) {
         (Some(fault), Stage::Fault) => &fault.window,
         _ => &evidence.calm,
     };
-    failures
+    let as_bad: Vec<Option<bool>> = failures
         .iter()
-        .all(|failure| as_bad(failure, before, after).unwrap_or(false))
+        .map(|failure| as_bad(failure, before, after))
+        .collect();
+    if as_bad.contains(&Some(false)) {
+        OldVersion::Better
+    } else if as_bad.is_empty() || as_bad.contains(&None) {
+        OldVersion::NotKnown
+    } else {
+        OldVersion::AsBad
+    }
 }
 
 /// Whether `before` was at least as bad as `after` at `failure`, or `None`
@@ -550,14 +566,18 @@ fn as_bad(failure: &Failure, before: &Window, after: &Window) -> Option<bool> {
         }
         Failure::Broken(Measure::ErrorRate) => {
             let (then, now) = (before.requests?, after.requests?);
-            then.asked() >= MIN_REQUESTS_FOR_ERROR_RATE
-                && u128::from(then.errors) * u128::from(now.asked())
-                    >= u128::from(now.errors) * u128::from(then.asked())
+            if then.asked() < MIN_REQUESTS_FOR_ERROR_RATE {
+                return None;
+            }
+            u128::from(then.errors) * u128::from(now.asked())
+                >= u128::from(now.errors) * u128::from(then.asked())
         }
         Failure::Broken(Measure::P99) => {
             let then = before.requests?;
-            then.timed() >= MIN_REQUESTS_FOR_P99
-                && then.p99_bucket()? >= after.requests?.p99_bucket()?
+            if then.timed() < MIN_REQUESTS_FOR_P99 {
+                return None;
+            }
+            then.p99_bucket()? >= after.requests?.p99_bucket()?
         }
     })
 }
@@ -960,7 +980,7 @@ mod tests {
 
     #[test]
     fn an_old_version_as_bad_as_the_new_one_is_not_worth_restoring() {
-        let as_bad = |before: Window, calm: Window| {
+        let compared = |before: Window, calm: Window| {
             let evidence = Evidence {
                 before: Some(before),
                 calm,
@@ -968,43 +988,58 @@ mod tests {
             };
             let judgement = judge(&all_bounds(), &evidence);
             assert!(matches!(judgement.verdict, Verdict::Failed(_)));
-            old_version_was_as_bad(&evidence, &judgement)
+            compare_old_version(&evidence, &judgement)
         };
         let errors = |errors| window(counts(1_000, errors, 0));
-        assert!(as_bad(errors(300), errors(200)));
-        assert!(as_bad(errors(200), errors(200)));
-        assert!(!as_bad(errors(100), errors(200)));
+        assert_eq!(compared(errors(300), errors(200)), OldVersion::AsBad);
+        assert_eq!(compared(errors(200), errors(200)), OldVersion::AsBad);
+        assert_eq!(compared(errors(100), errors(200)), OldVersion::Better);
         // As bad in one way and fine in the other is still better.
-        assert!(!as_bad(errors(300), window(counts(1_000, 200, 500))));
+        assert_eq!(
+            compared(errors(300), window(counts(1_000, 200, 500))),
+            OldVersion::Better
+        );
         let mut not_ready = errors(0);
         not_ready.ready_at_end = false;
-        assert!(as_bad(not_ready.clone(), not_ready.clone()));
-        assert!(!as_bad(errors(0), not_ready));
+        assert_eq!(
+            compared(not_ready.clone(), not_ready.clone()),
+            OldVersion::AsBad
+        );
+        assert_eq!(compared(errors(0), not_ready), OldVersion::Better);
     }
 
     /// "Not known" has to mean undo: 1 failure of 2 isn't a worse version
     /// than 50 of 1,000.
     #[test]
     fn a_before_that_proves_nothing_does_not_block_the_undo() {
-        let as_bad = |before: Window, calm: RequestCounts| {
+        let compared = |before: Window, calm: RequestCounts| {
             let evidence = Evidence {
                 before: Some(before),
                 ..evidence(window(calm))
             };
             let judgement = judge(&all_bounds(), &evidence);
             assert!(matches!(judgement.verdict, Verdict::Failed(_)));
-            old_version_was_as_bad(&evidence, &judgement)
+            compare_old_version(&evidence, &judgement)
         };
         let failing = counts(1_000, 50, 0);
-        assert!(!as_bad(window(counts(2, 1, 0)), failing));
-        assert!(!as_bad(window(counts(299, 0, 299)), counts(500, 0, 50)));
-        assert!(as_bad(window(counts(1_000, 500, 0)), failing));
+        assert_eq!(
+            compared(window(counts(2, 1, 0)), failing),
+            OldVersion::NotKnown
+        );
+        assert_eq!(
+            compared(window(counts(299, 0, 299)), counts(500, 0, 50)),
+            OldVersion::NotKnown
+        );
+        assert_eq!(
+            compared(window(counts(1_000, 500, 0)), failing),
+            OldVersion::AsBad
+        );
         let mut disturbed = window(counts(1_000, 500, 0));
         disturbed.disturbances = vec![other_fault()];
-        assert!(!as_bad(disturbed, failing));
+        assert_eq!(compared(disturbed, failing), OldVersion::NotKnown);
         let mut unknown = window(counts(1_000, 500, 0));
         unknown.events_missing_from = vec![NodeId::new("n7")];
-        assert!(!as_bad(unknown, failing));
+        assert_eq!(compared(unknown, failing), OldVersion::NotKnown);
     }
 
     #[test]
@@ -1014,7 +1049,10 @@ mod tests {
             ..evidence(window(counts(1_000, 500, 0)))
         };
         let judgement = judge(&all_bounds(), &evidence);
-        assert!(!old_version_was_as_bad(&evidence, &judgement));
+        assert_eq!(
+            compare_old_version(&evidence, &judgement),
+            OldVersion::NotKnown
+        );
     }
 
     proptest! {

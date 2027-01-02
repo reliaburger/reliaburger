@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 
 use super::bounded::{Capped, ShortText};
 use super::judge::{
-    Disturbance, Doubt, Evidence, Failure, Judgement, Stage, Verdict, Window, judge,
-    old_version_was_as_bad,
+    Disturbance, Doubt, Evidence, Failure, Judgement, OldVersion, Stage, Verdict, Window,
+    compare_old_version, judge,
 };
 use super::record::{
     CheckId, CheckRecord, CheckResult, Checks, Findings, Measured, MeasuredRequests, Phase,
@@ -614,7 +614,8 @@ fn undo_order(
     if let Some(app) = &found.owned_by_git {
         return UndoOrder::Blocked(UndoBlock::OwnedByGit { app: app.clone() });
     }
-    if old_version_was_as_bad(evidence, judgement) {
+    let old_version = compare_old_version(evidence, judgement);
+    if old_version == OldVersion::AsBad {
         return UndoOrder::Blocked(UndoBlock::OldVersionAsBad);
     }
     if let Some((policy, message)) = &found.policy_refused {
@@ -623,7 +624,9 @@ fn undo_order(
             message: message.clone(),
         });
     }
-    UndoOrder::Restore
+    UndoOrder::Restore {
+        old_version_was_better: old_version == OldVersion::Better,
+    }
 }
 
 impl From<&Window> for Measured {
@@ -709,7 +712,9 @@ impl Checks {
         let (undo, put_back) = match undo {
             UndoOrder::NotDue => (Undo::NotDue, Vec::new()),
             UndoOrder::Blocked(block) => (Undo::Blocked(block), Vec::new()),
-            UndoOrder::Restore => {
+            UndoOrder::Restore {
+                old_version_was_better,
+            } => {
                 match check
                     .changes
                     .iter()
@@ -721,7 +726,12 @@ impl Checks {
                         }),
                         Vec::new(),
                     ),
-                    None => (Undo::Done, check.changes.clone()),
+                    None => (
+                        Undo::Done {
+                            old_version_was_better,
+                        },
+                        check.changes.clone(),
+                    ),
                 }
             }
         };
@@ -761,6 +771,13 @@ mod tests {
     const ALLOWED: Allowed = Allowed {
         rollout_ms: 300_000,
         ready_again_ms: 60_000,
+    };
+
+    const RESTORE: UndoOrder = UndoOrder::Restore {
+        old_version_was_better: true,
+    };
+    const UNDONE: Undo = Undo::Done {
+        old_version_was_better: true,
     };
 
     fn web() -> AppId {
@@ -1263,7 +1280,8 @@ mod tests {
         };
         let deadline = START + ALLOWED.rollout_ms;
         let moved = Disturbance::Moved { app: web() };
-        let disturbed = |what: &Disturbance| Doubt::Disturbed(Capped::of(&[what.clone()]));
+        let disturbed =
+            |what: &Disturbance| Doubt::Disturbed(Capped::of(std::slice::from_ref(what)));
         // A node died. The app may still get there, and then it counts.
         for (now, rollout) in [
             (START + 1_000, Rollout::Failed),
@@ -1437,7 +1455,7 @@ mod tests {
         let bad = evidence(healthy(), failing());
         assert_eq!(
             undo_of(read(&check(Phase::Calm), &bad, &seen(now))),
-            UndoOrder::Restore
+            RESTORE
         );
     }
 
@@ -1467,10 +1485,21 @@ mod tests {
             ))
         };
         let none = UndoChecks::default;
-        assert_eq!(with(none(), &bad, &check), UndoOrder::Restore);
+        assert_eq!(with(none(), &bad, &check), RESTORE);
         assert_eq!(
             with(none(), &evidence(failing(), failing()), &check),
             UndoOrder::Blocked(UndoBlock::OldVersionAsBad)
+        );
+        // A leader that can't find the window before still undoes, and says so.
+        let unknown = Evidence {
+            before: None,
+            ..bad.clone()
+        };
+        assert_eq!(
+            with(none(), &unknown, &check),
+            UndoOrder::Restore {
+                old_version_was_better: false,
+            }
         );
         let git = UndoChecks {
             owned_by_git: Some(web()),
@@ -1520,7 +1549,7 @@ mod tests {
         ) else {
             panic!("it should end")
         };
-        assert_eq!(undo, UndoOrder::Restore);
+        assert_eq!(undo, RESTORE);
         assert!(findings.before.is_some());
         assert_eq!((findings.calm, findings.fault), (None, None));
     }
@@ -1563,7 +1592,7 @@ mod tests {
                 CheckId(1),
                 Phase::Calm,
                 failed(),
-                UndoOrder::Restore,
+                RESTORE,
                 START,
                 |app| match app.name.as_str() {
                     "db" => db.clone(),
@@ -1580,7 +1609,7 @@ mod tests {
             [&revision("web:v7"), &revision("db:v1")]
         );
         assert_eq!(record.phase, Phase::Finished);
-        assert_eq!(record.result.unwrap().undo, Undo::Done);
+        assert_eq!(record.result.unwrap().undo, UNDONE);
         assert!(record.changes.iter().all(|c| c.before.spec.is_none()));
 
         // Someone has changed `db` again, so `web` stays as well.
@@ -1611,8 +1640,8 @@ mod tests {
         };
         assert_eq!(finish(Phase::Calm, UndoOrder::NotDue), Ok(0));
         let moved_on = Err(StepRefusal::MovedOn { id: CheckId(1) });
-        assert_eq!(finish(Phase::Calm, UndoOrder::Restore), moved_on);
-        assert_eq!(finish(Phase::Finished, UndoOrder::Restore), moved_on);
+        assert_eq!(finish(Phase::Calm, RESTORE), moved_on);
+        assert_eq!(finish(Phase::Finished, RESTORE), moved_on);
     }
 
     // Whole checks, with leaders that come and go.
@@ -1708,10 +1737,16 @@ mod tests {
         DiesAfterActing,
         /// Nobody leads for this many minutes.
         NoLeader(u64),
+        /// The same, and this member restarts at the end of it.
+        PowerCut(u64, usize),
         /// A node falls silent for this many seconds.
         Silent(usize, u64),
         /// A node's Bun restarts, which ends its fault.
         Restarts(usize),
+        /// Whatever a leader tells this node now gets lost.
+        OrderLost(usize),
+        /// From now on the cluster's rules refuse the fault.
+        FaultRefused,
         /// A machine dies, and the rollout takes this many seconds longer.
         MachineDies(u64),
         /// Somebody changes the app again.
@@ -1729,235 +1764,353 @@ mod tests {
             1 => (1_u64..90).prop_map(Trouble::NoLeader),
             1 => (0_usize..2, 1_u64..400).prop_map(|(n, s)| Trouble::Silent(n, s)),
             1 => (0_usize..2).prop_map(Trouble::Restarts),
+            1 => (0_usize..2).prop_map(Trouble::OrderLost),
+            1 => Just(Trouble::FaultRefused),
             1 => (1_u64..900).prop_map(Trouble::MachineDies),
             1 => Just(Trouble::ChangedAgain),
         ]
     }
 
+    /// Troubles for the minutes around the fault, where a leader that knows
+    /// too little does harm: long times without one, restarts, and changes.
+    fn trouble_near_the_fault() -> impl Strategy<Value = Trouble> {
+        prop_oneof![
+            6 => Just(Trouble::Nothing),
+            3 => Just(Trouble::Election),
+            2 => (20_u64..90).prop_map(Trouble::NoLeader),
+            4 => (20_u64..90, 0_usize..3).prop_map(|(t, m)| Trouble::PowerCut(t, m)),
+            2 => (1_u64..60).prop_map(Trouble::TwoLeaders),
+            1 => (0_usize..3, 1_u64..400).prop_map(|(m, s)| Trouble::CutOff(m, s)),
+            1 => Just(Trouble::DiesAfterActing),
+            1 => (0_usize..2, 1_u64..400).prop_map(|(n, s)| Trouble::Silent(n, s)),
+            1 => (0_usize..2).prop_map(Trouble::Restarts),
+            2 => (0_usize..2).prop_map(Trouble::OrderLost),
+            1 => Just(Trouble::FaultRefused),
+        ]
+    }
+
+    /// Ticks until the calm window ends, for an app that's ready at once.
+    const CALM_TICKS: usize = 62;
+
+    /// The troubles, and how long the app takes to get ready. Most courses are
+    /// quiet until the fault is due; the others have trouble anywhere.
+    fn course() -> impl Strategy<Value = (Vec<Trouble>, u64)> {
+        prop_oneof![
+            1 => (prop::collection::vec(trouble(), 0..200), 0_u64..250_000),
+            3 => prop::collection::vec(trouble_near_the_fault(), 1..40).prop_map(|near| {
+                ([vec![Trouble::Nothing; CALM_TICKS], near].concat(), 0)
+            }),
+        ]
+    }
+
+    /// Run one check through `troubles`, one every five seconds, and then in
+    /// peace until it ends.
+    fn run_course(
+        troubles: &[Trouble],
+        ready_after: u64,
+        clocks_ahead: [u64; 3],
+    ) -> Result<(), TestCaseError> {
+        let mut checks = Checks::default();
+        let id = CheckId(1);
+        let mut members = clocks_ahead.map(|clock_ahead_ms| Member {
+            clock_ahead_ms,
+            ..Member::default()
+        });
+        for member in &mut members {
+            member.stopwatch.observe(&checks, true, START);
+        }
+        checks.checks.insert(id, check(Phase::RollingOut));
+        let mut nodes = [Node::default(); 2];
+        let mut now = START;
+        let mut calm_since = None;
+        let mut ready_after = ready_after;
+        let mut disturbed = Vec::new();
+        let mut revision_now = revision("web:v8").revision;
+        let mut leader = Leader {
+            member: 0,
+            term: 1,
+            since: 0,
+            deposed: None,
+        };
+        let mut old_leader = None::<Leader>;
+        let mut troubles = troubles.iter().copied();
+        let limit = START + 24 * 60 * 60 * 1000;
+        let mut refused = None;
+        // A leader that has lost may still be at work after the verdict.
+        while checks.checks[&id].phase != Phase::Finished || old_leader.is_some() {
+            // Entries reach the members within a second.
+            for member in &mut members {
+                if now >= member.cut_off_until {
+                    let in_step = member.cut_off_until == 0;
+                    member.stopwatch.observe(&checks, in_step, now + 1_000);
+                    member.cut_off_until = 0;
+                }
+            }
+            now += 5_000;
+            prop_assert!(now < limit, "never ended: {:?}", checks.checks[&id].phase);
+            let finished = checks.checks[&id].phase == Phase::Finished;
+            let trouble = troubles
+                .next()
+                .filter(|_| !finished)
+                .unwrap_or(Trouble::Nothing);
+            let mut order_lost = None;
+            let mut dies = false;
+            let mut elect = false;
+            match trouble {
+                Trouble::Nothing => {}
+                Trouble::Election => elect = true,
+                Trouble::TwoLeaders(seconds) => {
+                    old_leader = Some(Leader {
+                        deposed: Some((checks.clone(), now + seconds * 1_000)),
+                        ..leader.clone()
+                    });
+                    members[leader.member].cut_off_until = now + seconds * 1_000;
+                    elect = true;
+                }
+                Trouble::MemberRestarts(member) => {
+                    members[member].stopwatch = Stopwatch::default();
+                    members[member].stopwatch.observe(&checks, false, now);
+                    elect = leader.member == member;
+                }
+                Trouble::CutOff(member, seconds) => {
+                    members[member].cut_off_until = now + seconds * 1_000;
+                    elect = leader.member == member;
+                }
+                Trouble::DiesAfterActing => dies = true,
+                Trouble::OrderLost(node) => order_lost = Some(node),
+                Trouble::FaultRefused => refused = Some(ShortText::new("no fault opt-in")),
+                Trouble::NoLeader(minutes) => {
+                    now += minutes * 60_000;
+                    elect = true;
+                }
+                Trouble::PowerCut(minutes, member) => {
+                    now += minutes * 60_000;
+                    members[member].stopwatch = Stopwatch::default();
+                    members[member].stopwatch.observe(&checks, false, now);
+                    elect = true;
+                }
+                Trouble::Silent(node, seconds) => {
+                    nodes[node].silent_until = now + seconds * 1_000;
+                }
+                Trouble::MachineDies(seconds) => {
+                    ready_after += seconds * 1_000;
+                    disturbed.push(Disturbance::Moved { app: web() });
+                }
+                Trouble::ChangedAgain => {
+                    revision_now = revision("web:v9").revision;
+                    disturbed.push(Disturbance::SpecChanged { app: web() });
+                }
+                Trouble::Restarts(node) => {
+                    nodes[node].says(now);
+                    if nodes[node].started.is_some() && nodes[node].ended.is_none() {
+                        nodes[node].ended = Some(now);
+                    }
+                }
+            }
+            if elect {
+                leader = next_leader(&leader, &mut members, &checks, now);
+            }
+            old_leader = old_leader
+                .filter(|old| old.deposed.as_ref().is_some_and(|(_, until)| now < *until));
+            // The one that has lost goes last: it may undo what the new
+            // one just saw.
+            for acting in [Some(leader.clone()), old_leader.clone()]
+                .into_iter()
+                .flatten()
+            {
+                let stale = acting.deposed.is_some();
+                let known = acting.deposed.as_ref().map_or(&checks, |(known, _)| known);
+                let record = known.checks[&id].clone();
+                let Some(ages) = members[acting.member].stopwatch.ages(&record, now) else {
+                    continue;
+                };
+                let informed = now >= acting.since + 10_000;
+                let mut fault = BTreeMap::new();
+                for (index, node) in nodes.iter_mut().enumerate() {
+                    let says = node.says(now);
+                    let says = if informed && acting.term >= node.term {
+                        if says != NodeFault::NotHeard {
+                            node.term = acting.term;
+                        }
+                        says
+                    } else {
+                        NodeFault::NotHeard
+                    };
+                    fault.insert(NodeId::new(format!("n{index}")), says);
+                }
+                let seen = Seen {
+                    now_unix_ms: now + members[acting.member].clock_ahead_ms,
+                    leading_for_ms: now - acting.since,
+                    ages,
+                    rollouts: if informed {
+                        let ready = now >= START + ready_after;
+                        let rollout = if ready {
+                            Rollout::Ready
+                        } else {
+                            Rollout::Running
+                        };
+                        BTreeMap::from([(web(), rollout)])
+                    } else {
+                        BTreeMap::new()
+                    },
+                    rollout_disturbed: informed.then(|| disturbed.clone()),
+                    ready: informed.then_some(true),
+                    fault,
+                    // The one that has lost doesn't know that yet.
+                    fault_refused: refused.clone().filter(|_| !stale),
+                };
+                let obeys = |node: &Node| now >= node.silent_until && acting.term >= node.term;
+                match next_step(&record, ALLOWED, &seen) {
+                    Step::Wait => {}
+                    Step::Advance { to, windows } => {
+                        // The council takes no entry from a deposed leader.
+                        if !dies && !stale {
+                            checks.advance(id, record.phase, to, windows).unwrap();
+                            if to == Phase::Calm {
+                                calm_since = Some(now);
+                            }
+                        }
+                    }
+                    Step::OrderFault => {
+                        for (index, node) in nodes.iter_mut().enumerate() {
+                            if obeys(node) && order_lost != Some(index) && node.started.is_none() {
+                                let finished = checks.checks[&id].phase == Phase::Finished;
+                                prop_assert!(!finished, "broken after the verdict");
+                                node.started = Some(now);
+                                node.starts += 1;
+                            }
+                        }
+                    }
+                    Step::ClearFault => {
+                        for (index, node) in nodes.iter_mut().enumerate() {
+                            if obeys(node)
+                                && order_lost != Some(index)
+                                && node.started.is_some()
+                                && node.ended.is_none()
+                            {
+                                node.ended = Some(now);
+                            }
+                        }
+                    }
+                    Step::Read(ending) => {
+                        // Nobody takes a deposed leader's answer, so
+                        // where it looks doesn't matter.
+                        let lie = windows_ago(&record, &seen);
+                        if let (Some(before), false) = (lie.before, stale) {
+                            prop_assert!(now - before.until_ms <= START + 1_000);
+                        }
+                        if let (Some(calm), Ending::Judge, false) = (lie.calm, &ending, stale) {
+                            prop_assert_eq!(calm.from_ms - calm.until_ms, WINDOW);
+                            prop_assert!(now - calm.from_ms >= calm_since.unwrap());
+                            for node in &nodes {
+                                let calm_until = now - calm.until_ms;
+                                prop_assert!(node.started.is_none_or(|at| at >= calm_until));
+                            }
+                        }
+                        let heard = nodes.iter().all(|node| now >= node.silent_until);
+                        let calm = if heard { healthy() } else { silent() };
+                        let evidence = Evidence {
+                            fault: lie.fault.map(|_| FaultWindow {
+                                window: calm.clone(),
+                                took_effect: true,
+                            }),
+                            ..evidence(healthy(), calm)
+                        };
+                        let found = UndoChecks::default();
+                        match after_reading(&record, &ending, &evidence, &found, &seen) {
+                            _ if dies || stale => {}
+                            AfterReading::ReadAgain => {}
+                            AfterReading::StartFault => checks
+                                .advance(id, Phase::Calm, Phase::FaultStarting, record.windows)
+                                .unwrap(),
+                            AfterReading::Finish { findings, undo } => {
+                                prop_assert!(
+                                    !matches!(findings.judgement.verdict, Verdict::Failed(_)),
+                                    "{:?}",
+                                    findings.judgement
+                                );
+                                if findings.judgement.verdict == Verdict::Held {
+                                    let window = lie.fault.unwrap();
+                                    prop_assert_eq!(window.from_ms - window.until_ms, FAULT);
+                                    for node in &nodes {
+                                        let (from, until) =
+                                            (now - window.from_ms, now - window.until_ms);
+                                        prop_assert!(node.started.unwrap() <= from);
+                                        prop_assert!(node.ended.unwrap() >= until);
+                                    }
+                                }
+                                let current = |_: &AppId| revision_now.clone();
+                                checks
+                                    .finish(id, record.phase, *findings, undo, now, current)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            if dies {
+                leader = next_leader(&leader, &mut members, &checks, now);
+            }
+        }
+        for node in &mut nodes {
+            node.says(now);
+            prop_assert!(node.starts <= 1);
+            prop_assert!(
+                node.started.is_none() || node.ended.is_some(),
+                "still broken"
+            );
+        }
+        Ok(())
+    }
+
+    /// Random courses hardly ever got here, so here it is by hand. Member 2 restarts while nobody has led for an hour and
+    /// a half, so it takes the phase for a young one and orders the fault.
+    /// Member 0 knows that the phase is over two hours old. It ended the
+    /// check at once, and the fault ran on.
+    #[test]
+    fn a_fault_ordered_by_a_restarted_leader_is_cleared_by_the_next_one() {
+        // The calm window ends, and the fault would be ordered next.
+        let calm = [Trouble::Nothing; CALM_TICKS];
+        let then = [
+            Trouble::NoLeader(89),
+            Trouble::MemberRestarts(2),
+            Trouble::NoLeader(40),
+            Trouble::Nothing,
+            Trouble::Nothing,
+            Trouble::Election,
+        ];
+        run_course(&[&calm[..], &then].concat(), 0, [0; 3]).unwrap();
+    }
+
+    /// The old leader knows of the fault that's due, and not of the verdict. A
+    /// node that obeyed it would start the fault with nobody left to clear it.
+    /// Random courses take thousands of tries to get here.
+    #[test]
+    fn a_leader_that_lost_cant_start_the_fault_after_the_verdict() {
+        let calm = [Trouble::Nothing; CALM_TICKS];
+        let then = [
+            // Nobody orders the fault while a node is silent.
+            Trouble::Silent(0, 20),
+            Trouble::TwoLeaders(59),
+            Trouble::FaultRefused,
+        ];
+        run_course(&[&calm[..], &then].concat(), 0, [0; 3]).unwrap();
+    }
+
     proptest! {
+        // Enough for every timing mistake we planted; the rarest took 741.
+        #![proptest_config(ProptestConfig::with_cases(2_048))]
+
         /// Whatever happens to the leaders and the nodes: the check ends, the
         /// fault starts at most once on each node and is gone before the
         /// verdict, a good change is never called bad, and every window is
         /// read where it truly was.
         #[test]
         fn a_check_always_ends_cleanly(
-            troubles in prop::collection::vec(trouble(), 0..200),
-            ready_after in 0_u64..250_000,
+            (troubles, ready_after) in course(),
             clocks_ahead in prop::array::uniform3(0_u64..600_000),
         ) {
-            let mut checks = Checks::default();
-            let id = CheckId(1);
-            let mut members = clocks_ahead.map(|clock_ahead_ms| Member {
-                clock_ahead_ms,
-                ..Member::default()
-            });
-            for member in &mut members {
-                member.stopwatch.observe(&checks, true, START);
-            }
-            checks.checks.insert(id, check(Phase::RollingOut));
-            let mut nodes = [Node::default(); 2];
-            let mut now = START;
-            let mut calm_since = None;
-            let mut ready_after = ready_after;
-            let mut disturbed = Vec::new();
-            let mut revision_now = revision("web:v8").revision;
-            let mut leader = Leader { member: 0, term: 1, since: 0, deposed: None };
-            let mut old_leader = None::<Leader>;
-            let mut troubles = troubles.into_iter();
-            let limit = START + 24 * 60 * 60 * 1000;
-            while checks.checks[&id].phase != Phase::Finished {
-                // Entries reach the members within a second.
-                for member in &mut members {
-                    if now >= member.cut_off_until {
-                        let in_step = member.cut_off_until == 0;
-                        member.stopwatch.observe(&checks, in_step, now + 1_000);
-                        member.cut_off_until = 0;
-                    }
-                }
-                now += 5_000;
-                prop_assert!(now < limit, "never ended: {:?}", checks.checks[&id].phase);
-                let trouble = troubles.next().unwrap_or(Trouble::Nothing);
-                let mut dies = false;
-                let mut elect = false;
-                match trouble {
-                    Trouble::Nothing => {}
-                    Trouble::Election => elect = true,
-                    Trouble::TwoLeaders(seconds) => {
-                        old_leader = Some(Leader {
-                            deposed: Some((checks.clone(), now + seconds * 1_000)),
-                            ..leader.clone()
-                        });
-                        members[leader.member].cut_off_until = now + seconds * 1_000;
-                        elect = true;
-                    }
-                    Trouble::MemberRestarts(member) => {
-                        members[member].stopwatch = Stopwatch::default();
-                        members[member].stopwatch.observe(&checks, false, now);
-                        elect = leader.member == member;
-                    }
-                    Trouble::CutOff(member, seconds) => {
-                        members[member].cut_off_until = now + seconds * 1_000;
-                        elect = leader.member == member;
-                    }
-                    Trouble::DiesAfterActing => dies = true,
-                    Trouble::NoLeader(minutes) => {
-                        now += minutes * 60_000;
-                        elect = true;
-                    }
-                    Trouble::Silent(node, seconds) => {
-                        nodes[node].silent_until = now + seconds * 1_000;
-                    }
-                    Trouble::MachineDies(seconds) => {
-                        ready_after += seconds * 1_000;
-                        disturbed.push(Disturbance::Moved { app: web() });
-                    }
-                    Trouble::ChangedAgain => {
-                        revision_now = revision("web:v9").revision;
-                        disturbed.push(Disturbance::SpecChanged { app: web() });
-                    }
-                    Trouble::Restarts(node) => {
-                        nodes[node].says(now);
-                        if nodes[node].started.is_some() && nodes[node].ended.is_none() {
-                            nodes[node].ended = Some(now);
-                        }
-                    }
-                }
-                if elect {
-                    leader = next_leader(&leader, &mut members, &checks, now);
-                }
-                old_leader = old_leader
-                    .filter(|old| old.deposed.as_ref().is_some_and(|(_, until)| now < *until));
-                // The one that has lost goes last: it may undo what the new
-                // one just saw.
-                for acting in [Some(leader.clone()), old_leader.clone()].into_iter().flatten() {
-                    let stale = acting.deposed.is_some();
-                    let known = acting.deposed.as_ref().map_or(&checks, |(known, _)| known);
-                    let record = known.checks[&id].clone();
-                    let Some(ages) = members[acting.member].stopwatch.ages(&record, now) else {
-                        continue;
-                    };
-                    let informed = now >= acting.since + 10_000;
-                    let mut fault = BTreeMap::new();
-                    for (index, node) in nodes.iter_mut().enumerate() {
-                        let says = node.says(now);
-                        let says = if informed && acting.term >= node.term {
-                            if says != NodeFault::NotHeard {
-                                node.term = acting.term;
-                            }
-                            says
-                        } else {
-                            NodeFault::NotHeard
-                        };
-                        fault.insert(NodeId::new(format!("n{index}")), says);
-                    }
-                    let seen = Seen {
-                        now_unix_ms: now + members[acting.member].clock_ahead_ms,
-                        leading_for_ms: now - acting.since,
-                        ages,
-                        rollouts: if informed {
-                            let ready = now >= START + ready_after;
-                            let rollout = if ready { Rollout::Ready } else { Rollout::Running };
-                            BTreeMap::from([(web(), rollout)])
-                        } else {
-                            BTreeMap::new()
-                        },
-                        rollout_disturbed: informed.then(|| disturbed.clone()),
-                        ready: informed.then_some(true),
-                        fault,
-                        fault_refused: None,
-                    };
-                    let obeys = |node: &Node| now >= node.silent_until && acting.term >= node.term;
-                    match next_step(&record, ALLOWED, &seen) {
-                        Step::Wait => {}
-                        Step::Advance { to, windows } => {
-                            // The council takes no entry from a deposed leader.
-                            if !dies && !stale {
-                                checks.advance(id, record.phase, to, windows).unwrap();
-                                if to == Phase::Calm {
-                                    calm_since = Some(now);
-                                }
-                            }
-                        }
-                        Step::OrderFault => {
-                            for node in nodes.iter_mut().filter(|node| obeys(node)) {
-                                if node.started.is_none() {
-                                    node.started = Some(now);
-                                    node.starts += 1;
-                                }
-                            }
-                        }
-                        Step::ClearFault => {
-                            for node in nodes.iter_mut().filter(|node| obeys(node)) {
-                                if node.started.is_some() && node.ended.is_none() {
-                                    node.ended = Some(now);
-                                }
-                            }
-                        }
-                        Step::Read(ending) => {
-                            // Nobody takes a deposed leader's answer, so
-                            // where it looks doesn't matter.
-                            let lie = windows_ago(&record, &seen);
-                            if let (Some(before), false) = (lie.before, stale) {
-                                prop_assert!(now - before.until_ms <= START + 1_000);
-                            }
-                            if let (Some(calm), Ending::Judge, false) = (lie.calm, &ending, stale) {
-                                prop_assert_eq!(calm.from_ms - calm.until_ms, WINDOW);
-                                prop_assert!(now - calm.from_ms >= calm_since.unwrap());
-                                for node in &nodes {
-                                    let calm_until = now - calm.until_ms;
-                                    prop_assert!(node.started.is_none_or(|at| at >= calm_until));
-                                }
-                            }
-                            let heard = nodes.iter().all(|node| now >= node.silent_until);
-                            let calm = if heard { healthy() } else { silent() };
-                            let evidence = Evidence {
-                                fault: lie.fault.map(|_| FaultWindow {
-                                    window: calm.clone(),
-                                    took_effect: true,
-                                }),
-                                ..evidence(healthy(), calm)
-                            };
-                            let found = UndoChecks::default();
-                            match after_reading(&record, &ending, &evidence, &found, &seen) {
-                                _ if dies || stale => {}
-                                AfterReading::ReadAgain => {}
-                                AfterReading::StartFault => checks
-                                    .advance(id, Phase::Calm, Phase::FaultStarting, record.windows)
-                                    .unwrap(),
-                                AfterReading::Finish { findings, undo } => {
-                                    prop_assert!(
-                                        !matches!(findings.judgement.verdict, Verdict::Failed(_)),
-                                        "{:?}",
-                                        findings.judgement
-                                    );
-                                    if findings.judgement.verdict == Verdict::Held {
-                                        let window = lie.fault.unwrap();
-                                        prop_assert_eq!(window.from_ms - window.until_ms, FAULT);
-                                        for node in &nodes {
-                                            let (from, until) =
-                                                (now - window.from_ms, now - window.until_ms);
-                                            prop_assert!(node.started.unwrap() <= from);
-                                            prop_assert!(node.ended.unwrap() >= until);
-                                        }
-                                    }
-                                    let current = |_: &AppId| revision_now.clone();
-                                    checks
-                                        .finish(id, record.phase, *findings, undo, now, current)
-                                        .unwrap();
-                                }
-                            }
-                        }
-                    }
-                }
-                if dies {
-                    leader = next_leader(&leader, &mut members, &checks, now);
-                }
-            }
-            for node in &mut nodes {
-                node.says(now);
-                prop_assert!(node.starts <= 1);
-                prop_assert!(node.started.is_none() || node.ended.is_some(), "still broken");
-            }
+            run_course(&troubles, ready_after, clocks_ahead)?;
         }
     }
 }

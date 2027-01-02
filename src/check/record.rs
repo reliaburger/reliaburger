@@ -313,7 +313,11 @@ pub enum Undo {
     NotDue,
     /// Every app is back on the spec it had, in the same council entry as
     /// the verdict.
-    Done,
+    Done {
+        /// Whether the old version is known to have done better. If not, the
+        /// answer has to say so: the errors may not come from the change.
+        old_version_was_better: bool,
+    },
     /// It was due, and the change is still in place.
     Blocked(UndoBlock),
 }
@@ -362,7 +366,10 @@ pub enum UndoOrder {
     /// Nothing is due.
     NotDue,
     /// Put every app back, or none.
-    Restore,
+    Restore {
+        /// See [`Undo::Done`].
+        old_version_was_better: bool,
+    },
     /// It's due, and the leader already knows it can't be done.
     Blocked(UndoBlock),
 }
@@ -601,7 +608,9 @@ pub(super) mod tests {
                     calm: Some(measured(3, Latency::AtMostMs(150))),
                     fault: Some(measured(9, Latency::OverHighest)),
                 },
-                undo: Undo::Done,
+                undo: Undo::Done {
+                    old_version_was_better: true,
+                },
                 at_unix_ms: 1_500_000,
             }),
         }
@@ -747,7 +756,9 @@ pub(super) mod tests {
                 id: CheckId(41),
                 from: Phase::FaultClearing,
                 findings: Box::new(result.findings),
-                undo: UndoOrder::Restore,
+                undo: UndoOrder::Restore {
+                    old_version_was_better: true,
+                },
                 policy_generation: 3,
                 observed_at_unix_ms: 2,
             },
