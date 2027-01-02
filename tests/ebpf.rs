@@ -3708,6 +3708,107 @@ async fn allow_from_can_name_a_delegated_job_as_its_source() {
     assert_eq!(unbound, vec![None, None], "retirement left a run identity");
 }
 
+/// Reproduces a gap: a grant names a job by a 32-bit hash of its namespace and
+/// name, and `guest/ja05bd40a` has the same one as `reports/nightly`. So a job
+/// in `guest` uses a grant that somebody gave to `reports`.
+#[tokio::test]
+#[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
+async fn a_job_uses_another_jobs_grant_when_their_names_hash_alike() {
+    use reliaburger::bun::task_namespace::{DelegatedNetwork, TaskNamespacePolicy};
+    use reliaburger::sesame::firewall;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let ebpf = Arc::new(Mutex::new(load_ebpf()));
+    let (_listener, vault) = private_listener(78);
+    let SocketAddr::V4(vault_v4) = vault else {
+        unreachable!()
+    };
+    let mut services = ServiceMap::new();
+    let id = ServiceId::new("vault", "secrets");
+    services
+        .register(&id, vault.port(), Some(vec!["reports/nightly".to_string()]))
+        .unwrap();
+    services
+        .add_backend(
+            &id,
+            BackendInstance {
+                instance_id: "vault__secrets-0".into(),
+                node_ip: *vault_v4.ip(),
+                host_port: vault.port(),
+                healthy: true,
+                local: true,
+            },
+        )
+        .unwrap();
+    let entries: Vec<_> = services.resolve_all().into_iter().cloned().collect();
+    let destinations: Vec<_> = entries
+        .iter()
+        .map(firewall::IsolatedDestination::from)
+        .collect();
+    let grants = firewall::rules_to_bpf_entries(&firewall::resolve_job_source_rules(&destinations));
+    let mut destination_keys = std::collections::HashSet::new();
+    {
+        let mut e = ebpf.lock().await;
+        firewall::reconcile_destination_map(
+            &mut e.bpf,
+            &firewall::destination_entries(&entries, &Default::default(), &[]),
+            &mut destination_keys,
+            &mut Default::default(),
+        )
+        .unwrap();
+        for (key, value) in &grants {
+            firewall::write_firewall_entry(&mut e.bpf, *key, *value).unwrap();
+        }
+    }
+
+    // Two delegated tasks in "guest", which no `allow_from` names.
+    let data = tempfile::tempdir().unwrap();
+    let network = Arc::new(DelegatedNetwork::default());
+    let policy = TaskNamespacePolicy::recover(ebpf.clone(), data.path(), network.clone(), None)
+        .await
+        .unwrap();
+    let task_name = root_app_name("clash", data.path());
+    let _task_cgroups = AppCgroups::new("guest", &task_name);
+    let mut leases = Vec::new();
+    let mut probes = Vec::new();
+    for (ordinal, job) in [(0, "ja05bd40a"), (1, "render")] {
+        let cgroup = reliaburger::grill::cgroup::cgroup_path("guest", &task_name, ordinal);
+        let mut lease = policy.acquire("guest", &cgroup).await.unwrap();
+        std::fs::create_dir_all(&cgroup).unwrap();
+        lease.bind_source(&cgroup, job).await.unwrap();
+        leases.push(lease);
+        probes.push(ProbeCgroup::at(cgroup));
+    }
+    let clashing = probes[0].connect(vault);
+    let other_job = probes[1].connect(vault);
+
+    for lease in leases {
+        lease.retired().await;
+    }
+    {
+        let mut e = ebpf.lock().await;
+        for (key, _) in &grants {
+            firewall::delete_firewall_entry(&mut e.bpf, *key).unwrap();
+        }
+        firewall::reconcile_destination_map(
+            &mut e.bpf,
+            &Default::default(),
+            &mut destination_keys,
+            &mut Default::default(),
+        )
+        .unwrap();
+    }
+    drop(probes);
+    drop(policy);
+    TaskNamespacePolicy::recover(ebpf.clone(), data.path(), network, None)
+        .await
+        .unwrap();
+
+    assert!(denied(&other_job), "a job with another hash: {other_job:?}");
+    assert!(clashing.is_ok(), "the clashing job: {clashing:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Tier 3: DNS responder
 // ---------------------------------------------------------------------------
