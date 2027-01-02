@@ -226,7 +226,9 @@ that has become a node waits for your yes ("A disk that holds a node",
 below). Each
 machine reinstalls once per run, so a machine whose firmware tries the
 network first boots its new install afterwards rather than installing
-again. The log says so: `exit (reinstalled already in this run)`.
+again. The log says so: `exit (reinstalled already in this run)`. Don't
+reinstall a node that has a council seat and let it come back under its old
+name.
 
 A `--reinstall` run also writes down, in `netboot-installed.json`, when it
 installed each machine. If you start `--reinstall` again within 24 hours,

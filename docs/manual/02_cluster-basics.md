@@ -254,7 +254,8 @@ retired names. At that limit `relish decommission-node` is refused with
 status` shows how many are used (`Retired: 3 of 65536 node identities`), and
 `relish wtf` warns with `council-retired-identities-nearly-full` from 90%. If
 you replace workers often, give a returning machine its old name back rather
-than retiring it and enrolling a new one.
+than retiring it and enrolling a new one. Don't do that with an empty disk on a
+node that has a council seat.
 
 ## Contributors: clusters from a checkout
 
