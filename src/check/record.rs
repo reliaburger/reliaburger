@@ -18,7 +18,14 @@ use super::judge::{Judgement, Latency, PartsPerMillion};
 use crate::meat::AppId;
 use crate::proposal::{AppChange, Principal, ProposalId};
 
-/// How many finished checks the council keeps.
+// The limits, all of them here. The council applies them when it applies an
+// entry, so every node has to come to the same answer. They're therefore part
+// of the format: to change one after 1.0.0, a release keeps both values, and
+// uses the new one only once the cluster has moved to a format level that
+// names it. A node that read its own constant would refuse a check its peers
+// had stored, and the council's state would differ from node to node.
+
+/// How many finished checks the council keeps, without their specs.
 pub const MAX_FINISHED_KEPT: usize = 256;
 
 /// How many of them may be about one measured app.
@@ -28,7 +35,8 @@ pub const MAX_FINISHED_PER_APP: usize = 10;
 /// this bounds them to 2 MiB of council state.
 pub const MAX_RUNNING: usize = 32;
 
-/// The largest serialised check, in bytes: a proposal's limit.
+/// The largest serialised check, in bytes: a proposal's limit. It's the whole
+/// record, with the specs of every changed app before and after.
 pub const MAX_CHECK_BYTES: usize = 64 * 1024;
 
 /// Most disturbances a verdict lists; one is enough to settle it.
@@ -375,6 +383,82 @@ pub enum CheckRequest {
     },
 }
 
+/// Why the council won't start a check. Nothing was written, the change
+/// included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum StartRefusal {
+    /// As many run as may.
+    #[error(
+        "{running} checks are running, and at most {limit} may; nothing was changed, so try again when one has finished"
+    )]
+    TooManyRunning {
+        /// How many run now.
+        running: usize,
+        /// How many may.
+        limit: usize,
+    },
+    /// The record wouldn't fit.
+    #[error(
+        "the changed apps' old and new specs come to {bytes} bytes with the check, and at most {limit} can be recorded; nothing was changed, so change fewer apps at a time"
+    )]
+    TooLarge {
+        /// How large it is.
+        bytes: usize,
+        /// How large it may be.
+        limit: usize,
+    },
+}
+
+impl Checks {
+    /// Whether `check` may start. The council asks before it writes the
+    /// first changed app, so a change that can't be recorded never begins.
+    pub fn may_start(&self, check: &CheckRecord) -> Result<(), StartRefusal> {
+        let running = self
+            .checks
+            .values()
+            .filter(|check| check.phase != Phase::Finished)
+            .count();
+        if running >= MAX_RUNNING {
+            return Err(StartRefusal::TooManyRunning {
+                running,
+                limit: MAX_RUNNING,
+            });
+        }
+        let bytes = check.serialised_bytes();
+        if bytes > MAX_CHECK_BYTES {
+            return Err(StartRefusal::TooLarge {
+                bytes,
+                limit: MAX_CHECK_BYTES,
+            });
+        }
+        Ok(())
+    }
+
+    /// Drop the oldest finished checks beyond the limits, by id. A running
+    /// one is never dropped.
+    pub fn forget_oldest(&mut self) {
+        let mut kept = 0;
+        let mut kept_per_app: BTreeMap<AppId, usize> = BTreeMap::new();
+        let mut drop = Vec::new();
+        for (id, check) in self.checks.iter().rev() {
+            if check.phase != Phase::Finished {
+                continue;
+            }
+            let of_app = kept_per_app.entry(check.app.clone()).or_default();
+            if kept >= MAX_FINISHED_KEPT || *of_app >= MAX_FINISHED_PER_APP {
+                drop.push(*id);
+            } else {
+                kept += 1;
+                *of_app += 1;
+            }
+        }
+        for id in drop {
+            self.checks.remove(&id);
+        }
+    }
+}
+
 impl CheckRecord {
     /// Drop the changed apps' specs, as a finished check does. The
     /// revisions still say what was there.
@@ -383,6 +467,12 @@ impl CheckRecord {
             change.before.spec = None;
             change.after.spec = None;
         }
+    }
+
+    /// How many bytes it takes as JSON, or the most there can be when it
+    /// can't be written at all: then it can't be stored either.
+    fn serialised_bytes(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len())
     }
 }
 
@@ -641,6 +731,89 @@ mod tests {
         // 256 of these are the steady state, so they have to stay small.
         let bytes = serde_json::to_vec(&check).unwrap().len();
         assert!(bytes < 4 * 1024, "{bytes} bytes");
+    }
+
+    /// `count` checks of `app_of(n)`, numbered from 1, all in `phase`.
+    fn checks(count: u64, phase: Phase, app_of: impl Fn(u64) -> String) -> Checks {
+        let checks = (1..=count)
+            .map(|n| {
+                let mut check = full();
+                check.id = CheckId(n);
+                check.app = AppId::new(app_of(n), "shop");
+                check.phase = phase;
+                (CheckId(n), check)
+            })
+            .collect();
+        Checks {
+            checks,
+            last_id: count,
+        }
+    }
+
+    #[test]
+    fn the_33rd_running_check_is_refused_with_the_count_and_the_limit() {
+        let app = |n| format!("a{n}");
+        assert_eq!(checks(31, Phase::Calm, app).may_start(&full()), Ok(()));
+        // Finished ones don't count.
+        assert_eq!(checks(40, Phase::Finished, app).may_start(&full()), Ok(()));
+        let refusal = checks(32, Phase::RollingOut, app)
+            .may_start(&full())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("32 checks are running, and at most 32 may"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn a_change_too_large_to_record_is_refused_with_its_size() {
+        // The limit counts every byte, so pad the old spec up to it.
+        let of_size = |bytes: usize| {
+            let mut check = full();
+            let padding = bytes - check.serialised_bytes();
+            let spec = check.changes[0].before.spec.as_mut().unwrap();
+            let image = spec.image.as_mut().unwrap();
+            image.push_str(&"x".repeat(padding));
+            assert_eq!(check.serialised_bytes(), bytes);
+            check
+        };
+        let none = Checks::default();
+        assert_eq!(none.may_start(&of_size(MAX_CHECK_BYTES)), Ok(()));
+        let refusal = none.may_start(&of_size(MAX_CHECK_BYTES + 1)).unwrap_err();
+        assert_eq!(
+            refusal,
+            StartRefusal::TooLarge {
+                bytes: 65_537,
+                limit: 65_536
+            }
+        );
+        assert!(refusal.to_string().contains("65537 bytes"), "{refusal}");
+    }
+
+    #[test]
+    fn the_newest_finished_checks_are_kept_up_to_both_limits() {
+        // One app's checks: the newest ten.
+        let mut one_app = checks(25, Phase::Finished, |_| "web".into());
+        one_app.forget_oldest();
+        let left: Vec<u64> = one_app.checks.keys().map(|id| id.0).collect();
+        assert_eq!(left, (16..=25).collect::<Vec<_>>());
+        assert_eq!(one_app.last_id, 25);
+
+        // Many apps' checks: the newest 256.
+        let mut many = checks(300, Phase::Finished, |n| format!("a{n}"));
+        many.forget_oldest();
+        assert_eq!(many.checks.len(), MAX_FINISHED_KEPT);
+        assert_eq!(many.checks.keys().next(), Some(&CheckId(45)));
+    }
+
+    #[test]
+    fn a_running_check_is_never_forgotten() {
+        let mut all = checks(25, Phase::Finished, |_| "web".into());
+        all.checks.get_mut(&CheckId(1)).unwrap().phase = Phase::Calm;
+        all.forget_oldest();
+        assert!(all.checks.contains_key(&CheckId(1)));
+        assert_eq!(all.checks.len(), MAX_FINISHED_PER_APP + 1);
     }
 
     #[test]
