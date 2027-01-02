@@ -458,10 +458,12 @@ pub const CHECKS: &[CheckKind] = &[
                 namespace quota, the scheduler or a lost node left replicas unplaced (warning). \
                 Replicas placed on a suspect or dead node that make up the shortfall \
                 are unknown, not missing: a warning naming the node. A wait for a volume's node \
-                is critical and says which of seven reasons applies, in the leader's words: the \
-                node is away, lacks a label the app requires, isn't ready, is cordoned or is \
-                full. Two that usually end within seconds are warnings: the node hasn't said \
-                which labels it has (critical after a minute) or hasn't reported yet. When the \
+                says which of seven reasons applies, in the leader's words, and is critical \
+                unless it normally ends by itself: the node is away, lacks a label the app \
+                requires, is full, or is cordoned by an operator. A cordon that only a bun \
+                upgrade, an OS rollout or a fault holds is a warning. So are a node that hasn't \
+                said which labels it has, hasn't reported yet or isn't ready, which are critical \
+                after a minute. When the \
                 leader can't say whether an app waits, the check is unknown. A volume app that runs on \
                 a node without a label it requires is a warning: it stays with its data until \
                 someone moves it or changes the requirement. A running app whose sidecar the node refused to start again is a warning too, \

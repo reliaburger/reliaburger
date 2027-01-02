@@ -19,7 +19,7 @@ use super::findings::{
     DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, LATENCY_KNEE_FLOOR_MILLISECONDS,
     LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT, LATENCY_KNEE_MIN_MINUTES,
     LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO, LATENCY_KNEE_WINDOW_SECONDS,
-    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS, UNHEARD_LABELS_SECONDS,
+    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS, VOLUME_HOME_WAIT_SECONDS,
 };
 use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
@@ -347,7 +347,9 @@ fn dead_node_suggestion(inputs: &WtfInputs, node: &super::model::NodeObservation
         .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
         .filter(|app| {
             app.desired_replicas > 0
-                && (app.placed.contains_key(id) || app.volume_home_away() == Some(id))
+                && (app.placed.contains_key(id)
+                    || app.volume_home_away() == Some(id)
+                    || app.force_stopped_on.iter().any(|held| held == id))
         })
         .filter_map(|app| {
             let standby = app.standby.as_ref()?;
@@ -355,10 +357,28 @@ fn dead_node_suggestion(inputs: &WtfInputs, node: &super::model::NodeObservation
             Some((way_out(standby, app, id), holder))
         })
         .collect();
+    // A forced drain holds what it stopped, whoever brings the node back, and
+    // a failover gives up writes the node still has.
+    let held: Vec<&ReplicaObservation> = inputs
+        .applications
+        .replicas
+        .value()
+        .into_iter()
+        .flatten()
+        .filter(|app| app_matches(inputs.app.as_deref(), &app.app))
+        .filter(|app| app.desired_replicas > 0)
+        .filter(|app| app.force_stopped_on.iter().any(|held| held == id))
+        .collect();
+    let uncordon = match held.as_slice() {
+        [] => String::new(),
+        [app] => uncordon_words(id, &format!("app {}/{}", app.app, app.namespace)) + "; ",
+        more => uncordon_words(id, &format!("{} apps", more.len())) + "; ",
+    };
     let gone = format!("node {id} is {}", node.membership_state);
     if protected.is_empty() {
         return format!(
-            "{gone}; if it is gone for good, retire it with {retire}; if not, check the host"
+            "{gone}; {uncordon}if it is gone for good, retire it with {retire}; if not, check \
+             the host"
         );
     }
     let mut first: Vec<String> = protected
@@ -387,7 +407,7 @@ fn dead_node_suggestion(inputs: &WtfInputs, node: &super::model::NodeObservation
         ""
     };
     format!(
-        "{gone}; {}; {after}if {id} is gone for good, retire it with {retire}{cost}; if not, \
+        "{gone}; {uncordon}{}; {after}if {id} is gone for good, retire it with {retire}{cost}; if not, \
          check the host",
         first.join("; ")
     )
@@ -396,6 +416,21 @@ fn dead_node_suggestion(inputs: &WtfInputs, node: &super::model::NodeObservation
 /// [`advice::way_out`] for `app`, whose node `home` is gone.
 fn way_out(standby: &StandbyEvidence, app: &ReplicaObservation, home: &str) -> WayOut {
     advice::way_out(standby, &app.app, &app.namespace, home)
+}
+
+/// The step that comes before any other when a forced drain of `node` stopped
+/// `app` there, or `None` when none did: the drain holds the app stopped,
+/// also once the node is back.
+fn uncordon_first(app: &ReplicaObservation, node: &str) -> Option<String> {
+    app.force_stopped_on
+        .iter()
+        .any(|held| held == node)
+        .then(|| uncordon_words(node, &format!("app {}/{}", app.app, app.namespace)))
+}
+
+/// [`uncordon_first`] for `who`, the app or apps the drain stopped.
+fn uncordon_words(node: &str, who: &str) -> String {
+    format!("`relish uncordon {node}` ends the forced drain that stopped {who} there")
 }
 
 /// [`advice::after_retiring`] for one app's standby.
@@ -1302,8 +1337,11 @@ fn replicas_unknown_finding(
             let cost = cost_of_retiring(standby)
                 .map(|cost| format!("; {cost}"))
                 .unwrap_or_default();
+            let first = uncordon_first(app, home)
+                .map(|uncordon| format!("{uncordon}; "))
+                .unwrap_or_default();
             format!(
-                "{look}; if it stays away, {}; only then, if it's gone for good, {retire} \
+                "{first}{look}; if it stays away, {}; only then, if it's gone for good, {retire} \
                  retires it{cost}",
                 way_out(standby, app, home).words()
             )
@@ -2002,7 +2040,12 @@ fn rollout_waiting_finding(
             strands: Vec::new(),
         };
     }
-    let back = format!("bring {node} back (start bun, or the machine) and the rollout carries on");
+    let back = format!(
+        "{}bring {node} back (start bun, or the machine) and the rollout carries on",
+        uncordon_first(app, node)
+            .map(|uncordon| format!("{uncordon}; then "))
+            .unwrap_or_default()
+    );
     let retire = advice::retire_command(node);
     let suggestion = match &app.standby {
         Some(standby) => {
@@ -2101,10 +2144,9 @@ fn volume_home_away_finding(
     let back = format!(
         "bring {home} back (start bun, or the machine) and the app starts there with its data"
     );
-    let drained = app.force_stopped_on.iter().any(|node| node == home);
-    let uncordon = format!(
-        "`relish uncordon {home}` ends the forced drain that stopped the app there; then {back}"
-    );
+    let first = uncordon_first(app, home);
+    let drained = first.is_some();
+    let uncordon = format!("{}; then {back}", first.unwrap_or_default());
     let empty = format!(
         "if {home} is gone for good, {retire} writes its volume off and lets the app start on \
          another node with an empty volume"
@@ -2175,8 +2217,12 @@ const STAYS_WITH_ITS_VOLUME: &str = "the scheduler won't start the app on anothe
                                      its volume would be empty";
 
 /// The finding for an app that waits for a node holding its volume, and
-/// whether it's critical: nothing runs the waiting replica until somebody
-/// acts, except where the wait normally ends by itself within seconds.
+/// whether it's critical: it is, unless the wait normally ends by itself.
+/// A node that's starting, or a new leader, ends one within seconds, so past
+/// [`VOLUME_HOME_WAIT_SECONDS`] it's critical after all. A bun upgrade, an OS
+/// rollout and a fault end their own cordons. A node out of the cluster may
+/// well be restarting, but nothing says so, and nothing in the cluster
+/// brings it back.
 fn home_problem_finding(
     inputs: &WtfInputs,
     app: &ReplicaObservation,
@@ -2195,12 +2241,13 @@ fn home_problem_finding(
         strands: Vec::new(),
     };
     let keep = format!("don't decommission {node}, which would write the app's volume off");
+    // One that starts again with every new leader, so it's at least this.
+    let too_long = problem.for_secs >= VOLUME_HOME_WAIT_SECONDS;
     match &problem.code {
         HomeProblemCode::Away => (true, volume_home_away_finding(app, problem, running)),
-        HomeProblemCode::LabelsUnheard => (
-            problem.for_secs >= UNHEARD_LABELS_SECONDS,
-            volume_home_unheard_finding(app, problem, running),
-        ),
+        HomeProblemCode::LabelsUnheard => {
+            (too_long, volume_home_unheard_finding(app, problem, running))
+        }
         HomeProblemCode::LabelsDiffer => (
             true,
             home_mislabelled_finding(
@@ -2213,7 +2260,7 @@ fn home_problem_finding(
             ),
         ),
         HomeProblemCode::Unreported => (
-            false,
+            too_long,
             finding(
                 "volume-home-unreported",
                 format!(
@@ -2225,27 +2272,31 @@ fn home_problem_finding(
             ),
         ),
         HomeProblemCode::NotReady => (
-            true,
+            too_long,
             finding(
                 "volume-home-not-ready",
                 format!(
-                    "`relish nodes` says why {node} isn't ready; if it is ready, it lacks \
+                    "if {node} has just started, wait: it's normally ready within seconds; if \
+                     not, `relish nodes` says why it isn't ready; if it is ready, it lacks \
                      something the app's spec asks of a node (`relish apps {} --spec`); once \
                      that's mended, the app starts there with its data; {keep}",
                     app.app
                 ),
             ),
         ),
-        HomeProblemCode::Cordoned => (
-            true,
-            finding(
-                "volume-home-cordoned",
-                format!(
-                    "{}; the app starts there with its data once {node} isn't cordoned; {keep}",
-                    end_of_cordon(inputs, node)
+        HomeProblemCode::Cordoned => {
+            let end = end_of_cordon(inputs, node);
+            (
+                !end.by_itself,
+                finding(
+                    "volume-home-cordoned",
+                    format!(
+                        "{}; the app starts there with its data once {node} isn't cordoned; {keep}",
+                        end.words
+                    ),
                 ),
-            ),
-        ),
+            )
+        }
         HomeProblemCode::NoRoom => (
             true,
             finding(
@@ -2257,8 +2308,8 @@ fn home_problem_finding(
                 ),
             ),
         ),
-        // The cluster's Bun is newer than this `relish`. Its sentence is in
-        // the title, and guessing at a step could cost the data.
+        // The leader's sentence is in the title, and guessing at a step could
+        // cost the data.
         HomeProblemCode::Other(_) => (
             true,
             finding(
@@ -2272,10 +2323,19 @@ fn home_problem_finding(
     }
 }
 
-/// How the cordon on `node` ends. An operator's ends with `relish uncordon`;
-/// a bun upgrade, an OS rollout and a fault each end their own, and `relish
-/// uncordon` doesn't touch those.
-fn end_of_cordon(inputs: &WtfInputs, node: &str) -> String {
+/// How a cordon ends.
+struct EndOfCordon {
+    /// Whether everything that holds it lets go by itself.
+    by_itself: bool,
+    /// What to do about it.
+    words: String,
+}
+
+/// How the cordon on `node` ends. An operator's cordon or drain ends with
+/// `relish uncordon`; a bun upgrade, an OS rollout and a fault each end their
+/// own, and `relish uncordon` doesn't touch those. When `wtf` couldn't read
+/// who holds it, it counts as an operator's.
+fn end_of_cordon(inputs: &WtfInputs, node: &str) -> EndOfCordon {
     let uncordon = format!("`relish uncordon {node}`");
     let Some(cordon) = inputs
         .cluster
@@ -2283,7 +2343,10 @@ fn end_of_cordon(inputs: &WtfInputs, node: &str) -> String {
         .value()
         .and_then(|cordons| cordons.iter().find(|cordon| cordon.node_id == node))
     else {
-        return uncordon;
+        return EndOfCordon {
+            by_itself: false,
+            words: uncordon,
+        };
     };
     // A rollout's own drain ends with the rollout.
     let rollouts_drain = cordon
@@ -2303,17 +2366,16 @@ fn end_of_cordon(inputs: &WtfInputs, node: &str) -> String {
             }
         }
     }
-    match (operators, others.is_empty()) {
-        (_, true) => uncordon,
-        (true, false) => format!(
-            "{uncordon} ends one cordon; for the rest, {}",
-            others.join(", and ")
-        ),
-        (false, false) => format!(
-            "`relish uncordon` doesn't end this cordon: {}",
-            others.join(", and ")
-        ),
-    }
+    let by_itself = !operators && !others.is_empty();
+    let others = others.join(", and ");
+    let words = if by_itself {
+        format!("`relish uncordon` doesn't end this cordon: {others}")
+    } else if others.is_empty() {
+        uncordon
+    } else {
+        format!("{uncordon} ends one cordon; for the rest, {others}")
+    };
+    EndOfCordon { by_itself, words }
 }
 
 /// #3454: the node holding an app's volume is in the cluster, but the leader
@@ -2336,7 +2398,7 @@ fn volume_home_unheard_finding(
             ),
             STAYS_WITH_ITS_VOLUME.to_string(),
         ],
-        suggestion: if for_secs < UNHEARD_LABELS_SECONDS {
+        suggestion: if for_secs < VOLUME_HOME_WAIT_SECONDS {
             "wait: it normally takes a few seconds after a node comes back".to_string()
         } else {
             format!(
@@ -3341,17 +3403,22 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
                     .chain(standby.no_failover.iter().filter(|refused| *refused != why))
                     .cloned()
                     .collect(),
-                match &standby.no_failover {
-                    Some(_) => "a failover by hand is refused too until that's put right; if \
-                                the app's node comes back, the app starts there with its data"
-                        .to_string(),
-                    None => format!(
-                        "once you know its node is powered off (not paused or cut off), \
-                         `relish volumes failover {} -n {} --yes` starts it on its standby's \
-                         copy",
-                        app.app, app.namespace
-                    ),
-                },
+                app.force_stopped_on
+                    .first()
+                    .and_then(|node| uncordon_first(app, node))
+                    .map(|uncordon| format!("{uncordon}; if its node doesn't come back, "))
+                    .unwrap_or_default()
+                    + &match &standby.no_failover {
+                        Some(_) => "a failover by hand is refused too until that's put right; if \
+                                    the app's node comes back, the app starts there with its data"
+                            .to_string(),
+                        None => format!(
+                            "once you know its node is powered off (not paused or cut off), \
+                             `relish volumes failover {} -n {} --yes` starts it on its standby's \
+                             copy",
+                            app.app, app.namespace
+                        ),
+                    },
             ));
         }
         if let Some(moved) = &standby.new_volume {
@@ -11736,7 +11803,7 @@ pub(super) mod tests {
             (
                 HomeProblemCode::NotReady,
                 "volume-home-not-ready",
-                true,
+                false,
                 "`relish nodes`",
             ),
             (
@@ -11783,6 +11850,41 @@ pub(super) mod tests {
         }
     }
 
+    /// Three waits normally end within seconds, and are warnings until
+    /// they've lasted a minute. A wait for somebody is critical at once, and
+    /// how long it has lasted changes nothing.
+    #[test]
+    fn a_wait_that_should_end_by_itself_is_critical_once_it_hasnt() {
+        let is_critical = |code: HomeProblemCode, for_secs| {
+            let mut inputs = waiting_for_node_3(code.clone());
+            let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+            db.volume_home_problem = VolumeHomeProblem::Problem(HomeProblem {
+                for_secs,
+                ..HomeProblem::new(0, "node-3", code)
+            });
+            inputs.applications.replicas = available(vec![db]);
+            finding_about_db(&diagnose(&inputs)).0
+        };
+        for code in [
+            HomeProblemCode::LabelsUnheard,
+            HomeProblemCode::Unreported,
+            HomeProblemCode::NotReady,
+        ] {
+            let seen = [0, 59, 60, 3600].map(|secs| is_critical(code.clone(), secs));
+            assert_eq!(seen, [false, false, true, true], "{code:?}");
+        }
+        for code in [
+            HomeProblemCode::Away,
+            HomeProblemCode::LabelsDiffer,
+            HomeProblemCode::Cordoned,
+            HomeProblemCode::NoRoom,
+            HomeProblemCode::Other("disk_failing".to_string()),
+        ] {
+            let seen = [0, 3600].map(|secs| is_critical(code.clone(), secs));
+            assert_eq!(seen, [true, true], "{code:?}");
+        }
+    }
+
     /// #3485: when the leader can't say whether the app waits for its
     /// volume's node, that's a check `wtf` couldn't make: not a healthy app,
     /// and not replicas the scheduler will replace.
@@ -11825,24 +11927,33 @@ pub(super) mod tests {
         assert!(report.ok.iter().any(|ok| ok.id == "replicas"));
     }
 
-    /// `relish uncordon` ends an operator's cordon and an operator's drain.
-    /// The other three end with what set them, so the advice names that.
+    /// The finding about `db`, which waits for node-3, cordoned for `reasons`,
+    /// with `drain` under way.
+    fn waiting_for_a_cordon(
+        reasons: &[CordonReason],
+        drain: Option<DrainStatus>,
+    ) -> (bool, String) {
+        let mut inputs = waiting_for_node_3(HomeProblemCode::Cordoned);
+        inputs.cluster.cordons = available(vec![CordonObservation {
+            node_id: "node-3".to_string(),
+            cordoned_by: reasons
+                .iter()
+                .map(|reason| mark(*reason, "alice"))
+                .collect(),
+            drain,
+        }]);
+        let (critical, finding) = finding_about_db(&diagnose(&inputs));
+        (critical, finding.suggestion)
+    }
+
+    /// `relish uncordon` ends an operator's cordon and an operator's drain,
+    /// so somebody has to run it: critical, also beside another holder. The
+    /// other three end with what set them: a warning that names it.
     #[test]
-    fn a_wait_for_a_cordoned_node_names_what_ends_its_cordon() {
-        let advice = |reasons: &[CordonReason]| {
-            let mut inputs = waiting_for_node_3(HomeProblemCode::Cordoned);
-            inputs.cluster.cordons = available(vec![CordonObservation {
-                node_id: "node-3".to_string(),
-                cordoned_by: reasons
-                    .iter()
-                    .map(|reason| mark(*reason, "alice"))
-                    .collect(),
-                drain: None,
-            }]);
-            finding_about_db(&diagnose(&inputs)).1.suggestion
-        };
+    fn a_wait_for_a_cordoned_node_is_critical_only_when_an_operator_holds_it() {
         for reason in [CordonReason::Operator, CordonReason::Drain] {
-            let advice = advice(&[reason]);
+            let (critical, advice) = waiting_for_a_cordon(&[reason], None);
+            assert!(critical, "{reason:?}");
             assert!(advice.starts_with("`relish uncordon node-3`;"), "{advice}");
         }
         for (reason, command) in [
@@ -11850,12 +11961,116 @@ pub(super) mod tests {
             (CordonReason::OsRollout, "`relish os status`"),
             (CordonReason::Fault, "`relish fault list`"),
         ] {
-            let alone = advice(&[reason]);
+            let (critical, alone) = waiting_for_a_cordon(&[reason], None);
+            assert!(!critical, "{reason:?}");
             assert!(alone.contains("doesn't end this cordon"), "{alone}");
             assert!(alone.contains(command), "{alone}");
-            let both = advice(&[CordonReason::Operator, reason]);
-            assert!(both.starts_with("`relish uncordon node-3`"), "{both}");
-            assert!(both.contains(command), "{both}");
+            for operators in [CordonReason::Operator, CordonReason::Drain] {
+                let (critical, both) = waiting_for_a_cordon(&[reason, operators], None);
+                assert!(critical, "{reason:?} and {operators:?}");
+                assert!(both.starts_with("`relish uncordon node-3`"), "{both}");
+                assert!(both.contains(command), "{both}");
+            }
+        }
+
+        // An OS rollout's own drain is the rollout's, not an operator's.
+        let marks = [CordonReason::Drain, CordonReason::OsRollout];
+        let mut rollouts = drain(DrainPhase::Draining);
+        rollouts.owner = crate::cluster::drain::DrainOwner::OsRollout {
+            rollout_id: "os-3".to_string(),
+        };
+        let (critical, advice) = waiting_for_a_cordon(&marks, Some(rollouts));
+        assert!(!critical, "{advice}");
+        let all = [
+            CordonReason::Upgrade,
+            CordonReason::OsRollout,
+            CordonReason::Fault,
+        ];
+        assert!(!waiting_for_a_cordon(&all, None).0);
+    }
+
+    /// Nobody can say who holds the cordon: it's not assumed to end.
+    #[test]
+    fn a_wait_for_a_cordon_nobody_can_explain_is_critical() {
+        let mut inputs = waiting_for_node_3(HomeProblemCode::Cordoned);
+        inputs.cluster.cordons = Evidence::Unavailable {
+            reason: "the leader didn't answer".to_string(),
+        };
+        assert!(finding_about_db(&diagnose(&inputs)).0);
+    }
+
+    /// Review of #3485: whichever finding names the node, an app a forced
+    /// drain stopped there is uncordoned first. A failover, and retiring the
+    /// node, give something up.
+    #[test]
+    fn every_finding_about_a_dead_node_uncordons_before_it_fails_over() {
+        const UNCORDON: &str = "`relish uncordon node-3`";
+        let report = |standby, unseen: bool, forced: bool| {
+            let mut inputs = a_dead_home(standby);
+            let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+            if forced {
+                db.force_stopped_on = vec!["node-3".to_string()];
+            }
+            if unseen {
+                db.volume_home_problem = VolumeHomeProblem::None;
+            }
+            inputs.applications.replicas = available(vec![db]);
+            diagnose(&inputs)
+        };
+        let mut copy = standby(crate::standby::StandbyState::Stale, Some(158));
+        copy.withheld = Some("the copy is too old".to_string());
+        for (unseen, ids) in [
+            (
+                false,
+                [
+                    "node-dead",
+                    "volume-home-away",
+                    "rollout-waiting",
+                    "failover-withheld",
+                ],
+            ),
+            (
+                true,
+                [
+                    "node-dead",
+                    "replicas-unknown",
+                    "rollout-waiting",
+                    "failover-withheld",
+                ],
+            ),
+        ] {
+            let forced = report(Some(copy.clone()), unseen, true);
+            let advice = suggestions(&forced);
+            for id in ids {
+                let text = advice[id];
+                let uncordon = text
+                    .find(UNCORDON)
+                    .unwrap_or_else(|| panic!("{id}: {text}"));
+                let failover = text
+                    .find(FAILOVER)
+                    .unwrap_or_else(|| panic!("{id}: {text}"));
+                assert!(uncordon < failover, "{id}: {text}");
+            }
+            // No other finding offers the failover either.
+            for (id, text) in &advice {
+                assert!(!text.contains(FAILOVER) || ids.contains(id), "{id}: {text}");
+            }
+            let plain = report(Some(copy.clone()), unseen, false);
+            assert!(
+                suggestions(&plain)
+                    .values()
+                    .all(|text| !text.contains("uncordon"))
+            );
+        }
+
+        // With no standby, it still comes before retiring the node.
+        let alone = report(None, false, true);
+        for id in ["node-dead", "volume-home-away", "rollout-waiting"] {
+            let text = suggestions(&alone)[id];
+            let uncordon = text
+                .find(UNCORDON)
+                .unwrap_or_else(|| panic!("{id}: {text}"));
+            assert!(uncordon < text.find(RETIRE).unwrap(), "{id}: {text}");
         }
     }
 

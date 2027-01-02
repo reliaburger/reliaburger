@@ -778,8 +778,9 @@ Right after a new leader is elected, it hasn't looked yet. An app that isn't
 fully running then `may wait for the node that holds its volume: the leader
 can't say yet`. That isn't an all-clear: ask again in a few seconds.
 
-`relish wtf` has [a finding for each reason](07_diagnostics.md), all critical
-except the two that usually end by themselves.
+`relish wtf` has [a finding for each reason](07_diagnostics.md), critical unless
+the wait normally ends by itself. The three that end within seconds say how
+long it has been, `(for at least 1m 15s)`, and turn critical after a minute.
 
 ### Getting back a volume left on another node
 

@@ -843,9 +843,9 @@ means, the numbers that decide it and the line of code that does (see
 | `volume-home-away` | critical | An app waits for the node holding its volume, which is out of the cluster. If a forced drain stopped the app there, `relish uncordon` comes first, because the drain still holds it. With a usable standby copy, the suggestion is `relish volumes failover`, or to wait for the leader to fail the app over by itself; writing the node off starts the app empty |
 | `volume-home-unheard` | warning, critical after a minute | An app that requires a label waits because the node holding its volume is back, but hasn't said yet which labels it has |
 | `volume-home-mislabelled` | critical | A replica with no placement waits because the node holding its volume doesn't have a label the app requires. Change `placement.required` to match the node, or put the label back; the app starts there with its data, and you can move it from there |
-| `volume-home-unreported` | warning | An app waits because the node holding its volume hasn't reported fresh state. Every node reports again within seconds of a restart or a new leader |
-| `volume-home-not-ready` | critical | An app waits because the node holding its volume isn't ready, or can't run the app as its spec asks |
-| `volume-home-cordoned` | critical | An app waits because the node holding its volume is cordoned. The suggestion is `relish uncordon`, or what else ends the cordon: a bun upgrade, an OS rollout or a fault |
+| `volume-home-unreported` | warning, critical after a minute | An app waits because the node holding its volume hasn't reported fresh state. Every node reports again within seconds of a restart or a new leader |
+| `volume-home-not-ready` | warning, critical after a minute | An app waits because the node holding its volume isn't ready, or can't run the app as its spec asks |
+| `volume-home-cordoned` | critical, a warning when only a bun upgrade, an OS rollout or a fault holds the cordon | An app waits because the node holding its volume is cordoned. The suggestion is `relish uncordon` for an operator's cordon or drain. The others end their own cordon, and the suggestion names the command that follows them |
 | `volume-home-full` | critical | An app waits because the node holding its volume doesn't have room for it. Move another app off the node, or ask for less |
 | `volume-home-problem` | critical | An app waits for the node holding its volume for a reason this `relish` is too old to know. The title has the leader's words; upgrade `relish` |
 | `placement-label-mismatch` | warning | An app with a managed volume runs on a node that doesn't have a label it requires. It stays with its data until you `relish move` it to a node that matches, or change the requirement |
@@ -862,6 +862,14 @@ means, the numbers that decide it and the line of code that does (see
 | `alerts-firing` | warning | An alert is firing |
 | `cpu-throttling` | warning | An app ran out of CPU quota in 25% of its periods over the last 5 minutes, held for 15, without a CPU autoscaler that has room |
 | `latency-knee` | warning | An app's p99 at its busiest request rates (3 or more whole minutes) is at least 3 times the quieter half of its minutes', twice what the extra load explains and at least 100 ms, over the last 20 minutes |
+
+A wait for a volume's node is critical unless it normally ends by itself. "After
+a minute" is how long the current leader has seen the same problem, so a new
+leader starts the minute again.
+
+When a forced drain stopped an app on a node that's gone, every finding that
+names the node puts `relish uncordon` first, before a failover to a standby:
+the drain holds the app stopped even when the node is back.
 
 An app that's short of replicas while the leader can't say whether it waits for
 its volume's node is an `UNKNOWN` row from `volume_homes`, not a finding. That's

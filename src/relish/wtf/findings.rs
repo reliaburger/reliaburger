@@ -35,10 +35,12 @@ pub const DISK_CRITICAL_PERCENT: u64 = 95;
 /// `acme-expiring`: critical with this little left before an ACME
 /// certificate expires.
 pub const ACME_CRITICAL_SECONDS: u64 = 7 * 24 * 60 * 60;
-/// `volume-home-unheard`: critical once a home's labels have been missing for
-/// this long (#3454). A node says what labels it has on its own first
-/// datagram, within seconds of the first news of it.
-pub const UNHEARD_LABELS_SECONDS: u64 = 60;
+/// `volume-home-unheard`, `volume-home-unreported` and
+/// `volume-home-not-ready`: critical once the leader has seen the same problem
+/// for this long (#3454, #3485). A node that starts says what labels it has,
+/// reports and is ready within seconds, and a new leader hears from every node
+/// as fast.
+pub const VOLUME_HOME_WAIT_SECONDS: u64 = 60;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
 /// `cpu-throttling`: how far back the stored throttling counters are read:
@@ -739,10 +741,10 @@ pub const FINDINGS: &[FindingKind] = &[
         severities: &[Severity::Warning, Severity::Critical],
         meaning: "a managed-volume app waits because the node holding its volume is back, but hasn't said yet whether it has the labels the app requires",
         thresholds: &[Threshold {
-            constant: "UNHEARD_LABELS_SECONDS",
-            value: UNHEARD_LABELS_SECONDS,
+            constant: "VOLUME_HOME_WAIT_SECONDS",
+            value: VOLUME_HOME_WAIT_SECONDS,
             unit: Unit::Seconds,
-            meaning: "how long the labels may be missing before it's critical",
+            meaning: "how long the leader may see the same problem before it's critical",
         }],
     },
     FindingKind {
@@ -753,20 +755,30 @@ pub const FINDINGS: &[FindingKind] = &[
     },
     FindingKind {
         id: "volume-home-unreported",
-        severities: WARNING,
+        severities: &[Severity::Warning, Severity::Critical],
         meaning: "a managed-volume app waits because the node holding its volume hasn't reported fresh state to the leader, as happens for a few seconds after a restart or a new leader",
-        thresholds: &[],
+        thresholds: &[Threshold {
+            constant: "VOLUME_HOME_WAIT_SECONDS",
+            value: VOLUME_HOME_WAIT_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "how long the leader may see the same problem before it's critical",
+        }],
     },
     FindingKind {
         id: "volume-home-not-ready",
-        severities: CRITICAL,
+        severities: &[Severity::Warning, Severity::Critical],
         meaning: "a managed-volume app waits because the node holding its volume isn't ready, or can't run the app as its spec asks",
-        thresholds: &[],
+        thresholds: &[Threshold {
+            constant: "VOLUME_HOME_WAIT_SECONDS",
+            value: VOLUME_HOME_WAIT_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "how long the leader may see the same problem before it's critical",
+        }],
     },
     FindingKind {
         id: "volume-home-cordoned",
-        severities: CRITICAL,
-        meaning: "a managed-volume app waits because the node holding its volume is cordoned",
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "a managed-volume app waits because the node holding its volume is cordoned: critical when an operator's cordon or drain holds it, a warning when only a bun upgrade, an OS rollout or a fault does, which end their own",
         thresholds: &[],
     },
     FindingKind {
