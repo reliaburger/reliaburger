@@ -1033,6 +1033,19 @@ pub struct BunAgent<G: Grill> {
     /// and the retirement's next ask mustn't release it again (#1620).
     released_network_references:
         std::collections::HashMap<InstanceId, crate::grill::runc_intent::NetworkReference>,
+    /// Since when each starting instance has waited for a network slot
+    /// whose earlier owner is released but not yet forgotten by the
+    /// discovery journal, and for which reference: another generation, or
+    /// another slot, begins a wait of its own (#3528).
+    slot_release_waits: std::collections::HashMap<
+        InstanceId,
+        (
+            crate::grill::runc_intent::NetworkReference,
+            tokio::time::Instant,
+        ),
+    >,
+    /// How long such a start waits before it is refused.
+    slot_release_patience: std::time::Duration,
     /// The generation each local instance's launch ran, for the discovery
     /// journal, as whoever started it read it from the runtime (#419).
     /// Launches that hold their address have none.
@@ -1373,6 +1386,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             startup_cleanup_pending: false,
             network_references: std::collections::HashMap::new(),
             released_network_references: std::collections::HashMap::new(),
+            slot_release_waits: std::collections::HashMap::new(),
+            slot_release_patience: discovery_ownership::SLOT_RELEASE_PATIENCE,
             launch_executions: std::collections::HashMap::new(),
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
@@ -1560,6 +1575,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             startup_cleanup_pending: false,
             network_references: std::collections::HashMap::new(),
             released_network_references: std::collections::HashMap::new(),
+            slot_release_waits: std::collections::HashMap::new(),
+            slot_release_patience: discovery_ownership::SLOT_RELEASE_PATIENCE,
             launch_executions: std::collections::HashMap::new(),
             reported_executions: std::collections::HashMap::new(),
             netns_paths: std::collections::HashMap::new(),
