@@ -16,7 +16,7 @@ use super::service_id::ServiceId;
 #[cfg(test)]
 use super::types::MAX_BACKENDS;
 use super::types::{BackendInstance, OnionError, ServiceEntry};
-use super::vip::{VirtualIP, name_to_id};
+use super::vip::VirtualIP;
 
 /// The service map: qualified service identities to their service entries.
 ///
@@ -61,8 +61,6 @@ impl ServiceMap {
             };
             if !crate::config::valid_workload_label(&entry.namespace)
                 || !crate::config::valid_workload_label(&entry.app_name)
-                || entry.namespace_id != name_to_id(&entry.namespace)
-                || entry.app_id != u32::from(entry.vip.0)
                 || !(0x7f80_0001..=0x7f80_fffe).contains(&u32::from(entry.vip.0))
                 || entry.port == 0
             {
@@ -109,8 +107,6 @@ impl ServiceMap {
         let entry = ServiceEntry {
             app_name: id.name.clone(),
             namespace: id.namespace.clone(),
-            namespace_id: name_to_id(&id.namespace),
-            app_id: u32::from(vip.0),
             vip,
             port,
             backends: Vec::new(),
@@ -335,8 +331,6 @@ impl ServiceMap {
                     let entry = ServiceEntry {
                         app_name: id.name.clone(),
                         namespace: id.namespace.clone(),
-                        namespace_id: name_to_id(&id.namespace),
-                        app_id: u32::from(service.vip.0),
                         vip: service.vip,
                         port: service.port,
                         backends: service
@@ -529,7 +523,6 @@ mod tests {
         let mut second = map.resolve(&second).unwrap().clone();
         assert!(ServiceMap::from_snapshot(&[first.clone(), first.clone()]).is_err());
         second.vip = first.vip;
-        second.app_id = first.app_id;
         assert!(ServiceMap::from_snapshot(&[first, second]).is_err());
     }
 
@@ -544,19 +537,14 @@ mod tests {
         let invalid: &[fn(&mut ServiceEntry)] = &[
             |entry| entry.namespace = "invalid__namespace".into(),
             |entry| entry.app_name = String::new(),
-            |entry| entry.namespace_id ^= 1,
-            |entry| entry.app_id ^= 1,
             |entry| {
                 entry.vip = VirtualIP(Ipv4Addr::new(192, 0, 2, 1));
-                entry.app_id = u32::from(entry.vip.0);
             },
             |entry| {
                 entry.vip = VirtualIP(Ipv4Addr::new(127, 128, 0, 0));
-                entry.app_id = u32::from(entry.vip.0);
             },
             |entry| {
                 entry.vip = VirtualIP(Ipv4Addr::new(127, 128, 255, 255));
-                entry.app_id = u32::from(entry.vip.0);
             },
             |entry| entry.port = 0,
             |entry| entry.backends.push(entry.backends[0].clone()),
@@ -867,17 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn namespace_id_deterministic() {
-        let mut map = ServiceMap::new();
-        map.register(&sid("default", "redis"), 6379, None).unwrap();
-        map.register(&sid("default", "web"), 8080, None).unwrap();
-
-        let redis = map.resolve(&sid("default", "redis")).unwrap();
-        let web = map.resolve(&sid("default", "web")).unwrap();
-        assert_eq!(redis.namespace_id, web.namespace_id);
-    }
-
-    #[test]
     fn same_named_destinations_have_distinct_firewall_identities() {
         let mut map = ServiceMap::new();
         map.register(&sid("permitted", "database"), 5432, None)
@@ -885,8 +862,12 @@ mod tests {
         map.register(&sid("private", "database"), 5432, None)
             .unwrap();
         assert_ne!(
-            map.resolve(&sid("permitted", "database")).unwrap().app_id,
-            map.resolve(&sid("private", "database")).unwrap().app_id,
+            map.resolve(&sid("permitted", "database"))
+                .unwrap()
+                .app_identity(),
+            map.resolve(&sid("private", "database"))
+                .unwrap()
+                .app_identity(),
         );
     }
 
@@ -898,7 +879,7 @@ mod tests {
         map.allocated_vips.insert(natural);
         let assigned = map.register(&id, 6379, None).unwrap();
         assert_ne!(assigned, natural);
-        assert_eq!(map.resolve(&id).unwrap().app_id, u32::from(assigned.0));
+        assert_eq!(map.resolve(&id).unwrap().vip, assigned);
     }
 
     #[test]
@@ -918,16 +899,7 @@ mod tests {
             },
         );
         let merged = ServiceMap::new().with_cluster_catalog(&catalog);
-        assert_eq!(merged.resolve(&id).unwrap().app_id, u32::from(assigned.0));
-    }
-
-    #[test]
-    fn app_id_deterministic() {
-        let mut map = ServiceMap::new();
-        map.register(&sid("default", "redis"), 6379, None).unwrap();
-
-        let entry = map.resolve(&sid("default", "redis")).unwrap();
-        assert_eq!(entry.app_id, u32::from(entry.vip.0));
+        assert_eq!(merged.resolve(&id).unwrap().vip, assigned);
     }
 
     #[test]

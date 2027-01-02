@@ -12,6 +12,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::vip::VirtualIP;
+
 /// How many bytes of the hash an identity keeps.
 ///
 /// Matching a given name takes about 2^128 tries, and finding any two names
@@ -35,6 +37,7 @@ enum Kind {
     Namespace = 1,
     Source = 2,
     Destination = 3,
+    Service = 4,
 }
 
 impl KernelIdentity {
@@ -48,9 +51,26 @@ impl KernelIdentity {
         Self::of(Kind::Source, &[namespace, name])
     }
 
-    /// A workload that grants lead to.
+    /// A workload without a service of its own, such as a job, that grants lead
+    /// to.
     pub fn of_destination(namespace: &str, name: &str) -> Self {
         Self::of(Kind::Destination, &[namespace, name])
+    }
+
+    /// A service that grants lead to, by its virtual address. Going by address
+    /// keeps an app apart from a job with the same name.
+    pub fn of_service(vip: VirtualIP) -> Self {
+        Self::of(Kind::Service, &[&vip.0.to_string()])
+    }
+
+    /// As the kernel's two words.
+    pub fn words(self) -> [u64; 2] {
+        let word = |at: usize| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&self.0[at..at + 8]);
+            u64::from_ne_bytes(bytes)
+        };
+        [word(0), word(8)]
     }
 
     /// Each part goes in with its length first, so `a/b` and `c` are never
@@ -122,6 +142,10 @@ mod tests {
                 KernelIdentity::of_destination("reports", "nightly"),
                 "1caf4c92060240afad82f7d71b537af6",
             ),
+            (
+                KernelIdentity::of_service(VirtualIP([127, 128, 0, 3].into())),
+                "4c203eba19de786710ed42a92190a657",
+            ),
         ] {
             assert_eq!(identity.to_string(), expected);
         }
@@ -148,6 +172,8 @@ mod tests {
             KernelIdentity::of_source("a", "bc"),
             KernelIdentity::of_destination("a", "bc"),
             KernelIdentity::of_namespace("abc"),
+            KernelIdentity::of_namespace("127.128.0.3"),
+            KernelIdentity::of_service(VirtualIP([127, 128, 0, 3].into())),
         ];
         let distinct: std::collections::BTreeSet<_> = all.iter().collect();
         assert_eq!(distinct.len(), all.len());

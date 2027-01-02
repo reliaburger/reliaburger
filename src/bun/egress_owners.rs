@@ -7,12 +7,14 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::grill::{InstanceId, oci::OciSpec, records::RuntimeKind};
+use crate::onion::identity::KernelIdentity;
 use crate::sesame::egress::EgressDestination;
 
 const CHECKPOINT_FILE: &str = "egress-owners.checkpoint";
 const MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
-/// The checkpoint's format. 3 records each owner's sidecar cgroups (#2693).
-const SCHEMA: u32 = 3;
+/// The checkpoint's format. 3 records each owner's sidecar cgroups (#2693), and
+/// 4 its namespace as a [`KernelIdentity`] instead of a 32-bit number.
+const SCHEMA: u32 = 4;
 
 /// Kernel identity, independent of the Bun process or any workload PID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +38,7 @@ pub(super) struct EgressBinding {
     /// Original kernel cgroup identity, retained even after runtime deletion.
     pub cgroup_id: u64,
     /// Original namespace identity, including workloads without an egress policy.
-    pub source_namespace: Option<u32>,
+    pub source_namespace: Option<KernelIdentity>,
     /// The cgroups of the instance's sidecars that its namespace identity
     /// (and its `allow_from` grants) may be written for (#2693), and its
     /// egress allowlist too (#1315). Each runs in a cgroup of its own
@@ -293,7 +295,7 @@ pub(super) fn plan_sidecar_record(
 pub(super) enum SidecarBinding {
     /// Bind its cgroup to this namespace identity, and to the owner's
     /// allowlist if it has one.
-    Bind { source_namespace: u32 },
+    Bind { source_namespace: KernelIdentity },
     /// The kernel holds no policy for its instance: nothing to bind.
     Nothing,
     /// Its instance has an allowlist nothing can hold it to here.
@@ -462,7 +464,7 @@ mod tests {
         let mut expected = owners();
         let owner = expected.values_mut().next().unwrap();
         owner.allow.clear();
-        owner.source_namespace = Some(crate::onion::vip::name_to_id("default"));
+        owner.source_namespace = Some(KernelIdentity::of_namespace("default"));
         persist(root.path(), expected.clone()).unwrap();
         assert_eq!(load(root.path()).unwrap(), expected);
         expected.values_mut().next().unwrap().phase = PolicyPhase::Retired;
@@ -527,7 +529,7 @@ mod tests {
         let owner = owners.values_mut().next().unwrap();
         owner.cgroup_id = 10625;
         owner.allow.clear();
-        owner.source_namespace = Some(crate::onion::vip::name_to_id("default"));
+        owner.source_namespace = Some(KernelIdentity::of_namespace("default"));
         owner.sidecar_cgroups = sidecars.iter().copied().collect();
         owners
     }
@@ -607,7 +609,7 @@ mod tests {
     /// or its owner, never one it can't enforce, refuses it.
     #[test]
     fn a_sidecar_binds_only_where_its_instances_policy_can_hold_it() {
-        let namespace = crate::onion::vip::name_to_id("default");
+        let namespace = KernelIdentity::of_namespace("default");
         let owners = kitchen_owner(&[]);
         let owner = owners.values().next().unwrap();
         assert_eq!(

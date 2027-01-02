@@ -360,8 +360,6 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         entries.push(crate::onion::types::ServiceEntry {
             namespace: id.namespace.clone(),
             app_name: id.name.clone(),
-            namespace_id: crate::onion::vip::name_to_id(&id.namespace),
-            app_id: u32::from(allocation.vip.0),
             vip: allocation.vip,
             port,
             backends: vec![],

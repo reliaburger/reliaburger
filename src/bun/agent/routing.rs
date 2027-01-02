@@ -212,7 +212,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             return Ok(());
         };
         let id = crate::onion::service_id::ServiceId::new(&entry.namespace, &entry.app_name);
-        let (vip, port, destination) = (entry.vip, entry.port, entry.app_id);
+        let (vip, port, destination) = (entry.vip, entry.port, entry.app_identity());
         let bpf = crate::onion::ebpf::maps::BpfServiceMap::new();
         let mut ebpf = self.lock_kernel(&handle).await;
         bpf.remove_backends_bpf(&mut ebpf, vip, port)
@@ -227,7 +227,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         drop(ebpf);
         self.firewall_writes
             .firewall
-            .forget_where(|key| key.dst_app_id == destination);
+            .forget_where(|key| key.dst == destination);
         deleted.map_err(|error| BunError::DestinationRetirement {
             service: id.clone(),
             reason: error.to_string(),
@@ -429,7 +429,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 crate::sesame::firewall::IsolatedDestination {
                     namespace,
                     name,
-                    app_id: crate::sesame::firewall::workload_app_id(namespace, name),
+                    identity: crate::onion::identity::KernelIdentity::of_destination(
+                        namespace, name,
+                    ),
                     allow_from: Some(allow_from),
                 }
             }))
@@ -622,7 +624,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .filter(|instance| !matches!(instance.state, ContainerState::Stopped))
             .filter_map(|instance| {
                 let address = instance.container_ip?;
-                let app_id = services
+                let identity = services
                     .iter()
                     .find(|service| {
                         service.namespace == instance.namespace
@@ -630,18 +632,18 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     })
                     .map_or_else(
                         || {
-                            crate::sesame::firewall::workload_app_id(
+                            crate::onion::identity::KernelIdentity::of_destination(
                                 &instance.namespace,
                                 &instance.app_name,
                             )
                         },
-                        |service| service.app_id,
+                        crate::onion::types::ServiceEntry::app_identity,
                     );
                 Some(crate::sesame::firewall::LocalWorkload {
                     address,
                     namespace: instance.namespace.clone(),
                     name: instance.app_name.clone(),
-                    app_id,
+                    identity,
                 })
             })
             .collect()

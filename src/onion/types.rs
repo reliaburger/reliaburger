@@ -8,6 +8,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
+use super::identity::KernelIdentity;
 use super::vip::VirtualIP;
 
 /// Maximum number of backends per service in the BPF map.
@@ -65,24 +66,48 @@ pub struct BackendValue {
     pub count: u32,
     /// Round-robin counter (atomically incremented by the eBPF program).
     pub rr_index: u32,
-    /// App identifier for firewall lookups.
-    pub app_id: u32,
-    /// Namespace identifier for isolation checks.
-    pub namespace_id: u32,
+    /// The service, as grants name it.
+    pub app: KernelIdentity,
+    /// The namespace that owns it.
+    pub namespace: KernelIdentity,
     /// Backend array. Only the first `count` entries are valid.
     pub backends: [BackendEndpoint; MAX_BACKENDS],
 }
 
-/// Key for the `firewall_map` BPF hash map.
+/// Key for the `firewall_map` BPF hash map: a source and where it may go.
+///
+/// The source is one cgroup, or everything bound to one name in
+/// `cgroup_source_map`. Cgroup ids start at 1, so a key with cgroup 0 is
+/// always of the second sort.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FirewallKey {
-    /// cgroup ID of the calling process.
+    /// cgroup ID of the calling process, or 0 when `src` names the source.
     pub src_cgroup_id: u64,
-    /// App identifier of the destination service.
-    pub dst_app_id: u32,
-    /// Alignment padding.
-    pub _pad: u32,
+    /// The source's name; all zeroes, and never looked at, when it's one cgroup.
+    pub src: [u64; 2],
+    /// The destination.
+    pub dst: KernelIdentity,
+}
+
+impl FirewallKey {
+    /// Everything that runs in one cgroup, on its way to `dst`.
+    pub fn from_cgroup(src_cgroup_id: u64, dst: KernelIdentity) -> Self {
+        Self {
+            src_cgroup_id,
+            src: [0; 2],
+            dst,
+        }
+    }
+
+    /// Every cgroup bound to the name `src`, on its way to `dst`.
+    pub fn from_source(src: KernelIdentity, dst: KernelIdentity) -> Self {
+        Self {
+            src_cgroup_id: 0,
+            src: src.words(),
+            dst,
+        }
+    }
 }
 
 /// Value for the `firewall_map` BPF hash map.
@@ -95,11 +120,6 @@ pub struct FirewallValue {
 
 /// The `destination_map` port meaning "every port of this address".
 pub const DESTINATION_ANY_PORT: u16 = 0;
-
-/// The `destination_map` namespace of an address two owners claim at once.
-/// No source namespace ever equals it, so the connect hooks refuse every
-/// namespaced caller rather than guess which owner is current.
-pub const NAMESPACE_CONTESTED: u32 = u32::MAX;
 
 /// Key for the `destination_map` BPF hash map: a real IPv4 destination.
 #[repr(C)]
@@ -133,11 +153,35 @@ impl DestinationKey {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DestinationValue {
-    /// Destination identity `firewall_map` grants name (the service's
-    /// `app_id`, or a job's).
-    pub app_id: u32,
-    /// Owning namespace, or [`NAMESPACE_CONTESTED`].
-    pub namespace_id: u32,
+    /// The destination `firewall_map` grants name: a service's, or a job's.
+    pub app: KernelIdentity,
+    /// Owning namespace.
+    pub namespace: KernelIdentity,
+    /// 1 when two owners claim the address at once. The connect hooks then
+    /// refuse every namespaced caller, rather than guess which is current.
+    pub contested: u32,
+    /// Alignment padding.
+    pub _pad: u32,
+}
+
+impl DestinationValue {
+    /// An address with one owner.
+    pub fn owned(app: KernelIdentity, namespace: KernelIdentity) -> Self {
+        Self {
+            app,
+            namespace,
+            contested: 0,
+            _pad: 0,
+        }
+    }
+
+    /// The same address, once somebody else claims it too.
+    pub fn contested(self) -> Self {
+        Self {
+            contested: 1,
+            ..self
+        }
+    }
 }
 
 /// Key of the single `view_lease_map` entry.
@@ -199,6 +243,8 @@ unsafe impl aya::Pod for ViewLeaseValue {}
 unsafe impl aya::Pod for DestinationKey {}
 #[cfg(all(feature = "ebpf", target_os = "linux"))]
 unsafe impl aya::Pod for DestinationValue {}
+#[cfg(all(feature = "ebpf", target_os = "linux"))]
+unsafe impl aya::Pod for KernelIdentity {}
 
 // ---------------------------------------------------------------------------
 // Rust-side service state (userspace, not sent to BPF directly)
@@ -249,10 +295,6 @@ pub struct ServiceEntry {
     pub app_name: String,
     /// Namespace (e.g. "default").
     pub namespace: String,
-    /// Deterministic namespace identifier (hash of namespace name).
-    pub namespace_id: u32,
-    /// Firewall destination identity: the allocated VIP as a host-order u32.
-    pub app_id: u32,
     /// Virtual IP for this service.
     pub vip: VirtualIP,
     /// Declared container port (e.g. 6379).
@@ -262,6 +304,18 @@ pub struct ServiceEntry {
     /// Firewall allow_from rules. `None` means namespace-default
     /// isolation (same namespace only).
     pub firewall_allow_from: Option<Vec<String>>,
+}
+
+impl ServiceEntry {
+    /// The service, as the kernel's maps name it.
+    pub fn app_identity(&self) -> KernelIdentity {
+        KernelIdentity::of_service(self.vip)
+    }
+
+    /// Its namespace, as the kernel's maps name it.
+    pub fn namespace_identity(&self) -> KernelIdentity {
+        KernelIdentity::of_namespace(&self.namespace)
+    }
 }
 
 /// A single backend instance of a service.
@@ -356,14 +410,14 @@ mod tests {
 
     #[test]
     fn backend_value_size() {
-        // 4 (count) + 4 (rr_index) + 4 (app_id) + 4 (namespace_id)
-        // + 32 * 8 (backends) = 272
-        assert_eq!(std::mem::size_of::<BackendValue>(), 272);
+        // 4 (count) + 4 (rr_index) + 16 (app) + 16 (namespace)
+        // + 32 * 8 (backends) = 296
+        assert_eq!(std::mem::size_of::<BackendValue>(), 296);
     }
 
     #[test]
     fn firewall_key_size() {
-        assert_eq!(std::mem::size_of::<FirewallKey>(), 16);
+        assert_eq!(std::mem::size_of::<FirewallKey>(), 40);
     }
 
     #[test]
@@ -374,7 +428,7 @@ mod tests {
     #[test]
     fn destination_key_and_value_match_the_kernel_layout() {
         assert_eq!(std::mem::size_of::<DestinationKey>(), 8);
-        assert_eq!(std::mem::size_of::<DestinationValue>(), 8);
+        assert_eq!(std::mem::size_of::<DestinationValue>(), 40);
         let key = DestinationKey::new(Ipv4Addr::new(10, 0, 2, 2), 8080);
         assert_eq!(key.ip, u32::from(Ipv4Addr::new(10, 0, 2, 2)).to_be());
         assert_eq!(key.port, 8080u16.to_be());
@@ -386,8 +440,6 @@ mod tests {
         let entry = ServiceEntry {
             app_name: "redis".to_string(),
             namespace: "default".to_string(),
-            namespace_id: 1,
-            app_id: 42,
             vip: VirtualIP(Ipv4Addr::new(127, 128, 0, 3)),
             port: 6379,
             backends: vec![

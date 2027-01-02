@@ -90,17 +90,6 @@ impl<'de> Deserialize<'de> for VirtualIP {
     }
 }
 
-/// Compute a deterministic u32 identifier from a name.
-///
-/// Used for namespace identifiers in BPF maps. Destination identities use
-/// allocated VIPs, whose collisions have already been resolved.
-/// Same hash function as VIP allocation but with different seeds.
-pub fn name_to_id(name: &str) -> u32 {
-    let mut hasher = SipHasher24::new_with_keys(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210);
-    name.hash(&mut hasher);
-    hasher.finish() as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,19 +192,5 @@ mod tests {
         assert_eq!(json, "\"127.128.0.42\"");
         let back: VirtualIP = serde_json::from_str(&json).unwrap();
         assert_eq!(vip, back);
-    }
-
-    #[test]
-    fn name_to_id_deterministic() {
-        let a = name_to_id("default");
-        let b = name_to_id("default");
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn name_to_id_different_names() {
-        let a = name_to_id("default");
-        let b = name_to_id("production");
-        assert_ne!(a, b);
     }
 }

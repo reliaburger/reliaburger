@@ -7,8 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+use crate::onion::identity::KernelIdentity;
 use crate::onion::types::{
-    DestinationKey, DestinationValue, FirewallKey, FirewallValue, NAMESPACE_CONTESTED, ServiceEntry,
+    DestinationKey, DestinationValue, FirewallKey, FirewallValue, ServiceEntry,
 };
 
 /// The action value for ALLOW in the firewall map.
@@ -19,10 +20,8 @@ pub const FIREWALL_DENY: u32 = 0;
 /// A resolved firewall rule ready to be written to the BPF map.
 #[derive(Debug, Clone)]
 pub struct ResolvedFirewallRule {
-    /// Source cgroup ID (the connecting process).
-    pub src_cgroup_id: u64,
-    /// Destination app ID (the target service).
-    pub dst_app_id: u32,
+    /// Who may connect to what.
+    pub key: FirewallKey,
     /// Whether to allow or deny.
     pub action: u32,
 }
@@ -32,17 +31,17 @@ pub struct ResolvedFirewallRule {
 pub struct CgroupNamespaceEntry {
     /// The cgroup ID of a running container.
     pub cgroup_id: u64,
-    /// The namespace ID the container belongs to.
-    pub namespace_id: u32,
+    /// The namespace the container belongs to.
+    pub namespace: KernelIdentity,
 }
 
 /// Live kernel values used by `relish path` to mirror the connect hook's
 /// namespace decision without pretending declared policy is kernel truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveFirewallState {
-    /// Source namespace id from `cgroup_namespace_map`, or `None` when the
+    /// Source namespace from `cgroup_namespace_map`, or `None` when the
     /// source cgroup would bypass namespace isolation.
-    pub source_namespace_id: Option<u32>,
+    pub source_namespace: Option<KernelIdentity>,
     /// Explicit cross-namespace action from `firewall_map`.
     pub action: Option<u32>,
 }
@@ -78,8 +77,7 @@ pub fn resolve_destination_rules(
     for destination in destinations {
         let grant = |rules: &mut Vec<ResolvedFirewallRule>, cgroups: &[u64]| {
             rules.extend(cgroups.iter().map(|&cg| ResolvedFirewallRule {
-                src_cgroup_id: cg,
-                dst_app_id: destination.app_id,
+                key: FirewallKey::from_cgroup(cg, destination.identity),
                 action: FIREWALL_ALLOW,
             }));
         };
@@ -110,22 +108,6 @@ pub fn resolve_destination_rules(
     rules
 }
 
-/// Set in a `firewall_map` source that names a job's run identity rather
-/// than one cgroup. Kernel cgroup ids never reach bit 63, so the two kinds of
-/// source can't collide.
-pub const SOURCE_IDENTITY_TAG: u64 = 1 << 63;
-
-/// The run identity a delegated task's cgroup is bound to in
-/// `cgroup_source_map`: its namespace plus its job's name.
-pub fn job_source_identity(namespace: &str, job: &str) -> u32 {
-    crate::onion::vip::name_to_id(&format!("{namespace}/{job}"))
-}
-
-/// The `firewall_map` source that matches every task of `namespace/job`.
-pub fn job_source_key(namespace: &str, job: &str) -> u64 {
-    SOURCE_IDENTITY_TAG | u64::from(job_source_identity(namespace, job))
-}
-
 /// Grants that let a job's tasks reach the destinations whose `allow_from`
 /// names the job (#737). Each names a run identity, not a cgroup, so it
 /// holds before any task of the job starts, and only a cgroup the delegated
@@ -144,8 +126,10 @@ pub fn resolve_job_source_rules(
                 continue;
             }
             rules.push(ResolvedFirewallRule {
-                src_cgroup_id: job_source_key(namespace, job),
-                dst_app_id: destination.app_id,
+                key: FirewallKey::from_source(
+                    KernelIdentity::of_source(namespace, job),
+                    destination.identity,
+                ),
                 action: FIREWALL_ALLOW,
             });
         }
@@ -162,7 +146,7 @@ pub struct IsolatedDestination<'a> {
     /// App or job name.
     pub name: &'a str,
     /// Identity `firewall_map` grants name.
-    pub app_id: u32,
+    pub identity: KernelIdentity,
     /// `allow_from` sources; `None` keeps namespace-default isolation.
     pub allow_from: Option<&'a [String]>,
 }
@@ -172,17 +156,10 @@ impl<'a> From<&'a ServiceEntry> for IsolatedDestination<'a> {
         Self {
             namespace: &service.namespace,
             name: &service.app_name,
-            app_id: service.app_id,
+            identity: service.app_identity(),
             allow_from: service.firewall_allow_from.as_deref(),
         }
     }
-}
-
-/// The `firewall_map` identity of a workload that publishes no service, such
-/// as a job. Service identities are VIPs (`127.128.0.0/16` as a host-order
-/// `u32`, below `0x8000_0000`), so setting the top bit keeps the two apart.
-pub fn workload_app_id(namespace: &str, name: &str) -> u32 {
-    0x8000_0000 | (crate::onion::vip::name_to_id(&format!("{namespace}/{name}")) & 0x7fff_ffff)
 }
 
 /// A workload on this node with its own (container) address, which belongs
@@ -197,7 +174,7 @@ pub struct LocalWorkload {
     pub name: String,
     /// The owner's `firewall_map` identity: its service's, when it publishes
     /// one, so one `allow_from` grant covers its VIP and real addresses.
-    pub app_id: u32,
+    pub identity: KernelIdentity,
 }
 
 /// The forward-path plan for `crate::firewall::isolation`: local workload
@@ -209,7 +186,7 @@ pub fn isolation_plan(
     let mut plan = crate::firewall::isolation::IsolationPlan::default();
     for workload in workloads {
         plan.namespaces
-            .entry(crate::onion::vip::name_to_id(&workload.namespace))
+            .entry(KernelIdentity::of_namespace(&workload.namespace))
             .or_default()
             .insert(workload.address);
     }
@@ -219,7 +196,7 @@ pub fn isolation_plan(
         };
         let targets = workloads
             .iter()
-            .filter(|workload| workload.app_id == destination.app_id);
+            .filter(|workload| workload.identity == destination.identity);
         for target in targets {
             for source in allow_from {
                 let (namespace, name) = source
@@ -275,19 +252,13 @@ pub fn destination_entries(
             .entry(key)
             .and_modify(|current: &mut DestinationValue| {
                 if *current != value {
-                    *current = DestinationValue {
-                        app_id: 0,
-                        namespace_id: NAMESPACE_CONTESTED,
-                    };
+                    *current = current.contested();
                 }
             })
             .or_insert(value);
     };
     for service in services {
-        let owner = DestinationValue {
-            app_id: service.app_id,
-            namespace_id: service.namespace_id,
-        };
+        let owner = DestinationValue::owned(service.app_identity(), service.namespace_identity());
         for backend in &service.backends {
             claim(
                 DestinationKey::new(backend.node_ip, backend.host_port),
@@ -299,10 +270,10 @@ pub fn destination_entries(
         let Some(id) = crate::onion::service_id::ServiceId::parse(qualified) else {
             continue;
         };
-        let owner = DestinationValue {
-            app_id: u32::from(service.vip.0),
-            namespace_id: crate::onion::vip::name_to_id(&id.namespace),
-        };
+        let owner = DestinationValue::owned(
+            KernelIdentity::of_service(service.vip),
+            KernelIdentity::of_namespace(&id.namespace),
+        );
         for backend in &service.backends {
             claim(
                 DestinationKey::new(backend.node_ip, backend.host_port),
@@ -313,10 +284,10 @@ pub fn destination_entries(
     for workload in workloads {
         claim(
             DestinationKey::any_port(workload.address),
-            DestinationValue {
-                app_id: workload.app_id,
-                namespace_id: crate::onion::vip::name_to_id(&workload.namespace),
-            },
+            DestinationValue::owned(
+                workload.identity,
+                KernelIdentity::of_namespace(&workload.namespace),
+            ),
         );
     }
     entries
@@ -331,7 +302,7 @@ pub fn resolve_cgroup_namespace_entries(
         for &cgroup_id in cgroups {
             entries.push(CgroupNamespaceEntry {
                 cgroup_id,
-                namespace_id: crate::onion::vip::name_to_id(namespace),
+                namespace: KernelIdentity::of_namespace(namespace),
             });
         }
     }
@@ -342,14 +313,12 @@ pub fn resolve_cgroup_namespace_entries(
 pub fn rules_to_bpf_entries(rules: &[ResolvedFirewallRule]) -> Vec<(FirewallKey, FirewallValue)> {
     rules
         .iter()
-        .map(|r| {
+        .map(|rule| {
             (
-                FirewallKey {
-                    src_cgroup_id: r.src_cgroup_id,
-                    dst_app_id: r.dst_app_id,
-                    _pad: 0,
+                rule.key,
+                FirewallValue {
+                    action: rule.action,
                 },
-                FirewallValue { action: r.action },
             )
         })
         .collect()
@@ -458,7 +427,7 @@ where
 
 /// Whether a destination's value may be remembered: a contested one may not.
 pub fn uncontested(value: &DestinationValue) -> bool {
-    value.namespace_id != NAMESPACE_CONTESTED
+    value.contested == 0
 }
 
 /// Always remember a written value.
@@ -469,8 +438,8 @@ pub fn always<V>(_: &V) -> bool {
 /// What this node last wrote to the three firewall maps it reconciles.
 #[derive(Debug, Default)]
 pub struct FirewallWrites {
-    /// `cgroup_namespace_map`: cgroup id to namespace id.
-    pub namespaces: WrittenValues<u64, u32>,
+    /// `cgroup_namespace_map`: cgroup id to namespace.
+    pub namespaces: WrittenValues<u64, KernelIdentity>,
     /// `firewall_map` grants.
     pub firewall: WrittenValues<FirewallKey, FirewallValue>,
     /// `destination_map` owners.
@@ -515,7 +484,7 @@ crate::error_chain::cause_from!(
 mod maps {
     use super::{
         DestinationKey, DestinationValue, FirewallKey, FirewallMapError, FirewallValue,
-        LiveFirewallState,
+        KernelIdentity, LiveFirewallState,
     };
     use aya::maps::HashMap;
 
@@ -568,15 +537,15 @@ mod maps {
     pub fn write_cgroup_namespace_entry(
         bpf: &mut aya::Ebpf,
         cgroup_id: u64,
-        namespace_id: u32,
+        namespace: KernelIdentity,
     ) -> Result<(), FirewallMapError> {
-        let mut map: HashMap<_, u64, u32> = HashMap::try_from(
+        let mut map: HashMap<_, u64, KernelIdentity> = HashMap::try_from(
             bpf.map_mut("cgroup_namespace_map")
                 .ok_or(FirewallMapError::MapNotFound {
                     map_name: "cgroup_namespace_map",
                 })?,
         )?;
-        map.insert(cgroup_id, namespace_id, 0)?;
+        map.insert(cgroup_id, namespace, 0)?;
         Ok(())
     }
 
@@ -586,7 +555,7 @@ mod maps {
         bpf: &mut aya::Ebpf,
         cgroup_id: u64,
     ) -> Result<(), FirewallMapError> {
-        let mut map: HashMap<_, u64, u32> = HashMap::try_from(
+        let mut map: HashMap<_, u64, KernelIdentity> = HashMap::try_from(
             bpf.map_mut("cgroup_namespace_map")
                 .ok_or(FirewallMapError::MapNotFound {
                     map_name: "cgroup_namespace_map",
@@ -597,7 +566,7 @@ mod maps {
 
     fn cgroup_source_map(
         bpf: &mut aya::Ebpf,
-    ) -> Result<HashMap<&mut aya::maps::MapData, u64, u32>, FirewallMapError> {
+    ) -> Result<HashMap<&mut aya::maps::MapData, u64, KernelIdentity>, FirewallMapError> {
         Ok(HashMap::try_from(bpf.map_mut("cgroup_source_map").ok_or(
             FirewallMapError::MapNotFound {
                 map_name: "cgroup_source_map",
@@ -606,11 +575,11 @@ mod maps {
     }
 
     /// Bind a delegated task's cgroup to its run identity (see
-    /// [`super::job_source_identity`]), so grants that name its job match it.
+    /// [`KernelIdentity::of_source`]), so grants that name its job match it.
     pub fn write_cgroup_source_entry(
         bpf: &mut aya::Ebpf,
         cgroup_id: u64,
-        identity: u32,
+        identity: KernelIdentity,
     ) -> Result<(), FirewallMapError> {
         cgroup_source_map(bpf)?.insert(cgroup_id, identity, 0)?;
         Ok(())
@@ -629,7 +598,7 @@ mod maps {
     pub fn read_cgroup_source_entry(
         bpf: &mut aya::Ebpf,
         cgroup_id: u64,
-    ) -> Result<Option<u32>, FirewallMapError> {
+    ) -> Result<Option<KernelIdentity>, FirewallMapError> {
         match cgroup_source_map(bpf)?.get(&cgroup_id, 0) {
             Ok(identity) => Ok(Some(identity)),
             Err(aya::maps::MapError::KeyNotFound) => Ok(None),
@@ -655,7 +624,7 @@ mod maps {
     pub fn list_cgroup_namespace_keys(
         bpf: &mut aya::Ebpf,
     ) -> Result<std::collections::HashSet<u64>, FirewallMapError> {
-        let map: HashMap<_, u64, u32> = HashMap::try_from(
+        let map: HashMap<_, u64, KernelIdentity> = HashMap::try_from(
             bpf.map_mut("cgroup_namespace_map")
                 .ok_or(FirewallMapError::MapNotFound {
                     map_name: "cgroup_namespace_map",
@@ -695,10 +664,10 @@ mod maps {
     /// becomes reusable. Other destinations and source identities are retained.
     pub fn delete_destination_firewall_state(
         bpf: &mut aya::Ebpf,
-        destination_app_id: u32,
+        destination: KernelIdentity,
     ) -> Result<(), FirewallMapError> {
         for key in list_firewall_keys(bpf)? {
-            if key.dst_app_id == destination_app_id {
+            if key.dst == destination {
                 delete_firewall_entry(bpf, key)?;
             }
         }
@@ -724,7 +693,7 @@ mod maps {
         super::write_changed(
             namespace_entries
                 .iter()
-                .map(|entry| (entry.cgroup_id, entry.namespace_id)),
+                .map(|entry| (entry.cgroup_id, entry.namespace)),
             namespace_keys,
             &mut written.namespaces,
             super::always,
@@ -832,49 +801,43 @@ mod maps {
         }
     }
 
+    /// The namespace one cgroup is bound to, if any.
+    pub fn read_cgroup_namespace(
+        bpf: &mut aya::Ebpf,
+        cgroup_id: u64,
+    ) -> Result<Option<KernelIdentity>, FirewallMapError> {
+        let map: HashMap<_, u64, KernelIdentity> = HashMap::try_from(
+            bpf.map_mut("cgroup_namespace_map")
+                .ok_or(FirewallMapError::MapNotFound {
+                    map_name: "cgroup_namespace_map",
+                })?,
+        )?;
+        match map.get(&cgroup_id, 0) {
+            Ok(namespace) => Ok(Some(namespace)),
+            Err(aya::maps::MapError::KeyNotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Read the exact namespace and allow values the live connect hook would
     /// consult for one source/destination pair.
     pub fn read_firewall_state(
         bpf: &mut aya::Ebpf,
         source_cgroup_id: u64,
-        destination_app_id: u32,
+        destination: KernelIdentity,
     ) -> Result<LiveFirewallState, FirewallMapError> {
-        let source_namespace_id = {
-            let namespace_map: HashMap<_, u64, u32> = HashMap::try_from(
-                bpf.map_mut("cgroup_namespace_map")
-                    .ok_or(FirewallMapError::MapNotFound {
-                        map_name: "cgroup_namespace_map",
-                    })?,
-            )?;
-            match namespace_map.get(&source_cgroup_id, 0) {
-                Ok(namespace_id) => Some(namespace_id),
-                Err(aya::maps::MapError::KeyNotFound) => None,
-                Err(error) => return Err(error.into()),
-            }
-        };
-
-        let key = FirewallKey {
-            src_cgroup_id: source_cgroup_id,
-            dst_app_id: destination_app_id,
-            _pad: 0,
-        };
+        let source_namespace = read_cgroup_namespace(bpf, source_cgroup_id)?;
+        let key = FirewallKey::from_cgroup(source_cgroup_id, destination);
         let mut action = read_firewall_action(bpf, key)?;
         // Like the hook: without a grant of its own, a task cgroup answers
         // to the run identity it is bound to.
         if action.is_none()
-            && let Some(identity) = read_cgroup_source_entry(bpf, source_cgroup_id)?
+            && let Some(source) = read_cgroup_source_entry(bpf, source_cgroup_id)?
         {
-            action = read_firewall_action(
-                bpf,
-                FirewallKey {
-                    src_cgroup_id: super::SOURCE_IDENTITY_TAG | u64::from(identity),
-                    ..key
-                },
-            )?;
+            action = read_firewall_action(bpf, FirewallKey::from_source(source, destination))?;
         }
-
         Ok(LiveFirewallState {
-            source_namespace_id,
+            source_namespace,
             action,
         })
     }
@@ -895,19 +858,21 @@ mod tests {
         ((namespace.to_string(), app.to_string()), ids)
     }
 
+    /// The identity of the service `make_service` puts at this address.
+    fn service(last: u8) -> KernelIdentity {
+        KernelIdentity::of_service(VirtualIP(Ipv4Addr::new(127, 128, 0, last)))
+    }
+
     fn make_service(
         name: &str,
         namespace: &str,
-        app_id: u32,
-        ns_id: u32,
+        last: u8,
         allow_from: Option<Vec<String>>,
     ) -> ServiceEntry {
         ServiceEntry {
             app_name: name.to_string(),
             namespace: namespace.to_string(),
-            namespace_id: ns_id,
-            app_id,
-            vip: VirtualIP(Ipv4Addr::new(127, 128, 0, app_id as u8)),
+            vip: VirtualIP(Ipv4Addr::new(127, 128, 0, last)),
             port: 8080,
             backends: vec![BackendInstance {
                 instance_id: format!("{name}-0"),
@@ -950,7 +915,7 @@ mod tests {
 
     #[test]
     fn destinations_cover_backend_addresses_and_published_host_ports() {
-        let mut local = make_service("db", "backend", 7, 70, None);
+        let mut local = make_service("db", "backend", 7, None);
         local.backends[0].node_ip = Ipv4Addr::new(10, 88, 0, 5);
         local.backends[0].host_port = 5432;
         let catalog = catalog_with(
@@ -967,16 +932,14 @@ mod tests {
         // The local container address and port.
         assert_eq!(
             owner(Ipv4Addr::new(10, 88, 0, 5), 5432),
-            Some(DestinationValue {
-                app_id: 7,
-                namespace_id: 70
-            })
+            Some(DestinationValue::owned(
+                service(7),
+                KernelIdentity::of_namespace("backend")
+            ))
         );
         // Every node's published host port, this node's included.
-        let catalogued = DestinationValue {
-            app_id: u32::from(Ipv4Addr::new(127, 128, 0, 7)),
-            namespace_id: crate::onion::vip::name_to_id("backend"),
-        };
+        let catalogued =
+            DestinationValue::owned(service(7), KernelIdentity::of_namespace("backend"));
         assert_eq!(
             owner(Ipv4Addr::new(192, 168, 0, 1), 31000),
             Some(catalogued)
@@ -990,7 +953,7 @@ mod tests {
 
     #[test]
     fn container_addresses_are_owned_on_every_port() {
-        let job = workload_app_id("batch", "crawler");
+        let job = KernelIdentity::of_destination("batch", "crawler");
         let entries = destination_entries(
             &[],
             &crate::onion::catalog::EndpointCatalog::new(),
@@ -998,15 +961,15 @@ mod tests {
                 address: Ipv4Addr::new(10, 88, 0, 9),
                 namespace: "batch".into(),
                 name: "crawler".into(),
-                app_id: job,
+                identity: job,
             }],
         );
         assert_eq!(
             entries.get(&DestinationKey::any_port(Ipv4Addr::new(10, 88, 0, 9))),
-            Some(&DestinationValue {
-                app_id: job,
-                namespace_id: crate::onion::vip::name_to_id("batch")
-            })
+            Some(&DestinationValue::owned(
+                job,
+                KernelIdentity::of_namespace("batch")
+            ))
         );
     }
 
@@ -1016,7 +979,7 @@ mod tests {
             address: Ipv4Addr::new(10, 88, 0, last),
             namespace: namespace.into(),
             name: name.into(),
-            app_id: workload_app_id(namespace, name),
+            identity: KernelIdentity::of_destination(namespace, name),
         };
         let workloads = [
             workload(2, "batch", "crawler"),
@@ -1029,7 +992,7 @@ mod tests {
             &[IsolatedDestination {
                 namespace: "batch",
                 name: "crawler",
-                app_id: workload_app_id("batch", "crawler"),
+                identity: KernelIdentity::of_destination("batch", "crawler"),
                 allow_from: Some(&allow),
             }],
         );
@@ -1041,35 +1004,23 @@ mod tests {
             )])
         );
         assert_eq!(
-            plan.namespaces[&crate::onion::vip::name_to_id("frontend")].len(),
+            plan.namespaces[&KernelIdentity::of_namespace("frontend")].len(),
             2
         );
     }
 
-    /// Reproduces a gap: two namespaces whose names hash to one number are
-    /// one namespace to the firewall. Nothing refuses the second today.
+    /// These two names had the same 32-bit number, and so the same set.
     #[test]
-    fn two_namespaces_with_one_number_share_a_firewall_set() {
+    fn namespaces_that_once_shared_a_number_have_a_set_each() {
         let workload = |last: u8, namespace: &str| LocalWorkload {
             address: Ipv4Addr::new(10, 88, 0, last),
             namespace: namespace.into(),
             name: "web".into(),
-            app_id: workload_app_id(namespace, "web"),
+            identity: KernelIdentity::of_destination(namespace, "web"),
         };
-        let plan = isolation_plan(
-            &[
-                workload(2, "team-44124"),
-                workload(3, "team-87375"),
-                workload(4, "team-1"),
-            ],
-            &[],
-        );
-        let shared = &plan.namespaces[&crate::onion::vip::name_to_id("team-44124")];
-        assert_eq!(
-            shared.iter().copied().collect::<Vec<_>>(),
-            [Ipv4Addr::new(10, 88, 0, 2), Ipv4Addr::new(10, 88, 0, 3)]
-        );
+        let plan = isolation_plan(&[workload(2, "team-44124"), workload(3, "team-87375")], &[]);
         assert_eq!(plan.namespaces.len(), 2);
+        assert!(plan.namespaces.values().all(|set| set.len() == 1));
     }
 
     /// #2601: a host app is published at 127.0.0.1 on its own port, and a
@@ -1080,7 +1031,7 @@ mod tests {
     /// 127.0.0.1; the other loopback addresses still are.
     #[test]
     fn the_hosts_own_loopback_address_claims_no_destination() {
-        let mut host_app = make_service("web", "a", 7, 70, None);
+        let mut host_app = make_service("web", "a", 7, None);
         host_app.backends[0].node_ip = Ipv4Addr::LOCALHOST;
         host_app.backends[0].host_port = 8080;
         host_app.backends[0].local = true;
@@ -1106,32 +1057,16 @@ mod tests {
 
     #[test]
     fn an_address_two_owners_claim_denies_every_namespace() {
-        let first = make_service("db", "backend", 7, 70, None);
-        let second = make_service("cache", "other", 8, 80, None);
+        let first = make_service("db", "backend", 7, None);
+        let second = make_service("cache", "other", 8, None);
         // Both name 10.0.1.1:30000, the test service's backend address.
         let entries = destination_entries(
             &[first, second],
             &crate::onion::catalog::EndpointCatalog::new(),
             &[],
         );
-        assert_eq!(
-            entries.get(&DestinationKey::new(Ipv4Addr::new(10, 0, 1, 1), 30000)),
-            Some(&DestinationValue {
-                app_id: 0,
-                namespace_id: NAMESPACE_CONTESTED
-            })
-        );
-    }
-
-    #[test]
-    fn job_identities_never_collide_with_service_identities() {
-        let job = workload_app_id("default", "nightly");
-        assert!(
-            job >= 0x8000_0000,
-            "service app ids are VIPs below 0x8000_0000"
-        );
-        assert_eq!(job, workload_app_id("default", "nightly"));
-        assert_ne!(job, workload_app_id("other", "nightly"));
+        let owner = entries[&DestinationKey::new(Ipv4Addr::new(10, 0, 1, 1), 30000)];
+        assert_eq!(owner.contested, 1);
     }
 
     #[test]
@@ -1140,7 +1075,7 @@ mod tests {
         let destination = IsolatedDestination {
             namespace: "batch",
             name: "crawler",
-            app_id: workload_app_id("batch", "crawler"),
+            identity: KernelIdentity::of_destination("batch", "crawler"),
             allow_from: Some(&allow),
         };
         let cgroups = [
@@ -1150,8 +1085,8 @@ mod tests {
         .into();
         let rules = resolve_destination_rules(&[destination], &cgroups);
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].src_cgroup_id, 41);
-        assert_eq!(rules[0].dst_app_id, destination.app_id);
+        assert_eq!(rules[0].key.src_cgroup_id, 41);
+        assert_eq!(rules[0].key.dst, destination.identity);
     }
 
     #[test]
@@ -1160,7 +1095,6 @@ mod tests {
             "db",
             "backend",
             2,
-            200,
             Some(vec!["frontend/worker".into()]),
         )];
         let cgroups = [cg("frontend", "worker", vec![1001])].into();
@@ -1168,8 +1102,8 @@ mod tests {
         assert_eq!(entries.len(), 1, "outbound-only source has no namespace");
         assert_eq!(entries[0].cgroup_id, 1001);
         assert_eq!(
-            entries[0].namespace_id,
-            crate::onion::vip::name_to_id("frontend")
+            entries[0].namespace,
+            KernelIdentity::of_namespace("frontend")
         );
         let rules = resolve_firewall_rules(&services, &cgroups);
         assert_eq!(
@@ -1177,15 +1111,15 @@ mod tests {
             1,
             "explicitly allowed source needs no service port"
         );
-        assert_eq!(rules[0].src_cgroup_id, 1001);
-        assert_eq!(rules[0].dst_app_id, 2);
+        assert_eq!(rules[0].key.src_cgroup_id, 1001);
+        assert_eq!(rules[0].key.dst, service(2));
     }
 
     #[test]
     fn default_allows_same_namespace() {
         let services = vec![
-            make_service("api", "default", 1, 100, None),
-            make_service("redis", "default", 2, 100, None),
+            make_service("api", "default", 1, None),
+            make_service("redis", "default", 2, None),
         ];
         let cgroups: HashMap<(String, String), Vec<u64>> = [
             cg("default", "api", vec![1001]),
@@ -1202,8 +1136,8 @@ mod tests {
     #[test]
     fn cross_namespace_denied_by_default() {
         let services = vec![
-            make_service("api", "frontend", 1, 100, None),
-            make_service("db", "backend", 2, 200, None),
+            make_service("api", "frontend", 1, None),
+            make_service("db", "backend", 2, None),
         ];
         let cgroups: HashMap<(String, String), Vec<u64>> = [
             cg("frontend", "api", vec![1001]),
@@ -1219,14 +1153,8 @@ mod tests {
     #[test]
     fn explicit_allow_from_permits_cross_namespace() {
         let services = vec![
-            make_service("api", "frontend", 1, 100, None),
-            make_service(
-                "db",
-                "backend",
-                2,
-                200,
-                Some(vec!["frontend/api".to_string()]),
-            ),
+            make_service("api", "frontend", 1, None),
+            make_service("db", "backend", 2, Some(vec!["frontend/api".to_string()])),
         ];
         let cgroups: HashMap<(String, String), Vec<u64>> = [
             cg("frontend", "api", vec![1001]),
@@ -1237,8 +1165,8 @@ mod tests {
         let rules = resolve_firewall_rules(&services, &cgroups);
         // db allows api from frontend namespace
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].src_cgroup_id, 1001);
-        assert_eq!(rules[0].dst_app_id, 2);
+        assert_eq!(rules[0].key.src_cgroup_id, 1001);
+        assert_eq!(rules[0].key.dst, service(2));
         assert_eq!(rules[0].action, FIREWALL_ALLOW);
     }
 
@@ -1267,11 +1195,8 @@ mod tests {
         let rules = resolve_firewall_rules(&services, &cgroups);
         // Only the listed caller is granted; frontend/web stays refused.
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].src_cgroup_id, 1001);
-        assert_eq!(
-            rules[0].dst_app_id,
-            u32::from(Ipv4Addr::new(127, 128, 0, 9))
-        );
+        assert_eq!(rules[0].key.src_cgroup_id, 1001);
+        assert_eq!(rules[0].key.dst, service(9));
         assert_eq!(rules[0].action, FIREWALL_ALLOW);
     }
 
@@ -1306,7 +1231,7 @@ mod tests {
         .into();
         let mut sources: Vec<u64> = resolve_firewall_rules(&services, &cgroups)
             .into_iter()
-            .map(|rule| rule.src_cgroup_id)
+            .map(|rule| rule.key.src_cgroup_id)
             .collect();
         sources.sort_unstable();
         sources
@@ -1366,7 +1291,7 @@ mod tests {
         assert!(
             entries
                 .iter()
-                .all(|e| e.namespace_id == crate::onion::vip::name_to_id("default"))
+                .all(|e| e.namespace == KernelIdentity::of_namespace("default"))
         );
     }
 
@@ -1377,9 +1302,9 @@ mod tests {
         // namespace mapping, leaked to the other. With `(namespace, app)` keys
         // each `web` only ever sees its own cgroup.
         let services = vec![
-            make_service("web", "team-a", 1, 100, None),
-            make_service("client", "team-a", 2, 100, Some(vec!["web".to_string()])),
-            make_service("web", "team-b", 3, 200, None),
+            make_service("web", "team-a", 1, None),
+            make_service("client", "team-a", 2, Some(vec!["web".to_string()])),
+            make_service("web", "team-b", 3, None),
         ];
         let cgroups: HashMap<(String, String), Vec<u64>> = [
             cg("team-a", "web", vec![1001]),
@@ -1391,21 +1316,18 @@ mod tests {
         // client (team-a) allows web: only team-a's web cgroup 1001, never
         // team-b's web cgroup 9001.
         let rules = resolve_firewall_rules(&services, &cgroups);
-        let client_id = 2;
+        let client_id = service(2);
         let sources: Vec<u64> = rules
             .iter()
-            .filter(|r| r.dst_app_id == client_id)
-            .map(|r| r.src_cgroup_id)
+            .filter(|r| r.key.dst == client_id)
+            .map(|r| r.key.src_cgroup_id)
             .collect();
         assert_eq!(sources, vec![1001], "team-b's web must not be allowed");
 
         // Namespace mapping keeps the same-named source in its own namespace.
         let entries = resolve_cgroup_namespace_entries(&cgroups);
         let team_b_web = entries.iter().find(|e| e.cgroup_id == 9001).unwrap();
-        assert_eq!(
-            team_b_web.namespace_id,
-            crate::onion::vip::name_to_id("team-b")
-        );
+        assert_eq!(team_b_web.namespace, KernelIdentity::of_namespace("team-b"));
     }
 
     #[test]
@@ -1426,7 +1348,6 @@ mod tests {
             "db",
             "backend",
             2,
-            200,
             Some(vec!["batch/report".into(), "api".into()]),
         )];
         let destinations: Vec<_> = services.iter().map(IsolatedDestination::from).collect();
@@ -1434,40 +1355,39 @@ mod tests {
         // "api" lives in the destination's own namespace, which isolation
         // never refuses, so only the cross-namespace job needs a grant.
         assert_eq!(rules.len(), 1, "{rules:?}");
-        assert_eq!(rules[0].src_cgroup_id, job_source_key("batch", "report"));
-        assert_eq!(rules[0].dst_app_id, 2);
+        assert_eq!(
+            rules[0].key,
+            FirewallKey::from_source(KernelIdentity::of_source("batch", "report"), service(2))
+        );
         assert_eq!(rules[0].action, FIREWALL_ALLOW);
     }
 
     #[test]
     fn namespace_default_destinations_grant_no_job_identity() {
         let services = [
-            make_service("db", "backend", 2, 200, None),
-            make_service("cache", "backend", 3, 200, Some(Vec::new())),
+            make_service("db", "backend", 2, None),
+            make_service("cache", "backend", 3, Some(Vec::new())),
         ];
         let destinations: Vec<_> = services.iter().map(IsolatedDestination::from).collect();
         assert!(resolve_job_source_rules(&destinations).is_empty());
     }
 
+    /// The name that took over `reports/nightly`'s grant while sources were
+    /// 32-bit numbers.
     #[test]
-    fn job_source_keys_never_equal_a_cgroup_id_and_differ_by_namespace() {
-        let key = job_source_key("batch", "report");
-        assert_ne!(key & SOURCE_IDENTITY_TAG, 0, "cgroup ids never set bit 63");
-        assert_eq!(
-            key & !SOURCE_IDENTITY_TAG,
-            u64::from(job_source_identity("batch", "report"))
-        );
-        assert_ne!(key, job_source_key("other", "report"));
-        assert_ne!(key, job_source_key("batch", "other"));
+    fn a_grant_names_one_source_and_never_a_cgroup() {
+        let to = KernelIdentity::of_destination("backend", "db");
+        let grant = |namespace, name| {
+            FirewallKey::from_source(KernelIdentity::of_source(namespace, name), to)
+        };
+        assert_ne!(grant("reports", "nightly"), grant("guest", "ja05bd40a"));
+        assert_eq!(grant("reports", "nightly").src_cgroup_id, 0);
+        assert_eq!(FirewallKey::from_cgroup(41, to).src, [0; 2]);
     }
 
     fn grant(cgroup: u64) -> (FirewallKey, FirewallValue) {
         (
-            FirewallKey {
-                src_cgroup_id: cgroup,
-                dst_app_id: 7,
-                _pad: 0,
-            },
+            FirewallKey::from_cgroup(cgroup, service(7)),
             FirewallValue {
                 action: FIREWALL_ALLOW,
             },
@@ -1565,21 +1485,10 @@ mod tests {
         let mut keys = HashSet::new();
         let mut written = WrittenValues::default();
         let address = std::net::Ipv4Addr::new(10, 0, 0, 9);
+        let owner = DestinationValue::owned(service(3), KernelIdentity::of_namespace("four"));
         let desired = [
-            (
-                DestinationKey::any_port(address),
-                DestinationValue {
-                    app_id: 0,
-                    namespace_id: NAMESPACE_CONTESTED,
-                },
-            ),
-            (
-                DestinationKey::new(address, 8080),
-                DestinationValue {
-                    app_id: 3,
-                    namespace_id: 4,
-                },
-            ),
+            (DestinationKey::any_port(address), owner.contested()),
+            (DestinationKey::new(address, 8080), owner),
         ];
         for expected in [2, 1, 1] {
             let mut writes = 0;

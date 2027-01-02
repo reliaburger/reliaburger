@@ -78,7 +78,10 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                         .unwrap_or_default()
                         != owner.allow.as_slice()
                     || owner.source_namespace.is_some_and(|namespace| {
-                        namespace != crate::onion::vip::name_to_id(&record.namespace)
+                        namespace
+                            != crate::onion::identity::KernelIdentity::of_namespace(
+                                &record.namespace,
+                            )
                     })
                 {
                     return Err(BunError::AdoptionState(format!(
@@ -125,9 +128,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                     .map_err(|error| BunError::AdoptionState(error.to_string()))?;
                 for (cgroup, namespace) in &delegated_sources {
                     let observed =
-                        crate::sesame::firewall::read_firewall_state(&mut handle.bpf, *cgroup, 0)
-                            .map_err(|error| BunError::AdoptionState(error.to_string()))?
-                            .source_namespace_id;
+                        crate::sesame::firewall::read_cgroup_namespace(&mut handle.bpf, *cgroup)
+                            .map_err(|error| BunError::AdoptionState(error.to_string()))?;
                     if observed.is_some_and(|observed| observed != *namespace) {
                         return Err(BunError::AdoptionState(
                             "delegated namespace kernel source conflicts with original ownership"
@@ -312,9 +314,9 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         }
         if let Some(namespace) = source {
             let live =
-                crate::sesame::firewall::read_firewall_state(&mut ebpf.bpf, binding.cgroup_id, 0)
+                crate::sesame::firewall::read_cgroup_namespace(&mut ebpf.bpf, binding.cgroup_id)
                     .map_err(|error| BunError::AdoptionState(error.to_string()))?;
-            if live.source_namespace_id != Some(namespace) {
+            if live != Some(namespace) {
                 return Err(fail("original namespace enforcement is unavailable"));
             }
         }

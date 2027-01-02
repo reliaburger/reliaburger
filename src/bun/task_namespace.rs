@@ -7,6 +7,7 @@
 //! run identity (namespace plus job) its cgroup answers to as an `allow_from`
 //! source. All are released with the lease once the runtime has retired.
 use crate::onion::ebpf::loader::OnionEbpf;
+use crate::onion::identity::KernelIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -76,7 +77,7 @@ impl DelegatedAddress {
             address,
             namespace: self.namespace.clone(),
             name: self.job.clone().unwrap_or_else(|| self.owner.clone()),
-            app_id: crate::sesame::firewall::workload_app_id(&self.namespace, &self.owner),
+            identity: KernelIdentity::of_destination(&self.namespace, &self.owner),
         }
     }
 }
@@ -236,7 +237,7 @@ impl NamespaceLease {
         crate::sesame::firewall::write_cgroup_source_entry(
             &mut kernel.bpf,
             cgroup_id,
-            crate::sesame::firewall::job_source_identity(&self.namespace, job),
+            KernelIdentity::of_source(&self.namespace, job),
         )
         .map_err(std::io::Error::other)
     }
@@ -250,7 +251,6 @@ impl NamespaceLease {
         allow_from: Option<Vec<String>>,
     ) -> std::io::Result<()> {
         let namespace = self.namespace.clone();
-        let app_id = crate::sesame::firewall::workload_app_id(&namespace, owner);
         let entry = DelegatedAddress {
             namespace: namespace.clone(),
             owner: owner.to_string(),
@@ -268,10 +268,10 @@ impl NamespaceLease {
         crate::sesame::firewall::write_destination_entry(
             &mut kernel.bpf,
             crate::onion::types::DestinationKey::any_port(address),
-            crate::onion::types::DestinationValue {
-                app_id,
-                namespace_id: crate::onion::vip::name_to_id(&namespace),
-            },
+            crate::onion::types::DestinationValue::owned(
+                KernelIdentity::of_destination(&namespace, owner),
+                KernelIdentity::of_namespace(&namespace),
+            ),
         )
         .map_err(std::io::Error::other)
     }
@@ -279,7 +279,9 @@ impl NamespaceLease {
 impl TaskNamespacePolicy {
     /// Preflight authority for namespace-only bindings before application adoption.
     /// This does not remove a source: old delegated owners still need retirement.
-    pub(crate) async fn recorded_sources(data: &Path) -> std::io::Result<BTreeMap<u64, u32>> {
+    pub(crate) async fn recorded_sources(
+        data: &Path,
+    ) -> std::io::Result<BTreeMap<u64, KernelIdentity>> {
         let path = data.join("batch-namespaces.json");
         tokio::task::spawn_blocking(move || {
             let journal = crate::durable::read_json_if_exists::<Journal>(
@@ -446,7 +448,7 @@ impl TaskNamespacePolicy {
             crate::sesame::firewall::write_cgroup_namespace_entry(
                 &mut kernel.bpf,
                 cgroup_id,
-                crate::onion::vip::name_to_id(namespace),
+                KernelIdentity::of_namespace(namespace),
             )
             .map_err(std::io::Error::other)?;
             binding.published = true;
@@ -468,10 +470,9 @@ impl TaskNamespacePolicy {
             .ok_or_else(|| std::io::Error::other("delegated namespace source is missing"))?;
         let mut kernel = self.kernel.lock().await;
         let observed =
-            crate::sesame::firewall::read_firewall_state(&mut kernel.bpf, binding.cgroup, 0)
-                .map_err(std::io::Error::other)?
-                .source_namespace_id;
-        if !kernel.is_attached() || observed != Some(crate::onion::vip::name_to_id(namespace)) {
+            crate::sesame::firewall::read_cgroup_namespace(&mut kernel.bpf, binding.cgroup)
+                .map_err(std::io::Error::other)?;
+        if !kernel.is_attached() || observed != Some(KernelIdentity::of_namespace(namespace)) {
             return Err(std::io::Error::other(
                 "delegated namespace enforcement was lost",
             ));
@@ -480,11 +481,10 @@ impl TaskNamespacePolicy {
     }
 }
 fn remove_binding(kernel: &mut OnionEbpf, namespace: &str, cgroup: u64) -> std::io::Result<()> {
-    let observed = crate::sesame::firewall::read_firewall_state(&mut kernel.bpf, cgroup, 0)
-        .map_err(std::io::Error::other)?
-        .source_namespace_id;
+    let observed = crate::sesame::firewall::read_cgroup_namespace(&mut kernel.bpf, cgroup)
+        .map_err(std::io::Error::other)?;
     if let Some(observed) = observed {
-        if observed != crate::onion::vip::name_to_id(namespace) {
+        if observed != KernelIdentity::of_namespace(namespace) {
             return Err(std::io::Error::other(
                 "delegated namespace binding belongs to another source",
             ));
@@ -500,7 +500,7 @@ fn recorded_sources(
     journal: Journal,
     boot: &str,
     lookup: impl Fn(&str) -> Option<u64>,
-) -> std::io::Result<BTreeMap<u64, u32>> {
+) -> std::io::Result<BTreeMap<u64, KernelIdentity>> {
     if journal.namespaces.len() > MAX_NAMESPACES
         || !crate::grill::process_owner::valid_boot_id(&journal.boot)
         || journal
@@ -518,7 +518,7 @@ fn recorded_sources(
     for (namespace, recorded) in journal.namespaces {
         if lookup(&namespace) != Some(recorded)
             || sources
-                .insert(recorded, crate::onion::vip::name_to_id(&namespace))
+                .insert(recorded, KernelIdentity::of_namespace(&namespace))
                 .is_some()
         {
             return Err(std::io::Error::other(
@@ -555,8 +555,8 @@ mod tests {
         // answers to its job's; its destination identity stays its owner's.
         assert_eq!(workload.name, "report");
         assert_eq!(
-            workload.app_id,
-            crate::sesame::firewall::workload_app_id("batch", "batch__executor-ab-3")
+            workload.identity,
+            KernelIdentity::of_destination("batch", "batch__executor-ab-3")
         );
         let anonymous = DelegatedAddress { job: None, ..task };
         assert_eq!(
@@ -568,7 +568,7 @@ mod tests {
     fn recorded_delegated_sources_require_the_original_namespace_inode_and_boot() {
         assert_eq!(
             recorded_sources(journal(), BOOT, |_| Some(42)).unwrap(),
-            BTreeMap::from([(42, crate::onion::vip::name_to_id("default"))])
+            BTreeMap::from([(42, KernelIdentity::of_namespace("default"))])
         );
         assert!(recorded_sources(journal(), BOOT, |_| Some(43)).is_err());
         assert!(recorded_sources(journal(), BOOT, |_| None).is_err());

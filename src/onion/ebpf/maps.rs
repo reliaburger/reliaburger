@@ -301,8 +301,8 @@ pub fn service_entry_to_backend_value_for_consumer(
     BackendValue {
         count: count as u32,
         rr_index: 0,
-        app_id: entry.app_id,
-        namespace_id: entry.namespace_id,
+        app: entry.app_identity(),
+        namespace: entry.namespace_identity(),
         backends,
     }
 }
@@ -335,8 +335,6 @@ mod tests {
         ServiceEntry {
             app_name: "redis".to_string(),
             namespace: "default".to_string(),
-            namespace_id: 42,
-            app_id: 7,
             vip: VirtualIP(Ipv4Addr::new(127, 128, 0, 3)),
             port: 6379,
             backends: vec![
@@ -365,8 +363,8 @@ mod tests {
         let value = service_entry_to_backend_value(&entry);
 
         assert_eq!(value.count, 2);
-        assert_eq!(value.app_id, 7);
-        assert_eq!(value.namespace_id, 42);
+        assert_eq!(value.app, entry.app_identity());
+        assert_eq!(value.namespace, entry.namespace_identity());
         assert_eq!(value.rr_index, 0);
         assert_eq!(value.backends[0].healthy, 1);
         assert_eq!(value.backends[1].healthy, 0);

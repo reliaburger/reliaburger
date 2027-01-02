@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::identity::KernelIdentity;
+
 /// Current trace response schema. Version 2 added the active-faults step,
 /// the `degraded` verdict, `--count` and connect times measured inside the
 /// source container.
@@ -172,8 +174,8 @@ pub fn parse_probe_output(output: &str, marker: &str) -> Option<ProbeOutput> {
 
 /// Evaluate the kernel firewall state using the same rule as the connect hook.
 pub fn evaluate_firewall(
-    source_namespace: Option<u32>,
-    destination_namespace: u32,
+    source_namespace: Option<KernelIdentity>,
+    destination_namespace: KernelIdentity,
     action: Option<u32>,
 ) -> TraceVerdict {
     let Some(source_namespace) = source_namespace else {
@@ -539,24 +541,34 @@ mod tests {
         }
     }
 
+    fn namespace(name: &str) -> KernelIdentity {
+        KernelIdentity::of_namespace(name)
+    }
+
     #[test]
     fn cross_namespace_firewall_needs_a_live_allow_entry() {
         assert!(matches!(
-            evaluate_firewall(Some(1), 2, None),
+            evaluate_firewall(Some(namespace("a")), namespace("b"), None),
             TraceVerdict::Fail { .. }
         ));
-        assert_eq!(evaluate_firewall(Some(1), 2, Some(1)), TraceVerdict::Pass);
+        assert_eq!(
+            evaluate_firewall(Some(namespace("a")), namespace("b"), Some(1)),
+            TraceVerdict::Pass
+        );
     }
 
     #[test]
     fn same_namespace_firewall_passes_without_an_allow_entry() {
-        assert_eq!(evaluate_firewall(Some(7), 7, None), TraceVerdict::Pass);
+        assert_eq!(
+            evaluate_firewall(Some(namespace("a")), namespace("a"), None),
+            TraceVerdict::Pass
+        );
     }
 
     #[test]
     fn missing_source_namespace_is_a_fail_open_security_failure() {
         assert!(matches!(
-            evaluate_firewall(None, 7, Some(1)),
+            evaluate_firewall(None, namespace("a"), Some(1)),
             TraceVerdict::Fail { .. }
         ));
     }

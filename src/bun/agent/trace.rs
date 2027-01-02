@@ -386,12 +386,12 @@ impl<G: Grill + Clone + 'static> PreparedTrace<G> {
             return match crate::sesame::firewall::read_firewall_state(
                 &mut ebpf.bpf,
                 cgroup_id,
-                service.app_id,
+                service.app_identity(),
             ) {
                 Ok(state) => {
                     let verdict = crate::onion::trace::evaluate_firewall(
-                        state.source_namespace_id,
-                        service.namespace_id,
+                        state.source_namespace,
+                        service.namespace_identity(),
                         state.action,
                     );
                     TraceStep {
@@ -399,8 +399,12 @@ impl<G: Grill + Clone + 'static> PreparedTrace<G> {
                         name: "Firewall state".to_string(),
                         evidence: TraceEvidence::Observed,
                         details: vec![format!(
-                            "live maps: source cgroup {cgroup_id}, source namespace {:?}, destination namespace {}, action {:?}",
-                            state.source_namespace_id, service.namespace_id, state.action
+                            "live maps: source cgroup {cgroup_id}, source namespace {}, destination namespace {}, action {:?}",
+                            state
+                                .source_namespace
+                                .map_or("none".to_string(), |namespace| namespace.to_string()),
+                            service.namespace_identity(),
+                            state.action
                         )],
                         verdict,
                     }

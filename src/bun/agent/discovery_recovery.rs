@@ -339,8 +339,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 if !local.chain(remote).any(|entry| {
                     entry.vip.to_network_byte_order() == key.vip
                         && entry.port.to_be() == key.port
-                        && entry.app_id == value.app_id
-                        && entry.namespace_id == value.namespace_id
+                        && entry.app_identity() == value.app
+                        && entry.namespace_identity() == value.namespace
                 }) {
                     return Err(BunError::AdoptionState(
                         "kernel backend has no original discovery owner".into(),

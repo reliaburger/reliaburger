@@ -523,7 +523,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
             .ok_or_else(|| BunError::InstanceNotFound {
                 instance_id: instance_id.clone(),
             })?;
-        let source_namespace = crate::onion::vip::name_to_id(&source_identity.0);
+        let source_namespace =
+            crate::onion::identity::KernelIdentity::of_namespace(&source_identity.0);
         // LOOP-INLINE: reads /proc boot_id, microseconds
         let boot_id = tokio::task::spawn_blocking(crate::bun::egress_owners::boot_id)
             .await
@@ -608,7 +609,7 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
         &mut self,
         app_name: &str,
         cgroup_id: u64,
-        source_namespace: u32,
+        source_namespace: crate::onion::identity::KernelIdentity,
         source_identity: (String, String),
     ) -> Result<(), BunError> {
         let handle = self
@@ -1036,8 +1037,8 @@ impl<G: Grill + Clone + 'static> BunAgent<G> {
                 });
             let valid = if let Some((cgroup, namespace)) = original {
                 hooks
-                    && crate::sesame::firewall::read_firewall_state(&mut handle.bpf, cgroup, 0)
-                        .is_ok_and(|state| state.source_namespace_id == Some(namespace))
+                    && crate::sesame::firewall::read_cgroup_namespace(&mut handle.bpf, cgroup)
+                        .is_ok_and(|live| live == Some(namespace))
             } else {
                 false
             };

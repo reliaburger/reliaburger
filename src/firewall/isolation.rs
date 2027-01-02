@@ -20,14 +20,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
+use crate::onion::identity::KernelIdentity;
+
 /// The nftables table holding the isolation rules.
 pub const TABLE: &str = "reliaburger_isolation";
 
 /// The local workload addresses and grants the forward path enforces.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IsolationPlan {
-    /// Each local workload address, by namespace id.
-    pub namespaces: BTreeMap<u32, BTreeSet<Ipv4Addr>>,
+    /// Each local workload address, by namespace.
+    pub namespaces: BTreeMap<KernelIdentity, BTreeSet<Ipv4Addr>>,
     /// `(source, destination)` workload address pairs that `allow_from`
     /// opens across namespaces.
     pub granted: BTreeSet<(Ipv4Addr, Ipv4Addr)>,
@@ -64,7 +66,7 @@ pub fn generate_ruleset(plan: &IsolationPlan) -> String {
     );
     sets.push_str("    }\n");
     for (namespace, addresses) in &plan.namespaces {
-        let name = format!("ns_{namespace:08x}");
+        let name = format!("ns_{namespace}");
         sets.push_str(&format!("    set {name} {{\n        type ipv4_addr\n"));
         sets.push_str(&element_list(addresses).unwrap_or_default());
         sets.push_str("    }\n");
@@ -98,10 +100,13 @@ mod tests {
         IsolationPlan {
             namespaces: BTreeMap::from([
                 (
-                    1,
+                    KernelIdentity::of_namespace("one"),
                     BTreeSet::from([Ipv4Addr::new(10, 88, 0, 2), Ipv4Addr::new(10, 88, 0, 3)]),
                 ),
-                (2, BTreeSet::from([Ipv4Addr::new(10, 88, 0, 4)])),
+                (
+                    KernelIdentity::of_namespace("two"),
+                    BTreeSet::from([Ipv4Addr::new(10, 88, 0, 4)]),
+                ),
             ]),
             granted: BTreeSet::from([(Ipv4Addr::new(10, 88, 0, 4), Ipv4Addr::new(10, 88, 0, 2))]),
         }
@@ -119,8 +124,12 @@ mod tests {
     fn workloads_reach_their_own_namespace_and_granted_destinations_only() {
         let rules = generate_ruleset(&plan());
         assert!(rules.contains("elements = { 10.88.0.2, 10.88.0.3, 10.88.0.4 }"));
-        assert!(rules.contains("ip saddr @ns_00000001 ip daddr @ns_00000001 accept"));
-        assert!(rules.contains("ip saddr @ns_00000002 ip daddr @ns_00000002 accept"));
+        let own = |namespace: &str| {
+            let set = format!("@ns_{}", KernelIdentity::of_namespace(namespace));
+            format!("ip saddr {set} ip daddr {set} accept")
+        };
+        assert!(rules.contains(&own("one")));
+        assert!(rules.contains(&own("two")));
         assert!(rules.contains("elements = { 10.88.0.4 . 10.88.0.2 }"));
         // Only traffic between host veths, towards a known workload, from a
         // known workload, is ever dropped.
@@ -130,7 +139,7 @@ mod tests {
             "ct state established,related accept",
             "ip daddr != @workloads accept",
             "ip saddr . ip daddr @granted accept",
-            "ip saddr @ns_00000002 ip daddr @ns_00000002 accept",
+            own("two").as_str(),
         ] {
             assert!(rules.find(guard).unwrap() < drop, "{guard} must come first");
         }

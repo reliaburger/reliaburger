@@ -1809,8 +1809,6 @@ async fn a_local_address_stays_held_between_a_withdrawal_and_its_publication() {
         effective_services: vec![crate::onion::types::ServiceEntry {
             app_name: "web".into(),
             namespace: "default".into(),
-            namespace_id: crate::onion::vip::name_to_id("default"),
-            app_id: u32::from(vip.0),
             vip,
             port: 8080,
             backends: vec![backend],
@@ -4499,7 +4497,6 @@ async fn a_release_is_refused_against_another_allocation() {
     let service = crate::onion::service_id::ServiceId::new("default", "web");
     let mut moved = agent.service_map.resolve(&service).unwrap().clone();
     moved.vip = crate::onion::vip::VirtualIP("127.128.9.9".parse().unwrap());
-    moved.app_id = u32::from(moved.vip.0);
     agent.service_map = crate::onion::service_map::ServiceMap::from_snapshot(&[moved]).unwrap();
     let released = agent
         .release_network_reference(&reference.instance_id, None)

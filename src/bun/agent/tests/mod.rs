@@ -16308,8 +16308,6 @@ async fn local_consumer_fixture(root: &std::path::Path) -> LocalConsumer {
         crate::onion::types::ServiceEntry {
             app_name: "web".into(),
             namespace: "default".into(),
-            namespace_id: crate::onion::vip::name_to_id("default"),
-            app_id: u32::from(vip.0),
             vip,
             port: 8080,
             backends: vec![own.clone()],

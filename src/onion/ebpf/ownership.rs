@@ -20,6 +20,10 @@ mod kernel;
 
 const ATTACH_TYPES: [u32; 4] = [10, 11, 14, 15];
 
+/// What the pinned maps hold. 4 names namespaces and sources with a 128-bit
+/// [`crate::onion::identity::KernelIdentity`], where 3 had 32-bit numbers.
+const VERSION: u32 = 4;
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -120,7 +124,7 @@ fn claim(
         }
     }
     let mut manifest = Manifest {
-        version: 3,
+        version: VERSION,
         boot_id,
         cgroup_id,
         cgroup_path,
@@ -150,8 +154,14 @@ fn claim(
             }
             let original: Manifest = serde_json::from_slice(&bytes)?;
             manifest.phase = original.phase;
-            if original.version != manifest.version
-                || !crate::grill::process_owner::valid_boot_id(&original.boot_id)
+            if original.version != manifest.version {
+                return Err(io::Error::other(format!(
+                    "another release of Bun left kernel policy here (format {}, this one \
+                     uses {}): reboot this machine, and start it with a new data directory",
+                    original.version, manifest.version
+                )));
+            }
+            if !crate::grill::process_owner::valid_boot_id(&original.boot_id)
                 || original.state_directory != manifest.state_directory
                 || original.pin_directory != manifest.pin_directory
                 || original.cgroup_path != manifest.cgroup_path
@@ -389,10 +399,11 @@ pub(super) fn load(
             return Err(io::Error::other("kernel map does not match its pin"));
         }
         let (kind, key, value, capacity) = match name {
-            "backend_map" => (1, 8, 272, 65534),
-            "firewall_map" => (1, 16, 4, 262144),
-            "cgroup_namespace_map" | "cgroup_source_map" | "egress_enabled_map" => (1, 8, 4, 65536),
-            "destination_map" => (1, 8, 8, 131072),
+            "backend_map" => (1, 8, 296, 65534),
+            "firewall_map" => (1, 40, 4, 262144),
+            "cgroup_namespace_map" | "cgroup_source_map" => (1, 8, 16, 65536),
+            "egress_enabled_map" => (1, 8, 4, 65536),
+            "destination_map" => (1, 8, 40, 131072),
             "egress_map" => (1, 16, 4, 65536),
             "egress6_map" => (1, 32, 4, 65536),
             "egress_cidr4_map" => (11, 16, 20, 65536),

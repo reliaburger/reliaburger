@@ -1765,7 +1765,8 @@ async fn egress_allowlist_exempts_vips_but_not_the_backends_real_address() {
     // A caller in the service's namespace whose allowlist is empty: the
     // enforcement flag with no allow entries denies every real address.
     let probe = ProbeCgroup::new("egress-vip-exempt");
-    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, probe.id, entry.namespace_id).unwrap();
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, probe.id, entry.namespace_identity())
+        .unwrap();
     egress::set_egress_enforced(&mut ebpf.bpf, probe.id).expect("enable egress enforcement");
     assert_runner_cgroup_unrestricted(real);
 
@@ -1911,7 +1912,7 @@ async fn namespace_isolation_denies_cross_namespace_by_default() {
     // concurrent tests sharing the runner's cgroup are untouched.
     let probe = ProbeCgroup::new("isolation-default");
     let src_cgroup = probe.id;
-    let src_ns = entry.namespace_id.wrapping_add(1);
+    let src_ns = reliaburger::onion::identity::KernelIdentity::of_namespace("another");
     firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, src_cgroup, src_ns)
         .expect("write cgroup-namespace entry");
 
@@ -1927,8 +1928,7 @@ async fn namespace_isolation_denies_cross_namespace_by_default() {
     // Add the explicit allow → the same connect is now rewritten to the live
     // backend and succeeds. Only the firewall entry changed between the two.
     for (key, value) in rules_to_bpf_entries(&[ResolvedFirewallRule {
-        src_cgroup_id: src_cgroup,
-        dst_app_id: entry.app_id,
+        key: reliaburger::onion::types::FirewallKey::from_cgroup(src_cgroup, entry.app_identity()),
         action: FIREWALL_ALLOW,
     }]) {
         firewall::write_firewall_entry(&mut ebpf.bpf, key, value).expect("write firewall entry");
@@ -1944,14 +1944,13 @@ async fn namespace_isolation_denies_cross_namespace_by_default() {
     ebpf.detach().unwrap();
 }
 
-/// Reproduces a gap: `team-44124` and `team-87375` hash to one number, so the
-/// kernel takes a caller in one for a neighbour of the service in the other.
-/// No `allow_from` is declared anywhere.
+/// `team-44124` and `team-87375` have one 32-bit number, which was all that
+/// the kernel had up to 0.4.3, so each could reach the other.
 #[tokio::test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
-async fn a_namespace_reaches_another_whose_name_hashes_to_the_same_number() {
+async fn a_namespace_cant_reach_one_that_shared_its_32_bit_number() {
     use reliaburger::onion::ebpf::maps::BpfServiceMap;
-    use reliaburger::onion::vip::name_to_id;
+    use reliaburger::onion::identity::KernelIdentity;
     use reliaburger::sesame::firewall;
 
     let mut ebpf = load_ebpf();
@@ -1979,17 +1978,23 @@ async fn a_namespace_reaches_another_whose_name_hashes_to_the_same_number() {
     let probe = ProbeCgroup::new("isolation-clash");
     let vip = SocketAddr::new(entry.vip.0.into(), entry.port);
     let mut from = |namespace: &str| {
-        firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, probe.id, name_to_id(namespace))
-            .expect("write cgroup-namespace entry");
+        firewall::write_cgroup_namespace_entry(
+            &mut ebpf.bpf,
+            probe.id,
+            KernelIdentity::of_namespace(namespace),
+        )
+        .expect("write cgroup-namespace entry");
         probe.connect(vip)
     };
     let stranger = from("team-1");
     let clashing = from("team-87375");
+    let own = from("team-44124");
     firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, probe.id).ok();
     ebpf.detach().unwrap();
 
     assert!(denied(&stranger), "another namespace: {stranger:?}");
-    assert!(clashing.is_ok(), "the clashing namespace: {clashing:?}");
+    assert!(denied(&clashing), "the same old number: {clashing:?}");
+    assert!(own.is_ok(), "the service's own namespace: {own:?}");
 }
 
 /// #2570: a service with no backend refuses its own namespace's callers
@@ -2018,11 +2023,12 @@ async fn an_empty_service_in_another_namespace_is_still_denied() {
     firewall::write_cgroup_namespace_entry(
         &mut ebpf.bpf,
         outsider.id,
-        entry.namespace_id.wrapping_add(1),
+        reliaburger::onion::identity::KernelIdentity::of_namespace("another"),
     )
     .unwrap();
     let insider = ProbeCgroup::new("empty-insider");
-    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_id).unwrap();
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_identity())
+        .unwrap();
     let from_outside = outsider.connect(address);
     let from_inside = insider.connect(address);
     firewall::delete_cgroup_firewall_state(&mut ebpf.bpf, outsider.id).ok();
@@ -2083,11 +2089,12 @@ async fn another_namespaces_vip_is_denied_on_every_port() {
     firewall::write_cgroup_namespace_entry(
         &mut ebpf.bpf,
         outsider.id,
-        entry.namespace_id.wrapping_add(1),
+        reliaburger::onion::identity::KernelIdentity::of_namespace("another"),
     )
     .unwrap();
     let insider = ProbeCgroup::new("ported-insider");
-    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_id).unwrap();
+    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, insider.id, entry.namespace_identity())
+        .unwrap();
     let outside_declared = outsider.connect(declared);
     let outside_undeclared = outsider.connect(undeclared);
     let inside_declared = insider.connect(declared);
@@ -2212,7 +2219,7 @@ async fn namespace_grant_cannot_authorise_a_same_named_destination() {
     firewall::write_cgroup_namespace_entry(
         &mut ebpf.bpf,
         cgroup,
-        reliaburger::onion::vip::name_to_id("frontend"),
+        reliaburger::onion::identity::KernelIdentity::of_namespace("frontend"),
     )
     .unwrap();
     let sources = HashMap::from([(("frontend".into(), "client".into()), vec![cgroup])]);
@@ -2443,7 +2450,7 @@ fn isolate_probe(
     firewall::write_cgroup_namespace_entry(
         &mut ebpf.bpf,
         probe.id,
-        reliaburger::onion::vip::name_to_id(namespace),
+        reliaburger::onion::identity::KernelIdentity::of_namespace(namespace),
     )
     .unwrap();
     let mut keys = std::collections::HashSet::new();
@@ -2476,7 +2483,7 @@ fn release_probe(
 #[tokio::test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
 async fn cross_namespace_connect_to_container_ip_is_denied() {
-    use reliaburger::sesame::firewall::{LocalWorkload, destination_entries, workload_app_id};
+    use reliaburger::sesame::firewall::{LocalWorkload, destination_entries};
     let mut ebpf = load_ebpf();
     let probe = ProbeCgroup::new("container-ip");
     let (_backend, backend) = private_listener(71);
@@ -2507,7 +2514,7 @@ async fn cross_namespace_connect_to_container_ip_is_denied() {
             address: *backend_v4.ip(),
             namespace: "backend-ns".into(),
             name: "db".into(),
-            app_id: entry.app_id,
+            identity: entry.app_identity(),
         }],
     );
 
@@ -2518,7 +2525,7 @@ async fn cross_namespace_connect_to_container_ip_is_denied() {
     reliaburger::sesame::firewall::write_cgroup_namespace_entry(
         &mut ebpf.bpf,
         probe.id,
-        reliaburger::onion::vip::name_to_id("backend-ns"),
+        reliaburger::onion::identity::KernelIdentity::of_namespace("backend-ns"),
     )
     .unwrap();
     let same_namespace = probe.connect(backend);
@@ -2531,7 +2538,10 @@ async fn cross_namespace_connect_to_container_ip_is_denied() {
         "another port of the container address: {to_other_port:?}"
     );
     assert!(same_namespace.is_ok(), "same namespace: {same_namespace:?}");
-    assert_ne!(workload_app_id("backend-ns", "db"), entry.app_id);
+    assert_ne!(
+        reliaburger::onion::identity::KernelIdentity::of_destination("backend-ns", "db"),
+        entry.app_identity()
+    );
 }
 
 /// D3-B: a published host port on any node is the DNAT target another
@@ -2572,7 +2582,7 @@ async fn cross_namespace_connect_to_node_host_port_is_denied() {
     reliaburger::sesame::firewall::write_cgroup_namespace_entry(
         &mut ebpf.bpf,
         probe.id,
-        reliaburger::onion::vip::name_to_id("payments"),
+        reliaburger::onion::identity::KernelIdentity::of_namespace("payments"),
     )
     .unwrap();
     let same = probe.connect(published);
@@ -2684,10 +2694,10 @@ async fn exec_workload_is_held_to_its_namespace() {
             reliaburger::sesame::firewall::write_destination_entry(
                 &mut e.bpf,
                 key,
-                DestinationValue {
-                    app_id: 7,
-                    namespace_id: reliaburger::onion::vip::name_to_id(namespace),
-                },
+                DestinationValue::owned(
+                    reliaburger::onion::identity::KernelIdentity::of_destination(namespace, "x"),
+                    reliaburger::onion::identity::KernelIdentity::of_namespace(namespace),
+                ),
             )
             .unwrap();
         }
@@ -2963,7 +2973,7 @@ async fn a_sidecar_is_held_to_its_apps_namespace() {
     services
         .register(&db_id, 8080, Some(vec![format!("tenant-a/{web}")]))
         .unwrap();
-    let db_app_id = services.resolve(&db_id).unwrap().app_id;
+    let db_identity = services.resolve(&db_id).unwrap().app_identity();
     let (_granted, granted) = private_listener(78);
     let (_foreign, foreign) = private_listener(79);
     let key_of = |address: SocketAddr| {
@@ -2973,19 +2983,23 @@ async fn a_sidecar_is_held_to_its_apps_namespace() {
         DestinationKey::new(*v4.ip(), address.port())
     };
     let destinations = [
-        (key_of(granted), db_app_id, "tenant-b"),
-        (key_of(foreign), 7, "vault"),
+        (key_of(granted), db_identity, "tenant-b"),
+        (
+            key_of(foreign),
+            reliaburger::onion::identity::KernelIdentity::of_destination("vault", "x"),
+            "vault",
+        ),
     ];
     {
         let mut e = ebpf.lock().await;
-        for (key, app_id, namespace) in destinations {
+        for (key, app, namespace) in destinations {
             reliaburger::sesame::firewall::write_destination_entry(
                 &mut e.bpf,
                 key,
-                DestinationValue {
-                    app_id,
-                    namespace_id: reliaburger::onion::vip::name_to_id(namespace),
-                },
+                DestinationValue::owned(
+                    app,
+                    reliaburger::onion::identity::KernelIdentity::of_namespace(namespace),
+                ),
             )
             .unwrap();
         }
@@ -3693,7 +3707,9 @@ async fn allow_from_can_name_a_delegated_job_as_its_source() {
 
     assert_eq!(
         bound,
-        Some(firewall::job_source_identity("default", "report")),
+        Some(reliaburger::onion::identity::KernelIdentity::of_source(
+            "default", "report"
+        )),
         "the task cgroup was not bound to its run's identity"
     );
     assert!(named.is_ok(), "the job allow_from names: {named:?}");
@@ -3708,12 +3724,12 @@ async fn allow_from_can_name_a_delegated_job_as_its_source() {
     assert_eq!(unbound, vec![None, None], "retirement left a run identity");
 }
 
-/// Reproduces a gap: a grant names a job by a 32-bit hash of its namespace and
-/// name, and `guest/ja05bd40a` has the same one as `reports/nightly`. So a job
-/// in `guest` uses a grant that somebody gave to `reports`.
+/// `guest/ja05bd40a` and `reports/nightly` have one 32-bit number, which was all
+/// that a grant held from 0.2.1 to 0.4.3. So a job could be named to fit
+/// somebody else's grant.
 #[tokio::test]
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
-async fn a_job_uses_another_jobs_grant_when_their_names_hash_alike() {
+async fn a_job_cant_use_a_grant_that_names_another_job_with_the_same_32_bit_number() {
     use reliaburger::bun::task_namespace::{DelegatedNetwork, TaskNamespacePolicy};
     use reliaburger::sesame::firewall;
     use std::sync::Arc;
@@ -3806,7 +3822,7 @@ async fn a_job_uses_another_jobs_grant_when_their_names_hash_alike() {
         .unwrap();
 
     assert!(denied(&other_job), "a job with another hash: {other_job:?}");
-    assert!(clashing.is_ok(), "the clashing job: {clashing:?}");
+    assert!(denied(&clashing), "the same old number: {clashing:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -5569,17 +5585,14 @@ fn persistent_policy_refuses_obsolete_destination_identity() {
     let path = owned.root.path().join("ownership/owner.json");
     let original = std::fs::read(&path).unwrap();
     let mut obsolete: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    obsolete["version"] = 1.into();
+    obsolete["version"] = 3.into();
     std::fs::write(&path, serde_json::to_vec(&obsolete).unwrap()).unwrap();
     let result = owned.load();
     let refused = result.is_err();
     drop(result);
     // Restore only this fixture's original ownership before its explicit cleanup.
     std::fs::write(path, original).unwrap();
-    assert!(
-        refused,
-        "retained bare-name firewall identities were accepted"
-    );
+    assert!(refused, "kernel maps with 32-bit identities were accepted");
 }
 
 #[test]
@@ -5747,14 +5760,21 @@ fn persistent_policy_recovers_partial_startup_and_interrupted_retirement() {
 #[ignore = "requires Linux root and RELIABURGER_EBPF_TESTS=1; run with make test-linux"]
 fn persistent_policy_refuses_wrong_map_layout_and_foreign_map_identity() {
     assert!(ebpf_tests_enabled());
-    for foreign_name in ["backend_map", "egress_map"] {
+    // `egress_enabled_map` looks exactly as the namespace and source maps did
+    // while they held 32-bit numbers.
+    for (name, foreign_name) in [
+        ("egress_map", "backend_map"),
+        ("egress_map", "egress_map"),
+        ("cgroup_namespace_map", "egress_enabled_map"),
+        ("cgroup_source_map", "egress_enabled_map"),
+    ] {
         let owned = OwnedPolicyFixture::new();
         let loader = owned.load().unwrap();
         drop(loader);
         let foreign_cgroup = owned.cgroup.join("foreign");
         std::fs::create_dir(&foreign_cgroup).unwrap();
         let mut foreign = OnionEbpf::load_embedded(&foreign_cgroup).unwrap();
-        let path = owned.pin.join("egress_map");
+        let path = owned.pin.join(name);
         std::fs::remove_file(&path).unwrap();
         foreign.bpf.map(foreign_name).unwrap().pin(&path).unwrap();
         let error = owned
@@ -5766,12 +5786,12 @@ fn persistent_policy_refuses_wrong_map_layout_and_foreign_map_identity() {
         drop(foreign);
         std::fs::remove_dir(&foreign_cgroup).unwrap();
         assert!(
-            error.contains(if foreign_name == "backend_map" {
-                "incompatible ABI"
-            } else {
+            error.contains(if foreign_name == name {
                 "expected maps"
+            } else {
+                "incompatible ABI"
             }),
-            "{error}"
+            "{name}: {error}"
         );
         OnionEbpf::retire_owned_state(
             &owned.cgroup,
@@ -6539,12 +6559,8 @@ async fn agent_namespace_binding_uses_the_workload_cgroup_instead_of_its_launche
     let (workload_namespace, launcher_namespace) = {
         let mut ebpf = fixture.ebpf.lock().await;
         (
-            firewall::read_firewall_state(&mut ebpf.bpf, workload, 0)
-                .unwrap()
-                .source_namespace_id,
-            firewall::read_firewall_state(&mut ebpf.bpf, launcher, 0)
-                .unwrap()
-                .source_namespace_id,
+            firewall::read_cgroup_namespace(&mut ebpf.bpf, workload).unwrap(),
+            firewall::read_cgroup_namespace(&mut ebpf.bpf, launcher).unwrap(),
         )
     };
     fixture.retire(name).await.unwrap();
@@ -6554,7 +6570,9 @@ async fn agent_namespace_binding_uses_the_workload_cgroup_instead_of_its_launche
     assert_ne!(workload, launcher);
     assert_eq!(
         workload_namespace,
-        Some(reliaburger::onion::vip::name_to_id("default"))
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "default"
+        ))
     );
     assert_eq!(launcher_namespace, None);
 }
@@ -6566,12 +6584,16 @@ fn firewall_cleanup_refuses_frozen_maps_and_preserves_their_entries() {
     use reliaburger::sesame::firewall;
     let mut ebpf = load_ebpf();
     let cgroup = 0xDEAD_BEEF_CAFE_6201;
-    let key = FirewallKey {
-        src_cgroup_id: cgroup,
-        dst_app_id: 37,
-        _pad: 0,
-    };
-    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, cgroup, 19).unwrap();
+    let key = FirewallKey::from_cgroup(
+        cgroup,
+        reliaburger::onion::identity::KernelIdentity::of_destination("default", "x"),
+    );
+    firewall::write_cgroup_namespace_entry(
+        &mut ebpf.bpf,
+        cgroup,
+        reliaburger::onion::identity::KernelIdentity::of_namespace("nineteen"),
+    )
+    .unwrap();
     firewall::write_firewall_entry(
         &mut ebpf.bpf,
         key,
@@ -6584,14 +6606,19 @@ fn firewall_cleanup_refuses_frozen_maps_and_preserves_their_entries() {
     freeze_egress_map(&ebpf, "cgroup_namespace_map");
     let allow_removed = firewall::delete_firewall_entry(&mut ebpf.bpf, key);
     let namespace_removed = firewall::delete_cgroup_namespace_entry(&mut ebpf.bpf, cgroup);
-    let retained = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst_app_id).unwrap();
+    let retained = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst).unwrap();
     ebpf.detach().unwrap();
     assert!(allow_removed.is_err(), "accepted refused firewall removal");
     assert!(
         namespace_removed.is_err(),
         "accepted refused namespace removal"
     );
-    assert_eq!(retained.source_namespace_id, Some(19));
+    assert_eq!(
+        retained.source_namespace,
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "nineteen"
+        ))
+    );
     assert_eq!(retained.action, Some(firewall::FIREWALL_ALLOW));
 }
 
@@ -6602,12 +6629,16 @@ fn firewall_cleanup_confirms_removal_and_accepts_already_absent_entries() {
     use reliaburger::sesame::firewall;
     let mut ebpf = load_ebpf();
     let cgroup = 0xDEAD_BEEF_CAFE_6202;
-    let key = FirewallKey {
-        src_cgroup_id: cgroup,
-        dst_app_id: 37,
-        _pad: 0,
-    };
-    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, cgroup, 19).unwrap();
+    let key = FirewallKey::from_cgroup(
+        cgroup,
+        reliaburger::onion::identity::KernelIdentity::of_destination("default", "x"),
+    );
+    firewall::write_cgroup_namespace_entry(
+        &mut ebpf.bpf,
+        cgroup,
+        reliaburger::onion::identity::KernelIdentity::of_namespace("nineteen"),
+    )
+    .unwrap();
     firewall::write_firewall_entry(
         &mut ebpf.bpf,
         key,
@@ -6619,8 +6650,8 @@ fn firewall_cleanup_confirms_removal_and_accepts_already_absent_entries() {
     for _ in 0..2 {
         firewall::delete_firewall_entry(&mut ebpf.bpf, key).unwrap();
         firewall::delete_cgroup_namespace_entry(&mut ebpf.bpf, cgroup).unwrap();
-        let state = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst_app_id).unwrap();
-        assert_eq!(state.source_namespace_id, None);
+        let state = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst).unwrap();
+        assert_eq!(state.source_namespace, None);
         assert_eq!(state.action, None);
     }
     assert!(
@@ -6640,18 +6671,17 @@ fn firewall_reconciliation_retains_refused_cleanup_for_repeated_attempts() {
     for frozen in ["firewall_map", "cgroup_namespace_map"] {
         let mut ebpf = load_ebpf();
         let cgroup = 0xDEAD_BEEF_CAFE_6301;
-        let key = FirewallKey {
-            src_cgroup_id: cgroup,
-            dst_app_id: 37,
-            _pad: 0,
-        };
+        let key = FirewallKey::from_cgroup(
+            cgroup,
+            reliaburger::onion::identity::KernelIdentity::of_destination("default", "x"),
+        );
         let mut namespaces = Default::default();
         let mut rules = Default::default();
         firewall::reconcile_firewall_maps(
             &mut ebpf.bpf,
             &[CgroupNamespaceEntry {
                 cgroup_id: cgroup,
-                namespace_id: 19,
+                namespace: reliaburger::onion::identity::KernelIdentity::of_namespace("nineteen"),
             }],
             &[(
                 key,
@@ -6674,11 +6704,15 @@ fn firewall_reconciliation_retains_refused_cleanup_for_repeated_attempts() {
                 &mut rules,
                 &mut Default::default(),
             );
-            let retained =
-                firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst_app_id).unwrap();
+            let retained = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst).unwrap();
             assert!(result.is_err(), "forgot refused cleanup in {frozen}");
             assert!(namespaces.contains(&cgroup));
-            assert_eq!(retained.source_namespace_id, Some(19));
+            assert_eq!(
+                retained.source_namespace,
+                Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+                    "nineteen"
+                ))
+            );
             if frozen == "firewall_map" {
                 assert!(rules.contains(&key));
                 assert_eq!(retained.action, Some(firewall::FIREWALL_ALLOW));
@@ -6699,20 +6733,24 @@ fn firewall_reconciliation_retains_partial_publication_and_unrelated_entries() {
     let mut ebpf = load_ebpf();
     let cgroup = 0xDEAD_BEEF_CAFE_6302;
     let other = cgroup + 1;
-    let key = FirewallKey {
-        src_cgroup_id: cgroup,
-        dst_app_id: 37,
-        _pad: 0,
-    };
+    let key = FirewallKey::from_cgroup(
+        cgroup,
+        reliaburger::onion::identity::KernelIdentity::of_destination("default", "x"),
+    );
     let mut namespaces = Default::default();
     let mut rules = Default::default();
-    firewall::write_cgroup_namespace_entry(&mut ebpf.bpf, other, 23).unwrap();
+    firewall::write_cgroup_namespace_entry(
+        &mut ebpf.bpf,
+        other,
+        reliaburger::onion::identity::KernelIdentity::of_namespace("other"),
+    )
+    .unwrap();
     freeze_egress_map(&ebpf, "firewall_map");
     let result = firewall::reconcile_firewall_maps(
         &mut ebpf.bpf,
         &[CgroupNamespaceEntry {
             cgroup_id: cgroup,
-            namespace_id: 19,
+            namespace: reliaburger::onion::identity::KernelIdentity::of_namespace("nineteen"),
         }],
         &[(
             key,
@@ -6724,16 +6762,26 @@ fn firewall_reconciliation_retains_partial_publication_and_unrelated_entries() {
         &mut rules,
         &mut Default::default(),
     );
-    let state = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst_app_id).unwrap();
-    let unrelated = firewall::read_firewall_state(&mut ebpf.bpf, other, 0).unwrap();
+    let state = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst).unwrap();
+    let unrelated = firewall::read_cgroup_namespace(&mut ebpf.bpf, other).unwrap();
     ebpf.detach().unwrap();
     assert!(result.is_err());
     assert!(namespaces.contains(&cgroup));
     assert!(rules.contains(&key), "lost attempted publication");
     assert!(!namespaces.contains(&other), "claimed an unrelated entry");
-    assert_eq!(state.source_namespace_id, Some(19));
+    assert_eq!(
+        state.source_namespace,
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "nineteen"
+        ))
+    );
     assert_eq!(state.action, None);
-    assert_eq!(unrelated.source_namespace_id, Some(23));
+    assert_eq!(
+        unrelated,
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "other"
+        ))
+    );
 }
 
 #[test]
@@ -6743,18 +6791,17 @@ fn firewall_reconciliation_forgets_confirmed_removals_only() {
     use reliaburger::sesame::firewall::{self, CgroupNamespaceEntry};
     let mut ebpf = load_ebpf();
     let cgroup = 0xDEAD_BEEF_CAFE_6304;
-    let key = FirewallKey {
-        src_cgroup_id: cgroup,
-        dst_app_id: 37,
-        _pad: 0,
-    };
+    let key = FirewallKey::from_cgroup(
+        cgroup,
+        reliaburger::onion::identity::KernelIdentity::of_destination("default", "x"),
+    );
     let mut namespaces = Default::default();
     let mut rules = Default::default();
     firewall::reconcile_firewall_maps(
         &mut ebpf.bpf,
         &[CgroupNamespaceEntry {
             cgroup_id: cgroup,
-            namespace_id: 19,
+            namespace: reliaburger::onion::identity::KernelIdentity::of_namespace("nineteen"),
         }],
         &[(
             key,
@@ -6778,8 +6825,8 @@ fn firewall_reconciliation_forgets_confirmed_removals_only() {
         )
         .unwrap();
         assert!(namespaces.is_empty() && rules.is_empty());
-        let state = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst_app_id).unwrap();
-        assert_eq!(state.source_namespace_id, None);
+        let state = firewall::read_firewall_state(&mut ebpf.bpf, cgroup, key.dst).unwrap();
+        assert_eq!(state.source_namespace, None);
         assert_eq!(state.action, None);
     }
     ebpf.detach().unwrap();
@@ -6800,12 +6847,8 @@ async fn agent_namespace_binding_includes_outbound_only_workloads() {
     let (workload_namespace, launcher_namespace) = {
         let mut ebpf = fixture.ebpf.lock().await;
         (
-            firewall::read_firewall_state(&mut ebpf.bpf, workload, 0)
-                .unwrap()
-                .source_namespace_id,
-            firewall::read_firewall_state(&mut ebpf.bpf, launcher, 0)
-                .unwrap()
-                .source_namespace_id,
+            firewall::read_cgroup_namespace(&mut ebpf.bpf, workload).unwrap(),
+            firewall::read_cgroup_namespace(&mut ebpf.bpf, launcher).unwrap(),
         )
     };
     fixture.retire(name).await.unwrap();
@@ -6815,7 +6858,9 @@ async fn agent_namespace_binding_includes_outbound_only_workloads() {
     assert_ne!(workload, launcher);
     assert_eq!(
         workload_namespace,
-        Some(reliaburger::onion::vip::name_to_id("default"))
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "default"
+        ))
     );
     assert_eq!(launcher_namespace, None);
 }
@@ -6953,9 +6998,7 @@ async fn assert_source_policy_precedes_start() {
     let path = reliaburger::grill::cgroup::cgroup_path("default", &name, 0);
     let cgroup = egress::cgroup_id_of_path(&path);
     let namespace = if let Some(cgroup) = cgroup {
-        firewall::read_firewall_state(&mut ebpf.lock().await.bpf, cgroup, 0)
-            .unwrap()
-            .source_namespace_id
+        firewall::read_cgroup_namespace(&mut ebpf.lock().await.bpf, cgroup).unwrap()
     } else {
         None
     };
@@ -6963,9 +7006,9 @@ async fn assert_source_policy_precedes_start() {
         firewall::read_firewall_state(
             &mut ebpf.lock().await.bpf,
             cgroup,
-            u32::from(
-                VirtualIP::from_service_id(&ServiceId::new("backend", target_name.as_str())).0,
-            ),
+            reliaburger::onion::identity::KernelIdentity::of_service(VirtualIP::from_service_id(
+                &ServiceId::new("backend", target_name.as_str()),
+            )),
         )
         .unwrap()
         .action
@@ -7024,7 +7067,7 @@ async fn assert_source_policy_precedes_start() {
         !protected,
         "source-only ownership unexpectedly imposed an egress allowlist"
     );
-    let namespace_id = reliaburger::onion::vip::name_to_id("default");
+    let namespace_id = reliaburger::onion::identity::KernelIdentity::of_namespace("default");
     assert_eq!(
         namespace,
         Some(namespace_id),
@@ -7039,7 +7082,7 @@ async fn assert_source_policy_precedes_start() {
             .iter()
             .any(|owner| owner["instance_id"] == format!("default__{name}-0")
                 && owner["binding"]["phase"] == "Owned"
-                && owner["binding"]["source_namespace"] == namespace_id
+                && owner["binding"]["source_namespace"] == namespace_id.to_string()
                 && owner["binding"]["cgroup_id"].as_u64() == cgroup)
     );
 }
@@ -7201,9 +7244,8 @@ async fn source_only_checkpoint_failure_prevents_execution() {
         .any(|(operation, _)| operation == "start");
     let path = reliaburger::grill::cgroup::cgroup_path("default", name, 0);
     let cgroup = egress::cgroup_id_of_path(&path).unwrap();
-    let namespace = firewall::read_firewall_state(&mut fixture.ebpf.lock().await.bpf, cgroup, 0)
-        .unwrap()
-        .source_namespace_id;
+    let namespace =
+        firewall::read_cgroup_namespace(&mut fixture.ebpf.lock().await.bpf, cgroup).unwrap();
     fixture.crash().await;
     fixture.ebpf.lock().await.detach().unwrap();
     std::fs::remove_dir(path).unwrap();
@@ -7228,9 +7270,8 @@ async fn source_only_adoption_preserves_namespace_without_an_egress_allowlist() 
     assert_eq!(recovered.adopt_recorded_instances().await.unwrap(), 1);
     let path = reliaburger::grill::cgroup::cgroup_path("default", name, 0);
     let cgroup = egress::cgroup_id_of_path(&path).unwrap();
-    let namespace = firewall::read_firewall_state(&mut fixture.ebpf.lock().await.bpf, cgroup, 0)
-        .unwrap()
-        .source_namespace_id;
+    let namespace =
+        firewall::read_cgroup_namespace(&mut fixture.ebpf.lock().await.bpf, cgroup).unwrap();
     let allowlist = egress::egress_enforced(&mut fixture.ebpf.lock().await.bpf, cgroup).unwrap();
     let task = tokio::spawn(async move { recovered.run().await });
     let (response, result) = tokio::sync::oneshot::channel();
@@ -7249,7 +7290,9 @@ async fn source_only_adoption_preserves_namespace_without_an_egress_allowlist() 
     std::fs::remove_dir(path).unwrap();
     assert_eq!(
         namespace,
-        Some(reliaburger::onion::vip::name_to_id("default"))
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "default"
+        ))
     );
     assert!(!allowlist);
 }
@@ -7335,9 +7378,7 @@ impl reliaburger::grill::Grill for InitPolicyGrill {
         let mut bpf = self.bpf.lock().await;
         let (namespace, enforced) = if let Some(cgroup) = cgroup {
             (
-                reliaburger::sesame::firewall::read_firewall_state(&mut bpf.bpf, cgroup, 0)
-                    .unwrap()
-                    .source_namespace_id,
+                reliaburger::sesame::firewall::read_cgroup_namespace(&mut bpf.bpf, cgroup).unwrap(),
                 reliaburger::sesame::egress::egress_enforced(&mut bpf.bpf, cgroup).unwrap(),
             )
         } else {
@@ -7520,7 +7561,7 @@ async fn init_exit_preserves_policy_before_the_next_container_starts() {
         3,
         "expected two initialisers and the main workload: {observed:?}"
     );
-    let namespace = reliaburger::onion::vip::name_to_id("default");
+    let namespace = reliaburger::onion::identity::KernelIdentity::of_namespace("default");
     assert!(
         observed
             .iter()
@@ -7619,9 +7660,8 @@ async fn uncertain_initialiser_preserves_parent_policy_until_confirmed_retiremen
     let path = reliaburger::grill::cgroup::cgroup_path("default", &name, 0);
     let cgroup = reliaburger::sesame::egress::cgroup_id_of_path(&path).unwrap();
     let namespace =
-        reliaburger::sesame::firewall::read_firewall_state(&mut ebpf.lock().await.bpf, cgroup, 0)
-            .unwrap()
-            .source_namespace_id;
+        reliaburger::sesame::firewall::read_cgroup_namespace(&mut ebpf.lock().await.bpf, cgroup)
+            .unwrap();
     task.abort();
     let _ = task.await;
     let (_, receiver) = mpsc::channel(64);
@@ -7636,9 +7676,8 @@ async fn uncertain_initialiser_preserves_parent_policy_until_confirmed_retiremen
     recovered.set_onion_ebpf(Arc::clone(&ebpf)).await;
     let recovery_refused = recovered.adopt_recorded_instances().await.is_err();
     let recovered_namespace =
-        reliaburger::sesame::firewall::read_firewall_state(&mut ebpf.lock().await.bpf, cgroup, 0)
-            .unwrap()
-            .source_namespace_id;
+        reliaburger::sesame::firewall::read_cgroup_namespace(&mut ebpf.lock().await.bpf, cgroup)
+            .unwrap();
     refusal.store(false, std::sync::atomic::Ordering::SeqCst);
     let second = recovered.adopt_recorded_instances().await;
     let second_state = runtime.state(&initialiser).await.unwrap();
@@ -7661,7 +7700,9 @@ async fn uncertain_initialiser_preserves_parent_policy_until_confirmed_retiremen
     assert_eq!(first_state, reliaburger::grill::ContainerState::Running);
     assert_eq!(
         namespace,
-        Some(reliaburger::onion::vip::name_to_id("default")),
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "default"
+        )),
         "parent retirement lifted a live initialiser's policy"
     );
     assert!(
@@ -7670,7 +7711,9 @@ async fn uncertain_initialiser_preserves_parent_policy_until_confirmed_retiremen
     );
     assert_eq!(
         recovered_namespace,
-        Some(reliaburger::onion::vip::name_to_id("default")),
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            "default"
+        )),
         "recovery lifted policy before all launches stopped"
     );
     assert!(second.is_ok(), "confirmed retry failed: {second:?}");
@@ -8180,16 +8223,14 @@ async fn check_destination_grant_retirement(frozen: bool) {
     let name = name.as_str();
     let vip = VirtualIP::from_service_id(&ServiceId::new("default", name));
     let source = 0xDEAD_BEEF_CAFE_6401;
-    let original = FirewallKey {
-        src_cgroup_id: source,
-        dst_app_id: u32::from(vip.0),
-        _pad: 0,
-    };
-    let unrelated = FirewallKey {
-        src_cgroup_id: source,
-        dst_app_id: original.dst_app_id + 1,
-        _pad: 0,
-    };
+    let original = FirewallKey::from_cgroup(
+        source,
+        reliaburger::onion::identity::KernelIdentity::of_service(vip),
+    );
+    let unrelated = FirewallKey::from_cgroup(
+        source,
+        reliaburger::onion::identity::KernelIdentity::of_destination("default", "x"),
+    );
     {
         let mut kernel = fixture.ebpf.lock().await;
         // Represent grants retained in the kernel but absent from the agent's
@@ -8228,10 +8269,10 @@ async fn check_destination_grant_retirement(frozen: bool) {
     let (grant, other_grant) = {
         let mut kernel = fixture.ebpf.lock().await;
         (
-            firewall::read_firewall_state(&mut kernel.bpf, source, original.dst_app_id)
+            firewall::read_firewall_state(&mut kernel.bpf, source, original.dst)
                 .unwrap()
                 .action,
-            firewall::read_firewall_state(&mut kernel.bpf, source, unrelated.dst_app_id)
+            firewall::read_firewall_state(&mut kernel.bpf, source, unrelated.dst)
                 .unwrap()
                 .action,
         )

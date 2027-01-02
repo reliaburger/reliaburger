@@ -54,13 +54,12 @@ struct {
 } cgroup_namespace_map SEC(".maps");
 
 /* A delegated task's cgroup -> its run identity (namespace plus job). Grants
- * that name a job key firewall_map on SOURCE_IDENTITY_TAG | identity, so
- * they exist before any of the job's tasks does. */
+ * that name a job key firewall_map on that identity, so they exist before any of the job's tasks does. */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
     __type(key, __u64);
-    __type(value, __u32);
+    __type(value, struct identity);
     __uint(map_flags, BPF_F_NO_PREALLOC);
     RELIABURGER_MAP_PINNING
 } cgroup_source_map SEC(".maps");
@@ -155,25 +154,26 @@ static __always_inline struct cgroup_ns_value *source_namespace(__u64 cg)
 }
 
 /* Does namespace isolation refuse this caller a destination owned by
- * (namespace_id, app_id)? Same namespace passes; another namespace needs an
+ * (namespace, app)? Same namespace passes; another namespace needs an
  * explicit firewall_map grant from allow_from: one for the caller's own
  * cgroup (an app), or else one for the run identity its cgroup is bound to
  * (a delegated task, whose job allow_from names). */
-static __always_inline int isolation_denies(__u64 cg, __u32 namespace_id, __u32 app_id)
+static __always_inline int isolation_denies(__u64 cg, const struct identity *namespace,
+                                            const struct identity *app)
 {
     struct cgroup_ns_value *src = source_namespace(cg);
-    if (!src || src->namespace_id == namespace_id)
+    if (!src || same_identity(&src->namespace, namespace))
         return 0;
     struct firewall_key fw_key = {
         .src_cgroup_id = cg,
-        .dst_app_id    = app_id,
-        ._pad          = 0,
+        .dst           = *app,
     };
     struct firewall_value *fw = bpf_map_lookup_elem(&firewall_map, &fw_key);
     if (!fw) {
-        __u32 *identity = bpf_map_lookup_elem(&cgroup_source_map, &cg);
-        if (identity) {
-            fw_key.src_cgroup_id = SOURCE_IDENTITY_TAG | (__u64)*identity;
+        struct identity *source = bpf_map_lookup_elem(&cgroup_source_map, &cg);
+        if (source) {
+            fw_key.src_cgroup_id = 0;
+            fw_key.src = *source;
             fw = bpf_map_lookup_elem(&firewall_map, &fw_key);
         }
     }
@@ -195,7 +195,12 @@ static __always_inline int real_destination_denied(__u64 cg, __u32 ip_be, __u16 
         key.port = DESTINATION_ANY_PORT;
         owner = bpf_map_lookup_elem(&destination_map, &key);
     }
-    return owner && isolation_denies(cg, owner->namespace_id, owner->app_id);
+    if (!owner)
+        return 0;
+    /* Nobody can tell whose it is, so nobody in a namespace gets there. */
+    if (owner->contested)
+        return source_namespace(cg) != 0;
+    return isolation_denies(cg, &owner->namespace, &owner->app);
 }
 
 /* The IPv4 address inside a v4-mapped IPv6 destination, or 0 when the
@@ -429,7 +434,7 @@ no_fault:
      * is installed before any delegated descendant can start. Checked before
      * the backend count, so another namespace can't tell an empty service
      * from a full one. --- */
-    if (isolation_denies(bpf_get_current_cgroup_id(), val->namespace_id, val->app_id))
+    if (isolation_denies(bpf_get_current_cgroup_id(), &val->namespace, &val->app))
         return ROUTE_DENY;  /* cross-namespace denied */
 
     if (val->count == 0)

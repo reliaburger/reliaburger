@@ -36,14 +36,12 @@ mod tests {
     /// the prepare phase copied it, with the backend's health as given.
     fn checkpoint(healthy: bool) -> serde_json::Value {
         serde_json::json!({
-            "schema": 4,
+            "schema": 5,
             "inventory": {
                 "services": [{
                     "entry": {
                         "app_name": "reboot-vcnyxj",
                         "namespace": "default",
-                        "namespace_id": 1455585218,
-                        "app_id": 2139137984_u32,
                         "vip": "127.128.167.192",
                         "port": 8080,
                         "backends": [{
@@ -157,7 +155,7 @@ mod tests {
             after["inventory"]["healthy"] = true.into();
         }));
         assert_erased(&changed(|after| {
-            after["schema"] = 5.into();
+            after["schema"] = 6.into();
         }));
     }
 }

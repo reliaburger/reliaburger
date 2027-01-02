@@ -18,6 +18,9 @@ use crate::onion::{service_id::ServiceId, service_map::ServiceMap, types::Servic
 
 const CHECKPOINT: &str = "discovery.json";
 const LIMIT: u64 = 16 * 1024 * 1024;
+/// The checkpoint's format. 5 no longer records the kernel's numbers for a
+/// service, which follow from its namespace and address.
+const SCHEMA: u32 = 5;
 
 /// Whether the original service can still have published routes or grants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,7 +424,7 @@ fn service_for_launch(
 
 fn read_checkpoint(directory: &Path) -> io::Result<DiscoveryInventory> {
     let checkpoint: Checkpoint = read_json(&directory.join(CHECKPOINT), LIMIT, Access::Exclusive)?;
-    if checkpoint.schema != 4 {
+    if checkpoint.schema != SCHEMA {
         return Err(io::Error::other("unsupported discovery checkpoint schema"));
     }
     validate(&checkpoint.inventory)?;
@@ -435,7 +438,7 @@ fn write_checkpoint(directory: &Path, inventory: &DiscoveryInventory) -> io::Res
 /// The checkpoint file's exact contents for `inventory`.
 fn checkpoint_bytes(inventory: &DiscoveryInventory) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&Checkpoint {
-        schema: 4,
+        schema: SCHEMA,
         inventory: inventory.clone(),
     })?)
 }
@@ -732,7 +735,7 @@ mod tests {
         assert!(DiscoveryJournal::open(&path).is_err());
         let wire: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join(CHECKPOINT)).unwrap()).unwrap();
-        assert_eq!(wire["schema"], 4);
+        assert_eq!(wire["schema"], SCHEMA);
     }
 
     #[test]
@@ -1252,7 +1255,6 @@ mod tests {
         let mut original = inventory();
         original.services[0].entry.vip =
             crate::onion::vip::VirtualIP("127.128.12.34".parse().unwrap());
-        original.services[0].entry.app_id = u32::from(original.services[0].entry.vip.0);
         owner.save(original.clone()).unwrap();
         assert_eq!(
             std::fs::metadata(path.join(CHECKPOINT))

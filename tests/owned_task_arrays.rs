@@ -997,7 +997,7 @@ async fn delegated_namespace_isolation_and_policy_loss(isolation: &str) {
     reliaburger::sesame::firewall::write_cgroup_namespace_entry(
         &mut kernel.lock().await.bpf,
         cgroup,
-        reliaburger::onion::vip::name_to_id(&namespace),
+        reliaburger::onion::identity::KernelIdentity::of_namespace(&namespace),
     )
     .unwrap();
     let (_commands, commands) = tokio::sync::mpsc::channel(8);
@@ -1015,10 +1015,11 @@ async fn delegated_namespace_isolation_and_policy_loss(isolation: &str) {
         .unwrap();
     adopter.adopt_recorded_instances().await.unwrap();
     assert_eq!(
-        reliaburger::sesame::firewall::read_firewall_state(&mut kernel.lock().await.bpf, cgroup, 0)
-            .unwrap()
-            .source_namespace_id,
-        Some(reliaburger::onion::vip::name_to_id(&namespace)),
+        reliaburger::sesame::firewall::read_cgroup_namespace(&mut kernel.lock().await.bpf, cgroup)
+            .unwrap(),
+        Some(reliaburger::onion::identity::KernelIdentity::of_namespace(
+            &namespace
+        )),
         "application preflight removed the delegated owner's source",
     );
     // The startup pass clears only recorded, same-boot ancestry after owners retire.
@@ -1028,9 +1029,8 @@ async fn delegated_namespace_isolation_and_policy_loss(isolation: &str) {
         .await
         .unwrap();
     assert!(
-        reliaburger::sesame::firewall::read_firewall_state(&mut kernel.lock().await.bpf, cgroup, 0)
+        reliaburger::sesame::firewall::read_cgroup_namespace(&mut kernel.lock().await.bpf, cgroup)
             .unwrap()
-            .source_namespace_id
             .is_none()
     );
     server_cancel.cancel();
@@ -1203,7 +1203,7 @@ async fn runc_fresh_named_job_task_is_bound_to_its_job_and_egress_before_it_runs
             cgroup
         )
         .unwrap(),
-        Some(reliaburger::sesame::firewall::job_source_identity(
+        Some(reliaburger::onion::identity::KernelIdentity::of_source(
             &namespace, job
         )),
         "the running task's cgroup is not bound to its job"

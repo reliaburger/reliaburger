@@ -28,6 +28,21 @@ _Static_assert((MAX_BACKENDS & (MAX_BACKENDS - 1)) == 0,
 #define FIREWALL_DENY       0
 #define FIREWALL_ALLOW      1
 
+/* ---------- Identities -------------------------------------------------- */
+
+/* A namespace, a source of grants or a destination: 128 bits of a SHA-256
+ * over its name (KernelIdentity in src/onion/identity.rs). Wide enough that
+ * nobody can find a second name for one. No value is reserved. */
+struct identity {
+    __u64 word[2];
+};
+
+static __always_inline int same_identity(const struct identity *a,
+                                         const struct identity *b)
+{
+    return a->word[0] == b->word[0] && a->word[1] == b->word[1];
+}
+
 /* ---------- backend_map ------------------------------------------------- */
 
 struct backend_key {
@@ -46,8 +61,8 @@ struct backend_endpoint {
 struct backend_value {
     __u32 count;
     __u32 rr_index;
-    __u32 app_id;
-    __u32 namespace_id;
+    struct identity app;
+    struct identity namespace;
     struct backend_endpoint backends[MAX_BACKENDS];
 };
 
@@ -69,21 +84,17 @@ struct view_lease_value {
 
 /* ---------- firewall_map ------------------------------------------------ */
 
+/* The source is one cgroup, or everything cgroup_source_map binds to one
+ * name. Cgroup ids start at 1, so cgroup 0 always means the second sort. */
 struct firewall_key {
     __u64 src_cgroup_id;
-    __u32 dst_app_id;
-    __u32 _pad;
+    struct identity src;    /* all zeroes when the source is one cgroup */
+    struct identity dst;
 };
 
 struct firewall_value {
     __u32 action;  /* FIREWALL_DENY or FIREWALL_ALLOW */
 };
-
-/* A firewall_key source with this bit set names a run identity from
- * cgroup_source_map (namespace plus job), not one cgroup. Kernel cgroup ids
- * never reach bit 63. Must match SOURCE_IDENTITY_TAG in
- * src/sesame/firewall.rs. */
-#define SOURCE_IDENTITY_TAG  (1ULL << 63)
 
 /* ---------- destination_map --------------------------------------------- */
 
@@ -93,7 +104,6 @@ struct firewall_value {
  * same namespace rules as a VIP. */
 
 #define DESTINATION_ANY_PORT   0
-#define NAMESPACE_CONTESTED    0xFFFFFFFF  /* two owners claim it: deny all */
 
 struct destination_key {
     __u32 ip;     /* network byte order */
@@ -102,8 +112,10 @@ struct destination_key {
 };
 
 struct destination_value {
-    __u32 app_id;        /* the firewall_map destination identity */
-    __u32 namespace_id;  /* owning namespace, or NAMESPACE_CONTESTED */
+    struct identity app;        /* the firewall_map destination */
+    struct identity namespace;  /* owning namespace */
+    __u32 contested;            /* 1 = two owners claim it: deny all */
+    __u32 _pad;
 };
 
 /* ---------- cgroup_namespace_map ---------------------------------------- */
@@ -113,7 +125,7 @@ struct cgroup_ns_key {
 };
 
 struct cgroup_ns_value {
-    __u32 namespace_id;
+    struct identity namespace;
 };
 
 /* ---------- egress_map -------------------------------------------------- */
