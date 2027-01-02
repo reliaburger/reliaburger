@@ -5089,6 +5089,28 @@
           ]
         },
         {
+          "id": "legacy-ci-reliaburger-ebpf-a_namespace_cant_reach_one_that_shared_its_32_bit_number",
+          "binary": "reliaburger::ebpf",
+          "test": "a_namespace_cant_reach_one_that_shared_its_32_bit_number",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
+          "id": "legacy-ci-reliaburger-ebpf-a_job_cant_use_a_grant_that_names_another_job_with_the_same_32_bit_number",
+          "binary": "reliaburger::ebpf",
+          "test": "a_job_cant_use_a_grant_that_names_another_job_with_the_same_32_bit_number",
+          "requires": [
+            "linux-root-storage"
+          ],
+          "sources": [
+            "tests/ebpf.rs"
+          ]
+        },
+        {
           "id": "legacy-ci-reliaburger-ebpf-a_v4_mapped_connect_to_a_vip_reaches_a_backend",
           "binary": "reliaburger::ebpf",
           "test": "a_v4_mapped_connect_to_a_vip_reaches_a_backend",
