@@ -11,8 +11,21 @@ use super::bounded::{Capped, ShortText};
 use crate::meat::{AppId, NodeId};
 use crate::wrapper::app_metrics::LATENCY_BUCKETS_MS;
 
-/// Fewest requests in a window that can settle an error rate.
+/// Fewest requests in a window that can settle any error rate.
 pub const MIN_REQUESTS_FOR_ERROR_RATE: u64 = 100;
+
+/// Fewest requests that can settle an error rate of at most `bound`.
+///
+/// 100 requests without an error say nothing about 1 in 10,000. With three
+/// times as many requests as it takes to expect one error, a window without
+/// any is unlikely (5%) for an app that's over the bound. `0%` means "not one
+/// error", which no number of requests proves, so it asks for what `1%` does.
+pub fn requests_to_settle(bound: PartsPerMillion) -> u64 {
+    let ppm = if bound.0 == 0 { 10_000 } else { bound.0 };
+    3_000_000_u64
+        .div_ceil(u64::from(ppm))
+        .max(MIN_REQUESTS_FOR_ERROR_RATE)
+}
 
 /// Fewest timed requests in a window that can settle a p99: with 300, three
 /// slow ones are allowed and a fourth breaks the bound.
@@ -407,7 +420,7 @@ fn error_rate_outcome(bound: PartsPerMillion, counts: &RequestCounts) -> Outcome
     };
     settle(
         counts.asked(),
-        MIN_REQUESTS_FOR_ERROR_RATE,
+        requests_to_settle(bound),
         counts.errors,
         counts.abandoned,
         over,
@@ -724,8 +737,8 @@ mod tests {
     #[test]
     fn a_bound_no_more_traffic_could_save_is_broken() {
         // An app that answers only 500s mustn't stay for lack of traffic.
-        // Of 100 requests 1 may fail, so 2 failures of 2 settle it.
-        for (answered, errors) in [(99, 99), (2, 2)] {
+        // Of 300 requests 3 may fail, so 4 failures of 4 settle it.
+        for (answered, errors) in [(99, 99), (4, 4)] {
             assert_eq!(
                 verdict(window(counts(answered, errors, 0))),
                 Verdict::Failed(vec![Failure::Broken(Measure::ErrorRate)]),
@@ -740,21 +753,46 @@ mod tests {
     }
 
     #[test]
+    fn a_stricter_error_rate_needs_more_requests() {
+        for (ppm, needed) in [
+            (1_000_000, 100),
+            (50_000, 100),
+            (30_000, 100),
+            (29_999, 101),
+            (10_000, 300),
+            (100, 30_000),
+            (1, 3_000_000),
+            (0, 300),
+        ] {
+            assert_eq!(
+                requests_to_settle(PartsPerMillion(ppm)),
+                needed,
+                "{ppm} ppm"
+            );
+        }
+    }
+
+    #[test]
     fn too_few_requests_prove_nothing() {
         assert!(matches!(
             verdict(window(counts(150, 0, 3))),
             Verdict::Inconclusive(Doubt::TooFewRequests { .. })
         ));
         assert_eq!(
-            verdict(window(counts(99, 1, 0))),
+            verdict(window(counts(299, 3, 0))),
             Verdict::Inconclusive(Doubt::TooFewRequests {
                 measure: Measure::ErrorRate,
-                seen: 99,
-                needed: 100,
+                seen: 299,
+                needed: 300,
             })
         );
+        // 5% needs 100, so the p99's 300 is what's missing.
+        let loose_rate = Bounds {
+            error_rate: Some(PartsPerMillion(50_000)),
+            ..all_bounds()
+        };
         assert_eq!(
-            verdict(window(counts(299, 0, 0))),
+            judge(&loose_rate, &evidence(window(counts(299, 0, 0)))).verdict,
             Verdict::Inconclusive(Doubt::TooFewRequests {
                 measure: Measure::P99,
                 seen: 299,
