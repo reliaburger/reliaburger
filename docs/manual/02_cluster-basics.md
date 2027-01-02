@@ -258,13 +258,15 @@ than retiring it and enrolling a new one.
 
 **Never do that with a machine that has a council seat and lost its disk.**
 Under its old name it would still have a vote, but no memory of what the
-council had accepted, and an accepted change could be lost. Leave it switched
-off until another node has taken its seat. To check, ask the leader as in step
-1 of [A node that lost its seat](12_operations.md#a-node-that-lost-its-seat-while-it-was-down):
-the machine's name must be in neither `council` nor `learners`. The council
-only gives the seat to a live node that has caught up. So on a three-node
-cluster, where every node has a seat already, add a machine under a new name
-first. We haven't tried this replacement on real machines yet.
+council had accepted, and an accepted change could be lost. Enrol it as a new
+node, under a new name. While most of the council is up, the leader gives the
+dead member's seat to a live node that has caught up, which can be this one.
+We haven't tested that replacement yet.
+
+The old name is free to use again once its seat is gone. To check, ask the
+leader as in step 1 of [A node that lost its
+seat](12_operations.md#a-node-that-lost-its-seat-while-it-was-down): the name
+must be in neither `council` nor `learners`.
 
 ## Contributors: clusters from a checkout
 
