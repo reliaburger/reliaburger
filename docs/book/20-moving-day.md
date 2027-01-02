@@ -943,8 +943,9 @@ and the app's replica target drops by one for every forced stop recorded
 against it (`forced_stop_count`). Without that second part, the pass would
 see a volume app short of a replica and start one on another node, on an
 empty volume, which is the opposite of "leaves its data in place". When the
-drain ends, the target comes back, and a single-replica volume app goes home
-through the same `VolumeHome` path a stopped app takes.
+drain ends, the target comes back, and a volume app's replica goes home
+through the same `VolumeHome` path a stopped app takes. (For an app with two
+replicas it didn't, until #3488: see "The home a drain forgot" below.)
 
 Job work doesn't move either. Grants already skip a cordoned node (#2754). A
 chunk of a run that replays at least once (a task array, or a job with
@@ -1841,6 +1842,71 @@ The second thing was smaller. Deleting an app left its stops in the
 drain's record, so an app applied again under the same name ran short
 until an uncordon nobody would connect with it. `remove_app` drops them
 now.
+
+#### The home a drain forgot
+
+Take a database with two replicas, on `a` and `b`, each with its own volume.
+You run `relish drain a --force`, reboot `a`, and uncordon it. Where does the
+stopped replica start? We'd have said `a`, and so did the manual. It started
+on `c`, with nothing in it (#3488).
+
+The council did keep a record of where an app's volumes are,
+`last_placed_nodes`, and every non-empty decision replaced it. With one
+replica the drain's decision is empty, so the record survived, and that's the
+case we had tested. With two, the decision said "just `b`", and so did the
+record. After the uncordon the scheduler saw an app one replica short and
+picked a node by score. A node that has just rebooted scores lower than one
+that's been up for a day, so the most ordinary reason to drain a node was also
+the one that lost it its replica. It was wrong during the drain as well:
+`relish volumes` called the copy on `a` orphaned, and would have let you
+delete it.
+
+The record was a `Vec<NodeId>`, and a position in a list can't say "replica 0
+isn't running, and its data is on `a`". Now it's a map from the replica's
+ordinal to its node:
+
+```rust
+pub last_placed_nodes: Shared<HashMap<AppId, BTreeMap<u32, NodeId>>>,
+```
+
+A `BTreeMap` keeps its keys sorted, where a `HashMap` iterates in a different
+order on every run. That matters in a state machine: each council member has
+to reach the same answer from the same log, and "keep the lowest ordinals" is
+only the same answer if all of them see the ordinals in the same order.
+
+`record_homes` fills it. Placed replicas first, then the ones the app still
+wants but that have no placement, each with the home it had:
+
+```rust
+let unplaced: Vec<(u32, NodeId)> = recorded
+    .into_iter()
+    .flatten()
+    .filter(|(ordinal, _)| !homes.contains_key(ordinal))
+    // ... less the decommissioned nodes ...
+    .take(wanted.saturating_sub(homes.len()))
+    .map(|(ordinal, node)| (*ordinal, node.clone()))
+    .collect();
+homes.extend(unplaced);
+```
+
+`recorded` is an `Option<&BTreeMap>`, and an `Option` is also an iterator of
+zero or one items, so `into_iter().flatten()` walks the map if there is one
+and nothing if there isn't. No `if` needed.
+
+Notice what the function doesn't ask: whether a drain is on. Our first idea
+was to look the stopped replicas up in the drain's record. That leaves a gap.
+Uncordon `a` while it's still booting, and the drain's record is gone but the
+replica isn't back; if `b`'s replica moves to `c` in that minute, its decision
+would have wiped `a` from the list again. "The app wants two, one is placed,
+so one home is owed" covers both, and a scale-down too: the app wants one, one
+is placed, nothing is owed, and `a`'s copy really is orphaned.
+
+Keeping the record was half of the fix. The scheduler only read it for an app
+with no placement at all, so it would have ignored it. It now asks for each
+missing replica, and skips those a drain still holds. And once a home can be
+empty and spoken for, other code has to know it. A volume is one per app and
+node, so the council refuses to move `b`'s replica onto `a` while `a` waits
+for its own.
 
 An OS rollout's drain is never forced, so none of this applies to it. Its
 waiting replica stays on the node through the reboot, as before.

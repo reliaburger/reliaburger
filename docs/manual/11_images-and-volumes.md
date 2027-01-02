@@ -839,7 +839,10 @@ declares that mount path, or when the app keeps its volume on other nodes now
 and this copy was left behind. Scaling a volume app down leaves copies behind
 this way: from three replicas to one, the two nodes it no longer runs on keep
 their copies, and they show as orphaned. Nothing removes them by itself, since
-scaling up again may use one. `relish wtf` reports each one as a
+scaling up again may use one. A replica that
+[`relish drain --force`](12_operations.md#taking-a-node-out-of-service) stopped keeps its
+copy: it isn't orphaned, and removing it is refused until you scale the app
+down, delete it or stop it. `relish wtf` reports each one as a
 `volume-orphaned` warning, with its node and size. A volume is `stopped` when
 its app is stopped (`relish stop`): the app still owns it, so `relish wtf`
 says nothing, but you may remove it, and the app then starts on an empty

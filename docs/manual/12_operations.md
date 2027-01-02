@@ -661,7 +661,14 @@ only blocked work is left: `relish drain node-2 --move-volumes` moves each app w
 
 `--force` stops the blocked workloads. Their data stays on the node, and they
 stay stopped (not started anywhere else on an empty volume) until you
-uncordon the node; then a volume app goes back to its data. On a node with a
+uncordon the node; then each replica of a volume app goes back to its data,
+whether or not the app has others running. Until then the node still counts as
+one of the app's homes: `relish volumes` doesn't call the volume there orphaned, and
+`relish volumes delete` refuses to remove it. If you uncordon the node before
+it's back from its reboot, the stopped replica waits for it. The app's other
+replicas keep running meanwhile, but the scheduler starts no new ones. If the
+node never comes back, `relish decommission-node` gives up its data and the
+replica starts elsewhere on an empty volume. On a node with a
 snapshot schedule, each leaves one last snapshot of its managed volumes
 ([Snapshots](11_images-and-volumes.md#snapshots)). If you can't wait for the
 node, [restore the app's archive](11_images-and-volumes.md#restoring-onto-any-node)
@@ -705,7 +712,8 @@ uncordon starts nothing. Scale it up and it still runs one short.
 its stopped replica stays stopped until you uncordon. For an app with a
 volume, mind the order: scale it down and up again during the drain, and
 the new replica starts on another node with an empty volume, while the
-stopped one's data stays on the drained node. Delete
+stopped one's data stays on the drained node, orphaned from the scale-down on.
+Delete
 the app and its stopped replicas are forgotten, so an app you apply again
 under the same name starts at its full count. The status lists the stopped
 replica with the scheduler's reason, and each app that runs short:

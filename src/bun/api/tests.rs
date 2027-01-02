@@ -10134,7 +10134,7 @@ fn council_app_evidence_names_the_volume_home_whose_labels_are_unheard() {
     desired.apps.insert(db.clone(), spec);
     desired
         .last_placed_nodes
-        .insert(db, vec![crate::meat::NodeId::new("node-2")]);
+        .insert(db, [(0, crate::meat::NodeId::new("node-2"))].into());
     let live: std::collections::HashSet<String> = ["node-1", "node-2"].map(String::from).into();
     let mut known = super::node_info::LeaderKnowledge::default();
     known
@@ -10258,7 +10258,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
     stopped.scheduling.insert(db.clone(), Vec::new());
     stopped
         .last_placed_nodes
-        .insert(db.clone(), vec![crate::meat::NodeId::new("node-3")]);
+        .insert(db.clone(), [(0, crate::meat::NodeId::new("node-3"))].into());
     assert_eq!(homes(&stopped)[0].1, ["node-3".to_string()]);
 
     let mut retired = desired.clone();
@@ -10281,7 +10281,7 @@ fn council_app_evidence_names_the_nodes_holding_an_apps_volume() {
 
 /// #3367 review: the leader names every node where a forced drain stopped a
 /// replica that keeps its data in a managed volume there. Nothing else in
-/// the row does: with another replica left, its homes are the others'.
+/// the row says a drain holds it: its homes name every replica's node.
 #[test]
 fn council_app_evidence_names_where_a_forced_drain_stopped_a_volume_app() {
     use crate::cluster::drain::{DrainOptions, DrainOwner, DrainRecord, forced_stops};
@@ -10318,12 +10318,12 @@ fn council_app_evidence_names_where_a_forced_drain_stopped_a_volume_app() {
             },
         );
         placed.retain(|placement| placement.node_id.0 != "node-1");
-        let last = if placed.is_empty() {
-            vec![crate::meat::NodeId::new("node-1")]
-        } else {
-            placed.iter().map(|p| p.node_id.clone()).collect()
-        };
-        desired.last_placed_nodes.insert(db.clone(), last);
+        desired.last_placed_nodes.insert(
+            db.clone(),
+            (0..)
+                .zip(nodes.iter().map(|node| crate::meat::NodeId::new(*node)))
+                .collect(),
+        );
         desired.scheduling.insert(db, placed);
         change(&mut desired);
         let row =

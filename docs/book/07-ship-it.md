@@ -1709,7 +1709,7 @@ Nothing had deleted anything. A stopped app is scheduled at zero replicas, so th
 
 The soak had passed this case before only by luck. It pins its own volume apps to nodes 2 and 3, so a fresh app usually landed on node 1 both times. And until the previous fix, when it didn't, the exec went to the wrong node and failed with a 404, which looked like a test bug.
 
-The fix is one more field in desired state, `last_placed_nodes`, which the state machine fills from every decision that places something and leaves alone when a decision is empty. `relish delete` clears it. The planner consults it only when an app with a managed volume has no placement left to keep:
+The fix is one more field in desired state, `last_placed_nodes`, which the state machine fills from every decision that places something and leaves alone when a decision is empty. `relish delete` clears it. The planner consults it only when an app with a managed volume has no placement left to keep (since #3488 it does so for each missing replica: chapter 20's "The home a drain forgot" has the bug that taught us):
 
 ```rust
 struct VolumeHome<'a> {

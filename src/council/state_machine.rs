@@ -717,7 +717,9 @@ impl StateMachineInner {
                 });
                 self.state
                     .last_placed_nodes
-                    .insert(replica.app.clone(), vec![target.clone()]);
+                    .entry(replica.app.clone())
+                    .or_default()
+                    .insert(replica.ordinal, target.clone());
                 return None;
             }
             if restoring
@@ -777,24 +779,10 @@ impl StateMachineInner {
 
     /// Write one checked decision of a placement pass.
     fn write_scheduling_decision(&mut self, decision: &crate::meat::SchedulingDecision) {
-        // A stop commits an empty decision; where the app ran must
-        // outlive it, because that's where its managed volumes are.
-        // Recorded in ordinal order, so a returning app gets each
-        // home's ordinal back.
-        if !decision.placements.is_empty() {
-            let mut placed: Vec<_> = decision.placements.iter().collect();
-            placed.sort_by_key(|placement| placement.ordinal);
-            self.state.last_placed_nodes.insert(
-                decision.app_id.clone(),
-                placed
-                    .into_iter()
-                    .map(|placement| placement.node_id.clone())
-                    .collect(),
-            );
-        }
         self.state
             .scheduling
             .insert(decision.app_id.clone(), decision.placements.clone());
+        crate::cluster::orchestrate::record_homes(&mut self.state, &decision.app_id);
         // Here, before any move can hand the replica a later epoch: that's
         // what tells a fresh start from a move (#3453).
         if let Some((home, epoch)) = crate::standby::node::placed(&self.state, &decision.app_id) {
@@ -1844,6 +1832,7 @@ impl StateMachineInner {
                 } else {
                     self.state.autoscale_overrides.push((key, replicas));
                 }
+                crate::cluster::orchestrate::record_homes(&mut self.state, app_id);
             }
             RaftRequest::GitOpsCoordinatorElection(election) => {
                 self.state.gitops_coordinator = Some(election.clone());
@@ -4642,6 +4631,9 @@ impl StateMachineInner {
             self.state.gitops_owned.apps.remove(app_id);
         }
         self.state.apps.insert(app_id.clone(), spec.clone());
+        // A scale-down gives up the homes of replicas that aren't running,
+        // and this may be the only entry that says so (#3488).
+        crate::cluster::orchestrate::record_homes(&mut self.state, app_id);
         // A new spec without a declared one beside it (a rollback, say)
         // is its own declaration. The same spec again, a GitOps adoption,
         // keeps the declared spec it was filled from (#1118).
@@ -6189,13 +6181,19 @@ mod tests {
         .unwrap();
         let state = sm.desired_state().await;
         assert!(state.scheduling[&app_id].is_empty());
-        assert_eq!(state.last_placed_nodes[&app_id], [NodeId::new("node-2")]);
+        assert_eq!(
+            state.last_placed_nodes[&app_id],
+            [(0, NodeId::new("node-2"))].into()
+        );
 
         sm.apply_fixture(vec![decision(5, &["node-3"])])
             .await
             .unwrap();
         let state = sm.desired_state().await;
-        assert_eq!(state.last_placed_nodes[&app_id], [NodeId::new("node-3")]);
+        assert_eq!(
+            state.last_placed_nodes[&app_id],
+            [(0, NodeId::new("node-3"))].into()
+        );
 
         let delete = normal_entry(
             1,
@@ -6244,7 +6242,7 @@ mod tests {
         assert!(matches!(refused[0], CouncilResponse::Refused { .. }));
         assert!(!sm.desired_state().await.scheduling.contains_key(&app_id));
 
-        // Listed out of ordinal order, the nodes are still remembered in it.
+        // Listed out of ordinal order, each node is remembered by its own.
         sm.apply_fixture(vec![decision(
             2,
             vec![placement("node-2", 1), placement("node-1", 0)],
@@ -6253,7 +6251,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sm.desired_state().await.last_placed_nodes[&app_id],
-            [NodeId::new("node-1"), NodeId::new("node-2")]
+            [(0, NodeId::new("node-1")), (1, NodeId::new("node-2"))].into()
         );
     }
 
@@ -18315,7 +18313,12 @@ mod tests {
         assert_eq!(node_of(&inner, &app_id, 0), "a", "other replicas stay");
         assert_eq!(
             inner.state.last_placed_nodes[&app_id],
-            vec![NodeId::new("a"), NodeId::new("d"), NodeId::new("c")]
+            [
+                (0, NodeId::new("a")),
+                (1, NodeId::new("d")),
+                (2, NodeId::new("c"))
+            ]
+            .into()
         );
         let replica = crate::moves::Replica {
             app: app_id.clone(),
@@ -18451,7 +18454,7 @@ mod tests {
         );
         assert_eq!(
             inner.state.last_placed_nodes[&app_id],
-            vec![NodeId::new("b")],
+            [(0, NodeId::new("b"))].into(),
             "the home is the target"
         );
         let replica = crate::moves::Replica {
@@ -18676,7 +18679,7 @@ mod tests {
                 );
                 assert_eq!(
                     inner.state.last_placed_nodes[&app_id],
-                    vec![NodeId::new("a")],
+                    [(0, NodeId::new("a"))].into(),
                     "the old home stays the only one"
                 );
                 assert!(inner.state.stopped_apps.contains(&app_id));
@@ -18696,7 +18699,7 @@ mod tests {
                 assert!(cancel.contains("past activation"), "{cancel}");
                 assert_eq!(
                     inner.state.last_placed_nodes[&app_id],
-                    vec![NodeId::new("b")]
+                    [(0, NodeId::new("b"))].into()
                 );
             }
         }
@@ -19565,9 +19568,9 @@ mod tests {
         }
     }
 
-    // --- A forced drain and a volume's home (probe, 1 January 2027) ---------
+    // --- A forced drain and a volume's home (#3488) -------------------------
 
-    /// What the probe saw of `db`: its placements as `(node, ordinal)`
+    /// What a test saw of `db`: its placements as `(node, ordinal)`
     /// pairs, and the nodes the council remembers it last ran on.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct HomeView {
@@ -19575,7 +19578,7 @@ mod tests {
         last_placed_nodes: Vec<String>,
     }
 
-    /// A cluster for the forced-drain probe: the real state machine, with
+    /// A cluster for the forced-drain tests: the real state machine, with
     /// the leader's real placement pass committed through it, so
     /// `last_placed_nodes` is what the council writes, not a test's copy.
     struct HomeProbe {
@@ -19586,6 +19589,8 @@ mod tests {
         /// A node that has just rebooted: it reports ten minutes of uptime,
         /// where every other node reports a day.
         rebooted: Option<&'static str>,
+        /// A node out of the cluster, as one that is rebooting is.
+        away: Option<&'static str>,
     }
 
     impl HomeProbe {
@@ -19637,6 +19642,7 @@ mod tests {
                 db,
                 nodes: nodes.to_vec(),
                 rebooted: None,
+                away: None,
             };
             assert!(
                 probe.settle().is_empty(),
@@ -19658,7 +19664,12 @@ mod tests {
                     labels: std::collections::BTreeMap::<String, String>::new().into(),
                     ready: true,
                     cordoned: false,
-                    capabilities: crate::meat::cluster_state::NodeCapabilities::container_runtime(),
+                    capabilities: crate::meat::cluster_state::NodeCapabilities {
+                        // What an app with a standby needs of its home.
+                        writer_lease: true,
+                        volume_snapshots: true,
+                        ..crate::meat::cluster_state::NodeCapabilities::container_runtime()
+                    },
                     app_replicas: Default::default(),
                     uptime_secs: if self.rebooted == Some(*name) {
                         600
@@ -19673,6 +19684,7 @@ mod tests {
                 alive: self
                     .nodes
                     .iter()
+                    .filter(|(name, _)| self.away != Some(*name))
                     .map(|(name, _)| NodeId::new(*name))
                     .collect(),
                 ..Default::default()
@@ -19732,7 +19744,7 @@ mod tests {
                     .state
                     .last_placed_nodes
                     .get(&self.db)
-                    .map(|nodes| nodes.iter().map(|node| node.0.clone()).collect())
+                    .map(|homes| homes.values().map(|node| node.0.clone()).collect())
                     .unwrap_or_default(),
             }
         }
@@ -19808,7 +19820,7 @@ mod tests {
         }
     }
 
-    /// Probe (set-up i): `db` has a managed volume and a replica on each of
+    /// `db` has a managed volume and a replica on each of
     /// `a` and `b`; a third node `c` has room for one. `relish drain --force
     /// a` stops the replica on `a`, whose data stays there. While the drain
     /// lasts it starts nowhere else, and after `relish uncordon a` it is
@@ -19820,9 +19832,9 @@ mod tests {
         let [before, during, after] = probe.force_drain_a_then_uncordon("two replicas, c has room");
         assert_eq!(before, home_view(&[("a", 0), ("b", 1)], &["a", "b"]));
         assert_eq!(
-            during.placed,
-            [("b".to_string(), 1)],
-            "stopped on a, and started nowhere else while the drain lasts"
+            during,
+            home_view(&[("b", 1)], &["a", "b"]),
+            "stopped on a, started nowhere else while the drain lasts, and a is still a home"
         );
         assert_eq!(
             after.placed,
@@ -19832,7 +19844,7 @@ mod tests {
         assert_eq!(after.last_placed_nodes, ["a", "b"]);
     }
 
-    /// Probe (set-up ii): as above, but no other node has room for the
+    /// As above, but no other node has room for the
     /// replica: `a` and `b` fit one each, and `c` is too small.
     #[test]
     fn a_forced_drain_of_one_of_two_volume_replicas_keeps_its_home_when_no_other_node_has_room() {
@@ -19840,12 +19852,12 @@ mod tests {
         let [before, during, after] =
             probe.force_drain_a_then_uncordon("two replicas, no room elsewhere");
         assert_eq!(before, home_view(&[("a", 0), ("b", 1)], &["a", "b"]));
-        assert_eq!(during.placed, [("b".to_string(), 1)]);
+        assert_eq!(during, home_view(&[("b", 1)], &["a", "b"]));
         assert_eq!(after.placed, [("a".to_string(), 0), ("b".to_string(), 1)]);
         assert_eq!(after.last_placed_nodes, ["a", "b"]);
     }
 
-    /// Probe: the same with the drained home holding the higher ordinal,
+    /// The same with the drained home holding the higher ordinal,
     /// so the result doesn't hang on which replica is drained.
     #[test]
     fn a_forced_drain_of_the_second_volume_replica_keeps_its_home_when_another_node_has_room() {
@@ -19853,12 +19865,12 @@ mod tests {
         let [before, during, after] =
             probe.force_drain_a_then_uncordon("two replicas, a holds ordinal 1, c has room");
         assert_eq!(before, home_view(&[("b", 0), ("a", 1)], &["b", "a"]));
-        assert_eq!(during.placed, [("b".to_string(), 0)]);
+        assert_eq!(during, home_view(&[("b", 0)], &["b", "a"]));
         assert_eq!(after.placed, [("b".to_string(), 0), ("a".to_string(), 1)]);
         assert_eq!(after.last_placed_nodes, ["b", "a"]);
     }
 
-    /// Probe, the control: with one replica the forced drain leaves no
+    /// The control: with one replica the forced drain leaves no
     /// placement, so the uncordon reads `last_placed_nodes` and the replica
     /// goes home, though `b` and `c` have room.
     #[test]
@@ -19874,7 +19886,7 @@ mod tests {
         assert_eq!(after, home_view(&[("a", 0)], &["a"]));
     }
 
-    /// Probe: set-up (i) again, where the spare node's name sorts before
+    /// The first set-up again, where the spare node's name sorts before
     /// the drained home's. Every node scores the same, and the scheduler
     /// breaks a tie by node id, so this is the case where nothing but the
     /// home itself can bring the replica back to `z`.
@@ -19887,7 +19899,7 @@ mod tests {
             false,
         );
         assert_eq!(before, home_view(&[("z", 0), ("b", 1)], &["z", "b"]));
-        assert_eq!(during.placed, [("b".to_string(), 1)]);
+        assert_eq!(during, home_view(&[("b", 1)], &["z", "b"]));
         assert_eq!(
             after.placed,
             [("z".to_string(), 0), ("b".to_string(), 1)],
@@ -19896,7 +19908,7 @@ mod tests {
         assert_eq!(after.last_placed_nodes, ["z", "b"]);
     }
 
-    /// Probe: set-up (i) again, where the drained node was rebooted, which
+    /// The first set-up again, where the drained node was rebooted, which
     /// is what a drain is usually for. It reports ten minutes of uptime and
     /// the spare node a day, so the spare scores higher.
     #[test]
@@ -19905,7 +19917,7 @@ mod tests {
         let [before, during, after] =
             probe.force_drain_then_uncordon("two replicas, a rebooted, c has room", "a", true);
         assert_eq!(before, home_view(&[("a", 0), ("b", 1)], &["a", "b"]));
-        assert_eq!(during.placed, [("b".to_string(), 1)]);
+        assert_eq!(during, home_view(&[("b", 1)], &["a", "b"]));
         assert_eq!(
             after.placed,
             [("a".to_string(), 0), ("b".to_string(), 1)],
@@ -19914,7 +19926,7 @@ mod tests {
         assert_eq!(after.last_placed_nodes, ["a", "b"]);
     }
 
-    /// Probe: set-up (i) again, where the spare node is bigger than the
+    /// The first set-up again, where the spare node is bigger than the
     /// home, so it is the emptier one and scores higher.
     #[test]
     fn a_forced_drain_of_one_of_two_volume_replicas_keeps_its_home_when_another_node_is_emptier() {
@@ -19922,7 +19934,7 @@ mod tests {
         let [before, during, after] =
             probe.force_drain_a_then_uncordon("two replicas, c is four times a's size");
         assert_eq!(before, home_view(&[("a", 0), ("b", 1)], &["a", "b"]));
-        assert_eq!(during.placed, [("b".to_string(), 1)]);
+        assert_eq!(during, home_view(&[("b", 1)], &["a", "b"]));
         assert_eq!(
             after.placed,
             [("a".to_string(), 0), ("b".to_string(), 1)],
@@ -19931,7 +19943,7 @@ mod tests {
         assert_eq!(after.last_placed_nodes, ["a", "b"]);
     }
 
-    /// Probe, a second control: one replica on a rebooted home, with a
+    /// A second control: one replica on a rebooted home, with a
     /// bigger spare node. The home is read from `last_placed_nodes`, so the
     /// score doesn't come into it.
     #[test]
@@ -19942,5 +19954,355 @@ mod tests {
         assert_eq!(before, home_view(&[("a", 0)], &["a"]));
         assert_eq!(during, home_view(&[], &["a"]));
         assert_eq!(after, home_view(&[("a", 0)], &["a"]));
+    }
+
+    impl HomeProbe {
+        fn apply(&mut self, request: RaftRequest) {
+            let response = self.inner.apply_request(&request);
+            assert!(
+                !matches!(response, Some(CouncilResponse::Refused { .. })),
+                "{response:?}"
+            );
+        }
+
+        /// `relish drain --force <node>` and the passes after it.
+        fn force_drain(&mut self, node: &str) {
+            self.apply(drain_start(node, "alice", 600, true));
+            self.settle();
+        }
+
+        /// `relish uncordon <node>` and the passes after it.
+        fn uncordon(&mut self, node: &str) {
+            self.apply(uncordon(node, CordonReason::Operator));
+            self.settle();
+        }
+
+        /// Apply `db` with `replicas`, and the passes after it.
+        fn scale(&mut self, replicas: u32) {
+            let mut spec = self.inner.state.apps[&self.db].clone();
+            spec.replicas = crate::config::types::Replicas::Fixed(replicas);
+            self.apply(RaftRequest::AppSpec {
+                app_id: self.db.clone(),
+                spec: Box::new(spec),
+            });
+            self.settle();
+        }
+
+        /// The leader's row for `db`, with every node but `away` live.
+        fn row(&self) -> crate::bun::diagnostics::DesiredAppEvidence {
+            let live = self
+                .nodes
+                .iter()
+                .filter(|(name, _)| self.away != Some(*name))
+                .map(|(name, _)| (*name).to_string())
+                .collect();
+            crate::bun::api::council_app_evidence(
+                &self.inner.state,
+                Some(&live),
+                &Default::default(),
+            )
+            .remove(0)
+        }
+
+        /// Who has a claim on the copy of `db`'s volume that `node` holds.
+        fn ownership(&self, node: &str) -> crate::bun::volume_retirement::VolumeOwnership {
+            crate::bun::volume_retirement::volume_ownership(
+                &[self.row()],
+                node,
+                "default",
+                "db",
+                "/data",
+            )
+        }
+    }
+
+    const THREE_NODES: [(&str, u64); 3] = [("a", 4000), ("b", 4000), ("c", 16000)];
+
+    /// #3488: while a forced drain holds one of two replicas stopped, its
+    /// copy of the volume isn't orphaned, and removing it is refused.
+    #[test]
+    fn a_force_drained_replicas_volume_is_not_orphaned_while_another_replica_runs() {
+        use crate::bun::volume_retirement::{Unclaimed, VolumeClaim, VolumeOwnership};
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        assert_eq!(probe.row().volume_homes, ["a", "b"]);
+        assert_eq!(
+            probe.ownership("a"),
+            VolumeOwnership::Claimed(VolumeClaim::KeptForRestart { node: "a".into() })
+        );
+        // A scale-down retires the stopped replica, and then it is.
+        probe.scale(1);
+        assert!(matches!(
+            probe.ownership("a"),
+            VolumeOwnership::Unclaimed(Unclaimed::LeftBehind { .. })
+        ));
+    }
+
+    /// #3488: a council recovered in the middle of the drain holds the
+    /// drained home too, so a node that came back under its name on an
+    /// empty disk doesn't start the replica on an empty volume.
+    #[test]
+    fn a_recovery_during_a_forced_drain_holds_the_drained_home() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.inner.state.enter_recovery_epoch(0);
+        let both = ["a", "b"].map(|node| (probe.db.clone(), NodeId::new(node)));
+        assert_eq!(probe.inner.state.volume_holds, both.into());
+        assert_eq!(
+            crate::cluster::volume_hold::hold_releases(&probe.inner.state, &Default::default()),
+            None,
+            "the drained home's hold outlasts the drain"
+        );
+        probe.uncordon("a");
+        assert_eq!(probe.view(), home_view(&[("a", 0), ("b", 1)], &["a", "b"]));
+    }
+
+    /// The uncordon comes before the drained node is back from its reboot:
+    /// the replica waits for it, and a change to where the other one runs
+    /// (what a move's activation commits) doesn't make the council forget.
+    #[test]
+    fn an_uncordoned_home_still_away_is_waited_for_and_not_forgotten() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.away = Some("a");
+        assert_eq!(
+            probe.row().volume_home_away,
+            None,
+            "the drain holds the replica, not the node's absence"
+        );
+        probe.uncordon("a");
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["a", "b"]));
+        assert_eq!(probe.row().volume_home_away.as_deref(), Some("a"));
+
+        let mut moved = probe.inner.state.scheduling[&probe.db].clone();
+        moved[0].node_id = NodeId::new("c");
+        probe.apply(RaftRequest::SchedulingDecision(SchedulingDecision {
+            app_id: probe.db.clone(),
+            placements: moved,
+        }));
+        assert_eq!(probe.view(), home_view(&[("c", 1)], &["a", "c"]));
+
+        probe.away = None;
+        probe.settle();
+        assert_eq!(probe.view(), home_view(&[("a", 0), ("c", 1)], &["a", "c"]));
+    }
+
+    /// The drained node never comes back. Decommissioning it writes its
+    /// volumes off, so the replica starts elsewhere and the node is no
+    /// home any more.
+    #[test]
+    fn decommissioning_a_force_drained_home_releases_its_replica() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.away = Some("a");
+        probe.settle();
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["a", "b"]));
+        probe.apply(RaftRequest::DecommissionNode {
+            node_id: "a".into(),
+            retired_by: "operator".into(),
+            reason: "disk died".into(),
+            retired_at_unix_ms: 20,
+            membership_log_id: None,
+        });
+        assert_eq!(probe.row().volume_homes, ["b"]);
+        probe.settle();
+        assert_eq!(probe.view(), home_view(&[("c", 0), ("b", 1)], &["c", "b"]));
+    }
+
+    /// A scale-down during the drain retires the stopped replica, so its
+    /// node is no home any more: the uncordon starts nothing, and a later
+    /// scale-up is a new replica, which doesn't wait for that node.
+    #[test]
+    fn a_scale_down_during_a_forced_drain_gives_up_the_drained_home() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.scale(1);
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["b"]));
+        probe.scale(2);
+        assert_eq!(probe.view(), home_view(&[("c", 0), ("b", 1)], &["c", "b"]));
+        probe.uncordon("a");
+        assert_eq!(probe.view(), home_view(&[("c", 0), ("b", 1)], &["c", "b"]));
+
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.scale(1);
+        probe.uncordon("a");
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["b"]));
+        // The replica left has ordinal 1, and a stop and a start keep it.
+        probe.apply(RaftRequest::AppStop {
+            app_id: probe.db.clone(),
+        });
+        probe.settle();
+        probe.scale(1);
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["b"]));
+    }
+
+    /// The autoscaler's scale-down gives the drained home up as an apply's
+    /// does, in the entry that changes the count.
+    #[test]
+    fn an_autoscaler_scale_down_during_a_forced_drain_gives_up_the_drained_home() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        let mut spec = probe.inner.state.apps[&probe.db].clone();
+        spec.autoscale =
+            Some(toml::from_str("metric = \"cpu\"\ntarget = \"50%\"\nmin = 1\nmax = 5\n").unwrap());
+        probe.apply(RaftRequest::AppSpec {
+            app_id: probe.db.clone(),
+            spec: Box::new(spec),
+        });
+        probe.force_drain("a");
+        probe.apply(RaftRequest::AutoscaleOverride {
+            app_id: probe.db.clone(),
+            replicas: 1,
+            reason: "test".into(),
+        });
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["b"]));
+        probe.uncordon("a");
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["b"]));
+    }
+
+    /// A scale-up during the drain adds its replica beside the stopped one,
+    /// under an ordinal of its own, and the stopped one still goes home.
+    #[test]
+    fn a_scale_up_during_a_forced_drain_keeps_the_drained_home() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.scale(3);
+        assert_eq!(
+            probe.view(),
+            home_view(&[("b", 1), ("c", 2)], &["a", "b", "c"])
+        );
+        probe.uncordon("a");
+        assert_eq!(
+            probe.view(),
+            home_view(&[("a", 0), ("b", 1), ("c", 2)], &["a", "b", "c"])
+        );
+    }
+
+    /// Stopped and applied again during the drain, the app starts only the
+    /// replica the drain doesn't hold, where it was and under its own
+    /// ordinal; the other follows at the uncordon.
+    #[test]
+    fn a_stop_and_apply_during_a_forced_drain_starts_only_the_other_replica() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.apply(RaftRequest::AppStop {
+            app_id: probe.db.clone(),
+        });
+        probe.settle();
+        assert_eq!(probe.view(), home_view(&[], &["a", "b"]));
+        probe.scale(2);
+        assert_eq!(probe.view(), home_view(&[("b", 1)], &["a", "b"]));
+        probe.uncordon("a");
+        assert_eq!(probe.view(), home_view(&[("a", 0), ("b", 1)], &["a", "b"]));
+    }
+
+    /// Deleting the app gives up its homes. Applied again under the same
+    /// name during the drain, it's a new app, which starts at its full
+    /// count elsewhere and stays there at the uncordon.
+    #[test]
+    fn an_app_deleted_and_applied_again_during_a_forced_drain_has_new_homes() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        let spec = probe.inner.state.apps[&probe.db].clone();
+        probe.apply(RaftRequest::AppDelete {
+            app_id: probe.db.clone(),
+        });
+        probe.apply(RaftRequest::AppSpec {
+            app_id: probe.db.clone(),
+            spec: Box::new(spec),
+        });
+        probe.settle();
+        let placed = probe.view();
+        let mut nodes = placed.last_placed_nodes.clone();
+        nodes.sort();
+        assert_eq!(nodes, ["b", "c"]);
+        probe.uncordon("a");
+        assert_eq!(probe.view(), placed);
+    }
+
+    /// Two homes force-drained one after the other, with a spare that
+    /// scores higher: both are remembered, and each replica goes back to
+    /// its own, whichever node is uncordoned first.
+    #[test]
+    fn two_homes_force_drained_in_turn_each_get_their_replica_back() {
+        for first in ["a", "b"] {
+            let second = if first == "a" { "b" } else { "a" };
+            let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+            probe.force_drain("a");
+            probe.force_drain("b");
+            assert_eq!(probe.view(), home_view(&[], &["a", "b"]));
+            probe.uncordon(first);
+            let ordinal = u32::from(first == "b");
+            assert_eq!(
+                probe.view(),
+                home_view(&[(first, ordinal)], &["a", "b"]),
+                "{first} first"
+            );
+            probe.uncordon(second);
+            assert_eq!(
+                probe.view(),
+                home_view(&[("a", 0), ("b", 1)], &["a", "b"]),
+                "{first} first"
+            );
+        }
+    }
+
+    /// An app with a standby: the forced drain of its home and the uncordon
+    /// leave its home, its epoch and its standby's record as they were.
+    #[test]
+    fn a_forced_drain_of_an_app_with_a_standby_keeps_its_home() {
+        let mut probe = HomeProbe::new(&["a"], &THREE_NODES);
+        probe.inner = StateMachineInner::default();
+        standby_db(&mut probe.inner, "a", true);
+        probe.apply(standby_assign(&probe.db, "a", "b"));
+        probe.apply(standby_cut(&probe.db, 1, "b", 1));
+        probe.settle();
+        let standby = probe.inner.state.standbys.clone();
+        probe.force_drain("a");
+        assert_eq!(probe.view(), home_view(&[], &["a"]));
+        probe.uncordon("a");
+        assert_eq!(probe.view(), home_view(&[("a", 0)], &["a"]));
+        assert_eq!(
+            serde_json::to_value(&probe.inner.state.standbys).unwrap(),
+            serde_json::to_value(&standby).unwrap()
+        );
+    }
+
+    /// A daemon set has no home to go back to: a forced drain leaves its
+    /// copies and their record alone, and so does the uncordon.
+    #[test]
+    fn a_forced_drain_leaves_a_daemon_set_with_a_volume_as_it_was() {
+        let mut probe = HomeProbe::new(&["a", "b", "c"], &THREE_NODES);
+        let mut spec = probe.inner.state.apps[&probe.db].clone();
+        spec.replicas = crate::config::types::Replicas::DaemonSet;
+        probe.apply(RaftRequest::AppSpec {
+            app_id: probe.db.clone(),
+            spec: Box::new(spec),
+        });
+        probe.settle();
+        let before = probe.view();
+        assert_eq!(before.placed.len(), 3);
+        probe.force_drain("a");
+        assert_eq!(probe.view(), before);
+        assert!(probe.row().volume_homes.is_empty());
+        probe.uncordon("a");
+        assert_eq!(probe.view(), before);
+    }
+
+    /// A volume is one per app and node, so no other replica of the app may
+    /// move its own onto a home that waits for its replica.
+    #[test]
+    fn a_move_onto_a_home_that_waits_for_its_replica_is_refused() {
+        let mut probe = HomeProbe::new(&["a", "b"], &THREE_NODES);
+        probe.force_drain("a");
+        probe.away = Some("a");
+        probe.uncordon("a");
+        let reason = refusal(
+            probe
+                .inner
+                .apply_request(&move_request(&probe.db, 1, "b", "a")),
+        );
+        assert!(reason.contains("managed volume"), "{reason}");
+        probe.apply(move_request(&probe.db, 1, "b", "c"));
     }
 }

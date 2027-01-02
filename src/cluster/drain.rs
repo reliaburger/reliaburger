@@ -1873,6 +1873,9 @@ pub fn cold_move_plan(
                         &last.target == target && last.phase == crate::moves::MovePhase::Cancelled
                     })
                 };
+                // A node whose own replica hasn't come back to its volume yet
+                // can't take another's (#3488).
+                let homes = crate::cluster::orchestrate::homes_by_ordinal(desired, app, spec);
                 let mut candidates: Vec<&crate::meat::NodeId> = cache
                     .nodes()
                     .map(|candidate| &candidate.node_id)
@@ -1887,6 +1890,7 @@ pub fn cold_move_plan(
                             .contains_key(&candidate.0)
                     })
                     .filter(|candidate| !placements.iter().any(|p| &p.node_id == *candidate))
+                    .filter(|candidate| !homes.values().any(|home| home == *candidate))
                     .collect();
                 if candidates.is_empty() {
                     plan.waiting.push(ColdMoveWait {
@@ -1997,7 +2001,7 @@ pub fn cold_move_plan(
 
 /// Whether a forced drain, of any node, holds `app`'s replica `ordinal`
 /// stopped.
-fn is_forced_stop(
+pub(crate) fn is_forced_stop(
     desired: &crate::council::types::DesiredState,
     app: &AppId,
     ordinal: u32,
@@ -2155,8 +2159,8 @@ fn stops_still_held(
 }
 
 /// The nodes where a forced drain holds one of `app`'s replicas stopped on
-/// the data in its managed volumes (#3367), sorted. Neither the app's
-/// placements nor its homes say so while it has a replica elsewhere.
+/// the data in its managed volumes (#3367), sorted. The app's homes name
+/// such a node too (#3488), but not that a drain holds the replica there.
 ///
 /// A node whose replica a move, a restore or a failover took over isn't one:
 /// its copy is an old one, and its stop ended with the handover
@@ -2679,6 +2683,34 @@ mod tests {
             move_record(8, MovePhase::Prepared, "n1", "n2"),
         );
         assert!(ask(&desired).is_empty());
+    }
+
+    /// #3488: n3 holds the volume of a replica that hasn't come back to it
+    /// yet, so the drain moves n1's replica to busier n2 instead: on n3 the
+    /// two would share, or overwrite, one volume.
+    #[test]
+    fn a_cold_move_never_targets_a_home_that_waits_for_its_own_replica() {
+        use crate::moves::{MoveChange, VolumeTransport};
+        let mut desired = volume_app_drained();
+        let db = AppId::new("db", "default");
+        desired.apps.get_mut(&db).unwrap().replicas = Replicas::Fixed(2);
+        desired
+            .last_placed_nodes
+            .insert(db, [(0, NodeId::new("n1")), (1, NodeId::new("n3"))].into());
+        let web = AppId::new("web", "default");
+        desired.apps.insert(web.clone(), spec(r#"image = "web:1""#));
+        desired.scheduling.insert(web, vec![placed("n2", 0)]);
+        let mut cache = crate::meat::cluster_state::ClusterStateCache::new();
+        for name in ["n1", "n2", "n3"] {
+            cache.set_node(node(name));
+        }
+        let alive = ["n1", "n2", "n3"].map(NodeId::new).into();
+        let transport = VolumeTransport::NodeCertificates;
+        let requests = cold_move_requests(&desired, &cache, &alive, transport, false, 1);
+        let [MoveChange::Request { target, .. }] = requests.as_slice() else {
+            panic!("{requests:?}")
+        };
+        assert_eq!(target.0, "n2");
     }
 
     /// #659: each request comes with the choice behind its target, and a

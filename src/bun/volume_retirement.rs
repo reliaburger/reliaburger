@@ -69,9 +69,10 @@ pub enum VolumeOwnership {
 /// stopped: a stopped app's volume may be removed wherever it lies.
 ///
 /// A drain (#656) relies on this: a volume app it waits for stays placed on
-/// the drained node, so its copy is claimed, and one a forced drain stops
-/// reads as stopped, which only an explicit removal clears. Cordoning a node
-/// changes no placement, so it changes no answer here.
+/// the drained node, so its copy is claimed, and a replica a forced drain
+/// stops keeps its home, so its copy is claimed until the uncordon too, with
+/// or without other replicas running (#3488). Cordoning a node changes no
+/// placement, so it changes no answer here.
 ///
 /// A cold move (#657) claims both of its copies, the source's and the
 /// target's, for as long as it holds the replica: the source's until the

@@ -812,8 +812,8 @@ pub struct Admission {
     pub spec_fingerprint: Option<String>,
     /// Whether the app has a managed volume (a volume with no `source`).
     pub managed_volumes: bool,
-    /// Whether another replica of the app is placed on the source or the
-    /// target. A managed volume is per app per node, so moving one replica's
+    /// Whether the app has a managed volume and another of its replicas is
+    /// placed on the source or the target, or has its volume there. A managed volume is per app per node, so moving one replica's
     /// volume would split or overwrite another's.
     pub volume_sharers: bool,
     /// The mount paths of the app's managed volumes.

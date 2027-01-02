@@ -2465,21 +2465,26 @@ pub fn plan_pass(
         }
         let mut from_home: Vec<crate::meat::types::Placement> = Vec::new();
         if let Replicas::Fixed(_) = effective_spec.replicas {
-            // An app with no placement left (it was stopped, or is starting
-            // again) goes back to the nodes that hold its managed volumes.
-            if kept.is_empty() {
+            // A replica with no placement left (the app was stopped, or a
+            // forced drain stopped this one and has ended) goes back to the
+            // node that holds its managed volumes.
+            if kept.len() < want {
                 let home = VolumeHome {
                     cache,
                     alive,
                     suspect,
                     unheard,
-                    retired: &retired,
                     dns_required,
                 };
-                match home.reserve(app_id, spec, desired.last_placed_nodes.get(app_id), want) {
+                match home.reserve(
+                    app_id,
+                    spec,
+                    awaited_homes(desired, app_id, spec),
+                    want - kept.len(),
+                ) {
                     HomeOutcome::Placed(placements) => {
                         from_home = placements.clone();
-                        kept = placements;
+                        kept.extend(placements);
                     }
                     HomeOutcome::Wait { node, reason } => {
                         crate::diag!(
@@ -3060,14 +3065,12 @@ struct VolumeHome<'a> {
     alive: &'a HashSet<NodeId>,
     suspect: &'a HashSet<NodeId>,
     unheard: &'a HashSet<NodeId>,
-    /// Decommissioned nodes, whose volumes the operator has written off.
-    retired: &'a HashSet<NodeId>,
     dns_required: bool,
 }
 
 impl VolumeHome<'_> {
-    /// Reserve up to `want` replicas of `app_id` on the nodes it last ran on,
-    /// if it has a managed volume.
+    /// Reserve up to `missing` replicas of `app_id` on `homes`, the nodes
+    /// that hold the volumes of its replicas with no placement.
     ///
     /// Only decommissioning the node releases a home: that writes off its
     /// volumes. (A move, a restore and a failover change the home itself.)
@@ -3077,39 +3080,32 @@ impl VolumeHome<'_> {
     /// longer the ones the app requires (#3457), a stale or missing report,
     /// not ready, cordoned, or full.
     ///
-    /// One home that has to wait holds the whole app back. Placing only the
-    /// others would record them as all the homes there are, and the replica
-    /// left out would start on an empty volume in the next pass.
+    /// One home that has to wait holds the whole app back: its other
+    /// replicas stay as they are until it has an answer. The council keeps
+    /// the home on record meanwhile ([`record_homes`]).
     fn reserve(
         self,
         app_id: &crate::meat::types::AppId,
         spec: &AppSpec,
-        last_nodes: Option<&Vec<NodeId>>,
-        want: usize,
+        homes: BTreeMap<u32, NodeId>,
+        missing: usize,
     ) -> HomeOutcome {
-        let Some(last_nodes) = last_nodes.filter(|_| has_managed_volume(spec)) else {
-            return HomeOutcome::Placed(Vec::new());
-        };
         let resources = scheduler_resources(spec);
         let required = spec
             .placement
             .as_ref()
             .map(|p| crate::meat::scheduler::parse_label_list(&p.required))
             .unwrap_or_default();
-        let mut homes = Vec::new();
+        let mut placed = Vec::new();
         // What this app already asks of each home: two replicas can share a
         // node, and each fitting alone doesn't mean both fit (#2052).
         let mut demand: HashMap<&NodeId, Resources> = HashMap::new();
-        // The leader records an app's nodes in ordinal order, so each home
-        // gets back the ordinal its replica had (#398).
-        for (ordinal, node_id) in (0u32..).zip(last_nodes.iter().take(want)) {
+        // Each home gets back the ordinal its replica had (#398).
+        for (&ordinal, node_id) in homes.iter().take(missing) {
             let wait = |reason| HomeOutcome::Wait {
                 node: node_id.clone(),
                 reason,
             };
-            if self.retired.contains(node_id) {
-                continue;
-            }
             if self.suspect.contains(node_id) || !self.alive.contains(node_id) {
                 return wait(HomeWait::Away);
             }
@@ -3135,7 +3131,7 @@ impl VolumeHome<'_> {
             if !node.can_fit(asked) {
                 return wait(HomeWait::NoRoom);
             }
-            homes.push(crate::meat::types::Placement {
+            placed.push(crate::meat::types::Placement {
                 node_id: node_id.clone(),
                 resources,
                 ordinal,
@@ -3143,10 +3139,10 @@ impl VolumeHome<'_> {
         }
         // Reserve only once every home is known to fit, so a wait leaves
         // no phantom reservation behind for the rest of the pass.
-        for placement in &homes {
+        for placement in &placed {
             self.cache.reserve(&placement.node_id, app_id, &resources);
         }
-        HomeOutcome::Placed(homes)
+        HomeOutcome::Placed(placed)
     }
 }
 
@@ -3331,10 +3327,12 @@ fn keeps_volume_home(
 }
 
 /// The node holding `app_id`'s managed volume while that node is out of the
-/// cluster, so the app waits for it: the first of its placements, or with
-/// none, of the nodes it last ran on, that isn't in `live` and hasn't been
-/// decommissioned. `None` for an app without a managed volume, a stopped
-/// app, or one whose homes are all live.
+/// cluster, so the app waits for it: the first of its homes
+/// ([`homes_by_ordinal`]) that isn't in `live`. A home whose replica a
+/// forced drain holds stopped doesn't count while another replica runs: the
+/// replica waits for the uncordon, whatever its node is doing. `None` for
+/// an app without a managed volume, a stopped app, or one whose homes are
+/// all live.
 pub(crate) fn volume_home_away(
     desired: &crate::council::types::DesiredState,
     app_id: &crate::meat::types::AppId,
@@ -3344,16 +3342,18 @@ pub(crate) fn volume_home_away(
     if desired.stopped_apps.contains(app_id) {
         return None;
     }
-    volume_homes(desired, app_id, spec)
+    homes_by_ordinal(desired, app_id, spec)
         .into_iter()
+        .filter(|(ordinal, _)| !held_beside_others(desired, app_id, *ordinal))
+        .map(|(_, node)| node)
         .find(|node| !live.contains(&node.0))
 }
 
 /// The node holding `app_id`'s managed volume while the leader waits to hear
-/// that node's labels, because the app requires some (#3454): the first of the
-/// nodes it last ran on that is in `unheard`, which maps a live node to how
-/// many seconds its labels have been missing. `None` while the app has its
-/// placements, which stay where they are, and for a stopped app.
+/// that node's labels, because the app requires some (#3454): the first home
+/// of a replica with no placement that is in `unheard`, which maps a live
+/// node to how many seconds its labels have been missing. `None` while every
+/// replica has its placement, which stays where it is, and for a stopped app.
 pub(crate) fn volume_home_unheard(
     desired: &crate::council::types::DesiredState,
     app_id: &crate::meat::types::AppId,
@@ -3363,16 +3363,15 @@ pub(crate) fn volume_home_unheard(
     let requires_a_label = spec.placement.as_ref().is_some_and(|placement| {
         !crate::meat::scheduler::parse_label_list(&placement.required).is_empty()
     });
-    let placed = desired
-        .scheduling
-        .get(app_id)
-        .is_some_and(|placements| !placements.is_empty());
-    if !requires_a_label || placed || desired.stopped_apps.contains(app_id) {
+    if !requires_a_label || desired.stopped_apps.contains(app_id) {
         return None;
     }
-    volume_homes(desired, app_id, spec)
+    let placed = placed_nodes(desired, app_id);
+    homes_by_ordinal(desired, app_id, spec)
         .into_iter()
-        .find_map(|node| {
+        .filter(|(ordinal, _)| !placed.contains_key(ordinal))
+        .filter(|(ordinal, _)| !held_beside_others(desired, app_id, *ordinal))
+        .find_map(|(_, node)| {
             Some(crate::bun::diagnostics::UnheardVolumeHome {
                 for_secs: *unheard.get(&node)?,
                 node: node.0,
@@ -3380,40 +3379,129 @@ pub(crate) fn volume_home_unheard(
         })
 }
 
-/// Every node that holds `app_id`'s managed volumes, live or not: its
-/// placements, or with none (a stopped app), the nodes it last ran on, less
-/// any decommissioned node, in placement order without repeats. Empty for an
-/// app without a managed volume.
+/// Every node that holds `app_id`'s managed volumes, live or not, in ordinal
+/// order without repeats: the nodes of [`homes_by_ordinal`].
 pub(crate) fn volume_homes(
     desired: &crate::council::types::DesiredState,
     app_id: &crate::meat::types::AppId,
     spec: &AppSpec,
 ) -> Vec<NodeId> {
-    if !has_managed_volume(spec) {
-        return Vec::new();
-    }
-    let placed: Vec<&NodeId> = desired
-        .scheduling
-        .get(app_id)
-        .map(|placements| placements.iter().map(|p| &p.node_id).collect())
-        .unwrap_or_default();
-    let homes = if placed.is_empty() {
-        desired
-            .last_placed_nodes
-            .get(app_id)
-            .map(|nodes| nodes.iter().collect())
-            .unwrap_or_default()
-    } else {
-        placed
-    };
-    let retired = &desired.security_state.crl.retired_nodes;
     let mut unique: Vec<NodeId> = Vec::new();
-    for node in homes {
-        if !retired.contains_key(&node.0) && !unique.contains(node) {
-            unique.push(node.clone());
+    for node in homes_by_ordinal(desired, app_id, spec).into_values() {
+        if !unique.contains(&node) {
+            unique.push(node);
         }
     }
     unique
+}
+
+/// The node that holds each replica of `app_id`'s managed volumes, live or
+/// not: where the replica is placed, or when it isn't (the app is stopped,
+/// or a forced drain holds the replica stopped), where it last ran. Less any
+/// decommissioned node. Empty for an app without a managed volume.
+pub(crate) fn homes_by_ordinal(
+    desired: &crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+    spec: &AppSpec,
+) -> BTreeMap<u32, NodeId> {
+    if !has_managed_volume(spec) {
+        return BTreeMap::new();
+    }
+    let mut homes = desired
+        .last_placed_nodes
+        .get(app_id)
+        .cloned()
+        .unwrap_or_default();
+    homes.extend(placed_nodes(desired, app_id));
+    let retired = &desired.security_state.crl.retired_nodes;
+    homes.retain(|_, node| !retired.contains_key(&node.0));
+    homes
+}
+
+/// The homes the scheduler may start a replica on again: those of replicas
+/// with no placement, less the ones a forced drain holds stopped (#3488).
+fn awaited_homes(
+    desired: &crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+    spec: &AppSpec,
+) -> BTreeMap<u32, NodeId> {
+    let placed = placed_nodes(desired, app_id);
+    let mut homes = homes_by_ordinal(desired, app_id, spec);
+    homes.retain(|ordinal, _| {
+        !placed.contains_key(ordinal)
+            && !crate::cluster::drain::is_forced_stop(desired, app_id, *ordinal)
+    });
+    homes
+}
+
+/// Whether a forced drain holds `app_id`'s replica `ordinal` stopped while
+/// another of its replicas is placed.
+fn held_beside_others(
+    desired: &crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+    ordinal: u32,
+) -> bool {
+    let placed = placed_nodes(desired, app_id);
+    !placed.is_empty()
+        && !placed.contains_key(&ordinal)
+        && crate::cluster::drain::is_forced_stop(desired, app_id, ordinal)
+}
+
+/// The node each of `app_id`'s replicas is placed on, by ordinal.
+fn placed_nodes(
+    desired: &crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+) -> BTreeMap<u32, NodeId> {
+    desired
+        .scheduling
+        .get(app_id)
+        .into_iter()
+        .flatten()
+        .map(|placement| (placement.ordinal, placement.node_id.clone()))
+        .collect()
+}
+
+/// Bring `last_placed_nodes` in line with `app_id`'s placements and the
+/// count it asks for. The council calls this in every entry that changes
+/// either, and it reads replicated state only.
+///
+/// Each placed replica's home is where it's placed. A replica the app still
+/// wants but that has no placement keeps the home it had: a forced drain
+/// holds it stopped, or it hasn't come back from one yet (#3488). A
+/// scale-down gives up such homes first, the highest ordinals before the
+/// lowest, as it does the stops themselves ([`held_stops`]). With nothing
+/// placed at all (`relish stop`), the record stays as it is.
+///
+/// [`held_stops`]: crate::cluster::drain::held_stops
+pub(crate) fn record_homes(
+    desired: &mut crate::council::types::DesiredState,
+    app_id: &crate::meat::types::AppId,
+) {
+    let mut homes = placed_nodes(desired, app_id);
+    if homes.is_empty() {
+        return;
+    }
+    let recorded = desired.last_placed_nodes.get(app_id);
+    let wanted = desired
+        .apps
+        .get(app_id)
+        .and_then(|spec| crate::cluster::drain::declared_replicas(desired, app_id, spec))
+        .map_or(0, |replicas| replicas as usize);
+    let unplaced: Vec<(u32, NodeId)> = recorded
+        .into_iter()
+        .flatten()
+        .filter(|(ordinal, _)| !homes.contains_key(ordinal))
+        .filter(|(_, node)| {
+            let retired = &desired.security_state.crl.retired_nodes;
+            !retired.contains_key(&node.0)
+        })
+        .take(wanted.saturating_sub(homes.len()))
+        .map(|(ordinal, node)| (*ordinal, node.clone()))
+        .collect();
+    homes.extend(unplaced);
+    if recorded != Some(&homes) {
+        desired.last_placed_nodes.insert(app_id.clone(), homes);
+    }
 }
 
 /// Whether a fixed-size app keeps state in a managed volume, which lives on
@@ -7190,7 +7278,9 @@ mod tests {
         desired.scheduling.insert(db.clone(), placed_on(nodes));
         desired.last_placed_nodes.insert(
             db.clone(),
-            nodes.iter().map(|node| NodeId::new(*node)).collect(),
+            (0..)
+                .zip(nodes.iter().map(|node| NodeId::new(*node)))
+                .collect(),
         );
         drain_node(&mut desired, "worker", true);
         commit_pass(&mut desired);
@@ -7211,19 +7301,10 @@ mod tests {
             cache.set_node(sched_node(node, 4000, BTreeMap::new()));
         }
         for decision in plan_with_cordons(&mut cache, desired, &["worker", "n2"]) {
-            if !decision.placements.is_empty() {
-                desired.last_placed_nodes.insert(
-                    decision.app_id.clone(),
-                    decision
-                        .placements
-                        .iter()
-                        .map(|placement| placement.node_id.clone())
-                        .collect(),
-                );
-            }
             desired
                 .scheduling
-                .insert(decision.app_id, decision.placements);
+                .insert(decision.app_id.clone(), decision.placements);
+            record_homes(desired, &decision.app_id);
         }
     }
 
@@ -7243,9 +7324,9 @@ mod tests {
         assert!(!departure.owned);
     }
 
-    /// #3367 review: with a replica left on another node, the app's
-    /// placements and homes name only that node, so the leader has to say
-    /// that this one holds a replica the drain stopped.
+    /// #3367 review: with a replica left on another node, the app isn't
+    /// stopped, so the leader has to say that this one holds a replica the
+    /// drain stopped.
     #[tokio::test]
     async fn a_forced_drain_of_one_of_two_replicas_leaves_one_last_snapshot() {
         let desired = worker_drained_by_force(&["worker", "n2"]);
@@ -7285,7 +7366,7 @@ mod tests {
         desired.scheduling.insert(db.clone(), placed_on(&["n2"]));
         desired
             .last_placed_nodes
-            .insert(db, vec![NodeId::new("n2")]);
+            .insert(db, [(0, NodeId::new("n2"))].into());
         let departure = departure(leaders_rows(&desired)).await;
         assert_eq!(departure.last_snapshots, 0);
         assert!(!departure.owned);
@@ -7301,7 +7382,7 @@ mod tests {
         desired.scheduling.insert(db.clone(), placed_on(&["n2"]));
         desired
             .last_placed_nodes
-            .insert(db, vec![NodeId::new("n2")]);
+            .insert(db, [(0, NodeId::new("n2"))].into());
         drain_node(&mut desired, "worker", false);
         let departure = departure(leaders_rows(&desired)).await;
         assert_eq!(departure.last_snapshots, 0);
@@ -7339,6 +7420,7 @@ mod tests {
         assert_eq!(leaders_rows(&desired)[0].force_stopped_on, ["worker"]);
         desired.apps.get_mut(&db).unwrap().replicas = Replicas::Fixed(1);
         // The council does this in the entry that changes the count.
+        record_homes(&mut desired, &db);
         crate::cluster::drain::settle_forced_stops(&mut desired);
         commit_pass(&mut desired);
         let placed = &desired.scheduling[&db];
@@ -12676,7 +12758,7 @@ image = "web:v1"
         desired.scheduling.insert(app.clone(), Vec::new());
         desired
             .last_placed_nodes
-            .insert(app, vec![NodeId::new("home")]);
+            .insert(app, [(0, NodeId::new("home"))].into());
         // `home`, where the app last ran, is the fuller node, so placement
         // left to itself (spread, the default) would choose `busy`: only the
         // volume brings the app back home (#2859).
@@ -12734,7 +12816,7 @@ image = "web:v1"
         let (mut desired, mut cache) = stopped_and_applied_again(spec);
         desired.last_placed_nodes.insert(
             AppId::new("db", "default"),
-            vec![NodeId::new("home"), NodeId::new("home")],
+            [(0, NodeId::new("home")), (1, NodeId::new("home"))].into(),
         );
         let mut tight = sched_node("home", 4000, BTreeMap::new());
         tight.allocated = Resources::new(3850, 0, 0);
@@ -12948,7 +13030,7 @@ image = "web:v1"
         );
         desired
             .last_placed_nodes
-            .insert(db.clone(), vec![NodeId::new("home")]);
+            .insert(db.clone(), [(0, NodeId::new("home"))].into());
         desired.apps.insert(web.clone(), app_spec(600, 1));
         let mut cache = ClusterStateCache::new();
         cache.set_node(sched_node("home", 1000, BTreeMap::new()));
@@ -13629,7 +13711,9 @@ image = "web:v1"
         desired.apps.insert(db.clone(), spec);
         desired.last_placed_nodes.insert(
             db.clone(),
-            homes.iter().map(|name| NodeId::new(*name)).collect(),
+            (0..)
+                .zip(homes.iter().map(|name| NodeId::new(*name)))
+                .collect(),
         );
         desired.scheduling.insert(db, placed_on(homes));
         let mut cache = ClusterStateCache::new();
@@ -13804,7 +13888,9 @@ image = "web:v1"
         );
 
         desired.scheduling.insert(db.clone(), placed_on(&["a"]));
-        desired.last_placed_nodes.insert(db, vec![NodeId::new("a")]);
+        desired
+            .last_placed_nodes
+            .insert(db, [(0, NodeId::new("a"))].into());
         let plan = provenance_of(&mut cache.clone(), &desired, alive);
         assert!(plan.decisions.is_empty(), "{:?}", plan.decisions);
     }
@@ -16246,7 +16332,7 @@ image = "web:v1"
         desired.scheduling.insert(db.clone(), placed_on(&["n1"]));
         desired
             .last_placed_nodes
-            .insert(db.clone(), vec![NodeId::new("n1")]);
+            .insert(db.clone(), [(0, NodeId::new("n1"))].into());
         let mut daemon = app_spec(100, 1);
         daemon.replicas = Replicas::DaemonSet;
         desired.apps.insert(mon.clone(), daemon);
@@ -18189,7 +18275,7 @@ mod revalidation_in_place {
         );
         desired
             .last_placed_nodes
-            .insert(app.clone(), vec![NodeId::new("home")]);
+            .insert(app.clone(), [(0, NodeId::new("home"))].into());
     }
 
     fn alive() -> HashSet<NodeId> {

@@ -395,14 +395,13 @@ fn restore_subject(
         .and_then(|placements| placements.first())
         .cloned();
     let stopped = desired.stopped_apps.contains(&app);
-    let home = placement
-        .as_ref()
-        .map(|placement| placement.node_id.clone())
-        .or_else(|| {
-            crate::cluster::orchestrate::volume_homes(desired, &app, spec)
-                .into_iter()
-                .next()
-        });
+    let (ordinal, home) = match &placement {
+        Some(placement) => (placement.ordinal, Some(placement.node_id.clone())),
+        None => crate::cluster::orchestrate::homes_by_ordinal(desired, &app, spec)
+            .into_iter()
+            .next()
+            .map_or((0, None), |(ordinal, home)| (ordinal, Some(home))),
+    };
     let size_of = |volume: &str| {
         spec.volumes
             .iter()
@@ -423,10 +422,7 @@ fn restore_subject(
         .collect();
     let placed = placement.is_some();
     Ok(RestoreSubject {
-        replica: Replica {
-            app,
-            ordinal: placement.map_or(0, |placement| placement.ordinal),
-        },
+        replica: Replica { app, ordinal },
         home,
         placed: !stopped && placed,
         stopped,

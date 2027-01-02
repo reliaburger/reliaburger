@@ -1034,15 +1034,17 @@ pub struct DesiredState {
     /// lift the hold, and the leader ends it once the node runs the app or
     /// the app leaves that node.
     pub volume_holds: std::collections::BTreeSet<(AppId, NodeId)>,
-    /// The nodes each app's replicas were last placed on, kept after a stop
-    /// empties its placements. A managed volume lives on its node, so an app
-    /// that starts again goes back to where its data is.
+    /// The node each of an app's replicas was last placed on, by ordinal,
+    /// kept after a stop empties its placements, and for a replica a forced
+    /// drain holds stopped while others run (#3488). A managed volume lives
+    /// on its node, so a replica that starts again goes back to where its
+    /// data is. Written by `cluster::orchestrate::record_homes`.
     #[serde(
         default,
         serialize_with = "map_as_vec::serialize",
         deserialize_with = "map_as_vec::deserialize"
     )]
-    pub last_placed_nodes: Shared<HashMap<AppId, Vec<NodeId>>>,
+    pub last_placed_nodes: Shared<HashMap<AppId, std::collections::BTreeMap<u32, NodeId>>>,
     /// Apps the leader's last scheduling pass left unplaced because their
     /// namespace quota has no room, with the reason. Any node can answer
     /// "why isn't this running?" from it; it clears as soon as an app fits.

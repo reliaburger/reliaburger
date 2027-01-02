@@ -708,7 +708,7 @@ let score = match (cpu, memory) {
 
 #### Apps with Managed Volumes
 
-A managed volume lives on one node, so placement follows the data. Desired state keeps `last_placed_nodes`: the nodes of the app's last non-empty scheduling decision. `relish stop` commits an empty decision, which leaves that record alone. When a fixed-replica app with a managed volume has no placement left to keep (it was stopped and is applied again), the leader puts its replicas back on those nodes before scoring anything:
+A managed volume lives on one node, so placement follows the data. Desired state keeps `last_placed_nodes`: for each app, the node each replica was last placed on, by ordinal. `relish stop` commits an empty decision, which leaves that record alone. When a replica of a fixed-replica app with a managed volume has no placement (the app was stopped and is applied again, or a forced drain stopped the replica and has ended), the leader puts it back on its node, under its ordinal, before scoring anything:
 
 - A home node that is alive, ready and still matches the app's required labels gets the replica, reserved in the pass's cache.
 - A home node that is alive but can't take it right now makes the app wait: placing it elsewhere would start it on an empty volume. That covers no room, no fresh report (a new leader, or a report worker that stalled for longer than `stale_report_timeout_secs`), not ready, cordoned for any reason (#2106), and missing a capability the app needs.
@@ -716,7 +716,11 @@ A managed volume lives on one node, so placement follows the data. Desired state
 - A home node that lacks a label the app requires makes the app wait too, whoever changed the labels: the node's own `[node] labels` or the app's `placement.required` (#3457). Labels decide where a replica may start, never where its data is.
 - A home node that was decommissioned (`relish decommission-node`) is dropped, and that replica goes through the normal pipeline. The operator has written its volumes off, and the app starts on a new, empty one.
 
-One home that has to wait holds back the whole app. A decision's nodes replace `last_placed_nodes`, so placing only the other replicas would forget that home. Otherwise only a move, a restore or a failover changes an app's homes, and each writes the new node itself.
+One home that has to wait holds back the whole app: the replicas that run stay as they are, and nothing else of it is placed or resized until that home has an answer. Only a move, a restore or a failover puts a replica's home on another node, and each writes the new node itself.
+
+`record_homes` writes the record, in every council entry that changes an app's placements or its count (#3488). A placed replica's home is its placement. A replica the app still wants but that has no placement keeps the home it had: a forced drain holds it stopped, or its node isn't back yet. So the record holds at most the app's count of homes, and a scale-down gives up the unplaced ones first, highest ordinal first, the same order in which it retires forced stops. Until #3488 a non-empty decision replaced the whole record, so a forced drain of one of two homes forgot it, and the uncordon placed the replica by score, on an empty volume. The record was also a plain list of nodes, whose positions only match the ordinals while none is missing.
+
+`homes_by_ordinal` is how everything else reads it: placements first, then the record for what isn't placed, less decommissioned nodes. The evidence's `volume_homes`, who may remove a volume, a recovery's holds and a move's admission all use it. A move of another replica onto a home that waits for its own is refused, as it is onto a node that runs one, since a volume is one per app and node. While a forced drain holds a replica stopped, the pass skips its home, and `volume_home_away` doesn't name it if another replica runs: the replica waits for the uncordon, not for the node.
 
 The same rule keeps a *running* volume app where it is. For an app without a volume, a placement on a node that reported not ready, was cordoned for a reason that moves work (an OS rollout's) or left the cluster is replaced elsewhere (a drain surges it instead, §7.7); a cordon for any other reason leaves it where it is, and so is one on a node whose reports went stale, once the stale-node grace runs out (§7.5). "Not ready" means a critical subsystem failed, is being rebuilt, or hasn't come up within the stale-node grace: a node whose only waiting subsystems are in their first start (a Bun that just restarted or exec'd into an upgrade) counts as unheard, keeps its placements and takes nothing new (#1449). For a fixed-replica app with a managed volume (`keeps_volume_home`), the placement holds whatever the node is doing until the node is decommissioned, its labels included, and for each replica of a multi-replica app. Moving it would restart it on an empty volume while its data sits on the node it left.
 
@@ -767,9 +771,9 @@ Ordinals stay put. Every pass numbers an app's placements with
   lowest free one. We considered naming a daemon's instance after its node
   instead, but cluster-wide ordinals keep one naming rule for every app, and
   the node is already in every place an instance is shown.
-- A managed-volume app returning from `relish stop` goes back to its home
-  nodes in the order `last_placed_nodes` records them, which is ordinal
-  order, so each home gets its old ordinal back.
+- A managed-volume app's replica returning from `relish stop` or a forced
+  drain goes back to its home under the ordinal `last_placed_nodes` records
+  for it.
 
 `/v1/placements/{node}` hands each node its ordinals for an app
 (`NodeAssignment::ordinals`), and the placement reconciler passes them to the

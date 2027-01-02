@@ -133,7 +133,7 @@ pub fn node_view(
             && state
                 .last_placed_nodes
                 .get(&record.replica.app)
-                .is_some_and(|homes| homes.contains(node));
+                .is_some_and(|homes| homes.get(&record.replica.ordinal) == Some(node));
         // Only for the replica's latest move: one a later move superseded
         // owes nothing, even when the replica is placed here again (it
         // failed over here, away and back), and its staged copy is long
@@ -249,16 +249,16 @@ pub fn admission(
     };
     let spec = state.apps.get(&replica.app);
     let source = placed_on(state, &replica);
-    let volume_sharers = state
-        .scheduling
-        .get(&replica.app)
-        .is_some_and(|placements| {
-            placements.iter().any(|placement| {
-                placement.ordinal != replica.ordinal
-                    && (Some(&placement.node_id) == source.as_ref()
-                        || Some(&placement.node_id) == target.as_ref())
+    // Another replica's home counts while that replica isn't running: a
+    // forced drain stopped it, say, and it goes back to its data (#3488).
+    let volume_sharers = spec.is_some_and(|spec| {
+        crate::cluster::orchestrate::homes_by_ordinal(state, &replica.app, spec)
+            .iter()
+            .any(|(ordinal, home)| {
+                *ordinal != replica.ordinal
+                    && (Some(home) == source.as_ref() || Some(home) == target.as_ref())
             })
-        });
+    });
     crate::moves::Admission {
         volume_sharers,
         volumes: spec

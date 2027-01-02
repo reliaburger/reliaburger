@@ -2722,7 +2722,9 @@ mod tests {
             desired.apps.insert(id.clone(), spec);
             desired.last_placed_nodes.insert(
                 id.clone(),
-                homes.into_iter().map(crate::meat::NodeId::new).collect(),
+                (0..)
+                    .zip(homes.into_iter().map(crate::meat::NodeId::new))
+                    .collect(),
             );
             if name == "stopped" {
                 desired.stopped_apps.insert(id);

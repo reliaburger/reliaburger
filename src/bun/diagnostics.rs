@@ -562,8 +562,8 @@ pub struct DesiredAppEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unschedulable: Option<crate::meat::types::Unschedulable>,
     /// The nodes that hold this app's managed volumes, live or not: where
-    /// its replicas are placed, or with none (a stopped app), where they
-    /// last ran. Snapshot requests go there, whichever node receives them
+    /// each replica is placed, or when it isn't (a stopped app, a replica a
+    /// forced drain holds stopped), where it last ran. Snapshot requests go there, whichever node receives them
     /// (#482). Empty for an app without a managed volume.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volume_homes: Vec<String>,
@@ -585,7 +585,7 @@ pub struct DesiredAppEvidence {
     /// The nodes where a forced drain (`relish drain --force`) holds one of
     /// the app's replicas stopped on the data in its managed volumes. Such
     /// a node takes one last snapshot of them, as after a `relish stop`
-    /// (#3367); with another replica left, `volume_homes` doesn't name it.
+    /// (#3367). `volume_homes` names it too, as a home like any other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub force_stopped_on: Vec<String>,
     /// The app's current spec failed to roll out on a node (#692): the

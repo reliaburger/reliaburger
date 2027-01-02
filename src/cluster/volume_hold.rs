@@ -175,7 +175,7 @@ pub(crate) mod tests {
         desired.apps.insert(cache.clone(), spec(VOLUME_APP));
         desired
             .last_placed_nodes
-            .insert(cache.clone(), vec![NodeId::new("node-02")]);
+            .insert(cache.clone(), [(0, NodeId::new("node-02"))].into());
         desired.stopped_apps.insert(cache.clone());
 
         desired.enter_recovery_epoch(0);

@@ -71,8 +71,8 @@ async fn route_or_answer(
         .into_iter()
         .find(|app| app.namespace == request.namespace && app.app == request.app)
     {
-        // A copy a forced drain stopped a replica on isn't among the homes
-        // while another replica runs, but here it's the one meant (#3367).
+        // A copy a forced drain stopped a replica on is the one meant when
+        // the request is sent to its node (#3367).
         if app.force_stopped_on.contains(&own_name) {
             return None;
         }
