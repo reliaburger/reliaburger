@@ -484,13 +484,14 @@ refuse() { echo "$*" >&2; exit 2; }
 helper() { python3 "$here/failover_recovery.py" "$@"; }
 """
 
-        def chosen(only):
+        def chosen(only, rounds=1):
             return subprocess.run(["bash", "-euo", "pipefail", "-c",
-                                   prelude + function + 'choose_scenarios "$1"; printf "%s\\n" "${scenarios[@]}"',
+                                   f"rounds={rounds}\n" + prelude + function + 'choose_scenarios "$1"; printf "%s\\n" "${scenarios[@]}"',
                                    "bash", only], capture_output=True, text=True)
         names = chosen("").stdout.split()
         self.assertEqual(names.count("leader-lost-waiting"), 3)
         self.assertEqual(len(names), len(profile.SCENARIOS) + 2)
+        self.assertEqual(chosen("", rounds=3).stdout.split(), [scenario["name"] for scenario in profile.SCENARIOS])
         self.assertEqual(chosen("leader-lost-waiting").stdout.split(), ["leader-lost-waiting"])
         self.assertEqual(chosen("leader-lost-waiting:2,power-off").stdout.split(),
                          ["power-off", "leader-lost-waiting", "leader-lost-waiting"])

@@ -85,7 +85,8 @@
 #
 # Every scenario checks that the app's ledger continues the one it had before
 # the fault, so an app that came back on a new, empty volume fails.
-# leader-lost-waiting runs three times: what it caught was a race (#3454).
+# leader-lost-waiting runs three times, or once in each of several rounds:
+# what it caught was a race (#3454).
 #
 # About 75 minutes for all fourteen, sixteen runs. Exits 0 when every scenario passed, 1 when
 # one failed and 2 on a usage error.
@@ -147,7 +148,10 @@ choose_scenarios() { # ONLY
     done
     while read -r name; do
         times=0
-        [[ -n $1 ]] || times=$(helper times "$name")
+        if [[ -z $1 ]]; then
+            # In rounds, the rounds are the repeats.
+            if [[ ${rounds:-1} -gt 1 ]]; then times=1; else times=$(helper times "$name"); fi
+        fi
         for entry in ${wanted[@]+"${wanted[@]}"}; do
             [[ ${entry%%:*} == "$name" ]] || continue
             times=1
