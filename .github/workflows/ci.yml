@@ -695,11 +695,12 @@ jobs:
           retention-days: 14
       - name: Run only provisioned Linux tests
         id: linux_root_storage
-        # 9 to 13 minutes in passing runs, all of it tests: the rootless
-        # step above already built them. When the two Make goals built with
-        # different debug settings, this step compiled everything again for
-        # 16 to 17 minutes and ran out of its 20 (#3171).
-        timeout-minutes: 20
+        # 15 to 17 minutes in the five merge queue runs up to 1 January 2027,
+        # all of it tests: the rootless step above already built them. It was
+        # 9 to 13 in November, and nobody has looked at where the time goes
+        # (#3171). When the two Make goals built with different debug
+        # settings, this step compiled everything again and ran out of 20.
+        timeout-minutes: 25
         run: |
           choom -n 0 -- scripts/ci/as-root python3 scripts/ci/workflow_adapter.py produce --root . --manifest tests/contracts/manifest.json --gate linux-root-storage --host linux --directory target/contracts/linux/linux-root-storage --commit "$EXPECTED_CHECKOUT_COMMIT" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
       - name: Restore root-storage evidence ownership
