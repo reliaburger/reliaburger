@@ -602,10 +602,11 @@ async fn full_council_loss_recovers_from_backup() {
 const FENCE_PORTS_PER_NODE: u16 = 4;
 
 /// Node slots across the fence tests: 0 to 2 for the split-brain test, 3
-/// to 5 for the regrowth test, 6 to 8 for the two-survivor test and 9 to
-/// 11 for the slow-gossip test, so their data directories stay apart when
-/// `cargo test` runs them in one process.
-const FENCE_SLOTS: u16 = 12;
+/// to 5 for the regrowth test, 6 to 8 for the two-survivor test, 9 to 11
+/// for the slow-gossip test and 12 to 14 for the wiped-voter probe, so
+/// their data directories stay apart when `cargo test` runs them in one
+/// process.
+const FENCE_SLOTS: u16 = 15;
 
 /// A fence test's leased ports, one four-port block per node slot. The test
 /// holds it until it ends, so no other fixture on the host binds a stopped
@@ -1276,4 +1277,362 @@ async fn slow_gossip_restart_never_acknowledges_on_the_old_epoch() {
     for index in 9..12 {
         let _ = std::fs::remove_dir_all(fence_data_dir(index));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Probe: a voter that comes back under its name with an empty data directory.
+// ---------------------------------------------------------------------------
+
+/// PROBE, written to fail while the bug it describes is real. It is left out
+/// of `make test-cluster` by name (see the Makefile) and run by hand:
+///
+/// ```text
+/// RELIABURGER_CLUSTER_TESTS=1 cargo nextest run --test council_disaster_recovery \
+///     --run-ignored only -E 'test(=a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accepted_change)'
+/// ```
+///
+/// Three voters: L (the leader), W and D. D stops. A change is then
+/// accepted by L and W, which is a majority, so the council has promised
+/// it. W stops and loses its data directory, as a machine does when its
+/// disk is replaced or it is reinstalled, and L stops while W is away. D
+/// comes back with its old data, which lacks the change, and then W comes
+/// back under its old name with nothing: no log, no saved vote.
+///
+/// A node's Raft id is a hash of its name, so W is the same voter to D as
+/// before. What should hold is one of two things: D and W elect no leader
+/// (neither can show it holds everything the council accepted), or the
+/// leader they elect still has the change. What must not happen is a
+/// leader without it, because then an accepted change is gone.
+///
+/// What this drives for real: `cluster::runtime::start`, as `bun --cluster`
+/// runs it, with gossip over UDP, Raft over HTTP with its admission checks,
+/// the recovery fence and the durable log. What it replaces: the enrolment.
+/// A reinstalled machine joins with a join token and gets a new
+/// certificate; these nodes run without node identities, as every test on
+/// this fixture does, so there is no token and no certificate. W "joins
+/// again" by starting on an empty data directory with a seed, which is
+/// what a node does once it is enrolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "probe that fails on purpose; left out of make test-cluster by name, run by hand as the doc comment says"]
+async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accepted_change() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    const SLOTS: [usize; 3] = [12, 13, 14];
+    let name = |slot: usize| format!("fence{slot}");
+    let id = |slot: usize| reliaburger::cluster::identity::raft_id_from_name(&name(slot));
+    let accepted_by =
+        |state: &reliaburger::council::types::DesiredState| state.config.get("accepted").cloned();
+    let ports = FencePorts::lease();
+    for slot in SLOTS {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+        reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(slot)).unwrap();
+    }
+
+    // 1. A three-voter council on real transports and durable storage.
+    let mut nodes = vec![
+        FenceNode::start(&ports, SLOTS[0], Vec::new()).await,
+        FenceNode::start(&ports, SLOTS[1], vec![ports.gossip(SLOTS[0])]).await,
+        FenceNode::start(&ports, SLOTS[2], vec![ports.gossip(SLOTS[0])]).await,
+    ];
+    let all_ids: BTreeSet<u64> = SLOTS.iter().map(|slot| id(*slot)).collect();
+    let formed = wait_until(Duration::from_secs(60), || {
+        nodes.iter().all(|n| n.voters() == all_ids)
+    })
+    .await;
+    assert!(formed, "the council never grew to three voters");
+    let refs: Vec<&FenceNode> = nodes.iter().collect();
+    assert!(
+        commit_on_any(&refs, "before", Duration::from_secs(20))
+            .await
+            .is_some(),
+        "the healthy council never committed a write"
+    );
+    let leader_id = nodes[0]
+        .council
+        .metrics()
+        .borrow()
+        .current_leader
+        .expect("a council that commits has a leader");
+    let leader_at = SLOTS
+        .iter()
+        .position(|slot| id(*slot) == leader_id)
+        .expect("the leader is one of the three");
+    // L is the leader; W and D are the other two, in slot order.
+    let l_slot = SLOTS[leader_at];
+    let l = nodes.remove(leader_at);
+    let d = nodes.pop().unwrap();
+    let w = nodes.pop().unwrap();
+    let slot_of = |node: &FenceNode| {
+        SLOTS
+            .iter()
+            .copied()
+            .find(|slot| fence_data_dir(*slot) == node.data_dir)
+            .unwrap()
+    };
+    let (w_slot, d_slot) = (slot_of(&w), slot_of(&d));
+    eprintln!(
+        "probe: L = {}, W = {}, D = {}",
+        name(l_slot),
+        name(w_slot),
+        name(d_slot)
+    );
+
+    // 2. D stops. It keeps its seat: nothing can take it in a cluster of
+    //    three.
+    d.stop().await;
+
+    // 3. L and W accept a change. Two of three voters is a majority, so
+    //    the write succeeds, and W has applied it.
+    let write = l.council.write(RaftRequest::ConfigSet {
+        key: "accepted".to_string(),
+        value: "by L and W".to_string(),
+    });
+    let written = tokio::time::timeout(Duration::from_secs(20), write).await;
+    assert!(
+        matches!(written, Ok(Ok(_))),
+        "L and W never accepted the change: {written:?}"
+    );
+    let mut on_w = None;
+    for _ in 0..200 {
+        on_w = accepted_by(&w.council.desired_state().await);
+        if on_w.is_some() {
+            break;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    assert_eq!(
+        on_w.as_deref(),
+        Some("by L and W"),
+        "W never applied the change"
+    );
+    assert_eq!(
+        accepted_by(&l.council.desired_state().await).as_deref(),
+        Some("by L and W")
+    );
+
+    // 4. W stops and loses its whole data directory. L stops while W is
+    //    away. Its data stays on its disk, untouched.
+    w.stop().await;
+    std::fs::remove_dir_all(fence_data_dir(w_slot)).unwrap();
+    reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(w_slot)).unwrap();
+    l.stop().await;
+
+    // 5. D comes back with its old data. Alone it is one voter of three,
+    //    and it has never seen the change.
+    let d = FenceNode::start(&ports, d_slot, vec![ports.gossip(l_slot)]).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        accepted_by(&d.council.desired_state().await),
+        None,
+        "D has the change, so this run can't show what the probe is for"
+    );
+    assert_ne!(
+        d.council.metrics().borrow().current_leader,
+        Some(id(d_slot)),
+        "D leads alone"
+    );
+
+    // 6. W comes back under its old name, empty, seeded with D.
+    let w = FenceNode::start(&ports, w_slot, vec![ports.gossip(d_slot)]).await;
+
+    // Do D and W elect a leader, and does it take a write?
+    let pair = [id(d_slot), id(w_slot)];
+    let leads = |node: &FenceNode, own: u64| {
+        let metrics = node.council.metrics().borrow().clone();
+        metrics.current_leader == Some(own) && metrics.state.is_leader()
+    };
+    let elected = wait_until(Duration::from_secs(45), || {
+        leads(&d, pair[0]) || leads(&w, pair[1])
+    })
+    .await;
+    let after = if elected {
+        commit_on_any(&[&d, &w], "after", Duration::from_secs(20)).await
+    } else {
+        None
+    };
+    let d_state = d.council.desired_state().await;
+    let w_state = w.council.desired_state().await;
+    let leader_name = if leads(&d, pair[0]) {
+        Some(name(d_slot))
+    } else if leads(&w, pair[1]) {
+        Some(name(w_slot))
+    } else {
+        None
+    };
+    let leader_has = match &leader_name {
+        Some(leader) if *leader == name(d_slot) => accepted_by(&d_state),
+        Some(_) => accepted_by(&w_state),
+        None => None,
+    };
+    eprintln!(
+        "probe: D and W elected a leader: {elected} ({leader_name:?}); a write after that \
+         committed: {}; the accepted change on the leader: {leader_has:?}; on D: {:?}; on W: \
+         {:?}; D's term {}, W's term {}; W's voters {:?}",
+        after.is_some(),
+        accepted_by(&d_state),
+        accepted_by(&w_state),
+        d.council.metrics().borrow().current_term,
+        w.council.metrics().borrow().current_term,
+        w.voters(),
+    );
+
+    // 7. L comes back with the change still in its log. What does the
+    //    cluster make of it? Reported, not asserted: step 6 is the claim.
+    let l = FenceNode::start(&ports, l_slot, vec![ports.gossip(d_slot)]).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    eprintln!(
+        "probe: ten seconds after L came back, the accepted change on L: {:?}; on D: {:?}; on \
+         W: {:?}; L's leader: {:?}",
+        accepted_by(&l.council.desired_state().await),
+        accepted_by(&d.council.desired_state().await),
+        accepted_by(&w.council.desired_state().await),
+        l.council.metrics().borrow().current_leader,
+    );
+
+    d.stop().await;
+    w.stop().await;
+    l.stop().await;
+    for slot in SLOTS {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+    }
+
+    // Either the cluster refused to make progress, or the change survived.
+    assert!(
+        !elected || leader_has.as_deref() == Some("by L and W"),
+        "a change that L and W had accepted is gone: after W came back with an empty data \
+         directory, {leader_name:?} was elected by D and W without it (a later write \
+         committed: {})",
+        after.is_some()
+    );
+}
+
+/// PROBE, the other half: the leader stays up while a voter loses its data
+/// directory and comes back under its name. Run it by hand, like the probe
+/// above (it is left out of `make test-cluster` by name too).
+///
+/// The leader has recorded how far that voter's log matched. The voter now
+/// answers with an empty log, which Raft never expects of a voter.
+/// openraft checks for it with a `debug_assert!` only ("follower log
+/// reversion is not allowed"), so a debug build and a release build may
+/// differ: run this in both. What should hold: the council keeps committing
+/// writes, and the returned voter ends up with everything the council
+/// accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "probe for a leader's behaviour, which may fail; left out of make test-cluster by name, run by hand as the doc comment says"]
+async fn a_leader_keeps_serving_when_a_voter_returns_with_an_empty_data_directory() {
+    assert!(
+        cluster_tests_enabled(),
+        "set RELIABURGER_CLUSTER_TESTS=1 on a provisioned multi-core host"
+    );
+    // The slots of the probe above: nextest runs each test in its own
+    // process, and a data directory is named after the process.
+    const SLOTS: [usize; 3] = [12, 13, 14];
+    let id =
+        |slot: usize| reliaburger::cluster::identity::raft_id_from_name(&format!("fence{slot}"));
+    let ports = FencePorts::lease();
+    for slot in SLOTS {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+        reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(slot)).unwrap();
+    }
+    let mut nodes = vec![
+        FenceNode::start(&ports, SLOTS[0], Vec::new()).await,
+        FenceNode::start(&ports, SLOTS[1], vec![ports.gossip(SLOTS[0])]).await,
+        FenceNode::start(&ports, SLOTS[2], vec![ports.gossip(SLOTS[0])]).await,
+    ];
+    let all_ids: BTreeSet<u64> = SLOTS.iter().map(|slot| id(*slot)).collect();
+    let formed = wait_until(Duration::from_secs(60), || {
+        nodes.iter().all(|n| n.voters() == all_ids)
+    })
+    .await;
+    assert!(formed, "the council never grew to three voters");
+    for key in ["before-1", "before-2", "before-3"] {
+        let refs: Vec<&FenceNode> = nodes.iter().collect();
+        assert!(
+            commit_on_any(&refs, key, Duration::from_secs(20))
+                .await
+                .is_some(),
+            "the healthy council never committed {key}"
+        );
+    }
+    // Every voter has the writes, so the leader has a match recorded for W.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let leader_id = nodes[0]
+        .council
+        .metrics()
+        .borrow()
+        .current_leader
+        .expect("a council that commits has a leader");
+    let leader_at = SLOTS
+        .iter()
+        .position(|slot| id(*slot) == leader_id)
+        .expect("the leader is one of the three");
+    let l_slot = SLOTS[leader_at];
+    let l = nodes.remove(leader_at);
+    let w = nodes.pop().unwrap();
+    let other = nodes.pop().unwrap();
+    let w_slot = SLOTS
+        .iter()
+        .copied()
+        .find(|slot| fence_data_dir(*slot) == w.data_dir)
+        .unwrap();
+    let term_before = l.council.metrics().borrow().current_term;
+
+    // W stops and loses its data directory. The council, two of three,
+    // carries on without it.
+    w.stop().await;
+    std::fs::remove_dir_all(fence_data_dir(w_slot)).unwrap();
+    reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(w_slot)).unwrap();
+    assert!(
+        commit_on_any(&[&l, &other], "while-away", Duration::from_secs(20))
+            .await
+            .is_some(),
+        "two of three voters never committed a write"
+    );
+
+    // W comes back under its old name, empty.
+    let w = FenceNode::start(&ports, w_slot, vec![ports.gossip(l_slot)]).await;
+    let caught_up = {
+        let mut caught_up = false;
+        for _ in 0..600 {
+            let state = w.council.desired_state().await;
+            if state.config.contains_key("while-away") && state.config.contains_key("before-1") {
+                caught_up = true;
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        caught_up
+    };
+    let still_serving = commit_on_any(&[&l, &other], "after", Duration::from_secs(20)).await;
+    let l_metrics = l.council.metrics().borrow().clone();
+    eprintln!(
+        "probe: W caught up: {caught_up}; the council committed a write after W returned: {}; \
+         L's state {:?}, leader {:?}, term {} (was {term_before}); W's last applied {:?}, W's \
+         voters {:?}; L running error: {:?}",
+        still_serving.is_some(),
+        l_metrics.state,
+        l_metrics.current_leader,
+        l_metrics.current_term,
+        w.council.metrics().borrow().last_applied,
+        w.voters(),
+        l_metrics.running_state,
+    );
+
+    w.stop().await;
+    other.stop().await;
+    l.stop().await;
+    for slot in SLOTS {
+        let _ = std::fs::remove_dir_all(fence_data_dir(slot));
+    }
+    assert!(
+        still_serving.is_some(),
+        "the council stopped committing writes once a voter came back with an empty data \
+         directory"
+    );
+    assert!(
+        caught_up,
+        "the voter that came back empty never got back what the council had accepted"
+    );
 }
