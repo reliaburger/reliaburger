@@ -584,7 +584,8 @@ async fn local_leader_view(state: &ApiState) -> Result<LeaderView, String> {
 
 /// Each live node's committed resources from its fresh state report, and
 /// every reason the cordon record holds it for (#2106). Nodes with no
-/// fresh report are named, never counted as zero.
+/// fresh report are named, never counted as zero. A node that isn't a live
+/// member is left out, except for the reasons the record holds it for.
 pub(super) fn capacity_from_reports(
     live: &HashSet<String>,
     reports: &crate::reporting::aggregator::AggregatedState,
@@ -628,6 +629,14 @@ pub(super) fn capacity_from_reports(
                 .get(&node)
                 .and_then(|received| u64::try_from(received.elapsed().as_millis()).ok()),
         });
+    }
+    // A drained node is usually stopped next, and then it's no live member.
+    // The record still holds it, and holds stopped what a forced drain
+    // stopped there (#3485).
+    for node in cordons.nodes().filter(|node| !live.contains(*node)) {
+        capacity
+            .not_reporting_cordons
+            .insert(node.to_string(), cordons.of_node(node));
     }
     capacity
 }

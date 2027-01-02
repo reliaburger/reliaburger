@@ -874,8 +874,9 @@ pub struct ClusterCapacity {
     /// of `nodes` and of every total.
     pub not_reporting: Vec<String>,
     // #3215.
-    /// Every reason the cordon record holds each `not_reporting` node for,
-    /// by node; a node that isn't cordoned isn't listed. A node the
+    /// Every reason the cordon record holds each node for that isn't in
+    /// `nodes`, by node: a `not_reporting` one, or one that has left the
+    /// cluster or died. A node that isn't cordoned isn't listed. A node the
     /// OS rollout is updating has rebooted and may not have reported since,
     /// but it's still cordoned, and readers that took its cordon from
     /// `nodes` alone showed it as an ordinary node.

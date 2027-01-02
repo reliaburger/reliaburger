@@ -1838,15 +1838,16 @@ async fn read_drains(client: &BunClient, nodes: Vec<String>) -> Vec<DrainRead> {
 }
 
 /// The nodes whose drain is worth asking for: those the record holds for a
-/// drain, and those with no fresh report, whose marks the capacity view
-/// leaves out (a drained node that has since died is one).
+/// drain, a node that was stopped after its drain or has died among them,
+/// and those with no fresh report.
 fn drain_candidates(capacity: &ClusterCapacity) -> Vec<String> {
     capacity
-        .nodes
-        .iter()
-        .filter(|node| node.cordoned_for(CordonReason::Drain))
-        .map(|node| node.node.clone())
+        .cordoned_nodes()
+        .filter(|(_, marks)| marks.iter().any(|mark| mark.reason == CordonReason::Drain))
+        .map(|(node, _)| node.to_string())
         .chain(capacity.not_reporting.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 

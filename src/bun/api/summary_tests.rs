@@ -659,6 +659,75 @@ async fn a_node_the_os_rollout_is_draining_is_cordoned_by_it() {
     shutdown.cancel();
 }
 
+/// A drained node that is then stopped, which is what a drain is for, is no
+/// live member, so the view has no row for it and it isn't `not_reporting`
+/// either. The record still holds it, and `relish wtf` reads that here: on
+/// three real nodes it lost the drain with the node, and said that the
+/// scheduler would replace what the drain holds stopped (#3485).
+#[tokio::test]
+async fn a_drained_node_that_left_the_cluster_keeps_its_cordon_and_its_drain() {
+    use crate::cluster::cordon::CordonReason;
+    use crate::council::RaftRequest;
+
+    let shutdown = CancellationToken::new();
+    let council = super::tests::seeded_council("summary-drained-gone").await;
+    let answer = council
+        .write(RaftRequest::DrainStart {
+            node_id: "node-2".to_string(),
+            set_by: "bob".to_string(),
+            started_at_unix_secs: 1_797_715_725,
+            timeout_secs: 60,
+            force: true,
+            move_volumes: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        !matches!(answer, crate::council::CouncilResponse::Refused { .. }),
+        "{answer:?}"
+    );
+    let (app, _dirs) = router(
+        Fixture {
+            council: Some(council.clone()),
+            membership: vec![member("node-1", "127.0.0.1:9117")],
+            aggregated: Some(fresh(vec![report("node-1", 0, 0)])),
+            ..Fixture::default()
+        },
+        &shutdown,
+    );
+
+    let (status, body) = get(&app, "/v1/cluster/capacity", None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let capacity: ClusterCapacity = serde_json::from_slice(&body).unwrap();
+    assert!(capacity.not_reporting.is_empty(), "it isn't a live member");
+    assert_eq!(
+        capacity
+            .cordons_of("node-2")
+            .iter()
+            .map(|mark| (mark.reason, mark.set_by.as_str()))
+            .collect::<Vec<_>>(),
+        [(CordonReason::Drain, "bob")]
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = crate::relish::client::BunClient::new(&format!("http://{address}"));
+    let inputs = crate::relish::wtf::collect(&client, None).await.unwrap();
+    let cordons = inputs
+        .cluster
+        .cordons
+        .value()
+        .expect("the cordons were read");
+    assert_eq!(cordons.len(), 1, "{cordons:?}");
+    assert_eq!(cordons[0].node_id, "node-2");
+    assert!(cordons[0].drain.is_some(), "its drain was read");
+
+    server.abort();
+    shutdown.cancel();
+    council.shutdown().await.unwrap();
+}
+
 /// #3215: a node the OS rollout is updating has rebooted and has no fresh
 /// report yet, so the capacity view leaves it out of `nodes`. It's still
 /// cordoned, and the view says so beside `not_reporting`: `relish nodes`
