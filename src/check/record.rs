@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::bounded::{Capped, ShortText};
-use super::judge::{Judgement, Latency, PartsPerMillion};
+use super::judge::{Bounds, Judgement, Latency, PartsPerMillion};
 use crate::meat::{AppId, NodeId};
 use crate::proposal::{AppChange, Principal, ProposalId};
 
@@ -154,6 +154,17 @@ pub struct StoredBounds {
     /// Restarts of the app's instances, all together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarts: Option<StoredBound<u64>>,
+}
+
+impl StoredBounds {
+    /// The bounds alone, for the judge.
+    pub fn plain(&self) -> Bounds {
+        Bounds {
+            error_rate: self.error_rate_ppm.map(|bound| bound.at_most),
+            p99_ms: self.p99_ms.map(|bound| bound.at_most),
+            restarts: self.restarts.map(|bound| bound.at_most),
+        }
+    }
 }
 
 /// What the check breaks.

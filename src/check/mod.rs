@@ -4,8 +4,10 @@
 //! measured to an answer. Everything that waits, reads or writes lives
 //! elsewhere, so each rule of the verdict can be tested without a cluster.
 //! [`spec`] reads the check itself and refuses one that couldn't be judged.
+//! [`steps`] says what the leader does next, also right after an election.
 
 pub mod bounded;
 pub mod judge;
 pub mod record;
 pub mod spec;
+pub mod steps;
