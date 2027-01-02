@@ -2013,6 +2013,22 @@ pub(crate) fn is_forced_stop(
         .any(|stop| &stop.app == app && stop.ordinal == ordinal)
 }
 
+/// Whether a forced drain holds `app`'s replica `ordinal` stopped on the
+/// data in a managed volume, whatever the app's spec says now.
+pub(crate) fn holds_volume_data(
+    desired: &crate::council::types::DesiredState,
+    app: &AppId,
+    ordinal: u32,
+) -> bool {
+    desired
+        .drains
+        .values()
+        .flat_map(|record| &record.forced_stops)
+        .any(|stop| {
+            &stop.app == app && stop.ordinal == ordinal && stop.blocker == Blocker::ManagedVolume
+        })
+}
+
 /// How many of `stopped` force-stopped replicas still count against an
 /// app that asks for `replicas` now and asked for `replicas_at_stop` when
 /// they were stopped.

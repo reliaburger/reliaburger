@@ -1901,6 +1901,17 @@ would have wiped `a` from the list again. "The app wants two, one is placed,
 so one home is owed" covers both, and a scale-down too: the app wants one, one
 is placed, nothing is owed, and `a`'s copy really is orphaned.
 
+The review found a home that wasn't one. An app with no volume has a replica
+stopped by a forced drain, because no other node could take it, and then
+somebody adds a volume to the spec. The old node was on record, so it became
+the home of data that had never existed, and the app would have waited for
+it. So only an app with a managed volume keeps an unplaced home. Our first
+version of that rule was too simple, and a test caught it: take the volume out
+of the spec during the drain, put it back, and the home was gone again. What
+counts is what the drain stopped the replica on, which its `ForcedStop` has
+in `blocker`. So for an app whose spec has no volume, and only for that one,
+the rule does ask the drain.
+
 Keeping the record was half of the fix. The scheduler only read it for an app
 with no placement at all, so it would have ignored it. It now asks for each
 missing replica, and skips those a drain still holds. And once a home can be

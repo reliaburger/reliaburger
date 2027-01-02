@@ -3467,7 +3467,10 @@ fn placed_nodes(
 ///
 /// Each placed replica's home is where it's placed. A replica the app still
 /// wants but that has no placement keeps the home it had: a forced drain
-/// holds it stopped, or it hasn't come back from one yet (#3488). A
+/// holds it stopped, or it hasn't come back from one yet (#3488). That's for
+/// an app with a managed volume only, since any other leaves nothing behind;
+/// but while a drain holds a replica stopped on one, taking the volume out
+/// of the spec doesn't lose its home, so putting it back finds the data. A
 /// scale-down gives up such homes first, the highest ordinals before the
 /// lowest, as it does the stops themselves ([`held_stops`]). With nothing
 /// placed at all (`relish stop`), the record stays as it is.
@@ -3482,15 +3485,18 @@ pub(crate) fn record_homes(
         return;
     }
     let recorded = desired.last_placed_nodes.get(app_id);
-    let wanted = desired
-        .apps
-        .get(app_id)
+    let spec = desired.apps.get(app_id);
+    let has_volume = spec.is_some_and(has_managed_volume);
+    let wanted = spec
         .and_then(|spec| crate::cluster::drain::declared_replicas(desired, app_id, spec))
         .map_or(0, |replicas| replicas as usize);
     let unplaced: Vec<(u32, NodeId)> = recorded
         .into_iter()
         .flatten()
         .filter(|(ordinal, _)| !homes.contains_key(ordinal))
+        .filter(|(ordinal, _)| {
+            has_volume || crate::cluster::drain::holds_volume_data(desired, app_id, **ordinal)
+        })
         .filter(|(_, node)| {
             let retired = &desired.security_state.crl.retired_nodes;
             !retired.contains_key(&node.0)
