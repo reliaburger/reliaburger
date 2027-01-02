@@ -14,6 +14,8 @@
 
 #[path = "support/bun_process.rs"]
 mod bun_process;
+#[path = "support/fixture_dir.rs"]
+mod fixture_dir;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -44,6 +46,12 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         drop(self.bun.take());
         host::clean(&self.root);
+        // The job's overlay and each workload's identity tmpfs are still
+        // mounted beneath the root, and `TempDir` can't remove a mount point
+        // and says nothing when it fails. So unmount and remove it here.
+        if let Err(error) = fixture_dir::clear_fixture_dir(&self.root) {
+            eprintln!("could not clear {}: {error}", self.root.display());
+        }
     }
 }
 
