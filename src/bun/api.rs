@@ -1819,6 +1819,8 @@ mod scale_tests;
 #[cfg(test)]
 mod set_by_tests;
 #[cfg(test)]
+mod strict_body_tests;
+#[cfg(test)]
 mod writer_lease_tests;
 
 #[cfg(test)]

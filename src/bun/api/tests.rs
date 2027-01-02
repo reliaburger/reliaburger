@@ -5216,7 +5216,7 @@ async fn post_status(app: Router, uri: &str, bearer: &str, body: &str) -> Status
 
 /// Build a router with a seeded council AND a user token of the given role
 /// in the store, so role authorisation can be exercised end-to-end.
-async fn setup_with_role(
+pub(super) async fn setup_with_role(
     tag: &str,
     role: crate::sesame::types::ApiRole,
 ) -> (Router, CancellationToken, String) {

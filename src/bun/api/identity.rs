@@ -227,6 +227,7 @@ pub(super) async fn token_revoke_handler(
         return response;
     }
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct RevokeRequest {
         name: String,
     }
@@ -369,6 +370,7 @@ pub(super) async fn token_create_handler(
         return response;
     }
     #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
     struct CreateRequest {
         name: String,
         role: String,
@@ -931,6 +933,7 @@ pub(super) async fn token_rotate_handler(
         return response;
     }
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct RotateRequest {
         name: String,
         #[serde(default)]
@@ -1164,6 +1167,7 @@ pub(super) async fn join_token_revoke_handler(
         return response;
     }
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct RevokeRequest {
         node_id: String,
     }
@@ -1272,6 +1276,7 @@ pub(super) async fn join_token_create_handler(
     }
 
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct CreateRequest {
         #[serde(default = "default_ttl_seconds")]
         ttl_seconds: u64,
