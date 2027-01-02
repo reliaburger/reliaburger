@@ -373,9 +373,16 @@ pub struct GitOpsStatus {
 
 /// `POST /v1/gitops/config`: replace the cluster's GitOps configuration,
 /// or turn GitOps off with `config: None`. Admin only, and audited.
+///
+/// Read strictly (#3434): `config` must be there, as `null` for off, so an
+/// empty `{}` or a misspelt `{"confg": …}` is an error rather than a quiet
+/// off.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitOpsConfigRequest {
     /// The new configuration, credentials included; the leader seals them.
+    // `deserialize_with` turns off serde's "a missing Option is None".
+    #[serde(deserialize_with = "Option::deserialize")]
     pub config: Option<GitOpsConfig>,
 }
 
@@ -685,6 +692,58 @@ pub enum LettuceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3434: `config` is how the request says "off", so a body without it
+    /// is a mistake and not a quiet off.
+    #[test]
+    fn a_config_request_without_the_config_key_is_refused() {
+        let error = serde_json::from_str::<GitOpsConfigRequest>("{}").unwrap_err();
+        assert!(
+            error.to_string().contains("missing field `config`"),
+            "{error}"
+        );
+    }
+
+    /// #3434: a misspelt key is refused, alone or beside the real one.
+    #[test]
+    fn a_config_request_with_an_unknown_key_is_refused() {
+        for body in [
+            r#"{"confg": {"repo": "https://example.invalid/config"}}"#,
+            r#"{"config": null, "confg": null}"#,
+        ] {
+            let error = serde_json::from_str::<GitOpsConfigRequest>(body).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field `confg`"),
+                "{body}: {error}"
+            );
+        }
+    }
+
+    /// Off stays an explicit `null`, and the body `relish gitops disable`
+    /// sends says exactly that.
+    #[test]
+    fn a_config_request_with_a_null_config_turns_gitops_off() {
+        let request: GitOpsConfigRequest = serde_json::from_str(r#"{"config": null}"#).unwrap();
+        assert_eq!(request, GitOpsConfigRequest { config: None });
+        assert_eq!(
+            serde_json::to_string(&GitOpsConfigRequest { config: None }).unwrap(),
+            r#"{"config":null}"#
+        );
+    }
+
+    #[test]
+    fn a_config_request_with_a_config_round_trips() {
+        let config: GitOpsConfig =
+            toml::from_str(r#"repo = "https://example.invalid/config""#).unwrap();
+        let request = GitOpsConfigRequest {
+            config: Some(config),
+        };
+        let body = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<GitOpsConfigRequest>(&body).unwrap(),
+            request
+        );
+    }
 
     #[test]
     fn gitops_config_defaults() {

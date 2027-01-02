@@ -13682,6 +13682,91 @@ async fn council_with_gitops_secret(tag: &str, secret: &str) -> Arc<crate::counc
     council
 }
 
+/// `POST /v1/gitops/config` with `body`, as an admin with no token store:
+/// the status and the JSON answer.
+async fn post_gitops_config(
+    council: &Arc<crate::council::CouncilNode>,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+    let app = router(
+        cmd_tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(council)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+        None,
+    );
+    let response = app
+        .oneshot(
+            axum::http::Request::post("/v1/gitops/config")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// #3434: `{}` and a misspelt key used to read as "turn GitOps off". Both
+/// are refused now, and the cluster's configuration stays as it was.
+#[tokio::test]
+async fn a_gitops_config_request_without_config_is_refused_and_changes_nothing() {
+    let council = council_with_gitops_secret("gitops-config-required", "secret").await;
+    for (body, refusal) in [
+        (
+            "{}",
+            "invalid GitOps configuration: missing field `config` at line 1 column 2",
+        ),
+        (
+            r#"{"confg": {"repo": "https://example.invalid/other"}}"#,
+            "invalid GitOps configuration: unknown field `confg`, expected `config` at line 1 column 8",
+        ),
+    ] {
+        let (status, answer) = post_gitops_config(&council, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(answer["error"], refusal, "{body}");
+        assert!(
+            council.desired_state().await.gitops_config.is_some(),
+            "{body} turned GitOps off"
+        );
+    }
+    council.shutdown().await.unwrap();
+}
+
+/// Off is still an explicit `"config": null`, and a configuration still
+/// replaces the cluster's.
+#[tokio::test]
+async fn a_gitops_config_request_sets_the_config_and_null_turns_it_off() {
+    let council = council_with_gitops_secret("gitops-config-null", "secret").await;
+    let (status, answer) = post_gitops_config(
+        &council,
+        r#"{"config": {"repo": "https://example.invalid/other"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "configured");
+    let stored = council.desired_state().await.gitops_config.unwrap();
+    assert_eq!(stored.config.repo, "https://example.invalid/other");
+
+    let (status, answer) = post_gitops_config(&council, r#"{"config": null}"#).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "disabled");
+    assert!(council.desired_state().await.gitops_config.is_none());
+    council.shutdown().await.unwrap();
+}
+
 /// #2388: the webhook route is public, so a request that fails the
 /// signature check must cost the node as little as possible. It used to
 /// clone the whole desired state to read one field before checking.

@@ -1389,6 +1389,23 @@ A sync with refusals is recorded as `SyncResult::PartialSuccess { errors }`, nam
 
 The `[gitops]` section moved into Raft as `DesiredState.gitops_config`. Every cluster node runs the sync loop; a follower only compares its own section with the cluster's and publishes the result, and the leader syncs whatever Raft holds. A node's `node.toml` seeds Raft once, through `GitOpsConfigSet { seed: true }`, which the state machine ignores when a configuration is already there. After that the cluster's copy wins. A node whose section differs says so in its log and in `relish wtf`, and is ignored. `relish gitops set` changes it, behind an Admin token and the audit log.
 
+Turning GitOps off is the same request with nothing in it, and that nearly went wrong. The body of `POST /v1/gitops/config` is one field:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitOpsConfigRequest {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub config: Option<GitOpsConfig>,
+}
+```
+
+Without the two `#[serde(…)]` attributes, serde is generous in two ways. It reads a missing `Option` field as `None`, and it skips any key the struct doesn't have. Put together, `{}` and a misspelt `{"confg": {…}}` both parsed as `config: None`, and `None` means "turn GitOps off". A typo in a script would have stopped the whole cluster's sync and answered `200`. In Go you'd hit the same trap with a pointer field and `encoding/json`; in Python, with `body.get("config")`.
+
+`deny_unknown_fields` refuses the misspelt key. The missing one needs the second attribute. `deserialize_with` names a function serde calls for that field in place of its own code, and a field with its own function loses the "missing means `None`" shortcut: serde now reports `missing field`. The function we name is the one serde would have used anyway, `Option`'s own `deserialize`, so `null` still reads as `None` and an object as `Some`. Off stays possible, but you have to say it: `{"config": null}`, which is what `relish gitops disable` sends. The boot-log target's request is read the same way, and so is one field of a standby's stored record.
+
+We wrote the tests first, and they failed the way the issue predicted: `{}` answered `200` and the configuration was gone ([#3434](https://github.com/reliaburger/reliaburger/issues/3434)). It matters now because 1.0 freezes the API: after that, a request that used to be accepted can't start being refused.
+
 The awkward bit is credentials. A private repository means a token in the URL, and webhooks mean a shared secret, and neither belongs in a Raft log that every council member replicates and every snapshot copies. So `StoredGitOpsConfig::seal` lifts them out before the write and seals them with HKDF and AES-256-GCM under a key derived from the cluster master key, the same wrapping the CA keys get. No master key, no credentials: the seal refuses rather than storing them in clear.
 
 ### A sync that knows which term it's in

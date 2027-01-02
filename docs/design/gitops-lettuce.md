@@ -118,8 +118,10 @@ which the state machine ignores once a configuration exists. After that a node's
 only compared: the loop publishes a `LocalConfigCheck` (`Matches`, `NoLocalConfig`,
 `Differs { fields }`, `Unreadable`) that `GET /v1/gitops` serves and `relish wtf` reports.
 `relish gitops set` and `relish gitops disable` (`POST /v1/gitops/config`, Admin, audited)
-replace or clear it. The webhook validator takes its secret and rate limit from the same copy
-on every request, so every node checks a delivery against the same secret.
+replace or clear it. The body is `{"config": {...}}`, or `{"config": null}` for off; a body
+without `config`, or with any other key, is refused with 400 and changes nothing (#3434).
+The webhook validator takes its secret and rate limit from the same copy on every request, so
+every node checks a delivery against the same secret.
 
 **Term fence (finding 7).** The loop reads the Raft term before the desired-state snapshot and
 stamps every write with it (`RaftRequest::GitOpsWrite { term, change }`). The state machine
