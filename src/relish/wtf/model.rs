@@ -767,6 +767,22 @@ pub struct CordonObservation {
     /// be read (the evidence is then degraded and says why).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<crate::cluster::drain::DrainStatus>,
+    /// The rollout that's restarting it now; `None` when none is, when the
+    /// one that holds it has stopped, or when that couldn't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<NodeRestart>,
+}
+
+/// A node that a rollout under way is restarting (#3485).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRestart {
+    /// The rollout's reason in the cordon record: `Upgrade` or `OsRollout`.
+    pub by: crate::cluster::cordon::CordonReason,
+    /// When it began on this node, in Unix seconds on the leader's clock;
+    /// `None` when the rollout's record doesn't say.
+    pub began_at: Option<u64>,
+    /// How long the rollout itself gives a node to come back.
+    pub allowed_secs: u64,
 }
 
 /// A job run waiting because every node that could run it is withheld,

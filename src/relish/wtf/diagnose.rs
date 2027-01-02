@@ -19,7 +19,8 @@ use super::findings::{
     DISK_CRITICAL_PERCENT, DISK_WARNING_PERCENT, LATENCY_KNEE_FLOOR_MILLISECONDS,
     LATENCY_KNEE_LOAD_MULTIPLE, LATENCY_KNEE_MIN_LOAD_PERCENT, LATENCY_KNEE_MIN_MINUTES,
     LATENCY_KNEE_MIN_REQUESTS, LATENCY_KNEE_RATIO, LATENCY_KNEE_WINDOW_SECONDS,
-    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS, VOLUME_HOME_WAIT_SECONDS,
+    RECENT_DEPLOY_SECONDS, STUCK_DEPLOY_SECONDS, VOLUME_HOME_RESTART_SECONDS,
+    VOLUME_HOME_WAIT_SECONDS,
 };
 use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::{Blocker, DrainPhase, DrainStatus};
@@ -2220,9 +2221,9 @@ const STAYS_WITH_ITS_VOLUME: &str = "the scheduler won't start the app on anothe
 /// whether it's critical: it is, unless the wait normally ends by itself.
 /// A node that's starting, or a new leader, ends one within seconds, so past
 /// [`VOLUME_HOME_WAIT_SECONDS`] it's critical after all. A bun upgrade, an OS
-/// rollout and a fault end their own cordons. A node out of the cluster may
-/// well be restarting, but nothing says so, and nothing in the cluster
-/// brings it back.
+/// rollout and a fault end their own cordons. Nothing in the cluster brings
+/// back a node that's out of it, unless a rollout is restarting it
+/// ([`restarting`]).
 fn home_problem_finding(
     inputs: &WtfInputs,
     app: &ReplicaObservation,
@@ -2244,7 +2245,19 @@ fn home_problem_finding(
     // One that starts again with every new leader, so it's at least this.
     let too_long = problem.for_secs >= VOLUME_HOME_WAIT_SECONDS;
     match &problem.code {
-        HomeProblemCode::Away => (true, volume_home_away_finding(app, problem, running)),
+        HomeProblemCode::Away => {
+            let mut away = volume_home_away_finding(app, problem, running);
+            let by = restarting(inputs, problem);
+            if let Some(by) = by {
+                let (who, command) = by.describe();
+                away.suggestion = format!(
+                    "wait: {who} is restarting {node} (`{command}`), and the app starts there \
+                     with its data once {node} is back; if it takes longer than the rollout \
+                     allows, this turns critical and says what else you can do; {keep}"
+                );
+            }
+            (by.is_none(), away)
+        }
         HomeProblemCode::LabelsUnheard => {
             (too_long, volume_home_unheard_finding(app, problem, running))
         }
@@ -2321,6 +2334,27 @@ fn home_problem_finding(
             ),
         ),
     }
+}
+
+/// What's restarting the node `problem` waits for, if that's why it's away:
+/// a rollout under way that holds its cordon, with no operator beside it,
+/// and only for as long as the rollout gives a node to come back. The
+/// leader's count (`for_secs`) bounds it too, so a clock that runs behind
+/// the leader's can't keep a lost node a warning.
+fn restarting(inputs: &WtfInputs, problem: &HomeProblem) -> Option<CordonReason> {
+    let cordons = inputs.cluster.cordons.value()?;
+    let cordon = cordons.iter().find(|held| held.node_id == problem.node)?;
+    let restart = cordon.restart?;
+    let (away_secs, allowed_secs) = match restart.began_at {
+        Some(began_at) => (
+            inputs.collected_at.saturating_sub(began_at),
+            restart.allowed_secs,
+        ),
+        None => (problem.for_secs, VOLUME_HOME_RESTART_SECONDS),
+    };
+    (end_of_cordon(inputs, &problem.node).by_itself
+        && away_secs.max(problem.for_secs) < allowed_secs)
+        .then_some(restart.by)
 }
 
 /// How a cordon ends.
@@ -6084,6 +6118,7 @@ pub(super) mod tests {
     }
     use super::*;
     use crate::council::backup::{BackupProgress, BackupStatus};
+    use crate::relish::wtf::model::NodeRestart;
     use crate::relish::wtf::{
         AlertObservation, BackupObservation, CauseRelation, CertificateObservation,
         CouncilObservation, CpuThrottleObservation, DeployObservation, DiskObservation,
@@ -11941,6 +11976,7 @@ pub(super) mod tests {
                 .map(|reason| mark(*reason, "alice"))
                 .collect(),
             drain,
+            restart: None,
         }]);
         let (critical, finding) = finding_about_db(&diagnose(&inputs));
         (critical, finding.suggestion)
@@ -11987,6 +12023,120 @@ pub(super) mod tests {
             CordonReason::Fault,
         ];
         assert!(!waiting_for_a_cordon(&all, None).0);
+    }
+
+    /// The finding about `db`, whose node-3 is away for `for_secs`, cordoned
+    /// for `reasons`, while a rollout restarts it.
+    fn away_in_a_restart(
+        reasons: &[CordonReason],
+        restart: Option<NodeRestart>,
+        for_secs: u64,
+    ) -> (bool, String) {
+        let mut copy = standby(crate::standby::StandbyState::Stale, Some(158));
+        copy.withheld = Some("the copy is too old".to_string());
+        let mut inputs = a_dead_home(Some(copy));
+        let mut db = inputs.applications.replicas.value().unwrap()[0].clone();
+        db.volume_home_problem = VolumeHomeProblem::Problem(HomeProblem {
+            for_secs,
+            ..HomeProblem::new(0, "node-3", HomeProblemCode::Away)
+        });
+        inputs.applications.replicas = available(vec![db]);
+        inputs.collected_at = RESTART_BEGAN + for_secs;
+        inputs.cluster.cordons = available(vec![CordonObservation {
+            node_id: "node-3".to_string(),
+            cordoned_by: reasons.iter().map(|why| mark(*why, "someone")).collect(),
+            drain: None,
+            restart,
+        }]);
+        let (critical, finding) = finding_about_db(&diagnose(&inputs));
+        assert_eq!(finding.id, "volume-home-away");
+        (critical, finding.suggestion)
+    }
+
+    const RESTART_BEGAN: u64 = 1_800_000_000;
+
+    fn restarted_by(by: CordonReason, allowed_secs: u64) -> NodeRestart {
+        NodeRestart {
+            by,
+            began_at: Some(RESTART_BEGAN),
+            allowed_secs,
+        }
+    }
+
+    /// A node that a rollout under way is restarting comes back by itself:
+    /// a warning that says to wait, and offers no failover.
+    #[test]
+    fn a_node_a_rollout_is_restarting_is_a_warning_that_says_to_wait() {
+        for (by, command) in [
+            (CordonReason::OsRollout, "`relish os status`"),
+            (CordonReason::Upgrade, "`relish upgrade status`"),
+        ] {
+            let (critical, advice) = away_in_a_restart(&[by], Some(restarted_by(by, 300)), 30);
+            assert!(!critical, "{by:?}: {advice}");
+            assert!(advice.starts_with("wait: "), "{advice}");
+            assert!(advice.contains(command), "{advice}");
+            assert!(!advice.contains(FAILOVER), "{advice}");
+            assert!(!advice.contains(RETIRE), "{advice}");
+        }
+    }
+
+    /// An operator's cordon beside the rollout's may be why it's away.
+    #[test]
+    fn a_node_an_operator_holds_too_is_critical_while_a_rollout_restarts_it() {
+        let by = CordonReason::OsRollout;
+        for operators in [CordonReason::Operator, CordonReason::Drain] {
+            let (critical, advice) =
+                away_in_a_restart(&[by, operators], Some(restarted_by(by, 300)), 30);
+            assert!(critical, "{operators:?}");
+            assert!(advice.contains(FAILOVER), "{advice}");
+        }
+    }
+
+    /// The cordon alone says too little: the rollout may have stopped, or
+    /// nobody could read it.
+    #[test]
+    fn a_node_whose_rollout_isnt_known_to_be_moving_is_critical() {
+        for by in [CordonReason::OsRollout, CordonReason::Upgrade] {
+            let (critical, advice) = away_in_a_restart(&[by], None, 30);
+            assert!(critical, "{by:?}");
+            assert!(advice.contains(FAILOVER), "{advice}");
+        }
+    }
+
+    /// A node that never comes back turns critical by itself: after the
+    /// rollout's own limit, or after ten minutes when it doesn't say when it
+    /// began. A clock behind the leader's doesn't put that off.
+    #[test]
+    fn a_node_that_doesnt_come_back_from_its_restart_turns_critical() {
+        let by = CordonReason::OsRollout;
+        let critical = |restart, secs| away_in_a_restart(&[by], Some(restart), secs).0;
+        let known = restarted_by(by, 2700);
+        assert_eq!(
+            [2699, 2700].map(|secs| critical(known, secs)),
+            [false, true]
+        );
+        let unknown = NodeRestart {
+            began_at: None,
+            ..known
+        };
+        assert_eq!(
+            [599, 600].map(|secs| critical(unknown, secs)),
+            [false, true]
+        );
+        let ahead = NodeRestart {
+            began_at: Some(RESTART_BEGAN * 2),
+            ..known
+        };
+        assert_eq!(
+            [2699, 2700].map(|secs| critical(ahead, secs)),
+            [false, true]
+        );
+        // A new leader counts from 0 again; the rollout's start stands.
+        let long_ago = NodeRestart {
+            began_at: Some(RESTART_BEGAN - 2700),
+            ..known
+        };
+        assert!(critical(long_ago, 0));
     }
 
     /// Nobody can say who holds the cordon: it's not assumed to end.
@@ -12824,6 +12974,7 @@ pub(super) mod tests {
             node_id: "node-3".to_string(),
             cordoned_by: vec![mark(CordonReason::Drain, "alice")],
             drain: Some(drain),
+            restart: None,
         }
     }
 
@@ -13092,6 +13243,7 @@ pub(super) mod tests {
                 mark(CordonReason::Fault, "node-drain fault 7"),
             ],
             drain: None,
+            restart: None,
         }]);
 
         let report = diagnose(&inputs);
@@ -13546,6 +13698,7 @@ pub(super) mod tests {
                 mark(CordonReason::OsRollout, "OS rollout os-3"),
             ],
             drain: Some(drain),
+            restart: None,
         }
     }
 
@@ -13556,6 +13709,7 @@ pub(super) mod tests {
             node_id: "node-4".to_string(),
             cordoned_by: vec![mark(CordonReason::Drain, "alice")],
             drain: Some(drain),
+            restart: None,
         }
     }
 
@@ -14921,6 +15075,7 @@ pub(super) mod tests {
             node_id: "node-4".to_string(),
             cordoned_by: vec![mark(CordonReason::Drain, "bob")],
             drain: Some(second),
+            restart: None,
         });
         inputs.cluster.cordons = available(cordons);
         let mut db = down("db");
@@ -14997,6 +15152,7 @@ pub(super) mod tests {
                 mark(CordonReason::Fault, "node-drain fault 7"),
             ],
             drain: None,
+            restart: None,
         }]);
 
         let report = diagnose(&inputs);

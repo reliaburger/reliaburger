@@ -14,6 +14,7 @@ use crate::cluster::cordon::{CordonReason, NodeCordon};
 use crate::cluster::drain::DrainStatus;
 use crate::ketchup::types::{LogQueryResult, LogStream};
 use crate::onion::types::ResolveResponse;
+use crate::os::rollout::RolloutHold;
 use crate::relish::RelishError;
 use crate::relish::client::BunClient;
 use crate::relish::council_view::CouncilNodeObservation;
@@ -27,9 +28,9 @@ use super::{
     IsolationObservation, JobWaitObservation, LastSnapshotFailureObservation, LatencyObservation,
     LaunchFailureObservation, LogObservation, MislabelledHomeObservation, MoveFenceObservation,
     MoveTombstoneObservation, NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation,
-    NodeObservation, OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation,
-    ReplicaObservation, RestartObservation, ServiceObservation, SidecarObservation,
-    TokenObservation, WtfInputs,
+    NodeObservation, NodeRestart, OrphanRefusalObservation, OrphanVolumeObservation,
+    RegistryObservation, ReplicaObservation, RestartObservation, ServiceObservation,
+    SidecarObservation, TokenObservation, WtfInputs,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1731,7 +1732,92 @@ async fn read_cordons(client: &BunClient, collected_at: u64) -> Evidence<Vec<Cor
     let capacity = bounded("cluster capacity", client.cluster_capacity()).await;
     let asked = capacity.as_ref().map(drain_candidates).unwrap_or_default();
     let drains = read_drains(client, asked).await;
-    collect_cordons(capacity, drains, collected_at)
+    let restarts = match &capacity {
+        Ok(capacity) => read_restarts(client, capacity).await,
+        Err(_) => BTreeMap::new(),
+    };
+    collect_cordons(capacity, drains, &restarts, collected_at)
+}
+
+/// The nodes a rollout is restarting. It asks only for the rollouts that
+/// hold a node, and one it can't read restarts nothing: a finding must not
+/// count on a rollout nobody can see.
+async fn read_restarts(
+    client: &BunClient,
+    capacity: &ClusterCapacity,
+) -> BTreeMap<String, NodeRestart> {
+    let holds = |reason: CordonReason| {
+        capacity
+            .cordoned_nodes()
+            .any(|(_, marks)| marks.iter().any(|mark| mark.reason == reason))
+    };
+    let os = if holds(CordonReason::OsRollout) {
+        bounded("OS rollout", client.os_rollouts())
+            .await
+            .ok()
+            .and_then(|rollouts| rollouts.active)
+    } else {
+        None
+    };
+    let upgrade = if holds(CordonReason::Upgrade) {
+        bounded("bun upgrade", client.upgrade_cluster())
+            .await
+            .ok()
+            .and_then(|answer| serde_json::from_value(answer["active"].clone()).ok())
+    } else {
+        None
+    };
+    restarting_nodes(os.as_ref(), upgrade.as_ref())
+}
+
+/// The nodes that `os` and `upgrade` are restarting. A paused rollout may
+/// still hold a node, but it gives up on it, so it restarts none; and a node
+/// an OS rollout is still draining hasn't been told to restart.
+fn restarting_nodes(
+    os: Option<&crate::os::rollout::OsRollout>,
+    upgrade: Option<&crate::upgrade::types::ClusterUpgradeState>,
+) -> BTreeMap<String, NodeRestart> {
+    use crate::upgrade::types::ClusterUpgradePhase;
+    let mut restarts = BTreeMap::new();
+    if let Some(rollout) = os {
+        for node in &rollout.nodes {
+            if rollout.hold_on(&node.node_id) == Some(RolloutHold::Updating) {
+                restarts.insert(
+                    node.node_id.clone(),
+                    NodeRestart {
+                        by: CordonReason::OsRollout,
+                        began_at: Some(node.since),
+                        allowed_secs: crate::os::rollout::UPDATE_TIMEOUT.as_secs(),
+                    },
+                );
+            }
+        }
+    }
+    for upgrade in upgrade.into_iter().filter(|upgrade| {
+        !matches!(
+            upgrade.phase,
+            ClusterUpgradePhase::Paused { .. }
+                | ClusterUpgradePhase::Completed
+                | ClusterUpgradePhase::Aborted { .. }
+        )
+    }) {
+        for node in &upgrade.nodes {
+            if upgrade.is_node_cordoned(&node.node_id) {
+                restarts.insert(
+                    node.node_id.clone(),
+                    NodeRestart {
+                        by: CordonReason::Upgrade,
+                        began_at: node
+                            .since
+                            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|at| at.as_secs()),
+                        allowed_secs: crate::upgrade::orchestrator::NODE_TIMEOUT.as_secs(),
+                    },
+                );
+            }
+        }
+    }
+    restarts
 }
 
 /// How many drains are read at once. A leader that has just been elected
@@ -1784,6 +1870,7 @@ async fn read_drain(client: &BunClient, node: &str) -> Result<Option<DrainStatus
 fn collect_cordons(
     capacity: Result<ClusterCapacity, String>,
     drains: Vec<DrainRead>,
+    restarts: &BTreeMap<String, NodeRestart>,
     observed_at: u64,
 ) -> Evidence<Vec<CordonObservation>> {
     let capacity = match capacity {
@@ -1826,6 +1913,7 @@ fn collect_cordons(
         }
         builder.values.push(CordonObservation {
             drain: drains.remove(node).flatten(),
+            restart: restarts.get(node).copied(),
             node_id: node.to_string(),
             cordoned_by: marks.to_vec(),
         });
@@ -1844,6 +1932,7 @@ fn collect_cordons(
                 set_at_unix_ms: drain.started_at_unix_secs.saturating_mul(1000),
             }],
             drain: Some(drain),
+            restart: None,
         });
     }
     builder
@@ -4126,6 +4215,72 @@ mod tests {
         }
     }
 
+    /// #3485: only a rollout that's moving restarts a node, and only one it
+    /// has told to. Its own record says when it began and how long it waits.
+    #[test]
+    fn a_rollout_restarts_the_nodes_it_has_told_to_and_none_once_it_pauses() {
+        use crate::os::rollout::{OsNodePhase, OsRolloutPhase};
+        use crate::upgrade::types::{ClusterUpgradePhase, ClusterUpgradeState};
+        let nodes = ["a", "b", "c"]
+            .map(|node| (node.to_string(), "x:1".to_string(), false, "1".to_string()));
+        let mut os = crate::os::rollout::plan("os-3", "2", "url", "c", nodes.to_vec(), 50);
+        os.phase = OsRolloutPhase::Running;
+        os.nodes[0].phase = OsNodePhase::Updating;
+        os.nodes[0].since = 100;
+        os.nodes[1].phase = OsNodePhase::Draining;
+        let updating = os.nodes[0].node_id.clone();
+        let expected = NodeRestart {
+            by: CordonReason::OsRollout,
+            began_at: Some(100),
+            allowed_secs: 45 * 60,
+        };
+        assert_eq!(
+            restarting_nodes(Some(&os), None),
+            BTreeMap::from([(updating, expected)])
+        );
+        os.phase = OsRolloutPhase::Paused {
+            reason: "a failed".to_string(),
+        };
+        assert!(restarting_nodes(Some(&os), None).is_empty());
+
+        // As `GET /v1/upgrade/cluster` has it. A paused upgrade still holds
+        // the node it told to swap.
+        let record = |node: &str, phase: &str, since: serde_json::Value| {
+            serde_json::json!({
+                "node_id": node, "address": "x:1", "role": "Worker", "from_version": null,
+                "phase": phase, "since": since,
+            })
+        };
+        let at = |secs: u64| serde_json::to_value(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        let mut upgrade: ClusterUpgradeState = serde_json::from_value(serde_json::json!({
+            "upgrade_id": "up-1", "target_version": "0.5.0", "binaries": [], "parallel": 2,
+            "direction": "Upgrade", "phase": "UpgradingWorkers", "allow_downgrade": false,
+            "nodes": [
+                record("a", "Directed", at(200)),
+                record("b", "Verifying", serde_json::Value::Null),
+                record("c", "Pending", serde_json::Value::Null),
+                record("d", "Healthy", at(150)),
+            ],
+        }))
+        .unwrap();
+        let restart = |began_at| NodeRestart {
+            by: CordonReason::Upgrade,
+            began_at,
+            allowed_secs: 300,
+        };
+        assert_eq!(
+            restarting_nodes(None, Some(&upgrade)),
+            BTreeMap::from([
+                ("a".to_string(), restart(Some(200))),
+                ("b".to_string(), restart(None)),
+            ])
+        );
+        upgrade.phase = ClusterUpgradePhase::Paused {
+            reason: "a failed".to_string(),
+        };
+        assert!(restarting_nodes(None, Some(&upgrade)).is_empty());
+    }
+
     #[test]
     fn cordons_are_the_capacity_views_marks_with_each_drain_beside_its_node() {
         let capacity = ClusterCapacity {
@@ -4145,6 +4300,7 @@ mod tests {
                 ("c".to_string(), Ok(Some(drain_of("c")))),
                 ("d".to_string(), Ok(None)),
             ],
+            &BTreeMap::new(),
             9,
         );
 
@@ -4174,6 +4330,7 @@ mod tests {
         let cordons = collect_cordons(
             Ok(capacity),
             vec![("d".to_string(), Ok(Some(drain_of("d"))))],
+            &BTreeMap::new(),
             9,
         );
         let value = cordons.value().unwrap();
@@ -4214,6 +4371,7 @@ mod tests {
         let cordons = collect_cordons(
             Ok(capacity),
             vec![("d".to_string(), Ok(Some(drain_of("d"))))],
+            &BTreeMap::new(),
             9,
         );
         let value = cordons.value().unwrap();
@@ -4242,6 +4400,7 @@ mod tests {
                 "c".to_string(),
                 Err("drain status of c: no leader".to_string()),
             )],
+            &BTreeMap::new(),
             9,
         );
         let Evidence::Degraded { value, reason, .. } = cordons else {
@@ -4297,6 +4456,7 @@ mod tests {
         let refused = collect_cordons(
             Err("cluster capacity: API error (status 403): scoped token".to_string()),
             Vec::new(),
+            &BTreeMap::new(),
             9,
         );
         assert_eq!(
@@ -4309,6 +4469,7 @@ mod tests {
         let down = collect_cordons(
             Err("cluster capacity: no leader".to_string()),
             Vec::new(),
+            &BTreeMap::new(),
             9,
         );
         assert_eq!(down.unknown_reason(), Some("cluster capacity: no leader"));

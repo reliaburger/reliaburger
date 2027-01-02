@@ -41,6 +41,10 @@ pub const ACME_CRITICAL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// reports and is ready within seconds, and a new leader hears from every node
 /// as fast.
 pub const VOLUME_HOME_WAIT_SECONDS: u64 = 60;
+/// `volume-home-away`: how long a node that a rollout is restarting may be
+/// away before it's critical, when the rollout doesn't say when it began
+/// (#3485). When it does, the rollout's own limit for a node counts.
+pub const VOLUME_HOME_RESTART_SECONDS: u64 = 10 * 60;
 /// `backup-failing`: no council backup exported for this many intervals.
 pub const BACKUP_STALE_INTERVALS: u64 = 3;
 /// `cpu-throttling`: how far back the stored throttling counters are read:
@@ -732,9 +736,14 @@ pub const FINDINGS: &[FindingKind] = &[
     },
     FindingKind {
         id: "volume-home-away",
-        severities: CRITICAL,
-        meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster",
-        thresholds: &[],
+        severities: &[Severity::Warning, Severity::Critical],
+        meaning: "a managed-volume app waits for the node holding its volume, which is out of the cluster: a warning while an OS rollout or a bun upgrade under way is restarting the node, for as long as that rollout gives a node to come back",
+        thresholds: &[Threshold {
+            constant: "VOLUME_HOME_RESTART_SECONDS",
+            value: VOLUME_HOME_RESTART_SECONDS,
+            unit: Unit::Seconds,
+            meaning: "how long the node may be away when the rollout doesn't say when it began there",
+        }],
     },
     FindingKind {
         id: "volume-home-unheard",

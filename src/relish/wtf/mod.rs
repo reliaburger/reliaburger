@@ -24,7 +24,7 @@ pub use model::{
     ImageCollectionObservation, IsolationObservation, JobWaitObservation,
     LastSnapshotFailureObservation, LatencyObservation, LaunchFailureObservation, LogObservation,
     MislabelledHomeObservation, MoveFenceObservation, MoveTombstoneObservation,
-    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation,
+    NodeGitOpsDifference, NodeGitOpsUnreadable, NodeIsolation, NodeObservation, NodeRestart,
     OrphanRefusalObservation, OrphanVolumeObservation, RegistryObservation, ReplicaObservation,
     RestartObservation, ServiceObservation, SidecarObservation, TokenObservation, WtfCause,
     WtfFinding, WtfInputs, WtfOk, WtfReport, WtfSummary, WtfUnknown,

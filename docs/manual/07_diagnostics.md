@@ -840,7 +840,7 @@ means, the numbers that decide it and the line of code that does (see
 | `failover-withheld` | warning | An app isn't running, and the leader won't fail it over by itself (`failover = "manual"`, an old or unsettled copy, a cordoned node, or a standby node that can't fence it or whose reports to the leader are overdue) |
 | `volume-unprotected` | warning | An app with one replica and a managed volume has no standby, and its node uploads no archives |
 | `volume-held-after-recovery` | critical | After a council recovery, a volume app isn't started on a home that doesn't hold its volume: `relish stop` it, then restore and apply it, or apply it to start it empty |
-| `volume-home-away` | critical | An app waits for the node holding its volume, which is out of the cluster. If a forced drain stopped the app there, `relish uncordon` comes first, because the drain still holds it. With a usable standby copy, the suggestion is `relish volumes failover`, or to wait for the leader to fail the app over by itself; writing the node off starts the app empty |
+| `volume-home-away` | critical, a warning while a rollout is restarting the node | An app waits for the node holding its volume, which is out of the cluster. If a forced drain stopped the app there, `relish uncordon` comes first, because the drain still holds it. With a usable standby copy, the suggestion is `relish volumes failover`, or to wait for the leader to fail the app over by itself; writing the node off starts the app empty |
 | `volume-home-unheard` | warning, critical after a minute | An app that requires a label waits because the node holding its volume is back, but hasn't said yet which labels it has |
 | `volume-home-mislabelled` | critical | A replica with no placement waits because the node holding its volume doesn't have a label the app requires. Change `placement.required` to match the node, or put the label back; the app starts there with its data, and you can move it from there |
 | `volume-home-unreported` | warning, critical after a minute | An app waits because the node holding its volume hasn't reported fresh state. Every node reports again within seconds of a restart or a new leader |
@@ -866,6 +866,13 @@ means, the numbers that decide it and the line of code that does (see
 A wait for a volume's node is critical unless it normally ends by itself. "After
 a minute" is how long the current leader has seen the same problem, so a new
 leader starts the minute again.
+
+A node that's out of the cluster is critical, because nothing in the cluster
+brings it back. The exception is a node that an OS rollout or a bun upgrade is
+restarting right now: that's a warning, and the suggestion is to wait. It turns
+critical when the rollout pauses or can't be read, when you cordon or drain the
+node too, and when the node takes longer than the rollout gives it: 45 minutes
+for an OS rollout, 5 for a bun upgrade. `node-dead` stays critical throughout.
 
 When a forced drain stopped an app on a node that's gone, every finding that
 names the node puts `relish uncordon` first, before a failover to a standby:
