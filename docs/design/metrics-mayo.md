@@ -337,7 +337,7 @@ Each ingress node also counts per app (`src/wrapper/app_metrics.rs`), labelled `
 | `ingress_app_request_duration_seconds_bucket{le}`, `_sum`, `_count` | Time from sending the request to the app until its response head, 5 ms to 10 s plus `+Inf` |
 | `ingress_app_counting_since_ms` | When this node began counting the app, in Unix milliseconds |
 
-A node counts at most 256 apps; the next one replaces the app that's been idle longest. An app is exported while it has a route on the node, or for 15 minutes after its last request. WebSocket upgrades count as requests and aren't timed. An app query asks only the nodes that run the app, so it misses the counts of an ingress node that doesn't.
+A node counts at most 256 apps; the next one replaces the app that's been idle longest. An app is exported while it has a route on the node, or for 15 minutes after its last request. WebSocket upgrades count as requests and aren't timed. An app query for these asks every node, since the one that served a request needn't run the app, and names each node that doesn't answer in `warnings`. A query for anything else asks only the nodes that run the app, or every node when the one asked doesn't know where that is.
 
 **Restarts: implemented.** `app_instance_restarts_total`, labelled `app`, `namespace`, `instance` and `node`, is each instance's restart count, the one `relish apps` shows.
 

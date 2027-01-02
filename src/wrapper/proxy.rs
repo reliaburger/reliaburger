@@ -4958,9 +4958,9 @@ mod tests {
         let (_held, _) = backend.accept().await.unwrap();
         request.abort();
         // A hang guard: the proxy notices the closed connection or never does.
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while app_count("counts-abandoned", ABANDONED_METRIC) < 1.0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await

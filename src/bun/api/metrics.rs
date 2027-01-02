@@ -626,6 +626,13 @@ pub(super) async fn app_metric_rows(
                     .unwrap_or_default()
             })
             .await;
+        // A node outside the council may not know where the app runs. Ask
+        // everyone then: its own rows alone would pass for all of them.
+        let reach = if placed.is_empty() {
+            Reach::EveryNode
+        } else {
+            reach
+        };
         let (asked, not_live) = nodes_to_ask(reach, &placed, &membership.read().await);
         missing = not_live;
         if reach == Reach::EveryNode {
@@ -950,5 +957,62 @@ pub(super) async fn metrics_app_chart_handler(
     match response {
         Ok(response) => Json(response).into_response(),
         Err(error) => metrics_error_response(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meat::NodeId;
+
+    fn members(names: &[&str]) -> Vec<NodeMembershipInfo> {
+        names
+            .iter()
+            .map(|name| NodeMembershipInfo {
+                node_id: NodeId::new(*name),
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 9117)),
+                api_advertised: true,
+                jobs: None,
+            })
+            .collect()
+    }
+
+    fn names(members: Vec<NodeMembershipInfo>) -> Vec<String> {
+        members.into_iter().map(|member| member.node_id.0).collect()
+    }
+
+    #[test]
+    fn only_ingress_metrics_are_on_every_node() {
+        use crate::wrapper::app_metrics::REQUESTS_METRIC;
+        assert_eq!(Reach::of(Some(REQUESTS_METRIC)), Reach::EveryNode);
+        assert_eq!(Reach::of(None), Reach::EveryNode);
+        assert_eq!(Reach::of(Some("process_cpu_percent")), Reach::AppNodes);
+        // The node-wide ingress counters have no `app` label.
+        assert_eq!(Reach::of(Some("ingress_requests_total")), Reach::AppNodes);
+    }
+
+    #[test]
+    fn an_apps_own_metrics_are_asked_of_its_nodes() {
+        let placed = [NodeId::new("b"), NodeId::new("b")];
+        let (asked, missing) = nodes_to_ask(Reach::AppNodes, &placed, &members(&["a", "b"]));
+        assert_eq!(names(asked), ["b"]);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn every_live_member_is_asked_for_ingress_counts() {
+        let (asked, missing) =
+            nodes_to_ask(Reach::EveryNode, &[NodeId::new("b")], &members(&["a", "b"]));
+        assert_eq!(names(asked), ["a", "b"]);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn a_node_that_runs_the_app_and_is_not_live_is_missing_once() {
+        let placed = [NodeId::new("gone"), NodeId::new("b"), NodeId::new("gone")];
+        for reach in [Reach::AppNodes, Reach::EveryNode] {
+            let (_, missing) = nodes_to_ask(reach, &placed, &members(&["a", "b"]));
+            assert_eq!(missing, ["gone"]);
+        }
     }
 }

@@ -251,9 +251,9 @@ by itself. The app needs no metrics of its own:
 | `ingress_app_cut_off_total` | Responses that broke after they'd started |
 
 Each node stores its own counts, for up to 256 apps. `relish metrics web` asks
-only the nodes that run `web`, so it misses requests that came in through a
-node that doesn't. Traffic between apps doesn't pass the ingress, and isn't
-counted here.
+every node for them. If one doesn't answer, it says which, and the total is
+missing that node's requests. Traffic between apps doesn't pass the ingress,
+and isn't counted here.
 
 `app_instance_restarts_total` counts each instance's restarts.
 
