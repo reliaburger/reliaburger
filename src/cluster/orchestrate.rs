@@ -881,14 +881,15 @@ pub fn spawn_leader_scheduler(
                     .filter(|m| matches!(m.state, NodeState::Alive | NodeState::Suspect))
                     .map(|m| m.node_id.clone())
                     .collect();
-                if !decisions.is_empty()
-                    && decisions.iter().all(|decision| {
-                        decision
-                            .placements
-                            .iter()
-                            .all(|p| live.contains(&p.node_id))
-                    })
-                {
+                let left = added_on_a_node_that_left(&decisions, &desired.scheduling, &live);
+                if let Some((app_id, placement)) = left {
+                    crate::diag!(
+                        "scheduler: placement pass held back: {} left while {app_id} replica {} \
+                         was being placed on it; the next pass plans without it",
+                        placement.node_id.0,
+                        placement.ordinal
+                    );
+                } else if !decisions.is_empty() {
                     match tokio::time::timeout(
                         SCHEDULER_WRITE_TIMEOUT,
                         council.write(RaftRequest::SchedulingDecisions {
@@ -2816,6 +2817,36 @@ struct AppPass<'a> {
     /// A daemon set's committed copies on nodes that aren't eligible now but
     /// still hold, such as a stale node within its grace (D28).
     held_daemons: Vec<crate::meat::types::Placement>,
+}
+
+/// The first placement `decisions` adds on a node that isn't in `live`.
+///
+/// One `committed` already holds (same app, node and ordinal) is no addition,
+/// whatever its resources: a replica with nowhere to go stays recorded on its
+/// dead node, and refusing it there held back every other app's placements.
+fn added_on_a_node_that_left<'a>(
+    decisions: &'a [crate::meat::types::SchedulingDecision],
+    committed: &HashMap<crate::meat::types::AppId, Vec<crate::meat::types::Placement>>,
+    live: &HashSet<NodeId>,
+) -> Option<(
+    &'a crate::meat::types::AppId,
+    &'a crate::meat::types::Placement,
+)> {
+    decisions.iter().find_map(|decision| {
+        let before = committed
+            .get(&decision.app_id)
+            .map_or(&[][..], Vec::as_slice);
+        decision
+            .placements
+            .iter()
+            .filter(|p| !live.contains(&p.node_id))
+            .find(|p| {
+                !before
+                    .iter()
+                    .any(|held| held.node_id == p.node_id && held.ordinal == p.ordinal)
+            })
+            .map(|p| (&decision.app_id, p))
+    })
 }
 
 /// Whether `planned` (in ordinal order) is exactly what `committed` already
@@ -19008,6 +19039,97 @@ mod scheduler_policy {
                 reason: UnplacedReason::NoRoom,
             })
         );
+    }
+
+    /// Two replicas died with their node and only one fits elsewhere. The
+    /// one left behind stays recorded there without being committed again
+    /// every pass, and moves as soon as a node has room.
+    #[test]
+    fn a_replica_left_on_a_dead_node_moves_once_there_is_room() {
+        let app = AppId::new("web", "default");
+        let spec = requesting(100, Replicas::Fixed(2));
+        let mut desired = DesiredState::default();
+        desired
+            .scheduling
+            .insert(app.clone(), placed_on(&spec, &["n2", "n2"]));
+        desired.apps.insert(app.clone(), spec);
+        let plan = |desired: &DesiredState, alive: &[&str]| {
+            let mut cache = ClusterStateCache::new();
+            for name in alive {
+                cache.set_node(node(name, 150));
+            }
+            let members = PassMembers {
+                alive: names(alive),
+                ..Default::default()
+            };
+            plan_pass(
+                &mut cache,
+                desired,
+                &members,
+                &mut QuotaLedger::default(),
+                false,
+            )
+            .decisions
+        };
+
+        let first = plan(&desired, &["n1"]);
+        assert_eq!(first.len(), 1);
+        let mut nodes = nodes_of(&first[0]);
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["n1", "n2"]);
+        desired
+            .scheduling
+            .insert(app.clone(), first[0].placements.clone());
+
+        // Nothing changes until there's room, so nothing is written.
+        assert!(plan(&desired, &["n1"]).is_empty());
+
+        let roomy = plan(&desired, &["n1", "n3"]);
+        assert_eq!(roomy.len(), 1);
+        let mut nodes = nodes_of(&roomy[0]);
+        nodes.sort_unstable();
+        assert_eq!(nodes, ["n1", "n3"]);
+    }
+
+    /// A pass is held back only for a placement it adds on a node that has
+    /// left. Refusing the replica that stays recorded on its dead node as
+    /// well stopped every app's placements for as long as it had nowhere to go.
+    #[test]
+    fn only_a_placement_added_on_a_departed_node_holds_a_pass_back() {
+        use crate::meat::types::SchedulingDecision;
+
+        let app = AppId::new("web", "default");
+        let other = AppId::new("api", "default");
+        let spec = requesting(100, Replicas::Fixed(2));
+        let bigger = requesting(200, Replicas::Fixed(2));
+        let live = names(&["n1", "n3"]);
+        // Replicas 0 and 1 ran on n2, which has died.
+        let committed = HashMap::from([(app.clone(), placed_on(&spec, &["n2", "n2"]))]);
+        let decide = |app: &AppId, spec: &AppSpec, nodes: &[&str]| SchedulingDecision {
+            app_id: app.clone(),
+            placements: placed_on(spec, nodes),
+        };
+        let held_back = |decisions: &[SchedulingDecision]| {
+            added_on_a_node_that_left(decisions, &committed, &live)
+                .map(|(app, p)| (app.clone(), p.node_id.0.clone(), p.ordinal))
+        };
+
+        // Replica 0 moves and replica 1 stays behind, with or without a resize.
+        assert_eq!(held_back(&[decide(&app, &spec, &["n1", "n2"])]), None);
+        assert_eq!(held_back(&[decide(&app, &bigger, &["n1", "n2"])]), None);
+        // Replica 2 is new there, and so is another app's replica 0.
+        assert_eq!(
+            held_back(&[decide(&app, &spec, &["n1", "n2", "n2"])]),
+            Some((app.clone(), "n2".to_string(), 2))
+        );
+        assert_eq!(
+            held_back(&[
+                decide(&app, &spec, &["n1", "n2"]),
+                decide(&other, &spec, &["n3", "n2"]),
+            ]),
+            Some((other.clone(), "n2".to_string(), 1))
+        );
+        assert_eq!(held_back(&[decide(&other, &spec, &["n1", "n3"])]), None);
     }
 
     /// #702: a node stopped allowing an exec app's binary. It would refuse

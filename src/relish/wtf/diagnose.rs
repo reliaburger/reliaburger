@@ -3136,9 +3136,9 @@ fn check_standbys(inputs: &WtfInputs, report: &mut WtfReport) {
             // the node holding it is down too.
             let holder = standby.node.as_deref().unwrap_or("the standby node");
             if let Some(down) = inputs.cluster.nodes.value().and_then(|nodes| {
-                nodes
-                    .iter()
-                    .find(|node| node.node_id == holder && node.membership_state != "Alive")
+                nodes.iter().find(|node| {
+                    node.node_id == holder && !node.membership_state.eq_ignore_ascii_case("alive")
+                })
             }) {
                 details.push(format!(
                     "{holder}, which holds that copy, is {}: until it's back, nothing holds \
@@ -5810,7 +5810,7 @@ pub(super) mod tests {
                 nodes: available(vec![NodeObservation {
                     unreachable_since_unix_ms: None,
                     node_id: "node-1".to_string(),
-                    membership_state: "Alive".to_string(),
+                    membership_state: "alive".to_string(),
                     agent_reachable: true,
                 }]),
                 builds: available(vec![build(
@@ -7564,7 +7564,7 @@ pub(super) mod tests {
         inputs.cluster.nodes = available(vec![NodeObservation {
             unreachable_since_unix_ms: None,
             node_id: "node-2".to_string(),
-            membership_state: "Suspect".to_string(),
+            membership_state: "suspect".to_string(),
             agent_reachable: false,
         }]);
 
@@ -8857,13 +8857,13 @@ pub(super) mod tests {
             NodeObservation {
                 unreachable_since_unix_ms: None,
                 node_id: "node-1".to_string(),
-                membership_state: "Alive".to_string(),
+                membership_state: "alive".to_string(),
                 agent_reachable: true,
             },
             NodeObservation {
                 unreachable_since_unix_ms: None,
                 node_id: "node-2".to_string(),
-                membership_state: "Dead".to_string(),
+                membership_state: "dead".to_string(),
                 agent_reachable: false,
             },
         ]);
@@ -9221,7 +9221,7 @@ pub(super) mod tests {
         assert_eq!(
             advice["node-dead"],
             format!(
-                "node node-3 is Dead; if it is gone for good, retire it with {RETIRE}; if not, \
+                "node node-3 is dead; if it is gone for good, retire it with {RETIRE}; if not, \
                  check the host"
             )
         );
@@ -9482,7 +9482,7 @@ pub(super) mod tests {
         inputs.cluster.nodes = available(vec![NodeObservation {
             unreachable_since_unix_ms: None,
             node_id: "node-2".to_string(),
-            membership_state: "Dead".to_string(),
+            membership_state: "dead".to_string(),
             agent_reachable: false,
         }]);
         let report = diagnose(&inputs);
@@ -9492,9 +9492,64 @@ pub(super) mod tests {
             .find(|finding| finding.id == "standby-new-volume")
             .unwrap();
         assert!(
-            finding.details[1].starts_with("node-2, which holds that copy, is Dead"),
+            finding.details[1].starts_with("node-2, which holds that copy, is dead"),
             "{:?}",
             finding.details
+        );
+    }
+
+    /// The cluster summary sends a member's state as `NodeState` displays
+    /// it, in lowercase. The finding compared it with "Alive", so every app
+    /// on a new volume was told that the live node holding its old copy was
+    /// away. The states here are the ones the server renders.
+    #[test]
+    fn a_new_volume_says_its_copys_holder_is_away_only_when_it_is() {
+        use crate::mustard::NodeState;
+        use crate::standby::StandbyState;
+
+        let details_with_holder = |state: NodeState, reachable: bool| {
+            let mut inputs = db_with(|db| {
+                let mut kept = standby(StandbyState::Current, Some(10));
+                kept.new_volume = Some(crate::standby::evidence::NewVolume {
+                    old_home: "node-1".into(),
+                    now_on: "node-3".into(),
+                    in_place_volume: None,
+                });
+                db.standby = Some(kept);
+            });
+            inputs.cluster.nodes = available(vec![NodeObservation {
+                unreachable_since_unix_ms: None,
+                node_id: "node-2".to_string(),
+                membership_state: state.to_string(),
+                agent_reachable: reachable,
+            }]);
+            let report = diagnose(&inputs);
+            report
+                .warnings
+                .iter()
+                .find(|finding| finding.id == "standby-new-volume")
+                .expect("a standby-new-volume warning")
+                .details
+                .clone()
+        };
+
+        assert_eq!(NodeState::Alive.to_string(), "alive");
+        let alive = details_with_holder(NodeState::Alive, true);
+        assert_eq!(alive.len(), 1, "{alive:?}");
+        assert!(
+            alive
+                .iter()
+                .all(|detail| !detail.contains("which holds that copy")),
+            "{alive:?}"
+        );
+
+        assert_eq!(NodeState::Dead.to_string(), "dead");
+        let dead = details_with_holder(NodeState::Dead, false);
+        assert_eq!(dead.len(), 2, "{dead:?}");
+        assert_eq!(
+            dead[1],
+            "node-2, which holds that copy, is dead: until it's back, nothing holds the old \
+             volume's data"
         );
     }
 
@@ -10327,9 +10382,9 @@ pub(super) mod tests {
             agent_reachable: reachable,
         };
         inputs.cluster.nodes = available(vec![
-            node("node-1", "Alive", true),
-            node("node-2", "Alive", true),
-            node("node-3", "Dead", false),
+            node("node-1", "alive", true),
+            node("node-2", "alive", true),
+            node("node-3", "dead", false),
         ]);
         inputs.applications.services = available(vec![ServiceObservation {
             app: "api".to_string(),
@@ -11755,9 +11810,9 @@ pub(super) mod tests {
             agent_reachable: reachable,
         };
         inputs.cluster.nodes = available(vec![
-            node("node-1", "Alive", true),
-            node("node-2", "Alive", true),
-            node("node-3", "Dead", false),
+            node("node-1", "alive", true),
+            node("node-2", "alive", true),
+            node("node-3", "dead", false),
         ]);
         inputs.cluster.builds = Evidence::Degraded {
             observed_at: NOW,

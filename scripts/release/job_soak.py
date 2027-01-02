@@ -66,9 +66,13 @@ DEFAULT_TARGET_RATE = 1390
 # the campaign held every MiB a soak node's apps didn't, and a rolling
 # replacement, which doesn't make job work yield, had no room and rolled back
 # (6 December 2026's fast tier; test_soak_admission_budget.py keeps the sum).
-# Sixteen ran about 8,000 process tasks a second, so eight still clears the
-# 1,390 target several times over.
-TARGET_CAPS = {"shared-runc": 5, "process": 8}
+# Five since 0.4.3: 0.4.2's soaks left a node with about 40 containers 151 to
+# 226 MiB available, at about 20 MiB a container, and the executors are the
+# largest group. With eight those soaks accepted 7,200 to 7,800 tasks a second
+# in all, faults included. Scaled down, not measured, five gives about 4,900
+# against the 1,390 target: the record's rate during faults has to show it, or
+# this goes back to eight.
+TARGET_CAPS = {"shared-runc": 5, "process": 5}
 MILLION = 1 << 20
 # The day run (#1032): 2 billion accepted host-job tasks in one real day on
 # three nodes is 23,148.1 a second, so 23,149; a billion, the floor, is 11,575.
