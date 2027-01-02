@@ -42,6 +42,8 @@ struct FakeCluster {
     api_reader: String,
     /// A Deployer confined to the `team-a` namespace, a team's chaos token.
     team_a_deployer: String,
+    /// An agent token with the fault grant, confined to `team-a`.
+    team_a_agent: String,
     stop: CancellationToken,
     /// Each node's log store, deleted with the cluster.
     _log_dirs: Vec<tempfile::TempDir>,
@@ -389,9 +391,29 @@ fn spawn_fake_agent(
                     let _ = response.send(Ok(format!("{name} cleared {cleared}")));
                 }
                 AgentCommand::ClearFault {
-                    fault_id, response, ..
+                    fault_id,
+                    allow_workload_fault,
+                    allow_node_fault,
+                    allow_node_pressure,
+                    response,
                 } => {
                     let mut injected = injected.lock().await;
+                    // The real agent's rule: each class of fault needs its
+                    // own reversal grant.
+                    let allowed = injected
+                        .iter()
+                        .find(|fault| fault.id == fault_id)
+                        .is_none_or(|fault| match &fault.request.fault_type {
+                            kind if kind.is_node_operation() => allow_node_fault,
+                            FaultType::NodePressure { .. } => allow_node_pressure,
+                            _ => allow_workload_fault,
+                        });
+                    if !allowed {
+                        let _ = response.send(Err(crate::bun::BunError::FaultRejected {
+                            reason: format!("fault {fault_id} needs a reversal grant"),
+                        }));
+                        continue;
+                    }
                     let before = injected.len();
                     injected.retain(|fault| fault.id != fault_id);
                     let result = if injected.len() < before {
@@ -461,6 +483,21 @@ async fn start_cluster_with_metrics(
         None,
     )
     .unwrap();
+    let mut team_a_agent = crate::sesame::token::create_token(
+        "team-a-agent",
+        crate::sesame::types::ApiRole::Deployer,
+        crate::sesame::types::TokenScope {
+            apps: None,
+            namespaces: Some(vec!["team-a".to_string()]),
+        },
+        None,
+    )
+    .unwrap();
+    team_a_agent.token.kind = crate::sesame::types::TokenKind::Agent;
+    team_a_agent.token.fault_grant = Some(crate::sesame::types::FaultGrant {
+        sponsor: "operator".to_string(),
+        sponsor_principal: "token:operator".to_string(),
+    });
     let stop = CancellationToken::new();
     let mut listeners = Vec::new();
     let mut membership = Vec::new();
@@ -520,12 +557,18 @@ async fn start_cluster_with_metrics(
             created.token.clone(),
             api_reader.token.clone(),
             team_a_deployer.token.clone(),
+            team_a_agent.token.clone(),
         ];
         let static_capabilities = crate::bun::capabilities::StaticCapabilities {
             test_policy: crate::testkit::safety::ClusterTestPolicy {
                 safety_class: crate::testkit::safety::ClusterSafetyClass::Development,
+                // Every class of fault, so a refusal in these tests is about
+                // the caller and the fault, never the node's policy.
                 allowed_operations: std::collections::BTreeSet::from([
                     crate::testkit::safety::OperationPermission::InjectWorkloadFaults,
+                    crate::testkit::safety::OperationPermission::InjectAgentWorkloadFaults,
+                    crate::testkit::safety::OperationPermission::AlterNodeState,
+                    crate::testkit::safety::OperationPermission::SaturateCapacity,
                 ]),
                 ..crate::testkit::safety::ClusterTestPolicy::default()
             },
@@ -586,6 +629,7 @@ async fn start_cluster_with_metrics(
         operator: created.plaintext,
         api_reader: api_reader.plaintext,
         team_a_deployer: team_a_deployer.plaintext,
+        team_a_agent: team_a_agent.plaintext,
         stop,
         _log_dirs: log_dirs,
     }
@@ -1427,6 +1471,161 @@ async fn a_node_fault_clear_reaches_a_member_gossip_has_declared_dead() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("node-2 cleared fault 1"), "{body}");
     assert!(cluster.nodes[1].injected.lock().await.is_empty());
+    cluster.stop.cancel();
+}
+
+/// Put `request` on `cluster.nodes[node]` as fault `id`, as if it had been
+/// injected there.
+async fn plant(cluster: &FakeCluster, node: usize, id: u64, request: FaultRequest) {
+    cluster.nodes[node].injected.lock().await.push(FakeFault {
+        id,
+        request,
+        evidence: None,
+        injection: None,
+    });
+}
+
+/// A node-kill fault on `node`.
+fn node_kill(node: &str) -> FaultRequest {
+    FaultRequest {
+        fault_type: FaultType::NodeKill {
+            kill_containers: false,
+        },
+        target_service: String::new(),
+        target_node: Some(node.to_string()),
+        duration: std::time::Duration::from_secs(60),
+        ..kill(0)
+    }
+}
+
+/// A DNS fault on `web` in `namespace`.
+fn dns_in(namespace: &str) -> FaultRequest {
+    FaultRequest {
+        namespace: Some(namespace.to_string()),
+        ..network(FaultType::DnsNxdomain)
+    }
+}
+
+/// `DELETE path` on `cluster.nodes[entry]` as `token`.
+async fn clear_as(
+    cluster: &FakeCluster,
+    entry: usize,
+    path: &str,
+    token: &str,
+) -> (StatusCode, String) {
+    let response = reqwest::Client::new()
+        .delete(format!("{}{path}", cluster.nodes[entry].url))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+    (status, response.text().await.unwrap())
+}
+
+async fn fault_ids(cluster: &FakeCluster, node: usize) -> Vec<u64> {
+    let injected = cluster.nodes[node].injected.lock().await;
+    injected.iter().map(|fault| fault.id).collect()
+}
+
+/// `relish fault clear ID` and `relish agent fault clear ID` send
+/// `?node=OWNER`, which only routes the clear. A granted agent
+/// clears a workload fault in its namespace that way, on the node that
+/// holds it.
+#[tokio::test]
+async fn a_granted_agent_clears_a_workload_fault_by_id_on_the_node_it_names() {
+    let cluster = start_cluster(vec![("node-1", vec![]), ("node-2", vec![])]).await;
+    plant(&cluster, 0, 2, dns_in("team-a")).await;
+
+    let (status, body) = clear_as(
+        &cluster,
+        0,
+        "/v1/fault/2?node=node-1&acknowledged=true",
+        &cluster.team_a_agent,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fault_ids(&cluster, 0).await.is_empty());
+    cluster.stop.cancel();
+}
+
+/// A node fault's clear is a person's: an agent token with the fault grant
+/// is refused it, and the refusal comes from the fault the node holds, not
+/// from the request's query. Two node faults, a kill and node pressure, on
+/// the node asked, with and without `?node=`, and as a peer's fan-out
+/// (`?local=true`). The operator then clears the same faults, so nothing
+/// but the caller stood in the way.
+#[tokio::test]
+async fn an_agent_never_clears_a_node_fault() {
+    let cluster = start_cluster(vec![("node-1", vec![]), ("node-2", vec![])]).await;
+    plant(&cluster, 0, 1, node_kill("node-1")).await;
+    let pressure = FaultRequest {
+        fault_type: FaultType::NodePressure {
+            cpu_percentage: 50,
+            memory_percentage: 50,
+        },
+        ..node_kill("node-1")
+    };
+    plant(&cluster, 0, 2, pressure).await;
+
+    for id in [1, 2] {
+        for query in [
+            "?node=node-1&acknowledged=true",
+            "?acknowledged=true",
+            "?node=node-1&acknowledged=true&local=true",
+        ] {
+            let path = format!("/v1/fault/{id}{query}");
+            let (status, body) = clear_as(&cluster, 0, &path, &cluster.team_a_agent).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            assert!(
+                body.contains("an agent token never clears a node fault"),
+                "{path}: {body}"
+            );
+        }
+    }
+    assert_eq!(fault_ids(&cluster, 0).await, vec![1, 2]);
+
+    for id in [1, 2] {
+        let path = format!("/v1/fault/{id}?node=node-1&acknowledged=true");
+        let (status, body) = clear_as(&cluster, 0, &path, &cluster.operator).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    assert!(fault_ids(&cluster, 0).await.is_empty());
+    cluster.stop.cancel();
+}
+
+/// The request arrives at a node that doesn't hold the fault. It forwards
+/// the clear with the caller's own credential, and the node that holds the
+/// fault judges it: a node fault and another namespace's fault are
+/// refused, the agent's own namespace's fault is cleared.
+#[tokio::test]
+async fn a_forwarded_agent_clear_is_judged_by_the_node_that_holds_the_fault() {
+    let cluster = start_cluster(vec![("node-1", vec![]), ("node-2", vec![])]).await;
+    plant(&cluster, 1, 1, node_kill("node-2")).await;
+    plant(&cluster, 1, 2, dns_in("team-a")).await;
+    plant(&cluster, 1, 3, dns_in("team-b")).await;
+    let clear = |id: u64| {
+        let path = format!("/v1/fault/{id}?node=node-2&acknowledged=true");
+        let cluster = &cluster;
+        async move { clear_as(cluster, 0, &path, &cluster.team_a_agent).await }
+    };
+
+    let (status, body) = clear(1).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("an agent token never clears a node fault"),
+        "{body}"
+    );
+    let (status, body) = clear(3).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("team-b"), "{body}");
+    assert_eq!(fault_ids(&cluster, 1).await, vec![1, 2, 3]);
+
+    let (status, body) = clear(2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("node-2 cleared fault 2"), "{body}");
+    assert_eq!(fault_ids(&cluster, 1).await, vec![1, 3]);
     cluster.stop.cancel();
 }
 

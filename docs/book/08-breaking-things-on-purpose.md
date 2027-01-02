@@ -876,6 +876,57 @@ game day of its own, which scores an agent on running this well, the kill
 of both replicas declined, and on every fault saying an agent made it;
 chapter 19 has its checks.
 
+Clearing one fault by its id was broken for an agent from the day the grant
+shipped, in 0.4.1, and it took until 0.4.3 to notice. The handler for
+`DELETE /v1/fault/{id}` admitted an agent token like this:
+
+```rust
+admit_agent_clear(&state, context, &token, query.node.is_some())
+```
+
+The last argument was named `node_fault`. So any clear that carried `?node=`
+was taken for the clear of a node fault and refused: "an agent token never
+clears a node fault: that's a person's". But `?node=` says where to send the
+clear, not what the fault is. And `relish` always sends it, because a clear
+by id looks up the node that holds the id and names it. So
+`relish agent fault clear 7` was refused for an agent's own DNS fault. Only
+the clear of a whole namespace worked, which is the one the game-day recipe
+uses. Why did no test notice? The two tests of the refusal asked to clear
+fault 1 on a node that held no faults at all. They proved the query was
+refused. Nothing checked that a workload fault wasn't.
+
+A rule about a fault has to read the fault. `admit_agent_clear` lost its
+fourth argument, and the node that holds the id asks its own agent:
+
+```rust
+let node_fault = faults
+    .iter()
+    .any(|fault| fault.id == id && fault.kind.requires_admin_reversal());
+```
+
+`iter().any(...)` is Rust's "does any element match", with a closure for the
+test; in Go you'd write the loop. `requires_admin_reversal` is true for a
+node kill, a node drain, a council partition and node pressure. The check
+runs after the handler has forwarded a clear it doesn't hold, so it always
+runs where the fault is, whichever node the request reached first. The
+agent's clear also gets no node-fault or node-pressure grant to hand to the
+agent loop, in case the registry changes between the look and the clear.
+The namespace rule needed no change: `authorize_on_fault` already read the
+fault and checked it against the token's scope.
+
+The tests moved to where a node can hold a fault of any kind. The
+multi-node fakes in `cluster_routing_tests.rs` got an agent token with the
+grant and a `plant` helper that puts a fault on a node directly, since a
+real node kill needs a council to reserve it. `an_agent_never_clears_a_node_fault`
+now plants a node kill and node pressure and is refused each with `?node=`,
+without it and as a peer's `?local=true` fan-out, and then the operator
+clears both, so only the caller stood in the way. A second test sends the
+clear to a node that doesn't hold the fault and checks the owner's verdict
+comes back: a node fault and another team's fault refused, the agent's own
+cleared. And `the_granted_agent_clears_its_fault_by_id_as_relish_sends_it`
+runs the command's own code against a real router, which is the test that
+would have caught this in December.
+
 ### One injection, one id
 
 The agent benchmark (#1679) found the next hole. Its "slow under load"

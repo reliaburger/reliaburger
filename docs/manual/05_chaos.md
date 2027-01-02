@@ -485,7 +485,7 @@ Its faults are held to rails nothing overrides:
 | Scope | Only the token's namespaces; a `--from` app is in the same namespace |
 | Lease | It must hold a lease on the app or its namespace when it injects |
 | Duration | 5 minutes when none is given, 15 at most, never past the token's expiry. A longer one is refused |
-| Clearing | Any workload fault in its namespaces, a person's too |
+| Clearing | Any workload fault in its namespaces, a person's too: all of a namespace's, or one by id. The node that holds a fault judges its clear, so a node fault is refused wherever the request lands |
 
 Every fault the agent injects names it: `relish fault list` shows the token
 as `injected_by`, and the audit log's `fault.*` records carry
