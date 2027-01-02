@@ -258,8 +258,9 @@ than retiring it and enrolling a new one.
 
 **Never do that with a machine that has a council seat and lost its disk.**
 Under its old name it would still have a vote, but no memory of what the
-council had accepted, and an accepted change could be lost. Enrol it as a new
-node, under a new name. While most of the council is up, the leader gives the
+council had accepted, and an accepted change could be lost. The members could
+then also disagree about the cluster's state for good, and nothing would report
+it. Enrol the machine as a new node, under a new name. While most of the council is up, the leader gives the
 dead member's seat to a live node that has caught up, which can be this one.
 That worked in our one trial, on three virtual machines.
 
