@@ -76,12 +76,13 @@ settle that part.
   With `--nodes 3` it cuts all machines at once, or one, or brings them back
   minutes apart, some of them with a full or slow disk; half the cuts come
   within seconds of an accepted change. `steps_back` and `desired_app` are
-  only in those. **It hasn't run with the history yet, and `--nodes 3` hasn't
+  only in those; a `desired_app` there is the cluster's answer, asked through
+  one node, and not that node's own copy. **It hasn't run with the history yet, and `--nodes 3` hasn't
   run at all.**
 - **What a killed virtual machine can't show:** it loses what the machine
   hadn't written to its disk yet, which is only the last few seconds of
-  writes. Each line of the run's `cuts.jsonl` says how long before the cut the
-  last known writes were (`seconds_since`). What the machine had handed to its
+  writes. Each line of the run's `cuts.jsonl` says how long before the cut, at
+  most, the last known writes were (`seconds_since`). What the machine had handed to its
   disk without a flush may be kept. That isn't measured yet
   (`calibrate.sh --raw`), and if it is kept, a write our software forgot to
   flush can pass. Five machines, and cuts at chosen moments, are missing too.

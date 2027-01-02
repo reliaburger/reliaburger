@@ -21,15 +21,15 @@ half of the cuts that's at most three seconds before the power goes, and in
 the others before the work. That matters because of what a killed VM can
 show: it loses what the guest hadn't written back yet, which is only the
 last few seconds of writes (docs/qualification/2026-11-18-power-cut-calibration.md).
-So every line says how long before the cut the last acknowledged change and
-the last reading of each ledger were. In one cut in eight the disk of a node
+So every line says how long before the cut, at most, the last acknowledged
+change and the last number each app wrote were. In one cut in eight the disk of a node
 that's cut is full first, and in one in eight it's slow.
 
 After a cut it only powers nodes on and reads, apart from taking away the
 file that filled a disk. The checks, beside the one-node run's:
 
   I2  also: the Redis client, when it lived through the cut, never saw the counter go back
-  I3  the acknowledged change is there, asked through every node
+  I3  the cluster, asked through each node, still has the acknowledged change
   I4  on the nodes that weren't cut: Bun didn't start again or exit
   I5  one leader, three voters, no term or applied index below the ones before the cut
   I6  also: a leader within 120 s of a majority being back, or of the cut when a majority never left
@@ -61,6 +61,8 @@ DISK_FAULT_EVERY = 8
 DISK_SETTLES = 20
 # A change "soon" before the cut is at most this many seconds before it.
 SOON = 3.0
+# How often to look again for an app's next number before the cut.
+FRESH_TRIES = 6
 STAGGER = (30, 180)
 WANT = {"soak-writer": 1, "soak-redis": 1, "soak-redis-client": 1}
 # The same as the soak's, and as workloads-three.toml asks for.
@@ -182,10 +184,10 @@ class World:
         return self.run([self.relish_path, "--endpoint", f"https://127.0.0.1:{self.ports[self.names[node]]}",
                          "--ca-cert", self.ca, *arguments], timeout)
 
-    def read(self, node, path):
+    def read(self, node, path, timeout=10):
         """The JSON of a GET through NODE, or None; a 404 is False."""
         try:
-            status, text = self.api.request(self.names[node], "GET", path, timeout=10)
+            status, text = self.api.request(self.names[node], "GET", path, timeout=timeout)
             return json.loads(text) if status == 200 else False if status == 404 else None
         except (OSError, ssl.SSLError, ValueError):
             return None
@@ -308,7 +310,9 @@ class Cut:
         use of that name: the change may still come, and would look like a lost one later. The same goes
         for one this harness was stopped in the middle of, so `change_open` is on disk before the asking."""
         if self.run.get("change_open"):
-            self.store(change_app=self.run.get("change_app", 1) + 1, change_version=None, change_open=False)
+            dropped = self.run.get("change_app", 1)
+            self.store(change_app=dropped + 1, change_version=None, change_open=False,
+                       change_left=list(self.run.get("change_left") or ()) + [f"torture-cut-{dropped}"])
         count = self.run.get("change_count", 0) + 1
         self.store(change_count=count, change_open=True)
         app, version = f"torture-cut-{self.run.get('change_app', 1)}", str(count)
@@ -337,6 +341,25 @@ class Cut:
         since; with none at all the cut goes on, and I3 is undecided."""
         return any(self.change() == "ok" for _ in range(3))
 
+    def tidy(self):
+        """Delete the oldest app whose name was dropped, once there are more than a few: they go on running."""
+        left = list(self.run.get("change_left") or ())
+        if len(left) <= torture_changes.MOST_LEFT:
+            return
+        app, count = left[0], self.run.get("change_count", 0) + 1
+        self.store(change_left=left[1:], change_count=count)
+        change = {"id": f"delete-{count}", "cut": self.number, "op": "delete", "app": app, "node": self.world.names[1],
+                  "asked_ms": now_ms()}
+        self.note(**change)
+        status = None
+        try:
+            status, answer = self.world.api.change(change["node"], f"/v1/delete/{app}/{torture_changes.NAMESPACE}", "",
+                                                   "application/json", CHANGE_TIMEOUT)
+            outcome, error = torture_changes.classify(status, answer)
+        except Exception as failure:  # No answer, or half of one: nobody knows.
+            outcome, error = "unknown", f"{type(failure).__name__}: {failure}"[:200]
+        self.note(**change, answered_ms=now_ms(), outcome=outcome, status=status, error=error)
+
     def ledger(self, kind):
         """The last number KIND's app said it had written, three tries; None when none can be read."""
         previous = self.run.get(f"{kind}_acked")
@@ -350,6 +373,21 @@ class Cut:
                 self.store(**{f"{kind}_acked": value})
                 return {"value": value, "began_ms": began, "read_ms": now_ms()}
         return None
+
+    def fresh(self, kind):
+        """ledger(), read until the number has moved, so that it's known when it was written: after
+        `after_ms`, when the last reading without it began. An app that writes nothing just now, as on a
+        full disk, has no `after_ms`, and is `still`."""
+        last = self.ledger(kind)
+        for _ in range(FRESH_TRIES):
+            if last is None:
+                return None
+            self.sleep(0.5)
+            reading = self.ledger(kind)
+            if reading and reading["value"] > last["value"]:
+                return dict(reading, after_ms=last["began_ms"], still=False)
+            last = reading
+        return last and dict(last, after_ms=None, still=True)
 
     def exec(self, app, *command):
         status, text, errors = self.world.relish("exec", app, *command)
@@ -472,16 +510,21 @@ class Cut:
                 return name
         return None
 
-    def watch_for_leader(self, term, off, found):
-        """Note when a majority was there, and when it had a leader. OFF is how many nodes were cut."""
+    def watch_for_leader(self, term, cut, found):
+        """Note when a majority was there, when it had a leader, and when each node in CUT first answered a
+        read that needs a token, which is what a person notices."""
         give_up = self.clock() + 1800
         while self.clock() < give_up and not found.get("stop"):
             up = [node for node in (1, 2, 3) if node not in self.world.off and self.world.answers(node)]
             if len(up) >= 2:
-                found.setdefault("majority_ms", now_ms() if off > 1 else found["cut_ms"])
-                if self.led(term):
+                found.setdefault("majority_ms", now_ms() if len(cut) > 1 else found["cut_ms"])
+                if "leader_ms" not in found and self.led(term):
                     found["leader_ms"] = now_ms()
-                    return
+            for node in set(up) & set(cut) - set(found["token_ms"]):
+                if self.world.read(node, "/v1/status", 3) is not None:
+                    found["token_ms"][node] = now_ms()
+            if "leader_ms" in found and len(found["token_ms"]) == len(cut):
+                return
             self.sleep(1)
 
     def settled(self, want):
@@ -497,6 +540,7 @@ class Cut:
         began = self.clock()
         # What a run that was stopped in the middle of the work left behind.
         self.mend_disk()
+        self.tidy()
         disk, disk_node = chosen["disk"], chosen["disk_node"]
         if not chosen["soon"]:
             self.change_until_yes()
@@ -515,7 +559,8 @@ class Cut:
         # The last thing before the cut, so that the cut can show a write lost: only the last few seconds
         # of writes can be. A start between the counts above and this would be held to too much, and
         # nothing but the cut starts these apps again.
-        acked = {kind: self.ledger(kind) for kind in LEDGERS}
+        # The writer last: it writes ten times as often, so its number is the freshest.
+        acked = {kind: self.fresh(kind) for kind in ("redis", "writer")}
         if None in acked.values():
             self.mend_disk()
             raise NotMade("no last ACK or INCR to hold the cut to")
@@ -529,8 +574,8 @@ class Cut:
             self.note(id=fault["id"], clear=off[disk_node][0], end=off[disk_node][1])
             self.store(disk_open=None)
         term = max([view["term"] or 0 for view in councils.values()], default=0)
-        council = {"cut_ms": cut_ms}
-        watcher = threading.Thread(target=self.watch_for_leader, args=(term, len(chosen["nodes"]), council))
+        council = {"cut_ms": cut_ms, "token_ms": {}}
+        watcher = threading.Thread(target=self.watch_for_leader, args=(term, chosen["nodes"], council))
         watcher.start()
         on = self.each(chosen["nodes"],
                        lambda node: self.bring_back(node, cut_at + chosen["back"][node]))
@@ -560,6 +605,9 @@ class Cut:
             return None if ms is None or start is None else round((ms - start) / 1000, 1)
 
         cut_names = {names[node] for node in chosen["nodes"]}
+        # From when a node answered at all, or a majority was there, whichever was later.
+        tokens = [since(council["token_ms"].get(node), max(found["api_ms"], council["majority_ms"]))
+                  if found["api_ms"] and council.get("majority_ms") else None for node, found in on.items()]
         good = [change for change in self.changes if change["outcome"] == "ok"]
         apis = [since(found["api_ms"], found["on_asked_ms"]) for found in on.values()]
         return {
@@ -572,15 +620,18 @@ class Cut:
             "disk": {"kind": disk, "node": names[disk_node]} if disk else None, "settled": self.settling,
             "acked": {kind: reading["value"] for kind, reading in acked.items()}, "readings": acked,
             "previous_acked": previous, "starts_before_cut": before, "homes": homes,
-            # How much the cut could show: what was acknowledged longer ago than a few seconds had
-            # probably reached the disk without any flush.
-            "seconds_since": {"change": since(cut_ms, good[-1]["answered_ms"]) if good else None,
-                              **{kind: since(cut_ms, reading["read_ms"]) for kind, reading in acked.items()}},
+            # How much the cut could show: what was written longer ago than a few seconds had probably
+            # reached the disk without any flush. Each is the most it can be, and null when that isn't
+            # known: no acknowledged change, or an app that wasn't writing (`still` in `readings`).
+            "seconds_since": {"change": since(cut_ms, good[-1]["asked_ms"]) if good else None,
+                              **{kind: since(cut_ms, reading["after_ms"]) for kind, reading in acked.items()}},
             "changes": self.changes, "must_start": {"writer": homes["writer"] in cut_names,
                                                     "redis": homes["redis_client"] in cut_names},
             "recovery": {
                 "api_seconds": None if None in apis else max(apis), "settled_seconds": since(settled, last_on),
                 "quorum_seconds": since(council.get("leader_ms"), council.get("majority_ms")),
+                # Measured, and held to nothing. It can be just below zero: two threads took the times.
+                "token_seconds": None if None in tokens else max(0, *tokens),
                 "start_retries": sum(found["start_retries"] for found in on.values()),
                 "forwarder_retries": sum(found["forwarder_retries"] for found in on.values())},
             "extra_power_offs": sum(found["forwarder_retries"] for found in on.values()),
@@ -628,7 +679,7 @@ class Cut:
         regressions = regressions_in(back)
         if results["I2"].get("pass"):
             results["I2"] = went_back(results["I2"], regressions)
-        # The change, asked through every node.
+        # The change, asked for through each node.
         app, version = self.version() or (None, None)
         seen, asked = {}, now_ms()
         if version:
@@ -721,16 +772,19 @@ def went_back(result, regressions):
 
 
 def change_check(version, seen):
-    """I3: every node that answered knows the acknowledged change. SEEN holds False for "no such app"."""
+    """I3: the cluster, asked through each node, still has the acknowledged change. SEEN holds False for
+    "no such app". The leader answers this read whichever node is asked, so it says nothing about a node's
+    own copy: I5's applied index does. A node that didn't answer is I6's business, and leaves this open."""
     result = {"version": version, "seen": seen}
     if not version:
         return {**result, "pass": None, "reason": "no change was acknowledged before the cut"}
     wrong = {node: found for node, found in seen.items() if found != version}
     if wrong:
-        said = "; ".join(f"{node} says {found or 'there is no such app'}" for node, found in sorted(wrong.items()))
+        said = "; ".join(f"asked through {node}, the cluster says {found or 'there is no such app'}"
+                         for node, found in sorted(wrong.items()))
         return {**result, "pass": False, "reason": f"the acknowledged change {version} isn't there: {said}"}
     if len(seen) < 3:
-        return {**result, "pass": None if not seen else False, "reason": f"only {len(seen)} of 3 nodes answered"}
+        return {**result, "pass": None, "reason": f"only {len(seen)} of 3 nodes answered"}
     return {**result, "pass": True}
 
 

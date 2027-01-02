@@ -645,7 +645,7 @@ three_cut() {
 one_cut() {
     local cut=$1 hold off writer_acked redis_acked cut_at api_seconds result=0
     local writer_previous redis_previous writer_before redis_before environment=
-    local read_began read_ended off_asked off_done verify_began times
+    local peek_ms writer_peek redis_peek read_began read_ended off_asked off_done verify_began times
     # power_back and settle fill these in.
     first_on_ms='' again_asked_ms='' again_off_ms='' on_asked_ms='' on_ms='' settle_began='' settled_ms=''
     cut_dir=$evidence/cuts/$(printf '%05d' "$cut")
@@ -658,6 +658,12 @@ one_cut() {
     # while the cut still counted towards the bound: don't make it.
     writer_previous=$(run_get writer_acked)
     redis_previous=$(run_get redis_acked)
+    # A first look at both numbers: when they have moved by the real reading,
+    # they were written after this, and the line says how long before the cut.
+    peek_ms=$(now_ms)
+    writer_peek=$(acked_now writer 2> /dev/null) || writer_peek=
+    redis_peek=$(acked_now redis 2> /dev/null) || redis_peek=
+    sleep 2
     read_began=$(now_ms)
     writer_acked=$(read_acked writer) && redis_acked=$(read_acked redis) \
         || abort_run "cut $cut wasn't made: no last ACK or INCR to hold it to ($(acked_problems))"
@@ -692,7 +698,7 @@ one_cut() {
     fi
     verify_began=$(now_ms)
     verify "$writer_acked" "$redis_acked" "$writer_before" "$redis_before" "$writer_previous" "$redis_previous"
-    times=$(printf '%s ' "read_began=$read_began" "read_ended=$read_ended" "asked_ms=$off_asked" "off_ms=$off_done" \
+    times=$(printf '%s ' "peek_ms=$peek_ms" "writer_peek=$writer_peek" "redis_peek=$redis_peek" "read_began=$read_began" "read_ended=$read_ended" "asked_ms=$off_asked" "off_ms=$off_done" \
         "first_on_ms=$first_on_ms" "again_asked_ms=$again_asked_ms" "again_off_ms=$again_off_ms" \
         "on_asked_ms=$on_asked_ms" "on_ms=$on_ms" "settle_began=$settle_began" "settled_ms=$settled_ms" \
         "verify_began=$verify_began" "verify_ended=$(now_ms)")
@@ -711,10 +717,15 @@ detail = {"topology": "1", "kind": "site", "cut_at": int(sys.argv[1]), "work_sec
 # When each thing was asked for and done, for the history (history.py).
 times = {name: int(ms) for name, ms in (word.split("=") for word in sys.argv[16].split()) if ms}
 reading = {"began_ms": times["read_began"], "read_ms": times["read_ended"]}
-detail["readings"] = {kind: dict(reading, value=value) for kind, value in detail["acked"].items()}
-# An acknowledged write older than a few seconds was probably on the disk
-# whether it had been flushed or not, so losing it says more.
-detail["seconds_since"] = {kind: round((times["asked_ms"] - times["read_ended"]) / 1000, 1) for kind in detail["acked"]}
+detail["readings"] = {}
+for kind, value in detail["acked"].items():
+    moved = kind + "_peek" in times and value > times[kind + "_peek"]
+    detail["readings"][kind] = dict(reading, value=value, after_ms=times["peek_ms"] if moved else None, still=not moved)
+# How long before the cut the last known write was, at most; null when the
+# app was writing nothing. An older one than a few seconds was probably on
+# the disk whether it had been flushed or not.
+detail["seconds_since"] = {kind: round((times["asked_ms"] - reading["after_ms"]) / 1000, 1) if reading["after_ms"] else None
+                           for kind, reading in detail["readings"].items()}
 detail["power"] = [dict({name: times[name] for name in ("asked_ms", "off_ms", "first_on_ms", "again_asked_ms",
                          "again_off_ms", "on_asked_ms", "on_ms") if name in times},
                         node=sys.argv[17], started="on_ms" in times)]

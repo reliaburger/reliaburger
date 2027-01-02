@@ -86,10 +86,12 @@ class Checks(unittest.TestCase):
         self.assertTrue(three_nodes.change_check("9", seen)["pass"])
         lost = three_nodes.change_check("9", dict(seen, two="8"))
         self.assertIs(lost["pass"], False)
-        self.assertIn("two says 8", lost["reason"])
+        self.assertIn("asked through two, the cluster says 8", lost["reason"])
         gone = three_nodes.change_check("9", dict(seen, three=False))
-        self.assertIn("three says there is no such app", gone["reason"])
-        self.assertIs(three_nodes.change_check("9", {"one": "9"})["pass"], False)
+        self.assertIn("through three, the cluster says there is no such app", gone["reason"])
+        # A node that didn't answer isn't a lost change.
+        self.assertIsNone(three_nodes.change_check("9", {"one": "9"})["pass"])
+        self.assertIs(three_nodes.change_check("9", {"one": "8"})["pass"], False)
         self.assertIsNone(three_nodes.change_check("9", {})["pass"])
         self.assertIsNone(three_nodes.change_check(None, {})["pass"])
 
@@ -136,10 +138,14 @@ class Cluster:
         self.writer, self.redis, self.starts = 500, 400, {"writer": [0], "redis": [0]}
         self.apps, self.regressions, self.lose, self.forget = {}, [], 0, False
         self.answers_change = (200, {"type": "Complete"})
+        self.writing, self.deleted, self.no_token = True, [], set()
         self.scripts, self.terms, self.stops = [], 3, []
         self.api = mock.Mock(change=self.change)
 
     def change(self, node, path, body, content_type, timeout):
+        if path.startswith("/v1/delete/"):
+            self.deleted.append(path.split("/")[3])
+            return 200, "{}"
         app = re.search(r"\[app\.([a-z0-9-]+)\]", body)[1]
         if self.answers_change[0] == 200:
             self.apps[app] = tomllib.loads(body)["app"][app]["env"]["TORTURE_VERSION"]
@@ -148,7 +154,7 @@ class Cluster:
     def answers(self, node):
         return node not in self.off
 
-    def read(self, node, path):
+    def read(self, node, path, timeout=10):
         if node in self.off:
             return None
         if path == "/v1/cluster/council":
@@ -156,11 +162,15 @@ class Cluster:
                 if len(self.off) < 2 else None
             return {"role": "leader" if NAMES[node] == leader else "follower", "leader": leader, "term": self.terms,
                     "last_applied_log": 50, "members": [{"name": name, "voter": True} for name in NAMES[1:]]}
+        if path == "/v1/status":
+            return [] if len(self.off) < 2 and node not in self.no_token else None
         app = path.split("/")[3]
         return {"spec": {"env": {"TORTURE_VERSION": self.apps[app]}}} if app in self.apps else False
 
     def relish(self, *arguments, timeout=120):
         said = " ".join(arguments)
+        if said.startswith("logs ") and self.writing:
+            self.writer, self.redis = self.writer + 10, self.redis + 1
         if said.startswith("logs soak-writer"):
             return 0, f"ACK {self.writer}\n", ""
         if said.startswith("logs soak-redis-client"):
@@ -242,7 +252,8 @@ class OneCut(unittest.TestCase):
         cut = three_nodes.Cut(self.evidence, number, self.run, self.cluster, self.sleep, lambda: self.seconds)
         # One node after another: threads would share the fake clock.
         cut.each = lambda nodes, action: {node: action(node) for node in nodes}
-        cut.watch_for_leader = lambda term, off, found: found.update(majority_ms=1000, leader_ms=3000)
+        cut.watch_for_leader = lambda term, off, found: found.update(
+            majority_ms=1000, leader_ms=3000, token_ms={node: self.now_ms() + 10**6 for node in off})
         detail = cut.make(chosen)
         with mock.patch("sys.stdout"):
             endurance.main(["record", "--evidence", str(self.evidence), "--cut", str(number),
@@ -261,7 +272,8 @@ class OneCut(unittest.TestCase):
         self.cluster.lose = 3
         line = self.cut()
         self.assertEqual(line["violations"], ["I1"])
-        self.assertIn("resumed at 497, below the acknowledged 500", line["invariants"]["I1"]["reason"])
+        last = line["acked"]["writer"]
+        self.assertIn(f"resumed at {last - 3}, below the acknowledged {last}", line["invariants"]["I1"]["reason"])
 
     def test_a_forgotten_change_is_found(self):
         self.cluster.forget = True
@@ -285,11 +297,53 @@ class OneCut(unittest.TestCase):
         line = self.cut(number=2, soon=False, pause=0)
         self.assertGreaterEqual(line["seconds_since"]["change"], 100)
 
+    def test_an_app_that_writes_nothing_has_no_fresh_write_to_lose(self):
+        self.cluster.writing = False
+        line = self.cut(disk="disk_full", disk_node=2)
+        self.assertIsNone(line["seconds_since"]["writer"])
+        self.assertTrue(line["readings"]["writer"]["still"])
+
+    def test_a_number_is_dated_by_the_last_reading_without_it(self):
+        cut = three_nodes.Cut(self.evidence, 1, self.run, self.cluster, self.sleep, lambda: self.seconds)
+        seen = iter([(5, 100), (5, 200), (6, 300)])
+        cut.ledger = lambda kind: dict(zip(("value", "began_ms"), next(seen)))
+        self.assertEqual(cut.fresh("redis"), {"value": 6, "began_ms": 300, "after_ms": 200, "still": False})
+
+    def test_the_watcher_times_the_leader_and_each_cut_nodes_first_read_with_a_token(self):
+        cut = three_nodes.Cut(self.evidence, 1, self.run, self.cluster, lambda _: self.cluster.off.clear(),
+                              lambda: self.seconds)
+        self.cluster.off = {1, 2}
+        found = {"cut_ms": 1, "token_ms": {}}
+        cut.watch_for_leader(3, [1, 2], found)
+        self.assertEqual(sorted(found["token_ms"]), [1, 2])
+        self.assertLessEqual(found["majority_ms"], found["leader_ms"])
+        # A majority that never left was there from the cut on. A node whose token read never
+        # works has no time.
+        self.cluster.no_token = {3}
+        found = {"cut_ms": 1, "token_ms": {}}
+        cut.sleep = lambda _: found.update(stop=True)
+        cut.watch_for_leader(3, [3], found)
+        self.assertEqual((found["majority_ms"], found["token_ms"]), (1, {}))
+
+    def test_dropped_apps_are_deleted_once_there_are_more_than_a_few(self):
+        self.cluster.answers_change = (500, "broken")
+        self.cut()
+        self.assertEqual(self.cluster.deleted, [])
+        self.cut(number=2)
+        self.assertEqual(self.run["change_left"], [f"torture-cut-{number}" for number in range(1, 6)])
+        self.cut(number=3)
+        self.assertEqual(self.cluster.deleted, ["torture-cut-1"])
+
     def test_a_change_nobody_knows_the_end_of_is_never_held_against_the_cluster(self):
         self.cluster.answers_change = (500, "broken")
         line = self.cut()
         self.assertEqual(line["violations"], [])
         self.assertEqual(line["undecided"], ["I3"])
+        # The cut still counts for everything else.
+        summary = endurance.summarise({"cuts_started": 1}, [line])
+        self.assertEqual(summary["pooled"]["bound95"], endurance.bound95(1))
+        self.assertEqual(summary["topologies"]["3"]["undecided_by_check"], {"I3": 1})
+        self.assertEqual(summary["topologies"]["3"]["unclear_changes_cuts"], [1])
         # Each try used a name of its own, and the next one does too.
         self.assertEqual([change["app"] for change in line["changes"]],
                          ["torture-cut-1", "torture-cut-2", "torture-cut-3"])
@@ -309,7 +363,7 @@ class OneCut(unittest.TestCase):
         self.assertEqual(line["invariants"]["I3"]["version"], "1")
 
     def test_without_a_last_number_the_cut_is_not_made_and_the_disk_is_mended(self):
-        self.cluster.writer = 0
+        self.cluster.writer, self.cluster.writing = 0, False
         with self.assertRaises(three_nodes.NotMade):
             self.cut(disk="disk_full", disk_node=2)
         self.assertEqual(self.cluster.stops, [])

@@ -1171,7 +1171,9 @@ class HarnessShell(unittest.TestCase):
         self.assertEqual(power["node"], "node-a")
         self.assertLessEqual(power["asked_ms"], power["off_ms"])
         self.assertLessEqual(line["readings"]["writer"]["read_ms"], power["asked_ms"])
-        self.assertGreaterEqual(line["seconds_since"]["writer"], 0)
+        # The stand-in's numbers never move, so nobody knows how old the last one is.
+        self.assertEqual(line["seconds_since"], {"writer": None, "redis": None})
+        self.assertTrue(line["readings"]["writer"]["still"])
         calls = self.calls_made()
         self.assertLess(max(i for i, call in enumerate(calls) if "cat /data/resumes" in call
                             and i < calls.index("power_off 1")), calls.index("power_off 1"))

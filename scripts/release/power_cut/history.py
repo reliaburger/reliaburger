@@ -82,8 +82,10 @@ class History:
         self.line("fault_end", end, id=identity)
 
     def change(self, entry):
-        app = torture_changes.entry(entry["app"], version=entry["version"], replicas=1, image=torture_changes.IMAGE)
-        self.line("call", entry["asked_ms"], id=entry["id"], client="soak", op="deploy", node=entry["node"], apps=[app])
+        op = entry.get("op", "deploy")
+        app = torture_changes.entry(entry["app"], **({} if op == "delete" else dict(
+            version=entry["version"], replicas=1, image=torture_changes.IMAGE)))
+        self.line("call", entry["asked_ms"], id=entry["id"], client="soak", op=op, node=entry["node"], apps=[app])
         outcome = entry.get("outcome")
         # With no answer there's no `return`: the run was stopped while it waited.
         self.line("return", entry.get("answered_ms"), id=entry["id"], outcome=outcome, status=entry.get("status"),

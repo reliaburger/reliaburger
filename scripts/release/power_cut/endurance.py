@@ -361,7 +361,9 @@ def summarise(run, lines, unreadable=0):
     `aborted`), when a cut it made (`cuts_started`) has no line in cuts.jsonl,
     or when UNREADABLE lines of it couldn't be parsed. A violation still
     fails it. A cut with an undecided check and no violation is listed, and
-    left out of the bound: it proved nothing either way (#2542).
+    left out of the bound: it proved nothing either way (#2542). When only I3
+    is undecided, because no change had a clear answer, the cut still counts:
+    `undecided_by_check` says how many cuts each check couldn't judge.
     """
     topologies = {}
     retries = forwarder = 0
@@ -370,7 +372,7 @@ def summarise(run, lines, unreadable=0):
     for line in lines:
         topology = topologies.setdefault(str(line.get("topology", "1")), {
             "cuts": 0, "violations": 0, "by_kind": {}, "api": [], "settled": [], "violated": [], "extra": 0,
-            "undecided": []})
+            "undecided": [], "uncounted": 0, "by_check": {}, "unclear": []})
         topology["cuts"] += 1
         topology["extra"] += line.get("extra_power_offs", 0)
         topology["by_kind"][line.get("kind", "site")] = topology["by_kind"].get(line.get("kind", "site"), 0) + 1
@@ -386,6 +388,11 @@ def summarise(run, lines, unreadable=0):
             topology["violated"].append({"cut": line["cut"], "violations": line["violations"]})
         elif line.get("undecided"):
             topology["undecided"].append({"cut": line["cut"], "undecided": line["undecided"]})
+            topology["uncounted"] += line["undecided"] != ["I3"]
+        for check in line.get("undecided", []):
+            topology["by_check"][check] = topology["by_check"].get(check, 0) + 1
+        if line.get("changes") and all(change["outcome"] == "unknown" for change in line["changes"]):
+            topology["unclear"].append(line["cut"])
     result = {}
     for name, topology in sorted(topologies.items()):
         result[name] = {
@@ -394,8 +401,12 @@ def summarise(run, lines, unreadable=0):
             # spinning forwarder): power cuts too, judged with the cut's own.
             "extra_power_offs": topology["extra"],
             "violations": topology["violations"],
-            "bound95": bound95(topology["cuts"] - len(topology["undecided"])) if topology["violations"] == 0 else None,
+            "bound95": bound95(topology["cuts"] - topology["uncounted"]) if topology["violations"] == 0 else None,
             "undecided_cuts": topology["undecided"],
+            "undecided_by_check": topology["by_check"],
+            # Every change before the cut, on a healthy cluster, ended without
+            # a clear answer: worth a look of its own.
+            "unclear_changes_cuts": topology["unclear"],
             "by_kind": topology["by_kind"],
             "api_seconds": {"p50": percentile(topology["api"], 0.5), "p95": percentile(topology["api"], 0.95),
                             "max": max(topology["api"], default=None)},
@@ -407,6 +418,7 @@ def summarise(run, lines, unreadable=0):
     cuts = sum(t["cuts"] for t in result.values())
     violations = sum(t["violations"] for t in result.values())
     unjudged = sum(len(t["undecided_cuts"]) for t in result.values())
+    uncounted = sum(t["uncounted"] for t in topologies.values())
     aborted = run.get("aborted") or None
     if aborted is None and unreadable:
         aborted = f"{unreadable} unreadable lines in cuts.jsonl"
@@ -427,7 +439,7 @@ def summarise(run, lines, unreadable=0):
         "topologies": result,
         "pooled": {"cuts": cuts, "violations": violations, "undecided": unjudged,
                    "power_offs": cuts + sum(t["extra_power_offs"] for t in result.values()),
-                   "bound95": bound95(cuts - unjudged) if violations == 0 and not aborted else None},
+                   "bound95": bound95(cuts - uncounted) if violations == 0 and not aborted else None},
         "environment_events": {"vz_start_retries": retries, "lima_forwarder_retries": forwarder,
                                "restarts_between_cuts": between,
                                "host_port_taken": port_taken},

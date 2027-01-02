@@ -1798,8 +1798,9 @@ After every cut, and when it stops, the run also writes `history.jsonl`: all it
 did and saw in the [torture history's format](design/torture-history.md), put
 together by [`power_cut/history.py`](../scripts/release/power_cut/history.py)
 from the evidence. Each line of `cuts.jsonl` has the time of every step in
-milliseconds, and `seconds_since`: how long before the cut the harness read
-the last `ACK` and `INCR`. A cut soon after a write says more than a late one,
+milliseconds, and `seconds_since`: how long before the cut, at most, the last
+known `ACK` and `INCR` were written, or `null` when the app was writing nothing
+just then, as on a full disk. A cut soon after a write says more than a late one,
 because a killed VM only loses what the guest hadn't written back yet.
 
 #### Three nodes
@@ -1822,7 +1823,7 @@ eight, Bun's own writes are slowed down. Then these checks come on top:
 | # | Invariant | Pass means |
 |---|---|---|
 | I1, I2 | Writes and counter | As with one node, but an app whose node kept its power doesn't have to start again. A Redis client that lived through the cut never saw the counter go back |
-| I3 | Acknowledged change | Every node says the app has the version the last `ok` was for. A change with no clear answer is never held against the cluster, and its app's name isn't used again |
+| I3 | Acknowledged change | The cluster, asked through each node, says the app has the version the last `ok` was for. The leader answers that read whichever node is asked, so it says nothing about each node's own copy. A node that doesn't answer leaves the check undecided. A change with no clear answer is never held against the cluster, and its app's name isn't used again |
 | I4 | Nodes that weren't cut | Bun didn't start again or exit there |
 | I5 | Council | One leader, three voters, and no node's term or applied index below what it was before the cut |
 | I6 | Recovery in time | Also: a leader within 120 s of two nodes being there. The other two bounds count from each node's power-on, and from the last one's |
@@ -1830,7 +1831,12 @@ eight, Bun's own writes are slowed down. Then these checks come on top:
 [`power_cut/three_nodes.py`](../scripts/release/power_cut/three_nodes.py)
 makes these cuts, and
 [`test_power_cut_three_nodes.py`](../scripts/release/test_power_cut_three_nodes.py)
-tests it against a stand-in for the cluster. It doesn't do five nodes, cuts at
+tests it against a stand-in for the cluster. Each line also has `token_seconds`:
+how long after a majority was there every node that was cut answered a read that
+needs a token. It's measured and held to no bound. When none of the changes
+before a cut had a clear answer, I3 is undecided, and the cut still counts for
+the other checks; `summary.json` lists such cuts under `unclear_changes_cuts`.
+It doesn't do five nodes, cuts at
 chosen moments, or the plan's I8 to I13.
 
 ## Hollow nodes
