@@ -79,6 +79,10 @@
 #                           workloads or checks run. The record lists each as
 #                           MISSING (skipped), so a final tier with a skipped
 #                           feature fails
+#   --with-features N[,N]   also run these features, which no run has by
+#                           default: `changes` (#3415), the torture run's
+#                           constant changes and network splits. A release
+#                           gate leaves it out
 #
 # Soak features add their own workloads, hooks and checks without changing
 # this script: sustained/features/NAME.toml and NAME.sh, and
@@ -156,6 +160,7 @@ node_faults=
 seed=
 plan=false
 skip_features=${SOAK_SKIP_FEATURES:-}
+with_features=
 while [ "$#" -gt 0 ]; do
     case $1 in
         --base-url) base_url=${2:-}; shift 2 ;;
@@ -175,6 +180,7 @@ while [ "$#" -gt 0 ]; do
         --seed) seed=${2:-}; shift 2 ;;
         --plan) plan=true; shift ;;
         --skip-features) skip_features=${2:-}; shift 2 ;;
+        --with-features) with_features=${2:-}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "unknown argument: $1" ;;
     esac
@@ -196,6 +202,10 @@ if [ "$resume" = true ] && [ -f "${evidence:-.}/metadata.json" ]; then
     [ -z "$asked_skip" ] || [ "$asked_skip" = "$started_skip" ] \
         || fail "--skip-features $skip_features: the run started skipping '${started_skip}'"
     skip_features=$started_skip
+    started_with_features=$(features_asked_before)
+    [ -z "$with_features" ] || [ "$with_features" = "$started_with_features" ] \
+        || fail "--with-features $with_features: the run started with '${started_with_features}'"
+    with_features=$started_with_features
 fi
 : "${job_load:=calibration}" "${node_faults:=false}"
 case $job_load in
@@ -219,6 +229,7 @@ esac
 # The day run (#1032) is host jobs at the day rate and nothing else: no
 # faults, walks or specials, so the soak build has nothing to do.
 if [ "$tier" = day ]; then
+    [ -z "$with_features" ] || fail 'a day tier runs no features'
     [ "$job_load" = day ] || fail 'a day tier needs --job-load day'
     [ "$node_faults" = false ] || fail 'a day tier injects no node faults'
     [ -z "$soak_bun" ] || fail 'a day tier has no upgrade walks to run --soak-bun in'
@@ -256,6 +267,7 @@ skipped_features=()
 if [ "$tier" != day ]; then
     feature_list=$(feature_names "$features_dir" "$feature_checks_dir") || fail 'a soak feature file has a name no feature can have'
     for feature in $feature_list; do soak_features+=("$feature"); done
+    feature_ask "$with_features" || fail "--with-features $with_features: name only features that run by request (${FEATURES_BY_REQUEST[*]})"
     feature_skip "$skip_features" || fail "--skip-features $skip_features: name only this run's features (${soak_features[*]-none})"
 fi
 feature_load

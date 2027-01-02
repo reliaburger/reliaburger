@@ -62,7 +62,8 @@ KILLS = ("app_kill", "control_kill")
 OBSERVATIONS = (
     "members", "apps", "instances", "app_version", "config", "ledger", "acknowledged", "standby", "failover",
     "node_process", "clock", "requests_failed", "requests_total", "request", "connection", "served_version",
-    "job_run", "job_effects", "contents", "answer_shape")
+    "job_run", "job_effects", "contents", "answer_shape",
+    "desired_app", "node_instances")
 
 # The fields of every line, then of each event.
 COMMON = ("event", "source", "wall_ms", "mono", "resolution_ms")
@@ -100,7 +101,8 @@ OBSERVATION_FIELDS = {
     "served_version": ("probe", "app", "from", "to"),
     "job_run": ("run", "tasks", "succeeded", "failed", "not_run", "retried", "waiting", "finished"),
     "job_effects": ("run", "starts"),
-    "contents": ("name", "digest", "entries"), "answer_shape": ("name", "surface", "version", "fields")}
+    "contents": ("name", "digest", "entries"), "answer_shape": ("name", "surface", "version", "fields"),
+    "desired_app": ("namespace", "app", "image", "replicas", "version", "known"), "node_instances": ("instances",)}
 RUN = ("format", "run", "harness", "tier", "schedule", "seed", "nodes", "version", "started_ms", "finished_ms",
        "live", "missing")
 # The fields inside `apps`, `members`, `instances` and `sessions` entries.

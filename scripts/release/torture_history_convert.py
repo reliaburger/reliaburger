@@ -19,7 +19,9 @@ wider, never guessed:
 - an observation carries both.
 
 With a live log (`history-live.jsonl`), the changes and faults come from it,
-and only what it doesn't cover is worked out from the evidence.
+and only what it doesn't cover is worked out from the evidence. The council
+client's file and the torture clients' (`changes.jsonl`) are carried over
+line by line.
 
   torture_history_convert.py EVIDENCE [--out FILE]
 """
@@ -71,7 +73,10 @@ NEVER_RECORDED = (
     "which version each app of the main workload file runs is not read back after a deploy",
     "requests between apps are not counted",
     "successful requests are counted, not listed",
-    "no network split between nodes, packet loss or clock jump is injected")
+    "no clock jump is injected")
+# What only a run with the torture clients records.
+NO_SPLIT = "no network split between nodes or packet loss is injected"
+NO_CHANGES = "no program changes apps through every node for the whole run, or reads each change back from every node"
 ONLY_LIVE = (
     "no live log: changes and faults are worked out from the evidence, so some have wider times or are missing",
     "job runs that started and finished between two checks, and each job's own count of its starts, are missing")
@@ -607,6 +612,10 @@ class Converter:
             self.missing.append(ONLY_LIVE[0])
         if not jobs_live:
             self.missing.append(ONLY_LIVE[1])
+        if not any(entry.get("kind") in ("network_split", "link_cut", "packet_loss") for entry in self.live):
+            self.missing.append(NO_SPLIT)
+        if not (self.evidence / "changes.jsonl").exists():
+            self.missing.append(NO_CHANGES)
         self.recorder_errors()
         return self.header(harness_live)
 
@@ -681,8 +690,8 @@ def failover(move):
     return {key: value for key, value in fields.items() if value is not None}
 
 
-def council_lines(path):
-    """The council history's lines as (time, line), read as they're needed: a
+def client_lines(path):
+    """The lines of a client program's own file as (time, line), read as they're needed: a
     final tier's is about 100 MB. A torn line is dropped."""
     last = 0
     try:
@@ -717,8 +726,8 @@ def convert(evidence, out):
     count = 2
     with partial.open("w") as file:
         file.write(json.dumps(header, sort_keys=True) + "\n")
-        for _, line in heapq.merge(council_lines(Path(evidence) / "council-history.jsonl"), others,
-                                   key=lambda pair: pair[0]):
+        for _, line in heapq.merge(client_lines(Path(evidence) / "council-history.jsonl"),
+                                   client_lines(Path(evidence) / "changes.jsonl"), others, key=lambda pair: pair[0]):
             file.write(line)
             count += 1
         file.write(json.dumps({"event": "end", "source": "evidence", "lines": count}) + "\n")

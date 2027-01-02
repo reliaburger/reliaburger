@@ -2903,7 +2903,11 @@ the real `curl … | sh` install against it on every host we advertise.
    `skipped_features`, the record's feature section names them, and the
    execution inventory shows each as `feature:NAME` `MISSING (skipped)`: a
    fast tier records it, a final tier fails on it. A resumed run skips what
-   it skipped when it started. Each feature's cycle slot has a budget:
+   it skipped when it started. `--with-features changes` adds the one feature
+   no run has by default: the torture run's constant changes through every
+   node and its network splits between nodes
+   ([#3415](https://github.com/reliaburger/reliaburger/issues/3415)). A gate
+   leaves it out. Each feature's cycle slot has a budget:
    180 s on the compressed schedule and 600 s on the full one, unless its
    hooks define `feature_NAME_budget INDEX` (capacity's autoscaling cycle
    takes 600 s, kitchen's roll 360 s). Hooks bound their waits by it and

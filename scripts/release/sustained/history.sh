@@ -73,6 +73,14 @@ history_fault_active() {
     [ "$2" -eq 0 ] || outcome=unknown
     history_run fault "$history_log" active --id "$1" --outcome "$outcome" > /dev/null
 }
+# history_fault_start_with KIND NODE FIELD=VALUE...: the same for one node,
+# with more said about the fault. A value that is JSON is kept as JSON.
+history_fault_start_with() {
+    local kind=$1 node=$2 field fields=()
+    shift 2
+    for field in "$@"; do fields+=(--field "$field"); done
+    history_run fault "$history_log" start --kind "$kind" --node "${vm[node]}" ${fields[@]+"${fields[@]}"}
+}
 # Just before the fault is removed, and once it has gone.
 history_fault_clear() { [ -z "$1" ] || history_run fault "$history_log" clear --id "$1" > /dev/null; }
 history_fault_end() { [ -z "$1" ] || history_run fault "$history_log" end --id "$1" > /dev/null; }

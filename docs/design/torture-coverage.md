@@ -41,18 +41,24 @@ settle that part.
   `standby` afterwards; the kills and power cuts.
 - **Not recorded:** a read of every accepted change after every fault. Most
   apps' versions aren't read back, and neither is the image a copy was asked
-  to run. Will be recorded by
-  [#3415](https://github.com/reliaburger/reliaburger/issues/3415).
+  to run. A soak started with `--with-features changes` records it for the
+  change clients' own apps and policies: every change, and then a reading
+  through every node, over and over ([#3415](https://github.com/reliaburger/reliaburger/issues/3415)).
+  **No such run has happened yet.** A change that the next one replaces within
+  seconds is read back once at most, and that the new secret value reached the app isn't
+  read at all.
 
 ### Promise 2: the smaller side of a split can't accept changes
 
 - **Recorded:** calls by `node` while two of three machines are off
   (`power_off`), and while one is `node_isolated`; `members`, with who each
   reading calls the leader.
-- **Not recorded:** a real split. Nothing writes `network_split`, one-way cuts
-  or `packet_loss`, so no history shows both sides of one being asked at once.
-  Will be recorded by
-  [#3415](https://github.com/reliaburger/reliaburger/issues/3415).
+- **Not recorded by the gate's soaks:** a real split. With `--with-features
+  changes` there are whole, partial and one-way ones and `packet_loss`, and one
+  client for each node asks it for changes all the while, so both sides are
+  asked ([#3415](https://github.com/reliaburger/reliaburger/issues/3415)).
+  **No such run has happened yet.** Still missing: a split of five nodes, two
+  faults at once on purpose, a `clock_jump` and a `freeze`.
 
 ### Promise 3: what an app has flushed survives
 
@@ -109,8 +115,12 @@ settle that part.
 - **Not recorded:** the exact moment a fault ended, only the latest it can
   have been; in an old run (`live` is `false`) that can be many seconds late.
   Apps are read every few minutes, so when each came back isn't known better
-  than that. The published time isn't in the history. Will be recorded by
-  [#3415](https://github.com/reliaburger/reliaburger/issues/3415).
+  than that. The published time isn't in the history.
+  `--with-features changes` adds what runs on each node every five seconds, and
+  changes asked for through each node every few seconds
+  ([#3415](https://github.com/reliaburger/reliaburger/issues/3415)). **No such
+  run has happened yet.** A `fault_end` there is when the command that removed
+  the filter had answered, so it's late by that command's time.
 
 ### Promise 8: a one-off job never silently runs twice
 

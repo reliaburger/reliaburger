@@ -84,6 +84,11 @@
 # lists them, and the checker records each as MISSING (skipped), so a final
 # tier with a skipped feature fails.
 
+# A feature named in FEATURES_BY_REQUEST runs only with
+# `--with-features NAME[,NAME...]` (feature_ask). Without it the run is as if
+# the feature's files weren't there: no hook, no plan line, no inventory item.
+FEATURES_BY_REQUEST=(changes)
+
 # A cycle slot has a budget, so one slow feature can't push every later
 # fault and check back (6 December's fast tier spent 24 minutes on its first
 # ten-minute cycle). A hook bounds each wait by `feature_time_left` and
@@ -203,6 +208,31 @@ feature_forget() {
         [ "$each" = "$1" ] || kept+=("$each")
     done
     soak_features=(${kept[@]+"${kept[@]}"})
+}
+
+# feature_ask [NAME,NAME...]: forget every feature that runs only by request
+# and isn't named. Fails on a name that isn't one of them.
+feature_ask() {
+    local name names
+    IFS=, read -r -a names <<< "$1"
+    for name in ${names[@]+"${names[@]}"}; do
+        [ -n "$name" ] || continue
+        if ! [[ " ${FEATURES_BY_REQUEST[*]} " == *" $name "* && " ${soak_features[*]-} " == *" $name "* ]]; then
+            printf 'soak feature %s: not one that runs by request\n' "$name" >&2
+            return 1
+        fi
+    done
+    for name in "${FEATURES_BY_REQUEST[@]}"; do
+        [[ ",$1," == *",$name,"* ]] || feature_forget "$name"
+    done
+}
+
+# The by-request features a resumed run had when it started, comma-separated.
+features_asked_before() {
+    python3 -c 'import json, sys
+ran = json.load(open(sys.argv[1])).get("features") or ()
+print(",".join(name for name in sys.argv[2:] if name in ran))' \
+        "$evidence/metadata.json" "${FEATURES_BY_REQUEST[@]}" 2> /dev/null
 }
 
 # feature_skip NAME[,NAME...]: leave each named feature out of the run, by

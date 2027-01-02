@@ -21,13 +21,14 @@ line, or whose `end` counts a different number of lines, was cut short.
 The lines are in rough time order, by `wall_ms`. Don't rely on the order: sort
 by the times you need, and see [How to read the times](#how-to-read-the-times).
 
-Three programs write lines, and `source` says which:
+Up to four programs write lines, and `source` says which:
 
 | `source` | Who wrote it, and when |
 |---|---|
 | not there | The council client: four threads that take and release locks for the whole run. Each line was written as it happened |
 | `soak` | The program that runs the test, as it happened |
 | `jobs` | The program that starts batch jobs, as it happened |
+| `changes` | The change clients: threads that deploy, scale and delete apps of their own through every machine, for the whole run, and threads that read the result back. As it happened. Not every run has them |
 | `evidence` | Written after the run, from files the run kept. Its times are often wider |
 
 ## The two rules
@@ -81,8 +82,8 @@ them earlier.
 
 `mono` can only be compared between lines with the same `source`, and never
 across a reboot of the recording computer. A run can be stopped, and picked up
-again after one. The clock then starts again from a low number, so for `soak`
-and `jobs` a `mono` that falls from one line to a later one marks a reboot.
+again after one. The clock then starts again from a low number, so for `soak`,
+`jobs` and `changes` a `mono` that falls from one line to a later one marks a reboot.
 The council client carries on from its last `mono` instead: the order stays
 right, and the gap's length is lost. Compare `wall_ms` across a gap. Prefer `mono` where
 it can be compared, since `wall_ms` can be stepped by the computer's time
@@ -123,7 +124,7 @@ answer. They share an `id`.
 | Field of a `call` | Type | Meaning |
 |---|---|---|
 | `id` | integer or string | Unique among the file's calls. Integers are the council client's |
-| `client` | integer or string | Who asked. An integer is one of the council client's threads, which each wait for an answer before they ask again. `soak` is the test itself, `jobs` its job program and `soak-controller` a program inside the cluster. Only the integer clients are known to do one thing at a time |
+| `client` | integer or string | Who asked. An integer is one of the council client's threads, which each wait for an answer before they ask again. `changes-1`, `changes-2` and so on are the change clients, which each wait for an answer, or give up on it after about ten seconds, before they ask again. `soak` is the test itself, `jobs` its job program and `soak-controller` a program inside the cluster. Only the integer clients and the change clients are known to do one thing at a time |
 | `op` | string | What was asked, below |
 | `node` | string | The machine the request was sent to. Any machine can take any request |
 
@@ -188,7 +189,7 @@ even a plain refusal: `exit` isn't `0`, and nothing says more.
 | `drain` | Move everything off a machine | `to`, the machine |
 | `uncordon` | Let a drained machine take work again | `to`, the machine |
 | `upgrade` | Change the version of the cluster software on every machine | `to`, the version |
-| `config` | Change a setting that isn't an app | `name`, which one, such as `policies` or `token/ci`; `action`; `entries`, the names in it; `digest`, a hash of the whole |
+| `config` | Change a setting that isn't an app | `name`, which one, such as `policies` or `token/ci`; `action`; `entries`, the names in it; `digest`, a hash of the whole. With the action `add`, the `entries` should be there from then on, and with `remove` they shouldn't. Either way, entries it doesn't list stay as they are |
 | `job` | Start a batch of tasks | `run`, its name; `request`, a key: two calls with one key ask for one job; `tasks`, how many; `max_attempts`, the most times each may be tried; `replay_unknown`; `purpose` |
 | `replay` | A person's yes to running again the tasks of `run` whose outcome isn't known on machine `to` | `run`, `to` |
 | `cancel` | Stop a job | `run` |
@@ -267,7 +268,7 @@ It doesn't say the cluster has recovered.
 | `from` | string | For `app_partition`: the app that can't reach it |
 | `count` | integer | How many copies it hits. Not there: all of them, or nobody noted |
 | `lasts_ms` | integer, milliseconds | It ends by itself this long after it's in place, if it isn't removed first. `0`: it's over as soon as it has happened |
-| `cuts` | list of pairs of strings | The connections it cuts, each `[from, to]`, one way |
+| `cuts` | list of pairs of strings | The connections it cuts, each `[from, to]`, one way: nothing that `from` sends reaches `to`. A connection cut both ways is listed twice. The recording computer still reaches every machine |
 | `jump_ms` | integer, milliseconds | How far a clock is moved, negative for backwards |
 | `detail` | string | Its settings, for a person to read |
 
@@ -292,8 +293,8 @@ It doesn't say the cluster has recovered.
 | `app_cpu`, `app_memory` | Squeezes an app's processor or memory |
 | `app_slow_disk` | Slows an app's disk |
 | `test_program` | The product's own fault test, which breaks and repairs things by itself. `detail` names it; what it broke isn't listed |
-| `network_split` | Cuts the machines into groups that can't reach each other, or one way only. Nothing writes this yet |
-| `packet_loss` | Drops part of a machine's traffic. Nothing writes this yet |
+| `network_split` | Cuts the machines into groups that can't reach each other, or one way only. `cuts` says which connections. `nodes` names the one machine that the cuts are made on |
+| `packet_loss` | Drops part of what a machine sends to the others and hears from them, at random. `detail` says how much |
 | `clock_jump` | Steps a machine's clock. Nothing writes this yet |
 | `freeze` | Stops a whole machine for a while, clock included. Nothing writes this yet |
 
@@ -416,14 +417,32 @@ A machine that's off is listed with what it last said.
 cluster itself changes how many copies of `default/soak-autoscale` it wants,
 as the load on it changes.
 
+`desired_app` is what the cluster answered when one machine, `node`, was asked
+what one app should be: `namespace`, `app`, `image`, `replicas` and `version`.
+`known` is `false` when the answer was that there's no such app, and then only
+the name is there. The machine passes the question on to the leader, so an
+answer isn't that machine's own copy. Only the change clients read this, about
+once every ten seconds for each app through each machine, and once more through
+another machine after each `ok`.
+
+`node_instances` is what one machine, `node`, says runs on it, in `instances`,
+with the fields above. It asks no other machine. A machine that gave no answer
+leaves no line.
+
+The change clients' apps are in the namespace `torture`, and nobody else
+changes them. `torture-1-busy` and `torture-1-calm` belong to `changes-1`, and
+so on. The client changes the first most of the time and the second now and
+then.
+
 `app_version` is what an app said about itself when it was asked: `namespace`,
 `app`, `version`, `process`, a name that changes whenever its process starts
 again, `boot`, and `values`, hashes of the secrets it holds. The secrets
 themselves are never recorded. Its `node` says where it was asked.
 
-`config` is a setting: `name`, `revision`, a counter the cluster raises with
-each change, `entries`, the names in it, and `digest`, a hash of the contents.
-A `digest` can be compared with other observations, not with a call's.
+`config` is a setting: `name`, `node`, where it was read, `revision`, a
+counter the cluster raises with each change, `entries`, the names in it, and `digest`, a hash of the contents.
+A `digest` can be compared with other observations, not with a call's. What a
+machine says of `policies` is its own copy, which can be behind the others'.
 
 `contents` is a digest of stored data, by `name`, with `entries`, how many
 things it holds, for comparing a backup with what was restored. Nothing writes
