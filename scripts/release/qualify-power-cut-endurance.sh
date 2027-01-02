@@ -4,7 +4,15 @@
 # published release, or a staged candidate, run the soak's volume writer and
 # Redis on it, then cut its power at random intervals, again and again, and
 # after every cut check that it came back by itself with nothing
-# acknowledged lost. Step 1 of docs/plans/2026-11-18-plan-power-cut-endurance.md.
+# acknowledged lost. Steps 1 and 2 of docs/plans/2026-11-18-plan-power-cut-endurance.md.
+#
+# With --nodes 3 the cluster has three nodes, and each cut hits all of them at
+# once, all of them with the power back one node after another, or one node.
+# power_cut/three_nodes.py makes those cuts and says what it checks besides.
+# --nodes 3 hasn't run yet.
+#
+# Either way the run also writes history.jsonl, in the format of
+# docs/design/torture-history.md (power_cut/history.py).
 #
 # After each cut the harness only powers the VM on (`limactl start`) and
 # reads; it never repairs anything. The checks (numbered as in the plan):
@@ -42,6 +50,7 @@
 #   --duration D            how long to keep cutting: 40m, 6h, 2d (default: the tier's)
 #   --work MIN-MAX          seconds of work between cuts (default 120-600)
 #   --off MIN-MAX           seconds the power stays off (default 5-60)
+#   --nodes N               1 (the default) or 3
 #   --evidence DIR          evidence directory (default: a new
 #                           /var/tmp/reliaburger-power-cut.XXXXXX)
 #   --seed N                seed for every random choice (default: a new one)
@@ -85,6 +94,7 @@ with_timeout() {
         exit($? & 127 ? 128 + ($? & 127) : $? >> 8);' "$@" < /dev/null
 }
 now() { date +%s; }
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
 seconds() {
     case $1 in
         *m) echo $(( ${1%m} * 60 )) ;;
@@ -114,6 +124,7 @@ keep=false
 plan=false
 port_offset=0
 rejudge=
+nodes=1
 while [ "$#" -gt 0 ]; do
     case $1 in
         --release) release=${2:-}; shift 2 ;;
@@ -125,6 +136,7 @@ while [ "$#" -gt 0 ]; do
         --off) off=${2:-}; shift 2 ;;
         --evidence) evidence=${2:-}; shift 2 ;;
         --seed) seed=${2:-}; shift 2 ;;
+        --nodes) nodes=${2:-}; shift 2 ;;
         --resume) resume=true; shift ;;
         --keep) keep=true; shift ;;
         --plan) plan=true; shift ;;
@@ -148,7 +160,12 @@ read -r off_min off_max < <(range "$off")
 [ -z "$seed" ] || [[ $seed =~ ^[0-9]+$ ]] || fail '--seed takes a whole number'
 [[ $port_offset =~ ^[0-9]+$ ]] && [ "$port_offset" -le 500 ] || fail '--port-offset takes a whole number up to 500'
 
+case $nodes in 1 | 3) ;; *) fail '--nodes takes 1 or 3' ;; esac
+
 if [ "$plan" = true ]; then
+    if [ "$nodes" = 3 ]; then
+        exec python3 "$here/three_nodes.py" plan --seed "${seed:-0}" --work "$work_min" "$work_max" --off "$off_min" "$off_max"
+    fi
     endurance plan --seed "${seed:-0}" --duration "$(seconds "$duration")" --min "$work_min" --max "$work_max"
     exit 0
 fi
@@ -213,7 +230,7 @@ install_cluster() {
     home=$(mktemp -d /tmp/rbpc.XXXXXX)
     run_set home "$home"
     export RELIABURGER_HOME=$home RELIABURGER_NO_MODIFY_PATH=1
-    local setup=(--laptop --nodes 1 --api-port "$api_port" --ingress-port "$ingress_port" --registry-port "$registry_port")
+    local setup=(--laptop --nodes "$nodes" --api-port "$api_port" --ingress-port "$ingress_port" --registry-port "$registry_port")
     say "installing into $home"
     if [ -n "$base_url" ]; then
         curl -fsSL --proto '=https' "$base_url/candidate.json" -o "$evidence/candidate.json"
@@ -242,9 +259,15 @@ discover() {
     relish=$home/bin/relish
     limactl=$(find "$home/tools" -path '*/bin/limactl' -type f 2> /dev/null | head -n 1)
     [ -x "$relish" ] && [ -n "$limactl" ] || fail "no relish or limactl in $home"
-    vm=(none "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["nodes"][0]["name"])' "$home/clusters/laptop/state.json")")
-    down=(0 0)
-    [ "${vm[1]}" != reliaburger-test ] || fail 'refusing to cut the development VM'
+    local name
+    vm=(none)
+    down=(0)
+    while read -r name; do
+        [ "$name" != reliaburger-test ] || fail 'refusing to cut the development VM'
+        vm+=("$name")
+        down+=(0)
+    done < <(python3 -c 'import json,sys; [print(node["name"]) for node in json.load(open(sys.argv[1]))["nodes"]]' "$home/clusters/laptop/state.json")
+    [ "${#vm[@]}" -eq $(( nodes + 1 )) ] || fail "$(( ${#vm[@]} - 1 )) nodes in $home, not $nodes"
 }
 
 rel() { with_timeout 330 "$relish" "$@"; }
@@ -257,7 +280,31 @@ exec_read() {
     rel exec "$@" > "$file" 2> "$file.stderr" || cat "$file.stderr" >> "$file"
     rm -f "$file.stderr"
 }
-gsh() { with_timeout 120 "$limactl" shell --workdir / "${vm[1]}" sudo bash -c "$1"; }
+# gsh SCRIPT [NODE]: run SCRIPT on a node, the first unless told otherwise.
+gsh() { with_timeout 120 "$limactl" shell --workdir / "${vm[${2:-1}]}" sudo bash -c "$1"; }
+# Cut every node's power, as a last resort.
+force_off() {
+    local name
+    for name in "${vm[@]:1}"; do with_timeout 120 "$limactl" stop --force "$name" || true; done
+}
+# record_history fault ... | record_history write: see power_cut/history.py. A history that
+# can't be written must not end a run, and must not go unnoticed either.
+record_history() {
+    local command=$1
+    shift
+    python3 "$here/history.py" "$command" --evidence "$evidence" "$@" 2>> "$evidence/logs/history.err" \
+        || say "the torture history has a problem; see $evidence/logs/history.err" >&2
+}
+# stop_cluster SECONDS LOG: an orderly stop, noted in the history. Its end is noted on resume.
+stop_cluster() {
+    local id result=0
+    id=stop_cluster-$(now_ms)
+    record_history fault --id "$id" --step start --kind stop_cluster
+    with_timeout "$1" "$relish" local stop --yes > "$2" 2>&1 || result=$?
+    if [ "$result" -eq 0 ]; then record_history fault --id "$id" --step active; else record_history fault --id "$id" --step active --failed; fi
+    run_set stopped_by "$id"
+    return "$result"
+}
 
 workloads=$here/workloads.toml
 
@@ -268,6 +315,10 @@ workloads=$here/workloads.toml
 # it would restart, should anything run apt. Idempotent, so a resume runs it
 # again on a cluster made before it existed.
 hold_guest_updates() {
+    local node
+    for node in $(seq 1 "$nodes"); do hold_node_updates "$node" || return 1; done
+}
+hold_node_updates() {
     gsh 'for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
              systemctl cat "$unit" > /dev/null 2>&1 || continue
              systemctl disable --now "$unit" && systemctl mask "$unit" || exit 1
@@ -276,14 +327,21 @@ hold_guest_updates() {
          if [ -d /etc/needrestart ]; then
              mkdir -p /etc/needrestart/conf.d
              echo "\$nrconf{restart} = \"l\";" > /etc/needrestart/conf.d/90-reliaburger-power-cut.conf
-         fi' > "$evidence/logs/guest-updates.log" 2>&1
+         fi' "$1" >> "$evidence/logs/guest-updates.log" 2>&1
 }
 
 want='soak-writer=1,soak-redis=1,soak-redis-client=1'
 
 apply_workloads() {
+    if [ "$nodes" = 3 ]; then
+        cat "$here/workloads.toml" "$here/workloads-three.toml" > "$evidence/workloads.toml"
+        workloads=$evidence/workloads.toml
+        python3 "$here/three_nodes.py" label --evidence "$evidence" || abort_run "couldn't label the nodes"
+    fi
     rel apply -f "$workloads" > "$evidence/logs/apply.log" 2>&1 || fail "applying $workloads failed"
     take_baseline
+    [ "$nodes" != 3 ] || python3 "$here/three_nodes.py" prepare --evidence "$evidence" \
+        || abort_run "couldn't make the first change"
 }
 
 # Stop the run for something that isn't the cluster's to answer for: a cut
@@ -384,11 +442,16 @@ power_before_off() { :; }
 settle_streak=2
 settle_interval=5
 settle_probe() {
+    settle_began=$(now_ms)
     rel --output json apps --instances > "$cut_dir/instances.json" 2> /dev/null \
         && endurance instances "$cut_dir/instances.json" --want "$want" > /dev/null
 }
 settle_between() { :; }
-settle_succeeded() { settled_seconds=$(( $(now) - powered_on_at )); }
+settle_succeeded() {
+    settled_seconds=$(( $(now) - powered_on_at ))
+    settled_ms=$(now_ms)
+    cp "$cut_dir/instances.json" "$cut_dir/settled.json"
+}
 settle_timed_out() { settled_seconds=; }
 
 # --- one cut ---------------------------------------------------------------------
@@ -479,6 +542,8 @@ power_back() {
     log=$power_log_dir/power-on-1-$(now).log
     start_retries=0
     forwarder_retries=0
+    first_on_ms=$(now_ms)
+    on_asked_ms=$first_on_ms
     start_vm "$log" || result=$?
     if [ "$result" -eq 1 ] && grep -q 'storage device attachment is invalid' "$log"; then
         start_retries=1
@@ -486,14 +551,22 @@ power_back() {
         forwarder_retries=1
     fi
     if [ "$result" -ne 0 ] && [ $(( start_retries + forwarder_retries )) -gt 0 ]; then
+        again_asked_ms=$(now_ms)
         with_timeout 120 "$limactl" stop --force "${vm[1]}" >> "$log" 2>&1 || true
+        again_off_ms=$(now_ms)
         cap_power_logs "$log"
         result=0
         powered_on_at=$(now)
+        on_asked_ms=$(now_ms)
+        if [ "$start_retries" -eq 1 ]; then
+            # The VM never booted the first time, so its power wasn't cut again.
+            first_on_ms=$on_asked_ms again_asked_ms='' again_off_ms=''
+        fi
         start_vm "$log" || result=$?
     fi
     cap_power_logs "$log"
     [ "$result" -eq 0 ] || return 1
+    on_ms=$(now_ms)
     down[1]=0
     until with_timeout 15 "$relish" --output json apps --instances > /dev/null 2>&1; do
         [ "$(now)" -lt $(( powered_on_at + api_bound )) ] || return 1
@@ -554,9 +627,27 @@ verify() {
     endurance instances "$cut_dir/instances.json" --want "$want" > "$cut_dir/I7.json" || true
 }
 
+# three_cut N: power_cut/three_nodes.py makes the cut and records it.
+three_cut() {
+    local cut=$1 result=0
+    # In the background, so that a SIGTERM to this script isn't held up until
+    # the cut is over: cleanup stops it.
+    python3 "$here/three_nodes.py" cut --evidence "$evidence" --cut "$cut" < /dev/null >> "$evidence/logs/three-nodes.log" 2>&1 &
+    three_pid=$!
+    wait "$three_pid" || result=$?
+    three_pid=
+    [ "$result" -ne 3 ] || abort_run "cut $cut wasn't made; see $evidence/logs/three-nodes.log"
+    [ "$(cuts_done)" -eq "$cut" ] || abort_run "cut $cut ended with status $result and no line in cuts.jsonl; see $evidence/logs/three-nodes.log"
+    say "cut $cut: $(tail -n 1 "$evidence/logs/three-nodes.log")"
+    return "$result"
+}
+
 one_cut() {
     local cut=$1 hold off writer_acked redis_acked cut_at api_seconds result=0
     local writer_previous redis_previous writer_before redis_before environment=
+    local read_began read_ended off_asked off_done verify_began times
+    # power_back and settle fill these in.
+    first_on_ms='' again_asked_ms='' again_off_ms='' on_asked_ms='' on_ms='' settle_began='' settled_ms=''
     cut_dir=$evidence/cuts/$(printf '%05d' "$cut")
     mkdir -p "$cut_dir"
     hold=$(endurance hold --seed "$seed" --cut "$cut" --what work --min "$work_min" --max "$work_max")
@@ -567,8 +658,10 @@ one_cut() {
     # while the cut still counted towards the bound: don't make it.
     writer_previous=$(run_get writer_acked)
     redis_previous=$(run_get redis_acked)
+    read_began=$(now_ms)
     writer_acked=$(read_acked writer) && redis_acked=$(read_acked redis) \
         || abort_run "cut $cut wasn't made: no last ACK or INCR to hold it to ($(acked_problems))"
+    read_ended=$(now_ms)
     # Each record's starts just before the power-off, read after the ACKs: a
     # start after this point is the cut's and must resume past them. When a
     # record can't be read, every start since the previous check is held to
@@ -579,7 +672,9 @@ one_cut() {
     redis_before=$(starts_in "$cut_dir/resumes-redis-before.txt")
     cut_at=$(now)
     run_set cuts_started "$cut"
+    off_asked=$(now_ms)
     power_off 1
+    off_done=$(now_ms)
     say "cut $cut: power off (acked: writer $writer_acked, redis $redis_acked); back in $off s"
     sleep "$off"
     powered_on_at=$(now)
@@ -595,7 +690,12 @@ one_cut() {
         cp "$LIMA_HOME/${vm[1]}/ha.stderr.log" "$cut_dir/ha.stderr.log" 2> /dev/null || true
         ! grep -qi 'address already in use' "$cut_dir/ha.stderr.log" 2> /dev/null || environment='host port taken'
     fi
+    verify_began=$(now_ms)
     verify "$writer_acked" "$redis_acked" "$writer_before" "$redis_before" "$writer_previous" "$redis_previous"
+    times=$(printf '%s ' "read_began=$read_began" "read_ended=$read_ended" "asked_ms=$off_asked" "off_ms=$off_done" \
+        "first_on_ms=$first_on_ms" "again_asked_ms=$again_asked_ms" "again_off_ms=$again_off_ms" \
+        "on_asked_ms=$on_asked_ms" "on_ms=$on_ms" "settle_began=$settle_began" "settled_ms=$settled_ms" \
+        "verify_began=$verify_began" "verify_ended=$(now_ms)")
     local detail
     detail=$(python3 -c '
 import json, sys
@@ -608,6 +708,19 @@ detail = {"topology": "1", "kind": "site", "cut_at": int(sys.argv[1]), "work_sec
     "cycle_seconds": int(sys.argv[9]),
     "starts_before_cut": {"writer": number(sys.argv[10]), "redis": number(sys.argv[11])},
     "previous_acked": {"writer": number(sys.argv[12]), "redis": number(sys.argv[13])}}
+# When each thing was asked for and done, for the history (history.py).
+times = {name: int(ms) for name, ms in (word.split("=") for word in sys.argv[16].split()) if ms}
+reading = {"began_ms": times["read_began"], "read_ms": times["read_ended"]}
+detail["readings"] = {kind: dict(reading, value=value) for kind, value in detail["acked"].items()}
+# An acknowledged write older than a few seconds was probably on the disk
+# whether it had been flushed or not, so losing it says more.
+detail["seconds_since"] = {kind: round((times["asked_ms"] - times["read_ended"]) / 1000, 1) for kind in detail["acked"]}
+detail["power"] = [dict({name: times[name] for name in ("asked_ms", "off_ms", "first_on_ms", "again_asked_ms",
+                         "again_off_ms", "on_asked_ms", "on_ms") if name in times},
+                        node=sys.argv[17], started="on_ms" in times)]
+detail["homes"] = {kind: sys.argv[17] for kind in ("writer", "redis", "redis_client")}
+detail["settled"] = {"began_ms": times["settle_began"], "ended_ms": times["settled_ms"]} if "settled_ms" in times else None
+detail["verified"] = {"began_ms": times["verify_began"], "ended_ms": times["verify_ended"]}
 environment = [sys.argv[14]] if sys.argv[14] else []
 if int(sys.argv[15]):
     environment.append("lima vsock forwarder spun")
@@ -617,7 +730,8 @@ if environment:
 print(json.dumps(detail))' \
         "$cut_at" "$hold" "$off" "$writer_acked" "$redis_acked" "${api_seconds:-}" "${settled_seconds:-}" \
         "$start_retries" "$(( $(now) - cut_at + hold ))" "${writer_before:-}" "${redis_before:-}" \
-        "${writer_previous:-}" "${redis_previous:-}" "$environment" "${forwarder_retries:-0}")
+        "${writer_previous:-}" "${redis_previous:-}" "$environment" "${forwarder_retries:-0}" \
+        "$times" "${vm[1]}")
     endurance record --evidence "$evidence" --cut "$cut" --detail "$detail" > "$cut_dir/verdict.json" || result=$?
     say "cut $cut: Bun back in ${api_seconds:-never} s, settled in ${settled_seconds:-never} s; $(cat "$cut_dir/verdict.json")"
     return "$result"
@@ -633,6 +747,10 @@ print(json.dumps(detail))' \
 # when the clean stop fails, it forces the VM off and the run can't resume.
 cleanup() {
     local status=$?
+    if [ -n "${three_pid:-}" ]; then
+        kill "$three_pid" 2> /dev/null || true
+        wait "$three_pid" 2> /dev/null || true
+    fi
     [ "${stopping:-}" = keep-off ] && return "$status"
     if [ "${finished:-false}" = true ]; then
         if [ "$keep" = false ] && [ -n "${relish:-}" ]; then
@@ -646,18 +764,19 @@ cleanup() {
     local between=false log=$evidence/logs/abort-stop.log
     [ ! -f "$evidence/run.json" ] || [ "$(run_get cuts_started)" != "$(cuts_done)" ] || between=true
     if [ "$between" = true ] && [ -n "${relish:-}" ]; then
-        with_timeout 300 "$relish" local stop --yes > "$log" 2>&1 || between=false
+        stop_cluster 300 "$log" || between=false
     elif [ "$between" = true ]; then
         between=false
     fi
     if [ "$between" = false ] && [ -n "${limactl:-}" ] && [ -n "${vm[1]:-}" ]; then
-        with_timeout 120 "$limactl" stop --force "${vm[1]}" >> "$log" 2>&1 || true
+        force_off >> "$log" 2>&1
     fi
     if [ -f "$evidence/run.json" ]; then
         [ -n "$(run_get aborted)" ] || run_set aborted "the harness exited early with status $status"
         run_set aborted_between_cuts "$between"
         run_set ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         endurance summary --evidence "$evidence" > /dev/null 2>&1 || true
+        record_history write
     fi
     if [ "$between" = true ]; then
         say "stopped between cuts (status $status) with the cluster stopped cleanly; cluster home: $home;" \
@@ -691,6 +810,8 @@ if [ "$resume" = true ]; then
     duration_seconds=$(run_get duration_seconds)
     work_min=$(run_get work_min); work_max=$(run_get work_max)
     off_min=$(run_get off_min); off_max=$(run_get off_max)
+    nodes=$(run_get nodes)
+    nodes=${nodes:-1}
     discover
     paused_since=$(run_get paused_at)
     if [ -n "$paused_since" ]; then
@@ -698,10 +819,17 @@ if [ "$resume" = true ]; then
         run_set paused_at ''
     fi
     say "resuming in $evidence"
+    stopped_by=$(run_get stopped_by)
+    [ -z "$stopped_by" ] || record_history fault --id "$stopped_by" --step clear
     with_timeout 600 "$relish" local start > "$evidence/logs/resume-start.log" 2>&1 \
         || abort_run "relish local start failed on resume"
+    [ -z "$stopped_by" ] || record_history fault --id "$stopped_by" --step end
+    run_set stopped_by ''
     hold_guest_updates || abort_run "couldn't turn off the guest's automatic updates; see $evidence/logs/guest-updates.log"
     take_baseline
+    [ "$nodes" != 3 ] || python3 "$here/three_nodes.py" prepare --evidence "$evidence" \
+        || abort_run "couldn't make a change on resume"
+    [ -n "$(run_get cutting_since_ms)" ] || run_set cutting_since_ms "$(now_ms)"
 else
     seed=${seed:-$(python3 -c 'import random; print(random.randrange(2**31))')}
     duration_seconds=$(seconds "$duration")
@@ -715,15 +843,18 @@ else
     run_set paused_seconds 0
     run_set cuts_started 0
     run_set port_offset "$port_offset"
+    run_set nodes "$nodes"
     run_set host "$(sw_vers -productName 2> /dev/null || uname -s) $(sw_vers -productVersion 2> /dev/null || uname -r), $(sysctl -n machdep.cpu.brand_string 2> /dev/null || uname -m)"
     install_cluster
     discover
+    run_set node_names "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${vm[@]:1}")"
     run_set hypervisor "lima $("$limactl" --version | awk '{print $NF}') $("$limactl" list --format '{{.VMType}}' "${vm[1]}")"
     run_set relish "$("$relish" --version)"
     run_set bun "$(gsh '/usr/local/bin/bun --version 2>/dev/null || bun --version 2>/dev/null' | tail -n 1)"
     hold_guest_updates || abort_run "couldn't turn off the guest's automatic updates; see $evidence/logs/guest-updates.log"
     say "applying the workloads"
     apply_workloads
+    run_set cutting_since_ms "$(now_ms)"
 fi
 say "evidence: $evidence; seed $seed; $(( duration_seconds / 60 )) minutes of cuts"
 
@@ -741,24 +872,30 @@ print(total)' "$evidence/cuts.jsonl"; }
 while [ "$(elapsed)" -lt "$duration_seconds" ]; do
     if ! reason=$(quiet); then
         say "pausing: $reason; resume with --resume --evidence $evidence"
-        with_timeout 300 "$relish" local stop --yes > "$evidence/logs/pause-stop.log" 2>&1 || true
+        stop_cluster 300 "$evidence/logs/pause-stop.log" || true
         run_set paused_at "$(now)"
+        record_history write
         stopping=keep-off
         exit 75
     fi
     cut=$(( $(cuts_done) + 1 ))
-    if ! one_cut "$cut"; then
-        say "cut $cut violated an invariant; powering the VM off and keeping everything for diagnosis"
-        with_timeout 120 "$limactl" stop --force "${vm[1]}" > /dev/null 2>&1 || true
+    made=true
+    if [ "$nodes" = 3 ]; then three_cut "$cut" || made=false; else one_cut "$cut" || made=false; fi
+    if [ "$made" = false ]; then
+        say "cut $cut violated an invariant; cutting the power and keeping everything for diagnosis"
+        force_off > /dev/null 2>&1
         stopping=keep-off
         run_set ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         endurance summary --evidence "$evidence" || true
+        record_history write
         fail "violation at cut $cut; evidence in $evidence, cluster in $home (powered off)"
     fi
+    record_history write
 done
 run_set ended "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 finished=true
 result=0
 endurance summary --evidence "$evidence" || result=$?
+record_history write
 say "summary: $evidence/summary.json"
 exit "$result"

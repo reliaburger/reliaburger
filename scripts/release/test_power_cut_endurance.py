@@ -798,7 +798,8 @@ class HarnessShell(unittest.TestCase):
     FUNCTIONS = ("with_timeout", "now", "endurance", "run_get", "run_set", "rel", "exec_read", "read_resumes", "starts_in",
                  "acked_now", "read_acked", "acked_problems", "abort_run", "take_baseline", "power_back", "await_start",
                  "verify", "one_cut", "cuts_done", "cleanup", "hold_guest_updates", "start_vm", "cap_log",
-                 "cap_power_logs")
+                 "cap_power_logs", "now_ms", "force_off", "record_history", "stop_cluster", "hold_node_updates",
+                 "three_cut")
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -871,7 +872,7 @@ class HarnessShell(unittest.TestCase):
             set -uo pipefail
             export FAKE={self.path}
             here={HERE / "power_cut"}; evidence={self.evidence}; power_log_dir={self.evidence}/logs
-            limactl={self.path}/limactl; relish={self.path}/relish; vm=(none node-a); down=(0 1)
+            limactl={self.path}/limactl; relish={self.path}/relish; vm=(none node-a); down=(0 1); nodes=1
             api_bound=120; start_wait=60; start_timeout=300; log_cap=52428800; want='soak-writer=1,soak-redis=1,soak-redis-client=1'
             fail() {{ printf 'power-cut: %s\\n' "$*" >&2; exit 1; }}
             say() {{ printf '%s\\n' "$*"; }}
@@ -1165,9 +1166,31 @@ class HarnessShell(unittest.TestCase):
         self.assertEqual(line["previous_acked"], {"writer": 120, "redis": 90})
         self.assertEqual(line["invariants"]["I1"]["resume"]["between_cuts"], [150])
         self.assertEqual(line["violations"], [])
+        # When each thing happened, for the torture history.
+        power = line["power"][0]
+        self.assertEqual(power["node"], "node-a")
+        self.assertLessEqual(power["asked_ms"], power["off_ms"])
+        self.assertLessEqual(line["readings"]["writer"]["read_ms"], power["asked_ms"])
+        self.assertGreaterEqual(line["seconds_since"]["writer"], 0)
         calls = self.calls_made()
         self.assertLess(max(i for i, call in enumerate(calls) if "cat /data/resumes" in call
                             and i < calls.index("power_off 1")), calls.index("power_off 1"))
+
+    def test_a_three_node_cut_that_ends_without_a_line_aborts_the_run(self):
+        # A crash of three_nodes.py ends with 1 too, as a violation does.
+        for status, recorded, said in ((1, False, "no line in cuts.jsonl"), (3, False, "wasn't made"),
+                                       (1, True, "returned 1"), (0, True, "returned 0")):
+            (self.evidence / "cuts.jsonl").unlink(missing_ok=True)
+            line = f"echo '{{}}' >> {self.evidence}/cuts.jsonl;" if recorded else ""
+            result = self.run_shell(f"""
+                python3() {{
+                    case $1 in */three_nodes.py) {line} return {status} ;; *) command python3 "$@" ;; esac
+                }}
+                three_cut 1
+                echo "returned $?"
+                """, run={})
+            self.assertIn(said, result.stdout + result.stderr)
+            self.assertEqual("returned" in result.stdout, recorded, result.stderr)
 
     def test_the_guest_stops_updating_itself(self):
         # Cutting power mid-dpkg can damage the guest, and needrestart

@@ -152,7 +152,9 @@ decisions live in `scripts/release/power_cut/endurance.py`, tested by
 functions (powering back on, the start bookkeeping, stopping early) against a
 fake `limactl` and `relish`. It shares `power_off` and `settle` with the soak
 through `scripts/release/sustained/power.sh`, but powers back on with
-`limactl start` alone.
+`limactl start` alone. With `--nodes 3`, which hasn't run yet,
+`power_cut/three_nodes.py` makes the cuts and adds I3 and I5
+([three nodes](../testing.md#three-nodes)).
 
 `.github/workflows/v02-loops.yml` is the other long-running lane. It runs only when
 someone pushes the `v02-loops` branch or dispatches it by hand, and loops the upgrade,

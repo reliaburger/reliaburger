@@ -1,0 +1,12 @@
+
+# Added to workloads.toml for three nodes (qualify-power-cut-endurance.sh --nodes 3).
+# Placement isn't volume-aware, so each app with a volume is pinned by a label
+# that three_nodes.py adds to node.toml, as the soak does: an app that moved
+# while its node was off would start on an empty volume and look like data loss.
+# Each start also goes to another node than the other's, so that a cut of one
+# node hits one of them.
+[app.soak-writer.placement]
+required = ["soak-volume=writer"]
+
+[app.soak-redis.placement]
+required = ["soak-volume=redis"]

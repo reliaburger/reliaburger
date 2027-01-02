@@ -68,9 +68,23 @@ settle that part.
   `steps_back` and `missing`; the kills, power cuts and upgrades around them.
   Before some power cuts there's an extra round of readings.
 - **Not recorded:** the last number printed before most power cuts, only a
-  lower one; and disks that die. The long run of power cuts keeps its own
-  files. Will be recorded by
-  [#2067](https://github.com/reliaburger/reliaburger/issues/2067).
+  lower one; and disks that die.
+- **By `qualify-power-cut-endurance.sh`**
+  ([#2067](https://github.com/reliaburger/reliaburger/issues/2067)), in a
+  history of its own, hundreds of cuts to a run: every `power_off` with its
+  start and end, `acknowledged` shortly before it, and each `ledger` after it.
+  With `--nodes 3` it cuts all machines at once, or one, or brings them back
+  minutes apart, some of them with a full or slow disk; half the cuts come
+  within seconds of an accepted change. `steps_back` and `desired_app` are
+  only in those. **It hasn't run with the history yet, and `--nodes 3` hasn't
+  run at all.**
+- **What a killed virtual machine can't show:** it loses what the machine
+  hadn't written to its disk yet, which is only the last few seconds of
+  writes. Each line of the run's `cuts.jsonl` says how long before the cut the
+  last known writes were (`seconds_since`). What the machine had handed to its
+  disk without a flush may be kept. That isn't measured yet
+  (`calibrate.sh --raw`), and if it is kept, a write our software forgot to
+  flush can pass. Five machines, and cuts at chosen moments, are missing too.
 
 ### Promise 4: never two writers, and no more lost than `max_loss`
 
@@ -128,6 +142,12 @@ settle that part.
   ([#3415](https://github.com/reliaburger/reliaburger/issues/3415)). **No such
   run has happened yet.** A `fault_end` there is when the command that removed
   the filter had answered, so it's late by that command's time.
+- **By `qualify-power-cut-endurance.sh --nodes 3`**
+  ([#2067](https://github.com/reliaburger/reliaburger/issues/2067)): after every
+  cut, when every app was ready again, to about five seconds, with `members`
+  and each machine's `node_process` and `clock`. When the council had a leader
+  again is in `cuts.jsonl` (`quorum_seconds`), not in the history. **It hasn't
+  run yet.**
 
 ### Promise 8: a one-off job never silently runs twice
 

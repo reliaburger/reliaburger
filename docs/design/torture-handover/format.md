@@ -102,8 +102,8 @@ effects of a call whose answer is `unknown` can come even later.
 |---|---|---|
 | `format` | integer | The version of this format: `1` |
 | `run` | string | A name for this run |
-| `harness` | string | The test that ran, such as `v02-soak`. A `clean-restore` is one cluster that's destroyed and restored: it has no tier, no schedule and no seed. A `failover-recovery` is one cluster with one app that has a standby, whose machine is lost or broken over and over, mostly one fault at a time |
-| `tier` | string | How long a test it was: `fast` (about an hour), `final` (hours), `day`, or `custom` |
+| `harness` | string | The test that ran, such as `v02-soak`. A `clean-restore` is one cluster that's destroyed and restored: it has no tier, no schedule and no seed. A `failover-recovery` is one cluster with one app that has a standby, whose machine is lost or broken over and over, mostly one fault at a time. A `power-cut-endurance` is one cluster, of one machine or three, whose power is cut over and over, with time to recover after each cut |
+| `tier` | string | How long a test it was: `quick` or `fast` (about an hour), `final` (hours), `day`, or `custom` |
 | `schedule` | string | How densely faults were packed |
 | `seed` | integer or string | What the random choices of faults came from |
 | `nodes` | list of strings | The names of the cluster's machines, as used in every other line. In a `clean-restore` the machines that replace lost ones are in the list too |

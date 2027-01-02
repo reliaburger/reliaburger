@@ -1705,7 +1705,8 @@ script creates its own VM and disk, named `pc-cal-*`, never touches
 [`qualify-power-cut-endurance.sh`](../scripts/release/qualify-power-cut-endurance.sh)
 is the start of the long run the
 [power-cut endurance plan](plans/2026-11-18-plan-power-cut-endurance.md)
-describes (step 1 of it). It installs a published release with the website's
+describes (step 1 of it, and [with three nodes](#three-nodes) part of
+step 2). It installs a published release with the website's
 `curl | sh` into a private home under `/tmp`, builds a one-node quickstart
 cluster (2 vCPU, 2 GiB), runs the soak's volume writer and Redis on it, and
 then, until the time is up, works for a random 2–10 minutes, cuts the power
@@ -1792,6 +1793,45 @@ powers the cluster off cleanly and exits 75; `--resume --evidence DIR`
 carries on. [`test_power_cut_endurance.py`](../scripts/release/test_power_cut_endurance.py)
 (in `make test-ci-scripts`) covers its decisions. It runs outside the release
 gate, and the cuts it makes are fault model 1 (above).
+
+After every cut, and when it stops, the run also writes `history.jsonl`: all it
+did and saw in the [torture history's format](design/torture-history.md), put
+together by [`power_cut/history.py`](../scripts/release/power_cut/history.py)
+from the evidence. Each line of `cuts.jsonl` has the time of every step in
+milliseconds, and `seconds_since`: how long before the cut the harness read
+the last `ACK` and `INCR`. A cut soon after a write says more than a late one,
+because a killed VM only loses what the guest hadn't written back yet.
+
+#### Three nodes
+
+`--nodes 3` does the same to a three-node cluster. **It hasn't run yet.** The
+seed picks one of three kinds for each cut:
+
+| Kind | How often | What happens |
+|---|---|---|
+| `site` | 3 in 10 | All three nodes lose power at once and get it back at once |
+| `staggered` | 3 in 10 | All three lose it at once, and get it back one after another, 30 to 180 s apart |
+| `node` | 4 in 10 | One node loses it. The other two must go on by themselves |
+
+Before each cut one change to an app is asked for through a random node, and
+acknowledged. In half of the cuts that's straight before the power goes, and in
+the others before the work. In one cut in eight, the disk of a node that's cut
+is filled to its last 64 MiB first, and stays full over the cut; in one in
+eight, Bun's own writes are slowed down. Then these checks come on top:
+
+| # | Invariant | Pass means |
+|---|---|---|
+| I1, I2 | Writes and counter | As with one node, but an app whose node kept its power doesn't have to start again. A Redis client that lived through the cut never saw the counter go back |
+| I3 | Acknowledged change | Every node says the app has the version the last `ok` was for. A change with no clear answer is never held against the cluster, and its app's name isn't used again |
+| I4 | Nodes that weren't cut | Bun didn't start again or exit there |
+| I5 | Council | One leader, three voters, and no node's term or applied index below what it was before the cut |
+| I6 | Recovery in time | Also: a leader within 120 s of two nodes being there. The other two bounds count from each node's power-on, and from the last one's |
+
+[`power_cut/three_nodes.py`](../scripts/release/power_cut/three_nodes.py)
+makes these cuts, and
+[`test_power_cut_three_nodes.py`](../scripts/release/test_power_cut_three_nodes.py)
+tests it against a stand-in for the cluster. It doesn't do five nodes, cuts at
+chosen moments, or the plan's I8 to I13.
 
 ## Hollow nodes
 

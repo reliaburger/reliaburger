@@ -28,8 +28,8 @@ rule it applies is here and tested (scripts/release/test_power_cut_endurance.py)
 Every invariant check prints a JSON object with a `pass` field: true, false,
 or null when it couldn't judge (an unreachable writer), which `record` lists
 as undecided rather than as a violation. The numbering
-(I1, I2, I4, I6, I7) is the plan's,
-docs/plans/2026-11-18-plan-power-cut-endurance.md.
+(I1 to I7) is the plan's, docs/plans/2026-11-18-plan-power-cut-endurance.md.
+I3 and I5 need three nodes, and three_nodes.py works those out.
 """
 import argparse
 import json
@@ -44,6 +44,8 @@ SCHEMA = "reliaburger.power-cut-endurance/1"
 # settled (every desired app running) within 300 s (D-3, provisional).
 API_BOUND_SECONDS = 120
 SETTLE_BOUND_SECONDS = 300
+# With three nodes: a leader within 120 s of two of them being there.
+QUORUM_BOUND_SECONDS = 120
 
 # The cluster's host ports, at --port-offset 0. They sit in 31000-32767:
 # above TEST_PORTS (27000..30000, tests/support/bun_process.rs), whose crash
@@ -166,7 +168,7 @@ def parse_resumes(text):
     return values, None
 
 
-def resume_check(text, acked_value, previous_starts, before_cut=None, previous_acked=None):
+def resume_check(text, acked_value, previous_starts, before_cut=None, previous_acked=None, must_start=True):
     """Where the writer (or the Redis client) resumed at each start since the previous check.
 
     TEXT is one number per start, oldest first: the last whole line the
@@ -183,7 +185,9 @@ def resume_check(text, acked_value, previous_starts, before_cut=None, previous_a
     and the check proves nothing, and every one must be at or past
     ACKED_VALUE. A start during the settle that resumed higher doesn't make
     up for the cut's own start losing writes. Without BEFORE_CUT every start
-    since the previous check is held to ACKED_VALUE.
+    since the previous check is held to ACKED_VALUE. MUST_START is false
+    when the workload's own node kept its power, in a cut of other nodes: then
+    it may have gone on without a new start, and any start is still held.
 
     The file and counter checks alone can't see a loss: by the time the
     cluster settles, the writer has appended hundreds of lines past the lost
@@ -207,7 +211,7 @@ def resume_check(text, acked_value, previous_starts, before_cut=None, previous_a
             return {**result, "pass": False,
                     "reason": f"start {number}, before the cut, resumed at {value}, "
                               f"below the previous cut's acknowledged {previous_acked}"}
-    if previous_starts is not None and len(values) <= split:
+    if must_start and previous_starts is not None and len(values) <= split:
         since = "the last check" if split == first_new else "the cut"
         return {**result, "pass": False,
                 "reason": f"no new start since {since} ({len(values)} starts, {split} before)"}
@@ -247,8 +251,10 @@ JOURNAL_START = re.compile(r"Started reliaburger\.service|Started .*[Rr]eliaburg
 JOURNAL_EXIT = re.compile(r"reliaburger\.service: (Main process exited|Failed with result|Scheduled restart)")
 
 
-def journal_check(text):
-    """I4: Bun started once since boot, never exited, and logged no panic or store error."""
+def journal_check(text, starts_wanted=1):
+    """I4: Bun started once since boot, never exited, and logged no panic or store error.
+
+    With STARTS_WANTED 0, TEXT is the journal since the cut of a node that kept its power."""
     starts = len(JOURNAL_START.findall(text))
     exits = len(JOURNAL_EXIT.findall(text))
     problems = {}
@@ -257,10 +263,12 @@ def journal_check(text):
         if lines:
             problems[name] = lines[:5]
     result = {"starts": starts, "exits": exits, "problems": problems}
-    if starts != 1:
-        return {**result, "pass": False, "reason": f"Bun started {starts} times since boot, not once"}
+    since = "boot" if starts_wanted else "the cut"
+    if starts != starts_wanted:
+        return {**result, "pass": False, "reason": f"Bun started {starts} times since {since}, not "
+                                                   + ("once" if starts_wanted else "at all")}
     if exits:
-        return {**result, "pass": False, "reason": f"Bun exited {exits} times since boot"}
+        return {**result, "pass": False, "reason": f"Bun exited {exits} times since {since}"}
     if problems:
         return {**result, "pass": False, "reason": "problem lines in Bun's journal: " + ", ".join(problems)}
     return {**result, "pass": True}
@@ -293,7 +301,10 @@ def instances_check(instances, want):
 
 
 def timing_check(recovery):
-    """I6: Bun answered and the cluster settled within the provisional bounds (D-3)."""
+    """I6: Bun answered and the cluster settled within the provisional bounds (D-3).
+
+    A three-node cut also says how long the council took to have a leader
+    once most of it was there (`quorum_seconds`, null when it never had one)."""
     api, settled = recovery.get("api_seconds"), recovery.get("settled_seconds")
     result = {"api_seconds": api, "settled_seconds": settled,
               "api_bound": API_BOUND_SECONDS, "settle_bound": SETTLE_BOUND_SECONDS}
@@ -302,6 +313,12 @@ def timing_check(recovery):
     if settled is None or settled > SETTLE_BOUND_SECONDS:
         return {**result, "pass": False,
                 "reason": f"the cluster settled after {settled} s (bound {SETTLE_BOUND_SECONDS} s)"}
+    if "quorum_seconds" in recovery:
+        quorum = recovery["quorum_seconds"]
+        result.update({"quorum_seconds": quorum, "quorum_bound": QUORUM_BOUND_SECONDS})
+        if quorum is None or quorum > QUORUM_BOUND_SECONDS:
+            return {**result, "pass": False,
+                    "reason": f"the council had a leader after {quorum} s (bound {QUORUM_BOUND_SECONDS} s)"}
     return {**result, "pass": True}
 
 
@@ -467,6 +484,7 @@ def rejudge_resume(lines, index, name, kind, evidence):
     cut_directory = os.path.join(evidence, "cuts", f"{line.get('cut', 0):05d}")
     record = os.path.join(cut_directory, f"resumes-{kind}.txt")
     values, bad = parse_resumes(read_text(record) if os.path.exists(record) else "")
+    must_start = line.get("must_start", {}).get(kind, True)
     if values is None:
         return resume_check(bad, acked_value, previous_starts), False, None
     before_cut = line.get("starts_before_cut", {}).get(kind)
@@ -475,7 +493,7 @@ def rejudge_resume(lines, index, name, kind, evidence):
         previous_acked = lines[index - 1].get("acked", {}).get(kind)
     late_from = None
     split = before_cut if before_cut is not None else previous_starts or 0
-    if previous_starts is not None and len(values) <= max(split, previous_starts):
+    if must_start and previous_starts is not None and len(values) <= max(split, previous_starts):
         # Verify read the record before the start reached it: a later cut's
         # record, which starts with this one, holds it.
         for later in lines[index + 1:]:
@@ -488,11 +506,11 @@ def rejudge_resume(lines, index, name, kind, evidence):
         else:
             return {"acked": acked_value, "pass": None,
                     "reason": "no start recorded after the cut, and no later record to find it in"}, False, None
-    inferred = before_cut is None
+    inferred = before_cut is None and must_start
     if inferred:
         before_cut = infer_before_cut(values, previous_starts, acked_value)
     text = "".join(f"{value}\n" for value in values)
-    return resume_check(text, acked_value, previous_starts, before_cut, previous_acked), inferred, late_from
+    return resume_check(text, acked_value, previous_starts, before_cut, previous_acked, must_start), inferred, late_from
 
 
 def rejudge(evidence):
@@ -527,6 +545,9 @@ def rejudge(evidence):
                 invariants[name] = {**value, "resume": resume, "pass": None, "reason": resume["reason"]}
             else:
                 invariants[name] = with_resume(value, resume)
+            if "regressions" in stored.get(name, {}) and not stored[name].get("pass") and invariants[name].get("pass"):
+                # What a client that lived through the cut saw is in no record a later cut can add to.
+                invariants[name] = stored[name]
         detail = {key: value for key, value in line.items() if key not in ("cut", "invariants", "violations")}
         judged = judge(line.get("cut"), detail, {name: result for name, result in invariants.items()
                                                   if result.get("pass") is not None})
@@ -712,15 +733,16 @@ def main(argv):
         cut_directory = os.path.join(arguments.evidence, "cuts", f"{arguments.cut:05d}")
         # Nothing here may stop the line reaching cuts.jsonl: an input that
         # can't be read is a failing check, not a crash.
-        invariants = {name: read_json(os.path.join(cut_directory, f"{name}.json"),
-                                      {"pass": False, "reason": "not checked"})
-                      for name in ("I1", "I2", "I4", "I7")}
         try:
             detail = json.loads(arguments.detail)
             if not isinstance(detail, dict):
                 raise ValueError(f"not an object: {detail!r}")
         except ValueError as error:
             detail = {"detail_error": f"unreadable --detail: {error}"}
+        names = ("I1", "I2", "I4", "I7") + (("I3", "I5") if detail.get("topology") == "3" else ())
+        invariants = {name: read_json(os.path.join(cut_directory, f"{name}.json"),
+                                      {"pass": False, "reason": "not checked"})
+                      for name in names}
         line = judge(arguments.cut, detail, invariants)
         with open(os.path.join(arguments.evidence, "cuts.jsonl"), "a") as file:
             file.write(json.dumps(line) + "\n")

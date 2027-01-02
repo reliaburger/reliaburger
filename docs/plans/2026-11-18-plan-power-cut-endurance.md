@@ -239,6 +239,13 @@ run; 4–7 make it strong.
 | **7b. Appliance lane** | On the 0.3.x train: cuts during `systemd-sysupdate`, bless and counted boots. It needs KVM, and there's no Linux box (D-1): it runs on the Wyse tier's real hardware, a GitHub-hosted runner with `/dev/kvm` (6 h job cap), or waits | Fake-QEMU tests | An appliance run with a record, on whichever host it gets |
 | **8. Docs and publication** | Manual chapter, agent guide section, testing.md, `features.toml`, website, book | `doc_snippets.rs`; `test_features_page.py` | The first week-long record on a published release is linked from the website and `relish agent guide` |
 
+**Step 2, as written for the 1.0 torture report (2 January 2027; not run
+yet).** `--nodes 3` has site, staggered and single-node cuts, full and slow
+disks, I3, I5 and the quorum part of I6. In place of a driver with a ledger of
+changes, one acknowledged change goes before each cut. Five nodes, several
+clusters side by side, I8 to I13, the checker's own token and the charts are
+still to do.
+
 Each bug the run finds gets its own issue, a failing test at the lowest level
 that reproduces it, and a fix, as `tests/power_cut.rs` did for the exporter.
 

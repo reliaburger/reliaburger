@@ -13,7 +13,11 @@
 # looks whole again. So each start records its resume point durably before
 # doing anything else: the writer appends the last whole line it found to
 # /data/resumes, the client pushes the counter it found onto soak:starts.
-# These two commands differ from the soak's only in that.
+#
+# With three nodes (workloads-three.toml) the client can live through a cut of
+# Redis's node and not start again. So, as in the soak, it also pushes
+# `LAST NOW` onto soak:regressions whenever an INCR answers no more than the
+# one before; any entry there is a loss.
 
 # Appends 1, 2, 3, ... to /data/seq about ten times a second, syncs, then logs
 # `ACK n`. On start it drops a torn last line (a power cut mid-append) and
@@ -55,7 +59,8 @@ path = "/data"
 size = "256Mi"
 
 # On start, push the counter it finds onto soak:starts; then INCR once a
-# second, logging `INCR n`. The counter must never go backwards.
+# second, logging `INCR n`. The counter must never go backwards; when it does,
+# push both numbers onto soak:regressions.
 [app.soak-redis-client]
 image = "public.ecr.aws/docker/library/redis@sha256:234c902a2db49461a129e2d4aeff85b28cf20187ed274a67f6e50995fa713c7b"
 command = ["/bin/sh", "-c", '''
@@ -69,11 +74,23 @@ until start=$(redis-cli -h soak-redis -p 6379 GET soak:counter 2>&1) \
   sleep 1
 done
 echo "START ${start:-0}"
+last=${start:-0}
 while true; do
   v=$(redis-cli -h soak-redis -p 6379 INCR soak:counter 2>&1)
   case $v in
     ''|*[!0-9]*) echo "ERR $v" ;;
-    *) echo "INCR $v" ;;
+    *)
+      echo "INCR $v"
+      if [ "$v" -le "$last" ]; then
+        echo "BACK $last $v"
+        until pushed=$(redis-cli -h soak-redis -p 6379 RPUSH soak:regressions "$last $v" 2>&1) \
+          && case $pushed in ''|*[!0-9]*) false ;; *) true ;; esac; do
+          echo "ERR regression $pushed"
+          sleep 1
+        done
+      fi
+      last=$v
+      ;;
   esac
   sleep 1
 done

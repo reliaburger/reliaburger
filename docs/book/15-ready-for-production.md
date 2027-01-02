@@ -13838,6 +13838,20 @@ and the first one still lost writes. The unit tests are the exact scenarios:
 a file that's whole to 500 and a resume point of 90 against an `ACK` of 100
 must fail, and so must resume points 90 then 400.
 
+Three nodes need a second look at that rule. When only one of them loses
+power, the writer may sit on another and never stop. "There's a new start
+since the cut" would then fail a cluster that did everything right, so the
+check first asks where the app ran. The Redis client has the opposite
+trouble: Redis's node goes down, the client lives on, and no start of its own
+records what it found when Redis came back. It compares each answer with the
+one before, and writes down any that didn't go up.
+
+What can such a cut show at all? A killed VM forgets only what Linux hadn't
+written back yet, which is the last few seconds. If the last change to the
+cluster was ten minutes earlier, a store that never calls `fsync` passes. So
+half of the three-node cuts come within seconds of an acknowledged change, and
+every cut notes how long ago its last writes were.
+
 The same review found two more ways for the run to pass without checking
 anything. If the log read before a cut failed or held no `ACK`, the harness
 took the last `ACK` as 0, which every resume point beats; now it refuses to
