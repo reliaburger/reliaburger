@@ -655,6 +655,12 @@ async fn hollow_fleet_measurement() {
     if let Ok(path) = std::env::var("RELIABURGER_HOLLOW_REPORT") {
         std::fs::write(&path, &json).unwrap();
     }
+    // The report is written first, so a failed run can still be read.
+    assert!(
+        report.apply_ms.is_some(),
+        "the run stopped before its first apply: {:?}",
+        report.stopped
+    );
 }
 
 /// The council half of a fleet run, in a process of its own. `run_fleet`
@@ -934,7 +940,8 @@ fn run_api_client(apis: &str, configs: &[String]) -> Result<Vec<Option<f64>>, St
         std::fs::write(directory.path().join(format!("{index:04}.toml")), config)
             .map_err(|error| error.to_string())?;
     }
-    let output = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
         .args([
             "--exact",
             "hollow_api_client",
@@ -944,7 +951,17 @@ fn run_api_client(apis: &str, configs: &[String]) -> Result<Vec<Option<f64>>, St
         ])
         .env(CLIENT_APIS_ENV, apis)
         .env(CLIENT_CONFIGS_ENV, directory.path())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // A thousand nodes hold more than 10,240 descriptors, and macOS's
+    // posix_spawn refuses to hand a child one numbered that high (EBADF).
+    // With a `pre_exec` hook std forks and execs instead.
+    // SAFETY: the hook runs in the child between fork and exec and does
+    // nothing, so it touches no lock or memory the fork may have caught
+    // half-changed.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || Ok(()));
+    }
+    let output = command
         .output()
         .map_err(|error| format!("the API client didn't start: {error}"))?;
     let timings = parse_applies(&String::from_utf8_lossy(&output.stdout));

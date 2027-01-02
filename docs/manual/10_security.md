@@ -308,6 +308,13 @@ you asked and on the leader, and on the others within about five seconds. If
 the node you asked is more than two seconds behind the leader, the message says
 so, and that node may accept the token until it catches up.
 
+**One case breaks that promise.** In a cluster with more nodes than council
+seats (eight or more by default), a council member that was down for 30 seconds
+or more can come back without its seat. It then keeps accepting tokens, and
+trusting nodes, that were revoked after it lost the seat
+([#3498](https://github.com/reliaburger/reliaburger/issues/3498)).
+[How to recognise and repair it](12_operations.md#a-node-that-lost-its-seat-while-it-was-down).
+
 A stream that is already open ends too. A followed log (`relish logs -f`), the
 event stream (`/v1/events?follow=true`), their WebSocket versions, the
 dashboard's live panes and the progress of `relish apply`, `relish rollback` or
@@ -1781,6 +1788,13 @@ trust state refuses the deploy rather than guess:
 require_signatures = true
 keys = []                 # extra trusted ECDSA P-256 public keys, base64
 ```
+
+**A node without a council seat doesn't keep to this yet**, and nor does one that
+is behind: it can run an unsigned image from the cluster's registry. Until it's
+fixed, set `upstream_default.allow = false` on every node, with rules that don't
+match your own images. Every outside image then needs a rule too, and nodes
+without a seat refuse your own images
+([#3499](https://github.com/reliaburger/reliaburger/issues/3499)).
 
 Images that `relish build` pushes are signed by the cluster's build signer,
 which the policy trusts without a key. Signatures on images from external

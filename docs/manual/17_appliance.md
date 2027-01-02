@@ -228,6 +228,12 @@ machine reinstalls once per run, so a machine whose firmware tries the
 network first boots its new install afterwards rather than installing
 again. The log says so: `exit (reinstalled already in this run)`.
 
+**Don't reinstall a machine that has a council seat in a cluster you want to
+keep.** It would come back under its old name with an empty disk, and the
+cluster could lose a change it had accepted. Leave it switched off until its
+seat is gone: [When a node is gone for
+good](02_cluster-basics.md#when-a-node-is-gone-for-good) says how to check.
+
 A `--reinstall` run also writes down, in `netboot-installed.json`, when it
 installed each machine. If you start `--reinstall` again within 24 hours,
 say because the first run stopped, the machines it installed get exit
