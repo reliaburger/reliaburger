@@ -53,8 +53,13 @@ people run commands without a token, and #3527 can damage data.
 (`src/sesame/auth.rs:766`) takes an empty token list to mean "new cluster". The
 new rule, only for an empty list on a node with a council and a service token:
 
-- Let the request through only if the node holds the council's security state
-  (its own copy or the leader's view) and that state has no tokens.
+- Let the request through only if the node knows that the cluster has no tokens:
+  its own copy has none and has applied the entry that made this node a voter, or
+  the leader's view has none.
+- **Corrected later on 2 January.** This first said "holds the council's security
+  state". That would have locked people out: a cluster with a master key and no
+  `bootstrap_path` has no such state until its first token, and nobody could have
+  made that token.
 - Otherwise answer 503 and say that the node doesn't have the tokens yet.
 
 The registry already refuses in that case (`src/pickle/registry_auth.rs:84`). A
