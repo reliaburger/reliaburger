@@ -1,7 +1,14 @@
 # Sizing: nodes without a council seat, and two writers on one volume
 
-For reviewr, to name an owner by 10 January. Both pieces have to be in the
-release candidate on 29 January.
+Both pieces have to be in the release candidate on 29 January.
+
+**Decided on 2 January 2027 (reviewr):** studio-extra takes #3490 with #3507 in
+one pull request, then #3527, and later #3499 and #3487. Studio takes #3517 after
+step 2 of the Raft id plan. The list of what to leave out of #3487 is left out
+from the start, each with a draft issue, and following a log through such a node
+says that it can't show it. `bun cleanup --orphans` refuses and lists, if the
+maintainer agrees. If #3527's check doesn't work on a VM, the work on it stops
+there and reviewr hears about it.
 
 Written by an AI agent (Claude) on 2 January 2027 by reading the code at
 0642854bf (0.4.3, frozen) and the unmerged 1.0 branches. Nothing was built or
@@ -55,6 +62,39 @@ verifier once, at start (`src/bin/bun.rs:4099`). The fix:
   nodes send each other and needs a `protocol` bump**.
 - The verifier always exists, empty until the first refresh.
 - `/v1/identity/jwks` reads the same keys.
+
+The field, sent to laptop on 2 January:
+
+```rust
+pub struct SecurityView {
+    // the fields it has today, and:
+    /// What checks a workload's token. Absent when the cluster signs none.
+    pub workload_keys: Option<WorkloadKeys>,
+}
+
+/// The public half of the cluster's signing config. No private key, wrapped or
+/// not.
+#[serde(deny_unknown_fields)]
+pub struct WorkloadKeys {
+    /// The issuer that a token has to name.
+    pub issuer: String,
+    /// The key that signs new tokens.
+    pub active: WorkloadKey,
+    /// Replaced keys that still verify until their `not_after`.
+    pub retiring: Vec<RetiringOidcKey>,
+}
+
+#[serde(deny_unknown_fields)]
+pub struct WorkloadKey {
+    /// The `kid` its tokens declare.
+    pub key_id: String,
+    /// Ed25519 public key bytes.
+    pub public_key_der: Vec<u8>,
+}
+```
+
+`RetiringOidcKey` exists and is part of the stored state too. `SecurityView` is
+only kept in memory, so the state format doesn't change.
 
 It could be done without a new field, by sending the existing signing config
 with an empty private key. I advise against it: a key that looks present and
