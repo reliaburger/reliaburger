@@ -37,10 +37,18 @@ const MAX_DELAY: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CheckError {
     /// More than one `[check.*]` table.
-    #[error("one manifest holds one check, and this one has {}", names.join(", "))]
+    #[error("one manifest holds one check, and this one has {}; split it into one manifest per check", names.join(", "))]
     TooMany {
         /// The checks, by name.
         names: Vec<String>,
+    },
+    /// The name ends up in council state and in every message.
+    #[error(
+        "[check.{check:?}] needs a shorter or simpler name: lowercase letters, digits and dashes, at most 63"
+    )]
+    BadName {
+        /// The name as written.
+        check: String,
     },
     /// Nothing for the check to judge.
     #[error("[check.{check}] needs an app to check: the manifest has no [app.*] table")]
@@ -151,6 +159,17 @@ pub enum CheckError {
         "[check.{check}] has a restarts bound and kills an instance of {app}, which is a restart; drop the bound, or kill an instance of another app"
     )]
     KillAndRestarts {
+        /// The check.
+        check: String,
+        /// The app both are about.
+        app: String,
+    },
+    /// A paused instance is restarted once its health check has failed for
+    /// long enough.
+    #[error(
+        "[check.{check}] has a restarts bound and pauses an instance of {app}, which its failing health check restarts; drop the bound, or pause an instance of another app"
+    )]
+    PauseAndRestarts {
         /// The check.
         check: String,
         /// The app both are about.
@@ -471,6 +490,9 @@ impl CheckSpec {
     ) -> Result<ResolvedCheck, CheckError> {
         let check = || name.to_string();
         let namespace = self.namespace.as_deref().unwrap_or("default");
+        if !crate::config::valid_workload_label(name) {
+            return Err(CheckError::BadName { check: check() });
+        }
         if changed.is_empty() {
             return Err(CheckError::NoApps { check: check() });
         }
@@ -584,6 +606,20 @@ impl CheckSpec {
                         return Err(CheckError::PauseWithoutHealth {
                             check: check(),
                             app: fault.on.clone(),
+                        });
+                    }
+                    // `restart = false` leaves it running however long it fails.
+                    FaultKind::Pause
+                        if fault.on == self.app
+                            && self.restarts.is_some()
+                            && target
+                                .health
+                                .as_ref()
+                                .is_some_and(|health| health.restart != Some(false)) =>
+                    {
+                        return Err(CheckError::PauseAndRestarts {
+                            check: check(),
+                            app: self.app.clone(),
                         });
                     }
                     FaultKind::Pause => FaultAction::Pause,
@@ -821,6 +857,33 @@ mod tests {
             with_fault("restarts = 0", "type = \"drop\"\non = \"db\"\nfor = \"2m\"").unwrap_err();
         assert!(error.contains("drop"), "{error}");
         assert!(error.contains("delay, kill and pause"), "{error}");
+    }
+
+    #[test]
+    fn a_pause_cannot_be_held_to_a_restarts_bound_while_health_restarts_the_app() {
+        let pause = |bound: &str, health: &str| {
+            resolve_text(&format!(
+                "{WEB}\n[app.web.health]\npath = \"/\"\n{health}\n[check.a]\nnamespace = \"shop\"\napp = \"web\"\n{bound}\nfor = \"5m\"\n[check.a.fault]\ntype = \"pause\"\non = \"web\"\nfor = \"2m\""
+            ))
+        };
+        let error = pause("restarts = 0", "").unwrap_err();
+        assert!(error.contains("health check restarts"), "{error}");
+        assert!(pause("restarts = 0", "restart = false").is_ok());
+        assert!(pause("error_rate = \"1%\"", "").is_ok());
+    }
+
+    #[test]
+    fn a_check_has_a_name_that_fits_everywhere() {
+        let named = |name: &str| {
+            resolve_text(&format!(
+                "{WEB}\n[check.{name}]\nnamespace = \"shop\"\napp = \"web\"\nrestarts = 0\nfor = \"5m\""
+            ))
+        };
+        assert!(named(&"a".repeat(63)).is_ok());
+        for bad in [&"a".repeat(64), "Web", "\"a b\""] {
+            let error = named(bad).unwrap_err();
+            assert!(error.contains("at most 63"), "{error}");
+        }
     }
 
     #[test]

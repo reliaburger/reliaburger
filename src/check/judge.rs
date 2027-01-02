@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::bounded::{Capped, ShortText};
+use crate::meat::{AppId, NodeId};
 use crate::wrapper::app_metrics::LATENCY_BUCKETS_MS;
 
 /// Fewest requests in a window that can settle an error rate.
@@ -52,7 +54,7 @@ pub struct RequestCounts {
     /// Requests whose client left before the app answered.
     pub abandoned: u64,
     /// Requests the ingress redirected or rate-limited. Not in `answered`.
-    pub left_out: u64,
+    pub intercepted: u64,
     /// Timed answers per bucket, not cumulative; the last is over the
     /// highest bound.
     pub latency: [u64; LATENCY_BUCKETS_MS.len() + 1],
@@ -118,17 +120,17 @@ pub enum Latency {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Disturbance {
     /// Its spec was changed again.
-    SpecChanged { app: String },
+    SpecChanged { app: AppId },
     /// Its replica count moved, by a person or the autoscaler.
-    ReplicasChanged { app: String },
+    ReplicasChanged { app: AppId },
     /// It was stopped.
-    Stopped { app: String },
+    Stopped { app: AppId },
     /// It was deleted.
-    Deleted { app: String },
+    Deleted { app: AppId },
     /// A replica moved, or a node it runs on was drained.
-    Moved { app: String },
+    Moved { app: AppId },
     /// A fault that isn't the check's own.
-    OtherFault { app: String, fault: String },
+    OtherFault { app: AppId, fault: ShortText },
 }
 
 /// What was measured in one window.
@@ -141,9 +143,12 @@ pub struct Window {
     pub requests: Option<RequestCounts>,
     /// `None` when a node that ran the app couldn't say.
     pub restarts: Option<u64>,
-    /// Whether the node event logs cover the whole window. Without that,
-    /// an empty `disturbances` means nothing.
-    pub events_complete: bool,
+    /// The nodes whose counts are missing, when `requests` or `restarts` is
+    /// `None`.
+    pub counts_missing_from: Vec<NodeId>,
+    /// The nodes whose event log doesn't cover the whole window. Unless it's
+    /// empty, an empty `disturbances` means nothing.
+    pub events_missing_from: Vec<NodeId>,
     /// Everything else that happened in it.
     pub disturbances: Vec<Disturbance>,
     /// Whether every replica was ready at the end: of the window, or of the
@@ -176,6 +181,8 @@ pub struct Evidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Stage {
+    /// No window began: the rollout failed.
+    Rollout,
     /// The window after the rollout.
     Calm,
     /// The window with the fault.
@@ -204,9 +211,9 @@ pub enum Failure {
     NotReady,
     /// The rollout of this app failed, so no window began. The leader says
     /// this one and the next; the judge only sees a finished rollout.
-    RolloutFailed { app: String },
+    RolloutFailed { app: AppId },
     /// This app wasn't ready on the new spec in the time a rollout gets.
-    RolloutTimedOut { app: String },
+    RolloutTimedOut { app: AppId },
 }
 
 /// Why a check proved nothing.
@@ -214,11 +221,14 @@ pub enum Failure {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Doubt {
     /// Something else happened in the window.
-    Disturbed(Vec<Disturbance>),
-    /// The event logs don't cover the window, so something may have.
-    EventsMissing,
-    /// A node couldn't give its counts for the whole window.
-    CountsMissing,
+    Disturbed(Capped<Disturbance>),
+    /// These nodes' event logs don't cover the window, so something may have.
+    EventsMissing(Capped<NodeId>),
+    /// These nodes couldn't give their counts for the whole window.
+    CountsMissing(Capped<NodeId>),
+    /// More of the nodes the check needs were unreachable before it began
+    /// than it can name and leave out. The leader says this one.
+    TooManyUnreachable { nodes: u64 },
     /// The fault left no evidence that it took effect.
     FaultHadNoEffect,
     /// A bound needs more requests than the window had.
@@ -234,7 +244,7 @@ pub enum Doubt {
     RateChanged,
     /// The fault was refused when its turn came. The leader says this one
     /// and the next two; the judge only sees windows that ran.
-    FaultRefused { reason: String },
+    FaultRefused { reason: ShortText },
     /// The fault was gone before its time was up.
     FaultEndedEarly,
     /// Nobody led the council for so long after the last window that the
@@ -267,7 +277,8 @@ pub struct Judgement {
     /// alone would hide that the app is down.
     pub ready: bool,
     /// Whether the request rate could be compared with the one before.
-    /// `false` for a new app, and when the counts from before are missing.
+    /// `false` for a new app, and when the window before was disturbed,
+    /// unknown, or had too few requests to compare with.
     pub rate_compared: bool,
 }
 
@@ -282,10 +293,9 @@ enum Outcome {
 
 /// Judge a finished check.
 pub fn judge(bounds: &Bounds, evidence: &Evidence) -> Judgement {
-    let before = evidence.before.as_ref();
+    let before = evidence.before.as_ref().filter(|before| has_a_rate(before));
     let verdict = judge_window(bounds, &evidence.calm, before, true);
-    let rate_compared =
-        before.is_some_and(|before| before.requests.is_some()) && evidence.calm.requests.is_some();
+    let rate_compared = before.is_some() && evidence.calm.requests.is_some();
     let Some(fault) = evidence.fault.as_ref().filter(|_| verdict == Verdict::Held) else {
         return Judgement {
             verdict,
@@ -310,13 +320,17 @@ fn judge_window(
     took_effect: bool,
 ) -> Verdict {
     if !window.disturbances.is_empty() {
-        return Verdict::Inconclusive(Doubt::Disturbed(window.disturbances.clone()));
+        return Verdict::Inconclusive(Doubt::Disturbed(Capped::of(&window.disturbances)));
     }
-    if !window.events_complete {
-        return Verdict::Inconclusive(Doubt::EventsMissing);
+    if !window.events_missing_from.is_empty() {
+        return Verdict::Inconclusive(Doubt::EventsMissing(Capped::of(
+            &window.events_missing_from,
+        )));
     }
     let Some(outcomes) = outcomes(bounds, window) else {
-        return Verdict::Inconclusive(Doubt::CountsMissing);
+        return Verdict::Inconclusive(Doubt::CountsMissing(Capped::of(
+            &window.counts_missing_from,
+        )));
     };
     if !took_effect {
         return Verdict::Inconclusive(Doubt::FaultHadNoEffect);
@@ -388,42 +402,69 @@ fn outcomes(bounds: &Bounds, window: &Window) -> Option<Vec<(Measure, Outcome)>>
 }
 
 fn error_rate_outcome(bound: PartsPerMillion, counts: &RequestCounts) -> Outcome {
-    let asked = counts.asked();
-    if asked < MIN_REQUESTS_FOR_ERROR_RATE {
-        return Outcome::TooFew {
-            seen: asked,
-            needed: MIN_REQUESTS_FOR_ERROR_RATE,
-        };
-    }
-    let over =
-        |errors: u64| u128::from(errors) * 1_000_000 > u128::from(bound.0) * u128::from(asked);
-    // Judged twice: as if every abandoned request would have gone well, and
-    // as if none would.
+    let over = |errors: u64, asked: u64| {
+        u128::from(errors) * 1_000_000 > u128::from(bound.0) * u128::from(asked)
+    };
     settle(
-        over(counts.errors),
-        over(counts.errors.saturating_add(counts.abandoned)),
+        counts.asked(),
+        MIN_REQUESTS_FOR_ERROR_RATE,
+        counts.errors,
+        counts.abandoned,
+        over,
     )
 }
 
 fn p99_outcome(bound_ms: u64, counts: &RequestCounts) -> Outcome {
-    let asked = counts.timed().saturating_add(counts.abandoned);
-    if asked < MIN_REQUESTS_FOR_P99 {
-        return Outcome::TooFew {
-            seen: asked,
-            needed: MIN_REQUESTS_FOR_P99,
-        };
-    }
-    let slow = counts.slower_than(bound_ms);
-    let over = |slow: u64| over_one_percent(slow, asked) == Some(true);
-    settle(over(slow), over(slow.saturating_add(counts.abandoned)))
+    settle(
+        counts.timed().saturating_add(counts.abandoned),
+        MIN_REQUESTS_FOR_P99,
+        counts.slower_than(bound_ms),
+        counts.abandoned,
+        |slow, asked| over_one_percent(slow, asked) == Some(true),
+    )
 }
 
-fn settle(broken_at_best: bool, broken_at_worst: bool) -> Outcome {
-    match (broken_at_best, broken_at_worst) {
-        (true, _) => Outcome::Broken,
-        (false, true) => Outcome::AbandonedDecide,
-        (false, false) => Outcome::Held,
+/// How a bound fared when `bad` of `asked` requests went badly. `over` says
+/// whether that many bad ones of that many break it.
+fn settle(
+    asked: u64,
+    needed: u64,
+    bad: u64,
+    abandoned: u64,
+    over: impl Fn(u64, u64) -> bool,
+) -> Outcome {
+    // Broken even if every request missing up to the minimum, and every
+    // abandoned one, had gone well: no more traffic could have saved it.
+    if over(bad, asked.max(needed)) {
+        return Outcome::Broken;
     }
+    if asked < needed {
+        return Outcome::TooFew {
+            seen: asked,
+            needed,
+        };
+    }
+    // And again as if every abandoned one had gone badly.
+    if over(bad.saturating_add(abandoned), asked) {
+        return Outcome::AbandonedDecide;
+    }
+    Outcome::Held
+}
+
+/// Whether nothing else touched the app in `window`, as far as every node
+/// knows.
+fn undisturbed(window: &Window) -> bool {
+    window.disturbances.is_empty() && window.events_missing_from.is_empty()
+}
+
+/// Whether a request rate can be compared with `before`'s. Against a handful
+/// of requests any traffic has "more than doubled", and that would excuse a
+/// broken bound.
+fn has_a_rate(before: &Window) -> bool {
+    undisturbed(before)
+        && before
+            .requests
+            .is_some_and(|counts| counts.asked() >= MIN_REQUESTS_FOR_ERROR_RATE)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,13 +499,18 @@ fn compare_rates(before: Option<&Window>, window: &Window) -> Rate {
 /// one failed. Putting it back would then swap one broken version for
 /// another.
 ///
-/// `false` for a new app, when `before`'s counts are missing, and for any
-/// verdict but `failed`.
+/// `false` when that isn't known: for a new app, when something else touched
+/// the app before the change, or when the window before has fewer requests
+/// than a verdict needs. Also for any verdict but `failed`.
 pub fn old_version_was_as_bad(evidence: &Evidence, judgement: &Judgement) -> bool {
     let Verdict::Failed(failures) = &judgement.verdict else {
         return false;
     };
-    let Some(before) = &evidence.before else {
+    let Some(before) = evidence
+        .before
+        .as_ref()
+        .filter(|before| undisturbed(before))
+    else {
         return false;
     };
     let after = match (&evidence.fault, judgement.stage) {
@@ -491,12 +537,14 @@ fn as_bad(failure: &Failure, before: &Window, after: &Window) -> Option<bool> {
         }
         Failure::Broken(Measure::ErrorRate) => {
             let (then, now) = (before.requests?, after.requests?);
-            then.asked() > 0
+            then.asked() >= MIN_REQUESTS_FOR_ERROR_RATE
                 && u128::from(then.errors) * u128::from(now.asked())
                     >= u128::from(now.errors) * u128::from(then.asked())
         }
         Failure::Broken(Measure::P99) => {
-            before.requests?.p99_bucket()? >= after.requests?.p99_bucket()?
+            let then = before.requests?;
+            then.timed() >= MIN_REQUESTS_FOR_P99
+                && then.p99_bucket()? >= after.requests?.p99_bucket()?
         }
     })
 }
@@ -535,7 +583,8 @@ mod tests {
             seconds: 300,
             requests: Some(requests),
             restarts: Some(0),
-            events_complete: true,
+            counts_missing_from: Vec::new(),
+            events_missing_from: Vec::new(),
             disturbances: Vec::new(),
             ready_at_end: true,
         }
@@ -555,8 +604,8 @@ mod tests {
 
     fn other_fault() -> Disturbance {
         Disturbance::OtherFault {
-            app: "web".into(),
-            fault: "kill".into(),
+            app: AppId::new("web", "shop"),
+            fault: ShortText::new("kill"),
         }
     }
 
@@ -606,7 +655,7 @@ mod tests {
         calm.disturbances = vec![other_fault()];
         assert_eq!(
             verdict(calm),
-            Verdict::Inconclusive(Doubt::Disturbed(vec![other_fault()]))
+            Verdict::Inconclusive(Doubt::Disturbed(Capped::of(&[other_fault()])))
         );
     }
 
@@ -639,22 +688,25 @@ mod tests {
     #[test]
     fn missing_events_or_counts_are_inconclusive() {
         let mut no_events = window(counts(1_000, 0, 0));
-        no_events.events_complete = false;
+        no_events.events_missing_from = vec![NodeId::new("n7")];
+        let n7 = Capped::of(&[NodeId::new("n7")]);
         assert_eq!(
             verdict(no_events),
-            Verdict::Inconclusive(Doubt::EventsMissing)
+            Verdict::Inconclusive(Doubt::EventsMissing(n7.clone()))
         );
         let mut no_counts = window(counts(1_000, 0, 0));
         no_counts.requests = None;
+        no_counts.counts_missing_from = vec![NodeId::new("n7")];
         assert_eq!(
             verdict(no_counts),
-            Verdict::Inconclusive(Doubt::CountsMissing)
+            Verdict::Inconclusive(Doubt::CountsMissing(n7.clone()))
         );
         let mut no_restarts = window(counts(1_000, 0, 0));
         no_restarts.restarts = None;
+        no_restarts.counts_missing_from = vec![NodeId::new("n7")];
         assert_eq!(
             verdict(no_restarts),
-            Verdict::Inconclusive(Doubt::CountsMissing)
+            Verdict::Inconclusive(Doubt::CountsMissing(n7))
         );
     }
 
@@ -670,9 +722,31 @@ mod tests {
     }
 
     #[test]
-    fn too_few_requests_prove_nothing_even_with_errors() {
+    fn a_bound_no_more_traffic_could_save_is_broken() {
+        // An app that answers only 500s mustn't stay for lack of traffic.
+        // Of 100 requests 1 may fail, so 2 failures of 2 settle it.
+        for (answered, errors) in [(99, 99), (2, 2)] {
+            assert_eq!(
+                verdict(window(counts(answered, errors, 0))),
+                Verdict::Failed(vec![Failure::Broken(Measure::ErrorRate)]),
+                "{errors} of {answered}"
+            );
+        }
+        // Of 300, 3 may be slow.
         assert_eq!(
-            verdict(window(counts(99, 99, 0))),
+            verdict(window(counts(150, 0, 4))),
+            Verdict::Failed(vec![Failure::Broken(Measure::P99)])
+        );
+    }
+
+    #[test]
+    fn too_few_requests_prove_nothing() {
+        assert!(matches!(
+            verdict(window(counts(150, 0, 3))),
+            Verdict::Inconclusive(Doubt::TooFewRequests { .. })
+        ));
+        assert_eq!(
+            verdict(window(counts(99, 1, 0))),
             Verdict::Inconclusive(Doubt::TooFewRequests {
                 measure: Measure::ErrorRate,
                 seen: 99,
@@ -743,6 +817,48 @@ mod tests {
             verdict(window(counts(2_001, 200, 0))),
             Verdict::Inconclusive(Doubt::RateChanged)
         );
+    }
+
+    /// Against next to no traffic, anything has more than doubled.
+    #[test]
+    fn a_quiet_app_gets_no_excuse_from_its_rate() {
+        let judged = |before: u64, calm: RequestCounts| {
+            let evidence = Evidence {
+                before: Some(window(counts(before, 0, 0))),
+                ..evidence(window(calm))
+            };
+            judge(&all_bounds(), &evidence)
+        };
+        for before in [0, 99] {
+            let broken = judged(before, counts(400, 400, 0));
+            assert_eq!(
+                broken.verdict,
+                Verdict::Failed(vec![Failure::Broken(Measure::ErrorRate)])
+            );
+            assert!(!broken.rate_compared);
+            assert_eq!(judged(before, counts(400, 0, 0)).verdict, Verdict::Held);
+        }
+        assert_eq!(
+            judged(100, counts(400, 400, 0)).verdict,
+            Verdict::Inconclusive(Doubt::RateChanged)
+        );
+    }
+
+    #[test]
+    fn a_rate_is_not_compared_with_a_disturbed_or_unknown_before() {
+        let mut disturbed = window(counts(1_000, 0, 0));
+        disturbed.disturbances = vec![other_fault()];
+        let mut unknown = window(counts(1_000, 0, 0));
+        unknown.events_missing_from = vec![NodeId::new("n7")];
+        for before in [disturbed, unknown] {
+            let evidence = Evidence {
+                before: Some(before),
+                ..evidence(window(counts(5_000, 0, 0)))
+            };
+            let judgement = judge(&all_bounds(), &evidence);
+            assert_eq!(judgement.verdict, Verdict::Held);
+            assert!(!judgement.rate_compared);
+        }
     }
 
     #[test]
@@ -826,6 +942,31 @@ mod tests {
         not_ready.ready_at_end = false;
         assert!(as_bad(not_ready.clone(), not_ready.clone()));
         assert!(!as_bad(errors(0), not_ready));
+    }
+
+    /// "Not known" has to mean undo: 1 failure of 2 isn't a worse version
+    /// than 50 of 1,000.
+    #[test]
+    fn a_before_that_proves_nothing_does_not_block_the_undo() {
+        let as_bad = |before: Window, calm: RequestCounts| {
+            let evidence = Evidence {
+                before: Some(before),
+                ..evidence(window(calm))
+            };
+            let judgement = judge(&all_bounds(), &evidence);
+            assert!(matches!(judgement.verdict, Verdict::Failed(_)));
+            old_version_was_as_bad(&evidence, &judgement)
+        };
+        let failing = counts(1_000, 50, 0);
+        assert!(!as_bad(window(counts(2, 1, 0)), failing));
+        assert!(!as_bad(window(counts(299, 0, 299)), counts(500, 0, 50)));
+        assert!(as_bad(window(counts(1_000, 500, 0)), failing));
+        let mut disturbed = window(counts(1_000, 500, 0));
+        disturbed.disturbances = vec![other_fault()];
+        assert!(!as_bad(disturbed, failing));
+        let mut unknown = window(counts(1_000, 500, 0));
+        unknown.events_missing_from = vec![NodeId::new("n7")];
+        assert!(!as_bad(unknown, failing));
     }
 
     #[test]

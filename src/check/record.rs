@@ -9,13 +9,17 @@
 //! refuses a field it doesn't know, and the enums hold each outcome the
 //! design names, because a later release can't add one without a new format.
 //! The answer `relish` prints is a type of its own (#3434), never this one.
+//!
+//! They're JSON only. A field that isn't there is left out, which a positional
+//! encoding such as postcard can't read back, so they never go into gossip.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::bounded::{Capped, ShortText};
 use super::judge::{Judgement, Latency, PartsPerMillion};
-use crate::meat::AppId;
+use crate::meat::{AppId, NodeId};
 use crate::proposal::{AppChange, Principal, ProposalId};
 
 // The limits, all of them here.
@@ -45,9 +49,6 @@ pub const MAX_RUNNING: usize = 32;
 /// The largest serialised check, in bytes: a proposal's limit. It's the whole
 /// record, with the specs of every changed app before and after.
 pub const MAX_CHECK_BYTES: usize = 64 * 1024;
-
-/// Most disturbances a verdict lists; one is enough to settle it.
-pub const MAX_DISTURBANCES: usize = 16;
 
 /// A check's number, from a council counter. Never reused on one cluster.
 #[derive(
@@ -102,6 +103,12 @@ pub struct CheckRecord {
     /// The changed apps with volumes: an undo doesn't bring their data back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with_volumes: Vec<AppId>,
+    /// The nodes the check needs that were unreachable before its first window
+    /// began. They never got the change, so they may keep their counts to
+    /// themselves, and every verdict names them. With more than the list
+    /// holds, the check is inconclusive.
+    #[serde(default, skip_serializing_if = "Capped::is_empty")]
+    pub unreachable: Capped<NodeId>,
     /// When the change was written, on the leader's clock.
     pub started_at_unix_ms: u64,
     /// Where it is.
@@ -179,7 +186,9 @@ pub enum StoredFaultAction {
     Pause,
 }
 
-/// Where a check is. It only ever moves down this list, and may skip.
+/// Where a check is. It only ever moves down this list, and may skip, so the
+/// order is part of the format. A phase added after 1.0.0 needs a new format
+/// level, and a cluster on the old one never enters it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -249,8 +258,8 @@ pub struct MeasuredRequests {
     pub errors: u64,
     /// Requests whose client left first.
     pub abandoned: u64,
-    /// Requests the app never saw.
-    pub left_out: u64,
+    /// Requests the ingress answered itself, which the app never saw.
+    pub intercepted: u64,
     /// The p99; `None` when nothing was timed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p99: Option<Latency>,
@@ -317,9 +326,9 @@ pub enum UndoBlock {
     /// A policy refuses the old version.
     PolicyRefused {
         /// The policy.
-        policy: String,
+        policy: ShortText,
         /// What it says.
-        message: String,
+        message: ShortText,
     },
     /// Git owns this app now.
     OwnedByGit {
@@ -329,7 +338,7 @@ pub enum UndoBlock {
     /// The council refused one of the writes, so none were made.
     WriteRefused {
         /// Why.
-        reason: String,
+        reason: ShortText,
     },
 }
 
@@ -347,7 +356,13 @@ pub enum UndoOrder {
     Blocked(UndoBlock),
 }
 
-/// The three council requests, as they'd be added to `RaftRequest`.
+/// The three council requests, as they'd be added to `RaftRequest`. Its
+/// variants aren't in snake_case, so these aren't either.
+///
+/// Applying one never asks a policy. The leader did, and says at which policy
+/// generation. If that has moved on, the entry is refused and changes nothing,
+/// and the leader judges again. Otherwise two releases could decide one entry
+/// differently.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CheckRequest {
@@ -358,8 +373,6 @@ pub enum CheckRequest {
         check: Box<CheckRecord>,
         /// The policy generation the leader judged the change at.
         policy_generation: u64,
-        /// The leader's clock.
-        observed_at_unix_ms: u64,
     },
     /// Move a check on. Refused when it isn't in `from` any more, so a
     /// repeated or late entry changes nothing.
@@ -401,19 +414,19 @@ pub enum StartRefusal {
     )]
     TooManyRunning {
         /// How many run now.
-        running: usize,
+        running: u64,
         /// How many may.
-        limit: usize,
+        limit: u64,
     },
     /// The record wouldn't fit.
     #[error(
-        "the changed apps' old and new specs come to {bytes} bytes with the check, and at most {limit} can be recorded; nothing was changed, so change fewer apps at a time"
+        "the changed apps' old and new specs come to {bytes} bytes with the check, over the limit of {limit}; nothing was changed, so change fewer apps at a time"
     )]
     TooLarge {
         /// How large it is.
-        bytes: usize,
+        bytes: u64,
         /// How large it may be.
-        limit: usize,
+        limit: u64,
     },
 }
 
@@ -428,8 +441,8 @@ impl Checks {
             .count();
         if running >= MAX_RUNNING {
             return Err(StartRefusal::TooManyRunning {
-                running,
-                limit: MAX_RUNNING,
+                running: running as u64,
+                limit: MAX_RUNNING as u64,
             });
         }
         Ok(())
@@ -477,8 +490,8 @@ impl CheckRecord {
         let bytes = serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len());
         if bytes > MAX_CHECK_BYTES {
             return Err(StartRefusal::TooLarge {
-                bytes,
-                limit: MAX_CHECK_BYTES,
+                bytes: bytes as u64,
+                limit: MAX_CHECK_BYTES as u64,
             });
         }
         Ok(())
@@ -487,7 +500,7 @@ impl CheckRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::super::judge::{Doubt, Failure, Measure, Stage, Verdict};
+    use super::super::judge::{Disturbance, Doubt, Failure, Measure, Stage, Verdict};
     use super::*;
     use crate::proposal::AppRevision;
     use crate::sesame::types::{ApiRole, TokenKind};
@@ -505,7 +518,7 @@ mod tests {
                 answered: 9_044,
                 errors,
                 abandoned: 2,
-                left_out: 12,
+                intercepted: 12,
                 p99: Some(p99),
             }),
             restarts: Some(0),
@@ -557,6 +570,7 @@ mod tests {
                 after: AppRevision::new(Some(spec("web:v8")), false),
             }],
             with_volumes: vec![web],
+            unreachable: Capped::of(&[NodeId::new("n7")]),
             started_at_unix_ms: 1_000_000,
             phase: Phase::Finished,
             windows: Windows {
@@ -608,12 +622,13 @@ mod tests {
         check.fault = None;
         check.proposal = None;
         check.with_volumes.clear();
+        check.unreachable = Capped::default();
         check.result = None;
         check.windows = Windows::default();
         check.phase = Phase::RollingOut;
         round_trip(&check);
         let value = serde_json::to_value(&check).unwrap();
-        for absent in ["fault", "proposal", "with_volumes", "result"] {
+        for absent in ["fault", "proposal", "with_volumes", "unreachable", "result"] {
             assert!(value.get(absent).is_none(), "{absent} in {value}");
         }
     }
@@ -629,6 +644,7 @@ mod tests {
             "",
             "/bounds",
             "/bounds/p99_ms",
+            "/unreachable",
             "/fault",
             "/fault/action/delay",
             "/windows",
@@ -654,8 +670,9 @@ mod tests {
     fn every_ending_reads_back() {
         let app = || AppId::new("web", "shop");
         for doubt in [
-            Doubt::EventsMissing,
-            Doubt::CountsMissing,
+            Doubt::EventsMissing(Capped::of(&[NodeId::new("n7")])),
+            Doubt::CountsMissing(Capped::of(&[NodeId::new("n7")])),
+            Doubt::TooManyUnreachable { nodes: 17 },
             Doubt::FaultHadNoEffect,
             Doubt::TooFewRequests {
                 measure: Measure::ErrorRate,
@@ -668,7 +685,7 @@ mod tests {
             },
             Doubt::RateChanged,
             Doubt::FaultRefused {
-                reason: "the node doesn't allow faults".into(),
+                reason: ShortText::new("the node doesn't allow faults"),
             },
             Doubt::FaultEndedEarly,
             Doubt::JudgedTooLate,
@@ -677,8 +694,8 @@ mod tests {
         }
         for failure in [
             Failure::NotReady,
-            Failure::RolloutFailed { app: "web".into() },
-            Failure::RolloutTimedOut { app: "web".into() },
+            Failure::RolloutFailed { app: app() },
+            Failure::RolloutTimedOut { app: app() },
         ] {
             round_trip(&Verdict::Failed(vec![failure]));
         }
@@ -688,12 +705,12 @@ mod tests {
             UndoBlock::OldVersionAsBad,
             UndoBlock::NewApp { app: app() },
             UndoBlock::PolicyRefused {
-                policy: "signed".into(),
-                message: "unsigned image".into(),
+                policy: ShortText::new("signed"),
+                message: ShortText::new("unsigned image"),
             },
             UndoBlock::OwnedByGit { app: app() },
             UndoBlock::WriteRefused {
-                reason: "quota".into(),
+                reason: ShortText::new("quota"),
             },
         ] {
             round_trip(&Undo::Blocked(block.clone()));
@@ -708,7 +725,6 @@ mod tests {
             CheckRequest::CheckStart {
                 check: Box::new(full()),
                 policy_generation: 3,
-                observed_at_unix_ms: 1,
             },
             CheckRequest::CheckAdvance {
                 id: CheckId(41),
@@ -836,6 +852,41 @@ mod tests {
         all.forget_oldest();
         assert!(all.checks.contains_key(&CheckId(1)));
         assert_eq!(all.checks.len(), MAX_FINISHED_PER_APP + 1);
+    }
+
+    /// Nothing measures a `CheckFinish`, because a check can't stay
+    /// unfinished: its parts are cut instead. This is the longest there is.
+    #[test]
+    fn the_longest_finish_is_small() {
+        let app = || AppId::new("a".repeat(63), "n".repeat(63));
+        let text = || ShortText::new(&"\u{1}".repeat(10_000));
+        let disturbances = vec![
+            Disturbance::OtherFault {
+                app: app(),
+                fault: text(),
+            };
+            40
+        ];
+        let result = full().result.unwrap();
+        let finish = CheckRequest::CheckFinish {
+            id: CheckId(u64::MAX),
+            from: Phase::FaultClearing,
+            findings: Box::new(Findings {
+                judgement: Judgement {
+                    verdict: Verdict::Inconclusive(Doubt::Disturbed(Capped::of(&disturbances))),
+                    ..result.findings.judgement
+                },
+                ..result.findings
+            }),
+            undo: UndoOrder::Blocked(UndoBlock::PolicyRefused {
+                policy: text(),
+                message: text(),
+            }),
+            policy_generation: u64::MAX,
+            observed_at_unix_ms: u64::MAX,
+        };
+        let bytes = serde_json::to_vec(&finish).unwrap().len();
+        assert!(bytes < MAX_CHECK_BYTES, "{bytes} bytes");
     }
 
     #[test]
