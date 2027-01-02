@@ -128,6 +128,7 @@ pub(super) async fn upgrade_rollback_handler(
         return resp;
     }
     #[derive(serde::Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
     struct RollbackRequest {
         #[serde(default)]
         version: Option<crate::upgrade::BinaryVersion>,
@@ -305,6 +306,7 @@ pub(super) async fn forward_upgrade_to_leader(
 
 /// A node in a cluster upgrade start request.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct StartUpgradeNode {
     pub(super) node_id: String,
     /// The node's bun API address (`host:port`).
@@ -352,6 +354,7 @@ pub(super) async fn upgrade_start_handler(
         return resp;
     }
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct StartRequest {
         target_version: crate::upgrade::BinaryVersion,
         /// One build per platform the nodes run on.
@@ -1012,6 +1015,7 @@ pub(super) async fn upgrade_cluster_rollback_handler(
         return resp;
     }
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct RollbackRequest {
         target_version: crate::upgrade::BinaryVersion,
         nodes: Vec<StartUpgradeNode>,

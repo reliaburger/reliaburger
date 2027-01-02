@@ -158,6 +158,7 @@ pub(super) async fn os_rollout_start_handler(
         return resp;
     }
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct StartRequest {
         version: String,
         channel_url: String,
@@ -346,6 +347,7 @@ pub(super) async fn os_rollout_resume_handler(
         return forwarded;
     }
     #[derive(serde::Deserialize, Default)]
+    #[serde(deny_unknown_fields)]
     struct ResumeRequest {
         /// A node whose stalled drain to stop waiting on (#661).
         #[serde(default)]

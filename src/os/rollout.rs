@@ -334,6 +334,7 @@ impl OsRollout {
 
 /// What the leader tells a node to do (`POST /v1/os/stage`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OsDirective {
     pub rollout_id: String,
     pub version: String,

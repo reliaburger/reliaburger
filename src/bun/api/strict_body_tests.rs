@@ -178,3 +178,64 @@ async fn drain_move_failover_snapshot_and_exec_bodies_refuse_a_surplus_key() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn upgrade_and_os_rollout_bodies_refuse_a_surplus_key() {
+    let directive = serde_json::to_value(crate::upgrade::types::UpgradeDirective {
+        upgrade_id: "strict-body".into(),
+        target_version: "9.9.9".parse().unwrap(),
+        binary_sha256: "00".repeat(32),
+        embedded_signature: "c2ln".into(),
+        external_signature: None,
+        source: crate::upgrade::types::BinarySource::LocalFile {
+            path: "/nonexistent/bun".into(),
+        },
+        network_provenance: false,
+        allow_downgrade: false,
+    })
+    .unwrap();
+    let nodes = json!([{ "node_id": "node-1", "address": "127.0.0.1:9", "role": "Leader" }]);
+    let start = json!({
+        "target_version": "9.9.9",
+        "binaries": [{
+            "platform": "linux-x86_64", "sha256": "00".repeat(32),
+            "embedded_signature": "c2ln", "external_signature": "c2ln",
+        }],
+        "parallel": 1,
+        "registry_address": "127.0.0.1:9",
+        "nodes": nodes,
+        "allow_downgrade": false,
+    });
+    let rollback = json!({ "target_version": "0.0.1", "nodes": nodes });
+    check(
+        "strict-upgrades",
+        vec![
+            case("/v1/upgrade/apply", directive.clone()),
+            nested("/v1/upgrade/apply", directive, "/source/LocalFile"),
+            case("/v1/upgrade/rollback", json!({ "version": "0.0.1" })),
+            case("/v1/upgrade/start", start.clone()),
+            nested("/v1/upgrade/start", start, "/nodes/0"),
+            case("/v1/upgrade/cluster-rollback", rollback.clone()),
+            nested("/v1/upgrade/cluster-rollback", rollback, "/nodes/0"),
+            case(
+                "/v1/os/rollout/start",
+                json!({
+                    "version": "9.9.9",
+                    "channel_url": "https://example.invalid/channel",
+                    "allow_downgrade": false,
+                }),
+            ),
+            case("/v1/os/rollout/resume", json!({ "skip_drain": "node-2" })),
+            case(
+                "/v1/os/stage",
+                serde_json::to_value(crate::os::rollout::OsDirective {
+                    rollout_id: "strict-body".into(),
+                    version: "9.9.9".into(),
+                    channel_url: "https://example.invalid/channel".into(),
+                })
+                .unwrap(),
+            ),
+        ],
+    )
+    .await;
+}
