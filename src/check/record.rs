@@ -18,12 +18,19 @@ use super::judge::{Judgement, Latency, PartsPerMillion};
 use crate::meat::AppId;
 use crate::proposal::{AppChange, Principal, ProposalId};
 
-// The limits, all of them here. The council applies them when it applies an
-// entry, so every node has to come to the same answer. They're therefore part
-// of the format: to change one after 1.0.0, a release keeps both values, and
-// uses the new one only once the cluster has moved to a format level that
-// names it. A node that read its own constant would refuse a check its peers
-// had stored, and the council's state would differ from node to node.
+// The limits, all of them here.
+//
+// The counts are applied with the entry, because only there are they exact:
+// two starts in flight would both pass a check the leader made. So they're
+// part of the format. TODO(#3404): to change one after 1.0.0, a release
+// carries both values, and picks by the format level that's active at that
+// entry in the log, never by its own release. A lower limit refuses new
+// checks and leaves the stored ones alone.
+//
+// The size is the leader's alone (`within_size`), measured before it proposes
+// the entry. Two releases can write one record a few bytes apart, so a node
+// that measured while applying could refuse what its peers stored. Loading
+// stored state checks no limit at all.
 
 /// How many finished checks the council keeps, without their specs.
 pub const MAX_FINISHED_KEPT: usize = 256;
@@ -411,9 +418,9 @@ pub enum StartRefusal {
 }
 
 impl Checks {
-    /// Whether `check` may start. The council asks before it writes the
-    /// first changed app, so a change that can't be recorded never begins.
-    pub fn may_start(&self, check: &CheckRecord) -> Result<(), StartRefusal> {
+    /// Whether one more check may run. The council asks when it applies
+    /// `CheckStart`, before it writes the first changed app.
+    pub fn may_start(&self) -> Result<(), StartRefusal> {
         let running = self
             .checks
             .values()
@@ -423,13 +430,6 @@ impl Checks {
             return Err(StartRefusal::TooManyRunning {
                 running,
                 limit: MAX_RUNNING,
-            });
-        }
-        let bytes = check.serialised_bytes();
-        if bytes > MAX_CHECK_BYTES {
-            return Err(StartRefusal::TooLarge {
-                bytes,
-                limit: MAX_CHECK_BYTES,
             });
         }
         Ok(())
@@ -469,10 +469,19 @@ impl CheckRecord {
         }
     }
 
-    /// How many bytes it takes as JSON, or the most there can be when it
-    /// can't be written at all: then it can't be stored either.
-    fn serialised_bytes(&self) -> usize {
-        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len())
+    /// Whether the check is small enough to record. For the leader, before it
+    /// proposes `CheckStart`: a change that can't be recorded never begins.
+    /// Never for applying an entry or loading state.
+    pub fn within_size(&self) -> Result<(), StartRefusal> {
+        // One that can't be written at all can't be stored either.
+        let bytes = serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len());
+        if bytes > MAX_CHECK_BYTES {
+            return Err(StartRefusal::TooLarge {
+                bytes,
+                limit: MAX_CHECK_BYTES,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -753,11 +762,11 @@ mod tests {
     #[test]
     fn the_33rd_running_check_is_refused_with_the_count_and_the_limit() {
         let app = |n| format!("a{n}");
-        assert_eq!(checks(31, Phase::Calm, app).may_start(&full()), Ok(()));
+        assert_eq!(checks(31, Phase::Calm, app).may_start(), Ok(()));
         // Finished ones don't count.
-        assert_eq!(checks(40, Phase::Finished, app).may_start(&full()), Ok(()));
+        assert_eq!(checks(40, Phase::Finished, app).may_start(), Ok(()));
         let refusal = checks(32, Phase::RollingOut, app)
-            .may_start(&full())
+            .may_start()
             .unwrap_err()
             .to_string();
         assert!(
@@ -769,18 +778,18 @@ mod tests {
     #[test]
     fn a_change_too_large_to_record_is_refused_with_its_size() {
         // The limit counts every byte, so pad the old spec up to it.
+        let size = |check: &CheckRecord| serde_json::to_vec(check).unwrap().len();
         let of_size = |bytes: usize| {
             let mut check = full();
-            let padding = bytes - check.serialised_bytes();
+            let padding = "x".repeat(bytes - size(&check));
             let spec = check.changes[0].before.spec.as_mut().unwrap();
-            let image = spec.image.as_mut().unwrap();
-            image.push_str(&"x".repeat(padding));
-            assert_eq!(check.serialised_bytes(), bytes);
+            spec.image.as_mut().unwrap().push_str(&padding);
+            assert_eq!(size(&check), bytes);
             check
         };
-        let none = Checks::default();
-        assert_eq!(none.may_start(&of_size(MAX_CHECK_BYTES)), Ok(()));
-        let refusal = none.may_start(&of_size(MAX_CHECK_BYTES + 1)).unwrap_err();
+        assert_eq!(of_size(MAX_CHECK_BYTES).within_size(), Ok(()));
+        let too_large = of_size(MAX_CHECK_BYTES + 1);
+        let refusal = too_large.within_size().unwrap_err();
         assert_eq!(
             refusal,
             StartRefusal::TooLarge {
@@ -789,6 +798,19 @@ mod tests {
             }
         );
         assert!(refusal.to_string().contains("65537 bytes"), "{refusal}");
+    }
+
+    /// What one node stored, every node reads: a limit guards the way in.
+    #[test]
+    fn stored_checks_over_every_limit_still_load() {
+        let mut over = checks(40, Phase::Calm, |_| "web".into());
+        let spec = over.checks.get_mut(&CheckId(1)).unwrap().changes[0]
+            .before
+            .spec
+            .as_mut()
+            .unwrap();
+        spec.image = Some("x".repeat(2 * MAX_CHECK_BYTES));
+        round_trip(&over);
     }
 
     #[test]
