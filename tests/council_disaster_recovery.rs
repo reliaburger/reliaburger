@@ -606,10 +606,10 @@ const FENCE_PORTS_PER_NODE: u16 = 4;
 /// Node slots across the fence tests: 0 to 2 for the split-brain test, 3
 /// to 5 for the regrowth test, 6 to 8 for the two-survivor test, 9 to 11
 /// for the slow-gossip test, and 12 to 14, 15 to 17, 18 to 20 and 21 to 24
-/// for the four wiped-voter tests, and 25 to 27 and 28 to 30 for the two
+/// for the four wiped-voter tests, and 25 to 33 for the three
 /// diverged-member experiments, so their data directories stay apart
 /// when `cargo test` runs them in one process.
-const FENCE_SLOTS: u16 = 31;
+const FENCE_SLOTS: u16 = 34;
 
 /// A fence test's leased ports, one four-port block per node slot. The test
 /// holds it until it ends, so no other fixture on the host binds a stopped
@@ -1769,11 +1769,10 @@ async fn a_member_that_applied_a_replaced_change_stops_itself_and_stays_stopped(
 }
 
 /// EXPERIMENT: the other way round. W loses its data a second time and
-/// meets L first, so L leads, with the change. Now D is the member that
-/// applied something else, and only D may stop.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "experiment beside the wiped-voter probes; run with make test-wiped-voter-probes"]
-async fn when_the_member_with_the_change_leads_only_the_other_one_stops() {
+/// meets L first, so L and W lead, with the change, while D is away with a
+/// log of `d_writes` more entries. Then D returns. Returns who stopped
+/// itself (L, W, D), and whether any two nodes still commit.
+async fn l_leads_and_d_returns(slots: [usize; 3], d_writes: usize) -> ([bool; 3], bool) {
     assert!(cluster_tests_enabled(), "set RELIABURGER_CLUSTER_TESTS=1");
     let ports = FencePorts::lease();
     let LostChange {
@@ -1782,7 +1781,12 @@ async fn when_the_member_with_the_change_leads_only_the_other_one_stops() {
         d_slot,
         w,
         d,
-    } = council_that_lost_a_change(&ports, [28, 29, 30]).await;
+    } = council_that_lost_a_change(&ports, slots).await;
+    for write in 0..d_writes {
+        commit_on_any(&[&d, &w], &format!("d-{write}"), Duration::from_secs(20))
+            .await
+            .expect("D and W stopped committing");
+    }
     w.stop().await;
     d.stop().await;
     forget_data_dir(w_slot);
@@ -1799,26 +1803,58 @@ async fn when_the_member_with_the_change_leads_only_the_other_one_stops() {
 
     let started = Instant::now();
     let d = FenceNode::start(&ports, d_slot, vec![ports.gossip(l_slot)]).await;
-    let noticed = wait_until(Duration::from_secs(60), || diverged(&d).is_some()).await;
+    let nodes = [&l, &w, &d];
+    wait_until(Duration::from_secs(60), || {
+        nodes.iter().any(|node| diverged(node).is_some())
+    })
+    .await;
     eprintln!(
-        "experiment: D noticed {:?} after its start: {:?}",
-        started.elapsed(),
-        fence_state(&d)
+        "experiment: noticed {:?} after D's start",
+        started.elapsed()
     );
-    assert!(noticed, "D never noticed");
-    assert!(
-        commit_on_any(&[&l, &w], "without-d", Duration::from_secs(30))
-            .await
-            .is_some(),
-        "L and W stopped as well"
-    );
-    assert_eq!((diverged(&l), diverged(&w)), (None, None));
-    for node in [l, d, w] {
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for (label, node) in ["L", "W", "D"].into_iter().zip(nodes) {
+        let metrics = node.council.raft().metrics().borrow().clone();
+        eprintln!(
+            "experiment: {label}: {:?}, term {}, last log {:?}, {:?}",
+            metrics.state,
+            metrics.current_term,
+            metrics.last_log_index,
+            fence_state(node)
+        );
+    }
+    let stopped = nodes.map(|node| diverged(node).is_some());
+    let commits = commit_on_any(&nodes, "after-d", Duration::from_secs(30))
+        .await
+        .is_some();
+    for node in [l, w, d] {
         node.stop().await;
     }
     for slot in [l_slot, w_slot, d_slot] {
         let _ = std::fs::remove_dir_all(fence_data_dir(slot));
     }
+    (stopped, commits)
+}
+
+/// D returns still holding its own leadership of the newest term: openraft
+/// resumes it without an election, so nobody gets to refuse it a vote. The
+/// two members that agree with each other both stop, though D's log is the
+/// shorter one. Nothing is overwritten, but the council has no majority: a
+/// person has to choose.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "experiment beside the wiped-voter probes; run with make test-wiped-voter-probes"]
+async fn a_returning_rival_leader_stops_the_majority_that_has_the_change() {
+    let outcome = l_leads_and_d_returns([28, 29, 30], 0).await;
+    assert_eq!(outcome, ([true, true, false], false));
+}
+
+/// The same with a D that is well ahead: the append that gives it away then
+/// starts in the middle of the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "experiment beside the wiped-voter probes; run with make test-wiped-voter-probes"]
+async fn a_longer_rival_log_stops_the_majority_that_has_the_change() {
+    let outcome = l_leads_and_d_returns([31, 32, 33], 40).await;
+    assert_eq!(outcome, ([true, true, false], false));
 }
 
 /// PROBE, the other half: the leader stays up while a voter loses its data
