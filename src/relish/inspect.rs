@@ -1010,7 +1010,7 @@ mod tests {
             unreachable: BTreeMap::from([("node-3".to_string(), Some(1_800_000_000_000))]),
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
-                unschedulable: Some(crate::meat::types::Unschedulable {
+                unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
                     placed: 1,
                     wanted: replicas,
                     reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -1160,7 +1160,7 @@ mod tests {
             unreachable: BTreeMap::new(),
             resilience: None,
             desired: Ok(vec![DesiredAppEvidence {
-                unschedulable: Some(crate::meat::types::Unschedulable {
+                unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
                     placed: 1,
                     wanted: 3,
                     reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),

@@ -369,7 +369,7 @@ impl AppPlacement {
             .iter()
             .fold(0u32, |sum, unseen| sum.saturating_add(unseen.replicas));
         let reachable = app.scheduled_replicas.saturating_sub(unseen_count);
-        let reason_word = |short: &crate::reported::ReportedShortfall| {
+        let reason_word = |short: &crate::bun::diagnostics::ReportedShortfall| {
             serde_json::to_value(&short.reason)
                 .ok()
                 .and_then(|reason| reason.as_str().map(str::to_string))
@@ -1164,11 +1164,13 @@ mod tests {
             volume_held_on: Vec::new(),
             blocked: None,
             volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
-            unschedulable: (placed < wanted).then_some(crate::meat::types::Unschedulable {
-                placed,
-                wanted,
-                reason: crate::meat::types::UnplacedReason::NoRoom.into(),
-            }),
+            unschedulable: (placed < wanted).then_some(
+                crate::bun::diagnostics::ReportedShortfall {
+                    placed,
+                    wanted,
+                    reason: crate::meat::types::UnplacedReason::NoRoom.into(),
+                },
+            ),
             rollout_failed: None,
             rollout_waiting_on: Vec::new(),
             volume_homes: Vec::new(),
@@ -1317,7 +1319,7 @@ mod tests {
         let question = Question::placement("ledger", "default").unwrap();
         let mut ledger = held("ledger", 1, 1);
         ledger.placements = BTreeMap::from([("node-3".to_string(), 1)]);
-        ledger.unschedulable = Some(crate::meat::types::Unschedulable {
+        ledger.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 1,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -1350,7 +1352,7 @@ mod tests {
         assert!(value["data"]["placement"]["unplaced_reason"].is_null());
 
         ledger.desired_replicas = 2;
-        ledger.unschedulable = Some(crate::meat::types::Unschedulable {
+        ledger.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 2,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),

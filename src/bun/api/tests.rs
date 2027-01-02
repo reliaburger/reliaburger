@@ -10389,7 +10389,7 @@ fn dashboard_calls_an_app_on_an_unreachable_node_unknown() {
         volume_held_on: Vec::new(),
         blocked: None,
         volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
-        unschedulable: Some(crate::meat::types::Unschedulable {
+        unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 1,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),

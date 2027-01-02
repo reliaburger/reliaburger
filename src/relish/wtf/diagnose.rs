@@ -10496,7 +10496,7 @@ pub(super) mod tests {
             volume_home_problem: VolumeHomeProblem::None,
             force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
-            unschedulable: Some(crate::meat::types::Unschedulable {
+            unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 0,
                 wanted: desired_replicas,
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -10605,7 +10605,7 @@ pub(super) mod tests {
             blocked: None,
             volume_home_problem: VolumeHomeProblem::None,
             force_stopped_on: Vec::new(),
-            unschedulable: Some(crate::meat::types::Unschedulable {
+            unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 0,
                 wanted: 1,
                 reason: crate::meat::types::UnplacedReason::NoWriterLease.into(),
@@ -10662,7 +10662,7 @@ pub(super) mod tests {
             volume_home_problem: VolumeHomeProblem::None,
             force_stopped_on: Vec::new(),
             volume_held_on: Vec::new(),
-            unschedulable: Some(crate::meat::types::Unschedulable {
+            unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 1,
                 wanted: 3,
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -12304,7 +12304,7 @@ pub(super) mod tests {
 
         let report = diagnose(&db_with(|db| {
             db.running = BTreeMap::new();
-            db.unschedulable = Some(crate::meat::types::Unschedulable {
+            db.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 0,
                 wanted: 1,
                 reason: crate::reported::Reported::Unknown("no_gpu_driver".into()),

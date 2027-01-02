@@ -7,8 +7,6 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::meat::types::{UnplacedReason, Unschedulable};
-
 /// A value in an answer: the value, or the JSON it came as when it doesn't
 /// decode as a `T`.
 ///
@@ -41,9 +39,6 @@ pub enum Reported<T> {
     /// One it can't, as it came.
     Unknown(serde_json::Value),
 }
-
-/// [`Unschedulable`] as an answer has it.
-pub type ReportedShortfall = Unschedulable<Reported<UnplacedReason>>;
 
 impl<T> Reported<T> {
     /// The value, if this release can read it. A caller decides what `None`
@@ -96,6 +91,7 @@ impl<T: std::fmt::Display> std::fmt::Display for Reported<T> {
 mod tests {
     use super::*;
     use crate::meat::quota::QuotaError;
+    use crate::meat::types::UnplacedReason;
 
     fn read<T: DeserializeOwned>(json: serde_json::Value) -> Reported<T> {
         serde_json::from_value(json).unwrap()

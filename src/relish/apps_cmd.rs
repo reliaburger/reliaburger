@@ -932,7 +932,7 @@ mod tests {
         let (mut desired, mut instances) = cluster();
         let db = desired.iter_mut().find(|app| app.app == "db").unwrap();
         db.placements = std::collections::BTreeMap::from([("node-3".to_string(), 1)]);
-        db.unschedulable = Some(crate::meat::types::Unschedulable {
+        db.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 1,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -961,7 +961,7 @@ mod tests {
         let pinned = |app: &mut DesiredAppEvidence, wanted: u32| {
             app.desired_replicas = wanted;
             app.placements = std::collections::BTreeMap::from([("node-3".to_string(), 1)]);
-            app.unschedulable = Some(crate::meat::types::Unschedulable {
+            app.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 0,
                 wanted,
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -1428,7 +1428,7 @@ mod tests {
     #[test]
     fn instances_say_how_much_of_a_short_app_is_placed_and_why() {
         let short = DesiredAppEvidence {
-            unschedulable: Some(crate::meat::types::Unschedulable {
+            unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 2,
                 wanted: 3,
                 reason: crate::meat::types::UnplacedReason::NoRoom.into(),
@@ -1449,7 +1449,7 @@ mod tests {
     fn pinned_on_a_draining_node(app: &str, replicas: u32) -> DesiredAppEvidence {
         DesiredAppEvidence {
             placements: std::collections::BTreeMap::from([("node-3".to_string(), replicas)]),
-            unschedulable: Some(crate::meat::types::Unschedulable {
+            unschedulable: Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 0,
                 wanted: replicas,
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -1521,7 +1521,7 @@ mod tests {
     fn an_app_short_of_more_than_its_draining_replicas_is_still_unschedulable() {
         let mut short = pinned_on_a_draining_node("pin-web", 2);
         short.desired_replicas = 3;
-        short.unschedulable = Some(crate::meat::types::Unschedulable {
+        short.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 3,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),

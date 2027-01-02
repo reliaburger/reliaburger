@@ -1810,7 +1810,7 @@ mod tests {
     fn an_unplaced_app_names_the_schedulers_reason() {
         let mut short = evidence("web", 2, Some(false));
         short.desired.scheduled_replicas = 0;
-        short.desired.unschedulable = Some(crate::meat::types::Unschedulable {
+        short.desired.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 2,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -1875,7 +1875,7 @@ mod tests {
         ]);
         assert!(assessed(&[scaled.clone()], &[held.clone()], &rows)[0].ready);
         // Not while some of its replicas found no node.
-        held.desired.unschedulable = Some(crate::meat::types::Unschedulable {
+        held.desired.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 2,
             wanted: 4,
             reason: crate::meat::types::UnplacedReason::NoRoom.into(),

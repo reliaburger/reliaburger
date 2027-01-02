@@ -539,7 +539,7 @@ pub struct DesiredAppEvidence {
     /// of how many, and why the rest have no node (#702). `None` when every
     /// replica is placed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unschedulable: Option<crate::reported::ReportedShortfall>,
+    pub unschedulable: Option<ReportedShortfall>,
     /// The nodes that hold this app's managed volumes, live or not: where
     /// each replica is placed, or when it isn't (a stopped app, a replica a
     /// forced drain holds stopped), where it last ran. Snapshot requests go there, whichever node receives them
@@ -601,6 +601,42 @@ pub struct DesiredAppEvidence {
     /// it. `None` when it was never rehearsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rehearsal: Option<crate::rehearsal::LastRehearsal>,
+}
+
+/// An app the scheduler placed only part of, as an answer has it (#702).
+///
+/// The council's [`Unschedulable`](crate::meat::types::Unschedulable) has the
+/// same fields, and the same JSON today. It's a type of its own because the
+/// two read differently: the council refuses what it doesn't know, while an
+/// answer ignores a new field and keeps a reason it can't read (#3485).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedShortfall {
+    /// Replicas placed.
+    pub placed: u32,
+    /// Replicas wanted.
+    pub wanted: u32,
+    /// Why the rest have no node.
+    pub reason: crate::reported::Reported<crate::meat::types::UnplacedReason>,
+}
+
+impl From<crate::meat::types::Unschedulable> for ReportedShortfall {
+    fn from(short: crate::meat::types::Unschedulable) -> Self {
+        Self {
+            placed: short.placed,
+            wanted: short.wanted,
+            reason: short.reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReportedShortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "placed {} of {} replicas: {}",
+            self.placed, self.wanted, self.reason
+        )
+    }
 }
 
 /// An app's CPU autoscaler (#2880): how many replicas it wants now and the
@@ -1051,6 +1087,27 @@ mod tests {
         for (name, value) in full_app_row().as_object().unwrap() {
             assert_eq!(&again[name], value, "{name}");
         }
+    }
+
+    /// The answer's shortfall and the council's are two types that say the
+    /// same: the JSON and the words are the stored record's (#3485).
+    #[test]
+    fn an_answers_shortfall_reads_as_the_councils_does() {
+        use crate::meat::types::{UnplacedReason, Unschedulable};
+        let stored = Unschedulable {
+            placed: 1,
+            wanted: 2,
+            reason: UnplacedReason::NoRoom,
+        };
+        let answer = ReportedShortfall::from(stored);
+        let json = serde_json::to_value(stored).unwrap();
+        assert_eq!(serde_json::to_value(&answer).unwrap(), json);
+        assert_eq!(answer.to_string(), stored.to_string());
+
+        let mut later = json;
+        later["since_unix_ms"] = 5.into();
+        let read: ReportedShortfall = serde_json::from_value(later).unwrap();
+        assert_eq!(read, answer);
     }
 
     /// A value this release doesn't know reads as unknown, and costs neither

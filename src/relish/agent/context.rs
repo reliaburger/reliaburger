@@ -3038,7 +3038,7 @@ mod tests {
         ];
         if ledger {
             let mut pinned = one_replica("ledger", "gym-3", false);
-            pinned.unschedulable = Some(crate::meat::types::Unschedulable {
+            pinned.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
                 placed: 0,
                 wanted: 1,
                 reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),

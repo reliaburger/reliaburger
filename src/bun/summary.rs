@@ -551,7 +551,7 @@ pub fn unseen_cover_shortfall(desired: u32, accounted: u32, unseen: &[UnseenRepl
 /// labels`.
 pub fn describe_unknown(
     unseen: &[UnseenReplicas],
-    short: Option<&crate::reported::ReportedShortfall>,
+    short: Option<&crate::bun::diagnostics::ReportedShortfall>,
 ) -> String {
     let mut text = unseen
         .iter()
@@ -2420,7 +2420,7 @@ mod tests {
         inputs.shares.pop();
         let mut ledger = desired("ledger", 1);
         ledger.placements = BTreeMap::from([("node-3".to_string(), 1)]);
-        ledger.unschedulable = Some(crate::meat::types::Unschedulable {
+        ledger.unschedulable = Some(crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 1,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
@@ -2481,7 +2481,7 @@ mod tests {
         assert!(unseen_cover_shortfall(3, 2, &unseen));
         assert!(!unseen_cover_shortfall(3, 1, &unseen));
         assert!(!unseen_cover_shortfall(1, 0, &[]));
-        let short = crate::meat::types::Unschedulable {
+        let short = crate::bun::diagnostics::ReportedShortfall {
             placed: 0,
             wanted: 1,
             reason: crate::meat::types::UnplacedReason::NoLabelMatch.into(),
