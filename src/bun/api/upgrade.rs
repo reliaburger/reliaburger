@@ -135,6 +135,19 @@ pub(super) fn note_set_aside(moved: &crate::schema_floor::SetAside) {
     });
 }
 
+/// The answer for a file that was moved: `{"outcome":"moved","file",
+/// "moved_to","reason"}`. `outcome` says what the request did, so that a
+/// reader never has to guess it from which fields are there; `moved_to`
+/// is always where the file is now.
+pub(super) fn moved_answer(moved: &crate::schema_floor::SetAside) -> serde_json::Value {
+    serde_json::json!({
+        "outcome": "moved",
+        "file": moved.file,
+        "moved_to": moved.moved_to,
+        "reason": moved.reason,
+    })
+}
+
 /// `POST /v1/upgrade/marker/set-aside`: move this node's upgrade marker
 /// to a new name beside it, if its Bun can't read it (cluster admin;
 /// audited). Answers `{"file", "moved_to", "reason"}`. 409 if the marker
@@ -155,7 +168,7 @@ pub(super) async fn upgrade_marker_set_aside_handler(
     let (status, error) = match answer {
         Ok(Ok(moved)) => {
             note_set_aside(&moved);
-            return Json(moved).into_response();
+            return Json(moved_answer(&moved)).into_response();
         }
         Ok(Err(crate::bun::BunError::Upgrade(
             refusal @ (UpgradeError::NoMarkerToSetAside { .. }

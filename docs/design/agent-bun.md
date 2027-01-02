@@ -1346,8 +1346,8 @@ Three decisions shape everything that follows, and each earns its keep against t
    would misread it with no refusal. `POST /v1/upgrade/marker/set-aside`
    (unscoped admin, audited as `upgrade.marker_set_aside`; `relish upgrade
    set-aside --node <node>`) moves a marker the node can't read to
-   `marker.json.set-aside-<UTC time>` beside it and answers `{"file",
-   "moved_to", "reason"}`; the node then takes upgrades again. It takes no
+   `marker.json.set-aside-<UTC time>` beside it and answers
+   `{"outcome":"moved", "file", "moved_to", "reason"}`; the node then takes upgrades again. It takes no
    path, refuses a marker that reads (or none), leaves the pointer to the
    next start, and is only ever an admin's request: bun archiving a marker
    by itself was the bug. It can't help when bun refuses to start.

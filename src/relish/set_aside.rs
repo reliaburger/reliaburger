@@ -65,6 +65,16 @@ pub fn prompt(record: Record, node: &str) -> String {
     )
 }
 
+/// What the node did with the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// It couldn't read the file, and moved it aside.
+    Moved,
+    /// It can read the file now, so it moved nothing and judged it.
+    Reread,
+}
+
 /// What a set-aside did, as the node answered it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetAsideReport {
@@ -72,16 +82,25 @@ pub struct SetAsideReport {
     pub node: String,
     /// Which record.
     pub record: Record,
-    /// The file Bun couldn't read, as it was named.
+    /// What the node did.
+    pub outcome: Outcome,
+    /// The file, as it was named.
     pub file: String,
-    /// Where it is now.
-    pub moved_to: String,
-    /// Why Bun couldn't read it.
-    pub reason: String,
+    /// Where it is now, if it was moved; `null` if it wasn't.
+    pub moved_to: Option<String>,
+    /// Why Bun couldn't read it, if it was moved.
+    pub reason: Option<String>,
+    /// What the node reports now, after a re-read.
+    pub state: Option<String>,
 }
 
 impl SetAsideReport {
-    /// Read the node's answer (`{"file", "moved_to", "reason"}`).
+    /// Read the node's answer: `{"outcome":"moved","file","moved_to",
+    /// "reason"}`, or `{"outcome":"reread","file","state"}` with
+    /// `moved_to` and `reason` `null`. An answer with no `outcome` is a
+    /// move, and must name where the file went. Any other outcome is one
+    /// this relish doesn't know, and is an error: relish can't say whether
+    /// anything was moved, so it doesn't report a success.
     pub fn from_answer(
         node: &str,
         record: Record,
@@ -95,21 +114,56 @@ impl SetAsideReport {
                 ))
             })
         };
+        let outcome = match &answer["outcome"] {
+            serde_json::Value::Null => Outcome::Moved,
+            serde_json::Value::String(outcome) if outcome == "moved" => Outcome::Moved,
+            serde_json::Value::String(outcome) if outcome == "reread" => Outcome::Reread,
+            other => {
+                return Err(RelishError::Os(format!(
+                    "{node} answered the set-aside with an outcome this relish doesn't know \
+                     ({other}), so it can't tell whether anything was moved: {answer}"
+                )));
+            }
+        };
+        let (moved_to, reason, state) = match outcome {
+            Outcome::Moved => (Some(field("moved_to")?), Some(field("reason")?), None),
+            Outcome::Reread => (None, None, Some(field("state")?)),
+        };
         Ok(Self {
             node: node.to_string(),
             record,
+            outcome,
             file: field("file")?,
-            moved_to: field("moved_to")?,
-            reason: field("reason")?,
+            moved_to,
+            reason,
+            state,
         })
     }
 }
 
 impl fmt::Display for SetAsideReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.outcome == Outcome::Reread {
+            writeln!(
+                f,
+                "{}: nothing was moved. Bun can read {} now.",
+                self.node, self.file
+            )?;
+            writeln!(
+                f,
+                "  It has judged the file as it does when it starts, and {} now reports {}.",
+                self.node,
+                self.state.as_deref().unwrap_or("?")
+            )?;
+            return writeln!(f, "  That is in the audit log as os.state_reread.");
+        }
         writeln!(f, "{}: moved {}", self.node, self.file)?;
-        writeln!(f, "  to {}", self.moved_to)?;
-        writeln!(f, "  Bun couldn't read it: {}", self.reason)?;
+        writeln!(f, "  to {}", self.moved_to.as_deref().unwrap_or("?"))?;
+        writeln!(
+            f,
+            "  Bun couldn't read it: {}",
+            self.reason.as_deref().unwrap_or("?")
+        )?;
         let next = match self.record {
             Record::UpgradeMarker => String::new(),
             Record::OsUpdateState => {
@@ -209,9 +263,11 @@ mod tests {
             serde_json::json!({
                 "node": "home-2",
                 "record": "os_update_state",
+                "outcome": "moved",
                 "file": "/var/lib/reliaburger/os-update.json",
                 "moved_to": "/var/lib/reliaburger/os-update.json.set-aside-20270102T101500Z",
                 "reason": "no schema number (this Bun reads schema 1)",
+                "state": null,
             })
         );
     }
@@ -230,6 +286,71 @@ mod tests {
             error.to_string().contains("without saying `moved_to`"),
             "{error}"
         );
+    }
+
+    fn reread() -> serde_json::Value {
+        serde_json::json!({
+            "outcome": "reread",
+            "file": "/var/lib/reliaburger/os-update.json",
+            "moved_to": null,
+            "reason": null,
+            "state": "failed",
+        })
+    }
+
+    /// The node could read the file after all: the command succeeded, and
+    /// says plainly that nothing was moved and what the node reports now.
+    #[test]
+    fn a_reread_is_reported_as_nothing_moved_with_the_state_now() {
+        let report =
+            SetAsideReport::from_answer("home-2", Record::OsUpdateState, &reread()).unwrap();
+        assert_eq!(report.outcome, Outcome::Reread);
+        assert_eq!(
+            report.to_string(),
+            "home-2: nothing was moved. Bun can read /var/lib/reliaburger/os-update.json now.\n  \
+             It has judged the file as it does when it starts, and home-2 now reports failed.\n  \
+             That is in the audit log as os.state_reread.\n"
+        );
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            serde_json::json!({
+                "node": "home-2",
+                "record": "os_update_state",
+                "outcome": "reread",
+                "file": "/var/lib/reliaburger/os-update.json",
+                "moved_to": null,
+                "reason": null,
+                "state": "failed",
+            })
+        );
+    }
+
+    /// An outcome this relish doesn't know is an error, never a success:
+    /// it can't say whether anything was moved. An answer with no outcome
+    /// at all is a move, and still needs its new name.
+    #[test]
+    fn an_outcome_this_relish_does_not_know_is_never_a_success() {
+        let mut later = reread();
+        later["outcome"] = serde_json::json!("quarantined");
+        let error =
+            SetAsideReport::from_answer("home-2", Record::OsUpdateState, &later).unwrap_err();
+        assert!(
+            error.to_string().starts_with(
+                "home-2 answered the set-aside with an outcome this relish doesn't know \
+                 (\"quarantined\"), so it can't tell whether anything was moved: "
+            ),
+            "{error}"
+        );
+        let mut unsaid = answer();
+        assert!(unsaid.get("outcome").is_none());
+        let report = SetAsideReport::from_answer("home-2", Record::OsUpdateState, &unsaid).unwrap();
+        assert_eq!(report.outcome, Outcome::Moved);
+        unsaid["outcome"] = serde_json::json!("moved");
+        unsaid["moved_to"] = serde_json::Value::Null;
+        assert!(SetAsideReport::from_answer("home-2", Record::OsUpdateState, &unsaid).is_err());
+        let mut stateless = reread();
+        stateless["state"] = serde_json::Value::Null;
+        assert!(SetAsideReport::from_answer("home-2", Record::OsUpdateState, &stateless).is_err());
     }
 
     #[test]

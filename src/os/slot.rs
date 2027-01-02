@@ -357,7 +357,37 @@ pub fn after_boot(saved: OsUpdateState, running: Option<&str>, count: BootCount)
     }
 }
 
-/// Why [`OsSlot::set_unreadable_state_aside`] moved nothing.
+/// What [`OsSlot::set_unreadable_state_aside`] did for a slot that
+/// reported `unreadable`. Either way the slot reports something else now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateSetAside {
+    /// The file still couldn't be read, and was moved aside.
+    Moved(SetAside),
+    /// The file reads now (the read failed only when Bun started), so
+    /// nothing was moved: the slot judged it as at start-up, and `state`
+    /// is what it reports now.
+    Reread { file: String, state: &'static str },
+}
+
+impl std::fmt::Display for StateSetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StateSetAside::Moved(moved) => write!(
+                f,
+                "an admin set the saved state aside: {} is now {} (it couldn't be read: {}); \
+                 this node takes OS updates again",
+                moved.file, moved.moved_to, moved.reason
+            ),
+            StateSetAside::Reread { file, state } => write!(
+                f,
+                "the saved OS update state {file} can be read now, so nothing was moved: Bun \
+                 has judged it as it does when it starts, and this node now reports {state}"
+            ),
+        }
+    }
+}
+
+/// Why [`OsSlot::set_unreadable_state_aside`] did nothing of the kind.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SetAsideError {
     /// The slot read its saved state when Bun started, or there was none.
@@ -366,14 +396,6 @@ pub enum SetAsideError {
          to set aside"
     )]
     Readable { state: &'static str },
-    /// The read failed when Bun started, and works now. The file is the
-    /// record of the last update, so it stays, and the slot has judged it
-    /// as it would have at start-up: `state` is what it reports now.
-    #[error(
-        "the saved OS update state {file} can be read now, so nothing was moved: Bun has \
-         judged it as it does when it starts, and this node now reports {state}"
-    )]
-    ReadableNow { file: String, state: &'static str },
     /// The file has gone since Bun started. No file is idle.
     #[error(
         "there is no saved OS update state at {file} any more, so there is nothing to set \
@@ -717,11 +739,11 @@ impl OsSlot {
     /// The file is read again first. If it reads now (the failure at
     /// start-up was a passing one), nothing is moved: it is judged as at
     /// start-up ([`judge_saved`]), the slot reports the verdict in place of
-    /// `unreadable`, and the answer is [`SetAsideError::ReadableNow`]. That
+    /// `unreadable`, and the answer is [`StateSetAside::Reread`]. That
     /// happens once: afterwards the slot's state is one it read, and a
     /// request is refused as [`SetAsideError::Readable`] before any file
     /// is opened. A file that has gone is idle, as no file is.
-    pub async fn set_unreadable_state_aside(&self) -> Result<SetAside, SetAsideError> {
+    pub async fn set_unreadable_state_aside(&self) -> Result<StateSetAside, SetAsideError> {
         // Held across the re-read and the move, so no update begins, and
         // no second request judges the file, in between.
         let mut state = self.state.lock().await;
@@ -756,27 +778,22 @@ impl OsSlot {
         .unwrap_or_else(|error| Reread::MoveFailed(error.to_string()));
         match found {
             Reread::Moved(moved) => {
-                crate::diag!(
-                    "bun: os update: an admin set the saved state aside: {} is now {} (it \
-                     couldn't be read: {}); this node takes OS updates again",
-                    moved.file,
-                    moved.moved_to,
-                    moved.reason
-                );
+                let moved = StateSetAside::Moved(moved);
+                crate::diag!("bun: os update: {moved}");
                 *state = OsUpdateState::Idle;
                 Ok(moved)
             }
             Reread::Judged(judged, trial) => {
-                let refusal = SetAsideError::ReadableNow {
+                let reread = StateSetAside::Reread {
                     file,
                     state: state_name(&judged),
                 };
-                crate::diag!("bun: os update: {refusal}");
+                crate::diag!("bun: os update: {reread}");
                 // Nothing holds `trial` while it waits for `state`, so the
                 // order can't deadlock.
                 *self.trial.lock().await = trial;
                 *state = judged;
-                Err(refusal)
+                Ok(reread)
             }
             Reread::Gone => {
                 *state = OsUpdateState::Idle;
@@ -1858,7 +1875,9 @@ mod tests {
         );
         assert!(slot.begin(&update).await.is_err());
 
-        let moved = slot.set_unreadable_state_aside().await.unwrap();
+        let StateSetAside::Moved(moved) = slot.set_unreadable_state_aside().await.unwrap() else {
+            panic!("nothing was moved");
+        };
 
         assert_eq!(moved.file, state_file.display().to_string());
         let moved_to = PathBuf::from(&moved.moved_to);
@@ -1985,8 +2004,15 @@ mod tests {
             false,
         );
 
-        let answer = slot.set_unreadable_state_aside().await.unwrap_err();
+        let answer = slot.set_unreadable_state_aside().await.unwrap();
 
+        assert!(matches!(
+            &answer,
+            StateSetAside::Reread {
+                state: "failed",
+                ..
+            }
+        ));
         assert_eq!(
             answer.to_string(),
             format!(
@@ -2032,10 +2058,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rebooting = rebooting_into("2026.42.0");
         let (slot, paths) = slot_whose_state_reads_again(dir.path(), &rebooting, "2026.42.0", true);
-        let first = slot.set_unreadable_state_aside().await.unwrap_err();
+        let first = slot.set_unreadable_state_aside().await.unwrap();
         assert_eq!(
             first,
-            SetAsideError::ReadableNow {
+            StateSetAside::Reread {
                 file: paths.state_file.display().to_string(),
                 state: "idle",
             }
@@ -2067,8 +2093,8 @@ mod tests {
         let (slot, paths) =
             slot_whose_state_reads_again(dir.path(), &rebooting, "2026.41.0", false);
         assert!(matches!(
-            slot.set_unreadable_state_aside().await.unwrap_err(),
-            SetAsideError::ReadableNow {
+            slot.set_unreadable_state_aside().await.unwrap(),
+            StateSetAside::Reread {
                 state: "failed",
                 ..
             }

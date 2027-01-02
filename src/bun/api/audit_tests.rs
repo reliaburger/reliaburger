@@ -1390,6 +1390,8 @@ async fn setting_an_unreadable_upgrade_marker_aside_is_audited_with_what_moved()
 
     let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    let answer: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(answer["outcome"], "moved");
     let moved: crate::schema_floor::SetAside = serde_json::from_str(&reply).unwrap();
     assert_eq!(moved.file, marker.display().to_string());
     assert!(
@@ -1464,6 +1466,8 @@ async fn setting_an_unreadable_os_update_state_aside_is_audited_with_what_moved(
 
     let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    let answer: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(answer["outcome"], "moved");
     let moved: crate::schema_floor::SetAside = serde_json::from_str(&reply).unwrap();
     assert_eq!(moved.file, state_file.display().to_string());
     assert_eq!(moved.reason, "no schema number (this Bun reads schema 1)");
@@ -1528,12 +1532,22 @@ async fn a_saved_os_update_state_that_reads_again_is_judged_not_moved_and_audite
     let route = "/v1/os/state/set-aside";
     let file = state_file.display().to_string();
 
+    // The request did what was wanted (the node no longer reports
+    // `unreadable`), so it succeeds, and says that nothing was moved.
     let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-    assert!(
-        reply.contains("can be read now, so nothing was moved") && reply.contains("reports failed"),
-        "{reply}"
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+        serde_json::json!({
+            "outcome": "reread",
+            "file": file,
+            "moved_to": null,
+            "reason": null,
+            "state": "failed",
+        })
     );
+    // A reader that only knows a move can't take this for one.
+    assert!(serde_json::from_str::<crate::schema_floor::SetAside>(&reply).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     assert!(audit.records("os.state_set_aside").await.is_empty());
     let records = audit.records("os.state_reread").await;

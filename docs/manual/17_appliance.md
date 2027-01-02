@@ -1391,15 +1391,20 @@ image or from a support request. `--yes` skips the question.
 Sometimes the file was fine all along, and only the read failed when bun
 started. The command finds that out, because bun reads the file again
 before it moves anything. Nothing is moved then. Bun judges the file there
-and then, just as it would have at start-up, and the command ends with what
-the node reports now:
+and then, just as it would have at start-up, and the command succeeds and
+tells you what the node reports now:
 
 ```
-the saved OS update state /var/lib/reliaburger/os-update.json can be read now, so nothing was moved: Bun has judged it as it does when it starts, and this node now reports failed
+home-2: nothing was moved. Bun can read /var/lib/reliaburger/os-update.json now.
+  It has judged the file as it does when it starts, and home-2 now reports failed.
+  That is in the audit log as os.state_reread.
 ```
 
-That's audited as `os.state_reread`. `failed` here means the update fell
-back, as `relish os status` and `relish wtf` will now tell you.
+`failed` here means the update fell back, as `relish os status` and `relish
+wtf` will now tell you. With `-o json` the answer's `outcome` is `reread`
+and its `moved_to` is `null`; after a move, `outcome` is `moved`. Ask a
+second time and the command is refused: the node can read its state, so
+there's nothing left to do.
 
 A node whose state your `relish` or the leader can't decode (`reports an
 update state this relish doesn't know`) is never counted as idle or as
@@ -1424,32 +1429,55 @@ upgrade startup recovery failed: an upgrade is in flight on this node, and neith
 The message tells you to point the `bun` symlink at a version and move both
 files away. On a lab image you can, over SSH. On a published image you
 can't: there's no login, and nothing in this release repairs it from
-outside. What's left is to reinstall the machine. Nobody has tested the
-steps below on a real cluster yet, so take them as the best we know, and
-not as a procedure we've proved:
+outside. The only repair is to reinstall it. We haven't tested this yet, so
+keep a backup of anything you need from that machine, and take the steps
+below as the best we know, not as a procedure we've proved.
 
-1. Move what you can off the node first. Reinstalling erases its disk, so
-   its volumes go with it. An app with replicas elsewhere, or a standby,
-   carries on; anything that lived only on that disk is lost.
-2. Don't run `relish decommission-node` on it. That retires the node's name
-   for good, and the cluster refuses a join under a retired name. The claim
-   in step 4 sends the machine the seed it was first given, with that same
-   name, so you'd erase the disk and then find the machine locked out.
-3. Network-boot the machine again with `relish netboot` and its
-   `--reinstall`, and answer `y` when it says the disk holds a node's data
-   ("Serve them" and "Install" above).
-4. Claim it again with `relish machines claim` and the cluster's directory,
-   without `--create` ("Claim them" above). relish knows the machine by its
-   MAC address, so it sends the seed it saved for it, with a new join
-   token, and the machine should come back under its old name.
+One thing decides whether it's safe at all: the node's council seat. With
+bun down, the node may still be a voter. A voter that comes back under its
+name with an empty disk has forgotten how it voted and everything it
+stored, and the cluster doesn't notice. It counts the node as the voter it
+was, and the node can then help elect a leader that is missing data the
+cluster already accepted. So the machine must lose its seat first, and it
+only loses it while it's switched off and another node can take the seat.
 
-Never do this with the cluster's first machine, the one `--create` made the
-cluster from. Its saved seed is the one that creates the cluster, so a
-reinstalled first machine would start a second cluster with the same name
-and wouldn't join yours. For that machine there's no safe way today: leave
-it as it is, and report it.
+1. Reinstalling deletes the volumes on the machine, so move them to another
+   node if you still can. With bun down on it you may not be able to; an app
+   with replicas elsewhere, or a standby, carries on, and anything that
+   lived only on that disk is lost.
+2. Switch the machine off. Don't run `relish decommission-node` on it: that
+   retires the node's name for good, the cluster refuses a join under a
+   retired name, and the claim in step 4 sends the machine its old name.
+3. Wait until the council has given the seat to another node. Ask the
+   current leader who is on its council:
 
-Workloads on the node keep running until you reinstall, with nothing
+   ```sh
+   relish council status --output json | jq '.nodes[] | select(.role == "leader")
+     | {leader: .node_id, council: [.members[] | select(.voter) | .name],
+        learners: [.members[] | select(.voter | not) | .name]}'
+   ```
+
+   Go on only when there's one answer and it names the machine in neither
+   `council` nor `learners`. The council gives a seat away after the machine
+   has been off for 30 seconds or more, and usually needs a spare node for
+   it: one that is up, has no seat and can take this one. If the leader
+   still names the machine after a few minutes, it's keeping its seat, as it
+   always does in a cluster of three, where every node has one. Then
+   there's no safe way to reinstall it today. Leave it switched off, and
+   report it.
+4. Boot the installer with `relish netboot --reinstall` (answer `y` when it
+   says the disk holds a node's data), then run `relish machines claim` with
+   your cluster directory and the machine's MAC address, without `--create`.
+   relish sends the seed it saved for that machine, with a new join token,
+   and the machine should come back under its old name, as a node without a
+   seat.
+
+**Never do this with the cluster's first machine**, the one `--create` made
+the cluster from: its saved seed is the one that creates the cluster, so it
+would start a second cluster. There's no safe way for that machine today.
+Leave that one switched off, and report it.
+
+Workloads on the node keep running until you switch it off, with nothing
 supervising them. It takes both files being unreadable at once, which so
 far has only happened in tests that damage them on purpose. If it happens
 to you, please report the message before you reinstall.

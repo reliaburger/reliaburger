@@ -73,52 +73,72 @@ pub(super) async fn os_state_set_aside_handler(
             "this node isn't an appliance, so it has no saved OS update state",
         );
     };
-    match slot.set_unreadable_state_aside().await {
-        Ok(moved) => {
+    use crate::os::slot::{SetAsideError, StateSetAside};
+    // What the slot found when nothing was moved and what it reports
+    // changed all the same: the file, the state now, the words for the
+    // record, and the answer.
+    let (file, now, found, answer) = match slot.set_unreadable_state_aside().await {
+        Ok(StateSetAside::Moved(moved)) => {
             super::upgrade::note_set_aside(&moved);
-            Json(moved).into_response()
+            return Json(super::upgrade::moved_answer(&moved)).into_response();
         }
-        Err(error @ crate::os::slot::SetAsideError::Move { .. }) => {
-            refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        // The file reads again: the node no longer reports `unreadable`,
+        // which is what was asked for, so this is a success. `moved_to`
+        // and `reason` are `null`, as nothing was moved: a reader that
+        // only knows a move can't take this for one.
+        Ok(StateSetAside::Reread { file, state }) => {
+            let answer = Json(serde_json::json!({
+                "outcome": "reread",
+                "file": file,
+                "moved_to": null,
+                "reason": null,
+                "state": state,
+            }))
+            .into_response();
+            (file, state, "can be read now", answer)
         }
-        Err(refusal) => {
-            // Nothing was moved, so the route's own record isn't made. But
-            // a file that reads again, or has gone, changed what this node
-            // reports: that is recorded, under its own action.
-            use crate::os::slot::SetAsideError::{Gone, ReadableNow};
-            let reread = match &refusal {
-                ReadableNow { file, state } => Some((file.clone(), *state, "can be read now")),
-                Gone { file } => Some((file.clone(), "idle", "is gone")),
-                _ => None,
+        Err(error @ SetAsideError::Move { .. }) => {
+            return refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+        Err(gone @ SetAsideError::Gone { .. }) => {
+            let answer = refuse(StatusCode::CONFLICT, gone.to_string());
+            let SetAsideError::Gone { file } = gone else {
+                return answer;
             };
-            if let Some((file, now, found)) = reread {
-                record_caller_action(
-                    &state,
-                    auth.as_deref(),
-                    CallerAction {
-                        kind: crate::bun::events::EventKind::Operation,
-                        severity: crate::bun::events::EventSeverity::Info,
-                        action: "os.state_reread",
-                        app: None,
-                        namespace: None,
-                        node: None,
-                        message: format!(
-                            "os.state_reread by {} ({file} {found}, and nothing was moved; \
-                             this node reports {now})",
-                            audit_principal(auth.as_deref()).1
-                        ),
-                        details: [
-                            ("file".to_string(), file),
-                            ("state".to_string(), now.to_string()),
-                        ]
-                        .into(),
-                    },
-                )
-                .await;
-            }
-            refuse(StatusCode::CONFLICT, refusal.to_string())
+            (file, "idle", "is gone", answer)
         }
-    }
+        Err(refusal) => return refuse(StatusCode::CONFLICT, refusal.to_string()),
+    };
+    record_caller_action(
+        &state,
+        auth.as_deref(),
+        CallerAction {
+            kind: crate::bun::events::EventKind::Operation,
+            severity: crate::bun::events::EventSeverity::Info,
+            action: "os.state_reread",
+            app: None,
+            namespace: None,
+            node: None,
+            message: format!(
+                "os.state_reread by {} ({file} {found}, and nothing was moved; this node \
+                 reports {now})",
+                audit_principal(auth.as_deref()).1
+            ),
+            details: [
+                ("file".to_string(), file),
+                ("state".to_string(), now.to_string()),
+            ]
+            .into(),
+        },
+    )
+    .await;
+    // The record above is this request's whole record: the route's own
+    // action says a file was set aside, and none was.
+    let mut answer = answer;
+    answer
+        .extensions_mut()
+        .insert(super::audit::AuditedByHandler);
+    answer
 }
 
 /// Where this node's `netlog.conf` lives: the ESP on an appliance, `None`

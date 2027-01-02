@@ -28,6 +28,14 @@ pub(crate) struct AuditedRoute {
     pub(crate) app_parameter: &'static str,
 }
 
+/// Marks a successful answer whose handler wrote the request's audit
+/// record itself, under another action than its route's, because the
+/// request ended in another way than the route's action says: a set-aside
+/// that moved nothing records `os.state_reread`, not `os.state_set_aside`.
+/// The layer then adds no record of its own.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AuditedByHandler;
+
 const fn audited(
     method: RouteMethod,
     path: &'static str,
@@ -498,6 +506,10 @@ pub(super) async fn audit_layer(
         if state.cluster_http.scheme() == "https"
             && response.extensions().get::<AuditedByLeader>().is_some()
         {
+            return response;
+        }
+        // The handler recorded this outcome under another action.
+        if response.extensions().get::<AuditedByHandler>().is_some() {
             return response;
         }
         let record = record_route(&state, auth.as_ref(), route, parameters, audited.note);

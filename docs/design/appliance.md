@@ -749,8 +749,11 @@ on an appliance, where nobody can reach the file: the node moves it to
 nothing it can read, and is never done by bun itself. It reads the file
 again first. A file that reads now (the read at start-up failed in
 passing) is not moved: it is judged once, as at start-up (`judge_saved`),
-the slot reports the verdict in place of `unreadable`, the answer is a 409
-saying so, and the request is audited as `os.state_reread`. A second
+the slot reports the verdict in place of `unreadable`, and the request
+succeeds with `{"outcome":"reread","file":…,"moved_to":null,"reason":null,
+"state":…}`, audited as `os.state_reread` and not as a set-aside. A move
+answers `"outcome":"moved"`. A reader that doesn't know an `outcome` must
+not take it for a success. A second
 request finds a state the slot read and is refused before any file is
 opened, so a saved state is never judged twice. A reader of `os_update` (the leader, `relish`)
 takes a value it can't decode for `unknown`, never for Idle. The rollout
