@@ -1388,6 +1388,19 @@ record of its last update. Nothing reads the file under its new name; it
 stays on the node's data partition for whoever looks into it later, on a lab
 image or from a support request. `--yes` skips the question.
 
+Sometimes the file was fine all along, and only the read failed when bun
+started. The command finds that out, because bun reads the file again
+before it moves anything. Nothing is moved then. Bun judges the file there
+and then, just as it would have at start-up, and the command ends with what
+the node reports now:
+
+```
+the saved OS update state /var/lib/reliaburger/os-update.json can be read now, so nothing was moved: Bun has judged it as it does when it starts, and this node now reports failed
+```
+
+That's audited as `os.state_reread`. `failed` here means the update fell
+back, as `relish os status` and `relish wtf` will now tell you.
+
 A node whose state your `relish` or the leader can't decode (`reports an
 update state this relish doesn't know`) is never counted as idle or as
 updated either. That one isn't the node's trouble: use the `relish` of the
@@ -1411,16 +1424,35 @@ upgrade startup recovery failed: an upgrade is in flight on this node, and neith
 The message tells you to point the `bun` symlink at a version and move both
 files away. On a lab image you can, over SSH. On a published image you
 can't: there's no login, and nothing in this release repairs it from
-outside. What's left is to reinstall the machine. Take the node out of the
-cluster with `relish decommission-node`, network-boot the machine again
-with `relish netboot` and its `--reinstall` (answer `y` when it says the
-disk holds a node's data) and claim it again, as in "Serve them", "Install"
-and "Claim them" above. That erases the node's disk, so its volumes go with it: an app
-with replicas elsewhere, or a standby, carries on, and anything that lived
-only there is lost. Workloads on the node keep running until then, with
-nothing supervising them. It takes both files being unreadable at once,
-which so far has only happened in tests that damage them on purpose. If it
-happens to you, please report the message before you reinstall.
+outside. What's left is to reinstall the machine. Nobody has tested the
+steps below on a real cluster yet, so take them as the best we know, and
+not as a procedure we've proved:
+
+1. Move what you can off the node first. Reinstalling erases its disk, so
+   its volumes go with it. An app with replicas elsewhere, or a standby,
+   carries on; anything that lived only on that disk is lost.
+2. Don't run `relish decommission-node` on it. That retires the node's name
+   for good, and the cluster refuses a join under a retired name. The claim
+   in step 4 sends the machine the seed it was first given, with that same
+   name, so you'd erase the disk and then find the machine locked out.
+3. Network-boot the machine again with `relish netboot` and its
+   `--reinstall`, and answer `y` when it says the disk holds a node's data
+   ("Serve them" and "Install" above).
+4. Claim it again with `relish machines claim` and the cluster's directory,
+   without `--create` ("Claim them" above). relish knows the machine by its
+   MAC address, so it sends the seed it saved for it, with a new join
+   token, and the machine should come back under its old name.
+
+Never do this with the cluster's first machine, the one `--create` made the
+cluster from. Its saved seed is the one that creates the cluster, so a
+reinstalled first machine would start a second cluster with the same name
+and wouldn't join yours. For that machine there's no safe way today: leave
+it as it is, and report it.
+
+Workloads on the node keep running until you reinstall, with nothing
+supervising them. It takes both files being unreadable at once, which so
+far has only happened in tests that damage them on purpose. If it happens
+to you, please report the message before you reinstall.
 
 `relish wtf` warns about a node whose update failed, about one that can't
 read its saved update state, and about nodes left on different versions.

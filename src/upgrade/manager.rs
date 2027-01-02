@@ -687,6 +687,19 @@ impl UpgradeManager {
     /// takes upgrades again. Nothing else is touched: a boot pointer left
     /// behind names a marker that is gone, and the next start removes it.
     ///
+    /// One thing can be lost with the pointer (accepted in review). The
+    /// previous version records a revert whose marker it can't read from
+    /// the pointer, and retries at each start while that history write
+    /// fails. If it had not succeeded when the marker is set aside, the
+    /// next start finds a pointer with no marker, takes the upgrade for
+    /// ended and removes the pointer: the revert is then missing from the
+    /// history, and the leader never sees this node report it.
+    ///
+    /// There is no verdict to refresh here, unlike the OS slot's: the
+    /// manager holds nothing about the marker in memory. `status`,
+    /// `prepare` and this call each read the file, so a marker that reads
+    /// again is simply read, and this call refuses it as readable.
+    ///
     /// A marker this Bun can read is refused
     /// ([`UpgradeError::MarkerReadable`]), and so is a node with none
     /// ([`UpgradeError::NoMarkerToSetAside`]). Bun never calls this by

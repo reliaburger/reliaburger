@@ -367,12 +367,13 @@ pub enum SetAsideError {
     )]
     Readable { state: &'static str },
     /// The read failed when Bun started, and works now. The file is the
-    /// record of the last update, so it stays.
+    /// record of the last update, so it stays, and the slot has judged it
+    /// as it would have at start-up: `state` is what it reports now.
     #[error(
-        "the saved OS update state {file} can be read now, so it stays where it is; Bun \
-         judges it when it next starts (on an appliance, when the node reboots)"
+        "the saved OS update state {file} can be read now, so nothing was moved: Bun has \
+         judged it as it does when it starts, and this node now reports {state}"
     )]
-    ReadableNow { file: String },
+    ReadableNow { file: String, state: &'static str },
     /// The file has gone since Bun started. No file is idle.
     #[error(
         "there is no saved OS update state at {file} any more, so there is nothing to set \
@@ -401,6 +402,52 @@ fn state_name(state: &OsUpdateState) -> &'static str {
 /// node's name here, so the text asks for it.
 const SET_ASIDE_HINT: &str =
     "`relish os set-aside --node NODE`, with this node's name, moves the file aside";
+
+/// Judge `saved`, the state read from `os-update.json`, for a Bun running
+/// `running`: what the slot reports, and whether this is a trial boot of
+/// the update. The verdict is saved, as every start saves it.
+///
+/// This is the one place a saved state is judged: [`OsSlot::new`] at
+/// start-up, and [`OsSlot::set_unreadable_state_aside`] for a file whose
+/// read failed then and works now. It counts nothing itself. systemd-boot
+/// counted the boot, and its count stays in the EFI variable for the whole
+/// boot, so the verdict is the same whenever in this boot it is reached.
+/// What must not happen is judging a state twice: a saved `rebooting` that
+/// became `failed` would be judged again as a fresh failure. The slot's
+/// state guards that, since only a slot still reporting `unreadable` gets
+/// here after start-up. Blocking: run it off the runtime.
+fn judge_saved(
+    paths: &SlotPaths,
+    running: Option<&str>,
+    saved: OsUpdateState,
+) -> (OsUpdateState, bool) {
+    let count = BootCount::from_variable(
+        std::fs::read(&paths.boot_count).ok().as_deref(),
+        esp_entries(&paths.esp_entries).as_deref(),
+    );
+    let saved = after_boot(saved, running, count);
+    let _ = save(&paths.state_file, &saved);
+    // On a trial boot of the target, `Rebooting` stays on disk for the
+    // next start to judge, but the reboot is done: nothing is under way.
+    let trial = matches!(
+        &saved,
+        OsUpdateState::Rebooting { target } if running == Some(target.as_str())
+    );
+    let state = if trial { OsUpdateState::Idle } else { saved };
+    (state, trial)
+}
+
+/// What [`OsSlot::set_unreadable_state_aside`] found on disk.
+enum Reread {
+    /// Still unreadable, and moved aside.
+    Moved(SetAside),
+    /// Readable now: the verdict [`judge_saved`] reached, and the trial.
+    Judged(OsUpdateState, bool),
+    /// No file any more.
+    Gone,
+    /// Still unreadable, and the move failed.
+    MoveFailed(String),
+}
 
 /// What [`OsSlot::begin`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,19 +610,7 @@ impl OsSlot {
                 });
             }
         };
-        let count = BootCount::from_variable(
-            std::fs::read(&paths.boot_count).ok().as_deref(),
-            esp_entries(&paths.esp_entries).as_deref(),
-        );
-        let saved = after_boot(saved, running.as_deref(), count);
-        let _ = save(&paths.state_file, &saved);
-        // On a trial boot of the target, `Rebooting` stays on disk for the
-        // next start to judge, but the reboot is done: nothing is under way.
-        let trial = matches!(
-            &saved,
-            OsUpdateState::Rebooting { target } if running.as_deref() == Some(target.as_str())
-        );
-        let state = if trial { OsUpdateState::Idle } else { saved };
+        let (state, trial) = judge_saved(&paths, running.as_deref(), saved);
         Arc::new(Self {
             paths,
             arch: arch.to_string(),
@@ -679,11 +714,16 @@ impl OsSlot {
     /// reports idle (no file is idle), and the node takes updates again,
     /// with no restart. Bun never calls this by itself (#3492).
     ///
-    /// It is refused when there is nothing unreadable: the state was read
-    /// at start-up, or the file reads now, or it has gone.
+    /// The file is read again first. If it reads now (the failure at
+    /// start-up was a passing one), nothing is moved: it is judged as at
+    /// start-up ([`judge_saved`]), the slot reports the verdict in place of
+    /// `unreadable`, and the answer is [`SetAsideError::ReadableNow`]. That
+    /// happens once: afterwards the slot's state is one it read, and a
+    /// request is refused as [`SetAsideError::Readable`] before any file
+    /// is opened. A file that has gone is idle, as no file is.
     pub async fn set_unreadable_state_aside(&self) -> Result<SetAside, SetAsideError> {
-        // Held across the move, so no update begins between the check
-        // and the rename.
+        // Held across the re-read and the move, so no update begins, and
+        // no second request judges the file, in between.
         let mut state = self.state.lock().await;
         let OsUpdateState::Unreadable { file, .. } = &*state else {
             return Err(SetAsideError::Readable {
@@ -691,35 +731,31 @@ impl OsSlot {
             });
         };
         let file = file.clone();
-        let path = self.paths.state_file.clone();
+        let paths = self.paths.clone();
+        let running = self.running.clone();
         let named = file.clone();
-        let moved = tokio::task::spawn_blocking(move || {
-            let reason = match load(&path) {
-                Ok(Some(_)) => return Err(SetAsideError::ReadableNow { file: named }),
-                Ok(None) => return Err(SetAsideError::Gone { file: named }),
+        let found = tokio::task::spawn_blocking(move || {
+            let reason = match load(&paths.state_file) {
+                Ok(Some(saved)) => {
+                    let (judged, trial) = judge_saved(&paths, running.as_deref(), saved);
+                    return Reread::Judged(judged, trial);
+                }
+                Ok(None) => return Reread::Gone,
                 Err(reason) => reason,
             };
-            match crate::schema_floor::set_aside(&path, std::time::SystemTime::now()) {
-                Ok(moved_to) => Ok(SetAside {
+            match crate::schema_floor::set_aside(&paths.state_file, std::time::SystemTime::now()) {
+                Ok(moved_to) => Reread::Moved(SetAside {
                     file: named,
                     moved_to: moved_to.display().to_string(),
                     reason,
                 }),
-                Err(error) => Err(SetAsideError::Move {
-                    file: named,
-                    error: error.to_string(),
-                }),
+                Err(error) => Reread::MoveFailed(error.to_string()),
             }
         })
         .await
-        .unwrap_or_else(|error| {
-            Err(SetAsideError::Move {
-                file,
-                error: error.to_string(),
-            })
-        });
-        match &moved {
-            Ok(moved) => {
+        .unwrap_or_else(|error| Reread::MoveFailed(error.to_string()));
+        match found {
+            Reread::Moved(moved) => {
                 crate::diag!(
                     "bun: os update: an admin set the saved state aside: {} is now {} (it \
                      couldn't be read: {}); this node takes OS updates again",
@@ -728,11 +764,26 @@ impl OsSlot {
                     moved.reason
                 );
                 *state = OsUpdateState::Idle;
+                Ok(moved)
             }
-            Err(SetAsideError::Gone { .. }) => *state = OsUpdateState::Idle,
-            Err(_) => {}
+            Reread::Judged(judged, trial) => {
+                let refusal = SetAsideError::ReadableNow {
+                    file,
+                    state: state_name(&judged),
+                };
+                crate::diag!("bun: os update: {refusal}");
+                // Nothing holds `trial` while it waits for `state`, so the
+                // order can't deadlock.
+                *self.trial.lock().await = trial;
+                *state = judged;
+                Err(refusal)
+            }
+            Reread::Gone => {
+                *state = OsUpdateState::Idle;
+                Err(SetAsideError::Gone { file })
+            }
+            Reread::MoveFailed(error) => Err(SetAsideError::Move { file, error }),
         }
-        moved
     }
 
     async fn update(&self, directive: OsDirective) {
@@ -1886,31 +1937,157 @@ mod tests {
         }
     }
 
-    /// The read failed when Bun started and works now (a passing I/O
-    /// error): the file is sound, so it stays, and the refusal says when
-    /// it is judged. A file that has gone is idle again, as no file is.
+    /// A slot whose read failed when Bun started (the file didn't decode)
+    /// and whose file reads now, as after a passing I/O error: the slot,
+    /// and the paths it was made with. `running` is the image it runs, and
+    /// `counted` says whether systemd-boot counted this boot.
+    fn slot_whose_state_reads_again(
+        dir: &Path,
+        saved: &OsUpdateState,
+        running: &str,
+        counted: bool,
+    ) -> (Arc<OsSlot>, SlotPaths) {
+        let state_file = dir.join("os-update.json");
+        std::fs::write(&state_file, b"\0\0\0").unwrap();
+        let boot_count = dir.join("LoaderBootCountPath");
+        if counted {
+            std::fs::write(&boot_count, b"").unwrap();
+        }
+        let paths = SlotPaths {
+            state_file: state_file.clone(),
+            boot_count,
+            boot_complete: vec!["false".into()],
+            ..SlotPaths::default()
+        };
+        let slot = OsSlot::new(paths.clone(), "x86_64", Vec::new(), Some(running.into()));
+        std::fs::write(&state_file, encode(saved).unwrap()).unwrap();
+        (slot, paths)
+    }
+
+    fn rebooting_into(target: &str) -> OsUpdateState {
+        OsUpdateState::Rebooting {
+            target: target.into(),
+        }
+    }
+
+    /// The read failed when Bun started and works now. The file is the
+    /// record of the last update, so it isn't moved: the slot judges it as
+    /// start-up does (here a fallback), reports the verdict in place of
+    /// `unreadable`, and saves it, exactly as a slot started on the same
+    /// file would. The answer says that nothing was moved.
     #[tokio::test]
-    async fn a_state_that_reads_now_stays_and_one_that_has_gone_is_idle() {
+    async fn a_state_that_reads_now_is_judged_as_at_start_up_and_nothing_is_moved() {
         let dir = tempfile::tempdir().unwrap();
-        let (slot, state_file, _) = slot_over_a_state_it_cannot_decode(dir.path());
-        let rebooting = encode(&OsUpdateState::Rebooting {
-            target: "2026.42.0".into(),
-        })
-        .unwrap();
-        std::fs::write(&state_file, &rebooting).unwrap();
-        let refused = slot.set_unreadable_state_aside().await.unwrap_err();
+        let (slot, paths) = slot_whose_state_reads_again(
+            dir.path(),
+            &rebooting_into("2026.42.0"),
+            "2026.41.0",
+            false,
+        );
+
+        let answer = slot.set_unreadable_state_aside().await.unwrap_err();
+
         assert_eq!(
-            refused,
+            answer.to_string(),
+            format!(
+                "the saved OS update state {} can be read now, so nothing was moved: Bun has \
+                 judged it as it does when it starts, and this node now reports failed",
+                paths.state_file.display()
+            )
+        );
+        let judged = slot.state().await;
+        assert!(
+            matches!(&judged, OsUpdateState::Failed { target, reason }
+                if target == "2026.42.0" && reason.starts_with("booted 2026.41.0 instead")),
+            "{judged:?}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "moved");
+        let on_disk = std::fs::read(&paths.state_file).unwrap();
+        assert_eq!(on_disk, encode(&judged).unwrap());
+        // A slot started on the file as it was would have said the same.
+        let other = tempfile::tempdir().unwrap();
+        let state_file = other.path().join("os-update.json");
+        std::fs::write(&state_file, encode(&rebooting_into("2026.42.0")).unwrap()).unwrap();
+        let started = OsSlot::new(
+            SlotPaths {
+                state_file,
+                boot_count: other.path().join("LoaderBootCountPath"),
+                ..SlotPaths::default()
+            },
+            "x86_64",
+            Vec::new(),
+            Some("2026.41.0".into()),
+        );
+        assert_eq!(started.state().await, judged);
+    }
+
+    /// The verdict is reached once. A second request finds a state the
+    /// slot can read and does nothing: it can't judge the saved state
+    /// again, so a trial boot isn't taken for a fallback or a blessed boot,
+    /// and a failure isn't judged as if it had just been saved.
+    #[tokio::test]
+    async fn a_state_that_reads_now_is_never_judged_a_second_time() {
+        // A counted boot of the target: on trial, with `rebooting` kept on
+        // disk for the next start to judge.
+        let dir = tempfile::tempdir().unwrap();
+        let rebooting = rebooting_into("2026.42.0");
+        let (slot, paths) = slot_whose_state_reads_again(dir.path(), &rebooting, "2026.42.0", true);
+        let first = slot.set_unreadable_state_aside().await.unwrap_err();
+        assert_eq!(
+            first,
             SetAsideError::ReadableNow {
-                file: state_file.display().to_string()
+                file: paths.state_file.display().to_string(),
+                state: "idle",
             }
         );
-        assert_eq!(std::fs::read(&state_file).unwrap(), rebooting);
-        assert!(matches!(
-            slot.state().await,
-            OsUpdateState::Unreadable { .. }
-        ));
+        assert_eq!(slot.state().await, OsUpdateState::Idle);
+        assert!(slot.on_trial().await, "the trial was lost");
+        let kept = encode(&rebooting).unwrap();
+        assert_eq!(std::fs::read(&paths.state_file).unwrap(), kept);
+        for _again in 0..2 {
+            assert_eq!(
+                slot.set_unreadable_state_aside().await.unwrap_err(),
+                SetAsideError::Readable { state: "idle" }
+            );
+            assert!(slot.on_trial().await);
+            assert_eq!(std::fs::read(&paths.state_file).unwrap(), kept);
+        }
+        let update = directive(
+            "2026.43.0",
+            "http://127.0.0.1:1/os-channel/os-channel.json".into(),
+        );
+        assert!(
+            slot.begin(&update).await.is_err(),
+            "a trial boot took an update"
+        );
 
+        // A fallback: failed once, and the saved failure isn't touched by
+        // a second request (judged again on the target it would go idle).
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, paths) =
+            slot_whose_state_reads_again(dir.path(), &rebooting, "2026.41.0", false);
+        assert!(matches!(
+            slot.set_unreadable_state_aside().await.unwrap_err(),
+            SetAsideError::ReadableNow {
+                state: "failed",
+                ..
+            }
+        ));
+        let failed = std::fs::read(&paths.state_file).unwrap();
+        let state = slot.state().await;
+        assert_eq!(
+            slot.set_unreadable_state_aside().await.unwrap_err(),
+            SetAsideError::Readable { state: "failed" }
+        );
+        assert_eq!(std::fs::read(&paths.state_file).unwrap(), failed);
+        assert_eq!(slot.state().await, state);
+    }
+
+    /// A file that has gone since Bun started is idle again, as no file is.
+    #[tokio::test]
+    async fn a_state_that_has_gone_is_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, state_file, _) = slot_over_a_state_it_cannot_decode(dir.path());
         std::fs::remove_file(&state_file).unwrap();
         let gone = slot.set_unreadable_state_aside().await.unwrap_err();
         assert_eq!(

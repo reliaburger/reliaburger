@@ -746,7 +746,13 @@ and refuses `POST /v1/os/stage` while the file is there. No file is Idle.
 on an appliance, where nobody can reach the file: the node moves it to
 `os-update.json.set-aside-<UTC time>` beside it, answers `{"file",
 "moved_to", "reason"}` and reports Idle at once. It takes no path, moves
-nothing it can read, and is never done by bun itself. A reader of `os_update` (the leader, `relish`)
+nothing it can read, and is never done by bun itself. It reads the file
+again first. A file that reads now (the read at start-up failed in
+passing) is not moved: it is judged once, as at start-up (`judge_saved`),
+the slot reports the verdict in place of `unreadable`, the answer is a 409
+saying so, and the request is audited as `os.state_reread`. A second
+request finds a state the slot read and is refused before any file is
+opened, so a saved state is never judged twice. A reader of `os_update` (the leader, `relish`)
 takes a value it can't decode for `unknown`, never for Idle. The rollout
 pauses at a pending node in either state before draining it, fails an
 updating node that reports `unreadable` at once, and never counts an

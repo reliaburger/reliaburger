@@ -1498,6 +1498,65 @@ async fn setting_an_unreadable_os_update_state_aside_is_audited_with_what_moved(
     shutdown.cancel();
 }
 
+/// #3492: a saved state that couldn't be read when Bun started and reads
+/// now is judged in place, and nothing is moved. The slot changed, so the
+/// request is audited, under its own action and never as a set-aside.
+#[tokio::test]
+async fn a_saved_os_update_state_that_reads_again_is_judged_not_moved_and_audited() {
+    let (admin, admin_key) = named_user_token("operator", ApiRole::Admin);
+    let audit = audited();
+    let (app, shutdown) = refusing_router(vec![admin], &audit).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("os-update.json");
+    std::fs::write(&state_file, b"\0\0\0").unwrap();
+    let slot = crate::os::slot::OsSlot::new(
+        crate::os::slot::SlotPaths {
+            state_file: state_file.clone(),
+            boot_count: dir.path().join("LoaderBootCountPath"),
+            ..Default::default()
+        },
+        "x86_64",
+        Vec::new(),
+        Some("2026.41.0".into()),
+    );
+    std::fs::write(
+        &state_file,
+        br#"{"schema":1,"state":"rebooting","target":"2026.42.0"}"#,
+    )
+    .unwrap();
+    let app = app.layer(axum::Extension(Arc::clone(&slot)));
+    let route = "/v1/os/state/set-aside";
+    let file = state_file.display().to_string();
+
+    let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(
+        reply.contains("can be read now, so nothing was moved") && reply.contains("reports failed"),
+        "{reply}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert!(audit.records("os.state_set_aside").await.is_empty());
+    let records = audit.records("os.state_reread").await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(detail(&records[0], "file"), Some(file.as_str()));
+    assert_eq!(detail(&records[0], "state"), Some("failed"));
+    assert_eq!(detail(&records[0], "token_name"), Some("operator"));
+    assert_eq!(
+        records[0].message,
+        format!(
+            "os.state_reread by operator ({file} can be read now, and nothing was moved; this \
+             node reports failed)"
+        )
+    );
+
+    // The second request changes nothing, and records nothing.
+    let (status, reply) = call(&app, "POST", route, &admin_key, "").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert!(reply.contains("can be read (it is failed)"), "{reply}");
+    assert_eq!(audit.records("os.state_reread").await.len(), 1);
+    shutdown.cancel();
+}
+
 /// A standalone router whose agent says no app is deployed and removes any
 /// volume it's asked to, reporting 4,096 bytes freed.
 async fn volume_removing_router(

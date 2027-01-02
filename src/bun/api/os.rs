@@ -81,7 +81,43 @@ pub(super) async fn os_state_set_aside_handler(
         Err(error @ crate::os::slot::SetAsideError::Move { .. }) => {
             refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
-        Err(refusal) => refuse(StatusCode::CONFLICT, refusal.to_string()),
+        Err(refusal) => {
+            // Nothing was moved, so the route's own record isn't made. But
+            // a file that reads again, or has gone, changed what this node
+            // reports: that is recorded, under its own action.
+            use crate::os::slot::SetAsideError::{Gone, ReadableNow};
+            let reread = match &refusal {
+                ReadableNow { file, state } => Some((file.clone(), *state, "can be read now")),
+                Gone { file } => Some((file.clone(), "idle", "is gone")),
+                _ => None,
+            };
+            if let Some((file, now, found)) = reread {
+                record_caller_action(
+                    &state,
+                    auth.as_deref(),
+                    CallerAction {
+                        kind: crate::bun::events::EventKind::Operation,
+                        severity: crate::bun::events::EventSeverity::Info,
+                        action: "os.state_reread",
+                        app: None,
+                        namespace: None,
+                        node: None,
+                        message: format!(
+                            "os.state_reread by {} ({file} {found}, and nothing was moved; \
+                             this node reports {now})",
+                            audit_principal(auth.as_deref()).1
+                        ),
+                        details: [
+                            ("file".to_string(), file),
+                            ("state".to_string(), now.to_string()),
+                        ]
+                        .into(),
+                    },
+                )
+                .await;
+            }
+            refuse(StatusCode::CONFLICT, refusal.to_string())
+        }
     }
 }
 
