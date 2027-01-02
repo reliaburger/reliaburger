@@ -87,8 +87,9 @@ pub struct AppDetailData {
     pub app_name: String,
     pub namespace: String,
     pub state: String,
-    /// Why the scheduler won't place the app (its namespace quota has no
-    /// room), when it won't.
+    /// A sentence for why the scheduler won't place all of the app, when it
+    /// won't: its namespace quota has no room, or it waits for the node that
+    /// holds its volume.
     pub blocked: Option<String>,
     /// Replicas placed on a suspect or dead node, which may still run but
     /// nobody can see (#2835).

@@ -106,8 +106,11 @@ pub async fn run_with_client(
     }
     if args.instances || args.name.is_some() {
         // The council's reasons are extra detail: a list without them still
-        // answers.
-        let desired = client.desired_apps().await.unwrap_or_default();
+        // answers, and says that it's without them.
+        let (desired, warning) = reasons_or_warning(client.desired_apps().await);
+        if let Some(warning) = warning {
+            eprintln!("warning: {warning}");
+        }
         let rows = filter_instances(&instances.rows, args);
         let desired: Vec<DesiredAppEvidence> = desired
             .into_iter()
@@ -120,6 +123,23 @@ pub async fn run_with_client(
     let desired = client.desired_apps().await?;
     let rows = filter_apps(rollup(&desired, &instances), args);
     print(&rows, output, || render_apps(&rows, &desired))
+}
+
+/// What the leader says about the apps, or nothing and the warning to print:
+/// a list without the leader's reasons must not look like one where nothing
+/// waits (#3485).
+fn reasons_or_warning(
+    answer: Result<Vec<DesiredAppEvidence>, RelishError>,
+) -> (Vec<DesiredAppEvidence>, Option<String>) {
+    match answer {
+        Ok(desired) => (desired, None),
+        Err(error) => (
+            Vec::new(),
+            Some(format!(
+                "the leader didn't say what the apps wait for ({error}); this lists only what runs"
+            )),
+        ),
+    }
 }
 
 /// `relish apps NAME --spec`: the app's spec as the API answers it, with
@@ -362,23 +382,29 @@ pub(crate) fn reason(
     if let Some(home) = app.volume_home_problem.problem() {
         return Some(home.describe());
     }
+    let running = instances
+        .iter()
+        .filter(|row| row.instance.is_ready())
+        .count();
+    let running = u32::try_from(running).unwrap_or(u32::MAX);
     if let Some(short) = &app.unschedulable {
-        let running = instances
-            .iter()
-            .filter(|row| row.instance.is_ready())
-            .count();
         return Some(
-            replacements_waiting(app, u32::try_from(running).unwrap_or(u32::MAX))
-                .unwrap_or_else(|| format!("unschedulable: {short}")),
+            replacements_waiting(app, running).unwrap_or_else(|| format!("unschedulable: {short}")),
         );
     }
     // One that can't launch needs somebody; one that exited is being
     // restarted.
-    let row = instances
+    instances
         .iter()
         .filter(|row| row.instance.reason.is_some())
-        .min_by_key(|row| row.instance.state != FAILED)?;
-    Some(format!("{} {}", row.instance.id, trouble(row)?))
+        .min_by_key(|row| row.instance.state != FAILED)
+        .and_then(|row| Some(format!("{} {}", row.instance.id, trouble(row)?)))
+        // Nothing else explains it, so say that the leader may still know why
+        // (#3485).
+        .or_else(|| {
+            app.volume_home_problem
+                .explain(running < app.desired_replicas)
+        })
 }
 
 /// The state of an instance the runtime couldn't launch.
@@ -613,7 +639,10 @@ pub fn render_instances(
         .collect();
     let waiting: Vec<_> = desired
         .iter()
-        .filter_map(|app| app.volume_home_problem.problem().map(|home| (app, home)))
+        .filter_map(|app| {
+            let short = ready_replicas(app, cluster) < app.desired_replicas;
+            Some((app, app.volume_home_problem.explain(short)?))
+        })
         .collect();
     let failed: Vec<_> = desired
         .iter()
@@ -666,14 +695,8 @@ pub fn render_instances(
         );
     }
     // #423: the app isn't lost, it waits for the node holding its data.
-    for (app, home) in waiting {
-        let _ = writeln!(
-            output,
-            "{} (namespace {}) {}",
-            app.app,
-            app.namespace,
-            home.describe()
-        );
+    for (app, waits) in waiting {
+        let _ = writeln!(output, "{} (namespace {}) {waits}", app.app, app.namespace);
     }
     // #692: the leader won't try this spec again until a different one is applied.
     for (app, failure) in failed {
@@ -1267,6 +1290,64 @@ mod tests {
              db (namespace prod) waits for node-2, which holds its volume: it is out of the \
              cluster\n"
         );
+    }
+
+    /// #3485: whichever of the reasons it is, and one this release doesn't
+    /// know, both tables give it in the same words.
+    #[test]
+    fn both_tables_give_every_reason_an_app_waits_for_its_volumes_node() {
+        for code in [
+            HomeProblemCode::Away,
+            HomeProblemCode::LabelsUnheard,
+            HomeProblemCode::LabelsDiffer,
+            HomeProblemCode::Unreported,
+            HomeProblemCode::NotReady,
+            HomeProblemCode::Cordoned,
+            HomeProblemCode::NoRoom,
+            HomeProblemCode::Other("disk_failing".to_string()),
+        ] {
+            let problem = HomeProblem::new(0, "node-2", code);
+            let why = problem.describe();
+            let waiting = [DesiredAppEvidence {
+                volume_home_problem: VolumeHomeProblem::Problem(problem),
+                ..evidence("db", 1)
+            }];
+            let list = render_instances(&[], &waiting, &Instances::default());
+            assert_eq!(list, format!("no instances\n\ndb (namespace prod) {why}\n"));
+            let rows = rollup(&waiting, &Instances::default());
+            let table = render_apps(&rows, &waiting);
+            assert!(table.contains(&why), "{table}");
+        }
+    }
+
+    /// A leader that can't say yet isn't one that found nothing wrong.
+    #[test]
+    fn an_app_that_is_down_says_when_the_leader_cant_tell_why() {
+        let doubtful = [DesiredAppEvidence {
+            volume_home_problem: VolumeHomeProblem::Unknown,
+            ..evidence("db", 1)
+        }];
+        let list = render_instances(&[], &doubtful, &Instances::default());
+        assert!(
+            list.contains("may wait for the node that holds its volume"),
+            "{list}"
+        );
+        let rows = rollup(&doubtful, &Instances::default());
+        let table = render_apps(&rows, &doubtful);
+        assert!(table.contains("the leader can't say yet"), "{table}");
+    }
+
+    #[test]
+    fn a_list_without_the_leaders_reasons_says_so() {
+        let refused = RelishError::ApiError {
+            status: 503,
+            body: "no leader is known yet".to_string(),
+        };
+        let (desired, warning) = reasons_or_warning(Err(refused));
+        assert!(desired.is_empty());
+        let warning = warning.unwrap();
+        assert!(warning.contains("no leader is known yet"), "{warning}");
+        assert!(reasons_or_warning(Ok(vec![evidence("db", 1)])).1.is_none());
     }
 
     /// #3454: one waiting to hear its home's labels says that.

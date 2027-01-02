@@ -665,7 +665,8 @@ uncordon the node; then each replica of a volume app goes back to its data,
 whether or not the app has others running. Until then the node still counts as
 one of the app's homes: `relish volumes` doesn't call the volume there orphaned, and
 `relish volumes delete` refuses to remove it. If you uncordon the node before
-it's back from its reboot, the stopped replica waits for it. The app's other
+it's back from its reboot, the stopped replica waits for it, and [`relish apps`
+says so](11_images-and-volumes.md#what-a-volume-app-waits-for). The app's other
 replicas keep running meanwhile, but the scheduler starts no new ones. If the
 node never comes back, `relish decommission-node` gives up its data and the
 replica starts elsewhere on an empty volume. On a node with a

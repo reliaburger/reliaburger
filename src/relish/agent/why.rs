@@ -271,7 +271,8 @@ pub struct AppPlacement {
     pub nodes: BTreeMap<String, u32>,
     /// Why the replicas past `placed` have no node, when some haven't:
     /// `no_room`, `no_label_match` and the rest of `placement.short`'s
-    /// reasons, or the namespace quota that has no room. Absent when the
+    /// reasons, the namespace quota that has no room, or the node that holds
+    /// its volume and can't take it, in a sentence. Absent when the
     /// only replicas missing sit on an unreachable node: see `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unplaced_reason: Option<String>,
@@ -378,9 +379,11 @@ impl AppPlacement {
             self.cannot_move_reason = app.unschedulable.as_ref().and_then(reason_word);
             return self;
         }
+        let short = app.scheduled_replicas < app.desired_replicas;
         self.unplaced_reason = match (&app.unschedulable, &app.blocked) {
             (Some(short), _) => reason_word(short),
             (None, Some(quota)) => Some(format!("quota: {quota}")),
+            (None, None) if short => app.volume_home_problem.explain(short),
             (None, None) => None,
         };
         self
@@ -1175,6 +1178,41 @@ mod tests {
             standby: None,
             last_rehearsal: None,
         }
+    }
+
+    /// #3485: `why` says what a replica without a placement waits for, in the
+    /// words everything else uses.
+    #[test]
+    fn a_replica_waiting_for_its_volumes_node_says_why_it_has_no_placement() {
+        use crate::cluster::home_problem::{HomeProblem, HomeProblemCode, VolumeHomeProblem};
+        let reason = |problem, placed| {
+            let app = DesiredAppEvidence {
+                volume_home_problem: problem,
+                unschedulable: None,
+                ..held("db", 1, placed)
+            };
+            AppPlacement::default()
+                .with_scheduler(&app, &BTreeMap::new())
+                .unplaced_reason
+        };
+        for code in [
+            HomeProblemCode::Away,
+            HomeProblemCode::LabelsUnheard,
+            HomeProblemCode::LabelsDiffer,
+            HomeProblemCode::Unreported,
+            HomeProblemCode::NotReady,
+            HomeProblemCode::Cordoned,
+            HomeProblemCode::NoRoom,
+            HomeProblemCode::Other("disk_failing".to_string()),
+        ] {
+            let problem = HomeProblem::new(0, "node-2", code);
+            let words = problem.describe();
+            assert_eq!(reason(VolumeHomeProblem::Problem(problem), 0), Some(words));
+        }
+        let doubt = reason(VolumeHomeProblem::Unknown, 0).unwrap();
+        assert!(doubt.contains("can't say yet"), "{doubt}");
+        assert_eq!(reason(VolumeHomeProblem::Unknown, 1), None);
+        assert_eq!(reason(VolumeHomeProblem::None, 0), None);
     }
 
     /// The leader's records for `reports`: one replica placed on node-1,

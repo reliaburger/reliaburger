@@ -677,8 +677,9 @@ its volume, and waits there if that node is short of room, not ready, or in the
 middle of an upgrade. A running app stays put for the same reasons, and also
 while its node is out of the cluster: restarting Bun, rebooting or a crash all
 look the same to gossip, and the data is usually still there. While it waits,
-`relish apps` and `relish inspect` say which node it's waiting for, and
-`relish wtf` reports it as critical. An app with a
+`relish apps` and `relish inspect` say [which node it's waiting for and
+why](#what-a-volume-app-waits-for), and
+`relish wtf` reports it. An app with a
 [standby](#standby-copies) fails over onto its copy, by itself
 or with `relish volumes failover`. Do that first: nothing else keeps its data.
 Without one, only decommissioning the node gives the volume up. `relish decommission-node <node> --workloads-stopped --reason <why>`
@@ -706,8 +707,8 @@ those first, and move it once it runs.
 
 A node that comes back is listed before it has said which labels it has. For
 those few seconds an app that requires a label waits for it too, and
-`relish inspect` says `Waiting: for node-2, which holds its volume, to say
-which labels it has (3 s so far)`. `relish wtf` reports `volume-home-unheard`,
+`relish inspect` says `Waiting: for node-2, which holds its volume: it hasn't
+said yet which labels it has (3 s so far)`. `relish wtf` reports `volume-home-unheard`,
 a warning that turns critical after a minute, because by then the node's own
 gossip (UDP, port 9443) isn't reaching the leader.
 
@@ -748,6 +749,34 @@ fails the deploy, rather than run it unbounded; leave `size` out there. The
 size is fixed when the volume is created: a deploy that changes it on an
 existing volume is refused, with a message naming the volume, because
 resizing isn't supported yet.
+
+### What a volume app waits for
+
+When an app waits for the node with its volume, `relish apps`, `relish
+inspect`, `relish apply --wait` and the app's page in the dashboard all say why
+in the same words:
+
+```text
+db (namespace prod) waits for node-2, which holds its volume: it is cordoned
+```
+
+| It says | What ends the wait |
+|---------|--------------------|
+| it is out of the cluster | The node comes back. If it's gone for good: fail over, or decommission it |
+| it hasn't said yet which labels it has | Usually nothing to do: a few seconds |
+| it doesn't have the labels the app requires | Change `placement.required`, or put the label back |
+| it hasn't reported fresh state | Usually nothing to do: a few seconds after a restart or a new leader |
+| it isn't ready, or can't run the app | `relish nodes` says why it isn't ready |
+| it is cordoned | `relish uncordon NODE` |
+| it doesn't have room for the app | Move another app off it, or ask for less |
+
+With more than one replica, the line names the replica, and counts the others
+that wait as well: `waits for node-2, which holds the volume of its replica 0:
+it is cordoned, and 1 more of its replicas waits too`.
+
+Right after a new leader is elected, it hasn't looked yet. An app that isn't
+fully running then `may wait for the node that holds its volume: the leader
+can't say yet`. That isn't an all-clear: ask again in a few seconds.
 
 ### Getting back a volume left on another node
 

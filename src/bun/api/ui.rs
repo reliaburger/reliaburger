@@ -393,6 +393,20 @@ pub(super) async fn scraped_metric_names(
     names.into_iter().collect()
 }
 
+/// Why an app with `ready` replicas ready isn't fully running, as the app's
+/// page says it: its quota, or the node that holds its volume.
+fn why_not_running(
+    evidence: &crate::bun::diagnostics::DesiredAppEvidence,
+    ready: usize,
+) -> Option<String> {
+    if let Some(quota) = &evidence.blocked {
+        return Some(format!("Not placed, blocked: {quota}"));
+    }
+    let short = ready < usize::try_from(evidence.desired_replicas).unwrap_or(usize::MAX);
+    let waits = evidence.volume_home_problem.explain(short)?;
+    Some(format!("This app {waits}"))
+}
+
 /// `GET /ui/app/{app}/{namespace}` — app detail page.
 pub(super) async fn app_detail_handler(
     auth: Option<axum::Extension<crate::sesame::auth::AuthContext>>,
@@ -427,14 +441,8 @@ pub(super) async fn app_detail_handler(
         .iter()
         .find(|evidence| evidence.app == app && evidence.namespace == namespace)
         .and_then(|evidence| {
-            evidence
-                .blocked
-                .as_ref()
-                .map(ToString::to_string)
-                .or_else(|| {
-                    let home = evidence.volume_home_problem.problem()?;
-                    Some(home.describe())
-                })
+            let ready = instances.iter().filter(|instance| instance.is_ready());
+            why_not_running(evidence, ready.count())
         });
 
     let env = if let Some(council) = &state.council {
@@ -810,6 +818,42 @@ pub(super) async fn fragment_batches_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3485: the app's page gives every reason in the words `relish apps`
+    /// has, and its own quota first.
+    #[test]
+    fn the_app_page_says_what_an_app_waits_for() {
+        use crate::cluster::home_problem::{HomeProblem, HomeProblemCode, VolumeHomeProblem};
+        let mut evidence: crate::bun::diagnostics::DesiredAppEvidence =
+            serde_json::from_value(serde_json::json!({
+                "app": "db", "namespace": "prod", "desired_replicas": 1,
+                "scheduled_replicas": 0, "volume_home_problem": { "status": "none" },
+            }))
+            .unwrap();
+        assert_eq!(why_not_running(&evidence, 0), None);
+        evidence.volume_home_problem = VolumeHomeProblem::Unknown;
+        let doubt = why_not_running(&evidence, 0).unwrap();
+        assert!(doubt.starts_with("This app may wait for"), "{doubt}");
+        assert_eq!(why_not_running(&evidence, 1), None);
+        for code in [
+            HomeProblemCode::Away,
+            HomeProblemCode::LabelsUnheard,
+            HomeProblemCode::LabelsDiffer,
+            HomeProblemCode::Unreported,
+            HomeProblemCode::NotReady,
+            HomeProblemCode::Cordoned,
+            HomeProblemCode::NoRoom,
+            HomeProblemCode::Other("disk_failing".to_string()),
+        ] {
+            let problem = HomeProblem::new(0, "node-2", code);
+            let words = problem.describe();
+            evidence.volume_home_problem = VolumeHomeProblem::Problem(problem);
+            assert_eq!(
+                why_not_running(&evidence, 0),
+                Some(format!("This app {words}"))
+            );
+        }
+    }
     use tower::ServiceExt;
 
     /// Log in once and return the `Set-Cookie` header the browser receives.

@@ -65,6 +65,7 @@ use super::failing_checks::{
 use super::{CommandOutcome, OutputFormat, RelishError};
 use crate::bun::agent::ClusterInstanceStatus;
 use crate::bun::diagnostics::{DesiredAppEvidence, RolloutEvidence};
+use crate::cluster::home_problem::VolumeHomeProblem;
 use crate::config::Config;
 use crate::onion::types::ResolveResponse;
 
@@ -562,10 +563,14 @@ pub fn routing_notice(targets: &[WaitTarget], observation: &Observation) -> Opti
 /// How many running replicas make the app whole. A daemon set or an
 /// autoscaled app wants what the scheduler placed, once it placed every
 /// replica it could; until then, and for a fixed count, the council's count.
+/// One that waits for the node holding its volume, or may do, hasn't got
+/// every replica placed (#3485).
 fn wanted(count: Count, evidence: &DesiredAppEvidence) -> u32 {
     match count {
         Count::PerNode | Count::Autoscaled
-            if evidence.scheduled_replicas > 0 && evidence.unschedulable.is_none() =>
+            if evidence.scheduled_replicas > 0
+                && evidence.unschedulable.is_none()
+                && evidence.volume_home_problem == VolumeHomeProblem::None =>
         {
             evidence.scheduled_replicas
         }
@@ -1481,7 +1486,7 @@ mod tests {
             service_port: None,
             volume_held_on: Vec::new(),
             blocked: None,
-            volume_home_problem: crate::cluster::home_problem::VolumeHomeProblem::None,
+            volume_home_problem: VolumeHomeProblem::None,
             unschedulable: None,
             volume_homes: Vec::new(),
             managed_volumes: Vec::new(),
@@ -1497,6 +1502,44 @@ mod tests {
             desired,
             rolled_out,
         }
+    }
+
+    /// #3485: an autoscaled app counts the replicas it got placed, but one
+    /// that waits for its volume's node, or may do, didn't get them all. And
+    /// the wait says why.
+    #[test]
+    fn an_app_waiting_for_its_volumes_node_is_not_called_ready() {
+        use crate::cluster::home_problem::{HomeProblem, HomeProblemCode};
+        let mut autoscaled = target("db");
+        autoscaled.count = Count::Autoscaled;
+        let assessed = |problem: VolumeHomeProblem| {
+            let mut db = evidence("db", 2, Some(true));
+            db.desired.scheduled_replicas = 1;
+            db.desired.placements = [("node-1".to_string(), 1)].into();
+            db.desired.volume_home_problem = problem;
+            let rows = vec![instance("node-1", "db", "db-0", "ready")];
+            assess(std::slice::from_ref(&autoscaled), &look(vec![db], rows)).remove(0)
+        };
+        assert!(assessed(VolumeHomeProblem::None).ready);
+        for code in [
+            HomeProblemCode::Away,
+            HomeProblemCode::LabelsUnheard,
+            HomeProblemCode::LabelsDiffer,
+            HomeProblemCode::Unreported,
+            HomeProblemCode::NotReady,
+            HomeProblemCode::Cordoned,
+            HomeProblemCode::NoRoom,
+            HomeProblemCode::Other("disk_failing".to_string()),
+        ] {
+            let problem = HomeProblem::new(1, "node-2", code);
+            let words = problem.describe();
+            let app = assessed(VolumeHomeProblem::Problem(problem));
+            assert!(!app.ready, "{app:?}");
+            assert_eq!(app.reason, Some(words));
+        }
+        let doubtful = assessed(VolumeHomeProblem::Unknown);
+        assert!(!doubtful.ready, "{doubtful:?}");
+        assert!(doubtful.reason.unwrap().contains("can't say yet"));
     }
 
     /// One look at the cluster. With no app's rollout known, the answer is

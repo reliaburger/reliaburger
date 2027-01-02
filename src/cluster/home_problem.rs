@@ -176,7 +176,23 @@ impl HomeProblem {
     }
 }
 
+/// What a reader says about an app short of replicas when nobody can say
+/// whether it waits for a home.
+const CANT_TELL: &str = "may wait for the node that holds its volume: the leader can't say yet; \
+                         ask again in a few seconds";
+
 impl VolumeHomeProblem {
+    /// The sentence a reader shows about the app, or `None` when there's
+    /// nothing to say. `short` is whether fewer replicas run than the app
+    /// wants: only then is "nobody can say" worth a line.
+    pub fn explain(&self, short: bool) -> Option<String> {
+        match self {
+            Self::Problem(problem) => Some(problem.describe()),
+            Self::Unknown if short => Some(CANT_TELL.to_string()),
+            Self::None | Self::Unknown => None,
+        }
+    }
+
     /// The problem, when there is one.
     pub fn problem(&self) -> Option<&HomeProblem> {
         match self {
@@ -426,6 +442,21 @@ mod tests {
                  which labels it has, and 2 more of its replicas wait too",
             ]
         );
+    }
+
+    /// Nobody can say why an app is short: that's worth a line. An app that
+    /// runs in full has no use for it, and a real problem is always said.
+    #[test]
+    fn a_doubt_is_said_only_about_an_app_short_of_replicas() {
+        let problem = HomeProblem::new(0, "node-2", HomeProblemCode::NoRoom);
+        let known = VolumeHomeProblem::Problem(problem.clone());
+        for short in [true, false] {
+            assert_eq!(known.explain(short), Some(problem.describe()));
+            assert_eq!(VolumeHomeProblem::None.explain(short), None);
+        }
+        assert_eq!(VolumeHomeProblem::Unknown.explain(false), None);
+        let doubt = VolumeHomeProblem::Unknown.explain(true).unwrap();
+        assert!(doubt.contains("the leader can't say yet"), "{doubt}");
     }
 
     /// A healthy leader looks every two seconds, whatever happens in the

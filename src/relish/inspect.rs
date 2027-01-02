@@ -445,8 +445,11 @@ pub fn render(inspection: &Inspection) -> String {
                 if let Some(reason) = &app.blocked {
                     let _ = writeln!(out, "  Blocked:   {reason}");
                 }
-                if let Some(home) = app.volume_home_problem.problem() {
-                    let _ = writeln!(out, "  Waiting:   {}", home.describe());
+                let short = running < usize::try_from(app.desired_replicas).unwrap_or(usize::MAX);
+                if let Some(waits) = app.volume_home_problem.explain(short) {
+                    // `Waiting:   for node-2, ...`, not `waits for`.
+                    let why = waits.strip_prefix("waits ").unwrap_or(&waits);
+                    let _ = writeln!(out, "  Waiting:   {why}");
                 }
                 if let Some(standby) = &app.standby {
                     let _ = writeln!(out, "  Standby:   {}", standby.describe());
@@ -1196,10 +1199,55 @@ mod tests {
         let output = render(&inspection);
         assert!(
             output.contains(
-                "  Waiting:   waits for node-2, which holds its volume: it is out of the cluster\n"
+                "  Waiting:   for node-2, which holds its volume: it is out of the cluster\n"
             ),
             "{output}"
         );
+    }
+
+    /// #3485: every reason, the one this release doesn't know, and a leader
+    /// that can't say yet.
+    #[test]
+    fn inspect_gives_every_reason_an_app_waits_for_its_volumes_node() {
+        let waiting = |problem| {
+            render(&Inspection {
+                name: "hello".to_string(),
+                unreachable: BTreeMap::new(),
+                resilience: None,
+                desired: Ok(vec![DesiredAppEvidence {
+                    volume_home_problem: problem,
+                    ..desired(1, &[])
+                }]),
+                nodes: vec![NodeReport {
+                    node: "node-1".to_string(),
+                    answer: NodeAnswer::Answered(Vec::new()),
+                }],
+            })
+        };
+        for code in [
+            HomeProblemCode::Away,
+            HomeProblemCode::LabelsUnheard,
+            HomeProblemCode::LabelsDiffer,
+            HomeProblemCode::Unreported,
+            HomeProblemCode::NotReady,
+            HomeProblemCode::Cordoned,
+            HomeProblemCode::NoRoom,
+            HomeProblemCode::Other("disk_failing".to_string()),
+        ] {
+            let problem = HomeProblem::new(0, "node-2", code);
+            let line = format!(
+                "  Waiting:   for node-2, which holds its volume: {}\n",
+                problem.message
+            );
+            let output = waiting(VolumeHomeProblem::Problem(problem));
+            assert!(output.contains(&line), "{output}");
+        }
+        let output = waiting(VolumeHomeProblem::Unknown);
+        assert!(
+            output.contains("  Waiting:   may wait for the node that holds its volume"),
+            "{output}"
+        );
+        assert!(!waiting(VolumeHomeProblem::None).contains("Waiting:"));
     }
 
     /// #3454: one waiting to hear its home's labels says that.
@@ -1224,7 +1272,7 @@ mod tests {
         let output = render(&inspection);
         assert!(
             output.contains(
-                "  Waiting:   waits for node-2, which holds its volume: it hasn't said yet which labels \
+                "  Waiting:   for node-2, which holds its volume: it hasn't said yet which labels \
                  it has (4 s so far)\n"
             ),
             "{output}"

@@ -67,7 +67,7 @@ pub fn render_app_detail(data: &AppDetailData) -> String {
     ));
     if let Some(reason) = &data.blocked {
         html.push_str(&format!(
-            "<p class=\"blocked\">Not placed, blocked: {}</p>\n",
+            "<p class=\"blocked\">{}</p>\n",
             escape_html(reason)
         ));
     }
@@ -423,8 +423,10 @@ mod tests {
         let mut data = sample_data();
         data.instances.clear();
         data.state = "blocked".to_string();
-        data.blocked =
-            Some("namespace \"default\" would exceed CPU quota: 0+1600 > 1000m".to_string());
+        data.blocked = Some(
+            "Not placed, blocked: namespace \"default\" would exceed CPU quota: 0+1600 > 1000m"
+                .to_string(),
+        );
         let html = render_app_detail(&data);
         assert!(
             html.contains(

@@ -880,8 +880,18 @@ AGE`. The state is `down`, `degraded`, `unknown` (a node didn't answer),
 `running` or `stopped`; `apps` runs no `wtf` checks, so it never says
 `troubled`, which `relish agent context` uses. Under the table, one line per listed app that
 isn't fully running says why: blocked by its namespace quota, `RolloutFailed`
-on a node, waiting for the node that holds its volume, unschedulable, or an
+on a node, waiting for the node that holds its volume and why, unschedulable, or an
 instance the runtime refused to launch.
+
+What an app waits for comes from the leader as `volume_home_problem` (#3485,
+[the scheduler design](scheduler-meat.md)), and every reader says it with
+`HomeProblem::describe`, so `relish apps`, `relish inspect`, `relish apply
+--wait`, `relish agent explain` and the dashboard use the same words, also for
+a reason a later release adds. Its `unknown` gets a line of its own only for an
+app short of replicas, and nothing takes it for "nothing is wrong": `relish
+apply --wait` counts an autoscaled app's placed replicas as all it wants only
+when the leader says `none`. `relish apps NAME` warns on stderr when it can't
+read the leader's answer, rather than list an app with no reason.
 
 ```
 $ relish apps
