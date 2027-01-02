@@ -30,17 +30,18 @@ _Static_assert((MAX_BACKENDS & (MAX_BACKENDS - 1)) == 0,
 
 /* ---------- Identities -------------------------------------------------- */
 
-/* A namespace, a source of grants or a destination: 128 bits of a SHA-256
- * over its name (KernelIdentity in src/onion/identity.rs). Wide enough that
+/* A namespace, a source of grants or a destination: the SHA-256 of its
+ * name (KernelIdentity in src/onion/identity.rs). Wide enough that
  * nobody can find a second name for one. No value is reserved. */
 struct identity {
-    __u64 word[2];
+    __u64 word[4];
 };
 
 static __always_inline int same_identity(const struct identity *a,
                                          const struct identity *b)
 {
-    return a->word[0] == b->word[0] && a->word[1] == b->word[1];
+    return a->word[0] == b->word[0] && a->word[1] == b->word[1] &&
+           a->word[2] == b->word[2] && a->word[3] == b->word[3];
 }
 
 /* ---------- backend_map ------------------------------------------------- */

@@ -236,7 +236,7 @@ pub struct BackendValue {
 
 ### Identities
 
-The kernel can't compare names of any length, so its maps hold a `KernelIdentity` instead (`src/onion/identity.rs`, `struct identity` in C): the first 128 bits of a SHA-256 over a byte for the kind and then each part of the name, with its length in front.
+The kernel can't compare names of any length, so its maps hold a `KernelIdentity` instead (`src/onion/identity.rs`, `struct identity` in C): the SHA-256 of a byte for the kind and then each part of the name, with its length in front.
 
 | Kind | Byte | Made from |
 |---|---|---|
@@ -245,7 +245,7 @@ The kernel can't compare names of any length, so its maps hold a `KernelIdentity
 | Destination without a service, such as a job | 3 | namespace and name |
 | Service | 4 | its virtual address |
 
-The kinds and lengths mean that two different names never give the same bytes to hash. 128 bits means that nobody can search for a second name with the same identity. Until 0.4.3 these were 32-bit numbers, and a job could be given a name that matched another namespace's grant. No identity is reserved: where a map needs "contested" or "no name", that's a field of its own.
+The kinds and lengths mean that two different names never give the same bytes to hash. The width means that nobody can find a second name with the same identity, or two names that share one. Until 0.4.3 these were 32-bit numbers, and a job could be given a name that matched another namespace's grant. No identity is reserved: where a map needs "contested" or "no name", that's a field of its own.
 
 Nodes store identities, in pinned maps and in `egress-owners.checkpoint`, so the hash, its width and its encoding are part of the node's format. Bun refuses maps that another format left behind, by version and by layout. The old hooks keep enforcing until the machine reboots.
 
@@ -259,7 +259,7 @@ namespaces never share a grant. Used for both namespace isolation (default) and 
 ```
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 262144 (supports up to ~500 apps/node * 512 destination apps)
-Key size:    40 bytes
+Key size:    72 bytes
 Value size:  4 bytes
 Flags:       BPF_F_NO_PREALLOC
 ```
@@ -289,7 +289,7 @@ struct firewall_value {
 #[derive(Copy, Clone, Debug)]
 pub struct FirewallKey {
     pub src_cgroup_id: u64,
-    pub src: [u64; 2],
+    pub src: [u64; 4],
     pub dst: KernelIdentity,
 }
 
@@ -324,7 +324,7 @@ Bun binds every running instance's cgroup here, and each running sidecar's cgrou
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 65536
 Key size:    8 bytes
-Value size:  16 bytes
+Value size:  32 bytes
 Flags:       BPF_F_NO_PREALLOC
 ```
 
@@ -346,7 +346,7 @@ Maps a delegated task's cgroup ID to its run identity, which covers its namespac
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 65536
 Key size:    8 bytes (cgroup ID)
-Value size:  16 bytes (run identity)
+Value size:  32 bytes (run identity)
 Flags:       BPF_F_NO_PREALLOC
 ```
 
@@ -358,7 +358,7 @@ Maps a real IPv4 destination to the namespace and destination identity that own 
 Type:        BPF_MAP_TYPE_HASH
 Max entries: 131072
 Key size:    8 bytes
-Value size:  40 bytes
+Value size:  72 bytes
 Flags:       BPF_F_NO_PREALLOC
 ```
 

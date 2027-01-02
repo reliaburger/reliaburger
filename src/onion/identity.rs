@@ -14,16 +14,17 @@ use sha2::{Digest, Sha256};
 
 use super::vip::VirtualIP;
 
-/// How many bytes of the hash an identity keeps.
+/// How many bytes an identity has: all of the hash.
 ///
-/// Matching a given name takes about 2^128 tries, and finding any two names
-/// that match about 2^64. In the second case one person has to get both names
-/// accepted, and gains access only to what's theirs.
-pub const IDENTITY_BYTES: usize = 16;
+/// Half of it would be enough against somebody who wants to match a given
+/// name. But two names that match each other would take only about 2^64 tries,
+/// which money can buy, and then it's enough to get a victim to use one of
+/// them.
+pub const IDENTITY_BYTES: usize = 32;
 
 /// The identity of a namespace, of a source of grants, or of a destination.
 ///
-/// The kernel reads it as two 64-bit words, so it's aligned like them. It's
+/// The kernel reads it as four 64-bit words, so it's aligned like them. It's
 /// never a reserved value: where a map needs "nobody" or "contested", that's a
 /// field of its own.
 #[repr(C, align(8))]
@@ -63,14 +64,14 @@ impl KernelIdentity {
         Self::of(Kind::Service, &[&vip.0.to_string()])
     }
 
-    /// As the kernel's two words.
-    pub fn words(self) -> [u64; 2] {
+    /// As the kernel's words.
+    pub fn words(self) -> [u64; IDENTITY_BYTES / 8] {
         let word = |at: usize| {
             let mut bytes = [0; 8];
             bytes.copy_from_slice(&self.0[at..at + 8]);
             u64::from_ne_bytes(bytes)
         };
-        [word(0), word(8)]
+        std::array::from_fn(|index| word(index * 8))
     }
 
     /// Each part goes in with its length first, so `a/b` and `c` are never
@@ -82,10 +83,7 @@ impl KernelIdentity {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part.as_bytes());
         }
-        let digest = hash.finalize();
-        let mut bytes = [0; IDENTITY_BYTES];
-        bytes.copy_from_slice(&digest[..IDENTITY_BYTES]);
-        Self(bytes)
+        Self(hash.finalize().into())
     }
 }
 
@@ -132,19 +130,19 @@ mod tests {
         for (identity, expected) in [
             (
                 KernelIdentity::of_namespace("shop"),
-                "5045a19d72c8579af228cd41f60ffd4a",
+                "5045a19d72c8579af228cd41f60ffd4aff50e6abfca1a32f9c4472aae20672c4",
             ),
             (
                 KernelIdentity::of_source("reports", "nightly"),
-                "a2a10cd1d95af4b20511c8e71d335403",
+                "a2a10cd1d95af4b20511c8e71d335403986fd8cead04fcad471b4ccd512f20c6",
             ),
             (
                 KernelIdentity::of_destination("reports", "nightly"),
-                "1caf4c92060240afad82f7d71b537af6",
+                "1caf4c92060240afad82f7d71b537af617bcbcbd5c56072ae0c61eac56abaf2b",
             ),
             (
                 KernelIdentity::of_service(VirtualIP([127, 128, 0, 3].into())),
-                "4c203eba19de786710ed42a92190a657",
+                "4c203eba19de786710ed42a92190a657fd841f454e955eec064a8eea58f2bfda",
             ),
         ] {
             assert_eq!(identity.to_string(), expected);
@@ -195,10 +193,10 @@ mod tests {
         }
     }
 
-    /// As the C side declares it: two 64-bit words.
+    /// As the C side declares it: four 64-bit words.
     #[test]
-    fn the_kernel_sees_two_aligned_words() {
-        assert_eq!(size_of::<KernelIdentity>(), 16);
+    fn the_kernel_sees_four_aligned_words() {
+        assert_eq!(size_of::<KernelIdentity>(), 32);
         assert_eq!(align_of::<KernelIdentity>(), 8);
     }
 }

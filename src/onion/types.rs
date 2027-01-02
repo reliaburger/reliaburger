@@ -8,7 +8,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use super::identity::KernelIdentity;
+use super::identity::{IDENTITY_BYTES, KernelIdentity};
 use super::vip::VirtualIP;
 
 /// Maximum number of backends per service in the BPF map.
@@ -85,7 +85,7 @@ pub struct FirewallKey {
     /// cgroup ID of the calling process, or 0 when `src` names the source.
     pub src_cgroup_id: u64,
     /// The source's name; all zeroes, and never looked at, when it's one cgroup.
-    pub src: [u64; 2],
+    pub src: [u64; IDENTITY_BYTES / 8],
     /// The destination.
     pub dst: KernelIdentity,
 }
@@ -95,7 +95,7 @@ impl FirewallKey {
     pub fn from_cgroup(src_cgroup_id: u64, dst: KernelIdentity) -> Self {
         Self {
             src_cgroup_id,
-            src: [0; 2],
+            src: [0; IDENTITY_BYTES / 8],
             dst,
         }
     }
@@ -410,14 +410,14 @@ mod tests {
 
     #[test]
     fn backend_value_size() {
-        // 4 (count) + 4 (rr_index) + 16 (app) + 16 (namespace)
-        // + 32 * 8 (backends) = 296
-        assert_eq!(std::mem::size_of::<BackendValue>(), 296);
+        // 4 (count) + 4 (rr_index) + 32 (app) + 32 (namespace)
+        // + 32 * 8 (backends) = 328
+        assert_eq!(std::mem::size_of::<BackendValue>(), 328);
     }
 
     #[test]
     fn firewall_key_size() {
-        assert_eq!(std::mem::size_of::<FirewallKey>(), 40);
+        assert_eq!(std::mem::size_of::<FirewallKey>(), 72);
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn destination_key_and_value_match_the_kernel_layout() {
         assert_eq!(std::mem::size_of::<DestinationKey>(), 8);
-        assert_eq!(std::mem::size_of::<DestinationValue>(), 40);
+        assert_eq!(std::mem::size_of::<DestinationValue>(), 72);
         let key = DestinationKey::new(Ipv4Addr::new(10, 0, 2, 2), 8080);
         assert_eq!(key.ip, u32::from(Ipv4Addr::new(10, 0, 2, 2)).to_be());
         assert_eq!(key.port, 8080u16.to_be());

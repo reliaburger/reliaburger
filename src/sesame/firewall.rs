@@ -1382,7 +1382,7 @@ mod tests {
         };
         assert_ne!(grant("reports", "nightly"), grant("guest", "ja05bd40a"));
         assert_eq!(grant("reports", "nightly").src_cgroup_id, 0);
-        assert_eq!(FirewallKey::from_cgroup(41, to).src, [0; 2]);
+        assert_eq!(FirewallKey::from_cgroup(41, to).src, [0; 4]);
     }
 
     fn grant(cgroup: u64) -> (FirewallKey, FirewallValue) {

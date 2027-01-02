@@ -20,7 +20,7 @@ mod kernel;
 
 const ATTACH_TYPES: [u32; 4] = [10, 11, 14, 15];
 
-/// What the pinned maps hold. 4 names namespaces and sources with a 128-bit
+/// What the pinned maps hold. 4 names namespaces and sources with a
 /// [`crate::onion::identity::KernelIdentity`], where 3 had 32-bit numbers.
 const VERSION: u32 = 4;
 
@@ -399,11 +399,11 @@ pub(super) fn load(
             return Err(io::Error::other("kernel map does not match its pin"));
         }
         let (kind, key, value, capacity) = match name {
-            "backend_map" => (1, 8, 296, 65534),
-            "firewall_map" => (1, 40, 4, 262144),
-            "cgroup_namespace_map" | "cgroup_source_map" => (1, 8, 16, 65536),
+            "backend_map" => (1, 8, 328, 65534),
+            "firewall_map" => (1, 72, 4, 262144),
+            "cgroup_namespace_map" | "cgroup_source_map" => (1, 8, 32, 65536),
             "egress_enabled_map" => (1, 8, 4, 65536),
-            "destination_map" => (1, 8, 40, 131072),
+            "destination_map" => (1, 8, 72, 131072),
             "egress_map" => (1, 16, 4, 65536),
             "egress6_map" => (1, 32, 4, 65536),
             "egress_cidr4_map" => (11, 16, 20, 65536),

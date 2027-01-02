@@ -1044,14 +1044,13 @@ fn of(kind: Kind, parts: &[&str]) -> Self {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part.as_bytes());
     }
-    let digest = hash.finalize();
-    let mut bytes = [0; IDENTITY_BYTES];
-    bytes.copy_from_slice(&digest[..IDENTITY_BYTES]);
-    Self(bytes)
+    Self(hash.finalize().into())
 }
 ```
 
-`&[&str]` is a slice of string slices: the function borrows a list of names and owns none of them. `kind as u8` turns a fieldless enum into its number. `copy_from_slice` panics when the lengths differ, which looks dangerous in production code, but both are `IDENTITY_BYTES` here.
+`&[&str]` is a slice of string slices: the function borrows a list of names and owns none of them. `kind as u8` turns a fieldless enum into its number. `into()` turns the hasher's output into the plain `[u8; 32]` that `Self` holds; the compiler works out which conversion we mean from the field's type.
+
+We keep all 256 bits. Half would stop somebody who wants to match *your* name. But finding any two names that match each other takes only the square root of the tries, about 2^64, and you can rent that many. Then you'd only have to talk somebody into using one of the two. The full hash closes that as well, and the connect hook is no slower for it: we measured.
 
 Why the length in front of each part? Because `a/b` + `c` and `a` + `b/c` are the same text once you join them with a slash, and then no hash in the world can tell them apart. The kind in front does the same job for a namespace and a job with the same name.
 
