@@ -784,6 +784,24 @@ async fn wait_for_raft_stores_released(data_dir: &std::path::Path) {
     }
 }
 
+/// What a stopped node's Raft log holds from `from` on: each entry's whole
+/// log id (term, leader, index) and what it writes, and how far the node had
+/// committed. Experiment: shows which of two entries a node kept.
+async fn stored_log(data_dir: &std::path::Path, from: u64) -> String {
+    use openraft::storage::{RaftLogReader, RaftLogStorage};
+    let mut store =
+        reliaburger::council::durable_log::DurableLogStore::open(data_dir.join("raft/log.redb"))
+            .unwrap();
+    let committed = store.read_committed().await.unwrap();
+    let mut lines = vec![format!("committed {committed:?}")];
+    for entry in store.try_get_log_entries(from..).await.unwrap() {
+        let mut payload = format!("{:?}", entry.payload);
+        payload.truncate(90);
+        lines.push(format!("    {} {payload}", entry.log_id));
+    }
+    lines.join("\n")
+}
+
 /// Write `key` through whichever of `nodes` will take it, within `timeout`.
 /// Returns the index of the node that committed it, if any did.
 async fn commit_on_any(nodes: &[&FenceNode], key: &str, timeout: Duration) -> Option<usize> {
@@ -1444,7 +1462,18 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
     w.stop().await;
     std::fs::remove_dir_all(fence_data_dir(w_slot)).unwrap();
     reliaburger::compatibility::ensure_state_compatible(&fence_data_dir(w_slot)).unwrap();
+    // Experiment: the entries around the change, before and after L returns.
+    let around = l
+        .council
+        .metrics()
+        .borrow()
+        .last_applied
+        .map_or(0, |id| id.index.saturating_sub(2));
     l.stop().await;
+    eprintln!(
+        "probe: L's log before it returns: {}",
+        stored_log(&fence_data_dir(l_slot), around).await
+    );
 
     // 5. D comes back with its old data. Alone it is one voter of three,
     //    and it has never seen the change.
@@ -1562,6 +1591,12 @@ async fn a_voter_that_returns_with_an_empty_data_directory_cannot_lose_an_accept
     d.stop().await;
     w.stop().await;
     l.stop().await;
+    for (label, slot) in [("L", l_slot), ("W", w_slot), ("D", d_slot)] {
+        eprintln!(
+            "probe: {label}'s log at the end: {}",
+            stored_log(&fence_data_dir(slot), around).await
+        );
+    }
     for slot in SLOTS {
         let _ = std::fs::remove_dir_all(fence_data_dir(slot));
     }
